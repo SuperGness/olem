@@ -295,6 +295,20 @@ olem verify --root . --scope affected --changed crates/olem-edit/src/lib.rs
 
 ---
 
+## 发布新版本
+
+在干净的 `main` 分支上运行，需安装 Node.js 和 Rust 1.96+，并具备远程仓库的推送权限。
+
+```bash
+node scripts/release.mjs 0.1.2
+# 使用 SSH 推送
+node scripts/release.mjs 0.1.2 git@github.com:SuperGness/olem.git
+```
+
+脚本同步 `Cargo.toml` 和 `Cargo.lock`，创建版本提交和 Git 标签，并一起推送到远程。推送失败后可以用同一条命令重试。六个平台全部通过检查后才会发布。 [GitHub Actions](https://github.com/SuperGness/olem/actions)
+
+---
+
 ## 许可证
 
 本项目采用 [MIT OR Apache-2.0](Cargo.toml) 双许可证。依赖许可证可通过 `olem audit-licenses` 审计，第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
