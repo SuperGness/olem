@@ -7,4 +7,5 @@
 .DS_Store
 .claude/settings.local.json
 *.olem.bak
+/dist
 

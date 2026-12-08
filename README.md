@@ -149,38 +149,77 @@ Antigravity 采用双层解析：L1 增量扫描 `transcript.jsonl`，剔除回�
 
 ## 快速开始
 
-### 构建
+### 1. 一键安装与全局激活（推荐）
 
-需要 Rust 1.88+（Edition 2024）。
+以下任一方式均会自动安装预编译单二进制（无需本机安装 Rust 工具链），并自动检测本机已安装的 **Claude Code**、**Google Antigravity**、**Codex CLI** 与 **DeepSeek Harness (`dsh`)** 完成全局激活：
+
+#### 方式 A：通过 npm / `npx`（跨平台零配置）
 
 ```bash
-cargo build --release -p olem-cli
-./target/release/olem --help
+# 一次性下载平台原生二进制并自动激活全部已安装宿主
+npx -y @olem/cli setup
+
+# 或全局安装以便日常终端直调与升级
+npm install -g @olem/cli
+olem setup
 ```
 
-以下示例假设 `olem` 已加入 `PATH`（例如 `cargo install --path crates/olem-cli`）。
+#### 方式 B：一键 Shell / PowerShell 脚本
 
-### 接入宿主
+**macOS / Linux：**
+```bash
+curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/install.sh | sh
+```
+
+**Windows (PowerShell)：**
+```powershell
+irm https://raw.githubusercontent.com/SuperGness/olem/main/install.ps1 | iex
+```
+
+#### 方式 C：Homebrew Tap（macOS / Linux）
 
 ```bash
-# Claude Code
+brew install SuperGness/tap/olem
+olem setup
+```
+
+#### 方式 D：`cargo-binstall` 或从源码编译
+
+```bash
+# 通过 cargo-binstall 直接拉取预编译 Release 包（免编译）
+cargo binstall olem-cli
+olem setup
+
+# 或从源码构建（需要 Rust 1.88+，Edition 2024）
+cargo build --release -p olem-cli
+./target/release/olem setup
+```
+
+### 2. 环境自检与宿主接入管理
+
+#### 全局模式 vs 单仓库（团队共享）模式
+
+```bash
+# 查看 PATH、5 工具 Schema 预算、各宿主配置状态与守护进程健康度
+olem doctor
+
+# 全局激活所有检测到的宿主（或通过 --host agy,claude 指定宿主）
+olem setup --mode full
+
+# 仅针对单个宿主执行全局安装 / 卸载
+olem install --global --host agy --mode full
+olem uninstall --global --host agy
+
+# 团队项目级接入（写入目标仓库配置，支持 --dry-run 预览变更）
 olem install --host claude --target-dir /path/to/repo --mode full
-
-# Codex CLI
 olem install --host codex --target-dir /path/to/repo --mode full
-
-# Google Antigravity
 olem install --host agy --target-dir /path/to/repo --mode full
-
-# DeepSeek Harness（可追加 --dsh-profile desktop|web|tui|headless 写入 Profile）
 olem install --host dsh --target-dir /path/to/repo --mode full
 dsh web --patch /path/to/repo/.dsh/olem.patch.yml
 
-# 卸载（仅移除 Olem 受管条目）
+# 单仓库卸载（仅移除 Olem 受管条目，完整保留用户原有配置）
 olem uninstall --host claude --target-dir /path/to/repo
 ```
-
-所有安装 / 卸载命令都支持 `--dry-run` 预览变更。
 
 ### 运行模式
 
@@ -194,14 +233,16 @@ olem uninstall --host claude --target-dir /path/to/repo
 
 | 命令 | 用途 |
 | :--- | :--- |
-| `olem mcp` | 启动 stdio MCP 服务 |
+| `olem setup` | 自动检测本机宿主并完成一键全局激活（支持 `--host`、`--mode`、`--dry-run`） |
+| `olem doctor` | 自检二进制 `PATH`、MCP Schema 预算、四宿主配置状态与守护进程版本健康度 |
+| `olem mcp` | 启动 stdio MCP 服务（`--global` 启用跨仓库动态路由） |
 | `olem daemon` / `status` / `stop` | 管理仓库级守护进程 |
 | `olem explore` | 批量检索与符号大纲 |
 | `olem apply` | 执行 JSON 描述的事务编辑 |
 | `olem verify` | 快照隔离验证 |
 | `olem exec` | 经防火墙执行命令（脱敏、折叠噪音、保留失败详情） |
 | `olem exec-slice` | 计算函数内逆向切片 |
-| `olem install` / `uninstall` | 宿主接入管理 |
+| `olem install` / `uninstall` | 宿主接入管理（支持 `--global` 全局或 `--target-dir` 单仓库） |
 | `olem gain` | 查看 Token 与缓存收益 |
 | `olem gc` | 清理验证构建缓存并压缩数据库 |
 | `olem audit-licenses` | 依赖许可证审计 |

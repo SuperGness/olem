@@ -6,11 +6,16 @@ pub mod mcp;
 pub use daemon::{DaemonClient, DaemonServer, DaemonSessionClient};
 pub use engine::{CommitFaultBoundary, OlemEngine, VerifyStartOutcome};
 pub use installer::{
-    InstallOptions, InstallReport, install_agy, install_claude, install_codex, install_dsh,
-    install_dsh_profile, uninstall_agy, uninstall_claude, uninstall_codex, uninstall_dsh,
+    GlobalHostPaths, InstallOptions, InstallReport, OLEM_LOGO_SVG, detect_installed_hosts,
+    ensure_permanent_global_binary, extract_managed_block_version, find_executable_in_path,
+    find_olem_in_path, install_agy, install_agy_global, install_claude, install_claude_global,
+    install_codex, install_codex_global, install_dsh, install_dsh_global, install_dsh_profile,
+    uninstall_agy, uninstall_agy_global, uninstall_claude, uninstall_claude_global,
+    uninstall_codex, uninstall_codex_global, uninstall_dsh, uninstall_dsh_global,
     uninstall_dsh_profile,
 };
 pub use mcp::{
-    BinarySignature, OlemMcpServer, has_binary_changed, render_impact_u_shaped, run_stdio_mcp,
-    run_stdio_mcp_with_options, tool_definitions_for_mode, tool_definitions_with_sidecar,
+    BinarySignature, DynamicDaemonRouter, OlemMcpServer, has_binary_changed,
+    render_impact_u_shaped, run_stdio_mcp, run_stdio_mcp_global, run_stdio_mcp_with_options,
+    tool_definitions_for_mode, tool_definitions_with_sidecar,
 };

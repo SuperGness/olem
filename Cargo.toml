@@ -17,6 +17,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.88"
+description = "Cross-host AI coding acceleration & deterministic verification engine for Claude Code, Antigravity, Codex, and DeepSeek Harness"
+homepage = "https://github.com/SuperGness/olem"
+repository = "https://github.com/SuperGness/olem"
 
 [workspace.dependencies]
 anyhow = "1.0"

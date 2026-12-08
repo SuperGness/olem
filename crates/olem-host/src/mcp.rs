@@ -234,6 +234,14 @@ fn quote_git_arg_for_split(arg: &str) -> String {
 
 fn normalize_mcp_aliases(tool_name: &str, args: &mut JsonObject) -> Vec<String> {
     let mut notes = Vec::new();
+    if matches!(
+        tool_name,
+        "olem_explore" | "olem_apply" | "olem_verify" | "olem_impact" | "olem_code_mode"
+    ) {
+        for alias in ["cwd", "root", "workspace_root", "repo_root"] {
+            try_rename_single_str(args, alias, "worktree_root", false, "", &mut notes);
+        }
+    }
     match tool_name {
         "olem_explore" => {
             // Note: top-level `query` / `pattern` are intentionally NOT normalized (ambiguous).
@@ -1574,9 +1582,251 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
     }
 }
 
+/// Multi-repository router for globally installed MCP servers (`olem mcp --global`).
+/// Lazily discovers and connects to each target repository's UDS/Named-Pipe daemon on demand,
+/// allowing a single global plugin installation to serve Desktop Hub and multi-workspace sessions.
+#[derive(Clone)]
+pub struct DynamicDaemonRouter {
+    default_root: PathBuf,
+    olem_bin: Option<PathBuf>,
+    session_id: String,
+    client_pid: Option<u32>,
+    parent_pid: Option<u32>,
+    host_session_id: Option<String>,
+    clients: Arc<parking_lot::Mutex<std::collections::HashMap<PathBuf, DaemonSessionClient>>>,
+}
+
+impl DynamicDaemonRouter {
+    pub fn new(
+        default_root: PathBuf,
+        olem_bin: Option<PathBuf>,
+        session_id: String,
+        client_pid: Option<u32>,
+        parent_pid: Option<u32>,
+        host_session_id: Option<String>,
+    ) -> Self {
+        Self {
+            default_root,
+            olem_bin,
+            session_id,
+            client_pid,
+            parent_pid,
+            host_session_id,
+            clients: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    pub fn resolve_worktree(&self, explicit_wt: Option<&Path>, hint_path: Option<&Path>) -> PathBuf {
+        if let Some(wt) = explicit_wt {
+            let base = if wt.is_file() {
+                wt.parent().unwrap_or(wt)
+            } else {
+                wt
+            };
+            return olem_proto::discover_repo(base).worktree_root;
+        }
+        if let Some(hp) = hint_path
+            && hp.is_absolute()
+        {
+            let base = if hp.is_dir() {
+                hp
+            } else {
+                hp.parent().unwrap_or(hp)
+            };
+            if base.exists() {
+                return olem_proto::discover_repo(base).worktree_root;
+            }
+        }
+        for env_key in [
+            "ANTIGRAVITY_WORKSPACE_ROOT",
+            "CLAUDE_PROJECT_DIR",
+            "CODEX_WORKSPACE_ROOT",
+        ] {
+            if let Ok(val) = std::env::var(env_key) {
+                let p = Path::new(val.trim());
+                if !val.trim().is_empty() && p.exists() {
+                    return olem_proto::discover_repo(p).worktree_root;
+                }
+            }
+        }
+        olem_proto::discover_repo(&self.default_root).worktree_root
+    }
+
+    pub async fn client_for(&self, worktree_root: &Path) -> Result<DaemonSessionClient> {
+        let repo = olem_proto::discover_repo(worktree_root);
+        let wt = repo.worktree_root.clone();
+        if let Some(existing) = self.clients.lock().get(&wt).cloned() {
+            return Ok(existing);
+        }
+
+        let sock = repo.socket_path();
+        if let Some(ref bin) = self.olem_bin {
+            DaemonClient::ensure_running(bin, &wt, &sock).await?;
+            let _ = DaemonClient::send(
+                &repo.socket_path(),
+                &DaemonRequest::AttachSession {
+                    session_id: self.session_id.clone(),
+                    worktree_root: wt.clone(),
+                    client_pid: self.client_pid,
+                    parent_pid: self.parent_pid,
+                    host_session_id: self.host_session_id.clone(),
+                },
+            )
+            .await;
+        }
+
+        let client = DaemonSessionClient::new(
+            wt.clone(),
+            repo.socket_path(),
+            self.olem_bin.clone(),
+            self.session_id.clone(),
+            self.client_pid,
+            self.parent_pid,
+            self.host_session_id.clone(),
+        );
+        let mut guard = self.clients.lock();
+        let entry = guard.entry(wt).or_insert_with(|| client.clone());
+        Ok(entry.clone())
+    }
+
+    pub fn attached_endpoints(&self) -> Vec<PathBuf> {
+        self.clients
+            .lock()
+            .keys()
+            .map(|wt| olem_proto::discover_repo(wt).socket_path())
+            .collect()
+    }
+}
+
+fn strip_read_file_spec_decorations(raw: &str) -> &str {
+    let no_query = raw.split('?').next().unwrap_or(raw);
+    let no_frag = no_query.split('#').next().unwrap_or(no_query);
+    if let Some((prefix, tail)) = no_frag.rsplit_once(':')
+        && !prefix.is_empty()
+        && tail
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '-' || c == 'L')
+    {
+        // Guard Windows drive prefix like `C:\foo` where `prefix` is 1 char
+        if prefix.len() > 1 {
+            return prefix;
+        }
+    }
+    no_frag
+}
+
+fn first_absolute_path_hint(args: &JsonObject) -> Option<PathBuf> {
+    let check_str = |s: &str| -> Option<PathBuf> {
+        let clean = strip_read_file_spec_decorations(s.trim());
+        let p = Path::new(clean);
+        if p.is_absolute() {
+            Some(p.to_path_buf())
+        } else {
+            None
+        }
+    };
+
+    for arr_key in ["read_files", "outline_paths", "changed_files", "paths"] {
+        if let Some(Value::Array(items)) = args.get(arr_key) {
+            for item in items {
+                if let Some(s) = item.as_str()
+                    && let Some(p) = check_str(s)
+                {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    for obj_arr_key in ["read_slices", "edits", "queries"] {
+        if let Some(Value::Array(items)) = args.get(obj_arr_key) {
+            for item in items {
+                if let Some(p_str) = item
+                    .as_object()
+                    .and_then(|o| o.get("path"))
+                    .and_then(Value::as_str)
+                    && let Some(p) = check_str(p_str)
+                {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn relativize_path_string_to_root(raw: &str, root: &Path, root_canon: Option<&Path>) -> Option<String> {
+    let trimmed = raw.trim();
+    let clean_path_part = strip_read_file_spec_decorations(trimmed);
+    let suffix = &trimmed[clean_path_part.len()..];
+    let p = Path::new(clean_path_part);
+    if !p.is_absolute() {
+        return None;
+    }
+    if let Ok(rel) = p.strip_prefix(root) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let norm = if rel_str.is_empty() { ".".to_string() } else { rel_str };
+        return Some(format!("{norm}{suffix}"));
+    }
+    if let Some(rc) = root_canon {
+        if let Ok(rel) = p.strip_prefix(rc) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let norm = if rel_str.is_empty() { ".".to_string() } else { rel_str };
+            return Some(format!("{norm}{suffix}"));
+        }
+        if let Ok(pc) = std::fs::canonicalize(p)
+            && let Ok(rel) = pc.strip_prefix(rc)
+        {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let norm = if rel_str.is_empty() { ".".to_string() } else { rel_str };
+            return Some(format!("{norm}{suffix}"));
+        }
+    }
+    None
+}
+
+fn relativize_arg_paths_to_root(args: &mut JsonObject, root: &Path) {
+    let root_canon = std::fs::canonicalize(root).ok();
+    let rc = root_canon.as_deref();
+
+    for arr_key in ["read_files", "outline_paths", "changed_files", "paths"] {
+        if let Some(Value::Array(items)) = args.get_mut(arr_key) {
+            for item in items {
+                if let Some(s) = item.as_str()
+                    && let Some(rel) = relativize_path_string_to_root(s, root, rc)
+                {
+                    *item = Value::String(rel);
+                }
+            }
+        }
+    }
+    for obj_arr_key in ["read_slices", "edits", "queries"] {
+        if let Some(Value::Array(items)) = args.get_mut(obj_arr_key) {
+            for item in items {
+                if let Some(obj) = item.as_object_mut() {
+                    if let Some(s) = obj.get("path").and_then(Value::as_str)
+                        && let Some(rel) = relativize_path_string_to_root(s, root, rc)
+                    {
+                        obj.insert("path".to_string(), Value::String(rel));
+                    }
+                    if let Some(Value::Array(sub_paths)) = obj.get_mut("paths") {
+                        for sp in sub_paths {
+                            if let Some(s) = sp.as_str()
+                                && let Some(rel) = relativize_path_string_to_root(s, root, rc)
+                            {
+                                *sp = Value::String(rel);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 enum ExecutionBackend {
     Daemon(DaemonSessionClient),
+    DynamicDaemon(DynamicDaemonRouter),
     Direct(OlemEngine),
 }
 
@@ -1692,38 +1942,107 @@ impl OlemMcpServer {
         }
     }
 
+    pub fn via_dynamic_daemon(
+        default_root: PathBuf,
+        olem_bin: Option<PathBuf>,
+        session_id: String,
+        client_pid: Option<u32>,
+        parent_pid: Option<u32>,
+        host_session_id: Option<String>,
+        mode: OlemMode,
+        host: HostKind,
+    ) -> Self {
+        let sidecar_active = olem_edit::sidecar::is_sidecar_active(&default_root);
+        let router = DynamicDaemonRouter::new(
+            default_root,
+            olem_bin,
+            session_id.clone(),
+            client_pid,
+            parent_pid,
+            host_session_id,
+        );
+        Self {
+            backend: ExecutionBackend::DynamicDaemon(router),
+            session_id,
+            mode,
+            host,
+            tools: tool_definitions_with_sidecar(mode, sidecar_active),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
     pub fn bound_root(&self) -> &Path {
         match &self.backend {
             ExecutionBackend::Daemon(client) => &client.root,
+            ExecutionBackend::DynamicDaemon(router) => &router.default_root,
             ExecutionBackend::Direct(engine) => engine.worktree_root(),
         }
     }
 
-    fn sanitize_mcp_arguments(&self, mut args: JsonObject) -> Result<Value> {
-        if let Some(raw_wt) = args.remove("worktree_root")
-            && !raw_wt.is_null()
-        {
-            let s = raw_wt
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("worktree_root must be a string when provided"))?;
-            if !s.trim().is_empty() {
-                let bound_canon = std::fs::canonicalize(self.bound_root())
-                    .unwrap_or_else(|_| self.bound_root().to_path_buf());
-                let arg_canon = std::fs::canonicalize(Path::new(s)).map_err(|_| {
-                    anyhow::anyhow!(
-                        "worktree_root '{s}' is outside bound workspace '{}'",
-                        self.bound_root().display()
-                    )
-                })?;
-                if arg_canon != bound_canon {
-                    anyhow::bail!(
-                        "worktree_root '{s}' is outside bound workspace '{}'",
-                        self.bound_root().display()
-                    );
+    pub fn is_dynamic(&self) -> bool {
+        matches!(self.backend, ExecutionBackend::DynamicDaemon(_))
+    }
+
+    fn sanitize_mcp_arguments(&self, mut args: JsonObject) -> Result<(PathBuf, Value)> {
+        match &self.backend {
+            ExecutionBackend::DynamicDaemon(router) => {
+                let explicit_wt = if let Some(raw_wt) = args.remove("worktree_root")
+                    && !raw_wt.is_null()
+                {
+                    let s = raw_wt.as_str().ok_or_else(|| {
+                        anyhow::anyhow!("worktree_root must be a string when provided")
+                    })?;
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        let p = Path::new(trimmed);
+                        if !p.exists() {
+                            anyhow::bail!("worktree_root '{trimmed}' does not exist");
+                        }
+                        Some(p.to_path_buf())
+                    }
+                } else {
+                    None
+                };
+                let hint = if explicit_wt.is_none() {
+                    first_absolute_path_hint(&args)
+                } else {
+                    None
+                };
+                let resolved_root = router.resolve_worktree(explicit_wt.as_deref(), hint.as_deref());
+                relativize_arg_paths_to_root(&mut args, &resolved_root);
+                Ok((resolved_root, Value::Object(args)))
+            }
+            ExecutionBackend::Daemon(_) | ExecutionBackend::Direct(_) => {
+                if let Some(raw_wt) = args.remove("worktree_root")
+                    && !raw_wt.is_null()
+                {
+                    let s = raw_wt.as_str().ok_or_else(|| {
+                        anyhow::anyhow!("worktree_root must be a string when provided")
+                    })?;
+                    if !s.trim().is_empty() {
+                        let bound_canon = std::fs::canonicalize(self.bound_root())
+                            .unwrap_or_else(|_| self.bound_root().to_path_buf());
+                        let arg_canon = std::fs::canonicalize(Path::new(s)).map_err(|_| {
+                            anyhow::anyhow!(
+                                "worktree_root '{s}' is outside bound workspace '{}'",
+                                self.bound_root().display()
+                            )
+                        })?;
+                        if arg_canon != bound_canon {
+                            anyhow::bail!(
+                                "worktree_root '{s}' is outside bound workspace '{}'",
+                                self.bound_root().display()
+                            );
+                        }
+                    }
                 }
+                let bound = self.bound_root().to_path_buf();
+                relativize_arg_paths_to_root(&mut args, &bound);
+                Ok((bound, Value::Object(args)))
             }
         }
-        Ok(Value::Object(args))
     }
 
     pub fn session_id(&self) -> &str {
@@ -1738,8 +2057,12 @@ impl OlemMcpServer {
         Arc::clone(&self.in_flight)
     }
 
-    async fn dispatch_explore(&self, mut req: ExploreRequest) -> Result<ExploreResponse> {
-        req.worktree_root = Some(self.bound_root().to_path_buf());
+    async fn dispatch_explore(
+        &self,
+        effective_root: PathBuf,
+        mut req: ExploreRequest,
+    ) -> Result<ExploreResponse> {
+        req.worktree_root = Some(effective_root.clone());
         if req.max_inline_bytes.is_none() && self.host == HostKind::Agy {
             req.max_inline_bytes = Some(AGY_SLICE_INLINE_CAP_BYTES);
         }
@@ -1762,21 +2085,61 @@ impl OlemMcpServer {
                     other => anyhow::bail!("unexpected daemon response: {other:?}"),
                 }
             }
+            ExecutionBackend::DynamicDaemon(router) => {
+                if router.olem_bin.is_none() {
+                    let engine = OlemEngine::open(&effective_root)?;
+                    let res = engine
+                        .explore_with_session(req, Some(&self.session_id))
+                        .await;
+                    engine.shutdown().await;
+                    return res;
+                }
+                let client = router.client_for(&effective_root).await?;
+                match client
+                    .send(&DaemonRequest::ExploreSession {
+                        session_id: self.session_id.clone(),
+                        request: req,
+                    })
+                    .await?
+                {
+                    DaemonResponse::Explore(resp) => Ok(resp),
+                    DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
+                }
+            }
         }
     }
 
-    async fn dispatch_apply(&self, mut req: ApplyRequest) -> Result<ApplyResponse> {
-        req.worktree_root = Some(self.bound_root().to_path_buf());
+    async fn dispatch_apply(
+        &self,
+        effective_root: PathBuf,
+        mut req: ApplyRequest,
+    ) -> Result<ApplyResponse> {
+        req.worktree_root = Some(effective_root.clone());
         match &self.backend {
             ExecutionBackend::Direct(engine) => engine.apply(req).await,
             ExecutionBackend::Daemon(client) => client.apply_two_phase(req).await,
+            ExecutionBackend::DynamicDaemon(router) => {
+                if router.olem_bin.is_none() {
+                    let engine = OlemEngine::open(&effective_root)?;
+                    let res = engine.apply(req).await;
+                    engine.shutdown().await;
+                    return res;
+                }
+                let client = router.client_for(&effective_root).await?;
+                client.apply_two_phase(req).await
+            }
         }
     }
 
-    async fn dispatch_verify(&self, mut req: VerifyRequest) -> Result<VerifyResponse> {
+    async fn dispatch_verify(
+        &self,
+        effective_root: PathBuf,
+        mut req: VerifyRequest,
+    ) -> Result<VerifyResponse> {
         // Never allow untrusted MCP model arguments to self-disable network isolation!
         req.allow_network = false;
-        req.worktree_root = Some(self.bound_root().to_path_buf());
+        req.worktree_root = Some(effective_root.clone());
         if req.mode.is_none() {
             req.mode = Some(self.mode);
         }
@@ -1792,11 +2155,29 @@ impl OlemMcpServer {
                     other => anyhow::bail!("unexpected daemon response: {other:?}"),
                 }
             }
+            ExecutionBackend::DynamicDaemon(router) => {
+                if router.olem_bin.is_none() {
+                    let engine = OlemEngine::open(&effective_root)?;
+                    let res = engine.verify(req).await;
+                    engine.shutdown().await;
+                    return res;
+                }
+                let client = router.client_for(&effective_root).await?;
+                match client.send(&DaemonRequest::Verify(req)).await? {
+                    DaemonResponse::Verify(resp) => Ok(resp),
+                    DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
+                }
+            }
         }
     }
 
-    async fn dispatch_impact(&self, mut req: ImpactRequest) -> Result<ImpactResponse> {
-        req.worktree_root = Some(self.bound_root().to_path_buf());
+    async fn dispatch_impact(
+        &self,
+        effective_root: PathBuf,
+        mut req: ImpactRequest,
+    ) -> Result<ImpactResponse> {
+        req.worktree_root = Some(effective_root.clone());
         match &self.backend {
             ExecutionBackend::Direct(engine) => engine.impact(req).await,
             ExecutionBackend::Daemon(client) => {
@@ -1806,17 +2187,49 @@ impl OlemMcpServer {
                     other => anyhow::bail!("unexpected daemon response: {other:?}"),
                 }
             }
+            ExecutionBackend::DynamicDaemon(router) => {
+                if router.olem_bin.is_none() {
+                    let engine = OlemEngine::open(&effective_root)?;
+                    let res = engine.impact(req).await;
+                    engine.shutdown().await;
+                    return res;
+                }
+                let client = router.client_for(&effective_root).await?;
+                match client.send(&DaemonRequest::Impact(req)).await? {
+                    DaemonResponse::Impact(resp) => Ok(resp),
+                    DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
+                }
+            }
         }
     }
 
-    async fn dispatch_code_mode(&self, mut req: CodeModeRequest) -> Result<Value> {
-        req.worktree_root = Some(self.bound_root().to_path_buf());
+    async fn dispatch_code_mode(
+        &self,
+        effective_root: PathBuf,
+        mut req: CodeModeRequest,
+    ) -> Result<Value> {
+        req.worktree_root = Some(effective_root.clone());
         match &self.backend {
             ExecutionBackend::Direct(engine) => {
                 let resp = engine.code_mode(req, None).await?;
                 Ok(serde_json::to_value(resp)?)
             }
             ExecutionBackend::Daemon(client) => {
+                match client.send(&DaemonRequest::CodeMode(req)).await? {
+                    DaemonResponse::CodeMode { result } => Ok(serde_json::to_value(result)?),
+                    DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
+                }
+            }
+            ExecutionBackend::DynamicDaemon(router) => {
+                if router.olem_bin.is_none() {
+                    let engine = OlemEngine::open(&effective_root)?;
+                    let res = engine.code_mode(req, None).await;
+                    engine.shutdown().await;
+                    return Ok(serde_json::to_value(res?)?);
+                }
+                let client = router.client_for(&effective_root).await?;
                 match client.send(&DaemonRequest::CodeMode(req)).await? {
                     DaemonResponse::CodeMode { result } => Ok(serde_json::to_value(result)?),
                     DaemonResponse::Error { message } => anyhow::bail!("{message}"),
@@ -1839,14 +2252,20 @@ impl OlemMcpServer {
         let alias_notes = normalize_mcp_aliases(name, &mut args_obj);
         let redact_err = |e: anyhow::Error| anyhow::anyhow!(redact_secrets(&e.to_string()).0);
         validate_mcp_tool_fields(name, &args_obj).map_err(redact_err)?;
-        let args_val = self.sanitize_mcp_arguments(args_obj).map_err(redact_err)?;
-        self.dispatch_tool_text(name, args_val)
+        let (effective_root, args_val) =
+            self.sanitize_mcp_arguments(args_obj).map_err(redact_err)?;
+        self.dispatch_tool_text(name, effective_root, args_val)
             .await
             .map(|text| prepend_alias_notes(text, &alias_notes))
             .map_err(|e| anyhow::anyhow!(redact_secrets(&e.to_string()).0))
     }
 
-    async fn dispatch_tool_text(&self, name: &str, args_val: Value) -> Result<String> {
+    async fn dispatch_tool_text(
+        &self,
+        name: &str,
+        effective_root: PathBuf,
+        args_val: Value,
+    ) -> Result<String> {
         fn render_redacted_json(mut val: Value) -> String {
             redact_json_strings(&mut val);
             serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string())
@@ -1855,31 +2274,33 @@ impl OlemMcpServer {
             "olem_explore" => {
                 let req: ExploreRequest = serde_json::from_value(args_val)
                     .map_err(|e| anyhow::anyhow!("invalid olem_explore arguments: {e}"))?;
-                let resp = self.dispatch_explore(req).await?;
+                let resp = self.dispatch_explore(effective_root, req).await?;
                 Ok(redact_secrets_keep_lines(&render_explore_mcp_text(&resp)).0)
             }
             "olem_apply" => {
                 let req: ApplyRequest = serde_json::from_value(args_val)
                     .map_err(|e| anyhow::anyhow!("invalid olem_apply arguments: {e}"))?;
-                let resp = self.dispatch_apply(req).await?;
+                let resp = self.dispatch_apply(effective_root, req).await?;
                 Ok(redact_secrets_keep_lines(&render_apply_mcp_text(&resp)).0)
             }
             "olem_verify" => {
                 let req: VerifyRequest = serde_json::from_value(args_val)
                     .map_err(|e| anyhow::anyhow!("invalid olem_verify arguments: {e}"))?;
-                let resp = self.dispatch_verify(req).await?;
+                let resp = self.dispatch_verify(effective_root, req).await?;
                 Ok(redact_secrets_keep_lines(&render_verify_mcp_text(&resp)).0)
             }
             "olem_impact" => {
                 let req: ImpactRequest = serde_json::from_value(args_val)
                     .map_err(|e| anyhow::anyhow!("invalid olem_impact arguments: {e}"))?;
-                let resp = self.dispatch_impact(req).await?;
+                let resp = self.dispatch_impact(effective_root, req).await?;
                 Ok(redact_secrets_keep_lines(&render_impact_u_shaped(&resp)).0)
             }
             "olem_code_mode" => {
                 let req: CodeModeRequest = serde_json::from_value(args_val)
                     .map_err(|e| anyhow::anyhow!("invalid olem_code_mode arguments: {e}"))?;
-                Ok(render_redacted_json(self.dispatch_code_mode(req).await?))
+                Ok(render_redacted_json(
+                    self.dispatch_code_mode(effective_root, req).await?,
+                ))
             }
             other => anyhow::bail!("unknown tool '{other}'"),
         }
@@ -1897,13 +2318,19 @@ impl ServerHandler for OlemMcpServer {
             }
         };
         let instr = if self.host == HostKind::Dsh {
-            let l0 = olem_graph::build_l0_map_fast(
-                self.bound_root(),
-                olem_graph::map::DEFAULT_L0_MAX_BYTES,
-                6,
-            );
-            if l0.total_files > 0 && !l0.rendered.trim().is_empty() {
-                format!("{base_instr}\n\n{}", l0.rendered)
+            // Avoid scanning user `$HOME` when running in `--global` unbound mode outside a Git repo!
+            let dsh_repo = olem_proto::discover_repo_fast(self.bound_root());
+            if !self.is_dynamic() || dsh_repo.is_git_repo {
+                let l0 = olem_graph::build_l0_map_fast(
+                    &dsh_repo.worktree_root,
+                    olem_graph::map::DEFAULT_L0_MAX_BYTES,
+                    6,
+                );
+                if l0.total_files > 0 && !l0.rendered.trim().is_empty() {
+                    format!("{base_instr}\n\n{}", l0.rendered)
+                } else {
+                    base_instr.to_string()
+                }
             } else {
                 base_instr.to_string()
             }
@@ -1954,7 +2381,7 @@ impl ServerHandler for OlemMcpServer {
                     ContentBlock::text(redact_secrets(&err.to_string()).0),
                 ])));
             }
-            let args_val = match self.sanitize_mcp_arguments(raw_args_obj) {
+            let (effective_root, args_val) = match self.sanitize_mcp_arguments(raw_args_obj) {
                 Ok(v) => v,
                 Err(err) => {
                     return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
@@ -1971,7 +2398,7 @@ impl ServerHandler for OlemMcpServer {
                     None,
                 ));
             }
-            let result_text = self.dispatch_tool_text(name, args_val).await;
+            let result_text = self.dispatch_tool_text(name, effective_root, args_val).await;
 
             match result_text {
                 Ok(text) => Ok(CallToolResponse::Complete(CallToolResult::success(vec![
@@ -2085,6 +2512,84 @@ pub async fn run_stdio_mcp_with_options(
     Ok(())
 }
 
+/// Runs a globally mounted stdio MCP server (`olem mcp --global`) that lazily routes tool calls
+/// across multiple repositories via `worktree_root` / `cwd` or absolute file paths without
+/// eagerly indexing `$HOME` on startup.
+pub async fn run_stdio_mcp_global(
+    default_root: &Path,
+    direct: bool,
+    olem_bin: Option<&Path>,
+    mode: OlemMode,
+    host: HostKind,
+) -> Result<()> {
+    let exe_watch = olem_bin
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_exe().ok());
+    let initial_sig = exe_watch.as_deref().and_then(BinarySignature::from_path);
+
+    let spawn_binary_watcher =
+        |in_flight: Arc<AtomicUsize>| -> Option<tokio::task::JoinHandle<()>> {
+            let (path, sig) = (exe_watch.clone()?, initial_sig?);
+            Some(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(2));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    if in_flight.load(Ordering::Acquire) == 0 && has_binary_changed(&path, sig) {
+                        std::process::exit(0);
+                    }
+                }
+            }))
+        };
+
+    let session_id = next_mcp_session_id();
+    let client_pid = Some(std::process::id());
+    let parent_pid = olem_proto::current_parent_pid();
+    let host_session_id = std::env::var("CLAUDE_SESSION_ID")
+        .ok()
+        .or_else(|| std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok())
+        .or_else(|| std::env::var("OLEM_SESSION_ID").ok())
+        .filter(|s| !s.trim().is_empty());
+
+    let daemon_bin = if direct { None } else { exe_watch.clone() };
+    let srv = OlemMcpServer::via_dynamic_daemon(
+        default_root.to_path_buf(),
+        daemon_bin,
+        session_id.clone(),
+        client_pid,
+        parent_pid,
+        host_session_id,
+        mode,
+        host,
+    );
+    let router_ref = match &srv.backend {
+        ExecutionBackend::DynamicDaemon(r) => Some(r.clone()),
+        _ => None,
+    };
+    let watcher = spawn_binary_watcher(srv.in_flight_handle());
+    let run_res = async {
+        let running = srv.serve(rmcp::transport::io::stdio()).await?;
+        let _ = running.waiting().await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if let Some(h) = watcher {
+        h.abort();
+    }
+    if let Some(router) = router_ref {
+        for sock in router.attached_endpoints() {
+            let _ = DaemonClient::send(
+                &sock,
+                &DaemonRequest::DetachSession {
+                    session_id: session_id.clone(),
+                },
+            )
+            .await;
+        }
+    }
+    run_res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2168,6 +2673,75 @@ mod tests {
         assert!(!has_binary_changed(&fake_bin, sig));
         std::fs::write(&fake_bin, b"v2-updated-binary").unwrap();
         assert!(has_binary_changed(&fake_bin, sig));
+    }
+
+    #[tokio::test]
+    async fn dynamic_global_mcp_server_routes_across_multiple_repos_via_cwd_and_abs_paths() {
+        let dir = tempdir().unwrap();
+        let repo_a = dir.path().join("repo-alpha");
+        let repo_b = dir.path().join("repo-beta");
+        std::fs::create_dir_all(repo_a.join("src")).unwrap();
+        std::fs::create_dir_all(repo_b.join("src")).unwrap();
+
+        for r in [&repo_a, &repo_b] {
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(r)
+                .status()
+                .unwrap();
+        }
+        std::fs::write(
+            repo_a.join("src/lib.rs"),
+            "pub fn alpha_unique_fn() -> i32 { 11 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_b.join("src/lib.rs"),
+            "pub fn beta_unique_fn() -> i32 { 22 }\n",
+        )
+        .unwrap();
+
+        let srv = OlemMcpServer::via_dynamic_daemon(
+            dir.path().to_path_buf(),
+            None,
+            "mcp-test-dyn".to_string(),
+            None,
+            None,
+            None,
+            OlemMode::Full,
+            HostKind::Agy,
+        );
+
+        // 1. Route to repo_a via `cwd` alias -> `worktree_root`
+        let out_a = srv
+            .invoke_tool_json(
+                "olem_explore",
+                json!({
+                    "cwd": repo_a.to_string_lossy(),
+                    "queries": [{ "kind": "lexical", "pattern": "alpha_unique_fn" }]
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(out_a.contains("alpha_unique_fn"), "got: {out_a}");
+        assert!(!out_a.contains("beta_unique_fn"));
+
+        // 2. Route to repo_b automatically via absolute file path in `read_files` (with `#Symbol` suffix!)
+        let abs_b = format!(
+            "{}#beta_unique_fn",
+            repo_b.join("src/lib.rs").to_string_lossy()
+        );
+        let out_b = srv
+            .invoke_tool_json(
+                "olem_explore",
+                json!({
+                    "read_files": [abs_b]
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(out_b.contains("beta_unique_fn"), "got: {out_b}");
+        assert!(!out_b.contains("alpha_unique_fn"));
     }
 
     #[test]
@@ -2475,8 +3049,8 @@ mod tests {
         for (tool, raw) in cases {
             let via_invoke = srv.invoke_tool_json(tool, raw.clone()).await;
             let args_obj = raw.as_object().cloned().unwrap();
-            let args_val = srv.sanitize_mcp_arguments(args_obj).unwrap();
-            let via_dispatch = srv.dispatch_tool_text(tool, args_val).await;
+            let (eff_root, args_val) = srv.sanitize_mcp_arguments(args_obj).unwrap();
+            let via_dispatch = srv.dispatch_tool_text(tool, eff_root, args_val).await;
             let norm = |r: Result<String>| {
                 let text = match r {
                     Ok(t) => t,

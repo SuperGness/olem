@@ -1,3 +1,4 @@
+mod doctor;
 mod gain;
 
 #[global_allocator]
@@ -8,9 +9,12 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use olem_graph::{build_l0_map_fast, compute_worktree_l0_stamp};
 use olem_host::{
-    DaemonClient, DaemonServer, InstallOptions, OlemEngine, install_agy, install_claude,
-    install_codex, install_dsh, install_dsh_profile, run_stdio_mcp_with_options, uninstall_agy,
-    uninstall_claude, uninstall_codex, uninstall_dsh, uninstall_dsh_profile,
+    DaemonClient, DaemonServer, GlobalHostPaths, InstallOptions, OlemEngine,
+    detect_installed_hosts, install_agy, install_agy_global, install_claude, install_claude_global,
+    install_codex, install_codex_global, install_dsh, install_dsh_global, install_dsh_profile,
+    run_stdio_mcp_global, run_stdio_mcp_with_options, uninstall_agy, uninstall_agy_global,
+    uninstall_claude, uninstall_claude_global, uninstall_codex, uninstall_codex_global,
+    uninstall_dsh, uninstall_dsh_global, uninstall_dsh_profile,
 };
 use olem_proto::{
     ApplyRequest, DaemonRequest, DaemonResponse, DecodedFile, ExploreQuery, ExploreRequest,
@@ -33,7 +37,7 @@ struct Cli {
     command: Commands,
 }
 
-#[derive(Copy, Clone, Debug, ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum CliHost {
     Claude,
     Codex,
@@ -107,6 +111,9 @@ enum Commands {
     Mcp {
         #[arg(long, default_value = ".")]
         root: PathBuf,
+        /// Run in multi-repository global router mode (`olem mcp --global`) for user-wide installs.
+        #[arg(long, default_value_t = false)]
+        global: bool,
         /// Execute in-process without auto-spawning a background daemon.
         #[arg(long, default_value_t = false)]
         direct: bool,
@@ -201,12 +208,41 @@ enum Commands {
         #[arg(long)]
         var: Option<String>,
     },
-    /// Install Olem MCP config & managed rules into a host directory (supports --target-dir & --dry-run).
+    /// Zero-config global onboarding: auto-detects installed AI hosts, stages binary, and activates Olem globally.
+    Setup {
+        /// Specific hosts to configure globally (comma-separated: agy,claude,codex,dsh). Auto-detects when omitted.
+        #[arg(long, value_enum, value_delimiter = ',')]
+        host: Vec<CliHost>,
+        #[arg(long, value_enum, default_value_t = CliMode::Full)]
+        mode: CliMode,
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        #[arg(long)]
+        dsh_profile: Option<String>,
+        #[arg(long)]
+        dsh_home: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Diagnose Olem binary PATH, MCP schema budget, host integrations, and repository daemon health.
+    Doctor {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Install Olem MCP config & managed rules into a host directory or globally (`--global`).
     Install {
         #[arg(long, value_enum, default_value_t = CliHost::Claude)]
         host: CliHost,
+        /// Target repository directory for workspace-scoped install (defaults to `.` when `--global` is omitted).
         #[arg(long)]
-        target_dir: PathBuf,
+        target_dir: Option<PathBuf>,
+        /// Install globally into the user's home configuration for the selected host.
+        #[arg(long, default_value_t = false)]
+        global: bool,
         #[arg(long)]
         repo_root: Option<PathBuf>,
         #[arg(long)]
@@ -222,12 +258,16 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
-    /// Uninstall Olem managed entries from a host directory while preserving user customizations.
+    /// Uninstall Olem managed entries from a host directory or global user config (`--global`) while preserving user customizations.
     Uninstall {
         #[arg(long, value_enum, default_value_t = CliHost::Claude)]
         host: CliHost,
+        /// Target repository directory for workspace-scoped uninstall (defaults to `.` when `--global` is omitted).
         #[arg(long)]
-        target_dir: PathBuf,
+        target_dir: Option<PathBuf>,
+        /// Remove global user-level Olem configuration for the selected host.
+        #[arg(long, default_value_t = false)]
+        global: bool,
         /// Optional DeepSeek Harness profile name to clean in `$DSH_HOME/profiles/<name>/cordis.patch.yml`.
         #[arg(long)]
         dsh_profile: Option<String>,
@@ -370,13 +410,26 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Commands::Mcp {
             root,
+            global,
             direct,
             mode,
             host,
         } => {
             let exe = std::env::current_exe().ok();
-            run_stdio_mcp_with_options(&root, direct, exe.as_deref(), mode.into(), host.into())
+            if global {
+                let default_dir = std::env::current_dir().unwrap_or(root);
+                run_stdio_mcp_global(
+                    &default_dir,
+                    direct,
+                    exe.as_deref(),
+                    mode.into(),
+                    host.into(),
+                )
                 .await?;
+            } else {
+                run_stdio_mcp_with_options(&root, direct, exe.as_deref(), mode.into(), host.into())
+                    .await?;
+            }
         }
         Commands::Status { root, socket, op } => {
             let repo = discover_repo(&root);
@@ -844,9 +897,109 @@ async fn async_main(cli: Cli) -> Result<()> {
             let slice = olem_graph::backward_slice(&path, grammar, &text, line, var.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&slice)?);
         }
+        Commands::Setup {
+            host,
+            mode,
+            binary,
+            dsh_profile,
+            dsh_home,
+            dry_run,
+            json: as_json,
+        } => {
+            let bin = match binary {
+                Some(b) => b,
+                None => std::env::current_exe().context("cannot determine current olem binary")?,
+            };
+            let mut gpaths = GlobalHostPaths::from_env()?;
+            if let Some(dh) = dsh_home {
+                gpaths.dsh_dir = dh;
+            }
+            let selected_hosts: Vec<CliHost> = if !host.is_empty() {
+                host
+            } else {
+                let detected = detect_installed_hosts(&gpaths);
+                if detected.is_empty() {
+                    vec![CliHost::Agy, CliHost::Claude, CliHost::Codex]
+                } else {
+                    detected
+                        .into_iter()
+                        .filter_map(|name| match name {
+                            "agy" => Some(CliHost::Agy),
+                            "claude" => Some(CliHost::Claude),
+                            "codex" => Some(CliHost::Codex),
+                            "dsh" => Some(CliHost::Dsh),
+                            _ => None,
+                        })
+                        .collect()
+                }
+            };
+
+            let olem_mode: OlemMode = mode.into();
+            let mut reports = Vec::new();
+            for h in selected_hosts {
+                let rep = match h {
+                    CliHost::Agy => install_agy_global(&gpaths, &bin, olem_mode, dry_run)?,
+                    CliHost::Claude => install_claude_global(&gpaths, &bin, olem_mode, dry_run)?,
+                    CliHost::Codex => install_codex_global(&gpaths, &bin, olem_mode, dry_run)?,
+                    CliHost::Dsh => install_dsh_global(
+                        &gpaths,
+                        &bin,
+                        olem_mode,
+                        dsh_profile.as_deref(),
+                        dry_run,
+                    )?,
+                };
+                reports.push(rep);
+            }
+
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "scope": "global",
+                        "mode": olem_mode,
+                        "dry_run": dry_run,
+                        "reports": reports,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Olem v{} global setup complete (mode={}, dry_run={}):",
+                    env!("CARGO_PKG_VERSION"),
+                    olem_mode.as_str(),
+                    dry_run
+                );
+                let mut printed_warnings = std::collections::HashSet::new();
+                for rep in &reports {
+                    println!("  [OK] {} ({} file action(s))", rep.host, rep.actions.len());
+                    for act in &rep.actions {
+                        println!("       - {}", act.path.display());
+                    }
+                    for w in &rep.warnings {
+                        if printed_warnings.insert(w.clone()) {
+                            eprintln!("  [note] {w}");
+                        }
+                    }
+                }
+                println!("\nRun `olem doctor` anytime to verify host connections and daemon health.");
+            }
+        }
+        Commands::Doctor {
+            root,
+            json: as_json,
+        } => {
+            let report = doctor::run_doctor(&root, None).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", doctor::render_doctor_terminal(&report));
+            }
+        }
         Commands::Install {
             host,
             target_dir,
+            global,
             repo_root,
             binary,
             mode,
@@ -858,64 +1011,109 @@ async fn async_main(cli: Cli) -> Result<()> {
                 Some(b) => b,
                 None => std::env::current_exe().context("cannot determine current olem binary")?,
             };
-            let repo = repo_root.unwrap_or_else(|| target_dir.clone());
-            let opts = InstallOptions {
-                target_dir,
-                olem_binary: bin,
-                repo_root: repo,
-                mode: mode.into(),
-                dry_run,
-            };
-            let repo_for_warm = opts.repo_root.clone();
-            let report = match host {
-                CliHost::Claude => install_claude(&opts)?,
-                CliHost::Codex => install_codex(&opts)?,
-                CliHost::Agy => install_agy(&opts)?,
-                CliHost::Dsh => {
-                    let mut rep = install_dsh(&opts)?;
-                    if let Some(ref prof) = dsh_profile {
-                        let resolved_home = resolve_dsh_home_path(dsh_home)?;
-                        let act = install_dsh_profile(&opts, &resolved_home, prof)?;
-                        rep.actions.push(act);
+            if global {
+                let mut gpaths = GlobalHostPaths::from_env()?;
+                if let Some(dh) = dsh_home {
+                    gpaths.dsh_dir = dh;
+                }
+                let olem_mode: OlemMode = mode.into();
+                let report = match host {
+                    CliHost::Claude => install_claude_global(&gpaths, &bin, olem_mode, dry_run)?,
+                    CliHost::Codex => install_codex_global(&gpaths, &bin, olem_mode, dry_run)?,
+                    CliHost::Agy => install_agy_global(&gpaths, &bin, olem_mode, dry_run)?,
+                    CliHost::Dsh => install_dsh_global(
+                        &gpaths,
+                        &bin,
+                        olem_mode,
+                        dsh_profile.as_deref(),
+                        dry_run,
+                    )?,
+                };
+                for warn in &report.warnings {
+                    eprintln!("[olem install warning] {warn}");
+                }
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let resolved_target = target_dir.unwrap_or_else(|| PathBuf::from("."));
+                let repo = repo_root.unwrap_or_else(|| resolved_target.clone());
+                let opts = InstallOptions {
+                    target_dir: resolved_target,
+                    olem_binary: bin,
+                    repo_root: repo,
+                    mode: mode.into(),
+                    dry_run,
+                };
+                let repo_for_warm = opts.repo_root.clone();
+                let report = match host {
+                    CliHost::Claude => install_claude(&opts)?,
+                    CliHost::Codex => install_codex(&opts)?,
+                    CliHost::Agy => install_agy(&opts)?,
+                    CliHost::Dsh => {
+                        let mut rep = install_dsh(&opts)?;
+                        if let Some(ref prof) = dsh_profile {
+                            let resolved_home = resolve_dsh_home_path(dsh_home)?;
+                            let act = install_dsh_profile(&opts, &resolved_home, prof)?;
+                            rep.actions.push(act);
+                        }
+                        rep
                     }
-                    rep
+                };
+                if !dry_run {
+                    let repo_id = discover_repo_fast(&repo_for_warm);
+                    if repo_id.is_git_repo {
+                        ensure_git_info_excludes(&repo_id.git_dir);
+                        let _ = read_or_build_l0_with_async_prewarm(&repo_for_warm);
+                    }
                 }
-            };
-            if !dry_run {
-                let repo_id = discover_repo_fast(&repo_for_warm);
-                if repo_id.is_git_repo {
-                    ensure_git_info_excludes(&repo_id.git_dir);
-                    let _ = read_or_build_l0_with_async_prewarm(&repo_for_warm);
+                for warn in &report.warnings {
+                    eprintln!("[olem install warning] {warn}");
                 }
+                println!("{}", serde_json::to_string_pretty(&report)?);
             }
-            for warn in &report.warnings {
-                eprintln!("[olem install warning] {warn}");
-            }
-            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Uninstall {
             host,
             target_dir,
+            global,
             dsh_profile,
             dsh_home,
             dry_run,
         } => {
-            let report = match host {
-                CliHost::Claude => uninstall_claude(&target_dir, dry_run)?,
-                CliHost::Codex => uninstall_codex(&target_dir, dry_run)?,
-                CliHost::Agy => uninstall_agy(&target_dir, dry_run)?,
-                CliHost::Dsh => {
-                    let mut rep = uninstall_dsh(&target_dir, dry_run)?;
-                    if let Some(ref prof) = dsh_profile {
-                        let resolved_home = resolve_dsh_home_path(dsh_home)?;
-                        if let Some(act) = uninstall_dsh_profile(&resolved_home, prof, dry_run)? {
-                            rep.actions.push(act);
-                        }
-                    }
-                    rep
+            if global {
+                let mut gpaths = GlobalHostPaths::from_env()?;
+                if let Some(dh) = dsh_home {
+                    gpaths.dsh_dir = dh;
                 }
-            };
-            println!("{}", serde_json::to_string_pretty(&report)?);
+                let report = match host {
+                    CliHost::Claude => uninstall_claude_global(&gpaths, dry_run)?,
+                    CliHost::Codex => uninstall_codex_global(&gpaths, dry_run)?,
+                    CliHost::Agy => uninstall_agy_global(&gpaths, dry_run)?,
+                    CliHost::Dsh => {
+                        uninstall_dsh_global(&gpaths, dsh_profile.as_deref(), dry_run)?
+                    }
+                };
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let resolved_target = target_dir.unwrap_or_else(|| PathBuf::from("."));
+                let report = match host {
+                    CliHost::Claude => uninstall_claude(&resolved_target, dry_run)?,
+                    CliHost::Codex => uninstall_codex(&resolved_target, dry_run)?,
+                    CliHost::Agy => uninstall_agy(&resolved_target, dry_run)?,
+                    CliHost::Dsh => {
+                        let mut rep = uninstall_dsh(&resolved_target, dry_run)?;
+                        if let Some(ref prof) = dsh_profile {
+                            let resolved_home = resolve_dsh_home_path(dsh_home)?;
+                            if let Some(act) =
+                                uninstall_dsh_profile(&resolved_home, prof, dry_run)?
+                            {
+                                rep.actions.push(act);
+                            }
+                        }
+                        rep
+                    }
+                };
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
         }
         Commands::AuditLicenses {
             workspace_root,
