@@ -1,0 +1,434 @@
+use anyhow::Result;
+use olem_host::{
+    DaemonClient, GlobalHostPaths, detect_installed_hosts, extract_managed_block_version,
+    find_olem_in_path, tool_definitions_for_mode, tool_definitions_with_sidecar,
+};
+use olem_proto::{DAEMON_PROTOCOL_VERSION, DaemonRequest, DaemonResponse, OlemMode, discover_repo};
+use serde::Serialize;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SchemaHealth {
+    pub full_bytes: usize,
+    pub full_sidecar_bytes: usize,
+    pub lite_bytes: usize,
+    pub max_budget_bytes: usize,
+    pub array_items_valid: bool,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostHealth {
+    pub host: String,
+    pub detected: bool,
+    pub global_configured: bool,
+    pub workspace_configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules_version: Option<String>,
+    pub rules_up_to_date: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advisories: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RepoDaemonHealth {
+    pub is_git_repo: bool,
+    pub worktree_root: PathBuf,
+    pub daemon_running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_protocol_version: Option<u32>,
+    pub daemon_up_to_date: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub healthy: bool,
+    pub version: String,
+    pub target_os: String,
+    pub target_arch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_exe: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_exe: Option<PathBuf>,
+    pub in_path: bool,
+    pub schema: SchemaHealth,
+    pub hosts: Vec<HostHealth>,
+    pub repository: RepoDaemonHealth,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recommendations: Vec<String>,
+}
+
+fn check_arrays_have_items(v: &Value) -> bool {
+    match v {
+        Value::Object(obj) => {
+            if obj.get("type").and_then(Value::as_str) == Some("array") && !obj.contains_key("items")
+            {
+                return false;
+            }
+            obj.values().all(check_arrays_have_items)
+        }
+        Value::Array(arr) => arr.iter().all(check_arrays_have_items),
+        _ => true,
+    }
+}
+
+fn inspect_schema_health() -> SchemaHealth {
+    let lite = tool_definitions_for_mode(OlemMode::Lite);
+    let full = tool_definitions_for_mode(OlemMode::Full);
+    let full_sc = tool_definitions_with_sidecar(OlemMode::Full, true);
+
+    let lite_bytes = serde_json::to_string(&lite).map(|s| s.len()).unwrap_or(0);
+    let full_bytes = serde_json::to_string(&full).map(|s| s.len()).unwrap_or(0);
+    let full_sidecar_bytes = serde_json::to_string(&full_sc)
+        .map(|s| s.len())
+        .unwrap_or(0);
+    let array_items_valid = full
+        .iter()
+        .chain(full_sc.iter())
+        .all(|t| check_arrays_have_items(&t.schema_as_json_value()));
+    let max_budget_bytes = 1843;
+    let passed = full_bytes > 0
+        && full_bytes <= max_budget_bytes
+        && full_sidecar_bytes <= max_budget_bytes
+        && array_items_valid;
+
+    SchemaHealth {
+        full_bytes,
+        full_sidecar_bytes,
+        lite_bytes,
+        max_budget_bytes,
+        array_items_valid,
+        passed,
+    }
+}
+
+fn read_rules_version(paths: &[PathBuf]) -> Option<String> {
+    for p in paths {
+        if let Ok(raw) = fs::read_to_string(p)
+            && let Some(v) = extract_managed_block_version(&raw)
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn json_has_olem_mcp(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("mcpServers")?.get("olem").cloned())
+        .is_some()
+}
+
+fn toml_has_olem_mcp(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.parse::<toml::Table>().ok())
+        .and_then(|t| t.get("mcp_servers")?.as_table()?.get("olem").cloned())
+        .is_some()
+}
+
+fn dsh_has_olem_patch(dsh_dir: &Path) -> bool {
+    let profiles_dir = dsh_dir.join("profiles");
+    if let Ok(entries) = fs::read_dir(profiles_dir) {
+        for entry in entries.flatten() {
+            let patch = entry.path().join("cordis.patch.yml");
+            if fs::read_to_string(&patch)
+                .ok()
+                .is_some_and(|s| s.contains("mcp-olem"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<DoctorReport> {
+    let cur_ver = env!("CARGO_PKG_VERSION").to_string();
+    let current_exe = std::env::current_exe().ok();
+    let path_exe = find_olem_in_path();
+    let in_path = path_exe.is_some();
+    let schema = inspect_schema_health();
+
+    let gp = match gpaths {
+        Some(p) => p,
+        None => GlobalHostPaths::from_env()?,
+    };
+    let detected_set = detect_installed_hosts(&gp);
+    let repo = discover_repo(root);
+    let ws = &repo.worktree_root;
+
+    let mut hosts = Vec::new();
+    let mut recommendations = Vec::new();
+
+    if !in_path {
+        recommendations.push(format!(
+            "Add '{}' to your shell PATH (or run `olem setup`) so CLI and portable hooks resolve `olem` directly.",
+            gp.bin_install_dir.display()
+        ));
+    }
+
+    // 1. Google Antigravity
+    {
+        let global_dir = gp.agy_config_dir.join("plugins").join("olem");
+        let ws_dir = ws.join(".agents").join("plugins").join("olem");
+        let global_cfg =
+            global_dir.join("plugin.json").is_file() && json_has_olem_mcp(&global_dir.join("mcp_config.json"));
+        let ws_cfg =
+            ws_dir.join("plugin.json").is_file() && json_has_olem_mcp(&ws_dir.join("mcp_config.json"));
+        let rver = read_rules_version(&[
+            ws_dir.join("rules").join("AGENTS.md"),
+            global_dir.join("rules").join("AGENTS.md"),
+        ]);
+        let up_to_date = rver.as_deref().is_none_or(|v| v == cur_ver);
+        let mut advisories = Vec::new();
+        if !up_to_date {
+            advisories.push(format!(
+                "Managed Antigravity rules version ({}) differs from binary v{}; run `olem setup` to refresh.",
+                rver.as_deref().unwrap_or("legacy"),
+                cur_ver
+            ));
+        }
+        if (global_cfg || ws_cfg)
+            && gp
+                .agy_config_dir
+                .join("plugins")
+                .join("agy-fast")
+                .join("plugin.json")
+                .is_file()
+        {
+            advisories.push(
+                "Detected global 'agy-fast' alongside Olem: disabling overlapping batch plugins in Antigravity Customizations saves ~4.1k Turn-1 prompt tokens."
+                    .to_string(),
+            );
+        }
+        hosts.push(HostHealth {
+            host: "agy".to_string(),
+            detected: detected_set.contains(&"agy") || global_cfg || ws_cfg,
+            global_configured: global_cfg,
+            workspace_configured: ws_cfg,
+            rules_version: rver,
+            rules_up_to_date: up_to_date,
+            advisories,
+        });
+    }
+
+    // 2. Claude Code
+    {
+        let global_cfg = json_has_olem_mcp(&gp.claude_json_path);
+        let ws_cfg = json_has_olem_mcp(&ws.join(".mcp.json"));
+        let rver = read_rules_version(&[ws.join("CLAUDE.md"), gp.claude_dir.join("CLAUDE.md")]);
+        let up_to_date = rver.as_deref().is_none_or(|v| v == cur_ver);
+        let mut advisories = Vec::new();
+        if !up_to_date {
+            advisories.push(format!(
+                "Managed Claude rules version ({}) differs from binary v{}; run `olem setup` to refresh.",
+                rver.as_deref().unwrap_or("legacy"),
+                cur_ver
+            ));
+        }
+        hosts.push(HostHealth {
+            host: "claude".to_string(),
+            detected: detected_set.contains(&"claude") || global_cfg || ws_cfg,
+            global_configured: global_cfg,
+            workspace_configured: ws_cfg,
+            rules_version: rver,
+            rules_up_to_date: up_to_date,
+            advisories,
+        });
+    }
+
+    // 3. Codex CLI
+    {
+        let global_cfg = toml_has_olem_mcp(&gp.codex_dir.join("config.toml"));
+        let ws_cfg = toml_has_olem_mcp(&ws.join(".codex").join("config.toml"));
+        let rver = read_rules_version(&[ws.join("AGENTS.md"), gp.codex_dir.join("AGENTS.md")]);
+        let up_to_date = rver.as_deref().is_none_or(|v| v == cur_ver);
+        let mut advisories = Vec::new();
+        if !up_to_date {
+            advisories.push(format!(
+                "Managed Codex rules version ({}) differs from binary v{}; run `olem setup` to refresh.",
+                rver.as_deref().unwrap_or("legacy"),
+                cur_ver
+            ));
+        }
+        hosts.push(HostHealth {
+            host: "codex".to_string(),
+            detected: detected_set.contains(&"codex") || global_cfg || ws_cfg,
+            global_configured: global_cfg,
+            workspace_configured: ws_cfg,
+            rules_version: rver,
+            rules_up_to_date: up_to_date,
+            advisories,
+        });
+    }
+
+    // 4. DeepSeek Harness (dsh)
+    {
+        let global_cfg = dsh_has_olem_patch(&gp.dsh_dir);
+        let ws_cfg = fs::read_to_string(ws.join(".dsh").join("olem.patch.yml"))
+            .ok()
+            .is_some_and(|s| s.contains("mcp-olem"));
+        let rver = read_rules_version(&[ws.join("AGENTS.md"), gp.dsh_dir.join("AGENTS.md")]);
+        let up_to_date = rver.as_deref().is_none_or(|v| v == cur_ver);
+        let mut advisories = Vec::new();
+        if !up_to_date {
+            advisories.push(format!(
+                "Managed DSH rules version ({}) differs from binary v{}; run `olem setup` to refresh.",
+                rver.as_deref().unwrap_or("legacy"),
+                cur_ver
+            ));
+        }
+        hosts.push(HostHealth {
+            host: "dsh".to_string(),
+            detected: detected_set.contains(&"dsh") || global_cfg || ws_cfg,
+            global_configured: global_cfg,
+            workspace_configured: ws_cfg,
+            rules_version: rver,
+            rules_up_to_date: up_to_date,
+            advisories,
+        });
+    }
+
+    let any_configured = hosts
+        .iter()
+        .any(|h| h.global_configured || h.workspace_configured);
+    if !any_configured {
+        recommendations
+            .push("No host has Olem configured yet. Run `olem setup` to activate globally.".to_string());
+    }
+
+    let sock = repo.socket_path();
+    let (daemon_running, daemon_pid, daemon_version, daemon_protocol_version, daemon_up_to_date) =
+        match DaemonClient::send(&sock, &DaemonRequest::Ping).await {
+            Ok(DaemonResponse::Pong {
+                pid,
+                version,
+                protocol_version,
+                ..
+            }) => {
+                let matches = version == cur_ver && protocol_version == DAEMON_PROTOCOL_VERSION;
+                if !matches {
+                    recommendations.push(format!(
+                        "Running daemon (v{}, proto={}) differs from binary (v{}, proto={}); it will auto-retire on the next MCP session or via `olem stop`.",
+                        version, protocol_version, cur_ver, DAEMON_PROTOCOL_VERSION
+                    ));
+                }
+                (true, Some(pid), Some(version), Some(protocol_version), matches)
+            }
+            _ => (false, None, None, None, true),
+        };
+
+    let healthy = schema.passed && hosts.iter().all(|h| h.rules_up_to_date) && daemon_up_to_date;
+
+    Ok(DoctorReport {
+        healthy,
+        version: cur_ver,
+        target_os: std::env::consts::OS.to_string(),
+        target_arch: std::env::consts::ARCH.to_string(),
+        current_exe,
+        path_exe,
+        in_path,
+        schema,
+        hosts,
+        repository: RepoDaemonHealth {
+            is_git_repo: repo.is_git_repo,
+            worktree_root: repo.worktree_root,
+            daemon_running,
+            daemon_pid,
+            daemon_version,
+            daemon_protocol_version,
+            daemon_up_to_date,
+        },
+        recommendations,
+    })
+}
+
+pub fn render_doctor_terminal(r: &DoctorReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Olem Doctor v{} ({}-{})\n",
+        r.version, r.target_os, r.target_arch
+    ));
+    out.push_str("============================================================\n");
+    out.push_str(&format!(
+        "[{}] Binary: {}\n",
+        if r.in_path { "OK" } else { "WARN" },
+        r.current_exe
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<unknown>".to_string())
+    ));
+    out.push_str(&format!(
+        "     PATH  : {}\n",
+        r.path_exe
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found in PATH".to_string())
+    ));
+    out.push_str(&format!(
+        "[{}] MCP Schema: full={} B | sidecar={} B | lite={} B (budget <= {} B, array items={})\n",
+        if r.schema.passed { "OK" } else { "FAIL" },
+        r.schema.full_bytes,
+        r.schema.full_sidecar_bytes,
+        r.schema.lite_bytes,
+        r.schema.max_budget_bytes,
+        if r.schema.array_items_valid {
+            "valid"
+        } else {
+            "INVALID"
+        }
+    ));
+
+    out.push_str("\nHost Integrations:\n");
+    for h in &r.hosts {
+        let status = if h.global_configured && h.workspace_configured {
+            "global + workspace"
+        } else if h.global_configured {
+            "global"
+        } else if h.workspace_configured {
+            "workspace"
+        } else if h.detected {
+            "detected (not configured)"
+        } else {
+            "not detected"
+        };
+        out.push_str(&format!("  - {:<7}: {status}\n", h.host));
+        for adv in &h.advisories {
+            out.push_str(&format!("      note: {adv}\n"));
+        }
+    }
+
+    out.push_str("\nRepository & Daemon:\n");
+    out.push_str(&format!(
+        "  - root  : {} (git={})\n",
+        r.repository.worktree_root.display(),
+        r.repository.is_git_repo
+    ));
+    if r.repository.daemon_running {
+        out.push_str(&format!(
+            "  - daemon: running (pid={}, v{}, proto={})\n",
+            r.repository.daemon_pid.unwrap_or(0),
+            r.repository.daemon_version.as_deref().unwrap_or("?"),
+            r.repository.daemon_protocol_version.unwrap_or(0)
+        ));
+    } else {
+        out.push_str("  - daemon: idle (spawns on demand)\n");
+    }
+
+    if !r.recommendations.is_empty() {
+        out.push_str("\nRecommendations:\n");
+        for rec in &r.recommendations {
+            out.push_str(&format!("  * {rec}\n"));
+        }
+    }
+    out
+}

@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Test & Release Gates (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.88"
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js (for npm wrapper smoke checks)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run SPDX & dependency license gate
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo run --locked -p olem-cli -- audit-licenses --workspace-root .
+
+      - name: Smoke test npm wrapper & doctor schema gate
+        run: |
+          cargo build --locked -p olem-cli
+          node scripts/stage-npm.mjs --smoke-test --binary target/debug/olem${{ runner.os == 'Windows' && '.exe' || '' }}
+
+      - name: Smoke test install.sh archive flow (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p /tmp/olem-ci-pkg /tmp/olem-ci-bin /tmp/olem-ci-home
+          cp target/debug/olem /tmp/olem-ci-pkg/olem
+          tar -czf /tmp/olem-ci.tar.gz -C /tmp/olem-ci-pkg olem
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum /tmp/olem-ci.tar.gz > /tmp/olem-ci.tar.gz.sha256
+          else
+            shasum -a 256 /tmp/olem-ci.tar.gz > /tmp/olem-ci.tar.gz.sha256
+          fi
+          HOME=/tmp/olem-ci-home sh ./install.sh --from-archive /tmp/olem-ci.tar.gz --install-dir /tmp/olem-ci-bin --mode full
+          /tmp/olem-ci-bin/olem doctor --json

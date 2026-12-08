@@ -1,0 +1,218 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+      npm_package_name:
+        description: "npm main package name (e.g. @olem/cli)"
+        required: false
+        default: "@olem/cli"
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+            bin: olem
+          - target: x86_64-apple-darwin
+            os: macos-13
+            archive: tar.gz
+            bin: olem
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+            bin: olem
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+            bin: olem
+            cross: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            archive: zip
+            bin: olem.exe
+          - target: aarch64-pc-windows-msvc
+            os: windows-2022
+            archive: zip
+            bin: olem.exe
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version tag
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.88"
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux aarch64 cross-compiler
+        if: matrix.cross == true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+      - name: Build release binary
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+        run: |
+          cargo build --release --locked -p olem-cli --target "${{ matrix.target }}"
+
+      - name: Verify binary size (< 25 MB) & package archive
+        shell: bash
+        run: |
+          BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          SIZE_BYTES="$(wc -c < "$BIN_PATH" | tr -d ' ')"
+          echo "Release binary size for ${{ matrix.target }}: ${SIZE_BYTES} bytes"
+          if [ "$SIZE_BYTES" -ge 25000000 ]; then
+            echo "ERROR: Binary size ${SIZE_BYTES} exceeds 25,000,000-byte release budget!" >&2
+            exit 1
+          fi
+
+          mkdir -p dist/releases stage-bin
+          cp "$BIN_PATH" "stage-bin/${{ matrix.bin }}"
+          cp README.md THIRD_PARTY_NOTICES.md stage-bin/
+
+          ARCHIVE_BASE="olem-${{ steps.meta.outputs.tag }}-${{ matrix.target }}"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            ARCHIVE_FILE="dist/releases/${ARCHIVE_BASE}.zip"
+            (cd stage-bin && 7z a -tzip "../${ARCHIVE_FILE}" "${{ matrix.bin }}" README.md THIRD_PARTY_NOTICES.md)
+          else
+            ARCHIVE_FILE="dist/releases/${ARCHIVE_BASE}.tar.gz"
+            tar -czf "${ARCHIVE_FILE}" -C stage-bin "${{ matrix.bin }}" README.md THIRD_PARTY_NOTICES.md
+          fi
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist/releases && sha256sum "$(basename "$ARCHIVE_FILE")" > "$(basename "$ARCHIVE_FILE").sha256")
+          else
+            (cd dist/releases && shasum -a 256 "$(basename "$ARCHIVE_FILE")" > "$(basename "$ARCHIVE_FILE").sha256")
+          fi
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/releases/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release, npm & Homebrew Tap
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Resolve metadata
+        id: meta
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          NPM_NAME="${{ inputs.npm_package_name || '@olem/cli' }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "npm_name=${NPM_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/raw
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Assemble release bundle & render Homebrew Formula
+        run: |
+          mkdir -p dist/releases
+          cp dist/raw/* dist/releases/
+          cat dist/releases/*.sha256 > dist/releases/SHA256SUMS
+          cp install.sh install.ps1 dist/releases/
+
+          node scripts/render-homebrew-formula.mjs \
+            --version "${{ steps.meta.outputs.version }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --checksums dist/releases/SHA256SUMS \
+            --out dist/releases/olem.rb
+
+      - name: Create / Update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: dist/releases/*
+
+      - name: Stage & publish npm platform + main packages
+        if: env.NODE_AUTH_TOKEN != ''
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          node scripts/stage-npm.mjs \
+            --version "${{ steps.meta.outputs.version }}" \
+            --name "${{ steps.meta.outputs.npm_name }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --artifacts-dir dist/releases \
+            --out-dir dist/npm \
+            --publish \
+            --provenance
+
+      - name: Update Homebrew Tap (<owner>/homebrew-tap)
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          TAP_REPO="${HOMEBREW_TAP_REPO:-${OWNER}/homebrew-tap}"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" /tmp/homebrew-tap
+          mkdir -p /tmp/homebrew-tap/Formula
+          cp dist/releases/olem.rb /tmp/homebrew-tap/Formula/olem.rb
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/olem.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "olem ${{ steps.meta.outputs.version }}"
+            git push origin HEAD
+          fi
