@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 640" width="1080" height="640" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B0F19"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="cyanBorder" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="emeraldBorder" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34D399"/>
+    </marker>
+  </defs>
+
+  <!-- Card Background -->
+  <rect x="0" y="0" width="1080" height="640" rx="16" fill="url(#bgGrad)" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="40" y="42" fill="#F8FAFC" font-size="20" font-weight="700">Olem 系统架构图 · Single-Binary Cross-Host Engine</text>
+  <text x="1040" y="42" fill="#94A3B8" font-size="13" text-anchor="end">Rust 2024 · 9 Crates · 20.47 MiB Binary · Zero Runtime Deps</text>
+  <line x1="40" y1="56" x2="1040" y2="56" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Layer 1: AI Hosts -->
+  <text x="40" y="84" fill="#38BDF8" font-size="12" font-weight="700" letter-spacing="1">HOST ADAPTERS · 多宿主接入层</text>
+
+  <rect x="40" y="96" width="316" height="74" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
+  <text x="58" y="122" fill="#F1F5F9" font-size="15" font-weight="700">Claude Code</text>
+  <rect x="246" y="107" width="94" height="20" rx="10" fill="#0F2942" stroke="#0284C7" stroke-width="1"/>
+  <text x="293" y="121" fill="#38BDF8" font-size="11" text-anchor="middle">MCP + 4 Hooks</text>
+  <text x="58" y="144" fill="#94A3B8" font-size="11.5">SessionStart L0 注入 · PreToolUse 改写</text>
+  <text x="58" y="160" fill="#64748B" font-size="11">PostToolUse 遥测 · PreCompact 读状态重置</text>
+
+  <rect x="382" y="96" width="316" height="74" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
+  <text x="400" y="122" fill="#F1F5F9" font-size="15" font-weight="700">Codex CLI</text>
+  <rect x="584" y="107" width="98" height="20" rx="10" fill="#0F2942" stroke="#0284C7" stroke-width="1"/>
+  <text x="633" y="121" fill="#38BDF8" font-size="11" text-anchor="middle">MCP + Skill CLI</text>
+  <text x="400" y="144" fill="#94A3B8" font-size="11.5">.codex/config.toml · .agents/skills/olem</text>
+  <text x="400" y="160" fill="#64748B" font-size="11">CLI 降级直调: olem exec / olem exec-slice</text>
+
+  <rect x="724" y="96" width="316" height="74" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
+  <text x="742" y="122" fill="#F1F5F9" font-size="15" font-weight="700">Google Antigravity</text>
+  <rect x="920" y="107" width="104" height="20" rx="10" fill="#0F2942" stroke="#0284C7" stroke-width="1"/>
+  <text x="972" y="121" fill="#38BDF8" font-size="11" text-anchor="middle">MCP + Dual-Gain</text>
+  <text x="742" y="144" fill="#94A3B8" font-size="11.5">PreInvocation 识别 /compact 注入连续性账本</text>
+  <text x="742" y="160" fill="#64748B" font-size="11">8.6 KB 切片内联收口 · 二进制热更新空闲平滑退出</text>
+
+  <!-- Arrows Layer 1 -> Layer 2 -->
+  <line x1="198" y1="170" x2="198" y2="202" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+  <line x1="540" y1="170" x2="540" y2="202" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+  <line x1="882" y1="170" x2="882" y2="202" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+
+  <!-- Layer 2: Protocol & Context Firewall -->
+  <rect x="40" y="206" width="1000" height="84" rx="12" fill="#0F172A" stroke="url(#cyanBorder)" stroke-width="1.8"/>
+  <text x="60" y="231" fill="#22D3EE" font-size="14" font-weight="700">超紧凑 stdio MCP 协议层 &amp; olem-firewall 上下文防火墙</text>
+  <text x="1020" y="231" fill="#38BDF8" font-size="12" font-weight="600" text-anchor="end">5 工具总 Schema = 1,765 B (≤ 1,843 B) · Hook P95 &lt; 6 ms</text>
+
+  <!-- 5 Tool Pills -->
+  <rect x="60" y="244" width="132" height="32" rx="6" fill="#162238" stroke="#1E3A5F"/>
+  <text x="126" y="264" fill="#E2E8F0" font-size="12" font-weight="600" text-anchor="middle">olem_explore</text>
+
+  <rect x="202" y="244" width="124" height="32" rx="6" fill="#162238" stroke="#1E3A5F"/>
+  <text x="264" y="264" fill="#E2E8F0" font-size="12" font-weight="600" text-anchor="middle">olem_apply</text>
+
+  <rect x="336" y="244" width="124" height="32" rx="6" fill="#162238" stroke="#1E3A5F"/>
+  <text x="398" y="264" fill="#E2E8F0" font-size="12" font-weight="600" text-anchor="middle">olem_verify</text>
+
+  <rect x="470" y="244" width="128" height="32" rx="6" fill="#172554" stroke="#2563EB"/>
+  <text x="534" y="264" fill="#93C5FD" font-size="12" font-weight="600" text-anchor="middle">olem_impact</text>
+
+  <rect x="608" y="244" width="148" height="32" rx="6" fill="#172554" stroke="#2563EB"/>
+  <text x="682" y="264" fill="#93C5FD" font-size="12" font-weight="600" text-anchor="middle">olem_code_mode</text>
+
+  <rect x="768" y="244" width="252" height="32" rx="6" fill="#06281E" stroke="#059669"/>
+  <text x="894" y="264" fill="#6EE7B7" font-size="11.5" font-weight="600" text-anchor="middle">敏感凭据脱敏 · 日志折叠 · &gt;8KB FTS5 溢出</text>
+
+  <!-- Arrow Layer 2 -> Layer 3 -->
+  <line x1="540" y1="290" x2="540" y2="322" stroke="#34D399" stroke-width="2" marker-end="url(#arrowEmerald)"/>
+
+  <!-- Layer 3: Daemon & Store -->
+  <rect x="40" y="326" width="1000" height="68" rx="12" fill="#0D1F1C" stroke="url(#emeraldBorder)" stroke-width="1.8"/>
+  <text x="60" y="352" fill="#34D399" font-size="14.5" font-weight="700">仓库级守护进程与共享存储 (olem-host Daemon + olem-store SQLite WAL)</text>
+  <text x="1020" y="352" fill="#6EE7B7" font-size="12" font-weight="600" text-anchor="end">Idle RSS 7.17 MB · 8 Worktrees 0 锁超时 · 96% AST 复用</text>
+  <text x="60" y="376" fill="#A7F3D0" font-size="12">Git Common-Dir 多工作树选主锁 · Unix Domain Socket · 单写队列 SQLite WAL · Porter + Trigram FTS5 · Session 读去重账本 · olem gain 双层遥测</text>
+
+  <!-- Arrows Layer 3 -> Layer 4 -->
+  <line x1="158" y1="394" x2="158" y2="428" stroke="#34D399" stroke-width="1.6" marker-end="url(#arrowEmerald)"/>
+  <line x1="412" y1="394" x2="412" y2="428" stroke="#34D399" stroke-width="1.6" marker-end="url(#arrowEmerald)"/>
+  <line x1="668" y1="394" x2="668" y2="428" stroke="#34D399" stroke-width="1.6" marker-end="url(#arrowEmerald)"/>
+  <line x1="922" y1="394" x2="922" y2="428" stroke="#34D399" stroke-width="1.6" marker-end="url(#arrowEmerald)"/>
+
+  <!-- Layer 4: Core Subsystems (4 Columns) -->
+  <!-- Col 1: olem-graph -->
+  <rect x="40" y="432" width="236" height="176" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
+  <text x="56" y="458" fill="#38BDF8" font-size="14" font-weight="700">olem-graph 语法与影响面</text>
+  <text x="56" y="482" fill="#CBD5E1" font-size="11.5">• 10 语言 Tree-sitter + ast-grep</text>
+  <text x="56" y="502" fill="#CBD5E1" font-size="11.5">• L0 项目地图 / L1 符号大纲</text>
+  <text x="56" y="522" fill="#CBD5E1" font-size="11.5">• Rust / TS / SCIP 二跳调用图</text>
+  <text x="56" y="542" fill="#CBD5E1" font-size="11.5">• 函数内控制+数据流逆向切片</text>
+  <text x="56" y="562" fill="#CBD5E1" font-size="11.5">• Git 历史共变 (DTO↔SQL)</text>
+  <text x="56" y="588" fill="#64748B" font-size="11">检索 P50 0.39 ms · 切片 P50 0.87 ms</text>
+
+  <!-- Col 2: olem-edit -->
+  <rect x="294" y="432" width="236" height="176" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
+  <text x="310" y="458" fill="#A78BFA" font-size="14" font-weight="700">olem-edit 事务化编辑</text>
+  <text x="310" y="482" fill="#CBD5E1" font-size="11.5">• 符号级替换与容错块替换</text>
+  <text x="310" y="502" fill="#CBD5E1" font-size="11.5">• 落盘前 Tree-sitter AST 门禁</text>
+  <text x="310" y="522" fill="#CBD5E1" font-size="11.5">• Prepared 事务日志 + fsync</text>
+  <text x="310" y="542" fill="#CBD5E1" font-size="11.5">• 三态冲突回滚与崩溃重启恢复</text>
+  <text x="310" y="562" fill="#CBD5E1" font-size="11.5">• 保留编码/换行/0755 可执行位</text>
+  <text x="310" y="588" fill="#64748B" font-size="11">一次语法与编译通过率 100%</text>
+
+  <!-- Col 3: olem-verify -->
+  <rect x="548" y="432" width="236" height="176" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
+  <text x="564" y="458" fill="#34D399" font-size="14" font-weight="700">olem-verify 隔离验证</text>
+  <text x="564" y="482" fill="#CBD5E1" font-size="11.5">• APFS clonefile CoW 快照隔离</text>
+  <text x="564" y="502" fill="#CBD5E1" font-size="11.5">• macOS Seatbelt / Linux Landlock</text>
+  <text x="564" y="522" fill="#CBD5E1" font-size="11.5">• 受影响测试集选择 + 并发污染检测</text>
+  <text x="564" y="542" fill="#CBD5E1" font-size="11.5">• 失败测试 ≤1.5 KB DAP 栈帧快照</text>
+  <text x="564" y="562" fill="#CBD5E1" font-size="11.5">• Ultra 并行变异测试 (4 变异/3s)</text>
+  <text x="564" y="588" fill="#64748B" font-size="11">有效变异体击杀率 83.3%</text>
+
+  <!-- Col 4: olem-sandbox + sidecar -->
+  <rect x="802" y="432" width="238" height="176" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
+  <text x="818" y="458" fill="#FBBF24" font-size="14" font-weight="700">Sandbox &amp; 可选推理侧车</text>
+  <text x="818" y="482" fill="#CBD5E1" font-size="11.5">• Oxc 转译 TS → QuickJS 独立进程</text>
+  <text x="818" y="502" fill="#CBD5E1" font-size="11.5">• 64MB JS / 128MB 双层托管堆配额</text>
+  <text x="818" y="522" fill="#CBD5E1" font-size="11.5">• 500ms 协作取消 / 650ms 强杀</text>
+  <text x="818" y="542" fill="#CBD5E1" font-size="11.5">• 可选 HTTP/1.1 本地侧车接入:</text>
+  <text x="818" y="562" fill="#94A3B8" font-size="11">  vLLM · SGLang · MLX · MindIE</text>
+  <text x="818" y="588" fill="#64748B" font-size="11">无侧车时自动隐藏 draft/warp_grep</text>
+</svg>

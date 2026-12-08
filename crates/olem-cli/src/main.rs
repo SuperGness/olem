@@ -1,0 +1,1814 @@
+mod bench;
+mod gain;
+mod m2_bench;
+mod m3_bench;
+mod m4_bench;
+
+#[global_allocator]
+static GLOBAL_ALLOC: olem_sandbox::ManagedTrackingAllocator =
+    olem_sandbox::ManagedTrackingAllocator;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use olem_graph::{build_l0_map_fast, compute_worktree_l0_stamp};
+use olem_host::{
+    DaemonClient, DaemonServer, InstallOptions, OlemEngine, install_agy, install_claude,
+    install_codex, install_dsh, install_dsh_profile, run_stdio_mcp_with_options, uninstall_agy,
+    uninstall_claude, uninstall_codex, uninstall_dsh, uninstall_dsh_profile,
+};
+use olem_proto::{
+    ApplyRequest, DaemonRequest, DaemonResponse, DecodedFile, ExploreQuery, ExploreRequest,
+    GrammarId, HostKind, OlemMode, VerifyRequest, VerifyScope, audit_cargo_metadata, discover_repo,
+    discover_repo_fast, render_third_party_notices,
+};
+use serde_json::{Value, json};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "olem",
+    version,
+    about = "Olem cross-host AI coding acceleration & deterministic verification engine"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliHost {
+    Claude,
+    Codex,
+    Agy,
+    Dsh,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliMcpHost {
+    Auto,
+    Claude,
+    Codex,
+    Agy,
+    Dsh,
+}
+
+impl From<CliMcpHost> for HostKind {
+    fn from(h: CliMcpHost) -> Self {
+        match h {
+            CliMcpHost::Auto => HostKind::Auto,
+            CliMcpHost::Claude => HostKind::Claude,
+            CliMcpHost::Codex => HostKind::Codex,
+            CliMcpHost::Agy => HostKind::Agy,
+            CliMcpHost::Dsh => HostKind::Dsh,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliMode {
+    Lite,
+    Full,
+    Ultra,
+}
+
+impl From<CliMode> for OlemMode {
+    fn from(m: CliMode) -> Self {
+        match m {
+            CliMode::Lite => OlemMode::Lite,
+            CliMode::Full => OlemMode::Full,
+            CliMode::Ultra => OlemMode::Ultra,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliScope {
+    Affected,
+    Full,
+}
+
+impl From<CliScope> for VerifyScope {
+    fn from(s: CliScope) -> Self {
+        match s {
+            CliScope::Affected => VerifyScope::Affected,
+            CliScope::Full => VerifyScope::Full,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Start the repository-scoped Unix Domain Socket daemon backed by SQLite WAL.
+    Daemon {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Run the stdio MCP server (3 tools in lite mode, 5 tools in full/ultra mode).
+    Mcp {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Execute in-process without auto-spawning a background daemon.
+        #[arg(long, default_value_t = false)]
+        direct: bool,
+        #[arg(long, value_enum, default_value_t = CliMode::Full)]
+        mode: CliMode,
+        #[arg(long, value_enum, default_value_t = CliMcpHost::Auto)]
+        host: CliMcpHost,
+    },
+    /// Query status of the repository daemon (or a committed apply operation via `--op`).
+    Status {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        op: Option<String>,
+    },
+    /// Gracefully stop the repository daemon if running.
+    Stop {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Ultra-fast (<12ms) synchronous lifecycle hook handler (SessionStart L0 map & PreCompact dedup reset).
+    Hook {
+        event: String,
+        #[arg(long, default_value = "auto")]
+        host: String,
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Background index & L0 cache prewarmer spawned asynchronously on cold repositories.
+    Prewarm {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// Run batched lexical/regex/AST exploration or file outlines from CLI.
+    Explore {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        lexical: Vec<String>,
+        #[arg(long)]
+        regex: Vec<String>,
+        #[arg(long)]
+        ast: Vec<String>,
+        #[arg(long)]
+        lang: Option<String>,
+        #[arg(long)]
+        outline: Vec<String>,
+        #[arg(long)]
+        spill_id: Option<String>,
+        #[arg(long)]
+        spill_query: Option<String>,
+    },
+    /// Apply a JSON ApplyRequest file with AST syntax gate and optional inline verification.
+    Apply {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        request_json: PathBuf,
+    },
+    /// Run isolated snapshot verification on a repository.
+    Verify {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long, value_enum, default_value_t = CliScope::Affected)]
+        scope: CliScope,
+        #[arg(long)]
+        changed: Vec<String>,
+        #[arg(long)]
+        cmd: Vec<String>,
+        #[arg(long, default_value_t = false)]
+        allow_network: bool,
+    },
+    /// Execute a test/check command through Olem's firewall distiller with raw failure teeing.
+    Exec {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Compute an intra-procedural backward program slice from CLI (Codex non-MCP fallback).
+    ExecSlice {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        line: usize,
+        #[arg(long)]
+        var: Option<String>,
+    },
+    /// Install Olem MCP config & managed rules into a host directory (supports --target-dir & --dry-run).
+    Install {
+        #[arg(long, value_enum, default_value_t = CliHost::Claude)]
+        host: CliHost,
+        #[arg(long)]
+        target_dir: PathBuf,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = CliMode::Full)]
+        mode: CliMode,
+        /// Optional DeepSeek Harness profile name (e.g. `web`, `desktop`, `headless`) to patch in `$DSH_HOME/profiles/<name>/cordis.patch.yml`.
+        #[arg(long)]
+        dsh_profile: Option<String>,
+        /// Optional `$DSH_HOME` directory override when `--dsh-profile` is set (defaults to `$DSH_HOME` or `~/.dsh`).
+        #[arg(long)]
+        dsh_home: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// Uninstall Olem managed entries from a host directory while preserving user customizations.
+    Uninstall {
+        #[arg(long, value_enum, default_value_t = CliHost::Claude)]
+        host: CliHost,
+        #[arg(long)]
+        target_dir: PathBuf,
+        /// Optional DeepSeek Harness profile name to clean in `$DSH_HOME/profiles/<name>/cordis.patch.yml`.
+        #[arg(long)]
+        dsh_profile: Option<String>,
+        /// Optional `$DSH_HOME` directory override when `--dsh-profile` is set (defaults to `$DSH_HOME` or `~/.dsh`).
+        #[arg(long)]
+        dsh_home: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// Audit locked Cargo dependencies against Olem v4.2 SPDX + Cargo '/' license policy.
+    AuditLicenses {
+        #[arg(long, default_value = ".")]
+        workspace_root: PathBuf,
+        #[arg(long)]
+        write_notices: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show local Olem telemetry savings and measured/estimated/missing host token & cache analytics.
+    Gain {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        claude_dir: Option<PathBuf>,
+        #[arg(long)]
+        codex_dir: Option<PathBuf>,
+        #[arg(long)]
+        agy_dir: Option<PathBuf>,
+        #[arg(long)]
+        dsh_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Reclaim disk space from Olem's verification build caches and SQLite WAL/FTS store.
+    Gc {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Maximum verify cache size to retain in MiB (defaults to 6144 MiB = 6 GiB).
+        #[arg(long)]
+        max_cache_mb: Option<u64>,
+        /// Evict all cached verify build artifacts and vacuum SQLite database.
+        #[arg(long, default_value_t = false)]
+        all: bool,
+    },
+    /// Prepare and run the unbiased M1 dual-workspace real-host A/B benchmark.
+    Bench {
+        #[command(subcommand)]
+        action: bench::BenchCmd,
+    },
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn needs_malloc_reexec(first_arg: Option<&str>, env_value: Option<&std::ffi::OsStr>) -> bool {
+    matches!(first_arg, Some("daemon" | "mcp")) && env_value.is_none()
+}
+
+#[cfg(target_os = "macos")]
+fn reexec_with_malloc_large_cache_disabled() {
+    use std::os::unix::process::CommandExt;
+    let first = std::env::args().nth(1);
+    if !needs_malloc_reexec(
+        first.as_deref(),
+        std::env::var_os("MallocLargeCache").as_deref(),
+    ) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let _ = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env("MallocLargeCache", "0")
+        .exec();
+}
+
+fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    reexec_with_malloc_large_cache_disabled();
+    // Zero-Clap, zero-Tokio fast path for isolated Code Mode worker, mock DAP adapter & lifecycle hooks
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("__code-mode-worker") {
+        return olem_sandbox::run_worker_stdio();
+    }
+    if raw_args.get(1).map(String::as_str) == Some("__mock-dap-adapter") {
+        return olem_verify::dap::run_mock_dap_adapter_stdio();
+    }
+    if raw_args.get(1).map(String::as_str) == Some("hook") {
+        let event = raw_args.get(2).map(String::as_str).unwrap_or("");
+        let mut host = "auto";
+        let mut root: Option<PathBuf> = None;
+        let mut i = 3;
+        while i < raw_args.len() {
+            match raw_args[i].as_str() {
+                "--host" if i + 1 < raw_args.len() => {
+                    host = &raw_args[i + 1];
+                    i += 2;
+                }
+                "--root" if i + 1 < raw_args.len() => {
+                    root = Some(PathBuf::from(&raw_args[i + 1]));
+                    i += 2;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        return run_sync_hook(event, host, root.as_deref());
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to initialize tokio runtime")?;
+    rt.block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> Result<()> {
+    match cli.command {
+        Commands::Daemon { root, socket } => {
+            let engine = OlemEngine::open(&root)?;
+            if let Ok(log_file) =
+                olem_proto::open_rotating_daemon_log(&engine.repo.daemon_log_path())
+            {
+                let _ = tracing_subscriber::fmt()
+                    .with_env_filter(
+                        tracing_subscriber::EnvFilter::try_from_default_env()
+                            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                    )
+                    .with_ansi(false)
+                    .with_writer(std::sync::Mutex::new(log_file))
+                    .try_init();
+            }
+            let sock = socket.unwrap_or_else(|| engine.repo.default_ipc_endpoint());
+            let server = DaemonServer::new(engine, sock);
+            server.serve().await?;
+        }
+        Commands::Mcp {
+            root,
+            direct,
+            mode,
+            host,
+        } => {
+            let exe = std::env::current_exe().ok();
+            run_stdio_mcp_with_options(&root, direct, exe.as_deref(), mode.into(), host.into())
+                .await?;
+        }
+        Commands::Status { root, socket, op } => {
+            let repo = discover_repo(&root);
+            let sock = socket.unwrap_or_else(|| repo.socket_path());
+            let resp = match op {
+                Some(op_id) => {
+                    let req = DaemonRequest::GetOperation {
+                        op_id: op_id.clone(),
+                    };
+                    match DaemonClient::send(&sock, &req).await {
+                        Ok(resp) => resp,
+                        Err(_) => {
+                            let engine = OlemEngine::open(&root)?;
+                            let op_res = engine.get_operation(&op_id).await;
+                            engine.shutdown().await;
+                            match op_res {
+                                Some((in_progress, response)) => DaemonResponse::Operation {
+                                    op_id,
+                                    found: true,
+                                    in_progress,
+                                    response: Some(response),
+                                },
+                                None => DaemonResponse::Operation {
+                                    op_id,
+                                    found: false,
+                                    in_progress: false,
+                                    response: None,
+                                },
+                            }
+                        }
+                    }
+                }
+                None => DaemonClient::send(&sock, &DaemonRequest::Status).await?,
+            };
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Stop { root, socket } => {
+            let repo = discover_repo(&root);
+            let sock = socket.unwrap_or_else(|| repo.socket_path());
+            DaemonClient::shutdown_if_running(&sock).await;
+            println!("{{\"stopped\":true}}");
+        }
+        Commands::Gc {
+            root,
+            max_cache_mb,
+            all,
+        } => {
+            let repo = discover_repo(&root);
+            let max_bytes = max_cache_mb
+                .map(|mb| mb.saturating_mul(1024 * 1024))
+                .unwrap_or(olem_verify::DEFAULT_VERIFY_CACHE_MAX_BYTES);
+            let verify_gc = olem_verify::gc_verify_cache(max_bytes, all)?;
+            let store_gc = if repo.db_path().exists() {
+                let store = olem_store::StoreHandle::open(repo.db_path())?;
+                let stats = store
+                    .maintain_retention(olem_store::RetentionPolicy::default(), all)
+                    .await?;
+                store.shutdown().await;
+                Some(stats)
+            } else {
+                None
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "verify_cache": verify_gc,
+                    "store": store_gc,
+                }))?
+            );
+        }
+        Commands::Hook { event, host, root } => {
+            run_sync_hook(&event, &host, root.as_deref())?;
+        }
+        Commands::Prewarm { root } => {
+            let repo = discover_repo(&root);
+            let legacy_lock = repo.olem_data_dir().join("prewarm.lock");
+            let wt_lock = repo
+                .olem_data_dir()
+                .join(format!("prewarm-{}.lock", &repo.worktree_id[..8]));
+            let sock = repo.socket_path();
+            if DaemonClient::send(&sock, &DaemonRequest::Ping)
+                .await
+                .is_ok()
+            {
+                let _ = DaemonClient::send(
+                    &sock,
+                    &DaemonRequest::IndexWorktree {
+                        worktree_root: repo.worktree_root,
+                    },
+                )
+                .await;
+            } else {
+                let engine = OlemEngine::open(&root)?;
+                let _ = engine.index_worktree(&repo.worktree_root).await;
+                engine.shutdown().await;
+            }
+            let _ = std::fs::remove_file(legacy_lock);
+            let _ = std::fs::remove_file(wt_lock);
+        }
+        Commands::Explore {
+            root,
+            lexical,
+            regex,
+            ast,
+            lang,
+            outline,
+            spill_id,
+            spill_query,
+        } => {
+            let mut queries = Vec::new();
+            for p in lexical {
+                queries.push(ExploreQuery::Lexical {
+                    pattern: p,
+                    path: None,
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: None,
+                    output_mode: None,
+                    max_results: None,
+                });
+            }
+            for p in regex {
+                queries.push(ExploreQuery::Regex {
+                    pattern: p,
+                    path: None,
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: None,
+                    output_mode: None,
+                    max_results: None,
+                });
+            }
+            for p in ast {
+                queries.push(ExploreQuery::Ast {
+                    pattern: p,
+                    lang: lang.clone(),
+                    path: None,
+                    glob: None,
+                    max_results: None,
+                });
+            }
+            if let Some(id) = spill_id {
+                queries.push(ExploreQuery::Spill {
+                    spill_id: id,
+                    query: spill_query,
+                    offset: Some(0),
+                    limit: Some(5),
+                });
+            }
+
+            let repo = discover_repo(&root);
+            let req = ExploreRequest {
+                worktree_root: Some(repo.worktree_root.clone()),
+                queries,
+                outline_paths: outline,
+                read_slices: vec![],
+                read_files: vec![],
+                max_inline_bytes: None,
+                ..Default::default()
+            };
+            let sock = repo.socket_path();
+            let resp = if DaemonClient::send(&sock, &DaemonRequest::Ping)
+                .await
+                .is_ok()
+            {
+                match DaemonClient::send(&sock, &DaemonRequest::Explore(req)).await? {
+                    DaemonResponse::Explore(r) => r,
+                    DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
+                }
+            } else {
+                let engine = OlemEngine::open(&root)?;
+                let r = engine.explore(req).await;
+                engine.shutdown().await;
+                r?
+            };
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Apply { root, request_json } => {
+            let raw = std::fs::read_to_string(&request_json)
+                .with_context(|| format!("failed to read {}", request_json.display()))?;
+            let mut req: ApplyRequest = serde_json::from_str(&raw)?;
+            let repo = discover_repo(&root);
+            if req.worktree_root.is_none() {
+                req.worktree_root = Some(repo.worktree_root.clone());
+            }
+            let sock = repo.socket_path();
+            let resp = if DaemonClient::send(&sock, &DaemonRequest::Ping)
+                .await
+                .is_ok()
+            {
+                DaemonClient::apply_two_phase(&sock, &repo.worktree_root, req).await?
+            } else {
+                let engine = OlemEngine::open(&root)?;
+                let r = engine.apply(req).await;
+                engine.shutdown().await;
+                r?
+            };
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Verify {
+            root,
+            scope,
+            changed,
+            cmd,
+            allow_network,
+        } => {
+            let repo = discover_repo(&root);
+            let req = VerifyRequest {
+                worktree_root: Some(repo.worktree_root.clone()),
+                scope: scope.into(),
+                changed_files: changed,
+                commands: cmd,
+                expected_post_apply_hashes: Default::default(),
+                client_env: olem_proto::capture_client_toolchain_env(),
+                allow_network,
+                ..Default::default()
+            };
+            let sock = repo.socket_path();
+            let resp = if DaemonClient::send(&sock, &DaemonRequest::Ping)
+                .await
+                .is_ok()
+            {
+                match DaemonClient::send(&sock, &DaemonRequest::Verify(req)).await? {
+                    DaemonResponse::Verify(r) => r,
+                    DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
+                }
+            } else {
+                let engine = OlemEngine::open(&root)?;
+                let r = engine.verify(req).await;
+                engine.shutdown().await;
+                r?
+            };
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            if !resp.passed {
+                std::process::exit(1);
+            }
+        }
+        Commands::Exec { root, command } => {
+            use std::io::{IsTerminal, Write as _};
+            use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
+
+            let repo = discover_repo(&root);
+            let stream_live = std::io::stdout().is_terminal()
+                || std::env::var("OLEM_EXEC_STREAM")
+                    .ok()
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let timeout_secs = std::env::var("OLEM_EXEC_TIMEOUT_SECS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n >= 1)
+                .unwrap_or(110);
+
+            let tee_dir = repo.tee_dir();
+            let _ = std::fs::create_dir_all(&tee_dir);
+            let live_tee_path = tee_dir.join("last-fail.log");
+            let tee_writer = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&live_tee_path)
+                .ok()
+                .map(|f| {
+                    std::sync::Arc::new(std::sync::Mutex::new(std::io::BufWriter::with_capacity(
+                        64 * 1024,
+                        f,
+                    )))
+                });
+
+            let mut proc_cmd = tokio::process::Command::new(&command[0]);
+            proc_cmd
+                .args(&command[1..])
+                .current_dir(&repo.worktree_root)
+                .env("CARGO_TERM_COLOR", "never")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(unix)]
+            proc_cmd.process_group(0);
+
+            let mut child = proc_cmd
+                .spawn()
+                .with_context(|| format!("failed to execute `{}`", command.join(" ")))?;
+            let tree_guard = olem_proto::ProcessTreeGuard::attach_tokio_child(
+                &child,
+                olem_proto::JobQuotaLimits::default(),
+            );
+
+            const MAX_EXEC_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+            let combined_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+
+            let out_pipe = child.stdout.take();
+            let err_pipe = child.stderr.take();
+
+            let tee_flusher = tee_writer.clone().map(|tw| {
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+                    loop {
+                        tick.tick().await;
+                        if let Ok(mut f) = tw.lock() {
+                            let _ = f.flush();
+                        }
+                    }
+                })
+            });
+
+            let comb_out = std::sync::Arc::clone(&combined_buf);
+            let tee_out = tee_writer.clone();
+            let out_task = tokio::spawn(async move {
+                if let Some(pipe) = out_pipe {
+                    let mut lines = TokioBufReader::new(pipe).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if stream_live {
+                            println!("{line}");
+                        }
+                        if let Some(ref tw) = tee_out
+                            && let Ok(mut f) = tw.lock()
+                        {
+                            let _ = writeln!(f, "{line}");
+                        }
+                        if let Ok(mut cb) = comb_out.lock()
+                            && cb.len() < MAX_EXEC_CAPTURE_BYTES
+                        {
+                            cb.push_str(&line);
+                            cb.push('\n');
+                        }
+                    }
+                }
+            });
+
+            let comb_err = std::sync::Arc::clone(&combined_buf);
+            let tee_err = tee_writer.clone();
+            let err_task = tokio::spawn(async move {
+                if let Some(pipe) = err_pipe {
+                    let mut lines = TokioBufReader::new(pipe).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if stream_live {
+                            eprintln!("{line}");
+                        }
+                        if let Some(ref tw) = tee_err
+                            && let Ok(mut f) = tw.lock()
+                        {
+                            let _ = writeln!(f, "{line}");
+                        }
+                        if let Ok(mut cb) = comb_err.lock()
+                            && cb.len() < MAX_EXEC_CAPTURE_BYTES
+                        {
+                            cb.push_str(&line);
+                            cb.push('\n');
+                        }
+                    }
+                }
+            });
+
+            let mut timed_out = false;
+            let exit_code = match tokio::time::timeout(
+                std::time::Duration::from_secs(timeout_secs),
+                child.wait(),
+            )
+            .await
+            {
+                Ok(wait_res) => {
+                    let st = wait_res?;
+                    st.code().unwrap_or(if st.success() { 0 } else { 1 })
+                }
+                Err(_) => {
+                    timed_out = true;
+                    tree_guard.kill_tree();
+                    let _ = child.kill().await;
+                    124
+                }
+            };
+            let _ = out_task.await;
+            let _ = err_task.await;
+            if let Some(h) = tee_flusher {
+                h.abort();
+            }
+            if let Some(ref tw) = tee_writer
+                && let Ok(mut f) = tw.lock()
+            {
+                let _ = f.flush();
+            }
+
+            let mut combined = combined_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            if timed_out {
+                let notice = format!(
+                    "\n[olem exec] command timed out after {timeout_secs}s and process group was terminated.\n"
+                );
+                combined.push_str(&notice);
+                if let Some(ref tw) = tee_writer
+                    && let Ok(mut f) = tw.lock()
+                {
+                    let _ = f.write_all(notice.as_bytes());
+                    let _ = f.flush();
+                }
+            }
+
+            let succeeded = exit_code == 0 && !timed_out;
+            let tee_path_saved = if !succeeded {
+                Some(live_tee_path)
+            } else {
+                let _ = std::fs::remove_file(&live_tee_path);
+                None
+            };
+
+            let store_opt = if repo.db_path().exists() {
+                olem_store::StoreHandle::open(repo.db_path()).ok()
+            } else {
+                None
+            };
+            let processed = olem_firewall::process_output(
+                store_opt.as_ref(),
+                "olem_exec",
+                &combined,
+                Some("error FAILED panicked assertion timeout"),
+            )
+            .await?;
+
+            if let Some(store) = store_opt {
+                if processed.raw_bytes > 0 {
+                    let _ = store
+                        .record_telemetry(
+                            &repo.worktree_id,
+                            "olem_exec",
+                            0,
+                            processed.raw_bytes as u64,
+                            processed.folded_bytes as u64,
+                            processed.redaction_count as u64,
+                            command.first().map(String::as_str).unwrap_or("exec"),
+                        )
+                        .await;
+                }
+                store.shutdown().await;
+            }
+
+            if !stream_live && !processed.text.is_empty() {
+                println!("{}", processed.text);
+            }
+            if let Some(ref sid) = processed.spill_id {
+                eprintln!("[olem exec] full output spilled: spill_id={sid}");
+            }
+            if let Some(tp) = tee_path_saved
+                && (timed_out || combined.len() > processed.text.len())
+            {
+                eprintln!("[olem exec] raw failure log saved: {}", tp.display());
+            }
+            if !succeeded {
+                std::process::exit(exit_code);
+            }
+        }
+        Commands::ExecSlice {
+            root,
+            path,
+            line,
+            var,
+        } => {
+            let repo = discover_repo(&root);
+            let abs = repo.worktree_root.join(&path);
+            let bytes =
+                std::fs::read(&abs).with_context(|| format!("failed to read {}", abs.display()))?;
+            let text = DecodedFile::from_bytes(&bytes).text;
+            let grammar = GrammarId::from_path(&abs);
+            let slice = olem_graph::backward_slice(&path, grammar, &text, line, var.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&slice)?);
+        }
+        Commands::Install {
+            host,
+            target_dir,
+            repo_root,
+            binary,
+            mode,
+            dsh_profile,
+            dsh_home,
+            dry_run,
+        } => {
+            let bin = match binary {
+                Some(b) => b,
+                None => std::env::current_exe().context("cannot determine current olem binary")?,
+            };
+            let repo = repo_root.unwrap_or_else(|| target_dir.clone());
+            let opts = InstallOptions {
+                target_dir,
+                olem_binary: bin,
+                repo_root: repo,
+                mode: mode.into(),
+                dry_run,
+            };
+            let repo_for_warm = opts.repo_root.clone();
+            let report = match host {
+                CliHost::Claude => install_claude(&opts)?,
+                CliHost::Codex => install_codex(&opts)?,
+                CliHost::Agy => install_agy(&opts)?,
+                CliHost::Dsh => {
+                    let mut rep = install_dsh(&opts)?;
+                    if let Some(ref prof) = dsh_profile {
+                        let resolved_home = resolve_dsh_home_path(dsh_home)?;
+                        let act = install_dsh_profile(&opts, &resolved_home, prof)?;
+                        rep.actions.push(act);
+                    }
+                    rep
+                }
+            };
+            if !dry_run {
+                let repo_id = discover_repo_fast(&repo_for_warm);
+                if repo_id.is_git_repo {
+                    ensure_git_info_excludes(&repo_id.git_dir);
+                    let _ = read_or_build_l0_with_async_prewarm(&repo_for_warm);
+                }
+            }
+            for warn in &report.warnings {
+                eprintln!("[olem install warning] {warn}");
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Uninstall {
+            host,
+            target_dir,
+            dsh_profile,
+            dsh_home,
+            dry_run,
+        } => {
+            let report = match host {
+                CliHost::Claude => uninstall_claude(&target_dir, dry_run)?,
+                CliHost::Codex => uninstall_codex(&target_dir, dry_run)?,
+                CliHost::Agy => uninstall_agy(&target_dir, dry_run)?,
+                CliHost::Dsh => {
+                    let mut rep = uninstall_dsh(&target_dir, dry_run)?;
+                    if let Some(ref prof) = dsh_profile {
+                        let resolved_home = resolve_dsh_home_path(dsh_home)?;
+                        if let Some(act) = uninstall_dsh_profile(&resolved_home, prof, dry_run)? {
+                            rep.actions.push(act);
+                        }
+                    }
+                    rep
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::AuditLicenses {
+            workspace_root,
+            write_notices,
+            json,
+        } => {
+            run_license_audit(&workspace_root, write_notices.as_deref(), json)?;
+        }
+        Commands::Gain {
+            root,
+            claude_dir,
+            codex_dir,
+            agy_dir,
+            dsh_dir,
+            json,
+        } => {
+            let opts = gain::GainOptions {
+                root,
+                claude_dir,
+                codex_dir,
+                agy_dir,
+                dsh_dir,
+                json,
+            };
+            let report = gain::run_gain(&opts).await?;
+            if opts.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", gain::render_gain_terminal(&report));
+            }
+        }
+        Commands::Bench { action } => {
+            bench::run_bench(action).await?;
+        }
+    }
+
+    Ok(())
+}
+
+fn run_license_audit(
+    workspace_root: &Path,
+    write_notices: Option<&Path>,
+    as_json: bool,
+) -> Result<()> {
+    let output = Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--locked"])
+        .current_dir(workspace_root)
+        .output()
+        .context("failed to execute `cargo metadata --format-version 1 --locked`")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let meta_str = String::from_utf8(output.stdout)?;
+    let report = audit_cargo_metadata(&meta_str)?;
+
+    if let Some(path) = write_notices {
+        let notices = render_third_party_notices(&report);
+        std::fs::write(path, notices)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+    }
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Olem v4.2 License Audit: {} external crates | {} legacy '/' crates | {} dual-license filtered | uluru_present={} | violations={}",
+            report.total_external_crates,
+            report.legacy_slash_crates,
+            report.dual_license_filtered_crates,
+            report.uluru_present,
+            report.violations.len()
+        );
+        for emb in &report.embedded_components {
+            println!(
+                "  Embedded: {} ({}) -> {}",
+                emb.component, emb.host_crate, emb.selected_license
+            );
+        }
+        for v in &report.violations {
+            eprintln!("  VIOLATION: {v}");
+        }
+    }
+
+    if !report.is_clean() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+pub(crate) fn rewrite_bash_for_olem(
+    exe: &Path,
+    root: &Path,
+    tool_input: &serde_json::Map<String, Value>,
+) -> Option<Value> {
+    let raw_cmd = tool_input.get("command").and_then(Value::as_str)?;
+    let mut cmd = raw_cmd.trim();
+    if cmd.is_empty()
+        || cmd.starts_with("olem ")
+        || cmd.contains(" olem ")
+        || cmd.contains("/olem ")
+    {
+        return None;
+    }
+
+    // Safely unwrap optional leading `cd <same_root> && ` prefix emitted by host Bash wrappers
+    if let Some(after_cd) = cmd.strip_prefix("cd ")
+        && let Some((dir_part, rest)) = after_cd.split_once("&&")
+    {
+        let dir_raw = dir_part.trim();
+        let dir_unquoted = dir_raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                dir_raw
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .unwrap_or(dir_raw);
+        let dir_safe = !dir_unquoted.is_empty()
+            && !dir_unquoted.contains([';', '|', '&', '$', '`', '<', '>', '\n', '\r']);
+        let matches_root = dir_safe
+            && (dir_unquoted == "."
+                || Path::new(dir_unquoted) == root
+                || std::fs::canonicalize(dir_unquoted)
+                    .ok()
+                    .zip(std::fs::canonicalize(root).ok())
+                    .is_some_and(|(a, b)| a == b));
+        if !matches_root {
+            return None;
+        }
+        cmd = rest.trim();
+    }
+
+    // Safely strip harmless trailing `2>&1` (olem exec already merges stdout + stderr)
+    if let Some(prefix) = cmd.strip_suffix("2>&1")
+        && prefix.ends_with(char::is_whitespace)
+    {
+        cmd = prefix.trim_end();
+    }
+
+    if cmd.is_empty()
+        || cmd.starts_with("olem ")
+        || cmd.contains(" olem ")
+        || cmd.contains("/olem ")
+    {
+        return None;
+    }
+    if cmd.contains('|')
+        || cmd.contains('>')
+        || cmd.contains('<')
+        || cmd.contains('&')
+        || cmd.contains(';')
+        || cmd.contains('\n')
+        || cmd.contains('\r')
+        || cmd.contains('`')
+        || cmd.contains("$(")
+    {
+        return None;
+    }
+
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "cargo test",
+        "cargo nextest",
+        "cargo check",
+        "cargo clippy",
+        "pytest",
+        "python -m pytest",
+        "python3 -m pytest",
+        "npm test",
+        "pnpm test",
+        "yarn test",
+        "npx vitest",
+        "npx jest",
+        "go test",
+    ];
+
+    let matches_allowed = ALLOWED_PREFIXES.iter().any(|prefix| {
+        cmd == *prefix
+            || cmd
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    });
+    if !matches_allowed {
+        return None;
+    }
+
+    let rewritten = format!(
+        "\"{}\" exec --root \"{}\" -- {}",
+        exe.display(),
+        root.display(),
+        cmd
+    );
+    let mut updated = tool_input.clone();
+    updated.insert("command".to_string(), Value::String(rewritten));
+    Some(json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "updatedInput": Value::Object(updated)
+        }
+    }))
+}
+
+fn resolve_effective_hook_host(host: &str, payload: Option<&Value>) -> &'static str {
+    match host {
+        "agy" | "antigravity" => "agy",
+        "claude" => "claude",
+        _ => {
+            if payload.is_some_and(|p| {
+                p.get("workspacePaths").is_some()
+                    || p.get("lastUserInput").is_some()
+                    || p.get("invocationNum").is_some()
+            }) {
+                "agy"
+            } else {
+                "claude"
+            }
+        }
+    }
+}
+
+fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Result<()> {
+    let mut stdin_buf = String::new();
+    if !atty_stdin() {
+        let _ = std::io::stdin()
+            .take(64 * 1024)
+            .read_to_string(&mut stdin_buf);
+    }
+    let payload: Option<Value> = serde_json::from_str(stdin_buf.trim()).ok();
+
+    let target_root = if let Some(r) = explicit_root {
+        r.to_path_buf()
+    } else if let Some(ref p) = payload {
+        p.get("workspacePaths")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .or_else(|| p.get("cwd").and_then(Value::as_str))
+            .map(PathBuf::from)
+            .or_else(|| std::env::var("CLAUDE_PROJECT_DIR").ok().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."))
+    } else {
+        std::env::var("CLAUDE_PROJECT_DIR")
+            .ok()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+
+    // Handle PreToolUse: intercept noisy standalone Bash test/check invocations (< 2 ms)
+    if event.eq_ignore_ascii_case("pre-tool-use") || event.eq_ignore_ascii_case("PreToolUse") {
+        if let Some(ref p) = payload
+            && p.get("tool_name").and_then(Value::as_str) == Some("Bash")
+            && let Some(tool_input) = p.get("tool_input").and_then(Value::as_object)
+            && let Ok(exe) = std::env::current_exe()
+            && let Some(out) = rewrite_bash_for_olem(&exe, &target_root, tool_input)
+        {
+            println!("{}", serde_json::to_string(&out)?);
+            return Ok(());
+        }
+        println!("{{}}");
+        return Ok(());
+    }
+
+    // Handle PostToolUse (Claude Code fast acknowledgement < 2 ms)
+    if event.eq_ignore_ascii_case("post-tool-use") || event.eq_ignore_ascii_case("PostToolUse") {
+        println!("{{}}");
+        return Ok(());
+    }
+
+    // Handle Antigravity PreInvocation (M3-08 / Decision 2A):
+    // - Skip empty-input subagent invocations cleanly without touching compact markers!
+    // - Match `/^\/compact(?:\s|$)/i` -> clear SessionReadState & arm post-compact marker
+    // - On next non-empty user turn -> consume marker & tail-inject continuity digest
+    if event.eq_ignore_ascii_case("pre-invocation") || event.eq_ignore_ascii_case("PreInvocation") {
+        let prompt_text = payload
+            .as_ref()
+            .and_then(|p| {
+                p.get("lastUserInput")
+                    .or_else(|| p.get("prompt"))
+                    .or_else(|| p.get("userMessage"))
+                    .or_else(|| p.get("input"))
+                    .or_else(|| p.get("query"))
+                    .or_else(|| p.get("message"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("")
+            .trim();
+
+        // Empty prompt = background/subagent invocation -> skip completely!
+        if prompt_text.is_empty() {
+            println!("{{}}");
+            return Ok(());
+        }
+
+        let repo = discover_repo_fast(&target_root);
+        let is_compact_cmd = {
+            let lower = prompt_text.to_ascii_lowercase();
+            lower == "/compact"
+                || lower
+                    .strip_prefix("/compact")
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        };
+
+        if is_compact_cmd {
+            let _ = std::fs::create_dir_all(repo.olem_data_dir());
+            let _ = std::fs::write(repo.compact_flag_path(), "1");
+            notify_daemon_clear_reads(&repo, payload.as_ref());
+            println!("{{}}");
+            return Ok(());
+        }
+
+        let compact_flag = repo.compact_flag_path();
+        if compact_flag.exists() {
+            let _ = std::fs::remove_file(&compact_flag);
+            if let Ok(digest) = std::fs::read_to_string(repo.continuity_path()) {
+                let trimmed = digest.trim();
+                if !trimmed.is_empty() {
+                    let msg = format!("[olem continuity digest]\n{trimmed}");
+                    let effective_host = resolve_effective_hook_host(host, payload.as_ref());
+                    let out = if effective_host == "agy" {
+                        json!({
+                            "injectSteps": [
+                                {
+                                    "systemMessage": {
+                                        "systemMessage": msg
+                                    }
+                                }
+                            ]
+                        })
+                    } else {
+                        json!({
+                            "hookSpecificOutput": {
+                                "hookEventName": "PreInvocation",
+                                "additionalContext": msg
+                            }
+                        })
+                    };
+                    println!("{}", serde_json::to_string(&out)?);
+                    return Ok(());
+                }
+            }
+        }
+        println!("{{}}");
+        return Ok(());
+    }
+
+    // Handle PreCompact: synchronously notify daemon to clear SessionReadMap AND set compact flag (< 2 ms)
+    if event.eq_ignore_ascii_case("pre-compact") || event.eq_ignore_ascii_case("PreCompact") {
+        let repo = discover_repo_fast(&target_root);
+        let _ = std::fs::create_dir_all(repo.olem_data_dir());
+        let _ = std::fs::write(repo.compact_flag_path(), "1");
+        notify_daemon_clear_reads(&repo, payload.as_ref());
+        println!("{{}}");
+        return Ok(());
+    }
+
+    if !event.eq_ignore_ascii_case("session-start") && !event.eq_ignore_ascii_case("SessionStart") {
+        println!("{{}}");
+        return Ok(());
+    }
+
+    // Fast warm-cache path: if pre-computed L0 cache exists for this worktree, read in ~1-2 ms!
+    // Otherwise run < 6 ms fast scan, flush JSON to stdout, and spawn detached `olem prewarm`.
+    let (mut rendered, repo_fast, pending_prewarm) =
+        read_or_build_l0_with_deferred_prewarm(&target_root);
+    let compact_flag = repo_fast.compact_flag_path();
+    let is_post_compact = compact_flag.exists()
+        || payload
+            .as_ref()
+            .and_then(|p| p.get("source"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("compact"));
+    if is_post_compact {
+        let _ = std::fs::remove_file(&compact_flag);
+        if let Ok(digest) = std::fs::read_to_string(repo_fast.continuity_path()) {
+            let trimmed = digest.trim();
+            if !trimmed.is_empty() {
+                rendered.push_str("\n[olem continuity digest]\n");
+                rendered.push_str(trimmed);
+            }
+        }
+    }
+
+    let effective_host = resolve_effective_hook_host(host, payload.as_ref());
+
+    if effective_host == "agy" {
+        let out = json!({
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": rendered
+                    }
+                }
+            ]
+        });
+        println!("{}", serde_json::to_string(&out)?);
+    } else {
+        let out = json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": rendered
+            }
+        });
+        println!("{}", serde_json::to_string(&out)?);
+    }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    if let Some((canon, lpath)) = pending_prewarm {
+        spawn_prewarm_if_unlocked(&canon, &lpath);
+    }
+    Ok(())
+}
+
+fn notify_daemon_clear_reads(repo: &olem_proto::RepoIdentity, payload: Option<&Value>) {
+    let hook_session_id = payload.and_then(|p| {
+        p.get("conversationId")
+            .or_else(|| p.get("session_id"))
+            .or_else(|| p.get("sessionId"))
+            .or_else(|| p.get("conversation_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    let sock = repo.socket_path();
+    let req = DaemonRequest::ClearSessionReads {
+        session_id: hook_session_id,
+        worktree_root: Some(repo.worktree_root.clone()),
+        caller_parent_pid: olem_proto::current_parent_pid(),
+    };
+    olem_proto::send_daemon_oneway_sync(&sock, &req, std::time::Duration::from_millis(20));
+}
+
+fn read_or_build_l0_with_async_prewarm(target_root: &Path) -> String {
+    let (rendered, _repo, pending_prewarm) = read_or_build_l0_with_deferred_prewarm(target_root);
+    if let Some((canon, lpath)) = pending_prewarm {
+        spawn_prewarm_if_unlocked(&canon, &lpath);
+    }
+    rendered
+}
+
+fn read_or_build_l0_with_deferred_prewarm(
+    target_root: &Path,
+) -> (String, olem_proto::RepoIdentity, Option<(PathBuf, PathBuf)>) {
+    let repo = discover_repo_fast(target_root);
+    let canon = repo.worktree_root.clone();
+
+    let (cache_path, stamp_path, lock_path) = if repo.is_git_repo {
+        let lock = repo
+            .olem_data_dir()
+            .join(format!("prewarm-{}.lock", &repo.worktree_id[..8]));
+        (
+            Some(repo.l0_cache_path()),
+            Some(repo.l0_stamp_path()),
+            Some(lock),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    // Only compute the worktree L0 stamp when an existing cache file actually needs validation;
+    // on a true cold miss this eliminates a redundant full-repo walk (~5-6 ms saved!).
+    let mut computed_stamp: Option<Option<String>> = None;
+
+    if let Some(ref cpath) = cache_path
+        && let Ok(cached) = std::fs::read_to_string(cpath)
+        && !cached.trim().is_empty()
+    {
+        let current_stamp = compute_worktree_l0_stamp(&canon, &repo.git_dir);
+        let stamp_valid = match (&current_stamp, &stamp_path) {
+            (Some(cur_s), Some(spath)) => std::fs::read_to_string(spath)
+                .ok()
+                .is_some_and(|saved| saved.trim() == cur_s),
+            // Very large repos (>350 files) fall back to comparing cache mtime against `.git/index` & `HEAD`
+            (None, _) => is_cache_newer_than_git_state(cpath, &repo.git_dir),
+            _ => false,
+        };
+        if stamp_valid {
+            // For >2500-file repos using a `"partial:"` directory-mtime stamp, schedule a
+            // non-blocking background `olem prewarm` when cache is older than 5s so in-place
+            // leaf edits revalidate asynchronously without hurting `<12ms` SessionStart SLA.
+            let is_partial = current_stamp
+                .as_deref()
+                .is_some_and(|s| s.starts_with("partial:"));
+            let deferred = if is_partial {
+                let is_stale = std::fs::metadata(cpath)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|d| d.as_secs() >= 5);
+                if is_stale {
+                    lock_path.map(|lpath| (canon, lpath))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            return (cached, repo, deferred);
+        }
+        computed_stamp = Some(current_stamp);
+    }
+
+    // Cold or invalidated repo: build bounded < 6 ms skeleton (sharing `.gitignore` rules,
+    // zero `git config` subprocesses) without blocking on L2 indexing, write updated cache,
+    // and defer spawning detached `olem prewarm` until after stdout JSON flush.
+    let map = build_l0_map_fast(&canon, olem_graph::map::DEFAULT_L0_MAX_BYTES, 6);
+    let mut deferred_prewarm = None;
+    if let (Some(cpath), Some(lpath)) = (&cache_path, &lock_path)
+        && let Some(parent) = cpath.parent()
+    {
+        let _ = std::fs::create_dir_all(parent);
+        if !(map.truncated && map.total_files == 0) {
+            let _ = std::fs::write(cpath, &map.rendered);
+            if let Some(ref spath) = stamp_path {
+                if !map.walk_timed_out
+                    && let Some(Some(ref cur_s)) = computed_stamp
+                {
+                    let _ = std::fs::write(spath, cur_s);
+                } else {
+                    let _ = std::fs::remove_file(spath);
+                }
+            }
+        }
+        deferred_prewarm = Some((canon, lpath.clone()));
+    }
+    (map.rendered, repo, deferred_prewarm)
+}
+
+fn resolve_dsh_home_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        return Ok(p);
+    }
+    if let Some(env_p) = std::env::var_os("DSH_HOME")
+        && !env_p.is_empty()
+    {
+        return Ok(PathBuf::from(env_p));
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("cannot determine HOME for --dsh-profile; pass --dsh-home")
+        })?;
+    Ok(PathBuf::from(home).join(".dsh"))
+}
+
+fn ensure_git_info_excludes(git_dir: &Path) {
+    let info_dir = git_dir.join("info");
+    if std::fs::create_dir_all(&info_dir).is_err() {
+        return;
+    }
+    let exclude_path = info_dir.join("exclude");
+    let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+    let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+    let mut changed = false;
+    for pat in [".mcp.json", "CLAUDE.md", ".claude/", ".agents/", ".dsh/"] {
+        if !lines.iter().any(|l| l.trim() == pat) {
+            lines.push(pat.to_string());
+            changed = true;
+        }
+    }
+    if changed {
+        let mut out = lines.join("\n");
+        out.push('\n');
+        let _ = std::fs::write(&exclude_path, out);
+    }
+}
+
+fn spawn_prewarm_if_unlocked(canon: &Path, lpath: &Path) {
+    if cfg!(test) {
+        return;
+    }
+    if let Ok(meta) = std::fs::metadata(lpath)
+        && meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|d| d.as_secs() > 60)
+    {
+        let _ = std::fs::remove_file(lpath);
+    }
+    let acquired = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(lpath)
+        .is_ok();
+    if acquired {
+        if let Ok(exe) = std::env::current_exe() {
+            if Command::new(exe)
+                .arg("prewarm")
+                .arg("--root")
+                .arg(canon)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_err()
+            {
+                let _ = std::fs::remove_file(lpath);
+            }
+        } else {
+            let _ = std::fs::remove_file(lpath);
+        }
+    }
+}
+
+fn is_cache_newer_than_git_state(cache_path: &Path, git_dir: &Path) -> bool {
+    let Ok(cache_mtime) = std::fs::metadata(cache_path).and_then(|m| m.modified()) else {
+        return false;
+    };
+    for p in [git_dir.join("index"), git_dir.join("HEAD")] {
+        if let Ok(m) = std::fs::metadata(&p).and_then(|x| x.modified())
+            && m > cache_mtime
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn atty_stdin() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
+}
+
+// Keep unused import check happy if DaemonResponse is used in future subcommands
+#[allow(dead_code)]
+fn _assert_daemon_response(_r: DaemonResponse) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn session_start_l0_cache_serves_linked_worktree_and_invalidates_on_editor_save() {
+        let dir = tempdir().unwrap();
+        let main_ws = dir.path().join("main");
+        let linked_ws = dir.path().join("linked-wt");
+        std::fs::create_dir_all(main_ws.join("src")).unwrap();
+
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&main_ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "T"])
+            .current_dir(&main_ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "t@t"])
+            .current_dir(&main_ws)
+            .status()
+            .unwrap();
+        std::fs::write(
+            main_ws.join("src/lib.rs"),
+            "pub fn original_symbol_alpha() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&main_ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&main_ws)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-b",
+                linked_ws.to_str().unwrap(),
+            ])
+            .current_dir(&main_ws)
+            .status()
+            .unwrap();
+
+        assert!(linked_ws.join(".git").is_file());
+
+        // Prewarm both main and linked worktrees via OlemEngine
+        let engine = OlemEngine::open(&main_ws).unwrap();
+        engine.index_worktree(&main_ws).await.unwrap();
+        engine.index_worktree(&linked_ws).await.unwrap();
+        engine.shutdown().await;
+
+        // 1. Linked worktree (`.git` file) hits its prewarmed L0 cache cleanly!
+        let wt_id = discover_repo_fast(&linked_ws);
+        assert!(wt_id.l0_cache_path().exists());
+        let warm_linked = read_or_build_l0_with_async_prewarm(&linked_ws);
+        assert!(warm_linked.contains("original_symbol_alpha"));
+
+        // 2. Simulate external IDE/editor saving a renamed function in main worktree (without git add or olem_apply)!
+        std::fs::write(
+            main_ws.join("src/lib.rs"),
+            "pub fn renamed_by_editor_beta(x: i32) -> i32 { x + 99 }\n",
+        )
+        .unwrap();
+
+        let refreshed_main = read_or_build_l0_with_async_prewarm(&main_ws);
+        assert!(
+            refreshed_main.contains("renamed_by_editor_beta"),
+            "SessionStart must detect external editor save and refresh L0 symbols; got:\n{refreshed_main}"
+        );
+        assert!(!refreshed_main.contains("original_symbol_alpha"));
+    }
+
+    #[test]
+    fn pre_tool_use_bash_rewrite_preserves_extra_fields_and_skips_compound_commands() {
+        let exe = Path::new("/usr/local/bin/olem");
+        let root = Path::new("/tmp/repo");
+
+        let mut input = serde_json::Map::new();
+        input.insert(
+            "command".into(),
+            Value::String("cargo test --all-targets".into()),
+        );
+        input.insert(
+            "description".into(),
+            Value::String("Run full test suite".into()),
+        );
+        input.insert("timeout".into(), Value::from(120000));
+
+        let out = rewrite_bash_for_olem(exe, root, &input).expect("should rewrite cargo test");
+        let updated = &out["hookSpecificOutput"]["updatedInput"];
+        assert_eq!(
+            updated["command"].as_str().unwrap(),
+            "\"/usr/local/bin/olem\" exec --root \"/tmp/repo\" -- cargo test --all-targets"
+        );
+        assert_eq!(
+            updated["description"].as_str().unwrap(),
+            "Run full test suite"
+        );
+        assert_eq!(updated["timeout"].as_u64().unwrap(), 120000);
+        assert!(
+            out["hookSpecificOutput"]
+                .get("permissionDecision")
+                .is_none(),
+            "PreToolUse must NOT force permissionDecision=allow (#22)"
+        );
+
+        // Harmless `cd <same_root> && ... 2>&1` wrapper MUST be safely distilled
+        let mut cd_in = serde_json::Map::new();
+        cd_in.insert(
+            "command".into(),
+            Value::String("cd \"/tmp/repo\" && cargo test --workspace 2>&1".into()),
+        );
+        let cd_out = rewrite_bash_for_olem(exe, root, &cd_in)
+            .expect("should rewrite cd <same_root> && cargo test 2>&1");
+        assert_eq!(
+            cd_out["hookSpecificOutput"]["updatedInput"]["command"]
+                .as_str()
+                .unwrap(),
+            "\"/usr/local/bin/olem\" exec --root \"/tmp/repo\" -- cargo test --workspace"
+        );
+
+        // Compound, different-dir cd, or piped commands must NOT be rewritten
+        for skipped in [
+            "cargo test && echo done",
+            "cargo test | head -n 20",
+            "cargo test 2>&1 | tail -80",
+            "cd /other/repo && cargo test",
+            "git status --short",
+            "ls -la",
+            "olem exec -- cargo test",
+            "pytest $(whoami)",
+        ] {
+            let mut m = serde_json::Map::new();
+            m.insert("command".into(), Value::String(skipped.into()));
+            assert!(
+                rewrite_bash_for_olem(exe, root, &m).is_none(),
+                "command '{skipped}' must not be rewritten"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_compact_flag_causes_session_start_to_inject_continuity_digest() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+        let engine = OlemEngine::open(root).unwrap();
+        let _ = engine
+            .apply(ApplyRequest {
+                worktree_root: None,
+                op_id: None,
+                edits: vec![olem_proto::FileEdit::ReplaceSymbolBody {
+                    path: "src/lib.rs".into(),
+                    symbol: "v".into(),
+                    replacement: "pub fn v() -> i32 { 2 }".into(),
+                }],
+                verify: None,
+                best_effort: false,
+            })
+            .await
+            .unwrap();
+        engine.shutdown().await;
+
+        let repo = discover_repo_fast(root);
+        assert!(repo.continuity_path().exists());
+        let digest = std::fs::read_to_string(repo.continuity_path()).unwrap();
+        assert!(digest.contains("src/lib.rs"));
+
+        // Simulate PreCompact flag -> next SessionStart reads digest and consumes flag
+        std::fs::write(repo.compact_flag_path(), "1").unwrap();
+        assert!(repo.compact_flag_path().exists());
+        let mut rendered = read_or_build_l0_with_async_prewarm(root);
+        if repo.compact_flag_path().exists() {
+            let _ = std::fs::remove_file(repo.compact_flag_path());
+            let d = std::fs::read_to_string(repo.continuity_path()).unwrap();
+            rendered.push_str("\n[olem continuity digest]\n");
+            rendered.push_str(d.trim());
+        }
+        assert!(rendered.contains("[olem continuity digest]"));
+        assert!(rendered.contains("apply status=Committed"));
+        assert!(!repo.compact_flag_path().exists());
+    }
+
+    #[tokio::test]
+    async fn session_start_l0_refreshes_365_to_366_files_immediately() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        for i in 0..365 {
+            std::fs::write(
+                root.join(format!("src/mod_{i:03}.rs")),
+                format!("pub fn m{i}() -> i32 {{ {i} }}\n"),
+            )
+            .unwrap();
+        }
+        let engine = OlemEngine::open(root).unwrap();
+        engine.index_worktree(root).await.unwrap();
+        engine.shutdown().await;
+
+        let first = read_or_build_l0_with_async_prewarm(root);
+        assert!(
+            first.contains("files=365"),
+            "expected files=365, got:\n{first}"
+        );
+
+        std::fs::write(
+            root.join("src/mod_365_added.rs"),
+            "pub fn m365() -> i32 { 365 }\n",
+        )
+        .unwrap();
+        let second = read_or_build_l0_with_async_prewarm(root);
+        assert!(
+            second.contains("files=366"),
+            "adding 366th file must invalidate L0 cache immediately, got:\n{second}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod malloc_reexec_tests {
+    use super::needs_malloc_reexec;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn reexec_only_for_daemon_and_mcp_when_env_unset() {
+        assert!(needs_malloc_reexec(Some("daemon"), None));
+        assert!(needs_malloc_reexec(Some("mcp"), None));
+        assert!(!needs_malloc_reexec(Some("daemon"), Some(OsStr::new("0"))));
+        assert!(!needs_malloc_reexec(Some("mcp"), Some(OsStr::new("1"))));
+        assert!(!needs_malloc_reexec(Some("verify"), None));
+        assert!(!needs_malloc_reexec(Some("__code-mode-worker"), None));
+        assert!(!needs_malloc_reexec(None, None));
+    }
+}

@@ -1,0 +1,1792 @@
+use anyhow::Result;
+use olem_proto::discover_repo;
+use olem_store::{LogWatermark, StoreHandle, TelemetryEvent};
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+const CHECKPOINT_CONTEXT_OVERHEAD_TOKENS: u64 = 12_800;
+const CACHE_DROP_MIN_PREV_TOKENS: u64 = 4_096;
+const IDLE_TTL_SECS: i64 = 300;
+const BYTES_PER_TOKEN_ESTIMATE: u64 = 4;
+const DEFAULT_INPUT_USD_PER_MTOK: f64 = 3.0;
+const DEFAULT_CACHE_READ_USD_PER_MTOK: f64 = 0.30;
+const DEFAULT_CACHE_WRITE_USD_PER_MTOK: f64 = 3.75;
+const DEFAULT_OUTPUT_USD_PER_MTOK: f64 = 15.0;
+
+#[derive(Debug, Clone)]
+pub struct GainOptions {
+    pub root: PathBuf,
+    pub claude_dir: Option<PathBuf>,
+    pub codex_dir: Option<PathBuf>,
+    pub agy_dir: Option<PathBuf>,
+    pub dsh_dir: Option<PathBuf>,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricProvenance {
+    Measured,
+    Estimated,
+    Missing,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ToolTelemetryTotals {
+    pub events: usize,
+    pub saved_read_bytes: u64,
+    pub raw_bytes: u64,
+    pub folded_bytes: u64,
+    pub saved_log_bytes: u64,
+    pub redaction_count: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalOlemGain {
+    pub db_path: Option<String>,
+    pub event_count: usize,
+    pub duplicate_read_saved_bytes: u64,
+    pub raw_log_bytes: u64,
+    pub folded_log_bytes: u64,
+    pub log_saved_bytes: u64,
+    pub total_saved_bytes: u64,
+    pub redaction_count: u64,
+    pub by_tool: BTreeMap<String, ToolTelemetryTotals>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EstimatedLocalSavings {
+    pub provenance: MetricProvenance,
+    pub bytes_per_token: u64,
+    pub saved_tokens_duplicate_reads: u64,
+    pub saved_tokens_log_folding: u64,
+    pub total_saved_tokens: u64,
+    pub estimated_cost_saved_usd: f64,
+    pub formula: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeasuredHostUsage {
+    pub host: String,
+    pub provenance: MetricProvenance,
+    pub files_scanned: usize,
+    pub entries_measured: usize,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_hit_ratio: f64,
+    pub estimated_spend_usd: f64,
+    pub estimated_cache_savings_usd: f64,
+    pub cost_formula: String,
+    pub sample_source_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissingUsageReport {
+    pub host: String,
+    pub provenance: MetricProvenance,
+    pub files_without_usage: usize,
+    pub entries_missing_cache_fields: usize,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheDropCause {
+    ModelSwitch,
+    IdleTtl,
+    PrefixBreak,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheDropEvent {
+    pub conversation_id: String,
+    pub step_index: u64,
+    pub cause: CacheDropCause,
+    pub prev_cache_tokens: u64,
+    pub curr_cache_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curr_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_secs: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CacheDropSummary {
+    pub model_switch: usize,
+    pub idle_ttl: usize,
+    pub prefix_break: usize,
+    pub events: Vec<CacheDropEvent>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgyLayer2Enrichment {
+    pub conversations_enriched: usize,
+    pub fallback_to_layer1_only: usize,
+    pub ttft_samples: usize,
+    pub avg_ttft_ms: Option<f64>,
+    pub p95_ttft_ms: Option<u64>,
+    pub total_thinking_tokens: u64,
+    pub total_visible_output_tokens: u64,
+    pub upstream_models: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgyDualLayerReport {
+    pub transcripts_scanned: usize,
+    pub incremental_watermark_hits: usize,
+    pub incremental_bytes_read: u64,
+    pub active_steps_kept: usize,
+    pub rewound_steps_pruned: usize,
+    pub checkpoint_events: usize,
+    pub checkpoint_spike_tokens_excluded: u64,
+    pub post_checkpoint_effective_context_tokens: Vec<u64>,
+    pub cache_drops: CacheDropSummary,
+    pub layer2_enrichment: AgyLayer2Enrichment,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GainReport {
+    pub worktree_root: String,
+    pub local_olem: LocalOlemGain,
+    pub estimated: EstimatedLocalSavings,
+    pub measured: Vec<MeasuredHostUsage>,
+    pub missing: Vec<MissingUsageReport>,
+    pub antigravity_dual_layer: AgyDualLayerReport,
+}
+
+pub async fn run_gain(opts: &GainOptions) -> Result<GainReport> {
+    let canon_root = fs::canonicalize(&opts.root).unwrap_or_else(|_| opts.root.clone());
+    let repo = discover_repo(&canon_root);
+    let db_path = repo.db_path();
+
+    let store = if db_path.exists() {
+        StoreHandle::open(&db_path).ok()
+    } else {
+        None
+    };
+
+    let report = compute_gain_report(&canon_root, opts, store.as_ref()).await?;
+    if let Some(s) = store {
+        s.shutdown().await;
+    }
+    Ok(report)
+}
+
+pub async fn compute_gain_report(
+    canon_root: &Path,
+    opts: &GainOptions,
+    store: Option<&StoreHandle>,
+) -> Result<GainReport> {
+    // 1. Local Olem telemetry (100% traceable to `telemetry_events` rows in SQLite)
+    let local_olem = if let Some(s) = store {
+        let events = s
+            .load_telemetry_events(None, 50_000)
+            .await
+            .unwrap_or_default();
+        aggregate_local_telemetry(Some(s.db_path().to_string_lossy().to_string()), &events)
+    } else {
+        LocalOlemGain::default()
+    };
+
+    // 2. Estimated local byte->token savings (explicitly labeled `Estimated`, never mixed into `Measured`)
+    let saved_tokens_dedup = local_olem
+        .duplicate_read_saved_bytes
+        .div_ceil(BYTES_PER_TOKEN_ESTIMATE);
+    let saved_tokens_fold = local_olem
+        .log_saved_bytes
+        .div_ceil(BYTES_PER_TOKEN_ESTIMATE);
+    let total_saved_tokens = saved_tokens_dedup + saved_tokens_fold;
+    let estimated_cost_saved_usd =
+        round_usd(total_saved_tokens as f64 * DEFAULT_INPUT_USD_PER_MTOK / 1_000_000.0);
+
+    let estimated = EstimatedLocalSavings {
+        provenance: MetricProvenance::Estimated,
+        bytes_per_token: BYTES_PER_TOKEN_ESTIMATE,
+        saved_tokens_duplicate_reads: saved_tokens_dedup,
+        saved_tokens_log_folding: saved_tokens_fold,
+        total_saved_tokens,
+        estimated_cost_saved_usd,
+        formula: format!(
+            "ceil(saved_bytes / {BYTES_PER_TOKEN_ESTIMATE}) * ${DEFAULT_INPUT_USD_PER_MTOK:.2}/1M input tokens"
+        ),
+    };
+
+    // 3. Resolve host log directories (explicit flags override default home paths)
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let claude_dir = opts.claude_dir.clone().or_else(|| {
+        home.as_ref()
+            .map(|h| h.join(".claude/projects"))
+            .filter(|p| p.exists())
+    });
+    let codex_dir = opts.codex_dir.clone().or_else(|| {
+        home.as_ref()
+            .map(|h| h.join(".codex/sessions"))
+            .filter(|p| p.exists())
+            .or_else(|| {
+                home.as_ref()
+                    .map(|h| h.join(".codex"))
+                    .filter(|p| p.exists())
+            })
+    });
+    let agy_dirs: Vec<PathBuf> = if let Some(ref dir) = opts.agy_dir {
+        vec![dir.clone()]
+    } else if let Some(ref h) = home {
+        [
+            ".gemini/antigravity",
+            ".gemini/antigravity-cli",
+            ".gemini/antigravity-ide",
+        ]
+        .into_iter()
+        .map(|rel| h.join(rel))
+        .filter(|p| p.exists())
+        .collect()
+    } else {
+        Vec::new()
+    };
+
+    let dsh_dir = opts
+        .dsh_dir
+        .clone()
+        .or_else(|| {
+            std::env::var_os("DSH_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.exists())
+        })
+        .or_else(|| home.as_ref().map(|h| h.join(".dsh")).filter(|p| p.exists()));
+
+    let mut measured = Vec::new();
+    let mut missing = Vec::new();
+
+    if let Some(dir) = claude_dir {
+        let (m, miss) = parse_claude_logs(&dir);
+        if m.entries_measured > 0 || m.files_scanned > 0 {
+            measured.push(m);
+        }
+        if miss.files_without_usage > 0 || miss.entries_missing_cache_fields > 0 {
+            missing.push(miss);
+        }
+    }
+
+    if let Some(dir) = codex_dir {
+        let (m, miss) = parse_codex_logs(&dir);
+        if m.entries_measured > 0 || m.files_scanned > 0 {
+            measured.push(m);
+        }
+        if miss.files_without_usage > 0 || miss.entries_missing_cache_fields > 0 {
+            missing.push(miss);
+        }
+    }
+
+    if let Some(dir) = dsh_dir {
+        let (m, miss) = parse_dsh_logs(&dir);
+        if m.entries_measured > 0 || m.files_scanned > 0 {
+            measured.push(m);
+        }
+        if miss.files_without_usage > 0 || miss.entries_missing_cache_fields > 0 {
+            missing.push(miss);
+        }
+    }
+
+    let agy_report = if !agy_dirs.is_empty() {
+        let (m, miss, dual) = parse_antigravity_dual_layer(&agy_dirs, store).await;
+        if m.entries_measured > 0 || m.files_scanned > 0 {
+            measured.push(m);
+        }
+        if miss.files_without_usage > 0 || miss.entries_missing_cache_fields > 0 {
+            missing.push(miss);
+        }
+        dual
+    } else {
+        AgyDualLayerReport::default()
+    };
+
+    Ok(GainReport {
+        worktree_root: canon_root.to_string_lossy().to_string(),
+        local_olem,
+        estimated,
+        measured,
+        missing,
+        antigravity_dual_layer: agy_report,
+    })
+}
+
+fn aggregate_local_telemetry(db_path: Option<String>, events: &[TelemetryEvent]) -> LocalOlemGain {
+    let mut out = LocalOlemGain {
+        db_path,
+        event_count: events.len(),
+        ..Default::default()
+    };
+    for ev in events {
+        let saved_log = ev.raw_bytes.saturating_sub(ev.folded_bytes);
+        out.duplicate_read_saved_bytes += ev.saved_read_bytes;
+        out.raw_log_bytes += ev.raw_bytes;
+        out.folded_log_bytes += ev.folded_bytes;
+        out.log_saved_bytes += saved_log;
+        out.redaction_count += ev.redaction_count;
+
+        let entry = out.by_tool.entry(ev.tool.clone()).or_default();
+        entry.events += 1;
+        entry.saved_read_bytes += ev.saved_read_bytes;
+        entry.raw_bytes += ev.raw_bytes;
+        entry.folded_bytes += ev.folded_bytes;
+        entry.saved_log_bytes += saved_log;
+        entry.redaction_count += ev.redaction_count;
+    }
+    out.total_saved_bytes = out.duplicate_read_saved_bytes + out.log_saved_bytes;
+    out
+}
+
+fn collect_files_matching(
+    root: &Path,
+    max_depth: usize,
+    pred: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if depth < max_depth {
+                    stack.push((p, depth + 1));
+                }
+            } else if ft.is_file() && pred(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn parse_claude_logs(dir: &Path) -> (MeasuredHostUsage, MissingUsageReport) {
+    let files = collect_files_matching(dir, 4, &|p| {
+        p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+    });
+    let mut input_tokens = 0u64;
+    let mut cache_read_tokens = 0u64;
+    let mut cache_creation_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut entries_measured = 0usize;
+    let mut entries_missing = 0usize;
+    let mut files_without_usage = 0usize;
+    let mut sample_files = Vec::new();
+
+    for path in &files {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        let mut file_had_usage = false;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || !trimmed.starts_with('{') {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let usage = v
+                .get("message")
+                .and_then(|m| m.get("usage"))
+                .or_else(|| v.get("usage"));
+            let Some(u) = usage else {
+                if v.get("type").and_then(Value::as_str) == Some("assistant") {
+                    entries_missing += 1;
+                }
+                continue;
+            };
+            let has_cache_field = u.get("cache_read_input_tokens").is_some()
+                || u.get("cache_creation_input_tokens").is_some();
+            if !has_cache_field {
+                entries_missing += 1;
+                continue;
+            }
+            file_had_usage = true;
+            entries_measured += 1;
+            input_tokens += u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+            cache_read_tokens += u
+                .get("cache_read_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            cache_creation_tokens += u
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            output_tokens += u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+        }
+        if file_had_usage {
+            if sample_files.len() < 10 {
+                sample_files.push(path.to_string_lossy().to_string());
+            }
+        } else {
+            files_without_usage += 1;
+        }
+    }
+
+    (
+        build_measured_host_usage(
+            "claude",
+            files.len(),
+            entries_measured,
+            input_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            output_tokens,
+            sample_files,
+        ),
+        MissingUsageReport {
+            host: "claude".to_string(),
+            provenance: MetricProvenance::Missing,
+            files_without_usage,
+            entries_missing_cache_fields: entries_missing,
+            reason:
+                "JSONL entries without provider cache_read_input_tokens/cache_creation_input_tokens"
+                    .to_string(),
+        },
+    )
+}
+
+fn parse_codex_logs(dir: &Path) -> (MeasuredHostUsage, MissingUsageReport) {
+    let files = collect_files_matching(dir, 5, &|p| {
+        p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+    });
+    let mut input_tokens = 0u64;
+    let mut cache_read_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut entries_measured = 0usize;
+    let mut entries_missing = 0usize;
+    let mut files_without_usage = 0usize;
+    let mut sample_files = Vec::new();
+
+    for path in &files {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        let mut file_had_usage = false;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || !trimmed.starts_with('{') {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let usage = v
+                .pointer("/payload/info/last_token_usage")
+                .or_else(|| v.get("usage"));
+            let Some(u) = usage else {
+                if v.get("type").and_then(Value::as_str) == Some("token_count") {
+                    entries_missing += 1;
+                }
+                continue;
+            };
+            let cached_opt = u
+                .get("cached_input_tokens")
+                .or_else(|| u.get("cached_tokens"))
+                .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
+                .and_then(Value::as_u64);
+            let Some(cached) = cached_opt else {
+                entries_missing += 1;
+                continue;
+            };
+            file_had_usage = true;
+            entries_measured += 1;
+            let raw_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+            input_tokens += raw_in.saturating_sub(cached);
+            cache_read_tokens += cached;
+            output_tokens += u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+        }
+        if file_had_usage {
+            if sample_files.len() < 10 {
+                sample_files.push(path.to_string_lossy().to_string());
+            }
+        } else {
+            files_without_usage += 1;
+        }
+    }
+
+    (
+        build_measured_host_usage(
+            "codex",
+            files.len(),
+            entries_measured,
+            input_tokens,
+            cache_read_tokens,
+            0,
+            output_tokens,
+            sample_files,
+        ),
+        MissingUsageReport {
+            host: "codex".to_string(),
+            provenance: MetricProvenance::Missing,
+            files_without_usage,
+            entries_missing_cache_fields: entries_missing,
+            reason: "Codex JSONL entries without cached_input_tokens/cached_tokens".to_string(),
+        },
+    )
+}
+
+fn parse_dsh_logs(dsh_dir: &Path) -> (MeasuredHostUsage, MissingUsageReport) {
+    let proj_sessions = dsh_dir
+        .join("storages")
+        .join("session_projcache")
+        .join("sessions");
+    let scan_root = if proj_sessions.is_dir() {
+        proj_sessions.as_path()
+    } else {
+        dsh_dir
+    };
+    let files = collect_files_matching(scan_root, 3, &|p| {
+        p.extension().and_then(|s| s.to_str()) == Some("json")
+            && p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("session-") || n.len() >= 20)
+    });
+
+    let mut input_tokens = 0u64;
+    let mut cache_read_tokens = 0u64;
+    let mut cache_create_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut entries_measured = 0usize;
+    let mut entries_missing = 0usize;
+    let mut files_without_usage = 0usize;
+    let mut sample_files = Vec::new();
+
+    for path in &files {
+        let Ok(raw) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            files_without_usage += 1;
+            continue;
+        };
+        let Some(totals) = v.pointer("/record/rows/tokenUsage/val/totals") else {
+            files_without_usage += 1;
+            continue;
+        };
+        let uncached = totals
+            .get("uncachedInputTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let out_tok = totals
+            .get("outputTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_write = totals
+            .get("cacheWriteTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let Some(cache_read) = totals.get("cacheReadTokens").and_then(Value::as_u64) else {
+            if uncached + out_tok > 0 {
+                entries_missing += 1;
+            } else {
+                files_without_usage += 1;
+            }
+            continue;
+        };
+        if uncached + cache_read + cache_write + out_tok == 0 {
+            files_without_usage += 1;
+            continue;
+        }
+        entries_measured += 1;
+        input_tokens += uncached;
+        cache_read_tokens += cache_read;
+        cache_create_tokens += cache_write;
+        output_tokens += out_tok;
+        if sample_files.len() < 10 {
+            sample_files.push(path.to_string_lossy().to_string());
+        }
+    }
+
+    (
+        build_measured_host_usage(
+            "dsh",
+            files.len(),
+            entries_measured,
+            input_tokens,
+            cache_read_tokens,
+            cache_create_tokens,
+            output_tokens,
+            sample_files,
+        ),
+        MissingUsageReport {
+            host: "dsh".to_string(),
+            provenance: MetricProvenance::Missing,
+            files_without_usage,
+            entries_missing_cache_fields: entries_missing,
+            reason: "DSH session projection JSON files without tokenUsage totals".to_string(),
+        },
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AgyActiveStep {
+    step_index: u64,
+    source: String,
+    step_type: String,
+    created_at_epoch_secs: Option<i64>,
+    model: Option<String>,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+    output_tokens: u64,
+    has_measured_cache: bool,
+    is_checkpoint: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct AgyTranscriptState {
+    active_steps: Vec<AgyActiveStep>,
+    rewound_steps_pruned: usize,
+    entries_missing_cache: usize,
+}
+
+async fn parse_antigravity_dual_layer(
+    agy_dirs: &[PathBuf],
+    store: Option<&StoreHandle>,
+) -> (MeasuredHostUsage, MissingUsageReport, AgyDualLayerReport) {
+    let mut seen_canon = std::collections::HashSet::new();
+    let mut transcripts: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for agy_dir in agy_dirs {
+        for p in collect_files_matching(agy_dir, 5, &|p| {
+            p.file_name().and_then(|s| s.to_str()) == Some("transcript.jsonl")
+        }) {
+            let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen_canon.insert(key) {
+                transcripts.push((agy_dir.clone(), p));
+            }
+        }
+    }
+
+    let mut dual = AgyDualLayerReport {
+        transcripts_scanned: transcripts.len(),
+        ..Default::default()
+    };
+
+    let mut total_input = 0u64;
+    let mut total_cache_read = 0u64;
+    let mut total_cache_create = 0u64;
+    let mut total_output = 0u64;
+    let mut entries_measured = 0usize;
+    let mut entries_missing = 0usize;
+    let mut files_without_usage = 0usize;
+    let mut sample_files = Vec::new();
+    let mut all_ttft_ms: Vec<u64> = Vec::new();
+
+    for (agy_dir, path) in &transcripts {
+        let source_key = path.to_string_lossy().to_string();
+        let Ok(meta) = fs::metadata(path) else {
+            continue;
+        };
+        let file_size = meta.len();
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let prev_wm = match store {
+            Some(s) => s.load_log_watermark(&source_key).await.ok().flatten(),
+            None => None,
+        };
+
+        let (mut state, new_offset, bytes_read, was_hit) = if let Some(ref wm) = prev_wm {
+            if wm.file_size == file_size && wm.mtime_ms == mtime_ms && wm.byte_offset <= file_size {
+                if let Ok(parsed) = serde_json::from_str::<AgyTranscriptState>(&wm.state_json) {
+                    (parsed, wm.byte_offset, 0u64, true)
+                } else {
+                    scan_agy_transcript_incremental(path, 0, AgyTranscriptState::default())
+                }
+            } else if file_size < wm.byte_offset {
+                // File truncated/rotated -> reset watermark to 0!
+                scan_agy_transcript_incremental(path, 0, AgyTranscriptState::default())
+            } else {
+                let prior_state =
+                    serde_json::from_str::<AgyTranscriptState>(&wm.state_json).unwrap_or_default();
+                scan_agy_transcript_incremental(path, wm.byte_offset, prior_state)
+            }
+        } else {
+            scan_agy_transcript_incremental(path, 0, AgyTranscriptState::default())
+        };
+
+        if was_hit {
+            dual.incremental_watermark_hits += 1;
+        }
+        dual.incremental_bytes_read += bytes_read;
+
+        if let Some(s) = store
+            && !was_hit
+            && let Ok(state_json) = serde_json::to_string(&state)
+        {
+            let _ = s
+                .save_log_watermark(LogWatermark {
+                    source_path: source_key.clone(),
+                    byte_offset: new_offset,
+                    file_size,
+                    mtime_ms,
+                    state_json,
+                    updated_at: 0,
+                })
+                .await;
+        }
+
+        // Aggregate Layer 1 metrics over active (non-rewound) steps!
+        dual.rewound_steps_pruned += state.rewound_steps_pruned;
+        dual.active_steps_kept += state.active_steps.len();
+        entries_missing += state.entries_missing_cache;
+
+        let conv_id = extract_agy_conversation_id(path);
+        let mut file_had_usage = false;
+        let mut prev_model_step: Option<&AgyActiveStep> = None;
+
+        // Sort sanity not needed since monotonic stack guarantees strictly increasing step_index
+        let _ = &mut state;
+        for step in &state.active_steps {
+            if step.is_checkpoint {
+                dual.checkpoint_events += 1;
+                // Exclude CHECKPOINT summarizer's cache_read_tokens spike from live context!
+                dual.checkpoint_spike_tokens_excluded += step.cache_read_tokens;
+                dual.post_checkpoint_effective_context_tokens
+                    .push(step.output_tokens + CHECKPOINT_CONTEXT_OVERHEAD_TOKENS);
+                // Reset previous model step across compaction checkpoint (expected context reset)
+                prev_model_step = None;
+                continue;
+            }
+            if step.has_measured_cache {
+                file_had_usage = true;
+                entries_measured += 1;
+                total_input += step.input_tokens;
+                total_cache_read += step.cache_read_tokens;
+                total_cache_create += step.cache_creation_tokens;
+                total_output += step.output_tokens;
+
+                if step.source.eq_ignore_ascii_case("MODEL") {
+                    if let Some(prev) = prev_model_step
+                        && prev.cache_read_tokens >= CACHE_DROP_MIN_PREV_TOKENS
+                        && step.cache_read_tokens * 2 < prev.cache_read_tokens
+                    {
+                        let gap_secs = prev
+                            .created_at_epoch_secs
+                            .zip(step.created_at_epoch_secs)
+                            .map(|(a, b)| b - a);
+                        let cause = if prev.model.is_some()
+                            && step.model.is_some()
+                            && prev.model != step.model
+                        {
+                            dual.cache_drops.model_switch += 1;
+                            CacheDropCause::ModelSwitch
+                        } else if gap_secs.is_some_and(|g| g > IDLE_TTL_SECS) {
+                            dual.cache_drops.idle_ttl += 1;
+                            CacheDropCause::IdleTtl
+                        } else {
+                            dual.cache_drops.prefix_break += 1;
+                            CacheDropCause::PrefixBreak
+                        };
+                        if dual.cache_drops.events.len() < 32 {
+                            dual.cache_drops.events.push(CacheDropEvent {
+                                conversation_id: conv_id.clone(),
+                                step_index: step.step_index,
+                                cause,
+                                prev_cache_tokens: prev.cache_read_tokens,
+                                curr_cache_tokens: step.cache_read_tokens,
+                                prev_model: prev.model.clone(),
+                                curr_model: step.model.clone(),
+                                gap_secs,
+                            });
+                        }
+                    }
+                    prev_model_step = Some(step);
+                }
+            }
+        }
+
+        if file_had_usage {
+            if sample_files.len() < 10 {
+                sample_files.push(source_key);
+            }
+        } else {
+            files_without_usage += 1;
+        }
+
+        // Layer 2: Fault-tolerant read-only `conversations/<id>.db` Protobuf enricher
+        let conv_db = agy_dir.join("conversations").join(format!("{conv_id}.db"));
+        if let Some(enr) = enrich_agy_conversation_db_readonly(&conv_db) {
+            dual.layer2_enrichment.conversations_enriched += 1;
+            dual.layer2_enrichment.total_thinking_tokens += enr.thinking_tokens;
+            dual.layer2_enrichment.total_visible_output_tokens += enr.visible_output_tokens;
+            all_ttft_ms.extend(enr.ttft_ms_samples);
+            for (model, count) in enr.upstream_models {
+                *dual
+                    .layer2_enrichment
+                    .upstream_models
+                    .entry(model)
+                    .or_insert(0) += count;
+            }
+        } else {
+            dual.layer2_enrichment.fallback_to_layer1_only += 1;
+        }
+    }
+
+    if !all_ttft_ms.is_empty() {
+        all_ttft_ms.sort_unstable();
+        let sum: u64 = all_ttft_ms.iter().sum();
+        dual.layer2_enrichment.ttft_samples = all_ttft_ms.len();
+        dual.layer2_enrichment.avg_ttft_ms =
+            Some((sum as f64 / all_ttft_ms.len() as f64 * 10.0).round() / 10.0);
+        let p95_idx = ((all_ttft_ms.len() as f64 * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(all_ttft_ms.len() - 1);
+        dual.layer2_enrichment.p95_ttft_ms = Some(all_ttft_ms[p95_idx]);
+    }
+
+    (
+        build_measured_host_usage(
+            "antigravity",
+            transcripts.len(),
+            entries_measured,
+            total_input,
+            total_cache_read,
+            total_cache_create,
+            total_output,
+            sample_files,
+        ),
+        MissingUsageReport {
+            host: "antigravity".to_string(),
+            provenance: MetricProvenance::Missing,
+            files_without_usage,
+            entries_missing_cache_fields: entries_missing,
+            reason: "transcript.jsonl MODEL steps without provider cache_read_tokens".to_string(),
+        },
+        dual,
+    )
+}
+
+fn scan_agy_transcript_incremental(
+    path: &Path,
+    start_offset: u64,
+    mut state: AgyTranscriptState,
+) -> (AgyTranscriptState, u64, u64, bool) {
+    let Ok(mut file) = File::open(path) else {
+        return (state, start_offset, 0, false);
+    };
+    if file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return (state, start_offset, 0, false);
+    }
+    let mut raw = Vec::new();
+    if file.read_to_end(&mut raw).is_err() {
+        return (state, start_offset, 0, false);
+    }
+    // Only consume up to the last complete newline so partial concurrent writes wait for next scan!
+    let Some(last_nl) = raw.iter().rposition(|&b| b == b'\n') else {
+        return (state, start_offset, 0, false);
+    };
+    let complete_slice = &raw[..=last_nl];
+    let consumed = complete_slice.len() as u64;
+    let text = String::from_utf8_lossy(complete_slice);
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let step_index = match v.get("step_index").and_then(Value::as_u64) {
+            Some(idx) => idx,
+            None => state
+                .active_steps
+                .last()
+                .map(|s| s.step_index + 1)
+                .unwrap_or(0),
+        };
+        let source = v
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let step_type = v
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let is_checkpoint = step_type.eq_ignore_ascii_case("CHECKPOINT");
+        let model = v
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let created_at_epoch_secs = v
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(parse_iso8601_utc_secs);
+
+        let cache_read_opt = v.get("cache_read_tokens").and_then(Value::as_u64);
+        let has_measured_cache = cache_read_opt.is_some();
+        if !has_measured_cache && source.eq_ignore_ascii_case("MODEL") && !is_checkpoint {
+            state.entries_missing_cache += 1;
+        }
+
+        // Monotonic step_index stack: prune any rewound dead-branch steps (`top.step_index >= step_index`)!
+        while state
+            .active_steps
+            .last()
+            .is_some_and(|top| top.step_index >= step_index)
+        {
+            state.active_steps.pop();
+            state.rewound_steps_pruned += 1;
+        }
+
+        state.active_steps.push(AgyActiveStep {
+            step_index,
+            source,
+            step_type,
+            created_at_epoch_secs,
+            model,
+            input_tokens: v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+            cache_read_tokens: cache_read_opt.unwrap_or(0),
+            cache_creation_tokens: v
+                .get("cache_creation_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            output_tokens: v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+            has_measured_cache,
+            is_checkpoint,
+        });
+    }
+
+    (state, start_offset + consumed, consumed, false)
+}
+
+fn extract_agy_conversation_id(transcript_path: &Path) -> String {
+    // Expected: `<agy_dir>/brain/<id>/.system_generated/logs/transcript.jsonl`
+    let comps: Vec<String> = transcript_path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    for i in 0..comps.len() {
+        if comps[i] == "brain" && i + 1 < comps.len() {
+            return comps[i + 1].clone();
+        }
+    }
+    transcript_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+struct SingleConvEnrichment {
+    ttft_ms_samples: Vec<u64>,
+    thinking_tokens: u64,
+    visible_output_tokens: u64,
+    upstream_models: BTreeMap<String, usize>,
+}
+
+/// Layer 2 fault-tolerant read-only SQLite + zero-dep Protobuf wire decoder for
+/// Antigravity `conversations/<id>.db`. Any error returns `None` silently.
+fn enrich_agy_conversation_db_readonly(db_path: &Path) -> Option<SingleConvEnrichment> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.execute_batch(
+        "PRAGMA query_only = ON; PRAGMA cache_size = -1000; PRAGMA busy_timeout = 200;",
+    );
+
+    let mut model_by_step: HashMap<i64, String> = HashMap::new();
+    let mut model_by_gen: HashMap<i64, String> = HashMap::new();
+    let mut upstream_models: BTreeMap<String, usize> = BTreeMap::new();
+
+    if let Ok(mut stmt) = conn.prepare("SELECT idx, data FROM gen_metadata")
+        && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+    {
+        for row in rows.flatten() {
+            let (gen_idx, blob) = row;
+            let parsed = decode_gen_metadata_proto(&blob);
+            if let Some(model) = parsed.upstream_model {
+                model_by_gen.insert(gen_idx, model.clone());
+                for sid in parsed.step_indices {
+                    model_by_step.insert(sid, model.clone());
+                }
+                *upstream_models.entry(model).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut ttft_ms_samples = Vec::new();
+    let mut thinking_tokens = 0u64;
+    let mut visible_output_tokens = 0u64;
+    let mut steps_seen = 0usize;
+
+    let mut stmt = conn.prepare("SELECT idx, metadata FROM steps").ok()?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+        .ok()?;
+    for row in rows.flatten() {
+        steps_seen += 1;
+        let (step_idx, blob) = row;
+        let meta = decode_step_metadata_proto(&blob);
+        thinking_tokens += meta.thinking_tokens;
+        visible_output_tokens += meta.visible_output_tokens;
+        if let (Some(created), Some(first_tok)) = (meta.created_ms, meta.first_token_ms)
+            && first_tok > created
+        {
+            let delta = (first_tok - created) as u64;
+            if delta <= 600_000 {
+                ttft_ms_samples.push(delta);
+            }
+        }
+        // Cross-check gen_idx mapping if upstream_models didn't already count via gen_metadata
+        if !model_by_step.contains_key(&step_idx)
+            && let Some(gidx) = meta.gen_idx
+            && let Some(m) = model_by_gen.get(&gidx)
+            && !upstream_models.contains_key(m)
+        {
+            *upstream_models.entry(m.clone()).or_insert(0) += 1;
+        }
+    }
+
+    if steps_seen == 0 && upstream_models.is_empty() {
+        return None;
+    }
+
+    Some(SingleConvEnrichment {
+        ttft_ms_samples,
+        thinking_tokens,
+        visible_output_tokens,
+        upstream_models,
+    })
+}
+
+// --- Zero-dependency Protobuf wire decoder for Antigravity conversations/<id>.db ---
+
+struct ProtoStepMeta {
+    created_ms: Option<i64>,
+    first_token_ms: Option<i64>,
+    thinking_tokens: u64,
+    visible_output_tokens: u64,
+    gen_idx: Option<i64>,
+}
+
+struct ProtoGenMeta {
+    step_indices: Vec<i64>,
+    upstream_model: Option<String>,
+}
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    while *pos < buf.len() && shift < 64 {
+        let byte = buf[*pos];
+        *pos += 1;
+        result |= ((byte & 0x7f) as u64) << shift;
+        if byte & 0x80 == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+    None
+}
+
+#[allow(dead_code)]
+enum WireVal<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+    Fixed64(u64),
+    Fixed32(u32),
+}
+
+fn decode_proto_fields(buf: &[u8]) -> Vec<(u32, WireVal<'_>)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let Some(tag) = read_varint(buf, &mut pos) else {
+            break;
+        };
+        let field_num = (tag >> 3) as u32;
+        let wire_type = (tag & 0x7) as u8;
+        if field_num == 0 {
+            break;
+        }
+        match wire_type {
+            0 => {
+                let Some(v) = read_varint(buf, &mut pos) else {
+                    break;
+                };
+                out.push((field_num, WireVal::Varint(v)));
+            }
+            1 => {
+                if pos + 8 > buf.len() {
+                    break;
+                }
+                let v = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
+                pos += 8;
+                out.push((field_num, WireVal::Fixed64(v)));
+            }
+            2 => {
+                let Some(len) = read_varint(buf, &mut pos) else {
+                    break;
+                };
+                let len = len as usize;
+                if pos + len > buf.len() {
+                    break;
+                }
+                let slice = &buf[pos..pos + len];
+                pos += len;
+                out.push((field_num, WireVal::Bytes(slice)));
+            }
+            5 => {
+                if pos + 4 > buf.len() {
+                    break;
+                }
+                let v = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
+                pos += 4;
+                out.push((field_num, WireVal::Fixed32(v)));
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn decode_timestamp_ms(buf: &[u8]) -> Option<i64> {
+    let mut sec: Option<i64> = None;
+    let mut nanos: i64 = 0;
+    for (f, v) in decode_proto_fields(buf) {
+        match (f, v) {
+            (1, WireVal::Varint(s)) => sec = Some(s as i64),
+            (2, WireVal::Varint(n)) => nanos = n as i64,
+            _ => {}
+        }
+    }
+    sec.map(|s| s * 1000 + nanos / 1_000_000)
+}
+
+fn decode_step_metadata_proto(buf: &[u8]) -> ProtoStepMeta {
+    let mut meta = ProtoStepMeta {
+        created_ms: None,
+        first_token_ms: None,
+        thinking_tokens: 0,
+        visible_output_tokens: 0,
+        gen_idx: None,
+    };
+    let mut status8_ms: Option<i64> = None;
+
+    for (f, v) in decode_proto_fields(buf) {
+        match (f, v) {
+            (1, WireVal::Bytes(b)) => meta.created_ms = decode_timestamp_ms(b),
+            (6, WireVal::Bytes(b)) => meta.first_token_ms = decode_timestamp_ms(b),
+            (9, WireVal::Bytes(b)) => {
+                for (uf, uv) in decode_proto_fields(b) {
+                    match (uf, uv) {
+                        (9, WireVal::Varint(t)) => meta.thinking_tokens = t,
+                        (10, WireVal::Varint(vo)) => meta.visible_output_tokens = vo,
+                        _ => {}
+                    }
+                }
+            }
+            (20, WireVal::Bytes(b)) => {
+                for (gf, gv) in decode_proto_fields(b) {
+                    if let (3, WireVal::Varint(idx)) = (gf, gv) {
+                        meta.gen_idx = Some(idx as i64);
+                    }
+                }
+            }
+            (26, WireVal::Bytes(b)) => {
+                // Status transition wrapper `#26 -> #1 -> { #1 statusCode (8 = first_token), #2 Timestamp }`
+                for (tf, tv) in decode_proto_fields(b) {
+                    if let (1, WireVal::Bytes(inner)) = (tf, tv) {
+                        let mut code = None;
+                        let mut ts = None;
+                        for (sf, sv) in decode_proto_fields(inner) {
+                            match (sf, sv) {
+                                (1, WireVal::Varint(c)) => code = Some(c),
+                                (2, WireVal::Bytes(tb)) => ts = decode_timestamp_ms(tb),
+                                _ => {}
+                            }
+                        }
+                        if code == Some(8) && ts.is_some() {
+                            status8_ms = ts;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if meta.first_token_ms.is_none() {
+        meta.first_token_ms = status8_ms;
+    }
+    meta
+}
+
+fn decode_gen_metadata_proto(buf: &[u8]) -> ProtoGenMeta {
+    let mut step_indices = Vec::new();
+    let mut response_model: Option<String> = None;
+    let mut display_label: Option<String> = None;
+
+    for (f, v) in decode_proto_fields(buf) {
+        match (f, v) {
+            (2, WireVal::Varint(idx)) => step_indices.push(idx as i64),
+            (2, WireVal::Bytes(packed)) => {
+                let mut pos = 0;
+                while pos < packed.len() {
+                    if let Some(idx) = read_varint(packed, &mut pos) {
+                        step_indices.push(idx as i64);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            (1, WireVal::Bytes(chat_model)) => {
+                for (cf, cv) in decode_proto_fields(chat_model) {
+                    match (cf, cv) {
+                        (19, WireVal::Bytes(s)) => {
+                            if let Ok(txt) = std::str::from_utf8(s)
+                                && !txt.trim().is_empty()
+                            {
+                                response_model = Some(txt.trim().to_string());
+                            }
+                        }
+                        (21, WireVal::Bytes(s)) => {
+                            if let Ok(txt) = std::str::from_utf8(s)
+                                && !txt.trim().is_empty()
+                            {
+                                display_label = Some(txt.trim().to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ProtoGenMeta {
+        step_indices,
+        upstream_model: response_model.or(display_label),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_measured_host_usage(
+    host: &str,
+    files_scanned: usize,
+    entries_measured: usize,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+    output_tokens: u64,
+    sample_source_files: Vec<String>,
+) -> MeasuredHostUsage {
+    let total_in_all = input_tokens + cache_read_tokens + cache_creation_tokens;
+    let cache_hit_ratio = if total_in_all > 0 {
+        ((cache_read_tokens as f64 / total_in_all as f64) * 10_000.0).round() / 10_000.0
+    } else {
+        0.0
+    };
+    let spend = (input_tokens as f64 * DEFAULT_INPUT_USD_PER_MTOK
+        + cache_read_tokens as f64 * DEFAULT_CACHE_READ_USD_PER_MTOK
+        + cache_creation_tokens as f64 * DEFAULT_CACHE_WRITE_USD_PER_MTOK
+        + output_tokens as f64 * DEFAULT_OUTPUT_USD_PER_MTOK)
+        / 1_000_000.0;
+    let cache_savings = cache_read_tokens as f64
+        * (DEFAULT_INPUT_USD_PER_MTOK - DEFAULT_CACHE_READ_USD_PER_MTOK)
+        / 1_000_000.0;
+
+    MeasuredHostUsage {
+        host: host.to_string(),
+        provenance: MetricProvenance::Measured,
+        files_scanned,
+        entries_measured,
+        input_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        output_tokens,
+        cache_hit_ratio,
+        estimated_spend_usd: round_usd(spend),
+        estimated_cache_savings_usd: round_usd(cache_savings),
+        cost_formula: format!(
+            "in=${DEFAULT_INPUT_USD_PER_MTOK:.2}/M, cache_read=${DEFAULT_CACHE_READ_USD_PER_MTOK:.2}/M, cache_write=${DEFAULT_CACHE_WRITE_USD_PER_MTOK:.2}/M, out=${DEFAULT_OUTPUT_USD_PER_MTOK:.2}/M"
+        ),
+        sample_source_files,
+    }
+}
+
+fn round_usd(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+/// Zero-dependency RFC3339 / ISO-8601 timestamp parser returning Unix epoch seconds.
+pub fn parse_iso8601_utc_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: i64 = s.get(5..7)?.parse().ok()?;
+    let day: i64 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let mut epoch = days * 86_400 + hour * 3_600 + min * 60 + sec;
+
+    // Parse optional timezone suffix (`+HH:MM` / `-HH:MM`) after optional fractional seconds
+    let rest = &s[19..];
+    let tz = rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    if let Some(sign_rest) = tz.strip_prefix('+').or_else(|| tz.strip_prefix('-')) {
+        let sign: i64 = if tz.starts_with('+') { 1 } else { -1 };
+        let (hh_s, mm_s) = sign_rest.split_once(':').unwrap_or((sign_rest, "0"));
+        if let (Ok(hh), Ok(mm)) = (hh_s.parse::<i64>(), mm_s.parse::<i64>()) {
+            epoch -= sign * (hh * 3_600 + mm * 60);
+        }
+    }
+    Some(epoch)
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+pub fn render_gain_terminal(report: &GainReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Olem Gain Panel ({})\n", report.worktree_root));
+    out.push_str("========================================================================\n");
+    out.push_str(&format!(
+        "[Local Olem Telemetry] events={} | db={}\n",
+        report.local_olem.event_count,
+        report.local_olem.db_path.as_deref().unwrap_or("(none)")
+    ));
+    out.push_str(&format!(
+        "  Duplicate-read saved : {} B\n",
+        report.local_olem.duplicate_read_saved_bytes
+    ));
+    out.push_str(&format!(
+        "  Log folding saved    : {} B (raw={} B -> folded={} B)\n",
+        report.local_olem.log_saved_bytes,
+        report.local_olem.raw_log_bytes,
+        report.local_olem.folded_log_bytes
+    ));
+    out.push_str(&format!(
+        "  Secret redactions    : {}\n",
+        report.local_olem.redaction_count
+    ));
+    out.push_str(&format!(
+        "[Estimated Local Savings | provenance=estimated] {} tok (~${:.4}) [{}]\n",
+        report.estimated.total_saved_tokens,
+        report.estimated.estimated_cost_saved_usd,
+        report.estimated.formula
+    ));
+
+    out.push_str("\n[Measured Provider Cache & Token Usage | provenance=measured]\n");
+    if report.measured.is_empty() {
+        out.push_str("  (no host logs found)\n");
+    } else {
+        for m in &report.measured {
+            out.push_str(&format!(
+                "  - {:<12} files={} entries={} in={} cache_read={} cache_create={} out={} hit={:.1}% spend=${:.4} cache_saved=${:.4}\n",
+                m.host,
+                m.files_scanned,
+                m.entries_measured,
+                m.input_tokens,
+                m.cache_read_tokens,
+                m.cache_creation_tokens,
+                m.output_tokens,
+                m.cache_hit_ratio * 100.0,
+                m.estimated_spend_usd,
+                m.estimated_cache_savings_usd
+            ));
+        }
+    }
+
+    if !report.missing.is_empty() {
+        out.push_str("\n[Missing / Uninstrumented Entries | provenance=missing]\n");
+        for miss in &report.missing {
+            out.push_str(&format!(
+                "  - {:<12} files_without_usage={} entries_missing_cache={} ({})\n",
+                miss.host, miss.files_without_usage, miss.entries_missing_cache_fields, miss.reason
+            ));
+        }
+    }
+
+    let agy = &report.antigravity_dual_layer;
+    if agy.transcripts_scanned > 0 {
+        out.push_str("\n[Antigravity Dual-Layer Analytics]\n");
+        out.push_str(&format!(
+            "  Layer 1 (transcript.jsonl): transcripts={} watermark_hits={} active_steps={} rewound_pruned={} checkpoints={} spike_excluded={}\n",
+            agy.transcripts_scanned,
+            agy.incremental_watermark_hits,
+            agy.active_steps_kept,
+            agy.rewound_steps_pruned,
+            agy.checkpoint_events,
+            agy.checkpoint_spike_tokens_excluded
+        ));
+        out.push_str(&format!(
+            "  Cache-drop attribution    : model_switch={} idle_ttl={} prefix_break={}\n",
+            agy.cache_drops.model_switch, agy.cache_drops.idle_ttl, agy.cache_drops.prefix_break
+        ));
+        out.push_str(&format!(
+            "  Layer 2 (conversations.db): enriched={} fallback_layer1_only={} ttft_avg_ms={:?} ttft_p95_ms={:?} thinking_tok={} visible_out_tok={}\n",
+            agy.layer2_enrichment.conversations_enriched,
+            agy.layer2_enrichment.fallback_to_layer1_only,
+            agy.layer2_enrichment.avg_ttft_ms,
+            agy.layer2_enrichment.p95_ttft_ms,
+            agy.layer2_enrichment.total_thinking_tokens,
+            agy.layer2_enrichment.total_visible_output_tokens
+        ));
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn encode_field_varint(field: u32, v: u64, out: &mut Vec<u8>) {
+        encode_varint((field as u64) << 3, out);
+        encode_varint(v, out);
+    }
+
+    fn encode_field_bytes(field: u32, payload: &[u8], out: &mut Vec<u8>) {
+        encode_varint(((field as u64) << 3) | 2, out);
+        encode_varint(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+
+    fn encode_timestamp(sec: u64, nanos: u64) -> Vec<u8> {
+        let mut b = Vec::new();
+        encode_field_varint(1, sec, &mut b);
+        encode_field_varint(2, nanos, &mut b);
+        b
+    }
+
+    #[tokio::test]
+    async fn gain_separates_measured_estimated_missing_and_traces_local_telemetry() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir_all(root.join(".olem")).unwrap();
+        let db_path = root.join(".olem/olem.db");
+        let store = StoreHandle::open(&db_path).unwrap();
+        store
+            .record_telemetry("wt1", "olem_explore", 8_000, 20_000, 4_000, 3, "spill")
+            .await
+            .unwrap();
+        store
+            .record_telemetry("wt1", "olem_verify", 0, 12_000, 2_000, 1, "cargo")
+            .await
+            .unwrap();
+
+        let claude_dir = dir.path().join("claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("sess1.jsonl"),
+            concat!(
+                r#"{"type":"assistant","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":9000,"cache_creation_input_tokens":500,"output_tokens":300}}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"usage":{"input_tokens":200,"output_tokens":50}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let codex_dir = dir.path().join("codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::write(
+            codex_dir.join("rollout.jsonl"),
+            r#"{"type":"event_msg","payload":{"info":{"last_token_usage":{"input_tokens":5000,"cached_input_tokens":4000,"output_tokens":250}}}}"#,
+        )
+        .unwrap();
+
+        let dsh_dir = dir.path().join("dsh");
+        let dsh_sessions = dsh_dir.join("storages/session_projcache/sessions");
+        fs::create_dir_all(&dsh_sessions).unwrap();
+        fs::write(
+            dsh_sessions.join("session-11111111-2222-3333-4444-555555555555.json"),
+            r#"{"version":1,"record":{"rows":{"tokenUsage":{"ver":1,"seq":2,"val":{"totals":{"uncachedInputTokens":1200,"outputTokens":300,"cacheReadTokens":6000,"cacheWriteTokens":0}}}}}}"#,
+        )
+        .unwrap();
+
+        let opts = GainOptions {
+            root: root.clone(),
+            claude_dir: Some(claude_dir),
+            codex_dir: Some(codex_dir),
+            agy_dir: None,
+            dsh_dir: Some(dsh_dir),
+            json: true,
+        };
+        let report = compute_gain_report(&root, &opts, Some(&store))
+            .await
+            .unwrap();
+        store.shutdown().await;
+
+        assert_eq!(report.local_olem.event_count, 2);
+        assert_eq!(report.local_olem.duplicate_read_saved_bytes, 8_000);
+        assert_eq!(report.local_olem.raw_log_bytes, 32_000);
+        assert_eq!(report.local_olem.folded_log_bytes, 6_000);
+        assert_eq!(report.local_olem.log_saved_bytes, 26_000);
+        assert_eq!(report.local_olem.total_saved_bytes, 34_000);
+        assert_eq!(report.local_olem.redaction_count, 4);
+
+        // Estimated strictly separated from Measured
+        assert_eq!(report.estimated.provenance, MetricProvenance::Estimated);
+        assert_eq!(report.estimated.total_saved_tokens, 34_000 / 4);
+
+        let claude_m = report.measured.iter().find(|m| m.host == "claude").unwrap();
+        assert_eq!(claude_m.provenance, MetricProvenance::Measured);
+        assert_eq!(claude_m.cache_read_tokens, 9_000);
+        assert_eq!(claude_m.entries_measured, 1);
+
+        let claude_miss = report.missing.iter().find(|m| m.host == "claude").unwrap();
+        assert_eq!(claude_miss.provenance, MetricProvenance::Missing);
+        assert_eq!(claude_miss.entries_missing_cache_fields, 1);
+
+        let codex_m = report.measured.iter().find(|m| m.host == "codex").unwrap();
+        assert_eq!(codex_m.cache_read_tokens, 4_000);
+        assert_eq!(codex_m.input_tokens, 1_000);
+
+        let dsh_m = report.measured.iter().find(|m| m.host == "dsh").unwrap();
+        assert_eq!(dsh_m.provenance, MetricProvenance::Measured);
+        assert_eq!(dsh_m.input_tokens, 1_200);
+        assert_eq!(dsh_m.cache_read_tokens, 6_000);
+        assert_eq!(dsh_m.output_tokens, 300);
+
+        let rendered = render_gain_terminal(&report);
+        assert!(rendered.contains("provenance=estimated"));
+        assert!(rendered.contains("provenance=measured"));
+        assert!(rendered.contains("provenance=missing"));
+    }
+
+    #[tokio::test]
+    async fn agy_dual_layer_handles_rewind_checkpoint_drops_watermark_and_protobuf_enrichment() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir_all(root.join(".olem")).unwrap();
+        let store = StoreHandle::open(root.join(".olem/olem.db")).unwrap();
+
+        let agy_dir = dir.path().join("agy");
+        let conv_id = "conv-alpha-1";
+        let log_dir = agy_dir
+            .join("brain")
+            .join(conv_id)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::create_dir_all(agy_dir.join("conversations")).unwrap();
+
+        let transcript = log_dir.join("transcript.jsonl");
+        // Sequence tests:
+        // - step 1 (MODEL, model-a, cache=100000)
+        // - step 2 (MODEL, model-a, cache=90000) -> later REWOUND when a regenerated step 2 arrives!
+        // - step 2 (regenerated, model-b, cache=20000) -> prunes dead step 2, triggers `model_switch` drop!
+        // - step 3 (MODEL, model-b, cache=80000, t=+20s)
+        // - step 4 (MODEL, model-b, cache=10000, t=+400s) -> triggers `idle_ttl` (>300s)!
+        // - step 5 (MODEL, model-b, cache=60000, t=+410s)
+        // - step 6 (MODEL, model-b, cache=5000, t=+420s) -> triggers `prefix_break` (same model, 10s gap)!
+        // - step 7 (SYSTEM, CHECKPOINT, cache_read=500000, output=3200) -> spike excluded, eff ctx = 3200+12800 = 16000!
+        let lines = concat!(
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-03T10:00:00Z","model":"model-a","input_tokens":500,"cache_read_tokens":100000,"output_tokens":400}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-03T10:00:10Z","model":"model-a","input_tokens":9999,"cache_read_tokens":90000,"output_tokens":999}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-03T10:00:15Z","model":"model-b","input_tokens":600,"cache_read_tokens":20000,"output_tokens":300}"#,
+            "\n",
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-03T10:00:35Z","model":"model-b","input_tokens":400,"cache_read_tokens":80000,"output_tokens":250}"#,
+            "\n",
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-03T10:07:15Z","model":"model-b","input_tokens":700,"cache_read_tokens":10000,"output_tokens":200}"#,
+            "\n",
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-03T10:07:25Z","model":"model-b","input_tokens":300,"cache_read_tokens":60000,"output_tokens":150}"#,
+            "\n",
+            r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-03T10:07:35Z","model":"model-b","input_tokens":800,"cache_read_tokens":5000,"output_tokens":180}"#,
+            "\n",
+            r#"{"step_index":7,"source":"SYSTEM","type":"CHECKPOINT","created_at":"2026-12-03T10:08:00Z","input_tokens":1000,"cache_read_tokens":500000,"output_tokens":3200}"#,
+            "\n"
+        );
+        fs::write(&transcript, lines).unwrap();
+
+        // Build Layer 2 SQLite + Protobuf conversation DB for `conv-alpha-1`
+        let conv_db = agy_dir.join("conversations").join(format!("{conv_id}.db"));
+        {
+            let conn = Connection::open(&conv_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+            // Step metadata: created=1700000000.000s, first_token=1700000001.250s (ttft=1250ms),
+            // usage: thinking_tokens=777, visible_output_tokens=222
+            let mut usage_pb = Vec::new();
+            encode_field_varint(9, 777, &mut usage_pb);
+            encode_field_varint(10, 222, &mut usage_pb);
+            let mut step_pb = Vec::new();
+            encode_field_bytes(1, &encode_timestamp(1_700_000_000, 0), &mut step_pb);
+            encode_field_bytes(
+                6,
+                &encode_timestamp(1_700_000_001, 250_000_000),
+                &mut step_pb,
+            );
+            encode_field_bytes(9, &usage_pb, &mut step_pb);
+            conn.execute("INSERT INTO steps(idx, metadata) VALUES (1, ?1)", [step_pb])
+                .unwrap();
+
+            // gen_metadata: #2 = step_idx 1, #1 -> #19 = "gemini-3.5-pro-upstream"
+            let mut chat_pb = Vec::new();
+            encode_field_bytes(19, b"gemini-3.5-pro-upstream", &mut chat_pb);
+            let mut gen_pb = Vec::new();
+            encode_field_bytes(1, &chat_pb, &mut gen_pb);
+            encode_field_varint(2, 1, &mut gen_pb);
+            conn.execute(
+                "INSERT INTO gen_metadata(idx, data) VALUES (0, ?1)",
+                [gen_pb],
+            )
+            .unwrap();
+        }
+
+        // Also add a second conversation with a CORRUPT .db to verify silent Layer 1 fallback!
+        let conv_bad = "conv-corrupt-2";
+        let log_dir2 = agy_dir
+            .join("brain")
+            .join(conv_bad)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&log_dir2).unwrap();
+        fs::write(
+            log_dir2.join("transcript.jsonl"),
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-03T11:00:00Z","model":"model-x","input_tokens":100,"cache_read_tokens":5000,"output_tokens":50}"#.to_string() + "\n",
+        )
+        .unwrap();
+        fs::write(
+            agy_dir.join("conversations").join(format!("{conv_bad}.db")),
+            b"NOT A VALID SQLITE DATABASE AT ALL!",
+        )
+        .unwrap();
+
+        let opts = GainOptions {
+            root: root.clone(),
+            claude_dir: None,
+            codex_dir: None,
+            agy_dir: Some(agy_dir.clone()),
+            dsh_dir: None,
+            json: true,
+        };
+
+        // Pass 1: full initial scan
+        let r1 = compute_gain_report(&root, &opts, Some(&store))
+            .await
+            .unwrap();
+        let agy1 = &r1.antigravity_dual_layer;
+        assert_eq!(agy1.transcripts_scanned, 2);
+        assert_eq!(agy1.rewound_steps_pruned, 1, "dead step 2 must be pruned");
+        assert_eq!(agy1.checkpoint_events, 1);
+        assert_eq!(agy1.checkpoint_spike_tokens_excluded, 500_000);
+        assert_eq!(agy1.post_checkpoint_effective_context_tokens, vec![16_000]);
+        assert_eq!(agy1.cache_drops.model_switch, 1);
+        assert_eq!(agy1.cache_drops.idle_ttl, 1);
+        assert_eq!(agy1.cache_drops.prefix_break, 1);
+
+        // Layer 2 enriched conv-alpha-1 AND silently fell back on conv-corrupt-2!
+        assert_eq!(agy1.layer2_enrichment.conversations_enriched, 1);
+        assert_eq!(agy1.layer2_enrichment.fallback_to_layer1_only, 1);
+        assert_eq!(agy1.layer2_enrichment.total_thinking_tokens, 777);
+        assert_eq!(agy1.layer2_enrichment.total_visible_output_tokens, 222);
+        assert_eq!(agy1.layer2_enrichment.avg_ttft_ms, Some(1250.0));
+        assert_eq!(
+            agy1.layer2_enrichment
+                .upstream_models
+                .get("gemini-3.5-pro-upstream"),
+            Some(&1)
+        );
+
+        // Measured total excludes both rewound step (90000) and CHECKPOINT spike (500000)!
+        let agy_m1 = r1
+            .measured
+            .iter()
+            .find(|m| m.host == "antigravity")
+            .unwrap();
+        // conv-alpha-1 active non-checkpoint cache_read = 100000 + 20000 + 80000 + 10000 + 60000 + 5000 = 275000
+        // conv-corrupt-2 = 5000 => total 280000
+        assert_eq!(agy_m1.cache_read_tokens, 280_000);
+
+        // Pass 2 (unchanged files): hits persisted watermark with 0 incremental bytes read!
+        let r2 = compute_gain_report(&root, &opts, Some(&store))
+            .await
+            .unwrap();
+        assert_eq!(r2.antigravity_dual_layer.incremental_watermark_hits, 2);
+        assert_eq!(r2.antigravity_dual_layer.incremental_bytes_read, 0);
+
+        // Pass 3 (append one complete line + one incomplete partial line): reads ONLY the complete line!
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(
+                f,
+                r#"{{"step_index":8,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-03T10:08:10Z","model":"model-b","input_tokens":100,"cache_read_tokens":12000,"output_tokens":90}}"#
+            )
+            .unwrap();
+            write!(f, r#"{{"step_index":9,"partial_unterminated":true"#).unwrap();
+        }
+        let r3 = compute_gain_report(&root, &opts, Some(&store))
+            .await
+            .unwrap();
+        assert!(r3.antigravity_dual_layer.incremental_bytes_read > 0);
+        let agy_m3 = r3
+            .measured
+            .iter()
+            .find(|m| m.host == "antigravity")
+            .unwrap();
+        assert_eq!(agy_m3.cache_read_tokens, 292_000);
+
+        store.shutdown().await;
+    }
+}

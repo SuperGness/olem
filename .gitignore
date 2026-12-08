@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.db
+*.db-wal
+*.db-shm
+.olem/
+.DS_Store
+bench-runs/
+.claude/settings.local.json
+*.olem.bak
+

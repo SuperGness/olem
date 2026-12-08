@@ -1,0 +1,2849 @@
+use anyhow::Result;
+use olem_firewall::{
+    order_u_shaped, redact_json_strings, redact_secrets, redact_secrets_keep_lines,
+};
+use olem_proto::{
+    AGY_SLICE_INLINE_CAP_BYTES, ApplyRequest, ApplyResponse, CodeModeRequest, DaemonRequest,
+    DaemonResponse, EditStatus, ExploreRequest, ExploreResponse, ExploreResultItem, HostKind,
+    ImpactRequest, ImpactResponse, OlemMode, VerifyRequest, VerifyResponse, VerifyStatus,
+};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::{RequestContext, RoleServer, ServiceExt};
+use rmcp::{ErrorData as McpError, ServerHandler};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
+
+use crate::daemon::{DaemonClient, DaemonSessionClient};
+use crate::engine::OlemEngine;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BinarySignature {
+    pub modified: Option<SystemTime>,
+    pub len: u64,
+}
+
+impl BinarySignature {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+}
+
+/// Returns true if the on-disk executable `(mtime, len)` changed since server startup.
+pub fn has_binary_changed(path: &Path, initial: BinarySignature) -> bool {
+    BinarySignature::from_path(path).is_some_and(|cur| cur != initial)
+}
+
+fn suggest_mcp_param(tool_name: &str, bad_key: &str) -> Option<&'static str> {
+    match (tool_name, bad_key) {
+        ("olem_impact", "files" | "file" | "path" | "target_paths") => Some("paths"),
+        ("olem_impact", "symbol" | "sym") => Some("symbols"),
+        ("olem_impact", "variable") => Some("var"),
+        ("olem_explore", "files" | "file" | "paths") => Some("read_files"),
+        ("olem_explore", "outlines" | "outline") => Some("outline_paths"),
+        ("olem_explore", "slices") => Some("read_slices"),
+        ("olem_explore", "query" | "pattern") => Some("queries"),
+        ("olem_apply", "edit" | "changes" | "hunks") => Some("edits"),
+        ("olem_verify", "files" | "paths") => Some("changed_files"),
+        ("olem_verify", "cmd" | "command") => Some("commands"),
+        ("olem_code_mode", "script" | "ts" | "js") => Some("code"),
+        _ => None,
+    }
+}
+
+fn suggest_nested_field(context: &str, bad_key: &str) -> Option<&'static str> {
+    match (context, bad_key) {
+        (
+            "query:lexical" | "query:regex" | "query:ast" | "slice",
+            "paths" | "file" | "files" | "dir",
+        ) => Some("path"),
+        ("query:lexical" | "query:regex" | "query:ast", "query" | "text" | "regex") => {
+            Some("pattern")
+        }
+        ("query:lexical" | "query:regex" | "query:ast", "limit") => Some("max_results"),
+        ("query:ast", "language" | "file_type" | "fileType") => Some("lang"),
+        ("query:git", "query" | "q" | "cmd" | "command" | "pattern") => Some("args"),
+        ("query:outline", "path" | "file" | "files") => Some("paths"),
+        ("query:spill", "id") => Some("spill_id"),
+        ("slice", "start") => Some("start_line"),
+        ("slice", "end") => Some("end_line"),
+        ("edit", "file" | "files" | "paths") => Some("path"),
+        ("edit", "hunks" | "edits" | "changes") => Some("blocks"),
+        ("edit" | "block", "content") => Some("replacement"),
+        ("block", "old" | "from") => Some("target"),
+        ("block", "new" | "to") => Some("replacement"),
+        _ => None,
+    }
+}
+
+fn nested_example_hint(context: &str) -> &'static str {
+    match context {
+        "query:git" => "; e.g. {\"kind\":\"git\",\"args\":\"status --short\"}",
+        "query:lexical" => "; e.g. {\"kind\":\"lexical\",\"pattern\":\"foo\",\"path\":\"src\"}",
+        "query:regex" => "; e.g. {\"kind\":\"regex\",\"pattern\":\"fn \\\\w+\"}",
+        "query:ast" => "; e.g. {\"kind\":\"ast\",\"pattern\":\"fn $N()\",\"lang\":\"rust\"}",
+        "query:outline" => "; e.g. {\"kind\":\"outline\",\"paths\":[\"src/lib.rs\"]}",
+        "query:spill" => "; e.g. {\"kind\":\"spill\",\"spill_id\":\"spill-...\",\"query\":\"err\"}",
+        "slice" => "; e.g. {\"path\":\"src/lib.rs\",\"start_line\":1,\"end_line\":40}",
+        "edit" => "; e.g. {\"path\":\"src/lib.rs\",\"target\":\"old\",\"replacement\":\"new\"}",
+        "block" => "; e.g. {\"target\":\"old\",\"replacement\":\"new\"}",
+        _ => "",
+    }
+}
+
+fn check_allowed_obj_keys(
+    obj: &JsonObject,
+    allowed: &[&str],
+    item_label: &str,
+    suggest_ctx: &str,
+) -> Result<()> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            let hint = suggest_nested_field(suggest_ctx, key)
+                .map(|s| format!("; did you mean '{s}'?"))
+                .unwrap_or_default();
+            let ex = nested_example_hint(suggest_ctx);
+            anyhow::bail!(
+                "unknown field '{key}' in {item_label}{hint} (allowed: {}){ex}",
+                allowed.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn strip_host_wrapper_fields(args: &mut JsonObject) {
+    args.remove("toolSummary");
+    args.remove("waitForPreviousTools");
+    // DeepSeek Harness (DSH) native tool escalation wrapper fields
+    args.remove("sandbox_permissions");
+    args.remove("justification");
+}
+
+fn try_rename_str_or_wrap_arr(
+    obj: &mut JsonObject,
+    alias: &str,
+    target: &str,
+    label: &str,
+    notes: &mut Vec<String>,
+) {
+    if obj.contains_key(target) {
+        return;
+    }
+    let Some(val) = obj.get(alias) else {
+        return;
+    };
+    let converted = match val {
+        Value::String(_) => Value::Array(vec![val.clone()]),
+        Value::Array(arr) if arr.iter().all(Value::is_string) => val.clone(),
+        _ => return,
+    };
+    obj.remove(alias);
+    obj.insert(target.to_string(), converted);
+    notes.push(format!("{label}{alias}→{target}"));
+}
+
+fn try_rename_obj_or_arr(
+    obj: &mut JsonObject,
+    alias: &str,
+    target: &str,
+    label: &str,
+    notes: &mut Vec<String>,
+) {
+    if obj.contains_key(target) {
+        return;
+    }
+    let Some(val) = obj.get(alias) else {
+        return;
+    };
+    let converted = match val {
+        Value::Object(_) => Value::Array(vec![val.clone()]),
+        Value::Array(_) => val.clone(),
+        _ => return,
+    };
+    obj.remove(alias);
+    obj.insert(target.to_string(), converted);
+    notes.push(format!("{label}{alias}→{target}"));
+}
+
+fn try_rename_single_str(
+    obj: &mut JsonObject,
+    alias: &str,
+    target: &str,
+    unwrap_single_arr: bool,
+    label: &str,
+    notes: &mut Vec<String>,
+) {
+    if obj.contains_key(target) {
+        return;
+    }
+    let Some(val) = obj.get(alias) else {
+        return;
+    };
+    let converted = match val {
+        Value::String(_) => val.clone(),
+        Value::Array(arr) if unwrap_single_arr && arr.len() == 1 && arr[0].is_string() => {
+            arr[0].clone()
+        }
+        _ => return,
+    };
+    obj.remove(alias);
+    obj.insert(target.to_string(), converted);
+    notes.push(format!("{label}{alias}→{target}"));
+}
+
+fn try_rename_u64(
+    obj: &mut JsonObject,
+    alias: &str,
+    target: &str,
+    label: &str,
+    notes: &mut Vec<String>,
+) {
+    if obj.contains_key(target) {
+        return;
+    }
+    if obj.get(alias).and_then(Value::as_u64).is_none() {
+        return;
+    }
+    if let Some(val) = obj.remove(alias) {
+        obj.insert(target.to_string(), val);
+        notes.push(format!("{label}{alias}→{target}"));
+    }
+}
+
+fn quote_git_arg_for_split(arg: &str) -> String {
+    if arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || c == '\'' || c == '"')
+    {
+        format!("'{}'", arg.replace('\'', "'\"'\"'"))
+    } else {
+        arg.to_string()
+    }
+}
+
+fn normalize_mcp_aliases(tool_name: &str, args: &mut JsonObject) -> Vec<String> {
+    let mut notes = Vec::new();
+    match tool_name {
+        "olem_explore" => {
+            // Note: top-level `query` / `pattern` are intentionally NOT normalized (ambiguous).
+            for a in ["files", "file", "paths"] {
+                try_rename_str_or_wrap_arr(args, a, "read_files", "", &mut notes);
+            }
+            for a in ["outlines", "outline"] {
+                try_rename_str_or_wrap_arr(args, a, "outline_paths", "", &mut notes);
+            }
+            try_rename_obj_or_arr(args, "slices", "read_slices", "", &mut notes);
+
+            if let Some(Value::Array(queries)) = args.get_mut("queries") {
+                for (i, item) in queries.iter_mut().enumerate() {
+                    let Some(qobj) = item.as_object_mut() else {
+                        continue;
+                    };
+                    if !qobj.contains_key("kind") {
+                        let inferred = if qobj.contains_key("args") {
+                            Some("git")
+                        } else if qobj.contains_key("spill_id") {
+                            Some("spill")
+                        } else if qobj.contains_key("paths") {
+                            Some("outline")
+                        } else if qobj.contains_key("pattern") {
+                            Some("lexical")
+                        } else {
+                            None
+                        };
+                        if let Some(k) = inferred {
+                            qobj.insert("kind".to_string(), Value::String(k.to_string()));
+                            notes.push(format!("queries[{i}].kind inferred={k}"));
+                        }
+                    }
+                    let kind = qobj
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let ctx = format!("query:{kind}");
+                    let prefix = format!("queries[{i}].");
+                    let keys: Vec<String> = qobj.keys().cloned().collect();
+                    for k in keys {
+                        let Some(target) = suggest_nested_field(&ctx, &k) else {
+                            continue;
+                        };
+                        match target {
+                            "paths" => {
+                                try_rename_str_or_wrap_arr(qobj, &k, target, &prefix, &mut notes)
+                            }
+                            "path" => {
+                                try_rename_single_str(qobj, &k, target, true, &prefix, &mut notes)
+                            }
+                            "args" | "pattern" | "lang" | "spill_id" => {
+                                try_rename_single_str(qobj, &k, target, false, &prefix, &mut notes)
+                            }
+                            "max_results" => try_rename_u64(qobj, &k, target, &prefix, &mut notes),
+                            _ => {}
+                        }
+                    }
+                    if kind == "git"
+                        && let Some(Value::Array(arr)) = qobj.get("args")
+                        && arr.iter().all(Value::is_string)
+                    {
+                        let joined = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(quote_git_arg_for_split)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        qobj.insert("args".to_string(), Value::String(joined));
+                        notes.push(format!("{prefix}args array→string"));
+                    }
+                }
+            }
+
+            if let Some(Value::Array(slices)) = args.get_mut("read_slices") {
+                for (i, item) in slices.iter_mut().enumerate() {
+                    let Some(sobj) = item.as_object_mut() else {
+                        continue;
+                    };
+                    let prefix = format!("read_slices[{i}].");
+                    let keys: Vec<String> = sobj.keys().cloned().collect();
+                    for k in keys {
+                        let Some(target) = suggest_nested_field("slice", &k) else {
+                            continue;
+                        };
+                        match target {
+                            "path" => {
+                                try_rename_single_str(sobj, &k, target, true, &prefix, &mut notes)
+                            }
+                            "start_line" | "end_line" => {
+                                try_rename_u64(sobj, &k, target, &prefix, &mut notes)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        "olem_apply" => {
+            for a in ["edit", "changes", "hunks"] {
+                try_rename_obj_or_arr(args, a, "edits", "", &mut notes);
+            }
+            if let Some(Value::Array(edits)) = args.get_mut("edits") {
+                for (i, item) in edits.iter_mut().enumerate() {
+                    let Some(eobj) = item.as_object_mut() else {
+                        continue;
+                    };
+                    let prefix = format!("edits[{i}].");
+                    for a in ["file", "files", "paths"] {
+                        try_rename_single_str(eobj, a, "path", true, &prefix, &mut notes);
+                    }
+                    for a in ["hunks", "edits", "changes"] {
+                        try_rename_obj_or_arr(eobj, a, "blocks", &prefix, &mut notes);
+                    }
+                    if eobj.contains_key("content") {
+                        let has_match_key = eobj.contains_key("target")
+                            || eobj.contains_key("symbol")
+                            || eobj.contains_key("old_string")
+                            || eobj.contains_key("old_text");
+                        let dest = if has_match_key {
+                            "replacement"
+                        } else {
+                            "create"
+                        };
+                        try_rename_single_str(eobj, "content", dest, false, &prefix, &mut notes);
+                    }
+                    if let Some(Value::Array(blocks)) = eobj.get_mut("blocks") {
+                        for (j, bitem) in blocks.iter_mut().enumerate() {
+                            let Some(bobj) = bitem.as_object_mut() else {
+                                continue;
+                            };
+                            let bprefix = format!("edits[{i}].blocks[{j}].");
+                            for a in ["old", "from"] {
+                                try_rename_single_str(
+                                    bobj, a, "target", false, &bprefix, &mut notes,
+                                );
+                            }
+                            for a in ["new", "to", "content"] {
+                                try_rename_single_str(
+                                    bobj,
+                                    a,
+                                    "replacement",
+                                    false,
+                                    &bprefix,
+                                    &mut notes,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "olem_verify" => {
+            for a in ["files", "paths"] {
+                try_rename_str_or_wrap_arr(args, a, "changed_files", "", &mut notes);
+            }
+            for a in ["cmd", "command"] {
+                try_rename_str_or_wrap_arr(args, a, "commands", "", &mut notes);
+            }
+        }
+        "olem_impact" => {
+            for a in ["files", "file", "path", "target_paths"] {
+                try_rename_str_or_wrap_arr(args, a, "paths", "", &mut notes);
+            }
+            for a in ["symbol", "sym"] {
+                try_rename_str_or_wrap_arr(args, a, "symbols", "", &mut notes);
+            }
+            try_rename_single_str(args, "variable", "var", false, "", &mut notes);
+        }
+        "olem_code_mode" => {
+            for a in ["script", "ts", "js"] {
+                try_rename_single_str(args, a, "code", false, "", &mut notes);
+            }
+        }
+        _ => {}
+    }
+    notes
+}
+
+fn prepend_alias_notes(text: String, notes: &[String]) -> String {
+    if notes.is_empty() {
+        text
+    } else {
+        format!("[olem note] normalized: {}\n{text}", notes.join("; "))
+    }
+}
+
+fn validate_mcp_tool_fields(tool_name: &str, args: &JsonObject) -> Result<()> {
+    if tool_name == "olem_verify" && args.contains_key("allow_network") {
+        anyhow::bail!(
+            "parameter 'allow_network' is disallowed in MCP tool calls; configure '[verify] allow_network = true' in user config (~/.config/olem/config.toml) or set OLEM_VERIFY_ALLOW_NETWORK=1"
+        );
+    }
+
+    let allowed: &[&str] = match tool_name {
+        "olem_explore" => &[
+            "worktree_root",
+            "queries",
+            "outline_paths",
+            "read_slices",
+            "read_files",
+            "max_inline_bytes",
+            "warp_grep",
+        ],
+        "olem_apply" => &["worktree_root", "op_id", "edits", "verify", "best_effort"],
+        "olem_verify" => &[
+            "worktree_root",
+            "scope",
+            "changed_files",
+            "commands",
+            "expected_post_apply_hashes",
+            "mutate",
+            "mode",
+            "mutation_core_dirs",
+            "op_id",
+        ],
+        "olem_impact" => &[
+            "worktree_root",
+            "symbols",
+            "paths",
+            "line",
+            "var",
+            "run_checks",
+            "error_hint",
+        ],
+        "olem_code_mode" => &[
+            "worktree_root",
+            "code",
+            "coop_timeout_ms",
+            "kill_timeout_ms",
+            "js_quota_bytes",
+            "managed_quota_bytes",
+            "max_output_bytes",
+        ],
+        _ => return Ok(()),
+    };
+
+    for key in args.keys() {
+        if !allowed.contains(&key.as_str()) {
+            let visible: Vec<&str> = allowed
+                .iter()
+                .copied()
+                .filter(|&k| k != "worktree_root" && k != "expected_post_apply_hashes")
+                .collect();
+            let hint = suggest_mcp_param(tool_name, key)
+                .map(|s| format!("; did you mean '{s}'?"))
+                .unwrap_or_default();
+            anyhow::bail!(
+                "unknown parameter '{key}' for {tool_name}{hint} (allowed: {})",
+                visible.join(", ")
+            );
+        }
+    }
+
+    if tool_name == "olem_explore" {
+        if let Some(Value::Array(queries)) = args.get("queries") {
+            for (idx, item) in queries.iter().enumerate() {
+                if let Value::Object(qobj) = item {
+                    let kind = qobj.get("kind").and_then(Value::as_str).unwrap_or("");
+                    match kind {
+                        "lexical" | "regex" => check_allowed_obj_keys(
+                            qobj,
+                            &[
+                                "kind",
+                                "pattern",
+                                "path",
+                                "glob",
+                                "case_sensitive",
+                                "word",
+                                "output_mode",
+                                "max_results",
+                            ],
+                            &format!("queries[{idx}] (kind='{kind}')"),
+                            &format!("query:{kind}"),
+                        )?,
+                        "ast" => check_allowed_obj_keys(
+                            qobj,
+                            &["kind", "pattern", "lang", "path", "glob", "max_results"],
+                            &format!("queries[{idx}] (kind='ast')"),
+                            "query:ast",
+                        )?,
+                        "git" => check_allowed_obj_keys(
+                            qobj,
+                            &["kind", "args"],
+                            &format!("queries[{idx}] (kind='git')"),
+                            "query:git",
+                        )?,
+                        "outline" => check_allowed_obj_keys(
+                            qobj,
+                            &["kind", "paths"],
+                            &format!("queries[{idx}] (kind='outline')"),
+                            "query:outline",
+                        )?,
+                        "spill" => check_allowed_obj_keys(
+                            qobj,
+                            &["kind", "spill_id", "query", "offset", "limit"],
+                            &format!("queries[{idx}] (kind='spill')"),
+                            "query:spill",
+                        )?,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(Value::Array(slices)) = args.get("read_slices") {
+            for (idx, item) in slices.iter().enumerate() {
+                if let Value::Object(sobj) = item {
+                    check_allowed_obj_keys(
+                        sobj,
+                        &["path", "start_line", "end_line", "symbol", "fresh"],
+                        &format!("read_slices[{idx}]"),
+                        "slice",
+                    )?;
+                }
+            }
+        }
+    } else if tool_name == "olem_apply"
+        && let Some(Value::Array(edits)) = args.get("edits")
+    {
+        for (idx, item) in edits.iter().enumerate() {
+            if let Value::Object(eobj) = item {
+                check_allowed_obj_keys(
+                    eobj,
+                    &[
+                        "mode",
+                        "path",
+                        "symbol",
+                        "replacement",
+                        "target",
+                        "old_string",
+                        "old_text",
+                        "new_string",
+                        "new_text",
+                        "start_line",
+                        "end_line",
+                        "replace_all",
+                        "insert",
+                        "insert_before",
+                        "insert_after",
+                        "blocks",
+                        "create",
+                        "overwrite",
+                        "draft",
+                    ],
+                    &format!("edits[{idx}]"),
+                    "edit",
+                )?;
+                if let Some(Value::Array(blocks)) = eobj.get("blocks") {
+                    for (bidx, bitem) in blocks.iter().enumerate() {
+                        if let Value::Object(bobj) = bitem {
+                            check_allowed_obj_keys(
+                                bobj,
+                                &[
+                                    "target",
+                                    "old_string",
+                                    "old_text",
+                                    "replacement",
+                                    "new_string",
+                                    "new_text",
+                                    "start_line",
+                                    "end_line",
+                                    "replace_all",
+                                ],
+                                &format!("edits[{idx}].blocks[{bidx}]"),
+                                "block",
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn next_mcp_session_id() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("mcp-{}-{n}", std::process::id())
+}
+
+fn schema_obj(val: Value) -> Arc<JsonObject> {
+    match val {
+        Value::Object(map) => Arc::new(map),
+        _ => Arc::new(JsonObject::new()),
+    }
+}
+
+/// Returns the 3 M1/lite MCP tools (valid Gemini array `items`; compact schema).
+pub fn m1_tool_definitions() -> Vec<Tool> {
+    tool_definitions_for_mode(OlemMode::Lite)
+}
+
+/// Returns the active tool set for `OlemMode`:
+/// - `Lite`: 3 core tools (`olem_explore`, `olem_apply`, `olem_verify`)
+/// - `Full` / `Ultra`: all 5 tools (`+ olem_impact`, `+ olem_code_mode`)
+///
+/// Total serialized JSON across ALL 5 tools stays strictly `<= 1,843` bytes with valid `items`
+/// on every `"type": "array"` node for Gemini `FunctionDeclaration` compatibility.
+pub fn tool_definitions_for_mode(mode: OlemMode) -> Vec<Tool> {
+    tool_definitions_with_sidecar(mode, false)
+}
+
+/// Returns active MCP tool schemas with optional inference sidecar capabilities (`draft` fast-apply
+/// and `warp_grep` pruning) dynamically hidden whenever no healthy sidecar is available.
+pub fn tool_definitions_with_sidecar(mode: OlemMode, sidecar_active: bool) -> Vec<Tool> {
+    let mut explore_props = serde_json::Map::new();
+    explore_props.insert(
+        "queries".into(),
+        json!({
+            "type": "array",
+            "description": "kind=lexical|regex{pattern,path?,glob?}|ast{pattern,lang}|git{args}|spill{spill_id,query?}",
+            "items": { "type": "object" }
+        }),
+    );
+    explore_props.insert(
+        "outline_paths".into(),
+        json!({ "type": "array", "items": { "type": "string" } }),
+    );
+    explore_props.insert(
+        "read_slices".into(),
+        json!({ "type": "array", "items": { "type": "object" } }),
+    );
+    explore_props.insert(
+        "read_files".into(),
+        json!({
+            "type": "array",
+            "description": "path[:s-e|#Sym][?fresh]",
+            "items": { "type": "string" }
+        }),
+    );
+    if sidecar_active {
+        explore_props.insert("warp_grep".into(), json!({ "type": "boolean" }));
+    }
+
+    let edit_desc = if sidecar_active {
+        "{path,target,replacement}|{path,symbol,replacement}|{path,create|draft}"
+    } else {
+        "{path,target,replacement}|{path,symbol,replacement}|{path,create}"
+    };
+
+    let mut tools = vec![
+        Tool::new(
+            "olem_explore",
+            "Batch search/ast/git/spill, outlines, path#Sym slices.",
+            schema_obj(json!({
+                "type": "object",
+                "properties": explore_props
+            })),
+        ),
+        Tool::new(
+            "olem_apply",
+            "Multi-file edit+AST gate+verify.",
+            schema_obj(json!({
+                "type": "object",
+                "required": ["edits"],
+                "properties": {
+                    "edits": {
+                        "type": "array",
+                        "description": edit_desc,
+                        "items": { "type": "object" }
+                    },
+                    "best_effort": { "type": "boolean" },
+                    "op_id": { "type": "string" },
+                    "verify": { "type": "string", "enum": ["affected", "full"] }
+                }
+            })),
+        ),
+        Tool::new(
+            "olem_verify",
+            "Isolated snapshot verify.",
+            schema_obj(json!({
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "enum": ["affected", "full"] },
+                    "changed_files": { "type": "array", "items": { "type": "string" } },
+                    "commands": { "type": "array", "items": { "type": "string" } },
+                    "mutate": { "type": "boolean" }
+                }
+            })),
+        ),
+    ];
+
+    if mode != OlemMode::Lite {
+        tools.push(Tool::new(
+            "olem_impact",
+            "Callers, co-change, slice, checks & fix hints.",
+            schema_obj(json!({
+                "type": "object",
+                "properties": {
+                    "symbols": { "type": "array", "items": { "type": "string" } },
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "line": { "type": "integer" },
+                    "var": { "type": "string" },
+                    "error_hint": { "type": "string" },
+                    "run_checks": { "type": "boolean" }
+                }
+            })),
+        ));
+        tools.push(Tool::new(
+            "olem_code_mode",
+            "Read-only TS sandbox using olem SDK.",
+            schema_obj(json!({
+                "type": "object",
+                "required": ["code"],
+                "properties": {
+                    "code": { "type": "string" },
+                    "max_output_bytes": { "type": "integer" }
+                }
+            })),
+        ));
+    }
+
+    tools
+}
+
+fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let kept: String = trimmed.chars().take(max_chars).collect();
+    format!("{kept}\n… [truncated to {max_chars} chars]")
+}
+
+fn format_cmds_backticked(targets: &[String]) -> String {
+    if targets.is_empty() {
+        "`<none>`".to_string()
+    } else {
+        targets
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(" && ")
+    }
+}
+
+/// Renders a `VerifyResponse` as compact, failure-biased plain text for MCP `ContentBlock::text`.
+/// Passing runs stay a single concise line including the exact executed command(s) so the model
+/// knows it does not need to re-run them; failing runs retain full diagnostic detail.
+pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let cmds = format_cmds_backticked(&v.executed_targets);
+    let secs = v.duration_ms as f64 / 1000.0;
+
+    if v.tainted_by_concurrent_edit {
+        lines
+            .push("verify: TAINTED — files changed during verification; re-run olem_verify".into());
+    } else if v.zero_tests_executed {
+        let uncov = if v.uncovered_scope.is_empty() {
+            "none listed".to_string()
+        } else {
+            v.uncovered_scope.join(", ")
+        };
+        lines.push(format!(
+            "verify: ZERO tests executed (uncovered: {uncov}) — add or select tests"
+        ));
+    } else if v.passed {
+        let cnt = match v.executed_test_count {
+            Some(n) => format!("{n} tests passed"),
+            None => "passed".to_string(),
+        };
+        let mut flags = Vec::new();
+        if v.snapshot_isolated {
+            flags.push("isolated snapshot");
+        }
+        if v.write_fenced {
+            flags.push("write-fenced");
+        }
+        let flag_str = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", flags.join(", "))
+        };
+        lines.push(format!(
+            "verify PASSED: {cmds} → {cnt} ({secs:.1}s{flag_str})"
+        ));
+    } else {
+        lines.push(format!(
+            "verify FAILED: {cmds} exit={} ({secs:.1}s)",
+            v.exit_code
+        ));
+        let cleaned_output = strip_verify_internal_banners(&v.output);
+        if !cleaned_output.trim().is_empty() {
+            lines.push(truncate_utf8_chars(cleaned_output, 3_000));
+        }
+        if let Some(ref diag) = v.diagnostic_snapshot {
+            let mut d = format!("diagnostic ({:?}): {}", diag.diagnostic_source, diag.reason);
+            if let Some(ref ft) = diag.failed_test {
+                d.push_str(&format!(" | test={ft}"));
+            }
+            lines.push(d);
+            for fr in diag.frames.iter().take(3) {
+                let loc = match (&fr.file, fr.line) {
+                    (Some(f), Some(l)) => format!(" {f}:{l}"),
+                    (Some(f), None) => format!(" {f}"),
+                    _ => String::new(),
+                };
+                lines.push(format!("  frame: {}{loc}", fr.function));
+            }
+            let slice_already_shown = diag
+                .source_slice
+                .iter()
+                .map(|s| s.trim())
+                .find(|s| !s.is_empty())
+                .is_some_and(|first| cleaned_output.contains(first));
+            if !diag.source_slice.is_empty() && !slice_already_shown {
+                lines.push(format!(
+                    "  slice:\n    {}",
+                    diag.source_slice.join("\n    ")
+                ));
+            }
+        }
+        if let Some(ref sid) = v.spill_id {
+            lines.push(format!("spill_id={sid}"));
+        }
+    }
+
+    for sc in &v.shell_checks {
+        if !sc.valid {
+            let err = sc.error.as_deref().unwrap_or("invalid shell syntax");
+            lines.push(format!("shell_check invalid `{}`: {err}", sc.command));
+        }
+    }
+
+    if let Some(ref mr) = v.mutation_report {
+        lines.push(
+            olem_verify::mutation::format_mutation_summary_line(mr)
+                .trim_end()
+                .to_string(),
+        );
+    }
+
+    if let Some(ref warn) = v.persistence_warning {
+        lines.push(format!("warning: {warn}"));
+    }
+
+    lines.join("\n")
+}
+
+/// Renders an `ApplyResponse` as compact, failure-biased plain text for MCP `ContentBlock::text`.
+pub fn render_apply_mcp_text(resp: &ApplyResponse) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let status_word = match resp.edit_status {
+        EditStatus::Committed => "committed",
+        EditStatus::PartiallyCommitted => "partially_committed",
+        EditStatus::AbortedAst => "aborted_ast",
+        EditStatus::AbortedConflict => "aborted_conflict",
+    };
+    let op_suffix = resp
+        .op_id
+        .as_deref()
+        .map(|id| format!(" op={id}"))
+        .unwrap_or_default();
+    lines.push(format!(
+        "{status_word} {} file(s){op_suffix}",
+        resp.files.len()
+    ));
+
+    for f in &resp.files {
+        let summary = if !f.modified_symbols.is_empty() {
+            f.modified_symbols.join(", ")
+        } else if !f.changed_ranges.is_empty() {
+            f.changed_ranges.join(",")
+        } else {
+            String::new()
+        };
+        if summary.is_empty() {
+            lines.push(format!("  {}", f.path));
+        } else {
+            lines.push(format!("  {}: {summary}", f.path));
+        }
+    }
+
+    for ff in &resp.failed_files {
+        lines.push(format!("FAILED {}: {}", ff.path, ff.error));
+        if let Some(ref ad) = ff.ast_diagnostic {
+            lines.push(format!(
+                "  ast {}:{}:{} {} (+{} err)\n{}",
+                ad.path, ad.line, ad.column, ad.kind, ad.new_errors, ad.context_snippet
+            ));
+        }
+    }
+    for ad in &resp.ast_diagnostics {
+        let already_shown = resp.failed_files.iter().any(|ff| {
+            ff.ast_diagnostic
+                .as_ref()
+                .is_some_and(|d| d.path == ad.path && d.line == ad.line && d.column == ad.column)
+        });
+        if !already_shown {
+            lines.push(format!(
+                "ast {}:{}:{} {} (+{} err)\n{}",
+                ad.path, ad.line, ad.column, ad.kind, ad.new_errors, ad.context_snippet
+            ));
+        }
+    }
+    if let Some(ref err) = resp.error
+        && !resp.failed_files.iter().any(|ff| &ff.error == err)
+    {
+        lines.push(format!("error: {err}"));
+    }
+
+    let mut had_failure = resp.edit_status != EditStatus::Committed
+        || !resp.failed_files.is_empty()
+        || !resp.ast_diagnostics.is_empty()
+        || resp.error.is_some();
+
+    match resp.verify_status {
+        VerifyStatus::NotRequested => {
+            lines.push("verify: not requested".into());
+        }
+        VerifyStatus::SkippedEditAborted => {
+            lines.push("verify: skipped_edit_aborted".into());
+        }
+        VerifyStatus::SkippedPartialCommit => {
+            lines.push("verify: skipped_partial_commit".into());
+        }
+        VerifyStatus::Passed => {
+            if let Some(ref vr) = resp.verify_report {
+                lines.push(render_verify_mcp_text(vr));
+            } else {
+                lines.push("verify PASSED".into());
+            }
+        }
+        VerifyStatus::Failed => {
+            had_failure = true;
+            if let Some(ref vr) = resp.verify_report {
+                lines.push(render_verify_mcp_text(vr));
+            } else {
+                lines.push("verify FAILED".into());
+            }
+        }
+        VerifyStatus::UncoveredZeroTests => {
+            had_failure = true;
+            if let Some(ref vr) = resp.verify_report {
+                lines.push(render_verify_mcp_text(vr));
+            } else {
+                lines.push("verify: ZERO tests executed — add or select tests".into());
+            }
+        }
+        VerifyStatus::TaintedByConcurrentEdit => {
+            had_failure = true;
+            lines.push(
+                "verify: TAINTED — files changed during verification; re-run olem_verify".into(),
+            );
+        }
+        VerifyStatus::InfraError => {
+            had_failure = true;
+            if let Some(ref vr) = resp.verify_report {
+                let snippet = truncate_utf8_chars(&vr.output, 800);
+                if snippet.is_empty() {
+                    lines.push("verify: infra_error".into());
+                } else {
+                    lines.push(format!("verify: infra_error\n{snippet}"));
+                }
+                if let Some(ref warn) = vr.persistence_warning {
+                    lines.push(format!("warning: {warn}"));
+                }
+            } else {
+                lines.push("verify: infra_error".into());
+            }
+        }
+    }
+
+    if had_failure && let Some(ref id) = resp.op_id {
+        lines.push(format!("details: olem status --op {id}"));
+    }
+
+    lines.join("\n")
+}
+
+fn strip_verify_internal_banners(output: &str) -> &str {
+    let mut rest = output;
+    loop {
+        let trimmed = rest.trim_start_matches('\n');
+        if trimmed.starts_with("[Verified FAIL |") || trimmed.starts_with("[Diagnostic |") {
+            match trimmed.find('\n') {
+                Some(nl) => rest = &trimmed[nl + 1..],
+                None => return "",
+            }
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn append_archive_capped_lines<T, FPath, FRender>(
+    sec: &mut String,
+    items: &[T],
+    path_fn: FPath,
+    render_fn: FRender,
+) where
+    FPath: Fn(&T) -> &str,
+    FRender: Fn(&mut String, &T),
+{
+    let mut primary: Vec<&T> = Vec::new();
+    let mut aux: Vec<&T> = Vec::new();
+    for item in items {
+        if olem_graph::map::is_aux_or_archive_rel(path_fn(item)) {
+            aux.push(item);
+        } else {
+            primary.push(item);
+        }
+    }
+    if !primary.is_empty() && aux.len() > 2 {
+        for item in primary {
+            render_fn(sec, item);
+        }
+        for item in aux.iter().take(2) {
+            render_fn(sec, item);
+        }
+        let omitted = &aux[2..];
+        let mut dirs: Vec<&str> = Vec::new();
+        for item in omitted {
+            let p = path_fn(item);
+            let top = p.split('/').next().unwrap_or(p);
+            if !dirs.contains(&top) {
+                dirs.push(top);
+                if dirs.len() == 3 {
+                    break;
+                }
+            }
+        }
+        let hint_dir = dirs.first().copied().unwrap_or("legacy");
+        sec.push_str(&format!(
+            "\n  ... [+{} more in archive/fixture dirs ({}); pass path=\"{}/\" to inspect]",
+            omitted.len(),
+            dirs.join(", "),
+            hint_dir
+        ));
+    } else {
+        for item in items {
+            render_fn(sec, item);
+        }
+    }
+}
+
+/// Renders a single `ExploreResultItem` as compact, unescaped plain text for MCP or per-item
+/// spill sizing. Returns `None` only when an `Outlines` or `Slices` item contains zero entries.
+pub(crate) fn render_explore_item_text(item: &ExploreResultItem) -> Option<String> {
+    match item {
+        ExploreResultItem::Matches {
+            query_index,
+            pattern,
+            total_matches,
+            count_truncated,
+            matches,
+            files,
+        } => {
+            let plus = if *count_truncated { "+" } else { "" };
+            let mut sec = format!(
+                "=== Matches [q#{query_index} pattern=\"{pattern}\" total={total_matches}{plus}] ==="
+            );
+            if !files.is_empty() {
+                append_archive_capped_lines(
+                    &mut sec,
+                    files,
+                    |f| f.as_str(),
+                    |out, f| {
+                        out.push('\n');
+                        out.push_str(f);
+                    },
+                );
+            } else {
+                append_archive_capped_lines(
+                    &mut sec,
+                    matches,
+                    |m| m.path.as_str(),
+                    |out, m| {
+                        out.push_str(&format!("\n{}:{}:{}: {}", m.path, m.line, m.column, m.text));
+                    },
+                );
+            }
+            Some(sec)
+        }
+        ExploreResultItem::Git {
+            query_index,
+            args,
+            output,
+        } => Some(format!(
+            "=== Git [q#{query_index} git {args}] ===\n{output}"
+        )),
+        ExploreResultItem::Outlines { outlines } => {
+            if outlines.is_empty() {
+                return None;
+            }
+            let mut secs = Vec::with_capacity(outlines.len());
+            for o in outlines {
+                let mut sec = format!(
+                    "=== Outline {} ({}, {}L) ===",
+                    o.path,
+                    o.grammar.as_str(),
+                    o.total_lines
+                );
+                for s in &o.symbols {
+                    sec.push_str(&format!(
+                        "\n  L{}-L{} [{}] {}: {}",
+                        s.start_line, s.end_line, s.kind, s.name, s.signature
+                    ));
+                }
+                if o.total_lines >= 200 {
+                    sec.push_str(&format!(
+                        "\n  [Tip: fetch exact spans via olem_explore read_files: [\"{}#Symbol\", \"{}#imports\"] instead of full-file Read]",
+                        o.path, o.path
+                    ));
+                }
+                secs.push(sec);
+            }
+            Some(secs.join("\n\n"))
+        }
+        ExploreResultItem::Slices { slices } => {
+            if slices.is_empty() {
+                return None;
+            }
+            let mut secs = Vec::with_capacity(slices.len());
+            for s in slices {
+                let hdr = if s.cache_hit {
+                    format!(
+                        "=== Slice {}:L{}-L{} ({}L, cache_hit=true, saved={}B) ===",
+                        s.path, s.start_line, s.end_line, s.total_lines, s.saved_bytes
+                    )
+                } else {
+                    format!(
+                        "=== Slice {}:L{}-L{} ({}L) ===",
+                        s.path, s.start_line, s.end_line, s.total_lines
+                    )
+                };
+                if s.content.is_empty() {
+                    secs.push(hdr);
+                } else {
+                    secs.push(format!("{hdr}\n{}", s.content));
+                }
+            }
+            Some(secs.join("\n\n"))
+        }
+        ExploreResultItem::Spill(page) => {
+            let mut sec = format!(
+                "=== SpillPage [spill_id={} offset={}/{}] ===",
+                page.spill_id, page.offset, page.total_chunks
+            );
+            for ch in &page.chunks {
+                sec.push_str(&format!(
+                    "\n--- chunk #{} (score={:.2}) ---\n{}",
+                    ch.chunk_index, ch.score, ch.content
+                ));
+            }
+            Some(sec)
+        }
+        ExploreResultItem::Spilled {
+            label,
+            spill_id,
+            summary,
+            ..
+        } => Some(format!(
+            "=== {label} [Spill spill_id={spill_id}] ===\n{summary}"
+        )),
+        ExploreResultItem::Error {
+            query_index,
+            message,
+        } => Some(format!("=== Error [q#{query_index}] ===\n{message}")),
+    }
+}
+
+/// Renders an `ExploreResponse` as compact, unescaped plain text for MCP `ContentBlock::text`,
+/// preserving U-shaped attention ordering (signatures/errors top, excerpts middle, tests bottom).
+pub fn render_explore_mcp_text(resp: &ExploreResponse) -> String {
+    let mut parts: Vec<String> = Vec::new();
+
+    if let Some(ref sid) = resp.spill_id {
+        let body = resp.summary.as_deref().unwrap_or("");
+        parts.push(format!("[Spill spill_id={sid}]\n{body}"));
+    } else if let Some(ref body) = resp.summary {
+        parts.push(body.clone());
+    }
+
+    for item in &resp.results {
+        if let Some(sec) = render_explore_item_text(item) {
+            parts.push(sec);
+        }
+    }
+
+    if !resp.redacted_paths.is_empty() {
+        parts.push(format!(
+            "[Redacted sensitive paths: {}]",
+            resp.redacted_paths.join(", ")
+        ));
+    }
+
+    if parts.is_empty() {
+        "[No explore results]".to_string()
+    } else {
+        parts.join("\n\n")
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct ModuleEdgeGroupKey<'a> {
+    source: olem_proto::EdgeSource,
+    from_file: &'a str,
+    to_file: &'a str,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct CallEdgeGroupKey<'a> {
+    source: olem_proto::EdgeSource,
+    from_file: &'a str,
+    from_symbol: &'a str,
+    to_file: &'a str,
+    to_line: usize,
+    to_symbol: &'a str,
+}
+
+enum GroupedImpactEdge<'a> {
+    Module {
+        source: olem_proto::EdgeSource,
+        from_file: &'a str,
+        first_from_line: usize,
+        to_file: &'a str,
+        first_to_line: usize,
+        symbols: Vec<&'a str>,
+    },
+    Call {
+        source: olem_proto::EdgeSource,
+        from_file: &'a str,
+        from_lines: Vec<usize>,
+        from_symbol: &'a str,
+        to_file: &'a str,
+        to_line: usize,
+        to_symbol: &'a str,
+    },
+}
+
+fn format_grouped_semantic_edges<'a>(
+    prefix: &str,
+    edges: impl Iterator<Item = &'a olem_proto::SemanticEdge>,
+) -> Vec<String> {
+    let mut groups: Vec<GroupedImpactEdge<'a>> = Vec::new();
+    let mut mod_idx: std::collections::HashMap<ModuleEdgeGroupKey<'a>, usize> =
+        std::collections::HashMap::new();
+    let mut call_idx: std::collections::HashMap<CallEdgeGroupKey<'a>, usize> =
+        std::collections::HashMap::new();
+
+    for e in edges {
+        if e.from_symbol == "<module>" {
+            let key = ModuleEdgeGroupKey {
+                source: e.source,
+                from_file: e.from_file.as_str(),
+                to_file: e.to_file.as_str(),
+            };
+            if let Some(&idx) = mod_idx.get(&key) {
+                if let GroupedImpactEdge::Module { symbols, .. } = &mut groups[idx]
+                    && !symbols.contains(&e.to_symbol.as_str())
+                {
+                    symbols.push(e.to_symbol.as_str());
+                }
+            } else {
+                mod_idx.insert(key, groups.len());
+                groups.push(GroupedImpactEdge::Module {
+                    source: e.source,
+                    from_file: e.from_file.as_str(),
+                    first_from_line: e.from_line,
+                    to_file: e.to_file.as_str(),
+                    first_to_line: e.to_line,
+                    symbols: vec![e.to_symbol.as_str()],
+                });
+            }
+        } else {
+            let key = CallEdgeGroupKey {
+                source: e.source,
+                from_file: e.from_file.as_str(),
+                from_symbol: e.from_symbol.as_str(),
+                to_file: e.to_file.as_str(),
+                to_line: e.to_line,
+                to_symbol: e.to_symbol.as_str(),
+            };
+            if let Some(&idx) = call_idx.get(&key) {
+                if let GroupedImpactEdge::Call { from_lines, .. } = &mut groups[idx]
+                    && !from_lines.contains(&e.from_line)
+                {
+                    from_lines.push(e.from_line);
+                }
+            } else {
+                call_idx.insert(key, groups.len());
+                groups.push(GroupedImpactEdge::Call {
+                    source: e.source,
+                    from_file: e.from_file.as_str(),
+                    from_lines: vec![e.from_line],
+                    from_symbol: e.from_symbol.as_str(),
+                    to_file: e.to_file.as_str(),
+                    to_line: e.to_line,
+                    to_symbol: e.to_symbol.as_str(),
+                });
+            }
+        }
+    }
+
+    let mut covered_by_call: Vec<(&str, &str, &str)> = Vec::new();
+    for g in &groups {
+        if let GroupedImpactEdge::Call {
+            from_file,
+            to_file,
+            to_symbol,
+            ..
+        } = g
+        {
+            covered_by_call.push((from_file, to_file, to_symbol));
+        }
+    }
+
+    groups
+        .into_iter()
+        .filter_map(|g| match g {
+            GroupedImpactEdge::Module {
+                source,
+                from_file,
+                first_from_line,
+                to_file,
+                first_to_line,
+                symbols,
+            } => {
+                let uncovered: Vec<&str> = symbols
+                    .into_iter()
+                    .filter(|sym| {
+                        !covered_by_call.iter().any(|(cf, tf, csym)| {
+                            *cf == from_file
+                                && *tf == to_file
+                                && (*csym == *sym
+                                    || csym
+                                        .strip_prefix(*sym)
+                                        .is_some_and(|rest| rest.starts_with("::")))
+                        })
+                    })
+                    .collect();
+                if uncovered.is_empty() {
+                    return None;
+                }
+                if uncovered.len() == 1 {
+                    Some(format!(
+                        "  [{prefix}:{source:?}] {from_file}:{first_from_line} (<module>) -> {to_file}:{first_to_line} ({})",
+                        uncovered[0]
+                    ))
+                } else {
+                    let sym_str = if uncovered.len() <= 6 {
+                        uncovered.join(", ")
+                    } else {
+                        format!(
+                            "{}, +{} more",
+                            uncovered[..6].join(", "),
+                            uncovered.len() - 6
+                        )
+                    };
+                    Some(format!(
+                        "  [{prefix}:{source:?}] {from_file}:{first_from_line} (<module>) -> {to_file} ({sym_str})"
+                    ))
+                }
+            }
+            GroupedImpactEdge::Call {
+                source,
+                from_file,
+                mut from_lines,
+                from_symbol,
+                to_file,
+                to_line,
+                to_symbol,
+            } => {
+                from_lines.sort_unstable();
+                let line_str = if from_lines.len() <= 4 {
+                    from_lines
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                } else {
+                    let head = from_lines[..4]
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("{head},+{}", from_lines.len() - 4)
+                };
+                Some(format!(
+                    "  [{prefix}:{source:?}] {from_file}:{line_str} ({from_symbol}) -> {to_file}:{to_line} ({to_symbol})"
+                ))
+            }
+        })
+        .collect()
+}
+
+/// Renders an `ImpactResponse` in U-shaped attention order (M3-08):
+/// - TOP: signature changes, Git co-changes, exact edges, backward slice (primary signal)
+/// - MIDDLE: inferred edges, dynamic candidates, historical fix hints
+/// - BOTTOM: affected tests, suggested checks, verification outcome
+pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
+    let mut top = Vec::new();
+    let mut middle = Vec::new();
+    let mut bottom = Vec::new();
+
+    if !resp.signature_changes.is_empty() {
+        top.push(format!(
+            "=== Signature Changes ({}) ===\n{}",
+            resp.signature_changes.len(),
+            resp.signature_changes.join("\n")
+        ));
+    }
+    if !resp.co_changes.is_empty() {
+        let mut dedup: Vec<&olem_proto::CoChangeMatch> = Vec::new();
+        let mut index_by_pair: std::collections::HashMap<(&str, &str), usize> =
+            std::collections::HashMap::new();
+        for c in &resp.co_changes {
+            let key = if c.target_file <= c.co_file {
+                (c.target_file.as_str(), c.co_file.as_str())
+            } else {
+                (c.co_file.as_str(), c.target_file.as_str())
+            };
+            if let Some(&idx) = index_by_pair.get(&key) {
+                let cur = dedup[idx];
+                if (c.confidence.to_bits(), c.support) > (cur.confidence.to_bits(), cur.support) {
+                    dedup[idx] = c;
+                }
+            } else {
+                index_by_pair.insert(key, dedup.len());
+                dedup.push(c);
+            }
+        }
+        let lines: Vec<String> = dedup
+            .iter()
+            .map(|c| {
+                format!(
+                    "  ! {} <-> {} (support={}/{}, conf={:.2})",
+                    c.target_file, c.co_file, c.support, c.total_target_commits, c.confidence
+                )
+            })
+            .collect();
+        top.push(format!(
+            "=== Git Co-Changes ({}) — coupled in Git history; inspect & edit together without extra git log ===\n{}",
+            lines.len(),
+            lines.join("\n")
+        ));
+    }
+    if !resp.exact_edges.is_empty() {
+        let lines = format_grouped_semantic_edges("exact", resp.exact_edges.iter());
+        top.push(format!(
+            "=== Exact Callers ({}) ===\n{}",
+            lines.len(),
+            lines.join("\n")
+        ));
+    }
+    if let Some(ref sl) = resp.slice {
+        let sl_lines: Vec<String> = sl
+            .lines
+            .iter()
+            .map(|l| format!("  L{} [{:?}]: {}", l.line, l.reason, l.text))
+            .collect();
+        top.push(format!(
+            "=== Backward Slice {}:L{} ({}) ===\n{}",
+            sl.path,
+            sl.target_line,
+            sl.enclosing_symbol.as_deref().unwrap_or("<top>"),
+            sl_lines.join("\n")
+        ));
+    }
+
+    if !resp.inferred_edges.is_empty() {
+        let lines = format_grouped_semantic_edges(
+            "inferred",
+            resp.inferred_edges.iter().filter(|e| {
+                resp.co_changes.is_empty() || e.source != olem_proto::EdgeSource::GitCoChange
+            }),
+        );
+        if !lines.is_empty() {
+            middle.push(format!(
+                "=== Inferred Edges ({}) ===\n{}",
+                lines.len(),
+                lines.join("\n")
+            ));
+        }
+    }
+    if !resp.dynamic_candidates.is_empty() {
+        let lines: Vec<String> = resp
+            .dynamic_candidates
+            .iter()
+            .map(|e| {
+                format!(
+                    "  [dynamic] {} -> {} ({})",
+                    e.from_symbol, e.to_symbol, e.from_file
+                )
+            })
+            .collect();
+        middle.push(format!(
+            "=== Dynamic Candidates ({}) ===\n{}",
+            resp.dynamic_candidates.len(),
+            lines.join("\n")
+        ));
+    }
+    if !resp.historical_hints.is_empty() {
+        let lines: Vec<String> = resp
+            .historical_hints
+            .iter()
+            .map(|h| format!("  [{}] {} (basis: {})", h.symbol, h.hint, h.match_basis))
+            .collect();
+        middle.push(format!(
+            "=== Historical Fix Hints ({}) ===\n{}",
+            resp.historical_hints.len(),
+            lines.join("\n")
+        ));
+    }
+
+    if !resp.affected_tests.is_empty() {
+        bottom.push(format!(
+            "=== Associated Tests ({}) ===\n  {}",
+            resp.affected_tests.len(),
+            resp.affected_tests.join("\n  ")
+        ));
+    }
+    if !resp.suggested_checks.is_empty() {
+        let lines: Vec<String> = resp
+            .suggested_checks
+            .iter()
+            .map(|c| match c.command.as_deref() {
+                Some(cmd) if !cmd.is_empty() => {
+                    format!("  [{}] {}: `{}` ({})", c.kind, c.target, cmd, c.reason)
+                }
+                _ => format!("  [{}] {} ({})", c.kind, c.target, c.reason),
+            })
+            .collect();
+        bottom.push(format!(
+            "=== Suggested Checks ({}) ===\n{}",
+            resp.suggested_checks.len(),
+            lines.join("\n")
+        ));
+    }
+    if let Some(ref vr) = resp.verify_report {
+        bottom.push(render_verify_mcp_text(vr));
+    }
+
+    let rendered = order_u_shaped(top, middle, bottom);
+    if rendered.trim().is_empty() {
+        "[No callers, co-changes, or affected tests found]".to_string()
+    } else {
+        rendered
+    }
+}
+
+#[derive(Clone)]
+enum ExecutionBackend {
+    Daemon(DaemonSessionClient),
+    Direct(OlemEngine),
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Stdio MCP server supporting `lite` (3 tools) and `full`/`ultra` (5 tools), host-aware
+/// slice inline budgets (`--host agy` -> 8,600 B), and idle binary-update tracking.
+#[derive(Clone)]
+pub struct OlemMcpServer {
+    backend: ExecutionBackend,
+    session_id: String,
+    mode: OlemMode,
+    host: HostKind,
+    tools: Vec<Tool>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl OlemMcpServer {
+    pub fn direct(engine: OlemEngine) -> Self {
+        Self::direct_with_options(engine, OlemMode::Full, HostKind::Auto)
+    }
+
+    pub fn direct_with_options(engine: OlemEngine, mode: OlemMode, host: HostKind) -> Self {
+        let sidecar_active = olem_edit::sidecar::is_sidecar_active(engine.worktree_root());
+        Self {
+            backend: ExecutionBackend::Direct(engine),
+            session_id: next_mcp_session_id(),
+            mode,
+            host,
+            tools: tool_definitions_with_sidecar(mode, sidecar_active),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn via_daemon(root: PathBuf, socket_path: PathBuf) -> Self {
+        Self::via_daemon_with_options(
+            root,
+            socket_path,
+            next_mcp_session_id(),
+            OlemMode::Full,
+            HostKind::Auto,
+        )
+    }
+
+    pub fn via_daemon_with_session(
+        root: PathBuf,
+        socket_path: PathBuf,
+        session_id: String,
+    ) -> Self {
+        Self::via_daemon_with_options(
+            root,
+            socket_path,
+            session_id,
+            OlemMode::Full,
+            HostKind::Auto,
+        )
+    }
+
+    pub fn via_daemon_with_options(
+        root: PathBuf,
+        socket_path: PathBuf,
+        session_id: String,
+        mode: OlemMode,
+        host: HostKind,
+    ) -> Self {
+        Self::via_daemon_managed(
+            root,
+            socket_path,
+            None,
+            session_id,
+            None,
+            None,
+            None,
+            mode,
+            host,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn via_daemon_managed(
+        root: PathBuf,
+        socket_path: PathBuf,
+        olem_bin: Option<PathBuf>,
+        session_id: String,
+        client_pid: Option<u32>,
+        parent_pid: Option<u32>,
+        host_session_id: Option<String>,
+        mode: OlemMode,
+        host: HostKind,
+    ) -> Self {
+        let sidecar_active = olem_edit::sidecar::is_sidecar_active(&root);
+        let client = DaemonSessionClient::new(
+            root,
+            socket_path,
+            olem_bin,
+            session_id.clone(),
+            client_pid,
+            parent_pid,
+            host_session_id,
+        );
+        Self {
+            backend: ExecutionBackend::Daemon(client),
+            session_id,
+            mode,
+            host,
+            tools: tool_definitions_with_sidecar(mode, sidecar_active),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn bound_root(&self) -> &Path {
+        match &self.backend {
+            ExecutionBackend::Daemon(client) => &client.root,
+            ExecutionBackend::Direct(engine) => engine.worktree_root(),
+        }
+    }
+
+    fn sanitize_mcp_arguments(&self, mut args: JsonObject) -> Result<Value> {
+        if let Some(raw_wt) = args.remove("worktree_root")
+            && !raw_wt.is_null()
+        {
+            let s = raw_wt
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("worktree_root must be a string when provided"))?;
+            if !s.trim().is_empty() {
+                let bound_canon = std::fs::canonicalize(self.bound_root())
+                    .unwrap_or_else(|_| self.bound_root().to_path_buf());
+                let arg_canon = std::fs::canonicalize(Path::new(s)).map_err(|_| {
+                    anyhow::anyhow!(
+                        "worktree_root '{s}' is outside bound workspace '{}'",
+                        self.bound_root().display()
+                    )
+                })?;
+                if arg_canon != bound_canon {
+                    anyhow::bail!(
+                        "worktree_root '{s}' is outside bound workspace '{}'",
+                        self.bound_root().display()
+                    );
+                }
+            }
+        }
+        Ok(Value::Object(args))
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn mode(&self) -> OlemMode {
+        self.mode
+    }
+
+    pub fn in_flight_handle(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.in_flight)
+    }
+
+    async fn dispatch_explore(&self, mut req: ExploreRequest) -> Result<ExploreResponse> {
+        req.worktree_root = Some(self.bound_root().to_path_buf());
+        if req.max_inline_bytes.is_none() && self.host == HostKind::Agy {
+            req.max_inline_bytes = Some(AGY_SLICE_INLINE_CAP_BYTES);
+        }
+        match &self.backend {
+            ExecutionBackend::Direct(engine) => {
+                engine
+                    .explore_with_session(req, Some(&self.session_id))
+                    .await
+            }
+            ExecutionBackend::Daemon(client) => {
+                match client
+                    .send(&DaemonRequest::ExploreSession {
+                        session_id: self.session_id.clone(),
+                        request: req,
+                    })
+                    .await?
+                {
+                    DaemonResponse::Explore(resp) => Ok(resp),
+                    DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
+                }
+            }
+        }
+    }
+
+    async fn dispatch_apply(&self, mut req: ApplyRequest) -> Result<ApplyResponse> {
+        req.worktree_root = Some(self.bound_root().to_path_buf());
+        match &self.backend {
+            ExecutionBackend::Direct(engine) => engine.apply(req).await,
+            ExecutionBackend::Daemon(client) => client.apply_two_phase(req).await,
+        }
+    }
+
+    async fn dispatch_verify(&self, mut req: VerifyRequest) -> Result<VerifyResponse> {
+        // Never allow untrusted MCP model arguments to self-disable network isolation!
+        req.allow_network = false;
+        req.worktree_root = Some(self.bound_root().to_path_buf());
+        if req.mode.is_none() {
+            req.mode = Some(self.mode);
+        }
+        if req.client_env.is_empty() {
+            req.client_env = olem_proto::capture_client_toolchain_env();
+        }
+        match &self.backend {
+            ExecutionBackend::Direct(engine) => engine.verify(req).await,
+            ExecutionBackend::Daemon(client) => {
+                match client.send(&DaemonRequest::Verify(req)).await? {
+                    DaemonResponse::Verify(resp) => Ok(resp),
+                    DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
+                }
+            }
+        }
+    }
+
+    async fn dispatch_impact(&self, mut req: ImpactRequest) -> Result<ImpactResponse> {
+        req.worktree_root = Some(self.bound_root().to_path_buf());
+        match &self.backend {
+            ExecutionBackend::Direct(engine) => engine.impact(req).await,
+            ExecutionBackend::Daemon(client) => {
+                match client.send(&DaemonRequest::Impact(req)).await? {
+                    DaemonResponse::Impact(resp) => Ok(resp),
+                    DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
+                }
+            }
+        }
+    }
+
+    async fn dispatch_code_mode(&self, mut req: CodeModeRequest) -> Result<Value> {
+        req.worktree_root = Some(self.bound_root().to_path_buf());
+        match &self.backend {
+            ExecutionBackend::Direct(engine) => {
+                let resp = engine.code_mode(req, None).await?;
+                Ok(serde_json::to_value(resp)?)
+            }
+            ExecutionBackend::Daemon(client) => {
+                match client.send(&DaemonRequest::CodeMode(req)).await? {
+                    DaemonResponse::CodeMode { result } => Ok(serde_json::to_value(result)?),
+                    DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
+                }
+            }
+        }
+    }
+
+    pub async fn invoke_tool_json(&self, name: &str, raw_args: Value) -> Result<String> {
+        if self.mode == OlemMode::Lite && matches!(name, "olem_impact" | "olem_code_mode") {
+            anyhow::bail!("tool '{name}' is disabled in lite mode; enable full or ultra mode");
+        }
+        let mut args_obj = match raw_args {
+            Value::Null => JsonObject::new(),
+            Value::Object(m) => m,
+            _ => anyhow::bail!("MCP tool arguments must be a JSON object"),
+        };
+        strip_host_wrapper_fields(&mut args_obj);
+        let alias_notes = normalize_mcp_aliases(name, &mut args_obj);
+        let redact_err = |e: anyhow::Error| anyhow::anyhow!(redact_secrets(&e.to_string()).0);
+        validate_mcp_tool_fields(name, &args_obj).map_err(redact_err)?;
+        let args_val = self.sanitize_mcp_arguments(args_obj).map_err(redact_err)?;
+        self.dispatch_tool_text(name, args_val)
+            .await
+            .map(|text| prepend_alias_notes(text, &alias_notes))
+            .map_err(|e| anyhow::anyhow!(redact_secrets(&e.to_string()).0))
+    }
+
+    async fn dispatch_tool_text(&self, name: &str, args_val: Value) -> Result<String> {
+        fn render_redacted_json(mut val: Value) -> String {
+            redact_json_strings(&mut val);
+            serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string())
+        }
+        match name {
+            "olem_explore" => {
+                let req: ExploreRequest = serde_json::from_value(args_val)
+                    .map_err(|e| anyhow::anyhow!("invalid olem_explore arguments: {e}"))?;
+                let resp = self.dispatch_explore(req).await?;
+                Ok(redact_secrets_keep_lines(&render_explore_mcp_text(&resp)).0)
+            }
+            "olem_apply" => {
+                let req: ApplyRequest = serde_json::from_value(args_val)
+                    .map_err(|e| anyhow::anyhow!("invalid olem_apply arguments: {e}"))?;
+                let resp = self.dispatch_apply(req).await?;
+                Ok(redact_secrets_keep_lines(&render_apply_mcp_text(&resp)).0)
+            }
+            "olem_verify" => {
+                let req: VerifyRequest = serde_json::from_value(args_val)
+                    .map_err(|e| anyhow::anyhow!("invalid olem_verify arguments: {e}"))?;
+                let resp = self.dispatch_verify(req).await?;
+                Ok(redact_secrets_keep_lines(&render_verify_mcp_text(&resp)).0)
+            }
+            "olem_impact" => {
+                let req: ImpactRequest = serde_json::from_value(args_val)
+                    .map_err(|e| anyhow::anyhow!("invalid olem_impact arguments: {e}"))?;
+                let resp = self.dispatch_impact(req).await?;
+                Ok(redact_secrets_keep_lines(&render_impact_u_shaped(&resp)).0)
+            }
+            "olem_code_mode" => {
+                let req: CodeModeRequest = serde_json::from_value(args_val)
+                    .map_err(|e| anyhow::anyhow!("invalid olem_code_mode arguments: {e}"))?;
+                Ok(render_redacted_json(self.dispatch_code_mode(req).await?))
+            }
+            other => anyhow::bail!("unknown tool '{other}'"),
+        }
+    }
+}
+
+impl ServerHandler for OlemMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        let base_instr = match self.mode {
+            OlemMode::Lite => {
+                "Olem (lite): batch searches/outlines/slices with olem_explore, edit+AST gate+verify via olem_apply, verify with olem_verify."
+            }
+            OlemMode::Full | OlemMode::Ultra => {
+                "Olem: olem_explore (search/outline/slice), olem_apply (edit+AST gate+verify), olem_verify, olem_impact (callers/co-change/slice/hints), olem_code_mode (read-only TS sandbox)."
+            }
+        };
+        let instr = if self.host == HostKind::Dsh {
+            let l0 = olem_graph::build_l0_map_fast(
+                self.bound_root(),
+                olem_graph::map::DEFAULT_L0_MAX_BYTES,
+                6,
+            );
+            if l0.total_files > 0 && !l0.rendered.trim().is_empty() {
+                format!("{base_instr}\n\n{}", l0.rendered)
+            } else {
+                base_instr.to_string()
+            }
+        } else {
+            base_instr.to_string()
+        };
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("olem", env!("CARGO_PKG_VERSION")))
+            .with_instructions(instr)
+    }
+
+    fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListToolsResult, McpError>> + Send + '_ {
+        let tools = self.tools.clone();
+        async move { Ok(ListToolsResult::with_all_items(tools)) }
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.tools.iter().find(|t| t.name == name).cloned()
+    }
+
+    #[allow(clippy::manual_async_fn)]
+    fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<CallToolResponse, McpError>> + Send + '_ {
+        async move {
+            self.in_flight.fetch_add(1, Ordering::AcqRel);
+            let _guard = InFlightGuard(Arc::clone(&self.in_flight));
+
+            let name = request.name.as_ref();
+            if self.mode == OlemMode::Lite && matches!(name, "olem_impact" | "olem_code_mode") {
+                return Err(McpError::invalid_params(
+                    format!("tool '{name}' is disabled in lite mode; enable full or ultra mode"),
+                    None,
+                ));
+            }
+
+            let mut raw_args_obj = request.arguments.unwrap_or_default();
+            strip_host_wrapper_fields(&mut raw_args_obj);
+            let alias_notes = normalize_mcp_aliases(name, &mut raw_args_obj);
+            if let Err(err) = validate_mcp_tool_fields(name, &raw_args_obj) {
+                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text(redact_secrets(&err.to_string()).0),
+                ])));
+            }
+            let args_val = match self.sanitize_mcp_arguments(raw_args_obj) {
+                Ok(v) => v,
+                Err(err) => {
+                    return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                        ContentBlock::text(redact_secrets(&err.to_string()).0),
+                    ])));
+                }
+            };
+            if !matches!(
+                name,
+                "olem_explore" | "olem_apply" | "olem_verify" | "olem_impact" | "olem_code_mode"
+            ) {
+                return Err(McpError::invalid_params(
+                    format!("unknown tool '{name}'"),
+                    None,
+                ));
+            }
+            let result_text = self.dispatch_tool_text(name, args_val).await;
+
+            match result_text {
+                Ok(text) => Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                    ContentBlock::text(prepend_alias_notes(text, &alias_notes)),
+                ]))),
+                Err(err) => Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text(redact_secrets(&err.to_string()).0),
+                ]))),
+            }
+        }
+    }
+}
+
+/// Runs the stdio MCP server with default full mode & auto host detection.
+pub async fn run_stdio_mcp(root: &Path, direct: bool, olem_bin: Option<&Path>) -> Result<()> {
+    run_stdio_mcp_with_options(root, direct, olem_bin, OlemMode::Full, HostKind::Auto).await
+}
+
+/// Runs the stdio MCP server until the host closes stdin OR the on-disk binary updates while idle.
+pub async fn run_stdio_mcp_with_options(
+    root: &Path,
+    direct: bool,
+    olem_bin: Option<&Path>,
+    mode: OlemMode,
+    host: HostKind,
+) -> Result<()> {
+    let repo = olem_proto::discover_repo(root);
+    let exe_watch = olem_bin
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_exe().ok());
+    let initial_sig = exe_watch.as_deref().and_then(BinarySignature::from_path);
+
+    let spawn_binary_watcher =
+        |in_flight: Arc<AtomicUsize>| -> Option<tokio::task::JoinHandle<()>> {
+            let (path, sig) = (exe_watch.clone()?, initial_sig?);
+            Some(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(2));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    if in_flight.load(Ordering::Acquire) == 0 && has_binary_changed(&path, sig) {
+                        // Clean idle exit so host automatically spawns the updated `olem` binary
+                        std::process::exit(0);
+                    }
+                }
+            }))
+        };
+
+    if !direct
+        && let Some(ref bin) = exe_watch
+        && DaemonClient::ensure_running(bin, &repo.worktree_root, &repo.socket_path())
+            .await
+            .is_ok()
+    {
+        let session_id = next_mcp_session_id();
+        let client_pid = Some(std::process::id());
+        let parent_pid = olem_proto::current_parent_pid();
+        let host_session_id = std::env::var("CLAUDE_SESSION_ID")
+            .ok()
+            .or_else(|| std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok())
+            .or_else(|| std::env::var("OLEM_SESSION_ID").ok())
+            .filter(|s| !s.trim().is_empty());
+        let _ = DaemonClient::send(
+            &repo.socket_path(),
+            &DaemonRequest::AttachSession {
+                session_id: session_id.clone(),
+                worktree_root: repo.worktree_root.clone(),
+                client_pid,
+                parent_pid,
+                host_session_id: host_session_id.clone(),
+            },
+        )
+        .await;
+        let srv = OlemMcpServer::via_daemon_managed(
+            repo.worktree_root.clone(),
+            repo.socket_path(),
+            Some(bin.clone()),
+            session_id.clone(),
+            client_pid,
+            parent_pid,
+            host_session_id,
+            mode,
+            host,
+        );
+        let watcher = spawn_binary_watcher(srv.in_flight_handle());
+        let run_res = async {
+            let running = srv.serve(rmcp::transport::io::stdio()).await?;
+            let _ = running.waiting().await?;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        if let Some(h) = watcher {
+            h.abort();
+        }
+        let _ = DaemonClient::send(
+            &repo.socket_path(),
+            &DaemonRequest::DetachSession { session_id },
+        )
+        .await;
+        return run_res;
+    }
+
+    let server =
+        OlemMcpServer::direct_with_options(OlemEngine::open(&repo.worktree_root)?, mode, host);
+    let watcher = spawn_binary_watcher(server.in_flight_handle());
+    let running = server.serve(rmcp::transport::io::stdio()).await?;
+    let _ = running.waiting().await?;
+    if let Some(h) = watcher {
+        h.abort();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn assert_arrays_have_items(v: &Value, path: &str) {
+        if let Some(obj) = v.as_object() {
+            if obj.get("type").and_then(Value::as_str) == Some("array") {
+                assert!(
+                    obj.get("items").is_some_and(Value::is_object),
+                    "schema array at {path} is missing `items` object (breaks Gemini FunctionDeclaration)"
+                );
+            }
+            for (k, child) in obj {
+                assert_arrays_have_items(child, &format!("{path}.{k}"));
+            }
+        } else if let Some(arr) = v.as_array() {
+            for (i, child) in arr.iter().enumerate() {
+                assert_arrays_have_items(child, &format!("{path}[{i}]"));
+            }
+        }
+    }
+
+    #[test]
+    fn lite_and_full_tool_schemas_have_valid_array_items_and_fit_1843_bytes() {
+        let lite = tool_definitions_for_mode(OlemMode::Lite);
+        let lite_names: Vec<&str> = lite.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(
+            lite_names,
+            vec!["olem_explore", "olem_apply", "olem_verify"]
+        );
+
+        let full = tool_definitions_for_mode(OlemMode::Full);
+        let full_names: Vec<&str> = full.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(
+            full_names,
+            vec![
+                "olem_explore",
+                "olem_apply",
+                "olem_verify",
+                "olem_impact",
+                "olem_code_mode"
+            ]
+        );
+        for t in &full {
+            assert_arrays_have_items(&t.schema_as_json_value(), &t.name);
+        }
+        let serialized = serde_json::to_string(&full).unwrap();
+        assert!(
+            serialized.len() <= 1843,
+            "5-tool serialized schema is {} bytes (MUST be <= 1843 bytes!): {}",
+            serialized.len(),
+            serialized
+        );
+        // Sidecar inactive: draft & warp_grep capabilities MUST be hidden
+        assert!(!serialized.contains("warp_grep"));
+        assert!(!serialized.contains("|draft"));
+
+        // Sidecar active: exposes draft & warp_grep while staying strictly <= 1,843 bytes with valid array items!
+        let full_sidecar = tool_definitions_with_sidecar(OlemMode::Full, true);
+        for t in &full_sidecar {
+            assert_arrays_have_items(&t.schema_as_json_value(), &t.name);
+        }
+        let serialized_sidecar = serde_json::to_string(&full_sidecar).unwrap();
+        assert!(serialized_sidecar.contains("warp_grep"));
+        assert!(serialized_sidecar.contains("|draft"));
+        assert!(
+            serialized_sidecar.len() <= 1843,
+            "5-tool sidecar-active schema is {} bytes (MUST be <= 1843 bytes!): {}",
+            serialized_sidecar.len(),
+            serialized_sidecar
+        );
+    }
+
+    #[test]
+    fn idle_binary_change_detector_catches_mtime_or_size_updates() {
+        let dir = tempdir().unwrap();
+        let fake_bin = dir.path().join("olem");
+        std::fs::write(&fake_bin, b"v1").unwrap();
+        let sig = BinarySignature::from_path(&fake_bin).unwrap();
+        assert!(!has_binary_changed(&fake_bin, sig));
+        std::fs::write(&fake_bin, b"v2-updated-binary").unwrap();
+        assert!(has_binary_changed(&fake_bin, sig));
+    }
+
+    #[test]
+    fn explore_mcp_renderer_emits_compact_unescaped_sections() {
+        let resp = ExploreResponse {
+            results: vec![ExploreResultItem::Slices {
+                slices: vec![olem_proto::FileSliceResult {
+                    path: "src/lib.rs".into(),
+                    start_line: 1,
+                    end_line: 2,
+                    total_lines: 2,
+                    cache_hit: false,
+                    saved_bytes: 0,
+                    content: "   1 | let msg = \"hello\";\n   2 | println!(\"{msg}\");".into(),
+                }],
+            }],
+            spill_id: None,
+            summary: None,
+            redacted_paths: vec![],
+        };
+        let text = render_explore_mcp_text(&resp);
+        assert!(text.contains("=== Slice src/lib.rs:L1-L2 (2L) ==="));
+        assert!(text.contains("let msg = \"hello\";"));
+        assert!(!text.contains("\\\"hello\\\""));
+    }
+
+    #[test]
+    fn impact_u_shaped_renderer_places_signature_top_and_tests_bottom() {
+        let resp = ImpactResponse {
+            exact_edges: vec![],
+            inferred_edges: vec![
+                olem_proto::SemanticEdge {
+                    from_symbol: "src/dto.rs".into(),
+                    from_file: "src/dto.rs".into(),
+                    from_line: 1,
+                    to_symbol: "db/schema.sql".into(),
+                    to_file: "db/schema.sql".into(),
+                    to_line: 1,
+                    kind: olem_proto::EdgeKind::References,
+                    source: olem_proto::EdgeSource::GitCoChange,
+                    detail: String::new(),
+                },
+                olem_proto::SemanticEdge {
+                    from_symbol: "render_order".into(),
+                    from_file: "src/repo.rs".into(),
+                    from_line: 22,
+                    to_symbol: "OrderDto".into(),
+                    to_file: "src/dto.rs".into(),
+                    to_line: 5,
+                    kind: olem_proto::EdgeKind::References,
+                    source: olem_proto::EdgeSource::SyntaxInferred,
+                    detail: String::new(),
+                },
+            ],
+            dynamic_candidates: vec![],
+            co_changes: vec![
+                olem_proto::CoChangeMatch {
+                    target_file: "src/dto.rs".into(),
+                    co_file: "db/schema.sql".into(),
+                    support: 3,
+                    total_target_commits: 3,
+                    confidence: 1.0,
+                },
+                olem_proto::CoChangeMatch {
+                    target_file: "db/schema.sql".into(),
+                    co_file: "src/dto.rs".into(),
+                    support: 3,
+                    total_target_commits: 3,
+                    confidence: 1.0,
+                },
+            ],
+            signature_changes: vec!["src/dto.rs: order_total changed".into()],
+            slice: None,
+            affected_tests: vec!["tests/order_test.rs".into()],
+            suggested_checks: vec![],
+            historical_hints: vec![olem_proto::HistoricalFixHint {
+                symbol: "order_total".into(),
+                error_sig: "err".into(),
+                hint: "check tax rounding".into(),
+                match_basis: "symbol=order_total".into(),
+            }],
+            verify_report: None,
+            duration_ms: 5,
+        };
+        let rendered = render_impact_u_shaped(&resp);
+        let sig_pos = rendered.find("Signature Changes").unwrap();
+        let cochange_pos = rendered.find("Git Co-Changes (1)").unwrap();
+        let inferred_pos = rendered.find("Inferred Edges (1)").unwrap();
+        let hint_pos = rendered.find("Historical Fix Hints").unwrap();
+        let test_pos = rendered.find("Associated Tests").unwrap();
+        assert!(
+            sig_pos < cochange_pos
+                && cochange_pos < inferred_pos
+                && inferred_pos < hint_pos
+                && hint_pos < test_pos
+        );
+        assert!(rendered.contains("src/dto.rs <-> db/schema.sql"));
+        assert!(!rendered.contains("db/schema.sql <-> src/dto.rs"));
+        assert!(!rendered.contains("inferred:GitCoChange"));
+        assert!(rendered.contains("inferred:SyntaxInferred"));
+    }
+
+    #[test]
+    fn impact_u_shaped_folds_module_imports_and_merges_multi_line_calls() {
+        let mk_edge = |from_file: &str,
+                       from_line: usize,
+                       from_sym: &str,
+                       to_file: &str,
+                       to_line: usize,
+                       to_sym: &str| {
+            olem_proto::SemanticEdge {
+                from_file: from_file.into(),
+                from_symbol: from_sym.into(),
+                from_line,
+                to_file: to_file.into(),
+                to_symbol: to_sym.into(),
+                to_line,
+                kind: olem_proto::EdgeKind::References,
+                source: olem_proto::EdgeSource::SyntaxInferred,
+                detail: String::new(),
+            }
+        };
+        let resp = ImpactResponse {
+            exact_edges: vec![],
+            inferred_edges: vec![
+                mk_edge(
+                    "tests/billing.rs",
+                    1,
+                    "<module>",
+                    "src/shipping.rs",
+                    7,
+                    "compute_shipping",
+                ),
+                mk_edge(
+                    "tests/billing.rs",
+                    3,
+                    "<module>",
+                    "src/invoice.rs",
+                    16,
+                    "InvoiceDraft",
+                ),
+                mk_edge(
+                    "tests/billing.rs",
+                    3,
+                    "<module>",
+                    "src/invoice.rs",
+                    39,
+                    "InvoiceEngine",
+                ),
+                mk_edge(
+                    "tests/billing.rs",
+                    3,
+                    "<module>",
+                    "src/invoice.rs",
+                    9,
+                    "LineItem",
+                ),
+                mk_edge(
+                    "tests/billing.rs",
+                    47,
+                    "test_cap",
+                    "src/invoice.rs",
+                    42,
+                    "InvoiceEngine::calculate",
+                ),
+                mk_edge(
+                    "tests/billing.rs",
+                    40,
+                    "test_cap",
+                    "src/invoice.rs",
+                    42,
+                    "InvoiceEngine::calculate",
+                ),
+                mk_edge(
+                    "tests/billing.rs",
+                    55,
+                    "test_cap",
+                    "src/shipping.rs",
+                    7,
+                    "compute_shipping",
+                ),
+            ],
+            dynamic_candidates: vec![],
+            co_changes: vec![],
+            signature_changes: vec![],
+            slice: None,
+            affected_tests: vec![],
+            suggested_checks: vec![],
+            historical_hints: vec![],
+            verify_report: None,
+            duration_ms: 1,
+        };
+        let rendered = render_impact_u_shaped(&resp);
+        assert!(
+            rendered.contains("=== Inferred Edges (3) ==="),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "tests/billing.rs:3 (<module>) -> src/invoice.rs (InvoiceDraft, LineItem)"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("(<module>) -> src/shipping.rs"),
+            "module import already covered by concrete call edge should be pruned: {rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "tests/billing.rs:40,47 (test_cap) -> src/invoice.rs:42 (InvoiceEngine::calculate)"
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn render_explore_caps_archive_decoy_matches_only_when_primary_matches_exist() {
+        let mut mixed_matches = vec![olem_proto::SearchMatch {
+            path: "src/dto.rs".into(),
+            line: 4,
+            column: 1,
+            text: "pub struct OrderDto".into(),
+        }];
+        for i in 0..20 {
+            mixed_matches.push(olem_proto::SearchMatch {
+                path: format!("legacy/v1/order_{i:03}.rs"),
+                line: 2,
+                column: 1,
+                text: format!("struct LegacyOrder{i}"),
+            });
+        }
+        let mixed = render_explore_item_text(&ExploreResultItem::Matches {
+            query_index: 0,
+            pattern: "Order".into(),
+            total_matches: 21,
+            count_truncated: false,
+            matches: mixed_matches,
+            files: vec![],
+        })
+        .unwrap();
+        assert!(mixed.contains("src/dto.rs:4:1: pub struct OrderDto"));
+        assert!(mixed.contains("legacy/v1/order_000.rs"));
+        assert!(mixed.contains("legacy/v1/order_001.rs"));
+        assert!(!mixed.contains("legacy/v1/order_002.rs"));
+        assert!(
+            mixed.contains(
+                "[+18 more in archive/fixture dirs (legacy); pass path=\"legacy/\" to inspect]"
+            ),
+            "{mixed}"
+        );
+
+        let pure_archive_matches: Vec<olem_proto::SearchMatch> = (0..10)
+            .map(|i| olem_proto::SearchMatch {
+                path: format!("legacy/v1/order_{i:03}.rs"),
+                line: 2,
+                column: 1,
+                text: format!("struct LegacyOrder{i}"),
+            })
+            .collect();
+        let pure = render_explore_item_text(&ExploreResultItem::Matches {
+            query_index: 0,
+            pattern: "Order".into(),
+            total_matches: 10,
+            count_truncated: false,
+            matches: pure_archive_matches,
+            files: vec![],
+        })
+        .unwrap();
+        assert!(pure.contains("legacy/v1/order_009.rs"));
+        assert!(!pure.contains("more in archive/fixture dirs"));
+    }
+
+    #[tokio::test]
+    async fn invoke_tool_json_and_shared_dispatcher_render_identical_redacted_text() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("a.txt"),
+            "alpha\npassword = \"LEAKMCP_SHARED_01\"\nbeta\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("lib.rs"),
+            "pub fn f() -> &'static str {\n    let password = \"LEAKMCP_SHARED_01\";\n    password\n}\n",
+        )
+        .unwrap();
+        let engine = OlemEngine::open(root).unwrap();
+        let srv = OlemMcpServer::direct(engine.clone());
+
+        let cases = [
+            ("olem_explore", json!({ "read_files": ["a.txt?fresh"] })),
+            (
+                "olem_impact",
+                json!({ "paths": ["lib.rs"], "line": 3, "var": "password" }),
+            ),
+            (
+                "olem_apply",
+                json!({ "edits": [{
+                    "path": "a.txt",
+                    "target": "missing target text",
+                    "replacement": "x"
+                }] }),
+            ),
+        ];
+        for (tool, raw) in cases {
+            let via_invoke = srv.invoke_tool_json(tool, raw.clone()).await;
+            let args_obj = raw.as_object().cloned().unwrap();
+            let args_val = srv.sanitize_mcp_arguments(args_obj).unwrap();
+            let via_dispatch = srv.dispatch_tool_text(tool, args_val).await;
+            let norm = |r: Result<String>| {
+                let text = match r {
+                    Ok(t) => t,
+                    Err(e) => e.to_string(),
+                };
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(Value::Object(mut m)) => {
+                        m.remove("op_id");
+                        Value::Object(m).to_string()
+                    }
+                    _ => text
+                        .lines()
+                        .filter(|l| !l.starts_with("details: olem status --op "))
+                        .map(|l| {
+                            l.split_whitespace()
+                                .filter(|tok| !tok.starts_with("op="))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                }
+            };
+            let (a, b) = (norm(via_invoke), norm(via_dispatch));
+            assert_eq!(a, b, "{tool} text differs between entry points");
+            assert!(!a.contains("LEAKMCP_SHARED_01"), "{tool} leaked: {a}");
+        }
+        engine.shutdown().await;
+    }
+
+    #[test]
+    fn explore_renderer_prints_summary_body_even_without_spill_id() {
+        let resp = ExploreResponse {
+            results: vec![],
+            spill_id: None,
+            summary: Some("summary body text".into()),
+            redacted_paths: vec![],
+        };
+        let text = render_explore_mcp_text(&resp);
+        assert!(text.contains("summary body text"), "{text}");
+        assert!(!text.contains("[Spill"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn strips_antigravity_host_wrapper_fields_while_rejecting_unknown_params() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("lib.rs"), "pub fn ping() -> i32 { 1 }\n").unwrap();
+        let engine = OlemEngine::open(root).unwrap();
+        let srv = OlemMcpServer::direct(engine.clone());
+
+        let ok = srv
+            .invoke_tool_json(
+                "olem_explore",
+                json!({
+                    "outline_paths": ["lib.rs"],
+                    "toolSummary": "Outline lib.rs",
+                    "waitForPreviousTools": true
+                }),
+            )
+            .await;
+        assert!(
+            ok.is_ok(),
+            "host wrapper fields should be tolerated: {ok:?}"
+        );
+
+        let err = srv
+            .invoke_tool_json(
+                "olem_explore",
+                json!({
+                    "query": "ping",
+                    "toolSummary": "Ambiguous query"
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("did you mean 'queries'"),
+            "unexpected error: {err}"
+        );
+        let unknown_err = srv
+            .invoke_tool_json("olem_explore", json!({ "foo": 123 }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unknown_err.contains("unknown parameter 'foo'"),
+            "unexpected error: {unknown_err}"
+        );
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn alias_normalization_handles_unambiguous_aliases_and_rejects_ambiguous_or_unknown() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn ping() -> i32 { 1 }\n").unwrap();
+        let engine = OlemEngine::open(root).unwrap();
+        let srv = OlemMcpServer::direct(engine.clone());
+
+        // (a) git `query` alias normalized with `[olem note]`
+        let git_out = srv
+            .invoke_tool_json(
+                "olem_explore",
+                json!({ "queries": [{ "kind": "git", "query": "status --short" }] }),
+            )
+            .await
+            .expect("git query alias should normalize to args");
+        assert!(
+            git_out.starts_with("[olem note] normalized: queries[0].query→args"),
+            "{git_out}"
+        );
+
+        // (b) kind inference for `{args: "status --short"}`
+        let infer_out = srv
+            .invoke_tool_json(
+                "olem_explore",
+                json!({ "queries": [{ "args": "status --short" }] }),
+            )
+            .await
+            .expect("missing kind with args should infer git");
+        assert!(
+            infer_out.starts_with("[olem note] normalized: queries[0].kind inferred=git"),
+            "{infer_out}"
+        );
+
+        // (b2) git `args` given as a JSON string array is normalized with shell-safe quoting
+        let arr_out = srv
+            .invoke_tool_json(
+                "olem_explore",
+                json!({ "queries": [{ "kind": "git", "args": ["status", "--short"] }] }),
+            )
+            .await
+            .expect("git args string array should normalize to string");
+        assert!(
+            arr_out.starts_with("[olem note] normalized: queries[0].args array→string"),
+            "{arr_out}"
+        );
+
+        let mut quoted_args = json!({
+            "queries": [{ "args": ["log", "--grep=it's a test", "dir with space/a.rs"] }]
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let q_notes = normalize_mcp_aliases("olem_explore", &mut quoted_args);
+        assert_eq!(
+            quoted_args["queries"][0]["args"],
+            json!("log '--grep=it'\"'\"'s a test' 'dir with space/a.rs'")
+        );
+        assert_eq!(
+            q_notes,
+            vec![
+                "queries[0].kind inferred=git",
+                "queries[0].args array→string"
+            ]
+        );
+
+        let non_str_arr_err = srv
+            .invoke_tool_json(
+                "olem_explore",
+                json!({ "queries": [{ "kind": "git", "args": ["status", 42] }] }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            non_str_arr_err.contains("expected a string"),
+            "{non_str_arr_err}"
+        );
+
+        // (c) olem_verify `cmd` -> `commands`
+        let mut verify_args = json!({ "cmd": "cargo test" }).as_object().cloned().unwrap();
+        let v_notes = normalize_mcp_aliases("olem_verify", &mut verify_args);
+        assert_eq!(verify_args["commands"], json!(["cargo test"]));
+        assert_eq!(v_notes, vec!["cmd→commands"]);
+
+        // (d) olem_apply edit with `content` and no target -> treated as `create`
+        let create_out = srv
+            .invoke_tool_json(
+                "olem_apply",
+                json!({ "edits": [{ "file": "created.rs", "content": "pub fn c() -> i32 { 2 }\n" }] }),
+            )
+            .await
+            .expect("content without target should create file");
+        assert!(
+            create_out.starts_with("[olem note] normalized:"),
+            "{create_out}"
+        );
+        assert!(create_out.contains("committed 1 file(s)"), "{create_out}");
+        assert!(root.join("created.rs").is_file());
+
+        // (e) unknown key `foo` rejected
+        let foo_err = srv
+            .invoke_tool_json("olem_explore", json!({ "foo": "bar" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(foo_err.contains("unknown parameter 'foo'"), "{foo_err}");
+
+        // (f) ambiguous top-level `query` still rejected with did-you-mean `queries`
+        let q_err = srv
+            .invoke_tool_json("olem_explore", json!({ "query": "ping" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(q_err.contains("did you mean 'queries'"), "{q_err}");
+
+        engine.shutdown().await;
+    }
+
+    #[test]
+    fn render_apply_and_verify_mcp_text_is_compact_on_success_and_detailed_on_failure() {
+        use olem_proto::{
+            AstDiagnostic, DiagnosticSource, EditedFileSummary, FailedFileEdit,
+            FailureDiagnosticSnapshot, GrammarId, VerifyScope,
+        };
+        let files: Vec<EditedFileSummary> = [
+            ("src/coupon.rs", "Coupon::evaluate (L30-L70)"),
+            ("src/tax.rs", "TaxRule::compute_tax (L25-L30)"),
+            ("src/shipping.rs", "compute_shipping (L7-L15)"),
+            ("src/invoice.rs", "InvoiceEngine::calculate (L42-L85)"),
+            ("src/audit.rs", "AuditRecord::from_summary (L13-L21)"),
+            ("src/report.rs", "RevenueReport::summarize (L15-L43)"),
+        ]
+        .into_iter()
+        .map(|(p, sym)| EditedFileSummary {
+            path: p.into(),
+            encoding: "utf-8".into(),
+            line_ending: "lf".into(),
+            old_hash: "aaaaaaaaaaaaaaaa".into(),
+            new_hash: "bbbbbbbbbbbbbbbb".into(),
+            bytes_before: 1000,
+            bytes_after: 1100,
+            changed_ranges: vec!["L10-L20".into()],
+            modified_symbols: vec![sym.into()],
+        })
+        .collect();
+        let ok_resp = ApplyResponse {
+            op_id: Some("mcp-op-1-1".into()),
+            edit_status: EditStatus::Committed,
+            verify_status: VerifyStatus::Passed,
+            files,
+            failed_files: vec![],
+            ast_diagnostics: vec![],
+            error: None,
+            verify_report: Some(VerifyResponse {
+                passed: true,
+                exit_code: 0,
+                scope: VerifyScope::Full,
+                toolchain: "cargo".into(),
+                executed_targets: vec!["cargo test --workspace --all-targets".into()],
+                executed_test_count: Some(7),
+                zero_tests_executed: false,
+                selection_rationale: "full".into(),
+                uncovered_scope: vec![],
+                shell_checks: vec![],
+                raw_bytes: 1700,
+                folded_bytes: 1300,
+                output: "very long passing stdout...".repeat(50),
+                spill_id: None,
+                input_snapshot_id: "snap-123".into(),
+                plan_id: "plan-123".into(),
+                sandbox_backend: "macos-apfs-clonefile+seatbelt".into(),
+                tainted_by_concurrent_edit: false,
+                workspace_cloned: true,
+                write_fenced: true,
+                network_isolated: true,
+                snapshot_isolated: true,
+                queue_wait_ms: 0,
+                duration_ms: 2100,
+                diagnostic_snapshot: None,
+                mutation_report: None,
+                persistence_warning: None,
+            }),
+        };
+        let rendered_ok = render_apply_mcp_text(&ok_resp);
+        assert!(
+            rendered_ok.len() <= 600,
+            "6-file apply success text must stay <= 600 B, got {} B:\n{rendered_ok}",
+            rendered_ok.len()
+        );
+        assert!(rendered_ok.contains("committed 6 file(s)"));
+        assert!(rendered_ok.contains("verify PASSED: `cargo test --workspace --all-targets`"));
+        assert!(!rendered_ok.contains("aaaaaaaaaaaaaaaa"));
+        assert!(!rendered_ok.contains("snap-123"));
+
+        let fail_resp = ApplyResponse {
+            op_id: Some("mcp-op-1-2".into()),
+            edit_status: EditStatus::AbortedAst,
+            verify_status: VerifyStatus::Failed,
+            files: vec![],
+            failed_files: vec![FailedFileEdit {
+                path: "src/lib.rs".into(),
+                error: "syntax error introduced".into(),
+                ast_diagnostic: Some(AstDiagnostic {
+                    path: "src/lib.rs".into(),
+                    grammar: GrammarId::Rust,
+                    baseline_errors: 0,
+                    new_errors: 1,
+                    line: 12,
+                    column: 5,
+                    kind: "ERROR".into(),
+                    context_snippet: "fn broken( {".into(),
+                }),
+            }],
+            ast_diagnostics: vec![],
+            error: Some("aborted".into()),
+            verify_report: Some(VerifyResponse {
+                passed: false,
+                exit_code: 101,
+                scope: VerifyScope::Full,
+                toolchain: "cargo".into(),
+                executed_targets: vec!["cargo test --all-targets".into()],
+                executed_test_count: Some(1),
+                zero_tests_executed: false,
+                selection_rationale: "full".into(),
+                uncovered_scope: vec![],
+                shell_checks: vec![],
+                raw_bytes: 120,
+                folded_bytes: 120,
+                output: "[Verified FAIL | scope=Full | snapshot=snap-fail | exit=101]\n[Diagnostic | diagnostic_source=fallback_backtrace_slice | frames=1 | redacted=0 | bytes=100/1536] top=panic_site\ntest coupon::fails ... FAILED\nassertion left == right".into(),
+                spill_id: Some("spill-abc".into()),
+                input_snapshot_id: String::new(),
+                plan_id: String::new(),
+                sandbox_backend: String::new(),
+                tainted_by_concurrent_edit: false,
+                workspace_cloned: true,
+                write_fenced: false,
+                network_isolated: false,
+                snapshot_isolated: true,
+                queue_wait_ms: 0,
+                duration_ms: 500,
+                diagnostic_snapshot: Some(FailureDiagnosticSnapshot {
+                    diagnostic_source: DiagnosticSource::FallbackBacktraceSlice,
+                    adapter: None,
+                    fallback_reason: None,
+                    failed_test: Some("coupon::fails".into()),
+                    reason: "assertion failed".into(),
+                    frames: vec![],
+                    source_slice: vec!["L12: assert_eq!(a, b);".into()],
+                    redacted_fields: 0,
+                    serialized_bytes: 100,
+                    truncated: false,
+                }),
+                mutation_report: None,
+                persistence_warning: None,
+            }),
+        };
+        let rendered_fail = render_apply_mcp_text(&fail_resp);
+        assert!(rendered_fail.contains("fn broken( {"));
+        assert!(rendered_fail.contains("coupon::fails"));
+        assert!(rendered_fail.contains("verify FAILED:"));
+        assert!(rendered_fail.contains("L12: assert_eq!(a, b);"));
+        assert!(!rendered_fail.contains("[Verified FAIL |"));
+        assert!(!rendered_fail.contains("[Diagnostic |"));
+        assert!(rendered_fail.contains("details: olem status --op mcp-op-1-2"));
+    }
+}

@@ -1,0 +1,165 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/olem-proto",
+    "crates/olem-store",
+    "crates/olem-graph",
+    "crates/olem-firewall",
+    "crates/olem-edit",
+    "crates/olem-verify",
+    "crates/olem-sandbox",
+    "crates/olem-host",
+    "crates/olem-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+
+[workspace.dependencies]
+anyhow = "1.0"
+ast-grep-core = "0.51"
+blake3 = "1.8"
+clap = { version = "4.5", features = ["derive"] }
+encoding_rs = "0.8"
+gix = { version = "0.91", default-features = false, features = ["basic", "status", "sha1"] }
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+libc = "0.2"
+oxc = { version = "0.152", default-features = false, features = ["transformer", "semantic", "codegen"] }
+parking_lot = "0.12"
+rayon = "1.10"
+regex = "1.11"
+regex-syntax = "0.8"
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io"] }
+rquickjs = { version = "0.15", default-features = false, features = ["std", "allocator", "rust-alloc"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+schemars = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tempfile = "3.19"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "process", "sync", "time", "signal", "fs"] }
+toml = "0.8"
+toml_edit = "0.22"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tree-sitter = "0.27"
+tree-sitter-bash = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-go = "0.25"
+tree-sitter-java = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+uuid = { version = "1.16", features = ["v4"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+olem-proto = { path = "crates/olem-proto" }
+olem-store = { path = "crates/olem-store" }
+olem-graph = { path = "crates/olem-graph" }
+olem-firewall = { path = "crates/olem-firewall" }
+olem-edit = { path = "crates/olem-edit" }
+olem-verify = { path = "crates/olem-verify" }
+olem-sandbox = { path = "crates/olem-sandbox" }
+olem-host = { path = "crates/olem-host" }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.release.package.blake3]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.aho-corasick]
+opt-level = 3
+
+[profile.release.package.clap_builder]
+opt-level = "z"
+
+[profile.release.package.oxc_parser]
+opt-level = "z"
+
+[profile.release.package.oxc_transformer]
+opt-level = "z"
+
+[profile.release.package.oxc_transformer_plugins]
+opt-level = "z"
+
+[profile.release.package.oxc_codegen]
+opt-level = "z"
+
+[profile.release.package.oxc_semantic]
+opt-level = "z"
+
+[profile.release.package.oxc_ast]
+opt-level = "z"
+
+[profile.release.package.oxc_traverse]
+opt-level = "z"
+
+[profile.release.package.oxc_ecmascript]
+opt-level = "z"
+
+[profile.release.package.oxc_regular_expression]
+opt-level = "z"
+
+[profile.release.package.oxc_ast_visit]
+opt-level = "z"
+
+[profile.release.package.toml_edit]
+opt-level = "z"
+
+[profile.release.package.winnow]
+opt-level = "z"
+
+[profile.release.package.gix]
+opt-level = "z"
+
+[profile.release.package.gix-config]
+opt-level = "z"
+
+[profile.release.package.gix-odb]
+opt-level = "z"
+
+[profile.release.package.gix-pack]
+opt-level = "z"
+
+[profile.release.package.gix-ref]
+opt-level = "z"
+
+[profile.release.package.gix-index]
+opt-level = "z"
+
+[profile.release.package.gix-object]
+opt-level = "z"
+
+[profile.release.package.rmcp]
+opt-level = "z"
+
+[profile.release.package.jiff]
+opt-level = "z"
+
+[profile.release.package.textwrap]
+opt-level = "z"

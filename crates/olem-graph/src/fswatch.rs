@@ -1,0 +1,1070 @@
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::search::{FileStamp, now_monotonic_ms};
+
+const MAX_WATCHED_ROOTS: usize = 8;
+const MAX_EVENT_RING_LEN: usize = 4096;
+
+#[derive(Debug, Clone)]
+pub(crate) struct WatchEventRecord {
+    pub seq: u64,
+    pub abs_path: PathBuf,
+    pub is_structural: bool,
+    pub is_ignore_file: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum WatchDelta {
+    /// Platform watcher not active or incomplete for this root; caller must fall back to stat/lease.
+    Unsupported,
+    /// Caller's `since_seq` fell behind the ring buffer or kernel queue overflowed; full reconcile required.
+    Overflow(u64),
+    /// Exact ordered filesystem events since `since_seq` (`empty` means zero changes occurred!).
+    Events {
+        latest_seq: u64,
+        events: Vec<WatchEventRecord>,
+    },
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+struct WatchRing {
+    base_seq: u64,
+    next_seq: u64,
+    overflow_floor_seq: u64,
+    max_observed_seq: u64,
+    overflows: u64,
+    records: VecDeque<WatchEventRecord>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+impl WatchRing {
+    fn new() -> Self {
+        Self {
+            base_seq: 2,
+            next_seq: 2,
+            overflow_floor_seq: 0,
+            max_observed_seq: 0,
+            overflows: 0,
+            records: VecDeque::with_capacity(256),
+        }
+    }
+
+    fn push_event(&mut self, abs_path: PathBuf, is_structural: bool, is_ignore_file: bool) {
+        if let Some(back) = self.records.back_mut()
+            && back.abs_path == abs_path
+            && back.seq > self.max_observed_seq
+        {
+            back.is_structural |= is_structural;
+            back.is_ignore_file |= is_ignore_file;
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if self.records.len() >= MAX_EVENT_RING_LEN {
+            self.records.pop_front();
+            self.base_seq = self.records.front().map(|r| r.seq).unwrap_or(self.next_seq);
+        }
+        self.records.push_back(WatchEventRecord {
+            seq,
+            abs_path,
+            is_structural,
+            is_ignore_file,
+        });
+    }
+
+    fn observe_latest_seq(&mut self) -> u64 {
+        let latest = self.next_seq.saturating_sub(1);
+        self.max_observed_seq = self.max_observed_seq.max(latest);
+        latest
+    }
+
+    fn mark_overflow(&mut self) {
+        self.overflows += 1;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.records.clear();
+        self.base_seq = self.next_seq;
+        self.overflow_floor_seq = seq;
+    }
+}
+
+const MAX_PENDING_DIR_PREFIXES: usize = 64;
+
+#[derive(Debug, PartialEq, Eq)]
+enum WatchVerdict {
+    Accept,
+    Drop,
+    Overflow,
+}
+
+#[derive(Default)]
+struct DirFilter {
+    known_dirs: Option<HashSet<PathBuf>>,
+    pending_dir_prefixes: Vec<PathBuf>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+impl DirFilter {
+    fn set_known<'a>(&mut self, dirs: impl Iterator<Item = &'a Path>) {
+        self.known_dirs = Some(dirs.map(Path::to_path_buf).collect());
+        self.pending_dir_prefixes.clear();
+    }
+
+    fn judge(
+        &mut self,
+        canon_root: &Path,
+        abs_path: &Path,
+        is_dir_create: bool,
+        is_ignore_file: bool,
+    ) -> WatchVerdict {
+        let Some(known) = self.known_dirs.as_ref() else {
+            return WatchVerdict::Accept;
+        };
+        let parent_known = abs_path.parent().is_some_and(|p| known.contains(p));
+        if parent_known || known.contains(abs_path) {
+            if is_dir_create && !known.contains(abs_path) {
+                if self.pending_dir_prefixes.len() >= MAX_PENDING_DIR_PREFIXES {
+                    return WatchVerdict::Overflow;
+                }
+                if !self.pending_dir_prefixes.iter().any(|p| p == abs_path) {
+                    self.pending_dir_prefixes.push(abs_path.to_path_buf());
+                }
+            }
+            return WatchVerdict::Accept;
+        }
+        if is_ignore_file && abs_path == canon_root.join(".git").join("info").join("exclude") {
+            return WatchVerdict::Accept;
+        }
+        if self
+            .pending_dir_prefixes
+            .iter()
+            .any(|prefix| abs_path.starts_with(prefix))
+        {
+            if is_dir_create {
+                if self.pending_dir_prefixes.len() >= MAX_PENDING_DIR_PREFIXES {
+                    return WatchVerdict::Overflow;
+                }
+                if !self.pending_dir_prefixes.iter().any(|p| p == abs_path) {
+                    self.pending_dir_prefixes.push(abs_path.to_path_buf());
+                }
+            }
+            return WatchVerdict::Accept;
+        }
+        WatchVerdict::Drop
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+struct WatchSharedState {
+    canon_root: PathBuf,
+    healthy: AtomicBool,
+    last_access_ms: AtomicU64,
+    ring: Mutex<WatchRing>,
+    dir_filter: Mutex<DirFilter>,
+    accepted: AtomicU64,
+    dropped: AtomicU64,
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+impl WatchSharedState {
+    fn new(canon_root: PathBuf, healthy: bool) -> Self {
+        Self {
+            canon_root,
+            healthy: AtomicBool::new(healthy),
+            last_access_ms: AtomicU64::new(now_monotonic_ms()),
+            ring: Mutex::new(WatchRing::new()),
+            dir_filter: Mutex::new(DirFilter::default()),
+            accepted: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    fn filter_event(
+        &self,
+        abs_path: &Path,
+        is_dir_create: bool,
+        is_ignore_file: bool,
+    ) -> WatchVerdict {
+        let verdict =
+            self.dir_filter
+                .lock()
+                .judge(&self.canon_root, abs_path, is_dir_create, is_ignore_file);
+        match verdict {
+            WatchVerdict::Accept => self.accepted.fetch_add(1, Ordering::Relaxed),
+            WatchVerdict::Drop => self.dropped.fetch_add(1, Ordering::Relaxed),
+            WatchVerdict::Overflow => 0,
+        };
+        verdict
+    }
+
+    fn set_known_dirs(&self, dirs: &[(PathBuf, FileStamp)]) {
+        self.dir_filter
+            .lock()
+            .set_known(dirs.iter().map(|(p, _)| p.as_path()));
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+fn should_ignore_watched_path(canon_root: &Path, abs_path: &Path) -> (bool, bool) {
+    let Ok(rel) = abs_path.strip_prefix(canon_root) else {
+        return (true, false);
+    };
+    let mut comps = rel.components();
+    if let Some(first) = comps.next() {
+        let s = first.as_os_str().to_string_lossy();
+        if s == ".olem-data" || s == "node_modules" {
+            return (true, false);
+        }
+        if s == ".git" {
+            let rel_norm = rel.to_string_lossy().replace('\\', "/");
+            if rel_norm == ".git/info/exclude" {
+                return (false, true);
+            }
+            return (true, false);
+        }
+    }
+    let fname = abs_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if fname.starts_with(".olem-tmp-") || fname.starts_with(".olem-rb-") {
+        return (true, false);
+    }
+    let is_ignore = matches!(fname, ".gitignore" | ".ignore" | "exclude");
+    (false, is_ignore)
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use libc::{c_char, c_double, c_void, size_t};
+    use std::ffi::CStr;
+
+    type CFIndex = isize;
+    type CFAllocatorRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    type CFStringEncoding = u32;
+    type FSEventStreamRef = *mut c_void;
+    type ConstFSEventStreamRef = *const c_void;
+    type FSEventStreamCreateFlags = u32;
+    type FSEventStreamEventFlags = u32;
+    type FSEventStreamEventId = u64;
+    type DispatchQueueT = *mut c_void;
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+    const K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW: FSEventStreamEventId = 0xFFFF_FFFF_FFFF_FFFF;
+    const K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER: FSEventStreamCreateFlags = 0x0000_0002;
+    const K_FS_EVENT_STREAM_CREATE_FLAG_FILE_EVENTS: FSEventStreamCreateFlags = 0x0000_0010;
+
+    const K_FS_EVENT_FLAG_MUST_SCAN_SUB_DIRS: FSEventStreamEventFlags = 0x0000_0001;
+    const K_FS_EVENT_FLAG_HISTORY_DONE: FSEventStreamEventFlags = 0x0000_0010;
+    const K_FS_EVENT_FLAG_ROOT_CHANGED: FSEventStreamEventFlags = 0x0000_0020;
+    const K_FS_EVENT_FLAG_ITEM_CREATED: FSEventStreamEventFlags = 0x0000_0100;
+    const K_FS_EVENT_FLAG_ITEM_REMOVED: FSEventStreamEventFlags = 0x0000_0200;
+    const K_FS_EVENT_FLAG_ITEM_RENAMED: FSEventStreamEventFlags = 0x0000_0800;
+    const K_FS_EVENT_FLAG_ITEM_IS_DIR: FSEventStreamEventFlags = 0x0002_0000;
+
+    #[repr(C)]
+    struct FSEventStreamContext {
+        version: CFIndex,
+        info: *mut c_void,
+        retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+        release: Option<unsafe extern "C" fn(*const c_void)>,
+        copy_description: Option<unsafe extern "C" fn(*const c_void) -> CFStringRef>,
+    }
+
+    type FSEventStreamCallback = unsafe extern "C" fn(
+        stream_ref: ConstFSEventStreamRef,
+        client_callback_info: *mut c_void,
+        num_events: size_t,
+        event_paths: *mut c_void,
+        event_flags: *const FSEventStreamEventFlags,
+        event_ids: *const FSEventStreamEventId,
+    );
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeArrayCallBacks: c_void;
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: CFStringEncoding,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFArrayCreate(
+            allocator: CFAllocatorRef,
+            values: *mut *const c_void,
+            num_values: CFIndex,
+            call_backs: *const c_void,
+        ) -> CFArrayRef;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn FSEventStreamCreate(
+            allocator: CFAllocatorRef,
+            callback: FSEventStreamCallback,
+            context: *mut FSEventStreamContext,
+            paths_to_watch: CFArrayRef,
+            since_when: FSEventStreamEventId,
+            latency: c_double,
+            flags: FSEventStreamCreateFlags,
+        ) -> FSEventStreamRef;
+        fn FSEventStreamSetDispatchQueue(stream_ref: FSEventStreamRef, q: DispatchQueueT);
+        fn FSEventStreamStart(stream_ref: FSEventStreamRef) -> u8;
+        fn FSEventStreamStop(stream_ref: FSEventStreamRef);
+        fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef);
+        fn FSEventStreamRelease(stream_ref: FSEventStreamRef);
+    }
+
+    unsafe extern "C" {
+        fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> DispatchQueueT;
+        fn dispatch_release(object: *mut c_void);
+    }
+
+    unsafe extern "C" fn release_shared_state(info: *const c_void) {
+        if !info.is_null() {
+            unsafe {
+                drop(Arc::from_raw(info as *const WatchSharedState));
+            }
+        }
+    }
+
+    unsafe extern "C" fn fsevents_callback(
+        _stream_ref: ConstFSEventStreamRef,
+        client_callback_info: *mut c_void,
+        num_events: size_t,
+        event_paths: *mut c_void,
+        event_flags: *const FSEventStreamEventFlags,
+        _event_ids: *const FSEventStreamEventId,
+    ) {
+        if client_callback_info.is_null() || event_paths.is_null() || event_flags.is_null() {
+            return;
+        }
+        let state = unsafe { &*(client_callback_info as *const WatchSharedState) };
+        let paths_ptr = event_paths as *const *const c_char;
+
+        let mut pending: Vec<(PathBuf, bool, bool)> = Vec::new();
+        let mut saw_overflow = false;
+
+        for i in 0..num_events {
+            let flags = unsafe { *event_flags.add(i) };
+            if (flags & K_FS_EVENT_FLAG_HISTORY_DONE) != 0 {
+                continue;
+            }
+            if (flags & (K_FS_EVENT_FLAG_MUST_SCAN_SUB_DIRS | K_FS_EVENT_FLAG_ROOT_CHANGED)) != 0 {
+                saw_overflow = true;
+                break;
+            }
+            let c_ptr = unsafe { *paths_ptr.add(i) };
+            if c_ptr.is_null() {
+                continue;
+            }
+            let Ok(raw_str) = unsafe { CStr::from_ptr(c_ptr) }.to_str() else {
+                continue;
+            };
+            let trimmed = raw_str.trim_end_matches('/');
+            let ev_path = PathBuf::from(trimmed);
+            let (ignore, is_ign_file) = should_ignore_watched_path(&state.canon_root, &ev_path);
+            if ignore {
+                continue;
+            }
+            let is_structural = (flags
+                & (K_FS_EVENT_FLAG_ITEM_CREATED
+                    | K_FS_EVENT_FLAG_ITEM_REMOVED
+                    | K_FS_EVENT_FLAG_ITEM_RENAMED
+                    | K_FS_EVENT_FLAG_ITEM_IS_DIR))
+                != 0;
+            let is_dir_create = (flags & K_FS_EVENT_FLAG_ITEM_IS_DIR) != 0
+                && (flags & (K_FS_EVENT_FLAG_ITEM_CREATED | K_FS_EVENT_FLAG_ITEM_RENAMED)) != 0;
+            match state.filter_event(&ev_path, is_dir_create, is_ign_file) {
+                WatchVerdict::Accept => pending.push((ev_path, is_structural, is_ign_file)),
+                WatchVerdict::Drop => {}
+                WatchVerdict::Overflow => {
+                    saw_overflow = true;
+                    break;
+                }
+            }
+        }
+
+        if !saw_overflow && pending.is_empty() {
+            return;
+        }
+
+        let mut guard = state.ring.lock();
+        if saw_overflow {
+            guard.mark_overflow();
+        } else {
+            for (p, st, ign) in pending {
+                guard.push_event(p, st, ign);
+            }
+        }
+    }
+
+    pub(super) struct PlatformWatcher {
+        pub shared: Arc<WatchSharedState>,
+        stream: FSEventStreamRef,
+        queue: DispatchQueueT,
+        flush_lock: Mutex<()>,
+    }
+
+    // SAFETY: `FSEventStreamRef` and serial `dispatch_queue_t` are thread-safe under `flush_lock`.
+    unsafe impl Send for PlatformWatcher {}
+    unsafe impl Sync for PlatformWatcher {}
+
+    impl PlatformWatcher {
+        pub fn start(canon_root: &Path, dirs: Option<&[(PathBuf, FileStamp)]>) -> Option<Self> {
+            let root_str = canon_root.to_str()?;
+            let shared = Arc::new(WatchSharedState::new(canon_root.to_path_buf(), true));
+            if let Some(d) = dirs {
+                shared.set_known_dirs(d);
+            }
+
+            unsafe {
+                let cf_path = CFStringCreateWithBytes(
+                    std::ptr::null(),
+                    root_str.as_ptr(),
+                    root_str.len() as CFIndex,
+                    K_CF_STRING_ENCODING_UTF8,
+                    0,
+                );
+                if cf_path.is_null() {
+                    return None;
+                }
+                let mut values: [*const c_void; 1] = [cf_path];
+                let cf_array = CFArrayCreate(
+                    std::ptr::null(),
+                    values.as_mut_ptr(),
+                    1,
+                    &kCFTypeArrayCallBacks as *const c_void,
+                );
+                CFRelease(cf_path);
+                if cf_array.is_null() {
+                    return None;
+                }
+
+                let raw_info = Arc::into_raw(Arc::clone(&shared)) as *mut c_void;
+                let mut ctx = FSEventStreamContext {
+                    version: 0,
+                    info: raw_info,
+                    retain: None,
+                    release: Some(release_shared_state),
+                    copy_description: None,
+                };
+
+                let stream = FSEventStreamCreate(
+                    std::ptr::null(),
+                    fsevents_callback,
+                    &mut ctx as *mut FSEventStreamContext,
+                    cf_array,
+                    K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW,
+                    0.0,
+                    K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER
+                        | K_FS_EVENT_STREAM_CREATE_FLAG_FILE_EVENTS,
+                );
+                CFRelease(cf_array);
+                if stream.is_null() {
+                    drop(Arc::from_raw(raw_info as *const WatchSharedState));
+                    return None;
+                }
+
+                let queue =
+                    dispatch_queue_create(c"olem.fsevents.watch".as_ptr(), std::ptr::null());
+                if queue.is_null() {
+                    FSEventStreamInvalidate(stream);
+                    FSEventStreamRelease(stream);
+                    return None;
+                }
+
+                FSEventStreamSetDispatchQueue(stream, queue);
+                if FSEventStreamStart(stream) == 0 {
+                    FSEventStreamSetDispatchQueue(stream, std::ptr::null_mut());
+                    FSEventStreamInvalidate(stream);
+                    FSEventStreamRelease(stream);
+                    dispatch_release(queue);
+                    return None;
+                }
+
+                Some(Self {
+                    shared,
+                    stream,
+                    queue,
+                    flush_lock: Mutex::new(()),
+                })
+            }
+        }
+
+        pub fn sync_pending(&self) {
+            // `kFSEventStreamCreateFlagNoDefer` + `latency = 0.0` pushes events directly onto
+            // our serial GCD queue in ~10ms without blocking callers on volume-wide `FlushSync`.
+        }
+
+        pub fn update_dirs(&self, dirs: &[(PathBuf, FileStamp)]) {
+            self.shared.set_known_dirs(dirs);
+        }
+    }
+
+    impl Drop for PlatformWatcher {
+        fn drop(&mut self) {
+            self.shared.healthy.store(false, Ordering::Relaxed);
+            let _guard = self.flush_lock.lock();
+            unsafe {
+                FSEventStreamStop(self.stream);
+                FSEventStreamSetDispatchQueue(self.stream, std::ptr::null_mut());
+                FSEventStreamInvalidate(self.stream);
+                FSEventStreamRelease(self.stream);
+                dispatch_release(self.queue);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    struct LinuxInotifyInner {
+        fd: i32,
+        wd_to_dir: HashMap<i32, PathBuf>,
+        dir_to_wd: HashMap<PathBuf, i32>,
+    }
+
+    pub(super) struct PlatformWatcher {
+        pub shared: Arc<WatchSharedState>,
+        inner: Mutex<LinuxInotifyInner>,
+    }
+
+    impl PlatformWatcher {
+        pub fn start(canon_root: &Path, dirs: Option<&[(PathBuf, FileStamp)]>) -> Option<Self> {
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            if fd < 0 {
+                return None;
+            }
+            let shared = Arc::new(WatchSharedState::new(
+                canon_root.to_path_buf(),
+                dirs.is_some(),
+            ));
+            let watcher = Self {
+                shared,
+                inner: Mutex::new(LinuxInotifyInner {
+                    fd,
+                    wd_to_dir: HashMap::new(),
+                    dir_to_wd: HashMap::new(),
+                }),
+            };
+            if let Some(d) = dirs {
+                watcher.update_dirs(d);
+            }
+            Some(watcher)
+        }
+
+        pub fn update_dirs(&self, dirs: &[(PathBuf, FileStamp)]) {
+            self.shared.set_known_dirs(dirs);
+            let mut guard = self.inner.lock();
+            let mask: u32 = libc::IN_CREATE
+                | libc::IN_DELETE
+                | libc::IN_MOVED_FROM
+                | libc::IN_MOVED_TO
+                | libc::IN_MODIFY
+                | libc::IN_CLOSE_WRITE
+                | libc::IN_ATTRIB
+                | libc::IN_DELETE_SELF
+                | libc::IN_MOVE_SELF;
+            let mut all_ok = true;
+            for (dir_p, _) in dirs {
+                if guard.dir_to_wd.contains_key(dir_p) {
+                    continue;
+                }
+                let Ok(c_path) = CString::new(dir_p.as_os_str().as_bytes()) else {
+                    all_ok = false;
+                    break;
+                };
+                let wd = unsafe { libc::inotify_add_watch(guard.fd, c_path.as_ptr(), mask) };
+                if wd < 0 {
+                    all_ok = false;
+                    break;
+                }
+                guard.wd_to_dir.insert(wd, dir_p.clone());
+                guard.dir_to_wd.insert(dir_p.clone(), wd);
+            }
+            self.shared.healthy.store(all_ok, Ordering::Release);
+        }
+
+        pub fn sync_pending(&self) {
+            if !self.shared.healthy.load(Ordering::Acquire) {
+                return;
+            }
+            let mut pending: Vec<(PathBuf, bool, bool)> = Vec::new();
+            let mut saw_overflow = false;
+            {
+                let mut guard = self.inner.lock();
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    let n = unsafe {
+                        libc::read(guard.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    };
+                    if n <= 0 {
+                        break;
+                    }
+                    let n = n as usize;
+                    let mut off = 0usize;
+                    while off + std::mem::size_of::<libc::inotify_event>() <= n {
+                        let ev = unsafe { &*(buf.as_ptr().add(off) as *const libc::inotify_event) };
+                        let name_len = ev.len as usize;
+                        let step = std::mem::size_of::<libc::inotify_event>() + name_len;
+                        if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
+                            saw_overflow = true;
+                            break;
+                        }
+                        if let Some(dir_p) = guard.wd_to_dir.get(&ev.wd).cloned() {
+                            let full_p = if name_len > 0 && off + step <= n {
+                                let name_slice = &buf
+                                    [off + std::mem::size_of::<libc::inotify_event>()..off + step];
+                                let nul_pos = name_slice
+                                    .iter()
+                                    .position(|&b| b == 0)
+                                    .unwrap_or(name_slice.len());
+                                if nul_pos > 0
+                                    && let Ok(c_name) = CStr::from_bytes_with_nul(
+                                        &name_slice[..=nul_pos.min(name_slice.len() - 1)],
+                                    )
+                                {
+                                    let p =
+                                        dir_p.join(std::ffi::OsStr::from_bytes(c_name.to_bytes()));
+                                    if (ev.mask
+                                        & (libc::IN_ISDIR | libc::IN_CREATE | libc::IN_MOVED_TO))
+                                        == (libc::IN_ISDIR | libc::IN_CREATE)
+                                        || (ev.mask & (libc::IN_ISDIR | libc::IN_MOVED_TO))
+                                            == (libc::IN_ISDIR | libc::IN_MOVED_TO)
+                                    {
+                                        if let Ok(cp) = CString::new(p.as_os_str().as_bytes()) {
+                                            let mask = libc::IN_CREATE
+                                                | libc::IN_DELETE
+                                                | libc::IN_MOVED_FROM
+                                                | libc::IN_MOVED_TO
+                                                | libc::IN_MODIFY
+                                                | libc::IN_CLOSE_WRITE
+                                                | libc::IN_ATTRIB;
+                                            let wd = unsafe {
+                                                libc::inotify_add_watch(guard.fd, cp.as_ptr(), mask)
+                                            };
+                                            if wd >= 0 {
+                                                guard.wd_to_dir.insert(wd, p.clone());
+                                                guard.dir_to_wd.insert(p.clone(), wd);
+                                            }
+                                        }
+                                    }
+                                    p
+                                } else {
+                                    dir_p
+                                }
+                            } else {
+                                dir_p
+                            };
+                            let (ignore, is_ign) =
+                                should_ignore_watched_path(&self.shared.canon_root, &full_p);
+                            let is_dir_create = (ev.mask & libc::IN_ISDIR) != 0
+                                && (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0;
+                            let verdict = if ignore {
+                                WatchVerdict::Drop
+                            } else {
+                                self.shared.filter_event(&full_p, is_dir_create, is_ign)
+                            };
+                            if verdict == WatchVerdict::Overflow {
+                                saw_overflow = true;
+                                break;
+                            }
+                            if !ignore && verdict == WatchVerdict::Accept {
+                                let is_struct = (ev.mask
+                                    & (libc::IN_CREATE
+                                        | libc::IN_DELETE
+                                        | libc::IN_MOVED_FROM
+                                        | libc::IN_MOVED_TO
+                                        | libc::IN_ISDIR
+                                        | libc::IN_DELETE_SELF
+                                        | libc::IN_MOVE_SELF))
+                                    != 0;
+                                pending.push((full_p, is_struct, is_ign));
+                            }
+                        }
+                        off += step;
+                    }
+                    if saw_overflow {
+                        break;
+                    }
+                }
+            }
+
+            if !saw_overflow && pending.is_empty() {
+                return;
+            }
+            let mut rguard = self.shared.ring.lock();
+            if saw_overflow {
+                rguard.mark_overflow();
+            } else {
+                for (p, st, ign) in pending {
+                    rguard.push_event(p, st, ign);
+                }
+            }
+        }
+    }
+
+    impl Drop for PlatformWatcher {
+        fn drop(&mut self) {
+            self.shared.healthy.store(false, Ordering::Relaxed);
+            let guard = self.inner.lock();
+            unsafe {
+                let _ = libc::close(guard.fd);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+mod platform {
+    use super::*;
+
+    pub(super) struct PlatformWatcher {
+        pub shared: Arc<WatchSharedState>,
+    }
+
+    impl PlatformWatcher {
+        pub fn start(_canon_root: &Path, _dirs: Option<&[(PathBuf, FileStamp)]>) -> Option<Self> {
+            None
+        }
+        pub fn update_dirs(&self, _dirs: &[(PathBuf, FileStamp)]) {}
+        pub fn sync_pending(&self) {}
+    }
+}
+
+fn watcher_registry() -> &'static Mutex<HashMap<PathBuf, Arc<platform::PlatformWatcher>>> {
+    static REG: OnceLock<Mutex<HashMap<PathBuf, Arc<platform::PlatformWatcher>>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Starts or updates the kernel filesystem watcher for `canon_root`, returning `(active, current_seq)`.
+pub(crate) fn ensure_root_watcher(
+    canon_root: &Path,
+    dirs: Option<&[(PathBuf, FileStamp)]>,
+) -> Option<u64> {
+    let existing = {
+        let guard = watcher_registry().lock();
+        guard.get(canon_root).cloned()
+    };
+    if let Some(w) = existing {
+        w.shared
+            .last_access_ms
+            .store(now_monotonic_ms(), Ordering::Relaxed);
+        if let Some(d) = dirs {
+            w.update_dirs(d);
+        }
+        if !w.shared.healthy.load(Ordering::Acquire) {
+            return None;
+        }
+        w.sync_pending();
+        let mut rguard = w.shared.ring.lock();
+        return Some(rguard.observe_latest_seq());
+    }
+
+    let started = Arc::new(platform::PlatformWatcher::start(canon_root, dirs)?);
+    if !started.shared.healthy.load(Ordering::Acquire) {
+        return None;
+    }
+    let cur_seq = {
+        let mut rguard = started.shared.ring.lock();
+        rguard.observe_latest_seq()
+    };
+
+    let mut guard = watcher_registry().lock();
+    if guard.len() >= MAX_WATCHED_ROOTS
+        && !guard.contains_key(canon_root)
+        && let Some(victim) = guard
+            .iter()
+            .min_by_key(|(_, v)| v.shared.last_access_ms.load(Ordering::Relaxed))
+            .map(|(k, _)| k.clone())
+    {
+        guard.remove(&victim);
+    }
+    guard.insert(canon_root.to_path_buf(), started);
+    Some(cur_seq)
+}
+
+/// `(accepted, dropped, overflows)` event counters for the root watcher (test observability).
+#[doc(hidden)]
+pub fn watch_event_counters(canon_root: &Path) -> Option<(u64, u64, u64)> {
+    let watcher = {
+        let guard = watcher_registry().lock();
+        guard.get(canon_root).cloned()
+    }?;
+    let overflows = watcher.shared.ring.lock().overflows;
+    Some((
+        watcher.shared.accepted.load(Ordering::Relaxed),
+        watcher.shared.dropped.load(Ordering::Relaxed),
+        overflows,
+    ))
+}
+
+/// Synchronously flushes/drains pending OS filesystem events for `canon_root` and returns all
+/// events strictly newer than `since_seq`.
+pub(crate) fn query_watch_delta(canon_root: &Path, since_seq: u64) -> WatchDelta {
+    let watcher = {
+        let guard = watcher_registry().lock();
+        guard.get(canon_root).cloned()
+    };
+    let Some(w) = watcher else {
+        return WatchDelta::Unsupported;
+    };
+    if !w.shared.healthy.load(Ordering::Acquire) {
+        return WatchDelta::Unsupported;
+    }
+    w.shared
+        .last_access_ms
+        .store(now_monotonic_ms(), Ordering::Relaxed);
+    w.sync_pending();
+
+    let mut rguard = w.shared.ring.lock();
+    let latest_seq = rguard.observe_latest_seq();
+    if since_seq == 0 {
+        return WatchDelta::Overflow(latest_seq);
+    }
+    if rguard.overflow_floor_seq > since_seq || since_seq.saturating_add(1) < rguard.base_seq {
+        return WatchDelta::Overflow(latest_seq);
+    }
+    if latest_seq <= since_seq {
+        return WatchDelta::Events {
+            latest_seq,
+            events: Vec::new(),
+        };
+    }
+    let events: Vec<WatchEventRecord> = rguard
+        .records
+        .iter()
+        .filter(|r| r.seq > since_seq)
+        .cloned()
+        .collect();
+    WatchDelta::Events { latest_seq, events }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn native_watcher_delivers_file_modify_and_create_events_synchronously() {
+        let dir = tempdir().unwrap();
+        let canon = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(canon.join("sub")).unwrap();
+        fs::write(canon.join("sub/a.rs"), "pub fn init() {}\n").unwrap();
+
+        let d0 = crate::search::path_stamp(&canon).unwrap();
+        let d1 = crate::search::path_stamp(&canon.join("sub")).unwrap();
+        let dirs = vec![(canon.clone(), d0), (canon.join("sub"), d1)];
+
+        let seq0 = ensure_root_watcher(&canon, Some(&dirs)).expect("watcher starts");
+        // Quiet poll latency check
+        let t0 = std::time::Instant::now();
+        match query_watch_delta(&canon, seq0) {
+            WatchDelta::Events { events, .. } => assert!(events.is_empty()),
+            other => panic!("unexpected initial delta: {other:?}"),
+        }
+        let quiet_us = t0.elapsed().as_micros();
+        eprintln!("FSEvents quiet sync_pending: {quiet_us} us");
+        assert!(
+            quiet_us < 20_000,
+            "quiet sync_pending took too long: {quiet_us} us"
+        );
+
+        // Modify existing file & create new file, then immediately query delta!
+        fs::write(canon.join("sub/a.rs"), "pub fn updated_now() {}\n").unwrap();
+        fs::write(canon.join("sub/created.rs"), "pub fn brand_new() {}\n").unwrap();
+
+        let mut events_got = Vec::new();
+        let edit_t0 = std::time::Instant::now();
+        for _ in 0..200 {
+            if let WatchDelta::Events { latest_seq, events } = query_watch_delta(&canon, seq0)
+                && latest_seq > seq0
+                && events.iter().any(|e| e.abs_path.ends_with("sub/a.rs"))
+                && events
+                    .iter()
+                    .any(|e| e.abs_path.ends_with("sub/created.rs"))
+            {
+                events_got = events;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        eprintln!(
+            "FSEvents delivery latency: {} ms ({} events)",
+            edit_t0.elapsed().as_millis(),
+            events_got.len()
+        );
+        assert!(
+            !events_got.is_empty(),
+            "expected FSEvents delivery within 400ms"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+
+    fn latest_seqs(ring: &WatchRing) -> Vec<u64> {
+        ring.records.iter().map(|r| r.seq).collect()
+    }
+
+    #[test]
+    fn push_after_observation_allocates_new_seq_visible_to_consumer() {
+        let mut ring = WatchRing::new();
+        let p = PathBuf::from("/root/a.rs");
+        ring.push_event(p.clone(), false, false);
+        let observed = ring.observe_latest_seq();
+        ring.push_event(p.clone(), false, false);
+
+        let seqs = latest_seqs(&ring);
+        assert_eq!(seqs.len(), 2);
+        assert!(seqs[0] < seqs[1]);
+        let fresh: Vec<_> = ring.records.iter().filter(|r| r.seq > observed).collect();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].abs_path, p);
+        assert_eq!(ring.observe_latest_seq(), seqs[1]);
+    }
+
+    #[test]
+    fn push_without_observation_coalesces_and_merges_flags() {
+        let mut ring = WatchRing::new();
+        let p = PathBuf::from("/root/.gitignore");
+        ring.push_event(p.clone(), false, false);
+        ring.push_event(p.clone(), true, false);
+        ring.push_event(p, false, true);
+        assert_eq!(ring.records.len(), 1);
+        let rec = ring.records.back().unwrap();
+        assert!(rec.is_structural);
+        assert!(rec.is_ignore_file);
+        assert_eq!(ring.next_seq, 3);
+    }
+
+    #[test]
+    fn different_paths_never_coalesce() {
+        let mut ring = WatchRing::new();
+        ring.push_event(PathBuf::from("/root/a"), false, false);
+        ring.push_event(PathBuf::from("/root/b"), false, false);
+        ring.push_event(PathBuf::from("/root/a"), false, false);
+        assert_eq!(ring.records.len(), 3);
+    }
+
+    #[test]
+    fn ring_trimming_updates_base_seq() {
+        let mut ring = WatchRing::new();
+        for i in 0..(MAX_EVENT_RING_LEN + 10) {
+            ring.push_event(PathBuf::from(format!("/root/f{i}")), false, false);
+        }
+        assert_eq!(ring.records.len(), MAX_EVENT_RING_LEN);
+        assert_eq!(ring.base_seq, ring.records.front().unwrap().seq);
+        assert_eq!(ring.base_seq, 2 + 10);
+        assert_eq!(ring.next_seq, 2 + (MAX_EVENT_RING_LEN + 10) as u64);
+    }
+}
+
+#[cfg(test)]
+mod dir_filter_tests {
+    use super::*;
+
+    fn filter_with(dirs: &[&str]) -> DirFilter {
+        let mut f = DirFilter::default();
+        let paths: Vec<PathBuf> = dirs.iter().map(PathBuf::from).collect();
+        f.set_known(paths.iter().map(PathBuf::as_path));
+        f
+    }
+
+    const ROOT: &str = "/repo";
+
+    fn judge(f: &mut DirFilter, p: &str, dir_create: bool) -> WatchVerdict {
+        f.judge(Path::new(ROOT), Path::new(p), dir_create, false)
+    }
+
+    #[test]
+    fn unset_dir_set_accepts_everything() {
+        let mut f = DirFilter::default();
+        assert_eq!(
+            judge(&mut f, "/repo/target/x/y.o", false),
+            WatchVerdict::Accept
+        );
+    }
+
+    #[test]
+    fn known_parent_accepted_and_files_under_ignored_dirs_dropped() {
+        let mut f = filter_with(&["/repo", "/repo/src"]);
+        assert_eq!(judge(&mut f, "/repo/src/a.rs", false), WatchVerdict::Accept);
+        assert_eq!(judge(&mut f, "/repo/top.rs", false), WatchVerdict::Accept);
+        assert_eq!(
+            judge(&mut f, "/repo/target/deep/x.o", false),
+            WatchVerdict::Drop
+        );
+        assert_eq!(judge(&mut f, "/repo/target", false), WatchVerdict::Accept);
+    }
+
+    #[test]
+    fn new_directory_becomes_pending_prefix_until_next_dir_set() {
+        let mut f = filter_with(&["/repo", "/repo/src"]);
+        assert_eq!(
+            judge(&mut f, "/repo/src/newdir", true),
+            WatchVerdict::Accept
+        );
+        assert_eq!(
+            judge(&mut f, "/repo/src/newdir/a.rs", false),
+            WatchVerdict::Accept
+        );
+        assert_eq!(
+            judge(&mut f, "/repo/src/newdir/sub/b.rs", false),
+            WatchVerdict::Accept
+        );
+        assert_eq!(judge(&mut f, "/repo/other/c.rs", false), WatchVerdict::Drop);
+
+        let dirs = [PathBuf::from("/repo"), PathBuf::from("/repo/src")];
+        f.set_known(dirs.iter().map(PathBuf::as_path));
+        assert!(f.pending_dir_prefixes.is_empty());
+        assert_eq!(
+            judge(&mut f, "/repo/src/newdir/a.rs", false),
+            WatchVerdict::Drop
+        );
+    }
+
+    #[test]
+    fn too_many_pending_prefixes_overflow() {
+        let mut f = filter_with(&["/repo"]);
+        for i in 0..MAX_PENDING_DIR_PREFIXES {
+            assert_eq!(
+                judge(&mut f, &format!("/repo/d{i}"), true),
+                WatchVerdict::Accept
+            );
+        }
+        assert_eq!(
+            judge(&mut f, "/repo/one_more", true),
+            WatchVerdict::Overflow
+        );
+    }
+
+    #[test]
+    fn git_info_exclude_ignore_file_event_is_still_accepted() {
+        let mut f = filter_with(&["/repo"]);
+        assert_eq!(
+            f.judge(
+                Path::new(ROOT),
+                Path::new("/repo/.git/info/exclude"),
+                false,
+                true
+            ),
+            WatchVerdict::Accept
+        );
+    }
+}

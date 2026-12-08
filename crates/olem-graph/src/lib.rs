@@ -1,0 +1,41 @@
+pub mod cochange;
+pub(crate) mod fswatch;
+pub mod grammars;
+pub mod impact;
+pub mod map;
+pub mod outline;
+pub mod scip_wire;
+pub mod search;
+pub mod semantic_rust;
+pub mod semantic_ts;
+pub mod slice;
+pub mod trigram;
+pub mod warpgrep;
+
+pub use cochange::{
+    COCHANGE_MAX_COMMITS, COCHANGE_MAX_FILES_PER_COMMIT, COCHANGE_MIN_CONFIDENCE,
+    COCHANGE_MIN_SUPPORT, compute_cochanges,
+};
+pub use fswatch::watch_event_counters;
+pub use grammars::{AstLang, parse_tree, ts_language};
+pub use impact::{ImpactInput, analyze_impact, analyze_impact_shared};
+pub use map::{
+    L0RepoMap, build_l0_map, build_l0_map_fast, cached_global_gitignore, compute_worktree_l0_stamp,
+    configure_repo_walker,
+};
+pub use outline::{
+    SymbolSpan, extract_outline, find_import_block_span, find_symbol_spans,
+    leading_attributed_start_byte,
+};
+pub use search::{
+    execute_explore, execute_explore_indexed, execute_explore_indexed_cancellable,
+    invalidate_walk_cache_for_root, is_sensitive_path,
+};
+pub use semantic_rust::{
+    compute_rust_stamps, diff_exported_signatures, diff_exported_signatures_refs,
+    index_rust_worktree, index_rust_worktree_with_ra_bin, rust_full_index_run_count,
+    semantic_pool_install_count, try_index_rust_worktree_delta,
+};
+pub use semantic_ts::{compute_ts_stamps, index_typescript_worktree, load_tsconfig_resolved};
+pub use slice::backward_slice;
+pub use warpgrep::{build_warpgrep_prompt, parse_warpgrep_kept_indices, prune_matches_by_indices};

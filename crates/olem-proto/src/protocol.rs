@@ -1,0 +1,1279 @@
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use crate::GrammarId;
+
+pub const MAX_EXPLORE_QUERIES: usize = 20;
+pub const MAX_EXPLORE_OUTLINES: usize = 40;
+pub const MAX_EXPLORE_SLICES: usize = 30;
+pub const FIREWALL_SPILL_THRESHOLD_BYTES: usize = 8 * 1024;
+pub const FIREWALL_SUMMARY_TARGET_BYTES: usize = 4 * 1024;
+pub const AGY_SLICE_INLINE_CAP_BYTES: usize = 8_600;
+pub const DEFAULT_SLICE_INLINE_CAP_BYTES: usize = 48 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OlemMode {
+    Lite,
+    #[default]
+    Full,
+    Ultra,
+}
+
+impl OlemMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Lite => "lite",
+            Self::Full => "full",
+            Self::Ultra => "ultra",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostKind {
+    Claude,
+    Codex,
+    Agy,
+    Dsh,
+    #[default]
+    Auto,
+}
+
+impl HostKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+            Self::Dsh => "dsh",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn slice_inline_cap_bytes(&self) -> usize {
+        match self {
+            Self::Agy => AGY_SLICE_INLINE_CAP_BYTES,
+            _ => DEFAULT_SLICE_INLINE_CAP_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SliceRequest {
+    pub path: String,
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    #[serde(default)]
+    pub end_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub fresh: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileSliceResult {
+    pub path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cache_hit: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub saved_bytes: usize,
+    pub content: String,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
+fn is_default_encoding(s: &str) -> bool {
+    s.is_empty() || s.eq_ignore_ascii_case("UTF-8")
+}
+
+fn is_default_line_ending(s: &str) -> bool {
+    s.is_empty() || s == "lf"
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchOutputMode {
+    #[default]
+    Content,
+    FilesWithMatches,
+    Count,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExploreQuery {
+    Lexical {
+        pattern: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        glob: Option<String>,
+        #[serde(default)]
+        case_sensitive: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        word: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_mode: Option<SearchOutputMode>,
+        #[serde(default)]
+        max_results: Option<usize>,
+    },
+    Regex {
+        pattern: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        glob: Option<String>,
+        #[serde(default)]
+        case_sensitive: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        word: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_mode: Option<SearchOutputMode>,
+        #[serde(default)]
+        max_results: Option<usize>,
+    },
+    Ast {
+        pattern: String,
+        #[serde(default)]
+        lang: Option<String>,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        glob: Option<String>,
+        #[serde(default)]
+        max_results: Option<usize>,
+    },
+    Git {
+        args: String,
+    },
+    Outline {
+        paths: Vec<String>,
+    },
+    Spill {
+        spill_id: String,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        offset: Option<usize>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExploreRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries: Vec<ExploreQuery>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_slices: Vec<SliceRequest>,
+    /// Compact shorthand file/range list (e.g. `["src/lib.rs", "src/coupon.rs:10-60"]`)
+    /// resolved in one Rust batch with automatic `SessionReadMap` deduplication.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_files: Vec<String>,
+    /// Optional host-aware inline cap for pure slice reads (e.g. 8,600 bytes on Antigravity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inline_bytes: Option<usize>,
+    /// Optional M4-03 WarpGrep search pruning when an inference sidecar is configured and healthy.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub warp_grep: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchMatch {
+    pub path: String,
+    pub line: usize,
+    pub column: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolEntry {
+    pub name: String,
+    pub kind: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileOutline {
+    pub path: String,
+    pub grammar: GrammarId,
+    pub total_lines: usize,
+    pub symbols: Vec<SymbolEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpillPage {
+    pub spill_id: String,
+    pub total_chunks: usize,
+    pub offset: usize,
+    pub chunks: Vec<SpillChunkView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpillChunkView {
+    pub chunk_index: usize,
+    pub score: f64,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExploreResultItem {
+    Matches {
+        query_index: usize,
+        pattern: String,
+        total_matches: usize,
+        #[serde(default, skip_serializing_if = "is_false")]
+        count_truncated: bool,
+        matches: Vec<SearchMatch>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+    },
+    Git {
+        query_index: usize,
+        args: String,
+        output: String,
+    },
+    Outlines {
+        outlines: Vec<FileOutline>,
+    },
+    Slices {
+        slices: Vec<FileSliceResult>,
+    },
+    Spill(SpillPage),
+    Spilled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query_index: Option<usize>,
+        label: String,
+        spill_id: String,
+        summary: String,
+    },
+    Error {
+        query_index: usize,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExploreResponse {
+    pub results: Vec<ExploreResultItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redacted_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextBlock {
+    #[serde(alias = "old_string", alias = "old_text")]
+    pub target: String,
+    #[serde(alias = "new_string", alias = "new_text")]
+    pub replacement: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace_all: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum FileEdit {
+    ReplaceSymbolBody {
+        path: String,
+        symbol: String,
+        replacement: String,
+    },
+    InsertBeforeSymbol {
+        path: String,
+        symbol: String,
+        insert: String,
+    },
+    InsertAfterSymbol {
+        path: String,
+        symbol: String,
+        insert: String,
+    },
+    ReplaceBlocks {
+        path: String,
+        blocks: Vec<TextBlock>,
+    },
+    CreateFile {
+        path: String,
+        create: String,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    FastApplyDraft {
+        path: String,
+        draft: String,
+    },
+}
+
+impl<'de> Deserialize<'de> for FileEdit {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawFileEdit {
+            mode: Option<String>,
+            path: String,
+            symbol: Option<String>,
+            replacement: Option<String>,
+            #[serde(default, alias = "old_string", alias = "old_text")]
+            target: Option<String>,
+            #[serde(default, alias = "new_string", alias = "new_text")]
+            new_text_alias: Option<String>,
+            #[serde(default)]
+            start_line: Option<usize>,
+            #[serde(default)]
+            end_line: Option<usize>,
+            #[serde(default)]
+            replace_all: bool,
+            insert: Option<String>,
+            insert_before: Option<String>,
+            insert_after: Option<String>,
+            blocks: Option<Vec<TextBlock>>,
+            create: Option<String>,
+            #[serde(default)]
+            overwrite: bool,
+            draft: Option<String>,
+        }
+
+        let raw = RawFileEdit::deserialize(deserializer)?;
+        let replacement = raw.replacement.or(raw.new_text_alias);
+        match raw.mode.as_deref() {
+            Some("replace_symbol_body") => Ok(FileEdit::ReplaceSymbolBody {
+                path: raw.path,
+                symbol: raw
+                    .symbol
+                    .ok_or_else(|| serde::de::Error::missing_field("symbol"))?,
+                replacement: replacement
+                    .ok_or_else(|| serde::de::Error::missing_field("replacement"))?,
+            }),
+            Some("insert_before_symbol" | "insert_before") => Ok(FileEdit::InsertBeforeSymbol {
+                path: raw.path,
+                symbol: raw
+                    .symbol
+                    .ok_or_else(|| serde::de::Error::missing_field("symbol"))?,
+                insert: raw
+                    .insert
+                    .or(raw.insert_before)
+                    .or(replacement)
+                    .ok_or_else(|| serde::de::Error::missing_field("insert"))?,
+            }),
+            Some("insert_after_symbol" | "insert_after") => Ok(FileEdit::InsertAfterSymbol {
+                path: raw.path,
+                symbol: raw
+                    .symbol
+                    .ok_or_else(|| serde::de::Error::missing_field("symbol"))?,
+                insert: raw
+                    .insert
+                    .or(raw.insert_after)
+                    .or(replacement)
+                    .ok_or_else(|| serde::de::Error::missing_field("insert"))?,
+            }),
+            Some("replace_blocks") => {
+                if let Some(blocks) = raw.blocks {
+                    Ok(FileEdit::ReplaceBlocks {
+                        path: raw.path,
+                        blocks,
+                    })
+                } else if let (Some(target), Some(rep)) = (raw.target, replacement) {
+                    Ok(FileEdit::ReplaceBlocks {
+                        path: raw.path,
+                        blocks: vec![TextBlock {
+                            target,
+                            replacement: rep,
+                            start_line: raw.start_line,
+                            end_line: raw.end_line,
+                            replace_all: raw.replace_all,
+                        }],
+                    })
+                } else {
+                    Err(serde::de::Error::missing_field("blocks"))
+                }
+            }
+            Some("create_file" | "create") => Ok(FileEdit::CreateFile {
+                path: raw.path,
+                create: raw
+                    .create
+                    .or(replacement)
+                    .ok_or_else(|| serde::de::Error::missing_field("create"))?,
+                overwrite: raw.overwrite,
+            }),
+            Some("fast_apply_draft" | "fast_apply" | "draft") => Ok(FileEdit::FastApplyDraft {
+                path: raw.path,
+                draft: raw
+                    .draft
+                    .or(replacement)
+                    .ok_or_else(|| serde::de::Error::missing_field("draft"))?,
+            }),
+            Some(other) => Err(serde::de::Error::custom(format!(
+                "unknown FileEdit mode '{other}'; expected replace_symbol_body | insert_before_symbol | insert_after_symbol | replace_blocks | create_file | fast_apply_draft"
+            ))),
+            None => {
+                // Ergonomic inference when LLM omits `mode` (supports flat `{path, target/old_string, replacement/new_string}`)
+                if let Some(blocks) = raw.blocks {
+                    Ok(FileEdit::ReplaceBlocks {
+                        path: raw.path,
+                        blocks,
+                    })
+                } else if let (Some(target), Some(rep)) = (raw.target, replacement.clone()) {
+                    Ok(FileEdit::ReplaceBlocks {
+                        path: raw.path,
+                        blocks: vec![TextBlock {
+                            target,
+                            replacement: rep,
+                            start_line: raw.start_line,
+                            end_line: raw.end_line,
+                            replace_all: raw.replace_all,
+                        }],
+                    })
+                } else if let (Some(symbol), Some(insert)) = (raw.symbol.clone(), raw.insert_before)
+                {
+                    Ok(FileEdit::InsertBeforeSymbol {
+                        path: raw.path,
+                        symbol,
+                        insert,
+                    })
+                } else if let (Some(symbol), Some(insert)) = (raw.symbol.clone(), raw.insert_after)
+                {
+                    Ok(FileEdit::InsertAfterSymbol {
+                        path: raw.path,
+                        symbol,
+                        insert,
+                    })
+                } else if let (Some(symbol), Some(rep)) = (raw.symbol, replacement) {
+                    Ok(FileEdit::ReplaceSymbolBody {
+                        path: raw.path,
+                        symbol,
+                        replacement: rep,
+                    })
+                } else if let Some(create) = raw.create {
+                    Ok(FileEdit::CreateFile {
+                        path: raw.path,
+                        create,
+                        overwrite: raw.overwrite,
+                    })
+                } else if let Some(draft) = raw.draft {
+                    Ok(FileEdit::FastApplyDraft {
+                        path: raw.path,
+                        draft,
+                    })
+                } else {
+                    Err(serde::de::Error::custom(
+                        "FileEdit must specify (`target` + `replacement`), `blocks`, (`symbol` + `replacement`/`insert_before`/`insert_after`), `create`, or `draft`",
+                    ))
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyScope {
+    Affected,
+    Full,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApplyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
+    pub edits: Vec<FileEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<VerifyScope>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub best_effort: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditStatus {
+    Committed,
+    PartiallyCommitted,
+    AbortedAst,
+    AbortedConflict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyStatus {
+    NotRequested,
+    SkippedEditAborted,
+    SkippedPartialCommit,
+    Passed,
+    Failed,
+    UncoveredZeroTests,
+    TaintedByConcurrentEdit,
+    InfraError,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AstDiagnostic {
+    pub path: String,
+    pub grammar: GrammarId,
+    pub baseline_errors: usize,
+    pub new_errors: usize,
+    pub line: usize,
+    pub column: usize,
+    pub kind: String,
+    pub context_snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditedFileSummary {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "is_default_encoding")]
+    pub encoding: String,
+    #[serde(default, skip_serializing_if = "is_default_line_ending")]
+    pub line_ending: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub old_hash: String,
+    pub new_hash: String,
+    pub bytes_before: usize,
+    pub bytes_after: usize,
+    /// Post-edit 1-based line ranges modified in this file (e.g. `["L30-L68"]`),
+    /// allowing the model to cite `#L30-L68` directly without re-reading the file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_ranges: Vec<String>,
+    /// Post-edit symbols overlapping the modified lines (e.g. `["Coupon::evaluate (L30-L68)"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified_symbols: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailedFileEdit {
+    pub path: String,
+    pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ast_diagnostic: Option<AstDiagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
+    pub edit_status: EditStatus,
+    pub verify_status: VerifyStatus,
+    pub files: Vec<EditedFileSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_files: Vec<FailedFileEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ast_diagnostics: Vec<AstDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_report: Option<VerifyResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<PathBuf>,
+    #[serde(default = "default_verify_scope")]
+    pub scope: VerifyScope,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    /// Full blake3 hashes written by an immediately preceding `olem_apply` transaction,
+    /// verified against the frozen snapshot to detect concurrent external edits (`tainted_by_concurrent_edit`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expected_post_apply_hashes: BTreeMap<String, String>,
+    /// Explicitly request M4-02 mutation testing after a passing baseline verification.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mutate: bool,
+    /// Current runtime mode (`Ultra` automatically enables mutation testing on passing runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<OlemMode>,
+    /// Optional core directory prefixes that auto-trigger mutation testing when modified.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mutation_core_dirs: Vec<String>,
+    /// Optional committed apply `op_id` associated with this verification so background daemon
+    /// completion persists the final verify outcome even if the client times out waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
+    /// Client-captured toolchain environment variables (`PATH`, `CARGO_HOME`, `RUSTUP_HOME`, etc.)
+    /// forwarded so a detached daemon always resolves the caller's active toolchain.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub client_env: BTreeMap<String, String>,
+    /// Optional opt-in to allow external network access inside the verification sandbox (default: false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_network: bool,
+}
+
+impl Default for VerifyRequest {
+    fn default() -> Self {
+        Self {
+            worktree_root: None,
+            scope: VerifyScope::Affected,
+            changed_files: Vec::new(),
+            commands: Vec::new(),
+            expected_post_apply_hashes: BTreeMap::new(),
+            mutate: false,
+            mode: None,
+            mutation_core_dirs: Vec::new(),
+            op_id: None,
+            client_env: BTreeMap::new(),
+            allow_network: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSource {
+    DapSnapshot,
+    FallbackBacktraceSlice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DapVariable {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub var_type: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub redacted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<DapVariable>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DapFrameView {
+    pub function: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locals: Vec<DapVariable>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureDiagnosticSnapshot {
+    pub diagnostic_source: DiagnosticSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_test: Option<String>,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<DapFrameView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_slice: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redacted_fields: usize,
+    pub serialized_bytes: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutantOutcome {
+    Killed,
+    Survived,
+    Timeout,
+    EquivalentCandidate,
+    InfraError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutantResult {
+    pub id: String,
+    pub path: String,
+    pub line: usize,
+    pub operator: String,
+    pub outcome: MutantOutcome,
+    pub diff: String,
+    pub evidence: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MutationReport {
+    pub triggered_by: String,
+    pub total_mutants: usize,
+    pub killed: usize,
+    pub survived: usize,
+    pub timeout: usize,
+    pub equivalent_candidates: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub infra_errors: usize,
+    /// Non-equivalent, non-infra-failed mutants (`total_mutants - equivalent_candidates - infra_errors`).
+    #[serde(default)]
+    pub effective_samples: usize,
+    /// Explicitly flagged when `effective_samples == 0` so zero-sample runs are never misread as 100% killed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub zero_effective_samples: bool,
+    /// `killed / effective_samples` when `effective_samples > 0` (`timeout` is reported separately and NEVER counted as `killed`).
+    pub effective_kill_rate: Option<f64>,
+    /// Standard Stryker/PIT mutation score `(killed + timeout) / effective_samples` when `effective_samples > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_score: Option<f64>,
+    pub isolated_replicas_used: usize,
+    pub timeout_budget_ms: u64,
+    pub duration_ms: u64,
+    pub results: Vec<MutantResult>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarBackend {
+    Vllm,
+    Sglang,
+    Mlx,
+    MindIe,
+    OpenAiCompatible,
+}
+
+impl SidecarBackend {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Vllm => "vllm",
+            Self::Sglang => "sglang",
+            Self::Mlx => "mlx",
+            Self::MindIe => "mindie",
+            Self::OpenAiCompatible => "openai_compatible",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "vllm" => Self::Vllm,
+            "sglang" => Self::Sglang,
+            "mlx" | "mlx-lm" | "mlx_lm" => Self::Mlx,
+            "mindie" | "mind_ie" => Self::MindIe,
+            _ => Self::OpenAiCompatible,
+        }
+    }
+}
+
+fn default_verify_scope() -> VerifyScope {
+    VerifyScope::Affected
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellCheckResult {
+    pub command: String,
+    pub valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyResponse {
+    pub passed: bool,
+    pub exit_code: i32,
+    pub scope: VerifyScope,
+    pub toolchain: String,
+    pub executed_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_test_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub zero_tests_executed: bool,
+    pub selection_rationale: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncovered_scope: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shell_checks: Vec<ShellCheckResult>,
+    pub raw_bytes: usize,
+    pub folded_bytes: usize,
+    pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_id: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub input_snapshot_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sandbox_backend: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tainted_by_concurrent_edit: bool,
+    #[serde(default = "default_true")]
+    pub workspace_cloned: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub write_fenced: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub network_isolated: bool,
+    pub snapshot_isolated: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub queue_wait_ms: u64,
+    pub duration_ms: u64,
+    /// M4-01 failure diagnostic snapshot (DAP or fallback backtrace + static slice, <= 1.5 KB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_snapshot: Option<FailureDiagnosticSnapshot>,
+    /// M4-02 mutation testing report (populated on passing runs in ultra mode or core dirs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_report: Option<MutationReport>,
+    /// Optional persistence warning when verification completed in memory,
+    /// but persisting the terminal operation state to SQLite failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeIndexStats {
+    pub worktree_id: String,
+    pub base_commit: Option<String>,
+    pub total_files: usize,
+    pub cached_reused: usize,
+    pub newly_parsed: usize,
+    pub deleted_masked: usize,
+    pub reuse_ratio: f64,
+    #[serde(default)]
+    pub ast_cache_rows: usize,
+    #[serde(default)]
+    pub ast_cache_bytes: usize,
+    #[serde(default)]
+    pub ast_gc_evicted: usize,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    Calls,
+    References,
+    ImplementsTrait,
+    Imports,
+    ReExports,
+    TypeRef,
+}
+
+impl EdgeKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Calls => "calls",
+            Self::References => "references",
+            Self::ImplementsTrait => "implements_trait",
+            Self::Imports => "imports",
+            Self::ReExports => "re_exports",
+            Self::TypeRef => "type_ref",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "calls" => Self::Calls,
+            "references" => Self::References,
+            "implements_trait" => Self::ImplementsTrait,
+            "imports" => Self::Imports,
+            "re_exports" => Self::ReExports,
+            "type_ref" => Self::TypeRef,
+            _ => Self::References,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeSource {
+    Scip,
+    RustAnalyzer,
+    TypeScriptCompiler,
+    SyntaxInferred,
+    DynamicCandidate,
+    GitCoChange,
+}
+
+impl EdgeSource {
+    pub fn is_exact(&self) -> bool {
+        matches!(
+            self,
+            Self::Scip | Self::RustAnalyzer | Self::TypeScriptCompiler
+        )
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Scip => "scip",
+            Self::RustAnalyzer => "rust_analyzer",
+            Self::TypeScriptCompiler => "typescript_compiler",
+            Self::SyntaxInferred => "syntax_inferred",
+            Self::DynamicCandidate => "dynamic_candidate",
+            Self::GitCoChange => "git_co_change",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "scip" => Self::Scip,
+            "rust_analyzer" => Self::RustAnalyzer,
+            "typescript_compiler" => Self::TypeScriptCompiler,
+            "syntax_inferred" => Self::SyntaxInferred,
+            "dynamic_candidate" => Self::DynamicCandidate,
+            "git_co_change" => Self::GitCoChange,
+            _ => Self::SyntaxInferred,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticEdge {
+    pub from_file: String,
+    pub from_symbol: String,
+    pub from_line: usize,
+    pub to_file: String,
+    pub to_symbol: String,
+    pub to_line: usize,
+    pub kind: EdgeKind,
+    pub source: EdgeSource,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedSymbolSig {
+    pub file: String,
+    pub symbol: String,
+    pub kind: String,
+    pub signature: String,
+    pub sig_hash: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SemanticIndexSnapshot {
+    pub worktree_id: String,
+    pub lang: String,
+    pub config_hash: String,
+    pub tree_stamp: String,
+    pub edges: Vec<SemanticEdge>,
+    pub exports: Vec<ExportedSymbolSig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SemanticDeltaUpdate {
+    pub worktree_id: String,
+    pub lang: String,
+    pub config_hash: String,
+    pub prev_tree_stamp: String,
+    pub tree_stamp: String,
+    pub dirty_files: Vec<String>,
+    pub removed_files: Vec<String>,
+    pub edges: Vec<SemanticEdge>,
+    pub exports: Vec<ExportedSymbolSig>,
+}
+
+#[inline]
+pub fn symbol_tail_name(sym: &str) -> &str {
+    let trimmed = sym.trim();
+    trimmed
+        .rsplit('.')
+        .next()
+        .unwrap_or(trimmed)
+        .rsplit("::")
+        .next()
+        .unwrap_or(trimmed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SliceReason {
+    Signature,
+    Target,
+    DataDep,
+    ControlDep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlicedLine {
+    pub line: usize,
+    pub reason: SliceReason,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UncertaintyNote {
+    pub line: usize,
+    pub symbol: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgramSlice {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_symbol: Option<String>,
+    pub target_line: usize,
+    pub criterion_vars: Vec<String>,
+    pub lines: Vec<SlicedLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncertainties: Vec<UncertaintyNote>,
+    pub duration_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoChangeMatch {
+    pub target_file: String,
+    pub co_file: String,
+    pub support: usize,
+    pub total_target_commits: usize,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuggestedCheck {
+    pub kind: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoricalFixHint {
+    pub symbol: String,
+    pub error_sig: String,
+    pub hint: String,
+    pub match_basis: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImpactRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub var: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub run_checks: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImpactResponse {
+    pub exact_edges: Vec<SemanticEdge>,
+    pub inferred_edges: Vec<SemanticEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_candidates: Vec<SemanticEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub co_changes: Vec<CoChangeMatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signature_changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice: Option<ProgramSlice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_checks: Vec<SuggestedCheck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub historical_hints: Vec<HistoricalFixHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_report: Option<VerifyResponse>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeModeStatus {
+    Ok,
+    TranspileError,
+    RuntimeError,
+    JsQuotaExceeded,
+    ManagedQuotaExceeded,
+    TimedOutCooperative,
+    TimedOutKilled,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CodeModeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<PathBuf>,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coop_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js_quota_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_quota_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeModeResponse {
+    pub status: CodeModeStatus,
+    pub output: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    pub js_heap_peak_bytes: usize,
+    pub managed_heap_peak_bytes: usize,
+    pub rss_bytes: u64,
+    pub duration_ms: u64,
+    pub sdk_calls: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DaemonRequest {
+    Ping,
+    Status,
+    Shutdown,
+    AttachSession {
+        session_id: String,
+        worktree_root: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_session_id: Option<String>,
+    },
+    DetachSession {
+        session_id: String,
+    },
+    ClearSessionReads {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_root: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_parent_pid: Option<u32>,
+    },
+    ExploreSession {
+        session_id: String,
+        request: ExploreRequest,
+    },
+    IndexWorktree {
+        worktree_root: PathBuf,
+    },
+    KvPut {
+        key: String,
+        value: String,
+    },
+    KvGet {
+        key: String,
+    },
+    Explore(ExploreRequest),
+    Apply(ApplyRequest),
+    ApplyCommit(ApplyRequest),
+    RecordOpVerify {
+        op_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify_attempt: Option<u64>,
+        verify_status: VerifyStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify_report: Option<VerifyResponse>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    GetOperation {
+        op_id: String,
+    },
+    Verify(VerifyRequest),
+    Impact(ImpactRequest),
+    CodeMode(CodeModeRequest),
+}
+
+pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DaemonResponse {
+    Pong {
+        pid: u32,
+        repo_id: String,
+        worktree_root: PathBuf,
+        #[serde(default)]
+        version: String,
+        #[serde(default)]
+        protocol_version: u32,
+    },
+    Status {
+        pid: u32,
+        repo_id: String,
+        common_dir: PathBuf,
+        db_path: PathBuf,
+        active_sessions: usize,
+        uptime_ms: u64,
+    },
+    SessionAck {
+        active_sessions: usize,
+    },
+    ReadsCleared,
+    WorktreeIndexed(WorktreeIndexStats),
+    ShutdownAck,
+    KvValue {
+        value: Option<String>,
+    },
+    KvOk,
+    Explore(ExploreResponse),
+    Apply(ApplyResponse),
+    ApplyCommitted {
+        op_id: String,
+        response: ApplyResponse,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        post_apply_hashes: BTreeMap<String, String>,
+    },
+    Operation {
+        op_id: String,
+        found: bool,
+        in_progress: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response: Option<ApplyResponse>,
+    },
+    Verify(VerifyResponse),
+    Impact(ImpactResponse),
+    CodeMode {
+        result: CodeModeResponse,
+    },
+    Error {
+        message: String,
+    },
+}

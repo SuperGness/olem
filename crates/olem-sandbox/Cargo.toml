@@ -1,0 +1,26 @@
+[package]
+name = "olem-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+olem-firewall.workspace = true
+olem-graph.workspace = true
+olem-proto.workspace = true
+olem-store.workspace = true
+oxc.workspace = true
+parking_lot.workspace = true
+rquickjs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

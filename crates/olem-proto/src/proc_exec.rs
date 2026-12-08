@@ -1,0 +1,553 @@
+use anyhow::{Context, Result};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command as StdCommand, Stdio};
+use std::time::{Duration, Instant};
+
+/// Captures essential client toolchain environment variables so a detached long-lived daemon
+/// always executes verification commands with the caller's active `PATH` and language toolchains.
+pub fn capture_client_toolchain_env() -> BTreeMap<String, String> {
+    const KEYS: &[&str] = &[
+        "PATH",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "RUSTFLAGS",
+        "GOPATH",
+        "GOCACHE",
+        "GOROOT",
+        "NPM_CONFIG_CACHE",
+        "PNPM_HOME",
+        "VIRTUAL_ENV",
+        "PYENV_ROOT",
+        "NVM_DIR",
+        "VOLTA_HOME",
+    ];
+    let mut map = BTreeMap::new();
+    for &k in KEYS {
+        if let Ok(v) = std::env::var(k)
+            && !v.trim().is_empty()
+        {
+            map.insert(k.to_string(), v);
+        }
+    }
+    map
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JobQuotaLimits {
+    pub process_memory_bytes: Option<usize>,
+    pub active_processes: Option<u32>,
+    pub isolate_ui: bool,
+}
+
+/// Cross-platform child process-tree supervisor guard.
+/// - On Unix: tracks the leader PID (spawned with `process_group(0)`) for `kill(-pid, SIGKILL)`.
+/// - On Windows: creates a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+///   plus optional memory/process/UI restrictions so child trees (`cargo`, `rustc`, `node`, `pytest`)
+///   cannot leak orphans or exceed memory quotas.
+pub struct ProcessTreeGuard {
+    #[cfg(unix)]
+    pgid: Option<u32>,
+    #[cfg(windows)]
+    job_handle: isize,
+}
+
+impl ProcessTreeGuard {
+    pub fn for_unix_pgid(pid: Option<u32>) -> Self {
+        #[cfg(unix)]
+        {
+            Self { pgid: pid }
+        }
+        #[cfg(windows)]
+        {
+            let _ = pid;
+            Self { job_handle: 0 }
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn attach_windows_raw_handle(
+        proc_raw_handle: std::os::windows::io::RawHandle,
+        quotas: JobQuotaLimits,
+    ) -> Self {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+            JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        const UI_RESTRICT_ALL: u32 = 0x0000_00FF;
+
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Self { job_handle: 0 };
+            }
+
+            let mut ext: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            let mut flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if let Some(mem) = quotas.process_memory_bytes {
+                flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+                ext.ProcessMemoryLimit = mem;
+            }
+            if let Some(procs) = quotas.active_processes {
+                flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                ext.BasicLimitInformation.ActiveProcessLimit = procs;
+            }
+            ext.BasicLimitInformation.LimitFlags = flags;
+
+            let _ = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&ext as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+
+            if quotas.isolate_ui {
+                let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+                    UIRestrictionsClass: UI_RESTRICT_ALL,
+                };
+                let _ = SetInformationJobObject(
+                    job,
+                    JobObjectBasicUIRestrictions,
+                    (&ui as *const JOBOBJECT_BASIC_UI_RESTRICTIONS).cast(),
+                    std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+                );
+            }
+
+            if AssignProcessToJobObject(job, proc_raw_handle) == 0 {
+                let _ = CloseHandle(job);
+                return Self { job_handle: 0 };
+            }
+
+            Self {
+                job_handle: job as isize,
+            }
+        }
+    }
+
+    pub fn attach_std_child(child: &std::process::Child, quotas: JobQuotaLimits) -> Self {
+        #[cfg(unix)]
+        {
+            let _ = quotas;
+            Self {
+                pgid: Some(child.id()),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            Self::attach_windows_raw_handle(child.as_raw_handle(), quotas)
+        }
+    }
+
+    pub fn attach_tokio_child(child: &tokio::process::Child, quotas: JobQuotaLimits) -> Self {
+        #[cfg(unix)]
+        {
+            let _ = quotas;
+            Self { pgid: child.id() }
+        }
+        #[cfg(windows)]
+        {
+            if let Some(raw) = child.raw_handle() {
+                Self::attach_windows_raw_handle(raw, quotas)
+            } else {
+                Self { job_handle: 0 }
+            }
+        }
+    }
+
+    pub fn kill_tree(&self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pgid
+            && pid > 1
+        {
+            unsafe {
+                let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        if self.job_handle != 0 {
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+            unsafe {
+                let _ = TerminateJobObject(self.job_handle as _, 124);
+            }
+        }
+    }
+
+    pub fn has_os_job_fence(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.job_handle != 0
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.job_handle != 0 {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            unsafe {
+                let _ = CloseHandle(self.job_handle as _);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BoundedOutput {
+    pub exit_code: i32,
+    pub success: bool,
+    pub timed_out: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub truncated_bytes: usize,
+}
+
+fn read_sync_pipe_bounded<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(max_bytes.min(8192));
+    let mut buf = [0u8; 8192];
+    let mut omitted = 0usize;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() + n <= max_bytes {
+                    out.extend_from_slice(&buf[..n]);
+                } else {
+                    let remain = max_bytes.saturating_sub(out.len());
+                    if remain > 0 {
+                        out.extend_from_slice(&buf[..remain]);
+                    }
+                    omitted += n - remain;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (out, omitted)
+}
+
+/// Runs a synchronous external command (`git`, `rust-analyzer scip`, etc.) in an isolated
+/// process group / Win32 Job Object with hard wall-clock timeout and streaming byte cap.
+pub fn run_command_bounded_sync(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    envs: &[(&str, &str)],
+    timeout: Duration,
+    max_stream_bytes: usize,
+) -> Result<BoundedOutput> {
+    run_command_bounded_inner(program, args, cwd, envs, timeout, max_stream_bytes, None)
+}
+
+/// Same as [`run_command_bounded_sync`], but pipes `stdin_bytes` to the child's stdin from a
+/// helper thread and then closes it.
+pub fn run_command_bounded_sync_with_stdin(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    envs: &[(&str, &str)],
+    timeout: Duration,
+    max_stream_bytes: usize,
+    stdin_bytes: &[u8],
+) -> Result<BoundedOutput> {
+    run_command_bounded_inner(
+        program,
+        args,
+        cwd,
+        envs,
+        timeout,
+        max_stream_bytes,
+        Some(stdin_bytes.to_vec()),
+    )
+}
+
+fn run_command_bounded_inner(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    envs: &[(&str, &str)],
+    timeout: Duration,
+    max_stream_bytes: usize,
+    stdin_bytes: Option<Vec<u8>>,
+) -> Result<BoundedOutput> {
+    let mut cmd = StdCommand::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn `{program}`"))?;
+    let tree_guard = ProcessTreeGuard::attach_std_child(&child, JobQuotaLimits::default());
+
+    let stdin_handle = match (child.stdin.take(), stdin_bytes) {
+        (Some(mut pipe), Some(bytes)) => Some(std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = pipe.write_all(&bytes);
+        })),
+        _ => None,
+    };
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_tx = done_tx.clone();
+    let out_handle = std::thread::spawn(move || {
+        let res = match stdout_pipe {
+            Some(s) => read_sync_pipe_bounded(s, max_stream_bytes),
+            None => (Vec::new(), 0),
+        };
+        let _ = out_tx.send(());
+        res
+    });
+    let err_handle = std::thread::spawn(move || {
+        let res = match stderr_pipe {
+            Some(s) => read_sync_pipe_bounded(s, max_stream_bytes),
+            None => (Vec::new(), 0),
+        };
+        let _ = done_tx.send(());
+        res
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut readers_done = true;
+    for _ in 0..2 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if done_rx.recv_timeout(remaining).is_err() {
+            readers_done = false;
+            break;
+        }
+    }
+
+    let mut timed_out = false;
+    let status = 'wait: {
+        if readers_done {
+            loop {
+                match child.try_wait()? {
+                    Some(st) => break 'wait Some(st),
+                    None if Instant::now() >= deadline => break,
+                    None => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+        }
+        timed_out = true;
+        tree_guard.kill_tree();
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    };
+
+    let (stdout, out_omitted) = out_handle.join().unwrap_or_default();
+    let (stderr, err_omitted) = err_handle.join().unwrap_or_default();
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
+    let (success, exit_code) = match status {
+        Some(st) => (st.success() && !timed_out, st.code().unwrap_or(-1)),
+        None => (false, 124),
+    };
+
+    Ok(BoundedOutput {
+        exit_code,
+        success,
+        timed_out,
+        stdout,
+        stderr,
+        truncated_bytes: out_omitted + err_omitted,
+    })
+}
+
+const MAX_DAEMON_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Rotates `<common_dir>/olem/logs/daemon.log` -> `daemon.log.1` when exceeding 2 MB
+/// and opens the log file in append mode.
+pub fn open_rotating_daemon_log(log_path: &Path) -> Result<std::fs::File> {
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = std::fs::metadata(log_path)
+        && meta.len() >= MAX_DAEMON_LOG_BYTES
+    {
+        let rotated = log_path.with_extension("log.1");
+        let _ = std::fs::remove_file(&rotated);
+        let _ = std::fs::rename(log_path, &rotated);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .with_context(|| format!("failed to open daemon log {}", log_path.display()))?;
+    Ok(file)
+}
+
+/// Spawns `olem daemon` detached from the caller's terminal/process group (`setsid` on Unix,
+/// `DETACHED_PROCESS | CREATE_NO_WINDOW` on Windows) with stderr directed to rotating `daemon.log`.
+pub fn spawn_detached_daemon(
+    olem_bin: &Path,
+    root: &Path,
+    socket_path: &Path,
+    log_path: &Path,
+) -> Result<()> {
+    let stderr_target = match open_rotating_daemon_log(log_path) {
+        Ok(f) => Stdio::from(f),
+        Err(_) => Stdio::null(),
+    };
+    let mut cmd = StdCommand::new(olem_bin);
+    cmd.arg("daemon")
+        .arg("--root")
+        .arg(root)
+        .arg("--socket")
+        .arg(socket_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr_target);
+
+    #[cfg(target_os = "macos")]
+    cmd.env("MallocLargeCache", "0");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
+        };
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn olem daemon ({})", olem_bin.display()))?;
+    // Spawn a lightweight reaper thread so if this daemon exits while the parent MCP process
+    // remains alive, its exit status is reaped immediately (zero `<defunct>` zombie processes).
+    let _ = std::thread::Builder::new()
+        .name("olem-daemon-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
+/// Returns retained freed allocator pages back to the OS kernel after large burst allocations
+/// (macOS `libsystem_malloc` Nano/Small/Large zones via `malloc_zone_pressure_relief`, Linux glibc
+/// via `malloc_trim`), preventing multi-GB post-indexing RSS retention in long-lived daemons.
+pub fn release_process_freed_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(
+                zone: *mut libc::c_void,
+                goal: libc::size_t,
+            ) -> libc::size_t;
+        }
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trivial_command_completes_without_polling_latency() {
+        let args = vec!["-c".to_string(), "exit 0".to_string()];
+        let cwd = std::env::temp_dir();
+        let mut samples: Vec<Duration> = (0..20)
+            .map(|_| {
+                let start = Instant::now();
+                let out =
+                    run_command_bounded_sync("sh", &args, &cwd, &[], Duration::from_secs(5), 1024)
+                        .unwrap();
+                assert!(out.success && !out.timed_out);
+                start.elapsed()
+            })
+            .collect();
+        samples.sort();
+        let median = samples[samples.len() / 2];
+        assert!(median < Duration::from_millis(8), "median {median:?}");
+    }
+
+    #[test]
+    fn stdin_bytes_round_trip_through_cat() {
+        let payload = b"line one\nline two\n".repeat(20_000);
+        let out = run_command_bounded_sync_with_stdin(
+            "cat",
+            &[],
+            &std::env::temp_dir(),
+            &[],
+            Duration::from_secs(10),
+            4 * 1024 * 1024,
+            &payload,
+        )
+        .unwrap();
+        assert!(out.success);
+        assert_eq!(out.stdout, payload);
+    }
+
+    #[test]
+    fn timeout_still_kills_and_reports_124() {
+        let args = vec!["-c".to_string(), "sleep 5".to_string()];
+        let out = run_command_bounded_sync(
+            "sh",
+            &args,
+            &std::env::temp_dir(),
+            &[],
+            Duration::from_millis(200),
+            1024,
+        )
+        .unwrap();
+        assert!(out.timed_out && !out.success);
+        assert_eq!(out.exit_code, 124);
+    }
+}

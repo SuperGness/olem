@@ -1,0 +1,92 @@
+use anyhow::Result;
+use oxc::allocator::Allocator;
+use oxc::codegen::Codegen;
+use oxc::parser::Parser;
+use oxc::semantic::SemanticBuilder;
+use oxc::span::SourceType;
+use oxc::transformer::{TransformOptions, Transformer};
+use std::path::Path;
+
+fn transpile_one(source: &str) -> Result<String> {
+    let allocator = Allocator::default();
+    let source_type = SourceType::ts();
+    let ret = Parser::new(&allocator, source, source_type).parse();
+    if !ret.diagnostics.is_empty() {
+        let msgs: Vec<String> = ret.diagnostics.iter().map(|e| e.to_string()).collect();
+        anyhow::bail!("TypeScript parse error: {}", msgs.join("; "));
+    }
+
+    let mut program = ret.program;
+    let semantic_ret = SemanticBuilder::new().build(&program);
+    if !semantic_ret.diagnostics.is_empty() {
+        let msgs: Vec<String> = semantic_ret
+            .diagnostics
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
+        anyhow::bail!("TypeScript semantic error: {}", msgs.join("; "));
+    }
+
+    let scoping = semantic_ret.semantic.into_scoping();
+    let options = TransformOptions::default();
+    let transform_ret = Transformer::new(&allocator, Path::new("code_mode.ts"), &options)
+        .build_with_scoping(scoping, &mut program);
+    if !transform_ret.diagnostics.is_empty() {
+        let msgs: Vec<String> = transform_ret
+            .diagnostics
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
+        anyhow::bail!("TypeScript transform error: {}", msgs.join("; "));
+    }
+
+    let printed = Codegen::new().build(&program);
+    Ok(printed.code)
+}
+
+/// Transpiles TypeScript code into executable ES2022 JavaScript via `oxc`.
+/// Supports BOTH expression-completion scripts (`const x: number = 1; x + 2`) and
+/// top-level `return` scripts (`const x: number = 1; return x + 2;`).
+pub fn transpile_typescript(source: &str) -> Result<String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Ok("undefined;".to_string());
+    }
+    match transpile_one(source) {
+        Ok(js) => Ok(js),
+        Err(first_err) => {
+            // If script uses top-level `return`, retry wrapped in an IIFE so agents can write `return ...;`!
+            let wrapped = format!("(function() {{\n{source}\n}})();");
+            if let Ok(js) = transpile_one(&wrapped) {
+                return Ok(js);
+            }
+            Err(first_err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transpiles_typed_typescript_expressions_and_top_level_return() {
+        let ts_expr = r#"
+            interface Item { name: string; count: number }
+            const items: Item[] = [{ name: "a", count: 3 }];
+            items.map((x: Item) => x.count * 2)
+        "#;
+        let js = transpile_typescript(ts_expr).expect("expr transpiles");
+        assert!(!js.contains("interface Item"));
+        assert!(js.contains("items.map"));
+
+        let ts_ret = r#"
+            const base: number = 21;
+            return base * 2;
+        "#;
+        let js_ret = transpile_typescript(ts_ret).expect("top-level return transpiles");
+        assert!(js_ret.contains("return base * 2"));
+
+        assert!(transpile_typescript("const broken: = ;;;").is_err());
+    }
+}

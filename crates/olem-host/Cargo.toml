@@ -1,0 +1,31 @@
+[package]
+name = "olem-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+ignore.workspace = true
+olem-edit.workspace = true
+olem-firewall.workspace = true
+olem-graph.workspace = true
+olem-proto.workspace = true
+olem-sandbox.workspace = true
+olem-store.workspace = true
+olem-verify.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
