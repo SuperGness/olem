@@ -157,10 +157,10 @@ Antigravity 采用双层解析：L1 增量扫描 `transcript.jsonl`，剔除回�
 
 ```bash
 # 一次性下载平台原生二进制并自动激活全部已安装宿主
-npx -y @olem/cli setup
+npx -y @olemer/cli setup
 
 # 或全局安装以便日常终端直调与升级
-npm install -g @olem/cli
+npm install -g @olemer/cli
 olem setup
 ```
 

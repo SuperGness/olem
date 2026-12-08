@@ -1,6 +1,6 @@
 {
-  "name": "@olem/cli",
-  "version": "0.1.0",
+  "name": "@olemer/cli",
+  "version": "0.1.3",
   "description": "Cross-host AI coding acceleration & deterministic verification engine for Claude Code, Google Antigravity, Codex CLI, and DeepSeek Harness",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/SuperGness/olem",
@@ -36,20 +36,20 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "@olem/cli-darwin-arm64": "0.1.0",
-    "@olem/cli-darwin-x64": "0.1.0",
-    "@olem/cli-linux-x64-gnu": "0.1.0",
-    "@olem/cli-linux-arm64-gnu": "0.1.0",
-    "@olem/cli-win32-x64-msvc": "0.1.0",
-    "@olem/cli-win32-arm64-msvc": "0.1.0"
+    "@olemer/cli-darwin-arm64": "0.1.3",
+    "@olemer/cli-darwin-x64": "0.1.3",
+    "@olemer/cli-linux-x64-gnu": "0.1.3",
+    "@olemer/cli-linux-arm64-gnu": "0.1.3",
+    "@olemer/cli-win32-x64-msvc": "0.1.3",
+    "@olemer/cli-win32-arm64-msvc": "0.1.3"
   },
   "olemRepo": "SuperGness/olem",
   "olemPlatformPackages": {
-    "darwin-arm64": "@olem/cli-darwin-arm64",
-    "darwin-x64": "@olem/cli-darwin-x64",
-    "linux-x64": "@olem/cli-linux-x64-gnu",
-    "linux-arm64": "@olem/cli-linux-arm64-gnu",
-    "win32-x64": "@olem/cli-win32-x64-msvc",
-    "win32-arm64": "@olem/cli-win32-arm64-msvc"
+    "darwin-arm64": "@olemer/cli-darwin-arm64",
+    "darwin-x64": "@olemer/cli-darwin-x64",
+    "linux-x64": "@olemer/cli-linux-x64-gnu",
+    "linux-arm64": "@olemer/cli-linux-arm64-gnu",
+    "win32-x64": "@olemer/cli-win32-x64-msvc",
+    "win32-arm64": "@olemer/cli-win32-arm64-msvc"
   }
 }

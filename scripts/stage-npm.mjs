@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
  * Stages and optionally publishes Olem's multi-platform npm packages:
- *   - `@olem/cli-darwin-arm64`   <- aarch64-apple-darwin
- *   - `@olem/cli-darwin-x64`     <- x86_64-apple-darwin
- *   - `@olem/cli-linux-x64-gnu`  <- x86_64-unknown-linux-gnu
- *   - `@olem/cli-linux-arm64-gnu`<- aarch64-unknown-linux-gnu
- *   - `@olem/cli-win32-x64-msvc` <- x86_64-pc-windows-msvc
- *   - `@olem/cli-win32-arm64-msvc`<- aarch64-pc-windows-msvc
- *   - `@olem/cli` (main launcher package)
+ *   - `@olemer/cli-darwin-arm64`   <- aarch64-apple-darwin
+ *   - `@olemer/cli-darwin-x64`     <- x86_64-apple-darwin
+ *   - `@olemer/cli-linux-x64-gnu`  <- x86_64-unknown-linux-gnu
+ *   - `@olemer/cli-linux-arm64-gnu`<- aarch64-unknown-linux-gnu
+ *   - `@olemer/cli-win32-x64-msvc` <- x86_64-pc-windows-msvc
+ *   - `@olemer/cli-win32-arm64-msvc`<- aarch64-pc-windows-msvc
+ *   - `@olemer/cli` (main launcher package)
  *
  * Usage:
  *   node scripts/stage-npm.mjs --artifacts-dir ./dist/releases --out-dir ./dist/npm
@@ -85,7 +85,7 @@ const PLATFORMS = [
 function parseArgs(argv) {
   const opts = {
     version: null,
-    mainName: "@olem/cli",
+    mainName: "@olemer/cli",
     repo: process.env.OLEM_REPO || "SuperGness/olem",
     artifactsDir: null,
     outDir: path.join(REPO_ROOT, "dist", "npm"),
@@ -111,7 +111,7 @@ function parseArgs(argv) {
     else if (a === "--provenance") opts.provenance = true;
     else if (a === "--help" || a === "-h") {
       console.log(
-        "Usage: node scripts/stage-npm.mjs [--artifacts-dir <dir>] [--out-dir <dir>] [--version X.Y.Z] [--name @olem/cli] [--repo owner/olem] [--publish] [--dry-run] [--smoke-test --binary <path>]"
+        "Usage: node scripts/stage-npm.mjs [--artifacts-dir <dir>] [--out-dir <dir>] [--version X.Y.Z] [--name @olemer/cli] [--repo owner/olem] [--publish] [--dry-run] [--smoke-test --binary <path>]"
       );
       process.exit(0);
     }
@@ -268,7 +268,24 @@ function findArtifactForPlatform(artifactsDir, version, p) {
   return null;
 }
 
+function isVersionAlreadyPublished(pkgName, version) {
+  try {
+    const out = execFileSync("npm", ["view", `${pkgName}@${version}`, "version"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out === version;
+  } catch {
+    return false;
+  }
+}
+
 function runPublish(pkgDir, opts) {
+  const pkgMeta = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
+  if (!opts.dryRunPublish && isVersionAlreadyPublished(pkgMeta.name, pkgMeta.version)) {
+    console.log(`[stage-npm] Skipping ${pkgMeta.name}@${pkgMeta.version} (already published)`);
+    return;
+  }
   const args = ["publish", "--access", "public", "--tag", opts.tag];
   if (opts.provenance) args.push("--provenance");
   if (opts.dryRunPublish) args.push("--dry-run");
