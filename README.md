@@ -8,7 +8,7 @@
 
 *Cross-Host AI Coding Acceleration & Deterministic Verification Engine*
 
-[![Rust 2024](https://img.shields.io/badge/Rust-2024_Edition_(1.88%2B)-F74C00?logo=rust)](Cargo.toml)
+[![Rust 2024](https://img.shields.io/badge/Rust-2024_Edition_(1.96%2B)-F74C00?logo=rust)](Cargo.toml)
 [![Hosts](https://img.shields.io/badge/Hosts-Claude_Code_%7C_Codex_%7C_Antigravity_%7C_DSH-3B82F6)](crates/olem-host/src/installer.rs)
 [![License](https://img.shields.io/badge/License-MIT_OR_Apache--2.0-8B5CF6)](THIRD_PARTY_NOTICES.md)
 
@@ -190,7 +190,7 @@ olem setup
 cargo binstall olem-cli
 olem setup
 
-# 或从源码构建（需要 Rust 1.88+，Edition 2024）
+# 或从源码构建（需要 Rust 1.96+，Edition 2024）
 cargo build --release -p olem-cli
 ./target/release/olem setup
 ```

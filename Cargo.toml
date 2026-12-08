@@ -16,7 +16,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.88"
+rust-version = "1.96"
 description = "Cross-host AI coding acceleration & deterministic verification engine for Claude Code, Antigravity, Codex, and DeepSeek Harness"
 homepage = "https://github.com/SuperGness/olem"
 repository = "https://github.com/SuperGness/olem"
@@ -27,7 +27,7 @@ ast-grep-core = "0.51"
 blake3 = "1.8"
 clap = { version = "4.5", features = ["derive"] }
 encoding_rs = "0.8"
-gix = { version = "0.91", default-features = false, features = ["basic", "status", "sha1"] }
+gix = { version = "0.91", default-features = false, features = ["revision", "sha1"] }
 grep-matcher = "0.1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
@@ -84,7 +84,7 @@ olem-sandbox = { path = "crates/olem-sandbox" }
 olem-host = { path = "crates/olem-host" }
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = true

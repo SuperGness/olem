@@ -1,5 +1,6 @@
 use anyhow::Result;
-use gix::object::tree::diff::ChangeDetached;
+use gix::diff::tree::{Recorder, State, recorder::Change};
+use gix::objs::TreeRefIter;
 use olem_proto::CoChangeMatch;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -84,8 +85,8 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
         let Ok(walk) = head_id.ancestors().all() else {
             return Ok(Vec::new());
         };
-        let mut diff_opts = gix::diff::Options::default();
-        diff_opts.track_path().with_rewrites(None);
+        let empty_tree = repo.empty_tree();
+        let mut diff_state = State::default();
         let mut commits_out: Vec<Vec<String>> = Vec::new();
 
         for (inspected, info_res) in walk.enumerate() {
@@ -110,36 +111,33 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
             } else {
                 None
             };
-            let Ok(changes) =
-                repo.diff_tree_to_tree(old_tree.as_ref(), Some(&new_tree), Some(diff_opts))
-            else {
+            let old_tree = old_tree.as_ref().unwrap_or(&empty_tree);
+            let mut changes = Recorder::default();
+            if gix::diff::tree(
+                TreeRefIter::from_bytes(&old_tree.data, old_tree.id.kind()),
+                TreeRefIter::from_bytes(&new_tree.data, new_tree.id.kind()),
+                &mut diff_state,
+                &repo.objects,
+                &mut changes,
+            )
+            .is_err()
+            {
                 continue;
-            };
+            }
 
             let mut touched: BTreeSet<String> = BTreeSet::new();
             let mut exceeded = false;
-            for ch in changes {
+            for ch in changes.records {
                 let (loc, mode) = match ch {
-                    ChangeDetached::Addition {
-                        location,
-                        entry_mode,
-                        ..
+                    Change::Addition {
+                        path, entry_mode, ..
                     }
-                    | ChangeDetached::Deletion {
-                        location,
-                        entry_mode,
-                        ..
+                    | Change::Deletion {
+                        path, entry_mode, ..
                     }
-                    | ChangeDetached::Modification {
-                        location,
-                        entry_mode,
-                        ..
-                    }
-                    | ChangeDetached::Rewrite {
-                        location,
-                        entry_mode,
-                        ..
-                    } => (location, entry_mode),
+                    | Change::Modification {
+                        path, entry_mode, ..
+                    } => (path, entry_mode),
                 };
                 if mode.is_tree() {
                     continue;
