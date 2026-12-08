@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
-/// Exact v4.2 permissive license allowlist in deterministic preference order for OR selection.
+/// Exact permissive license allowlist in deterministic preference order for OR selection.
 pub const ALLOWED_LICENSES: &[&str] = &[
     "MIT",
     "Apache-2.0",
@@ -27,7 +27,7 @@ pub enum LicenseAuditError {
     UnexpectedToken(String),
     #[error("unclosed parenthesis in license expression")]
     UnclosedParen,
-    #[error("license expression '{expression}' cannot be satisfied by the v4.2 allowlist")]
+    #[error("license expression '{expression}' cannot be satisfied by the allowlist")]
     Disallowed { expression: String },
     #[error("banned crate detected: {0}")]
     BannedCrate(String),
@@ -262,7 +262,7 @@ fn eval_expr(expr: &Expr) -> Option<(usize, Vec<String>)> {
 }
 
 /// Parses and evaluates an SPDX license expression (including Cargo's legacy `/` OR syntax)
-/// against the Olem v4.2 permissive allowlist, returning both raw expression and chosen branch.
+/// against the Olem permissive allowlist, returning both raw expression and chosen branch.
 pub fn evaluate_license_expression(raw: &str) -> Result<LicenseDecision, LicenseAuditError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -455,7 +455,7 @@ pub fn audit_cargo_metadata(metadata_json: &str) -> Result<AuditReport, LicenseA
         });
     }
 
-    // Explicit v4.2 dual-license policy pre-registration for self_cell (M3/optional graphs):
+    // Explicit dual-license policy pre-registration for self_cell (optional graphs):
     let self_cell_decision = evaluate_license_expression("Apache-2.0 OR GPL-2.0-only")?;
     let policy_pre_registrations = vec![CrateLicenseAudit {
         name: "self_cell".to_string(),
@@ -481,8 +481,8 @@ pub fn audit_cargo_metadata(metadata_json: &str) -> Result<AuditReport, LicenseA
 /// Renders a complete `THIRD_PARTY_NOTICES.md` preserving both raw declarations and chosen branches.
 pub fn render_third_party_notices(report: &AuditReport) -> String {
     let mut out = String::new();
-    out.push_str("# Third-Party Notices & License Audit (Olem v4.2)\n\n");
-    out.push_str("This document is generated directly from the locked Cargo dependency graph (`cargo metadata --format-version 1 --locked`) and records both each dependency's **original declared license** and **selected permissive branch** under the Olem v4.2 license policy.\n\n");
+    out.push_str("# Third-Party Notices & License Audit (Olem)\n\n");
+    out.push_str("This document is generated directly from the locked Cargo dependency graph (`cargo metadata --format-version 1 --locked`) and records both each dependency's **original declared license** and **selected permissive branch** under the Olem license policy.\n\n");
     out.push_str("## Summary\n\n");
     out.push_str(&format!(
         "- **External runtime & build crates audited**: {}\n",
@@ -519,7 +519,7 @@ pub fn render_third_party_notices(report: &AuditReport) -> String {
         ));
     }
 
-    out.push_str("\n## Dual-License Branch Policy Pre-Registrations (v4.2)\n\n");
+    out.push_str("\n## Dual-License Branch Policy Pre-Registrations\n\n");
     out.push_str("| Crate | Scope | Raw Declared License | Selected Branch |\n");
     out.push_str("| :--- | :--- | :--- | :--- |\n");
     for pre in &report.policy_pre_registrations {
@@ -527,7 +527,7 @@ pub fn render_third_party_notices(report: &AuditReport) -> String {
         let scope = if in_lock {
             "Active in Cargo.lock"
         } else {
-            "Not pulled in M1 minimal feature set; locked policy if introduced in M3+"
+            "Not currently pulled in; locked policy applies if introduced"
         };
         out.push_str(&format!(
             "| `{}` | {} | `{}` | `{}` |\n",

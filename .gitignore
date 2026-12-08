@@ -5,7 +5,6 @@
 *.db-shm
 .olem/
 .DS_Store
-bench-runs/
 .claude/settings.local.json
 *.olem.bak
 

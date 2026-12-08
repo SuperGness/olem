@@ -1,8 +1,4 @@
-mod bench;
 mod gain;
-mod m2_bench;
-mod m3_bench;
-mod m4_bench;
 
 #[global_allocator]
 static GLOBAL_ALLOC: olem_sandbox::ManagedTrackingAllocator =
@@ -241,7 +237,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
-    /// Audit locked Cargo dependencies against Olem v4.2 SPDX + Cargo '/' license policy.
+    /// Audit locked Cargo dependencies against Olem's SPDX + Cargo '/' license policy.
     AuditLicenses {
         #[arg(long, default_value = ".")]
         workspace_root: PathBuf,
@@ -275,11 +271,6 @@ enum Commands {
         /// Evict all cached verify build artifacts and vacuum SQLite database.
         #[arg(long, default_value_t = false)]
         all: bool,
-    },
-    /// Prepare and run the unbiased M1 dual-workspace real-host A/B benchmark.
-    Bench {
-        #[command(subcommand)]
-        action: bench::BenchCmd,
     },
 }
 
@@ -956,9 +947,6 @@ async fn async_main(cli: Cli) -> Result<()> {
                 print!("{}", gain::render_gain_terminal(&report));
             }
         }
-        Commands::Bench { action } => {
-            bench::run_bench(action).await?;
-        }
     }
 
     Ok(())
@@ -994,7 +982,7 @@ fn run_license_audit(
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "Olem v4.2 License Audit: {} external crates | {} legacy '/' crates | {} dual-license filtered | uluru_present={} | violations={}",
+            "Olem License Audit: {} external crates | {} legacy '/' crates | {} dual-license filtered | uluru_present={} | violations={}",
             report.total_external_crates,
             report.legacy_slash_crates,
             report.dual_license_filtered_crates,
@@ -1197,7 +1185,7 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
         return Ok(());
     }
 
-    // Handle Antigravity PreInvocation (M3-08 / Decision 2A):
+    // Handle Antigravity PreInvocation:
     // - Skip empty-input subagent invocations cleanly without touching compact markers!
     // - Match `/^\/compact(?:\s|$)/i` -> clear SessionReadState & arm post-compact marker
     // - On next non-empty user turn -> consume marker & tail-inject continuity digest
@@ -1669,7 +1657,7 @@ mod tests {
             out["hookSpecificOutput"]
                 .get("permissionDecision")
                 .is_none(),
-            "PreToolUse must NOT force permissionDecision=allow (#22)"
+            "PreToolUse must NOT force permissionDecision=allow"
         );
 
         // Harmless `cd <same_root> && ... 2>&1` wrapper MUST be safely distilled

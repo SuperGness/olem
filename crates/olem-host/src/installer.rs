@@ -588,7 +588,7 @@ pub fn install_claude(opts: &InstallOptions) -> Result<InstallReport> {
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("hooks in .claude/settings.local.json must be an object"))?;
 
-    // Remove legacy no-op PostToolUse hook if present from older installations (#14)
+    // Remove legacy no-op PostToolUse hook if present from older installations
     let _ = remove_claude_hook_event(hooks_obj, "PostToolUse", CLAUDE_HOOK_MARKER_POST_TOOL_USE);
 
     upsert_claude_hook_event(
@@ -1408,7 +1408,7 @@ mod tests {
         );
         assert!(
             settings_full["hooks"].get("PostToolUse").is_none(),
-            "noop PostToolUse hook must be removed (#14)"
+            "noop PostToolUse hook must be removed"
         );
         let allow_full = settings_full["permissions"]["allow"].as_array().unwrap();
         assert!(

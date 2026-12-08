@@ -211,7 +211,7 @@ impl OlemEngine {
             }
         }
 
-        // M4-03 Optional WarpGrep search pruning when requested and sidecar is configured & reachable.
+        // Optional WarpGrep search pruning when requested and sidecar is configured & reachable.
         // Inputs are already secret-redacted above; any sidecar unavailability falls back gracefully.
         if req.warp_grep
             && let Some(cfg) = olem_edit::sidecar::SidecarConfig::from_env_or_repo(&root)

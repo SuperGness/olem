@@ -1330,7 +1330,7 @@ pub fn format_snapshot_summary_line(snap: &FailureDiagnosticSnapshot) -> String 
     )
 }
 
-/// Built-in deterministic mock DAP adapter invoked via `olem __mock-dap-adapter` for M4-01 testing.
+/// Built-in deterministic mock DAP adapter invoked via `olem __mock-dap-adapter` for testing.
 /// Speaks standard `Content-Length` framed DAP over stdio, emitting 8 stack frames, 4-level deep
 /// variables, and sensitive credentials so tests prove strict <=5 frames, <=2 depth, redaction, and <=1.5KB caps.
 pub fn run_mock_dap_adapter_stdio() -> Result<()> {

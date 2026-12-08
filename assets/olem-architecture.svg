@@ -25,42 +25,46 @@
 
   <!-- Header -->
   <text x="40" y="42" fill="#F8FAFC" font-size="20" font-weight="700">Olem 系统架构图 · Single-Binary Cross-Host Engine</text>
-  <text x="1040" y="42" fill="#94A3B8" font-size="13" text-anchor="end">Rust 2024 · 9 Crates · 20.47 MiB Binary · Zero Runtime Deps</text>
+  <text x="1040" y="42" fill="#94A3B8" font-size="13" text-anchor="end">Rust 2024 · 9 Crates · Single Binary · Zero Runtime Deps</text>
   <line x1="40" y1="56" x2="1040" y2="56" stroke="#1E293B" stroke-width="1.5"/>
 
   <!-- Layer 1: AI Hosts -->
   <text x="40" y="84" fill="#38BDF8" font-size="12" font-weight="700" letter-spacing="1">HOST ADAPTERS · 多宿主接入层</text>
 
-  <rect x="40" y="96" width="316" height="74" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
-  <text x="58" y="122" fill="#F1F5F9" font-size="15" font-weight="700">Claude Code</text>
-  <rect x="246" y="107" width="94" height="20" rx="10" fill="#0F2942" stroke="#0284C7" stroke-width="1"/>
-  <text x="293" y="121" fill="#38BDF8" font-size="11" text-anchor="middle">MCP + 4 Hooks</text>
-  <text x="58" y="144" fill="#94A3B8" font-size="11.5">SessionStart L0 注入 · PreToolUse 改写</text>
-  <text x="58" y="160" fill="#64748B" font-size="11">PostToolUse 遥测 · PreCompact 读状态重置</text>
-
-  <rect x="382" y="96" width="316" height="74" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
-  <text x="400" y="122" fill="#F1F5F9" font-size="15" font-weight="700">Codex CLI</text>
-  <rect x="584" y="107" width="98" height="20" rx="10" fill="#0F2942" stroke="#0284C7" stroke-width="1"/>
-  <text x="633" y="121" fill="#38BDF8" font-size="11" text-anchor="middle">MCP + Skill CLI</text>
-  <text x="400" y="144" fill="#94A3B8" font-size="11.5">.codex/config.toml · .agents/skills/olem</text>
-  <text x="400" y="160" fill="#64748B" font-size="11">CLI 降级直调: olem exec / olem exec-slice</text>
-
-  <rect x="724" y="96" width="316" height="74" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
-  <text x="742" y="122" fill="#F1F5F9" font-size="15" font-weight="700">Google Antigravity</text>
-  <rect x="920" y="107" width="104" height="20" rx="10" fill="#0F2942" stroke="#0284C7" stroke-width="1"/>
-  <text x="972" y="121" fill="#38BDF8" font-size="11" text-anchor="middle">MCP + Dual-Gain</text>
-  <text x="742" y="144" fill="#94A3B8" font-size="11.5">PreInvocation 识别 /compact 注入连续性账本</text>
-  <text x="742" y="160" fill="#64748B" font-size="11">8.6 KB 切片内联收口 · 二进制热更新空闲平滑退出</text>
-
+  <rect x="40" y="96" width="232" height="74" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
+  <text x="56" y="122" fill="#F1F5F9" font-size="15" font-weight="700">Claude Code</text>
+  <rect x="176" y="107" width="82" height="20" rx="10" fill="#0F2942" stroke="#0284C7" stroke-width="1"/>
+  <text x="217" y="121" fill="#38BDF8" font-size="11" text-anchor="middle">MCP + Hooks</text>
+  <text x="56" y="144" fill="#94A3B8" font-size="11.5">SessionStart L0 注入 · PreToolUse</text>
+  <text x="56" y="160" fill="#64748B" font-size="11">PostToolUse · PreCompact 状态重置</text>
+  <rect x="296" y="96" width="232" height="74" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
+  <text x="312" y="122" fill="#F1F5F9" font-size="15" font-weight="700">Codex CLI</text>
+  <rect x="436" y="107" width="78" height="20" rx="10" fill="#0F2942" stroke="#0284C7" stroke-width="1"/>
+  <text x="475" y="121" fill="#38BDF8" font-size="11" text-anchor="middle">MCP + Skill</text>
+  <text x="312" y="144" fill="#94A3B8" font-size="11.5">.codex/config.toml · SKILL.md</text>
+  <text x="312" y="160" fill="#64748B" font-size="11">CLI 直调 olem exec / exec-slice</text>
+  <rect x="552" y="96" width="232" height="74" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
+  <text x="568" y="122" fill="#F1F5F9" font-size="15" font-weight="700">Antigravity</text>
+  <rect x="692" y="107" width="78" height="20" rx="10" fill="#0F2942" stroke="#0284C7" stroke-width="1"/>
+  <text x="731" y="121" fill="#38BDF8" font-size="11" text-anchor="middle">MCP + Hook</text>
+  <text x="568" y="144" fill="#94A3B8" font-size="11.5">PreInvocation 识别 /compact</text>
+  <text x="568" y="160" fill="#64748B" font-size="11">压缩后注入连续性账本</text>
+  <rect x="808" y="96" width="232" height="74" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
+  <text x="824" y="122" fill="#F1F5F9" font-size="15" font-weight="700">DeepSeek DSH</text>
+  <rect x="944" y="107" width="82" height="20" rx="10" fill="#0F2942" stroke="#0284C7" stroke-width="1"/>
+  <text x="985" y="121" fill="#38BDF8" font-size="11" text-anchor="middle">MCP + Patch</text>
+  <text x="824" y="144" fill="#94A3B8" font-size="11.5">.dsh/olem.patch.yml · AGENTS.md</text>
+  <text x="824" y="160" fill="#64748B" font-size="11">Profile 注入 · L0 map 指令</text>
   <!-- Arrows Layer 1 -> Layer 2 -->
-  <line x1="198" y1="170" x2="198" y2="202" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
-  <line x1="540" y1="170" x2="540" y2="202" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
-  <line x1="882" y1="170" x2="882" y2="202" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+  <line x1="156" y1="170" x2="156" y2="202" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+  <line x1="412" y1="170" x2="412" y2="202" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+  <line x1="668" y1="170" x2="668" y2="202" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+  <line x1="924" y1="170" x2="924" y2="202" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
 
   <!-- Layer 2: Protocol & Context Firewall -->
   <rect x="40" y="206" width="1000" height="84" rx="12" fill="#0F172A" stroke="url(#cyanBorder)" stroke-width="1.8"/>
   <text x="60" y="231" fill="#22D3EE" font-size="14" font-weight="700">超紧凑 stdio MCP 协议层 &amp; olem-firewall 上下文防火墙</text>
-  <text x="1020" y="231" fill="#38BDF8" font-size="12" font-weight="600" text-anchor="end">5 工具总 Schema = 1,765 B (≤ 1,843 B) · Hook P95 &lt; 6 ms</text>
+  <text x="1020" y="231" fill="#38BDF8" font-size="12" font-weight="600" text-anchor="end">5 个紧凑工具 · lite / full / ultra 动态裁剪</text>
 
   <!-- 5 Tool Pills -->
   <rect x="60" y="244" width="132" height="32" rx="6" fill="#162238" stroke="#1E3A5F"/>
@@ -87,7 +91,7 @@
   <!-- Layer 3: Daemon & Store -->
   <rect x="40" y="326" width="1000" height="68" rx="12" fill="#0D1F1C" stroke="url(#emeraldBorder)" stroke-width="1.8"/>
   <text x="60" y="352" fill="#34D399" font-size="14.5" font-weight="700">仓库级守护进程与共享存储 (olem-host Daemon + olem-store SQLite WAL)</text>
-  <text x="1020" y="352" fill="#6EE7B7" font-size="12" font-weight="600" text-anchor="end">Idle RSS 7.17 MB · 8 Worktrees 0 锁超时 · 96% AST 复用</text>
+  <text x="1020" y="352" fill="#6EE7B7" font-size="12" font-weight="600" text-anchor="end">多工作树共享 · 跨工作树 AST 缓存</text>
   <text x="60" y="376" fill="#A7F3D0" font-size="12">Git Common-Dir 多工作树选主锁 · Unix Domain Socket · 单写队列 SQLite WAL · Porter + Trigram FTS5 · Session 读去重账本 · olem gain 双层遥测</text>
 
   <!-- Arrows Layer 3 -> Layer 4 -->
@@ -105,7 +109,7 @@
   <text x="56" y="522" fill="#CBD5E1" font-size="11.5">• Rust / TS / SCIP 二跳调用图</text>
   <text x="56" y="542" fill="#CBD5E1" font-size="11.5">• 函数内控制+数据流逆向切片</text>
   <text x="56" y="562" fill="#CBD5E1" font-size="11.5">• Git 历史共变 (DTO↔SQL)</text>
-  <text x="56" y="588" fill="#64748B" font-size="11">检索 P50 0.39 ms · 切片 P50 0.87 ms</text>
+  <text x="56" y="588" fill="#64748B" font-size="11">Trigram 倒排索引 · OS 文件监听增量刷新</text>
 
   <!-- Col 2: olem-edit -->
   <rect x="294" y="432" width="236" height="176" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
@@ -115,7 +119,7 @@
   <text x="310" y="522" fill="#CBD5E1" font-size="11.5">• Prepared 事务日志 + fsync</text>
   <text x="310" y="542" fill="#CBD5E1" font-size="11.5">• 三态冲突回滚与崩溃重启恢复</text>
   <text x="310" y="562" fill="#CBD5E1" font-size="11.5">• 保留编码/换行/0755 可执行位</text>
-  <text x="310" y="588" fill="#64748B" font-size="11">一次语法与编译通过率 100%</text>
+  <text x="310" y="588" fill="#64748B" font-size="11">语法损坏时目标文件零改动</text>
 
   <!-- Col 3: olem-verify -->
   <rect x="548" y="432" width="236" height="176" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
@@ -125,7 +129,7 @@
   <text x="564" y="522" fill="#CBD5E1" font-size="11.5">• 受影响测试集选择 + 并发污染检测</text>
   <text x="564" y="542" fill="#CBD5E1" font-size="11.5">• 失败测试 ≤1.5 KB DAP 栈帧快照</text>
   <text x="564" y="562" fill="#CBD5E1" font-size="11.5">• Ultra 并行变异测试 (4 变异/3s)</text>
-  <text x="564" y="588" fill="#64748B" font-size="11">有效变异体击杀率 83.3%</text>
+  <text x="564" y="588" fill="#64748B" font-size="11">并发修改自动标记 tainted</text>
 
   <!-- Col 4: olem-sandbox + sidecar -->
   <rect x="802" y="432" width="238" height="176" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>

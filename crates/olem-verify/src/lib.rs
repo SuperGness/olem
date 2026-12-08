@@ -43,7 +43,7 @@ fn verify_command_timeout() -> Duration {
 }
 
 /// Optional deterministic hook invoked during snapshot freeze (before hashing/ownership check)
-/// so M2-04 tests can deterministically inject concurrent edits during the copy window.
+/// so tests can deterministically inject concurrent edits during the copy window.
 pub type FreezeWindowHook<'a> = Option<&'a (dyn Fn(&Path) + Send + Sync)>;
 
 /// Validates shell command syntax via `tree-sitter-bash` before execution.
@@ -201,7 +201,7 @@ pub async fn run_verify_with_hook(
     let snap_path = fs::canonicalize(frozen.temp_dir.path())
         .unwrap_or_else(|_| frozen.temp_dir.path().to_path_buf());
 
-    // 3. M2-04 Ownership check: verify `expected_post_apply_hashes` match frozen snapshot!
+    // 3. Ownership check: verify `expected_post_apply_hashes` match frozen snapshot!
     if !request.expected_post_apply_hashes.is_empty() {
         for (rel_path, expected_hash) in &request.expected_post_apply_hashes {
             let norm = rel_path.replace('\\', "/");
@@ -419,7 +419,7 @@ pub async fn run_verify_with_hook(
 
     let baseline_exec_ms = baseline_exec_started.elapsed().as_millis() as u64;
 
-    // M4-01: Capture bounded, secret-redacted DAP snapshot (or fallback backtrace + static slice)
+    // Capture bounded, secret-redacted DAP snapshot (or fallback backtrace + static slice)
     // BEFORE releasing the frozen snapshot directory!
     let diagnostic_snapshot = if !all_passed && !zero_tests_executed {
         Some(
@@ -437,7 +437,7 @@ pub async fn run_verify_with_hook(
         None
     };
 
-    // M4-02: Run parallel isolated mutation testing (<= 4 mutants, 3s timeout each) on passing runs
+    // Run parallel isolated mutation testing (<= 4 mutants, 3s timeout each) on passing runs
     // when in ultra mode, explicitly requested, or touching configured core dirs — BEFORE dropping snapshot!
     let mutation_report = if all_passed {
         if let Some((trigger, core_filters)) =
@@ -4006,7 +4006,7 @@ mod tests {
         let mut expected = BTreeMap::new();
         expected.insert("src/lib.rs".to_string(), expected_hash);
 
-        // 1. M2-04: Inject concurrent external modification right before snapshot freeze!
+        // 1. Inject concurrent external modification right before snapshot freeze!
         let taint_resp = run_verify_with_hook(
             &canon_root,
             &VerifyRequest {
@@ -4027,7 +4027,7 @@ mod tests {
         assert!(taint_resp.tainted_by_concurrent_edit);
         assert!(!taint_resp.passed);
 
-        // 2. M2-05: Attempt absolute-path write into original repo & .git common_dir from test process!
+        // 2. Attempt absolute-path write into original repo & .git common_dir from test process!
         let pwn_repo = canon_root.join("pwned_repo.txt");
         let pwn_git = common_dir.join("pwned_git.txt");
         let rogue_cmd = format!(

@@ -436,7 +436,7 @@ impl OlemEngine {
         Ok((snapshots, prev_exports))
     }
 
-    /// Combined impact surface analysis (`M3-04` + `M3-05`): merges 2-hop static callers,
+    /// Combined impact surface analysis: merges 2-hop static callers,
     /// dynamic candidates, Git co-change coupling, signature diffs, optional intra-procedural
     /// backward slice, affected tests, suggested checks, redacted historical fix clues (<= 2,
     /// <= 120 chars each), and optional execution of affected checks via `olem_verify`.
@@ -474,7 +474,7 @@ impl OlemEngine {
             }
         }
 
-        // Collect query symbols & files for M3-05 historical fix-clue recall
+        // Collect query symbols & files for historical fix-clue recall
         let mut query_syms: BTreeSet<String> = req.symbols.iter().cloned().collect();
         let mut query_files: BTreeSet<String> = req.paths.iter().cloned().collect();
         if let Some(ref sl) = resp.slice {
@@ -536,7 +536,7 @@ impl OlemEngine {
     }
 
     /// Indexes a worktree into the shared `ast_blobs(blake3_hash, grammar_id)` cache + per-worktree
-    /// `branch_snapshots` overlay, warming the L0 cache and reporting exact reuse ratio (M2-06).
+    /// `branch_snapshots` overlay, warming the L0 cache and reporting exact reuse ratio.
     /// Ensures AST cache keys and overlay hashes always derive from the exact bytes parsed!
     pub async fn index_worktree(&self, worktree_root: &Path) -> Result<WorktreeIndexStats> {
         let started = Instant::now();

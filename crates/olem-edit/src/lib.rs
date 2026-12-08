@@ -105,7 +105,7 @@ struct RollbackOutcome {
 }
 
 /// Full result of an `apply_edits` execution, pairing the wire `ApplyResponse` with
-/// exact 64-char blake3 post-apply hashes for M2-04 snapshot ownership verification and
+/// exact 64-char blake3 post-apply hashes for snapshot ownership verification and
 /// the durable committed journal path when commit receipt metadata was supplied.
 #[derive(Debug, Clone)]
 pub struct ApplyOutcome {
@@ -191,7 +191,7 @@ pub fn apply_edits_with_tx(
     Ok(apply_edits_with_tx_and_hook(root, tx_dir, request, None)?.response)
 }
 
-/// Full M2-02/M2-03 transactional edit pipeline returning post-apply hashes and supporting
+/// Full transactional edit pipeline returning post-apply hashes and supporting
 /// deterministic fault injection for online rollback & crash-recovery verification.
 pub fn apply_edits_with_tx_and_hook(
     root: &Path,

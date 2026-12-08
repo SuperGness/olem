@@ -15,5 +15,3 @@ pub use worker::{
     DEFAULT_COOP_TIMEOUT_MS, DEFAULT_KILL_TIMEOUT_MS, DEFAULT_MAX_OUTPUT_BYTES, WorkerEnvelope,
     execute_worker_envelope, run_worker_stdio,
 };
-
-pub const SANDBOX_MILESTONE: &str = "M3";

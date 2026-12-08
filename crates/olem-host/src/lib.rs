@@ -11,7 +11,6 @@ pub use installer::{
     uninstall_dsh_profile,
 };
 pub use mcp::{
-    BinarySignature, OlemMcpServer, has_binary_changed, m1_tool_definitions,
-    render_impact_u_shaped, run_stdio_mcp, run_stdio_mcp_with_options, tool_definitions_for_mode,
-    tool_definitions_with_sidecar,
+    BinarySignature, OlemMcpServer, has_binary_changed, render_impact_u_shaped, run_stdio_mcp,
+    run_stdio_mcp_with_options, tool_definitions_for_mode, tool_definitions_with_sidecar,
 };

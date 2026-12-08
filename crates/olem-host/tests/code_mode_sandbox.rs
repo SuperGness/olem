@@ -10,7 +10,7 @@ use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
 
 #[tokio::test]
-async fn m3_06_dual_tier_quotas_js_64mb_and_combined_128mb_with_separate_rss() {
+async fn dual_tier_quotas_js_64mb_and_combined_128mb_with_separate_rss() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
@@ -141,7 +141,7 @@ async fn m3_06_dual_tier_quotas_js_64mb_and_combined_128mb_with_separate_rss() {
 }
 
 #[tokio::test]
-async fn m3_07_multistep_ts_sdk_and_output_budget() {
+async fn multistep_ts_sdk_and_output_budget() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
@@ -326,7 +326,7 @@ async fn m3_07_multistep_ts_sdk_and_output_budget() {
 }
 
 #[tokio::test]
-async fn m3_07_timeouts_500ms_coop_650ms_sigkill_under_700ms_and_daemon_scan_cancel() {
+async fn timeouts_500ms_coop_650ms_sigkill_under_700ms_and_daemon_scan_cancel() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("cancel-repo");
     fs::create_dir_all(root.join("src")).unwrap();

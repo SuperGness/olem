@@ -1218,7 +1218,7 @@ pub fn execute_explore_indexed(
     execute_explore_indexed_cancellable(root, indexed_queries, None)
 }
 
-/// Cancellable variant of `execute_explore_indexed` used by daemon UDS disconnect propagation (M3-07).
+/// Cancellable variant of `execute_explore_indexed` used by daemon UDS disconnect propagation.
 pub fn execute_explore_indexed_cancellable(
     root: &Path,
     indexed_queries: &[(usize, ExploreQuery)],

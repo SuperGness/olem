@@ -1,6 +1,6 @@
-# Third-Party Notices & License Audit (Olem v4.2)
+# Third-Party Notices & License Audit (Olem)
 
-This document is generated directly from the locked Cargo dependency graph (`cargo metadata --format-version 1 --locked`) and records both each dependency's **original declared license** and **selected permissive branch** under the Olem v4.2 license policy.
+This document is generated directly from the locked Cargo dependency graph (`cargo metadata --format-version 1 --locked`) and records both each dependency's **original declared license** and **selected permissive branch** under the Olem license policy.
 
 ## Summary
 
@@ -17,7 +17,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | SQLite 3 C amalgamation (sqlite3.c / sqlite3.h) | `libsqlite3-sys 0.40.0` | `Public Domain` | `Public Domain` | Statically compiled via rusqlite bundled feature (includes FTS5) |
 | QuickJS JavaScript Engine C source (quickjs.c / quickjs.h) | `rquickjs-sys 0.15.0` | `MIT` | `MIT` | Statically compiled via rquickjs / rquickjs-sys for isolated Code Mode worker |
 
-## Dual-License Branch Policy Pre-Registrations (v4.2)
+## Dual-License Branch Policy Pre-Registrations
 
 | Crate | Scope | Raw Declared License | Selected Branch |
 | :--- | :--- | :--- | :--- |

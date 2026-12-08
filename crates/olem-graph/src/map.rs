@@ -716,7 +716,6 @@ fn collect_files_fast(
                 | ".olem-data"
                 | "dist"
                 | "build"
-                | "bench-runs"
         )
     });
 
@@ -886,7 +885,6 @@ fn stamp_walk_dirs_only(
                 | ".olem-data"
                 | "dist"
                 | "build"
-                | "bench-runs"
         ) {
             continue;
         }
@@ -960,7 +958,6 @@ fn stamp_walk_dir(
                 | ".olem-data"
                 | "dist"
                 | "build"
-                | "bench-runs"
         ) {
             continue;
         }

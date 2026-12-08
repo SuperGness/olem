@@ -1,4 +1,4 @@
-# Olem license policy (v4.2)
+# Olem license policy
 # Enforces permissive-only allowlist and blocks MPL-2.0 (incl. uluru) and copyleft/source-available licenses.
 
 [graph]
@@ -27,7 +27,7 @@ exceptions = []
 multiple-versions = "allow"
 wildcards = "deny"
 deny = [
-    { crate = "uluru", reason = "MPL-2.0 is prohibited by Olem v4.2 license policy; use gix minimal features without uluru." },
+    { crate = "uluru", reason = "MPL-2.0 is prohibited by Olem license policy; use gix minimal features without uluru." },
 ]
 
 [advisories]

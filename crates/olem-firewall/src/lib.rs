@@ -267,7 +267,7 @@ fn is_error_marker_line(line: &str) -> bool {
         || lower.contains("traceback (most recent call last)")
 }
 
-/// Full M1-06 firewall pipeline:
+/// Full firewall pipeline:
 /// 1. Redact secrets first (guaranteeing neither return payload nor spill DB contains plaintext credentials).
 /// 2. Apply RTK semantic folding and measure raw vs folded bytes.
 /// 3. If folded output exceeds 8 KB, store in SQLite FTS5 (`olem-store`) and return a ~4 KB
@@ -431,7 +431,7 @@ fn build_bounded_summary(
         ));
     }
 
-    // Lossless top file skeleton (M3-08 / agy-monitor Decision 1A): NEVER drop matched/changed file paths!
+    // Lossless top file skeleton: NEVER drop matched/changed file paths!
     let file_groups = extract_file_groups(folded_text);
     if !file_groups.is_empty() {
         let mut skel = format!(

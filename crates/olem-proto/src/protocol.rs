@@ -195,7 +195,7 @@ pub struct ExploreRequest {
     /// Optional host-aware inline cap for pure slice reads (e.g. 8,600 bytes on Antigravity).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_inline_bytes: Option<usize>,
-    /// Optional M4-03 WarpGrep search pruning when an inference sidecar is configured and healthy.
+    /// Optional WarpGrep search pruning when an inference sidecar is configured and healthy.
     #[serde(default, skip_serializing_if = "is_false")]
     pub warp_grep: bool,
 }
@@ -615,7 +615,7 @@ pub struct VerifyRequest {
     /// verified against the frozen snapshot to detect concurrent external edits (`tainted_by_concurrent_edit`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expected_post_apply_hashes: BTreeMap<String, String>,
-    /// Explicitly request M4-02 mutation testing after a passing baseline verification.
+    /// Explicitly request mutation testing after a passing baseline verification.
     #[serde(default, skip_serializing_if = "is_false")]
     pub mutate: bool,
     /// Current runtime mode (`Ultra` automatically enables mutation testing on passing runs).
@@ -843,10 +843,10 @@ pub struct VerifyResponse {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub queue_wait_ms: u64,
     pub duration_ms: u64,
-    /// M4-01 failure diagnostic snapshot (DAP or fallback backtrace + static slice, <= 1.5 KB).
+    /// Failure diagnostic snapshot (DAP or fallback backtrace + static slice, <= 1.5 KB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_snapshot: Option<FailureDiagnosticSnapshot>,
-    /// M4-02 mutation testing report (populated on passing runs in ultra mode or core dirs).
+    /// Mutation testing report (populated on passing runs in ultra mode or core dirs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutation_report: Option<MutationReport>,
     /// Optional persistence warning when verification completed in memory,

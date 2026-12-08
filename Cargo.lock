@@ -2053,10 +2053,7 @@ name = "olem-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "blake3",
  "clap",
- "libc",
- "olem-edit",
  "olem-firewall",
  "olem-graph",
  "olem-host",
@@ -2069,10 +2066,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "toml",
- "tracing",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]

@@ -48,7 +48,7 @@ pub(crate) struct MutantCandidate {
     pub equivalence_proof: Option<String>,
 }
 
-/// Determines whether M4-02 mutation testing should run for a passing verification,
+/// Determines whether mutation testing should run for a passing verification,
 /// returning the trigger reason (`explicit_request`, `ultra_mode`, or `core_dir:<prefix>`)
 /// and optional core-directory filters.
 pub fn resolve_mutation_trigger(
@@ -403,7 +403,7 @@ async fn run_single_mutant_in_replica(
     );
     spec.client_env = client_env;
 
-    // Phase A: Pre-compile Cargo test targets (`--no-run`) BEFORE starting the test execution timer (#17)
+    // Phase A: Pre-compile Cargo test targets (`--no-run`) BEFORE starting the test execution timer
     for cmd_str in cmds {
         if let Some(compile_cmd) = cargo_precompile_command(cmd_str) {
             match execute_command_with_limits(

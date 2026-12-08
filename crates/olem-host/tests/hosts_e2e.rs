@@ -323,7 +323,7 @@ async fn verify_host_mcp_five_tools(
 }
 
 #[tokio::test]
-async fn m3_09_all_three_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
+async fn all_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
     let tools = tool_definitions_for_mode(OlemMode::Full);
     let schema_bytes = serde_json::to_string(&tools).unwrap().len();
     assert!(
@@ -447,7 +447,7 @@ async fn m3_09_all_three_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema
 }
 
 #[test]
-fn m3_08_antigravity_pre_invocation_compact_flow_and_codex_exec_slice_cli() {
+fn antigravity_pre_invocation_compact_flow_and_codex_exec_slice_cli() {
     let olem_bin = resolve_olem_bin();
     let dir = tempdir().unwrap();
     let root = dir.path().join("hook-repo");

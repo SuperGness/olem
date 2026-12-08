@@ -624,11 +624,6 @@ fn schema_obj(val: Value) -> Arc<JsonObject> {
     }
 }
 
-/// Returns the 3 M1/lite MCP tools (valid Gemini array `items`; compact schema).
-pub fn m1_tool_definitions() -> Vec<Tool> {
-    tool_definitions_for_mode(OlemMode::Lite)
-}
-
 /// Returns the active tool set for `OlemMode`:
 /// - `Lite`: 3 core tools (`olem_explore`, `olem_apply`, `olem_verify`)
 /// - `Full` / `Ultra`: all 5 tools (`+ olem_impact`, `+ olem_code_mode`)
@@ -1424,7 +1419,7 @@ fn format_grouped_semantic_edges<'a>(
         .collect()
 }
 
-/// Renders an `ImpactResponse` in U-shaped attention order (M3-08):
+/// Renders an `ImpactResponse` in U-shaped attention order:
 /// - TOP: signature changes, Git co-changes, exact edges, backward slice (primary signal)
 /// - MIDDLE: inferred edges, dynamic candidates, historical fix hints
 /// - BOTTOM: affected tests, suggested checks, verification outcome
