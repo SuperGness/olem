@@ -7,13 +7,11 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
-encoding_rs.workspace = true
 olem-firewall.workspace = true
 olem-graph.workspace = true
 olem-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tree-sitter.workspace = true
 uuid.workspace = true
 

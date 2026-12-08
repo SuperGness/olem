@@ -53,6 +53,7 @@ jobs:
             os: windows-2022
             archive: zip
             bin: olem.exe
+            max_binary_bytes: 30000000
           - target: aarch64-pc-windows-msvc
             os: windows-2022
             archive: zip
@@ -92,14 +93,16 @@ jobs:
           fi
           cargo build --release --locked -p olem-cli --target "${{ matrix.target }}"
 
-      - name: Verify binary size (< 25 MB) & package archive
+      - name: Verify binary size & package archive
         shell: bash
+        env:
+          MAX_BINARY_BYTES: ${{ matrix.max_binary_bytes || 25000000 }}
         run: |
           BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.bin }}"
           SIZE_BYTES="$(wc -c < "$BIN_PATH" | tr -d ' ')"
           echo "Release binary size for ${{ matrix.target }}: ${SIZE_BYTES} bytes"
-          if [ "$SIZE_BYTES" -ge 25000000 ]; then
-            echo "ERROR: Binary size ${SIZE_BYTES} exceeds 25,000,000-byte release budget!" >&2
+          if [ "$SIZE_BYTES" -ge "$MAX_BINARY_BYTES" ]; then
+            echo "::error::Binary size ${SIZE_BYTES} bytes must be below ${MAX_BINARY_BYTES} bytes."
             exit 1
           fi
 

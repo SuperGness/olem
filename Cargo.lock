@@ -1913,7 +1913,6 @@ version = "0.1.2"
 dependencies = [
  "anyhow",
  "blake3",
- "encoding_rs",
  "libc",
  "olem-firewall",
  "olem-graph",
@@ -1922,7 +1921,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror",
  "tree-sitter",
  "uuid",
 ]
@@ -1932,7 +1930,6 @@ name = "olem-firewall"
 version = "0.1.2"
 dependencies = [
  "anyhow",
- "blake3",
  "olem-proto",
  "olem-store",
  "regex",
@@ -1940,7 +1937,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror",
  "tokio",
 ]
 
@@ -1966,7 +1962,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror",
  "tokio",
  "toml",
  "tree-sitter",
@@ -1998,11 +1993,9 @@ dependencies = [
  "parking_lot 0.12.5",
  "rayon",
  "rmcp",
- "schemars",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror",
  "tokio",
  "toml",
  "toml_edit 0.22.27",
@@ -2018,13 +2011,11 @@ dependencies = [
  "encoding_rs",
  "gix",
  "libc",
- "regex",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
- "uuid",
  "windows-sys",
 ]
 
@@ -2044,7 +2035,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror",
  "tokio",
  "windows-sys",
 ]
@@ -2060,9 +2050,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror",
  "tokio",
- "tracing",
  "uuid",
 ]
 
@@ -2083,11 +2071,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror",
  "tokio",
  "tree-sitter",
- "tree-sitter-bash",
- "uuid",
 ]
 
 [[package]]

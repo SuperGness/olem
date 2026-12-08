@@ -21,7 +21,6 @@ regex-syntax.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-thiserror.workspace = true
 toml.workspace = true
 tree-sitter.workspace = true
 tree-sitter-bash.workspace = true

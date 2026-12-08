@@ -1946,9 +1946,11 @@ struct RustWorkspacePrevState {
     files: HashMap<String, PrevRustFileLinkMeta>,
 }
 
-fn rust_workspace_tracker() -> &'static Mutex<Vec<RustWorkspacePrevState>> {
-    static TRACKER: OnceLock<Mutex<Vec<RustWorkspacePrevState>>> = OnceLock::new();
-    TRACKER.get_or_init(|| Mutex::new(Vec::new()))
+type RustWorkspaceTracker = Mutex<Vec<RustWorkspacePrevState>>;
+
+fn rust_workspace_tracker() -> &'static RustWorkspaceTracker {
+    static TRACKER: OnceLock<RustWorkspaceTracker> = OnceLock::new();
+    TRACKER.get_or_init(RustWorkspaceTracker::default)
 }
 
 fn add_all_def_shapes_to_hashes(hashes: &mut Vec<u64>, shapes: &[(u64, u64)]) {
@@ -3197,6 +3199,8 @@ pub fn try_index_rust_worktree_delta(
             expected_cfg,
             prev_tree_stamp,
             new_tree_stamp,
+            None,
+            rust_workspace_tracker(),
         )
     })
 }
@@ -3207,6 +3211,8 @@ fn try_index_rust_worktree_delta_inner(
     expected_cfg: &str,
     prev_tree_stamp: &str,
     new_tree_stamp: &str,
+    ra_bin_override: Option<&str>,
+    tracker: &RustWorkspaceTracker,
 ) -> Result<Option<SemanticDeltaUpdate>> {
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let scip_path = std::env::var("OLEM_SCIP_PATH")
@@ -3224,15 +3230,15 @@ fn try_index_rust_worktree_delta_inner(
         .collect();
     let allow_auto_ra = rs_entries.len() <= 1_500
         || std::env::var("OLEM_FORCE_RA_SCIP").ok().as_deref() == Some("1");
-    if allow_auto_ra && probe_runnable_rust_analyzer(None).is_some() {
+    if (ra_bin_override.is_some() || allow_auto_ra)
+        && probe_runnable_rust_analyzer(ra_bin_override).is_some()
+    {
         return Ok(None);
     }
 
     // Check if we have a matching prior workspace link state
     {
-        let guard = rust_workspace_tracker()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
         let has_match = guard.iter().any(|st| {
             st.worktree_id == worktree_id
                 && st.config_hash == expected_cfg
@@ -3248,9 +3254,7 @@ fn try_index_rust_worktree_delta_inner(
         extract_all_rust_files_cached(&canon_root, &rs_entries, &cargo_pkgs, false, false);
 
     let (dirty_indices, removed_files) = {
-        let guard = rust_workspace_tracker()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
         let Some(prev_state) = guard.iter().find(|st| {
             st.worktree_id == worktree_id
                 && st.config_hash == expected_cfg
@@ -3412,9 +3416,7 @@ fn try_index_rust_worktree_delta_inner(
     }
 
     {
-        let mut guard = rust_workspace_tracker()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev_state) = guard.iter_mut().find(|st| {
             st.worktree_id == worktree_id
                 && st.config_hash == expected_cfg
@@ -3458,7 +3460,12 @@ pub fn index_rust_worktree_with_ra_bin(
 ) -> Result<SemanticIndexSnapshot> {
     RUST_FULL_INDEX_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     run_on_semantic_pool(|| {
-        index_rust_worktree_with_ra_bin_inner(root, worktree_id, ra_bin_override)
+        index_rust_worktree_with_ra_bin_inner(
+            root,
+            worktree_id,
+            ra_bin_override,
+            rust_workspace_tracker(),
+        )
     })
 }
 
@@ -3466,6 +3473,7 @@ fn index_rust_worktree_with_ra_bin_inner(
     root: &Path,
     worktree_id: &str,
     ra_bin_override: Option<&str>,
+    tracker: &RustWorkspaceTracker,
 ) -> Result<SemanticIndexSnapshot> {
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let (config_hash, tree_stamp) = compute_rust_stamps(&canon_root);
@@ -3531,9 +3539,7 @@ fn index_rust_worktree_with_ra_bin_inner(
             let (ref rel, ref ext) = extracted_files[fi];
             tracker_files.insert(rel.clone(), build_prev_file_link_meta(ext, f_edges));
         }
-        let mut guard = rust_workspace_tracker()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|st| st.worktree_id != worktree_id);
         if guard.len() >= 2 {
             guard.remove(0);
@@ -3617,7 +3623,7 @@ mod tests {
         )
         .unwrap();
 
-        let snap1 = index_rust_worktree(root, "wt-1").unwrap();
+        let snap1 = index_rust_worktree_with_ra_bin(root, "wt-1", Some("/nonexistent-ra")).unwrap();
         assert!(snap1.edges.iter().any(|e| {
             e.from_file == "src/service.rs"
                 && e.to_file == "src/traits.rs"
@@ -3639,7 +3645,7 @@ mod tests {
             "pub trait Pricer {\n    fn price(&self, qty: i64) -> i64;\n}\n\npub fn compute_tax(subtotal: i64, exempt: bool) -> i64 {\n    if exempt { 0 } else { subtotal / 10 }\n}\n",
         )
         .unwrap();
-        let snap2 = index_rust_worktree(root, "wt-1").unwrap();
+        let snap2 = index_rust_worktree_with_ra_bin(root, "wt-1", Some("/nonexistent-ra")).unwrap();
         assert_ne!(snap1.tree_stamp, snap2.tree_stamp);
         let diffs = diff_exported_signatures(&snap1.exports, &snap2.exports);
         assert!(
@@ -4511,9 +4517,6 @@ mod tests {
 
     #[test]
     fn delta_marks_only_files_referencing_added_or_removed_definition_names() {
-        unsafe {
-            std::env::set_var("OLEM_DISABLE_RA", "1");
-        }
         let dir = tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         fs::create_dir_all(root.join("src")).unwrap();
@@ -4548,9 +4551,29 @@ mod tests {
         )
         .unwrap();
 
-        let snap = index_rust_worktree_with_ra_bin(&root, "wt-delta-prec", Some("/nonexistent-ra"))
-            .unwrap();
+        // Parallel full builds can evict entries from the shared two-worktree tracker.
+        let tracker = RustWorkspaceTracker::default();
+        let worktree_id = "wt-delta-prec";
+        let ra_override = Some("/nonexistent-ra");
+        let snap = run_on_semantic_pool(|| {
+            index_rust_worktree_with_ra_bin_inner(&root, worktree_id, ra_override, &tracker)
+        })
+        .unwrap();
         let (cfg, tree0) = compute_rust_stamps(&root);
+        let index_delta = |prev: &str, new: &str| {
+            run_on_semantic_pool(|| {
+                try_index_rust_worktree_delta_inner(
+                    &root,
+                    worktree_id,
+                    &cfg,
+                    prev,
+                    new,
+                    ra_override,
+                    &tracker,
+                )
+            })
+            .unwrap()
+        };
         assert_eq!(snap.tree_stamp, tree0);
         assert!(
             !snap
@@ -4565,9 +4588,8 @@ mod tests {
         )
         .unwrap();
         let (_, tree1) = compute_rust_stamps(&root);
-        let delta = try_index_rust_worktree_delta(&root, "wt-delta-prec", &cfg, &tree0, &tree1)
-            .unwrap()
-            .expect("delta path must be taken");
+        assert_ne!(tree0, tree1);
+        let delta = index_delta(&tree0, &tree1).expect("delta path must be taken");
         assert!(delta.dirty_files.iter().any(|f| f == "src/a.rs"));
         assert!(delta.dirty_files.iter().any(|f| f == "src/user.rs"));
         assert!(
@@ -4591,9 +4613,8 @@ mod tests {
 
         fs::write(root.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
         let (_, tree2) = compute_rust_stamps(&root);
-        let delta2 = try_index_rust_worktree_delta(&root, "wt-delta-prec", &cfg, &tree1, &tree2)
-            .unwrap()
-            .expect("second delta path must be taken");
+        assert_eq!(tree0, tree2);
+        let delta2 = index_delta(&tree1, &tree2).expect("second delta path must be taken");
         assert!(delta2.dirty_files.iter().any(|f| f == "src/user.rs"));
         assert!(!delta2.dirty_files.iter().any(|f| f == "src/big.rs"));
         assert!(

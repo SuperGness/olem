@@ -138,6 +138,17 @@ async fn worktree_indexing_reuses_95_percent_separates_ts_tsx_and_masks_deleted_
         .status()
         .unwrap();
 
+    // Keep checked-out files byte-identical to the LF fixtures written below.
+    let status = Command::new("git")
+        .args(["config", "--local", "core.autocrlf", "false"])
+        .current_dir(&main_ws)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "failed to disable Git line ending conversion: {status}"
+    );
+
     // Create 20 shared Rust modules + identical-byte .ts and .tsx files!
     for i in 0..20 {
         fs::write(

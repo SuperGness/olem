@@ -780,7 +780,9 @@ pub(crate) struct SandboxSpec {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     linux_writable_dirs: Vec<PathBuf>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    enable_linux_landlock: bool,
+    linux_target_dir: PathBuf,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    linux_landlock_abi: i32,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     linux_isolate_net: bool,
     write_fenced: bool,
@@ -1295,7 +1297,8 @@ pub(crate) fn build_sandbox_spec_with_network(
             return SandboxSpec {
                 seatbelt_profile: Some(profile),
                 linux_writable_dirs: vec![],
-                enable_linux_landlock: false,
+                linux_target_dir: PathBuf::new(),
+                linux_landlock_abi: 0,
                 linux_isolate_net: false,
                 write_fenced: true,
                 network_isolated: !allow_network,
@@ -1311,7 +1314,6 @@ pub(crate) fn build_sandbox_spec_with_network(
         if abi >= 1 {
             let mut writable = vec![
                 snap_path.to_path_buf(),
-                target_dir.to_path_buf(),
                 std::env::temp_dir(),
                 PathBuf::from("/dev"),
             ];
@@ -1321,7 +1323,8 @@ pub(crate) fn build_sandbox_spec_with_network(
             return SandboxSpec {
                 seatbelt_profile: None,
                 linux_writable_dirs: writable,
-                enable_linux_landlock: true,
+                linux_target_dir: target_dir.to_path_buf(),
+                linux_landlock_abi: abi,
                 linux_isolate_net: isolate_net,
                 write_fenced: true,
                 network_isolated: isolate_net,
@@ -1342,7 +1345,8 @@ pub(crate) fn build_sandbox_spec_with_network(
     SandboxSpec {
         seatbelt_profile: None,
         linux_writable_dirs: vec![],
-        enable_linux_landlock: false,
+        linux_target_dir: PathBuf::new(),
+        linux_landlock_abi: 0,
         linux_isolate_net: false,
         write_fenced: false,
         network_isolated: false,
@@ -1373,6 +1377,8 @@ fn linux_landlock_abi_version() -> i32 {
 #[cfg(target_os = "linux")]
 fn apply_linux_landlock_write_fence(
     writable_dirs: &[PathBuf],
+    target_dir: &Path,
+    abi: i32,
     isolate_net: bool,
 ) -> std::io::Result<()> {
     use std::ffi::CString;
@@ -1407,13 +1413,18 @@ fn apply_linux_landlock_write_fence(
         | (1 << 10)
         | (1 << 11)
         | (1 << 12);
-    const HANDLED_ALL: u64 = ACCESS_FS_READ_EXEC | ACCESS_FS_WRITE_ALL;
+    const ACCESS_FS_REFER: u64 = 1 << 13;
     const ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+
+    let writable_access = ACCESS_FS_READ_EXEC | ACCESS_FS_WRITE_ALL;
+    // Rustc atomically moves metadata from a temporary subdirectory into the target directory.
+    // Cross-directory renames are denied by default and can only be allowed since ABI v2.
+    let target_access = writable_access | if abi >= 2 { ACCESS_FS_REFER } else { 0 };
 
     unsafe {
         let ruleset_fd = if isolate_net {
             let attr = LandlockRulesetAttrV4 {
-                handled_access_fs: HANDLED_ALL,
+                handled_access_fs: target_access,
                 handled_access_net: ACCESS_NET_CONNECT_TCP,
             };
             libc::syscall(
@@ -1424,7 +1435,7 @@ fn apply_linux_landlock_write_fence(
             ) as i32
         } else {
             let attr = LandlockRulesetAttrV1 {
-                handled_access_fs: HANDLED_ALL,
+                handled_access_fs: target_access,
             };
             libc::syscall(
                 libc::SYS_landlock_create_ruleset,
@@ -1511,8 +1522,9 @@ fn apply_linux_landlock_write_fence(
         }
 
         for dir in writable_dirs {
-            add_dir_rule(dir, HANDLED_ALL);
+            add_dir_rule(dir, writable_access);
         }
+        add_dir_rule(target_dir, target_access);
 
         let _ = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
         let restrict_rc = libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32);
@@ -1574,11 +1586,15 @@ pub(crate) fn build_sandboxed_argv_command(
     }
 
     #[cfg(target_os = "linux")]
-    if spec.enable_linux_landlock {
+    if spec.linux_landlock_abi >= 1 {
         let writable = spec.linux_writable_dirs.clone();
+        let target = spec.linux_target_dir.clone();
+        let abi = spec.linux_landlock_abi;
         let isolate_net = spec.linux_isolate_net;
         unsafe {
-            cmd.pre_exec(move || apply_linux_landlock_write_fence(&writable, isolate_net));
+            cmd.pre_exec(move || {
+                apply_linux_landlock_write_fence(&writable, &target, abi, isolate_net)
+            });
         }
     }
 
