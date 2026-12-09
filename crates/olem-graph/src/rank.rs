@@ -101,15 +101,11 @@ pub fn match_line_rank(text: &str) -> u8 {
     1
 }
 
-/// Keeps at most `cap` matches preferring definitions over code over imports over comments,
-/// spreading evenly across files; returns kept matches in original order plus per-path omitted counts.
-pub fn select_ranked_matches(
-    pool: Vec<SearchMatch>,
-    cap: usize,
-) -> (Vec<SearchMatch>, Vec<(String, usize)>) {
-    if pool.len() <= cap {
-        return (pool, Vec::new());
-    }
+pub fn ranked_match_indices(pool: &[SearchMatch]) -> Vec<usize> {
+    ranked_match_prefix(pool, pool.len())
+}
+
+fn ranked_match_prefix(pool: &[SearchMatch], limit: usize) -> Vec<usize> {
     let mut file_order: Vec<&str> = Vec::new();
     let mut by_file: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, m) in pool.iter().enumerate() {
@@ -122,31 +118,45 @@ pub fn select_ranked_matches(
             .push(i);
     }
     let ranks: Vec<u8> = pool.iter().map(|m| match_line_rank(&m.text)).collect();
-    let mut keep = vec![false; pool.len()];
-    let mut chosen = 0usize;
+    let mut order = Vec::with_capacity(limit.min(pool.len()));
     'tiers: for tier in 0..=3u8 {
         let mut cursors = vec![0usize; file_order.len()];
         loop {
             let mut progressed = false;
             for (fi, path) in file_order.iter().enumerate() {
+                if order.len() >= limit {
+                    break 'tiers;
+                }
                 let idxs = &by_file[path];
                 while cursors[fi] < idxs.len() && ranks[idxs[cursors[fi]]] != tier {
                     cursors[fi] += 1;
                 }
                 if cursors[fi] < idxs.len() {
-                    keep[idxs[cursors[fi]]] = true;
+                    order.push(idxs[cursors[fi]]);
                     cursors[fi] += 1;
-                    chosen += 1;
                     progressed = true;
-                    if chosen >= cap {
-                        break 'tiers;
-                    }
                 }
             }
             if !progressed {
                 break;
             }
         }
+    }
+    order
+}
+
+/// Keeps at most `cap` matches preferring definitions over code over imports over comments,
+/// spreading evenly across files; returns kept matches in original order plus per-path omitted counts.
+pub fn select_ranked_matches(
+    pool: Vec<SearchMatch>,
+    cap: usize,
+) -> (Vec<SearchMatch>, Vec<(String, usize)>) {
+    if pool.len() <= cap {
+        return (pool, Vec::new());
+    }
+    let mut keep = vec![false; pool.len()];
+    for index in ranked_match_prefix(&pool, cap) {
+        keep[index] = true;
     }
     let mut omitted: HashMap<&str, usize> = HashMap::new();
     let mut omitted_order: Vec<&str> = Vec::new();
@@ -230,6 +240,28 @@ mod tests {
                 .all(|w| (&w[0].path, w[0].line) <= (&w[1].path, w[1].line))
         );
         assert_eq!(not_shown, vec![("a.rs".to_string(), 22)]);
+    }
+
+    #[test]
+    fn ranked_indices_are_a_permutation_whose_prefix_is_the_selection() {
+        let mut pool: Vec<SearchMatch> = (1..=6).map(|i| sm("a.rs", i, "// quota note")).collect();
+        pool.push(sm("b.rs", 1, "use crate::quota;"));
+        pool.push(sm("b.rs", 2, "pub const QUOTA_B: u32 = 2;"));
+        pool.push(sm("c.rs", 1, "let x = quota();"));
+        pool.push(sm("c.rs", 2, "pub fn quota() {}"));
+        let order = ranked_match_indices(&pool);
+        assert_eq!(order, vec![7, 9, 8, 6, 0, 1, 2, 3, 4, 5]);
+        for cap in 1..pool.len() {
+            let (kept, _) = select_ranked_matches(pool.clone(), cap);
+            let mut want: Vec<usize> = order[..cap].to_vec();
+            want.sort_unstable();
+            let got: Vec<(&str, usize)> = kept.iter().map(|m| (m.path.as_str(), m.line)).collect();
+            let want: Vec<(&str, usize)> = want
+                .iter()
+                .map(|&i| (pool[i].path.as_str(), pool[i].line))
+                .collect();
+            assert_eq!(got, want, "cap {cap}");
+        }
     }
 
     #[test]

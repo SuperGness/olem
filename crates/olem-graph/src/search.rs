@@ -1155,9 +1155,9 @@ pub fn execute_explore(root: &Path, request: &ExploreRequest) -> Result<ExploreR
                     return None;
                 }
                 let bytes = std::fs::read(&full).ok()?;
-                let decoded = DecodedFile::from_bytes(&bytes);
+                let decoded_text = DecodedFile::decode_text(&bytes);
                 let grammar = GrammarId::from_path(&full);
-                Some(extract_outline(rel, grammar, &decoded.text))
+                Some(extract_outline(rel, grammar, &decoded_text))
             })
             .collect();
         resp.results.push(ExploreResultItem::Outlines { outlines });
@@ -3095,6 +3095,18 @@ fn extract_compiled_query_trigrams(q: &CompiledQuery) -> Vec<u32> {
     out
 }
 
+fn should_retain_chunk_text(
+    hits_for_file: &[PerQueryFileHits],
+    queries: &[CompiledQuery],
+    query_enabled: impl Fn(usize) -> bool,
+) -> bool {
+    hits_for_file.iter().enumerate().any(|(qi, h)| {
+        h.first_span.is_some()
+            && query_enabled(qi)
+            && queries[qi].output_mode == SearchOutputMode::Content
+    })
+}
+
 fn execute_query_group_single_pass(
     canon_root: &Path,
     files: &Arc<Vec<WalkedFileEntry>>,
@@ -3190,64 +3202,56 @@ fn execute_query_group_single_pass(
         .map(|chunk| (chunk, std::sync::OnceLock::new()))
         .collect();
 
-    let scan_one =
-        |(file_idx, q_mask): (usize, u64)| -> (usize, Option<Arc<str>>, Vec<PerQueryFileHits>) {
-            let f_entry = &files[file_idx];
-            let mut hits_for_file = vec![PerQueryFileHits::default(); q_len];
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return (file_idx, None, hits_for_file);
-            }
-            let Some((text_arc, line_ends, literal_memo)) =
-                load_cached_search_entry(&f_entry.abs_path)
-            else {
-                return (file_idx, None, hits_for_file);
-            };
-            let search_str: &str = text_arc.as_ref();
-            let query_enabled = |qi: usize| -> bool { qi >= 64 || (q_mask & (1u64 << qi)) != 0 };
+    let scan_one = |(file_idx, q_mask): (usize, u64),
+                    active: &[bool]|
+     -> (usize, Option<Arc<str>>, Vec<PerQueryFileHits>) {
+        let f_entry = &files[file_idx];
+        let mut hits_for_file = vec![PerQueryFileHits::default(); q_len];
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return (file_idx, None, hits_for_file);
+        }
+        let Some((text_arc, line_ends, literal_memo)) = load_cached_search_entry(&f_entry.abs_path)
+        else {
+            return (file_idx, None, hits_for_file);
+        };
+        let search_str: &str = text_arc.as_ref();
+        let query_enabled =
+            |qi: usize| -> bool { active[qi] && (qi >= 64 || (q_mask & (1u64 << qi)) != 0) };
 
-            // 1. Plain-literal batch: ONE `memo.read()` per file -> serve hits immediately;
-            //    merge any >=2 misses into ONE L1-resident single-pass scan; ONE `memo.try_write()`!
-            if !plain_chunks.is_empty() {
-                let mut newly_computed: Vec<usize> = Vec::new();
-                for (chunk, lazy_scanner) in &plain_chunks {
-                    let mut missed_mask = 0u32;
-                    let mut missed_count = 0usize;
-                    let mut single_missed_qi = 0usize;
+        // 1. Plain-literal batch: ONE `memo.read()` per file -> serve hits immediately;
+        //    merge any >=2 misses into ONE L1-resident single-pass scan; ONE `memo.try_write()`!
+        if !plain_chunks.is_empty() {
+            let mut newly_computed: Vec<usize> = Vec::new();
+            for (chunk, lazy_scanner) in &plain_chunks {
+                let mut missed_mask = 0u32;
+                let mut missed_count = 0usize;
+                let mut single_missed_qi = 0usize;
 
-                    if let Some(ref memo) = literal_memo {
-                        if let Ok(guard) = memo.read() {
-                            for (bit, &qi) in chunk.iter().enumerate() {
-                                if !query_enabled(qi) {
-                                    continue;
-                                }
-                                let q = &queries[qi];
-                                let cap = q.max_results;
-                                let mut hit = false;
-                                if let Some(&summary) = guard.get(q.pattern_raw.as_str())
-                                    && (q.output_mode != SearchOutputMode::Content
-                                        || cap <= 1
-                                        || summary.count <= 1)
-                                {
-                                    let slot = &mut hits_for_file[qi];
-                                    slot.count = summary.count;
-                                    if q.output_mode == SearchOutputMode::Content && cap >= 1 {
-                                        slot.first_span = summary.first_span;
-                                    }
-                                    hit = true;
-                                }
-                                if !hit {
-                                    missed_mask |= 1u32 << bit;
-                                    missed_count += 1;
-                                    single_missed_qi = qi;
-                                }
+                if let Some(ref memo) = literal_memo {
+                    if let Ok(guard) = memo.read() {
+                        for (bit, &qi) in chunk.iter().enumerate() {
+                            if !query_enabled(qi) {
+                                continue;
                             }
-                        } else {
-                            for (bit, &qi) in chunk.iter().enumerate() {
-                                if query_enabled(qi) {
-                                    missed_mask |= 1u32 << bit;
-                                    missed_count += 1;
-                                    single_missed_qi = qi;
+                            let q = &queries[qi];
+                            let cap = q.max_results;
+                            let mut hit = false;
+                            if let Some(&summary) = guard.get(q.pattern_raw.as_str())
+                                && (q.output_mode != SearchOutputMode::Content
+                                    || cap <= 1
+                                    || summary.count <= 1)
+                            {
+                                let slot = &mut hits_for_file[qi];
+                                slot.count = summary.count;
+                                if q.output_mode == SearchOutputMode::Content && cap >= 1 {
+                                    slot.first_span = summary.first_span;
                                 }
+                                hit = true;
+                            }
+                            if !hit {
+                                missed_mask |= 1u32 << bit;
+                                missed_count += 1;
+                                single_missed_qi = qi;
                             }
                         }
                     } else {
@@ -3259,145 +3263,153 @@ fn execute_query_group_single_pass(
                             }
                         }
                     }
-
-                    if missed_count == 1 {
-                        let q = &queries[single_missed_qi];
-                        run_single_plain_literal_with_lines(
-                            &q.pattern_raw,
-                            search_str,
-                            &line_ends,
-                            q.output_mode,
-                            q.max_results,
-                            &mut hits_for_file[single_missed_qi],
-                        );
-                        newly_computed.push(single_missed_qi);
-                    } else if missed_count >= 2 {
-                        let scanner =
-                            lazy_scanner.get_or_init(|| MultiLiteralScanner::new(queries, chunk));
-                        scanner.scan_lines(search_str, &line_ends, missed_mask, &mut hits_for_file);
-                        let mut m = missed_mask;
-                        while m != 0 {
-                            let bit = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            newly_computed.push(chunk[bit]);
+                } else {
+                    for (bit, &qi) in chunk.iter().enumerate() {
+                        if query_enabled(qi) {
+                            missed_mask |= 1u32 << bit;
+                            missed_count += 1;
+                            single_missed_qi = qi;
                         }
                     }
                 }
 
-                if !newly_computed.is_empty()
-                    && let Some(ref memo) = literal_memo
-                    && let Ok(mut guard) = memo.try_write()
-                {
-                    if guard.len() + newly_computed.len() > LITERAL_MEMO_MAX_PER_FILE {
-                        guard.clear();
-                    }
-                    for qi in newly_computed {
-                        let slot = &hits_for_file[qi];
-                        guard.insert(
-                            queries[qi].pattern_raw.as_str().into(),
-                            LiteralFileSummary {
-                                count: slot.count,
-                                first_span: slot.first_span,
-                            },
-                        );
+                if missed_count == 1 {
+                    let q = &queries[single_missed_qi];
+                    run_single_plain_literal_with_lines(
+                        &q.pattern_raw,
+                        search_str,
+                        &line_ends,
+                        q.output_mode,
+                        q.max_results,
+                        &mut hits_for_file[single_missed_qi],
+                    );
+                    newly_computed.push(single_missed_qi);
+                } else if missed_count >= 2 {
+                    let scanner =
+                        lazy_scanner.get_or_init(|| MultiLiteralScanner::new(queries, chunk));
+                    scanner.scan_lines(search_str, &line_ends, missed_mask, &mut hits_for_file);
+                    let mut m = missed_mask;
+                    while m != 0 {
+                        let bit = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        newly_computed.push(chunk[bit]);
                     }
                 }
             }
 
-            let search_bytes = search_str.as_bytes();
-            let file_slot = grammar_slot(f_entry.grammar);
-            let ast_grep_doc = if has_any_ast {
-                let needs_ast_for_this_file = file_slot.is_some_and(|slot| {
-                    queries.iter().enumerate().any(|(qi, q)| {
-                        query_enabled(qi)
-                            && match &q.matcher {
-                                CompiledMatcher::Ast {
-                                    target_grammar,
-                                    patterns_by_slot,
-                                    required_literals,
-                                } => {
-                                    target_grammar.is_none_or(|tg| tg == f_entry.grammar)
-                                        && patterns_by_slot[slot].is_some()
-                                        && required_literals
-                                            .iter()
-                                            .all(|lit| search_str.contains(lit.as_str()))
-                                }
-                                _ => false,
-                            }
-                    })
-                });
-                if needs_ast_for_this_file {
-                    AstLang::from_grammar(f_entry.grammar).map(|al| al.ast_grep(search_str))
-                } else {
-                    None
+            if !newly_computed.is_empty()
+                && let Some(ref memo) = literal_memo
+                && let Ok(mut guard) = memo.try_write()
+            {
+                if guard.len() + newly_computed.len() > LITERAL_MEMO_MAX_PER_FILE {
+                    guard.clear();
                 }
+                for qi in newly_computed {
+                    let slot = &hits_for_file[qi];
+                    guard.insert(
+                        queries[qi].pattern_raw.as_str().into(),
+                        LiteralFileSummary {
+                            count: slot.count,
+                            first_span: slot.first_span,
+                        },
+                    );
+                }
+            }
+        }
+
+        let search_bytes = search_str.as_bytes();
+        let file_slot = grammar_slot(f_entry.grammar);
+        let ast_grep_doc = if has_any_ast {
+            let needs_ast_for_this_file = file_slot.is_some_and(|slot| {
+                queries.iter().enumerate().any(|(qi, q)| {
+                    query_enabled(qi)
+                        && match &q.matcher {
+                            CompiledMatcher::Ast {
+                                target_grammar,
+                                patterns_by_slot,
+                                required_literals,
+                            } => {
+                                target_grammar.is_none_or(|tg| tg == f_entry.grammar)
+                                    && patterns_by_slot[slot].is_some()
+                                    && required_literals
+                                        .iter()
+                                        .all(|lit| search_str.contains(lit.as_str()))
+                            }
+                            _ => false,
+                        }
+                })
+            });
+            if needs_ast_for_this_file {
+                AstLang::from_grammar(f_entry.grammar).map(|al| al.ast_grep(search_str))
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
 
-            // Fast whole-file prefilter over `set_qis` queries:
-            // - 0 active -> skip file completely (zero `RegexSet` compilation on rare queries!)
-            // - 1 active -> run single SIMD `Searcher`
-            // - >=2 active -> lazily build & run ONE shared single-pass `RegexSet::read_matches_at`!
-            if has_set_candidates {
-                let mut active_set_qis: Vec<usize> = Vec::new();
-                for &qi in &set_qis {
-                    if !query_enabled(qi) {
-                        continue;
-                    }
-                    if let CompiledMatcher::Text { ref matcher, .. } = queries[qi].matcher
-                        && matcher.is_match(search_bytes).unwrap_or(false)
-                    {
-                        active_set_qis.push(qi);
-                    }
+        // Fast whole-file prefilter over `set_qis` queries:
+        // - 0 active -> skip file completely (zero `RegexSet` compilation on rare queries!)
+        // - 1 active -> run single SIMD `Searcher`
+        // - >=2 active -> lazily build & run ONE shared single-pass `RegexSet::read_matches_at`!
+        if has_set_candidates {
+            let mut active_set_qis: Vec<usize> = Vec::new();
+            for &qi in &set_qis {
+                if !query_enabled(qi) {
+                    continue;
                 }
-                if active_set_qis.len() == 1 {
-                    let qi = active_set_qis[0];
-                    let q = &queries[qi];
-                    if let CompiledMatcher::Text {
-                        ref matcher,
+                if let CompiledMatcher::Text { ref matcher, .. } = queries[qi].matcher
+                    && matcher.is_match(search_bytes).unwrap_or(false)
+                {
+                    active_set_qis.push(qi);
+                }
+            }
+            if active_set_qis.len() == 1 {
+                let qi = active_set_qis[0];
+                let q = &queries[qi];
+                if let CompiledMatcher::Text {
+                    ref matcher,
+                    safe_whole_file_prefilter,
+                    ..
+                } = q.matcher
+                {
+                    run_single_text_query_on_slice(
+                        matcher,
                         safe_whole_file_prefilter,
-                        ..
-                    } = q.matcher
-                    {
-                        run_single_text_query_on_slice(
-                            matcher,
-                            safe_whole_file_prefilter,
-                            search_str,
-                            &f_entry.rel_path,
-                            q.output_mode,
-                            q.max_results,
-                            &mut hits_for_file[qi],
-                        );
-                    }
-                } else if active_set_qis.len() >= 2 {
-                    let rset_opt =
-                        lazy_regex_set.get_or_init(|| compile_cached_regex_set(&set_patterns));
-                    if let Some(rset) = rset_opt.as_ref() {
-                        let mut match_buf = vec![false; set_qis.len()];
-                        for (line_idx, raw_line) in search_str.lines().enumerate() {
-                            match_buf.fill(false);
-                            let line_bytes = raw_line.as_bytes();
-                            if !rset.read_matches_at(&mut match_buf, line_bytes, 0) {
+                        search_str,
+                        &f_entry.rel_path,
+                        q.output_mode,
+                        q.max_results,
+                        &mut hits_for_file[qi],
+                    );
+                }
+            } else if active_set_qis.len() >= 2 {
+                let rset_opt =
+                    lazy_regex_set.get_or_init(|| compile_cached_regex_set(&set_patterns));
+                if let Some(rset) = rset_opt.as_ref() {
+                    let mut match_buf = vec![false; set_qis.len()];
+                    for (line_idx, raw_line) in search_str.lines().enumerate() {
+                        match_buf.fill(false);
+                        let line_bytes = raw_line.as_bytes();
+                        if !rset.read_matches_at(&mut match_buf, line_bytes, 0) {
+                            continue;
+                        }
+                        for (s_idx, &matched) in match_buf.iter().enumerate() {
+                            if !matched {
                                 continue;
                             }
-                            for (s_idx, &matched) in match_buf.iter().enumerate() {
-                                if !matched {
-                                    continue;
-                                }
-                                let qi = set_qis[s_idx];
-                                if !query_enabled(qi) {
-                                    continue;
-                                }
-                                let q = &queries[qi];
-                                let slot_out = &mut hits_for_file[qi];
-                                slot_out.count += 1;
-                                if q.output_mode == SearchOutputMode::Content
-                                    && slot_out.matches.len() < q.max_results
-                                {
-                                    let col = if let CompiledMatcher::Text { ref matcher, .. } =
-                                        q.matcher
-                                    {
+                            let qi = set_qis[s_idx];
+                            if !query_enabled(qi) {
+                                continue;
+                            }
+                            let q = &queries[qi];
+                            let slot_out = &mut hits_for_file[qi];
+                            slot_out.count += 1;
+                            if q.output_mode == SearchOutputMode::Content
+                                && slot_out.matches.len() < q.max_results
+                            {
+                                let col =
+                                    if let CompiledMatcher::Text { ref matcher, .. } = q.matcher {
                                         matcher
                                             .find(line_bytes)
                                             .ok()
@@ -3412,120 +3424,121 @@ fn execute_query_group_single_pass(
                                     } else {
                                         1
                                     };
-                                    slot_out.matches.push(SearchMatch {
-                                        scope: None,
-                                        path: f_entry.rel_path.clone(),
-                                        line: line_idx + 1,
-                                        column: col,
-                                        text: raw_line.to_string(),
-                                    });
-                                }
-                            }
-                        }
-                    } else {
-                        // RegexSet exceeded default regex size limit -> seamless per-query fallback
-                        for qi in active_set_qis {
-                            let q = &queries[qi];
-                            if let CompiledMatcher::Text {
-                                ref matcher,
-                                safe_whole_file_prefilter,
-                                ..
-                            } = q.matcher
-                            {
-                                run_single_text_query_on_slice(
-                                    matcher,
-                                    safe_whole_file_prefilter,
-                                    search_str,
-                                    &f_entry.rel_path,
-                                    q.output_mode,
-                                    q.max_results,
-                                    &mut hits_for_file[qi],
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-
-            for (qi, q) in queries.iter().enumerate() {
-                if in_regex_set[qi] || !query_enabled(qi) {
-                    continue;
-                }
-                let slot_out = &mut hits_for_file[qi];
-                let cap = q.max_results;
-                match &q.matcher {
-                    CompiledMatcher::PlainLiteral => {}
-                    CompiledMatcher::Text {
-                        matcher,
-                        safe_whole_file_prefilter,
-                        ..
-                    } => {
-                        if *safe_whole_file_prefilter
-                            && !matcher.is_match(search_bytes).unwrap_or(false)
-                        {
-                            continue;
-                        }
-                        run_single_text_query_on_slice(
-                            matcher,
-                            *safe_whole_file_prefilter,
-                            search_str,
-                            &f_entry.rel_path,
-                            q.output_mode,
-                            cap,
-                            slot_out,
-                        );
-                    }
-                    CompiledMatcher::Ast {
-                        target_grammar,
-                        patterns_by_slot,
-                        required_literals,
-                    } => {
-                        if let Some(req_g) = target_grammar
-                            && *req_g != f_entry.grammar
-                        {
-                            continue;
-                        }
-                        if !required_literals
-                            .iter()
-                            .all(|lit| search_str.contains(lit.as_str()))
-                        {
-                            continue;
-                        }
-                        let Some(slot) = file_slot else {
-                            continue;
-                        };
-                        let Some(ref pattern) = patterns_by_slot[slot] else {
-                            continue;
-                        };
-                        let Some(ref grep) = ast_grep_doc else {
-                            continue;
-                        };
-                        for m in grep.root().find_all(pattern) {
-                            slot_out.count += 1;
-                            if slot_out.matches.len() < cap {
-                                let pos = m.start_pos();
-                                let snippet =
-                                    m.text().lines().next().unwrap_or("").trim().to_string();
                                 slot_out.matches.push(SearchMatch {
                                     scope: None,
                                     path: f_entry.rel_path.clone(),
-                                    line: pos.line() + 1,
-                                    column: pos.column(m.get_node()) + 1,
-                                    text: snippet,
+                                    line: line_idx + 1,
+                                    column: col,
+                                    text: raw_line.to_string(),
                                 });
                             }
                         }
                     }
+                } else {
+                    // RegexSet exceeded default regex size limit -> seamless per-query fallback
+                    for qi in active_set_qis {
+                        let q = &queries[qi];
+                        if let CompiledMatcher::Text {
+                            ref matcher,
+                            safe_whole_file_prefilter,
+                            ..
+                        } = q.matcher
+                        {
+                            run_single_text_query_on_slice(
+                                matcher,
+                                safe_whole_file_prefilter,
+                                search_str,
+                                &f_entry.rel_path,
+                                q.output_mode,
+                                q.max_results,
+                                &mut hits_for_file[qi],
+                            );
+                        }
+                    }
                 }
             }
+        }
 
-            let retain_text = if hits_for_file.iter().any(|h| h.first_span.is_some()) {
-                Some(text_arc)
-            } else {
-                None
-            };
-            (file_idx, retain_text, hits_for_file)
+        for (qi, q) in queries.iter().enumerate() {
+            if in_regex_set[qi] || !query_enabled(qi) {
+                continue;
+            }
+            let slot_out = &mut hits_for_file[qi];
+            let cap = q.max_results;
+            match &q.matcher {
+                CompiledMatcher::PlainLiteral => {}
+                CompiledMatcher::Text {
+                    matcher,
+                    safe_whole_file_prefilter,
+                    ..
+                } => {
+                    if *safe_whole_file_prefilter
+                        && !matcher.is_match(search_bytes).unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    run_single_text_query_on_slice(
+                        matcher,
+                        *safe_whole_file_prefilter,
+                        search_str,
+                        &f_entry.rel_path,
+                        q.output_mode,
+                        cap,
+                        slot_out,
+                    );
+                }
+                CompiledMatcher::Ast {
+                    target_grammar,
+                    patterns_by_slot,
+                    required_literals,
+                } => {
+                    if let Some(req_g) = target_grammar
+                        && *req_g != f_entry.grammar
+                    {
+                        continue;
+                    }
+                    if !required_literals
+                        .iter()
+                        .all(|lit| search_str.contains(lit.as_str()))
+                    {
+                        continue;
+                    }
+                    let Some(slot) = file_slot else {
+                        continue;
+                    };
+                    let Some(ref pattern) = patterns_by_slot[slot] else {
+                        continue;
+                    };
+                    let Some(ref grep) = ast_grep_doc else {
+                        continue;
+                    };
+                    for m in grep.root().find_all(pattern) {
+                        slot_out.count += 1;
+                        if q.output_mode == SearchOutputMode::Content
+                            && slot_out.matches.len() < cap
+                        {
+                            let pos = m.start_pos();
+                            let snippet = m.text().lines().next().unwrap_or("").trim().to_string();
+                            slot_out.matches.push(SearchMatch {
+                                scope: None,
+                                path: f_entry.rel_path.clone(),
+                                line: pos.line() + 1,
+                                column: pos.column(m.get_node()) + 1,
+                                text: snippet,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let retain_text = if should_retain_chunk_text(&hits_for_file, queries, query_enabled) {
+            Some(text_arc)
+        } else {
+            None
         };
+        (file_idx, retain_text, hits_for_file)
+    };
 
     let mut total_matches_by_q = vec![0usize; q_len];
     let mut count_truncated_by_q = vec![false; q_len];
@@ -3622,76 +3635,59 @@ fn execute_query_group_single_pass(
 
     const EARLY_STOP_CHUNK_FILES: usize = 256;
     let total_scan_len = trigram_candidates.as_ref().map_or(files.len(), |c| c.len());
-    let any_exact_count_mode = queries
-        .iter()
-        .any(|q| q.output_mode == SearchOutputMode::Count);
-
-    if total_scan_len <= 512 || any_exact_count_mode {
-        let per_file_results: Vec<(usize, Option<Arc<str>>, Vec<PerQueryFileHits>)> =
-            if let Some(ref cands) = trigram_candidates {
-                cands.par_iter().copied().map(scan_one).collect()
-            } else {
-                (0..files.len())
-                    .into_par_iter()
-                    .map(|fi| scan_one((fi, u64::MAX)))
-                    .collect()
-            };
+    let mut active = vec![true; q_len];
+    let mut cursor = 0usize;
+    while cursor < total_scan_len && active.iter().any(|&enabled| enabled) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            anyhow::bail!("explore scan cancelled");
+        }
+        let end = (cursor + EARLY_STOP_CHUNK_FILES).min(total_scan_len);
+        let mask_now = active
+            .iter()
+            .take(64)
+            .enumerate()
+            .fold(0u64, |mask, (qi, &enabled)| {
+                mask | if enabled { 1u64 << qi } else { 0 }
+            });
+        let high_queries_active = active.iter().skip(64).any(|&enabled| enabled);
+        let chunk_res: Vec<ScannedFileBatchItem> = if let Some(ref cands) = trigram_candidates {
+            cands[cursor..end]
+                .par_iter()
+                .filter_map(|&(fi, cmask)| {
+                    let m = cmask & mask_now;
+                    (m != 0 || high_queries_active).then(|| scan_one((fi, m), &active))
+                })
+                .collect()
+        } else {
+            (cursor..end)
+                .into_par_iter()
+                .map(|fi| scan_one((fi, mask_now), &active))
+                .collect()
+        };
         merge_batch_results(
-            &per_file_results,
+            &chunk_res,
             &mut total_matches_by_q,
             &mut collected_by_q,
             &mut matched_files_by_q,
         );
-    } else {
-        let mut active_q_mask: u64 = if q_len >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << q_len) - 1
-        };
-        let mut cursor = 0usize;
-        while cursor < total_scan_len && active_q_mask != 0 {
-            let end = (cursor + EARLY_STOP_CHUNK_FILES).min(total_scan_len);
-            let mask_now = active_q_mask;
-            let chunk_res: Vec<(usize, Option<Arc<str>>, Vec<PerQueryFileHits>)> =
-                if let Some(ref cands) = trigram_candidates {
-                    cands[cursor..end]
-                        .par_iter()
-                        .filter_map(|&(fi, cmask)| {
-                            let m = cmask & mask_now;
-                            (m != 0).then(|| scan_one((fi, m)))
-                        })
-                        .collect()
-                } else {
-                    (cursor..end)
-                        .into_par_iter()
-                        .map(|fi| scan_one((fi, mask_now)))
-                        .collect()
-                };
-            merge_batch_results(
-                &chunk_res,
-                &mut total_matches_by_q,
-                &mut collected_by_q,
-                &mut matched_files_by_q,
-            );
-            cursor = end;
-            let has_more_files = cursor < total_scan_len;
-            for (qi, q) in queries.iter().enumerate() {
-                if qi >= 64 || (active_q_mask & (1u64 << qi)) == 0 {
-                    continue;
-                }
-                let satisfied = match q.output_mode {
-                    SearchOutputMode::Content => collected_by_q[qi].len() >= q.max_results,
-                    SearchOutputMode::FilesWithMatches => {
-                        matched_files_by_q[qi].len() >= q.max_results
-                    }
-                    SearchOutputMode::Count => false,
-                };
-                if satisfied {
-                    active_q_mask &= !(1u64 << qi);
-                    if has_more_files {
-                        count_truncated_by_q[qi] = true;
-                    }
-                }
+        drop(chunk_res);
+        cursor = end;
+        if total_scan_len <= 512 {
+            continue;
+        }
+        let has_more_files = cursor < total_scan_len;
+        for (qi, q) in queries.iter().enumerate() {
+            if !active[qi] {
+                continue;
+            }
+            let satisfied = match q.output_mode {
+                SearchOutputMode::Content => collected_by_q[qi].len() >= q.max_results,
+                SearchOutputMode::FilesWithMatches => matched_files_by_q[qi].len() >= q.max_results,
+                SearchOutputMode::Count => false,
+            };
+            if satisfied {
+                active[qi] = false;
+                count_truncated_by_q[qi] = has_more_files;
             }
         }
     }
@@ -4136,6 +4132,146 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn mixed_count_batches_release_satisfied_queries_and_preserve_order() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("archive")).unwrap();
+        for i in 0..700 {
+            let sub = if i < 600 { "src" } else { "archive" };
+            fs::write(root.join(format!("{sub}/f{i:04}.rs")), "x\nx\n").unwrap();
+        }
+        fs::write(root.join(".env"), "x\nx\n").unwrap();
+        let content = ExploreQuery::Lexical {
+            pattern: "x".into(),
+            path: None,
+            glob: None,
+            case_sensitive: Some(true),
+            word: None,
+            output_mode: Some(SearchOutputMode::Content),
+            max_results: Some(3),
+        };
+        let files = ExploreQuery::Regex {
+            pattern: "x+".into(),
+            path: None,
+            glob: None,
+            case_sensitive: Some(true),
+            word: None,
+            output_mode: Some(SearchOutputMode::FilesWithMatches),
+            max_results: Some(3),
+        };
+        let count = ExploreQuery::Regex {
+            pattern: "[x]".into(),
+            path: None,
+            glob: None,
+            case_sensitive: Some(true),
+            word: None,
+            output_mode: Some(SearchOutputMode::Count),
+            max_results: Some(1),
+        };
+        let queries = vec![(0, content.clone()), (1, files.clone()), (2, count.clone())];
+        let mixed = execute_explore_indexed(root, &queries).unwrap();
+        for (qi, query) in [content.clone(), files].into_iter().enumerate() {
+            let alone = execute_explore_indexed(root, &[(qi, query)]).unwrap();
+            assert_eq!(
+                serde_json::to_value(&mixed.results[qi]).unwrap(),
+                serde_json::to_value(&alone.results[0]).unwrap()
+            );
+            let ExploreResultItem::Matches {
+                count_truncated,
+                total_matches,
+                matches,
+                files,
+                ..
+            } = &mixed.results[qi]
+            else {
+                panic!("expected matches");
+            };
+            assert!(*count_truncated);
+            assert_eq!(*total_matches, 512);
+            assert!(matches.iter().all(|m| m.path.starts_with("src/")));
+            assert!(files.iter().all(|p| p.starts_with("src/")));
+        }
+        let ExploreResultItem::Matches {
+            count_truncated,
+            total_matches,
+            matches,
+            files,
+            ..
+        } = &mixed.results[2]
+        else {
+            panic!("expected count");
+        };
+        assert!(!count_truncated);
+        assert_eq!(*total_matches, 1400);
+        assert!(matches.is_empty() && files.is_empty());
+
+        let mut wide: Vec<_> = (0..65).map(|qi| (qi, content.clone())).collect();
+        wide.push((65, count));
+        let response = execute_explore_indexed(root, &wide).unwrap();
+        let ExploreResultItem::Matches {
+            total_matches,
+            count_truncated,
+            ..
+        } = &response.results[65]
+        else {
+            panic!("expected count beyond bitmask");
+        };
+        assert_eq!(*total_matches, 1400);
+        assert!(!count_truncated);
+        let cancel = AtomicBool::new(true);
+        assert!(
+            execute_explore_indexed_cancellable(root, &queries, Some(&cancel))
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+    }
+
+    #[test]
+    fn small_mixed_count_batches_keep_exact_totals_and_last_chunk() {
+        let dir = tempdir().unwrap();
+        for i in 0..257 {
+            fs::write(dir.path().join(format!("f{i:04}.rs")), "x\n").unwrap();
+        }
+        let queries: Vec<_> = [
+            SearchOutputMode::Content,
+            SearchOutputMode::FilesWithMatches,
+            SearchOutputMode::Count,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, mode)| {
+            (
+                i,
+                ExploreQuery::Lexical {
+                    pattern: "x".into(),
+                    path: None,
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: None,
+                    output_mode: Some(mode),
+                    max_results: Some(1),
+                },
+            )
+        })
+        .collect();
+        let response = execute_explore_indexed(dir.path(), &queries).unwrap();
+        for result in response.results {
+            let ExploreResultItem::Matches {
+                total_matches,
+                count_truncated,
+                ..
+            } = result
+            else {
+                panic!("expected matches")
+            };
+            assert_eq!(total_matches, 257);
+            assert!(!count_truncated);
+        }
+    }
 
     #[test]
     fn explores_multilang_lexical_regex_ast_outlines_and_ignores() {
@@ -5140,5 +5276,64 @@ export function renderBadge(p: Props) {
             folded.contains("52 files changed, 103 insertions(+)"),
             "{folded}"
         );
+    }
+
+    #[test]
+    fn retain_chunk_text_only_when_active_content_query_has_span() {
+        let mk_query = |qi: usize, mode: SearchOutputMode| CompiledQuery {
+            query_index: qi,
+            pattern_raw: "needle".to_string(),
+            output_mode: mode,
+            max_results: 50,
+            result_cap: 50,
+            matcher: CompiledMatcher::PlainLiteral,
+        };
+        let span = InlineMatchSpan {
+            line: 1,
+            col: 1,
+            start: 0,
+            end: 6,
+        };
+        let hit_with_span = PerQueryFileHits {
+            count: 1,
+            first_span: Some(span),
+            extra_spans: Vec::new(),
+            matches: Vec::new(),
+        };
+        let empty_hit = PerQueryFileHits::default();
+
+        // Count & FilesWithMatches must NOT retain text_arc even when first_span is populated for memo
+        let non_content = vec![
+            mk_query(0, SearchOutputMode::Count),
+            mk_query(1, SearchOutputMode::FilesWithMatches),
+        ];
+        assert!(!should_retain_chunk_text(
+            &[hit_with_span.clone(), hit_with_span.clone()],
+            &non_content,
+            |_| true,
+        ));
+
+        // Inactive Content query must NOT retain text_arc
+        let mixed = vec![
+            mk_query(0, SearchOutputMode::Count),
+            mk_query(1, SearchOutputMode::Content),
+        ];
+        assert!(!should_retain_chunk_text(
+            &[hit_with_span.clone(), hit_with_span.clone()],
+            &mixed,
+            |qi| qi == 0,
+        ));
+        // Active Content query with no span does NOT retain text_arc
+        assert!(!should_retain_chunk_text(
+            &[hit_with_span.clone(), empty_hit],
+            &mixed,
+            |_| true,
+        ));
+        // Active Content query with first_span DOES retain text_arc
+        assert!(should_retain_chunk_text(
+            &[PerQueryFileHits::default(), hit_with_span],
+            &mixed,
+            |_| true,
+        ));
     }
 }

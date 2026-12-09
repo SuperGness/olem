@@ -17,10 +17,13 @@ use crate::search::{
 pub const TRIGRAM_MIN_FILES: usize = 512;
 const TRIGRAM_MAX_DIRTY_FILES: usize = 512;
 const TRIGRAM_MAX_INTERSECT_TERMS: usize = 6;
-const TRIGRAM_BUILD_FILE_BATCH: usize = 2048;
+const TRIGRAM_BUILD_FILE_BATCH: usize = 64;
 const TRIGRAM_BUILD_SHARDS: usize = 64;
 const TRIGRAM_CACHE_MAX_ROOTS: usize = 4;
 const TRIGRAM_CACHE_MAX_TOTAL_BYTES: usize = 96 * 1024 * 1024;
+// Builder maps cost up to ~9x the finished index, so they get a wider ceiling than the cache budget.
+const TRIGRAM_BUILD_TRANSIENT_FACTOR: usize = 16;
+const FINISHED_DICT_ENTRY_BYTES: usize = std::mem::size_of::<(u32, (u32, u32))>();
 const UNIVERSAL_STOP_OFFSET: u32 = u32::MAX;
 
 #[inline]
@@ -150,8 +153,31 @@ pub fn trigram_index_stats(root: &Path) -> Option<(usize, usize, u64)> {
     })
 }
 
+struct TrigramBuildState {
+    files: std::sync::Weak<Vec<WalkedFileEntry>>,
+    epoch: u64,
+    budget: usize,
+    building: bool,
+    last_access: u64,
+}
+
+fn trigram_build_states() -> &'static parking_lot::Mutex<HashMap<PathBuf, TrigramBuildState>> {
+    static STATES: OnceLock<parking_lot::Mutex<HashMap<PathBuf, TrigramBuildState>>> =
+        OnceLock::new();
+    STATES.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TrigramBuildError {
+    Skipped,
+    OverBudget,
+}
+
 pub fn clear_trigram_caches() {
     trigram_cache().write().clear();
+    trigram_build_states()
+        .lock()
+        .retain(|_, state| state.building);
 }
 
 enum FileExtractOutcome {
@@ -214,11 +240,19 @@ impl RootTrigramIndex {
         canon_root: &Path,
         files: Arc<Vec<WalkedFileEntry>>,
         cancel: Option<&AtomicBool>,
-    ) -> Option<Arc<RootTrigramIndex>> {
+        budget: usize,
+    ) -> Result<Arc<RootTrigramIndex>, TrigramBuildError> {
         let n_files = files.len();
-        if n_files < TRIGRAM_MIN_FILES {
-            return None;
+        if n_files < TRIGRAM_MIN_FILES || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(TrigramBuildError::Skipped);
         }
+        let stamp_bytes = n_files.saturating_mul(std::mem::size_of::<Option<FileStamp>>());
+        let mut build_bytes = stamp_bytes;
+        if build_bytes > budget || n_files > u32::MAX as usize {
+            return Err(TrigramBuildError::OverBudget);
+        }
+        let transient_limit = budget.saturating_mul(TRIGRAM_BUILD_TRANSIENT_FACTOR);
+        let mut dict_entries = 0usize;
         let stop_df = ((n_files / 2) as u32).max(64);
         let mut stamps: Vec<Option<FileStamp>> = Vec::with_capacity(n_files);
         let mut oversize_fids: Vec<u32> = Vec::new();
@@ -227,7 +261,7 @@ impl RootTrigramIndex {
 
         for (batch_idx, chunk) in files.chunks(TRIGRAM_BUILD_FILE_BATCH).enumerate() {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return None;
+                return Err(TrigramBuildError::Skipped);
             }
             let base_fid = (batch_idx * TRIGRAM_BUILD_FILE_BATCH) as u32;
             let extracted: Vec<FileExtractOutcome> = chunk
@@ -235,61 +269,79 @@ impl RootTrigramIndex {
                 .map(|fe| extract_file_trigrams(&fe.abs_path))
                 .collect();
 
-            let mut batch_tris: Vec<&[u32]> = Vec::with_capacity(extracted.len());
-            for (local_i, item) in extracted.iter().enumerate() {
+            let mut extracted_bytes: usize = extracted
+                .iter()
+                .map(|item| match item {
+                    FileExtractOutcome::Indexed { trigrams, .. } => trigrams.capacity() * 4,
+                    _ => 0,
+                })
+                .sum();
+            if build_bytes.saturating_add(extracted_bytes) > transient_limit {
+                return Err(TrigramBuildError::OverBudget);
+            }
+            for (local_i, item) in extracted.into_iter().enumerate() {
                 let fid = base_fid + local_i as u32;
-                match item {
+                let trigrams = match item {
                     FileExtractOutcome::Indexed { stamp, trigrams } => {
-                        stamps.push(*stamp);
-                        batch_tris.push(trigrams.as_slice());
+                        stamps.push(stamp);
+                        trigrams
                     }
                     FileExtractOutcome::Oversize { stamp } => {
-                        stamps.push(*stamp);
+                        stamps.push(stamp);
+                        let old_cap = oversize_fids.capacity();
                         oversize_fids.push(fid);
-                        batch_tris.push(&[]);
+                        build_bytes += (oversize_fids.capacity() - old_cap) * 4;
+                        continue;
                     }
                     FileExtractOutcome::BinaryOrMissing { stamp } => {
-                        stamps.push(*stamp);
-                        batch_tris.push(&[]);
+                        stamps.push(stamp);
+                        continue;
                     }
-                }
-            }
-
-            let batch_tris_ref = &batch_tris;
-            shard_maps
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(shard_id, map)| {
-                    for (local_i, tris) in batch_tris_ref.iter().enumerate() {
-                        let fid = base_fid + local_i as u32;
-                        for &tri in *tris {
-                            if trigram_shard(tri) != shard_id {
-                                continue;
-                            }
-                            let entry = map.entry(tri).or_insert_with(|| PostingBuilder {
-                                last_fid: 0,
-                                df: 0,
-                                dropped: false,
-                                buf: Vec::with_capacity(8),
-                            });
-                            entry.df += 1;
-                            if !entry.dropped {
-                                if entry.df > stop_df {
-                                    entry.dropped = true;
-                                    entry.buf = Vec::new();
-                                } else {
-                                    let delta = if entry.df == 1 {
-                                        fid
-                                    } else {
-                                        fid - entry.last_fid
-                                    };
-                                    push_varint_u32(delta, &mut entry.buf);
-                                    entry.last_fid = fid;
-                                }
-                            }
+                };
+                for (i, &tri) in trigrams.iter().enumerate() {
+                    if i % 4096 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(TrigramBuildError::Skipped);
+                    }
+                    let map = &mut shard_maps[trigram_shard(tri)];
+                    let old_cap = map.capacity();
+                    let entry = map.entry(tri).or_insert_with(|| PostingBuilder {
+                        last_fid: 0,
+                        df: 0,
+                        dropped: false,
+                        buf: Vec::new(),
+                    });
+                    let old_buf_cap = entry.buf.capacity();
+                    if entry.df == 0 {
+                        dict_entries += 1;
+                    }
+                    entry.df += 1;
+                    if !entry.dropped {
+                        if entry.df > stop_df {
+                            entry.dropped = true;
+                            entry.buf = Vec::new();
+                        } else {
+                            let delta = if entry.df == 1 {
+                                fid
+                            } else {
+                                fid - entry.last_fid
+                            };
+                            push_varint_u32(delta, &mut entry.buf);
+                            entry.last_fid = fid;
                         }
                     }
-                });
+                    build_bytes = build_bytes - old_buf_cap + entry.buf.capacity();
+                    build_bytes += (map.capacity() - old_cap)
+                        * (std::mem::size_of::<(u32, PostingBuilder)>() + 1);
+                    // The dictionary only grows, so this floor of the finished size can abort early.
+                    let finished_floor = stamp_bytes + dict_entries * FINISHED_DICT_ENTRY_BYTES;
+                    if finished_floor > budget
+                        || build_bytes.saturating_add(extracted_bytes) > transient_limit
+                    {
+                        return Err(TrigramBuildError::OverBudget);
+                    }
+                }
+                extracted_bytes -= trigrams.capacity() * 4;
+            }
         }
 
         let total_dict_entries: usize = shard_maps.iter().map(HashMap::len).sum();
@@ -298,8 +350,14 @@ impl RootTrigramIndex {
             .flat_map(|m| m.values())
             .map(|b| b.buf.len())
             .sum();
-        if total_arena_bytes > u32::MAX as usize - 1 {
-            return None;
+        let finished_bytes = stamp_bytes
+            .saturating_add(total_arena_bytes)
+            .saturating_add(total_dict_entries.saturating_mul(FINISHED_DICT_ENTRY_BYTES));
+        if total_arena_bytes > u32::MAX as usize - 1
+            || finished_bytes > budget
+            || build_bytes.saturating_add(finished_bytes) > transient_limit
+        {
+            return Err(TrigramBuildError::OverBudget);
         }
 
         let mut dict = HashMap::with_capacity(total_dict_entries);
@@ -319,9 +377,12 @@ impl RootTrigramIndex {
         arena.shrink_to_fit();
 
         let approx_bytes = arena.capacity()
-            + dict.capacity() * std::mem::size_of::<(u32, (u32, u32))>()
+            + dict.capacity() * FINISHED_DICT_ENTRY_BYTES
             + stamps.capacity() * std::mem::size_of::<Option<FileStamp>>()
             + oversize_fids.capacity() * std::mem::size_of::<u32>();
+        if approx_bytes > budget {
+            return Err(TrigramBuildError::OverBudget);
+        }
 
         let generation = TRIGRAM_BUILD_GEN.fetch_add(1, Ordering::Relaxed) + 1;
         let mut dirty_map = HashMap::with_capacity(oversize_fids.len());
@@ -329,7 +390,7 @@ impl RootTrigramIndex {
             dirty_map.insert(ov as usize, DirtyFileSpec::Oversize);
         }
         let init_watch_seq = crate::fswatch::ensure_root_watcher(canon_root, None).unwrap_or(0);
-        Some(Arc::new(RootTrigramIndex {
+        Ok(Arc::new(RootTrigramIndex {
             base_files: Arc::clone(&files),
             oversize_base_fids: oversize_fids,
             dict,
@@ -659,11 +720,39 @@ fn try_reconcile_existing(
     })
 }
 
+struct TrigramBuildPermit<'a>(&'a Path);
+
+impl Drop for TrigramBuildPermit<'_> {
+    fn drop(&mut self) {
+        let mut states = trigram_build_states().lock();
+        if states.get(self.0).is_some_and(|state| state.building) {
+            states.remove(self.0);
+        }
+    }
+}
+
 fn ensure_reconciled_index(
     canon_root: &Path,
     root_files: &Arc<Vec<WalkedFileEntry>>,
     cancel: Option<&AtomicBool>,
 ) -> Option<ReconciledIndex> {
+    ensure_reconciled_index_with_budget(
+        canon_root,
+        root_files,
+        cancel,
+        TRIGRAM_CACHE_MAX_TOTAL_BYTES,
+    )
+}
+
+fn ensure_reconciled_index_with_budget(
+    canon_root: &Path,
+    root_files: &Arc<Vec<WalkedFileEntry>>,
+    cancel: Option<&AtomicBool>,
+    budget: usize,
+) -> Option<ReconciledIndex> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return None;
+    }
     let existing = {
         let guard = trigram_cache().read();
         guard.get(canon_root).cloned()
@@ -674,12 +763,46 @@ fn ensure_reconciled_index(
         return Some(rec);
     }
 
+    {
+        let mut states = trigram_build_states().lock();
+        let epoch = current_walk_invalidation_epoch();
+        if let Some(state) = states.get_mut(canon_root)
+            && (state.building
+                || (state.epoch == epoch
+                    && state.budget == budget
+                    && state.files.ptr_eq(&Arc::downgrade(root_files))))
+        {
+            return None;
+        }
+        while states.len() >= TRIGRAM_CACHE_MAX_ROOTS {
+            let victim = states
+                .iter()
+                .filter(|(_, state)| !state.building)
+                .min_by_key(|(_, state)| state.last_access)
+                .map(|(root, _)| root.clone())?;
+            states.remove(&victim);
+        }
+        states.insert(
+            canon_root.to_path_buf(),
+            TrigramBuildState {
+                files: Arc::downgrade(root_files),
+                epoch,
+                budget,
+                building: true,
+                last_access: next_tick(),
+            },
+        );
+    }
+    let _permit = TrigramBuildPermit(canon_root);
+
     if existing.is_none()
         && persist_enabled()
         && let Some(loaded) = load_persisted_index(canon_root)
     {
-        admit_to_trigram_cache(canon_root, &loaded);
-        if let Some(rec) = try_reconcile_existing(canon_root, &loaded, root_files) {
+        if loaded.approx_bytes <= budget
+            && admit_to_trigram_cache(canon_root, &loaded)
+            && let Some(rec) = try_reconcile_existing(canon_root, &loaded, root_files)
+        {
             TRIGRAM_DISK_LOADS.fetch_add(1, Ordering::Relaxed);
             return Some(rec);
         }
@@ -699,7 +822,17 @@ fn ensure_reconciled_index(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let built = RootTrigramIndex::build(canon_root, Arc::clone(root_files), cancel)?;
+    let built = match RootTrigramIndex::build(canon_root, Arc::clone(root_files), cancel, budget) {
+        Ok(built) => built,
+        Err(TrigramBuildError::OverBudget) => {
+            if let Some(state) = trigram_build_states().lock().get_mut(canon_root) {
+                state.building = false;
+            }
+            trigram_cache().write().remove(canon_root);
+            return None;
+        }
+        Err(TrigramBuildError::Skipped) => return None,
+    };
     TRIGRAM_FULL_BUILDS.fetch_add(1, Ordering::Relaxed);
     let dirty_entries: Vec<(usize, DirtyFileSpec)> = built
         .oversize_base_fids
@@ -993,7 +1126,18 @@ fn decode_persisted_index(canon_root: &Path, raw: &[u8]) -> Option<Arc<RootTrigr
 
 fn load_persisted_index(canon_root: &Path) -> Option<Arc<RootTrigramIndex>> {
     let path = persist_path(canon_root);
-    let raw = std::fs::read(&path).ok()?;
+    use std::io::Read;
+    let file = std::fs::File::open(&path).ok()?;
+    if file.metadata().ok()?.len() > TRIGRAM_CACHE_MAX_TOTAL_BYTES as u64 {
+        return None;
+    }
+    let mut raw = Vec::new();
+    file.take(TRIGRAM_CACHE_MAX_TOTAL_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() > TRIGRAM_CACHE_MAX_TOTAL_BYTES {
+        return None;
+    }
     let decoded = decode_persisted_index(canon_root, &raw);
     if decoded.is_none() {
         let _ = std::fs::remove_file(&path);
@@ -1358,6 +1502,146 @@ mod tests {
     use olem_proto::{ExploreQuery, ExploreRequest};
     use tempfile::tempdir;
 
+    // Serializes tests that read or reset the process-wide build memo and walk epoch.
+    static GLOBAL_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn budget_fixture(root: &Path) -> Arc<Vec<WalkedFileEntry>> {
+        for i in 0..TRIGRAM_MIN_FILES {
+            std::fs::write(root.join(format!("f{i:04}.rs")), "common common\n").unwrap();
+        }
+        collect_walk_files_cached(root).unwrap()
+    }
+
+    #[test]
+    fn oversized_build_is_memoized_until_source_or_budget_changes() {
+        let _guard = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let files = budget_fixture(&root);
+        // Room for the stamps but not for a single dictionary entry.
+        let budget = files.len() * std::mem::size_of::<Option<FileStamp>>() + 8;
+        assert!(ensure_reconciled_index_with_budget(&root, &files, None, budget).is_none());
+        let first_attempt = trigram_build_states().lock()[&root].last_access;
+        for _ in 0..3 {
+            assert!(ensure_reconciled_index_with_budget(&root, &files, None, budget).is_none());
+            assert_eq!(
+                trigram_build_states().lock()[&root].last_access,
+                first_attempt
+            );
+        }
+        assert!(trigram_index_stats(&root).is_none());
+        assert!(!persist_path(&root).exists());
+        let next_files = Arc::new(files.as_ref().clone());
+        assert!(ensure_reconciled_index_with_budget(&root, &next_files, None, budget).is_none());
+        assert_ne!(
+            trigram_build_states().lock()[&root].last_access,
+            first_attempt
+        );
+        let rec = ensure_reconciled_index_with_budget(
+            &root,
+            &next_files,
+            None,
+            TRIGRAM_CACHE_MAX_TOTAL_BYTES,
+        );
+        assert!(rec.is_some());
+        wait_for_trigram_persist_for_tests();
+    }
+
+    #[test]
+    fn budget_fallback_scans_all_files_and_cancel_does_not_poison_builds() {
+        let _guard = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let files = budget_fixture(&root);
+        let cancel = AtomicBool::new(true);
+        assert!(ensure_reconciled_index_with_budget(&root, &files, Some(&cancel), 1).is_none());
+        assert!(!trigram_build_states().lock().contains_key(&root));
+        assert!(ensure_reconciled_index_with_budget(&root, &files, None, 1).is_none());
+        trigram_build_states().lock().get_mut(&root).unwrap().budget =
+            TRIGRAM_CACHE_MAX_TOTAL_BYTES;
+        let response = crate::search::execute_explore(
+            &root,
+            &ExploreRequest {
+                queries: vec![ExploreQuery::Lexical {
+                    pattern: "common".into(),
+                    path: None,
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: None,
+                    output_mode: Some(olem_proto::SearchOutputMode::Count),
+                    max_results: Some(1),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let olem_proto::ExploreResultItem::Matches {
+            total_matches,
+            count_truncated,
+            ..
+        } = &response.results[0]
+        else {
+            panic!("expected matches");
+        };
+        assert_eq!(*total_matches, TRIGRAM_MIN_FILES);
+        assert!(!count_truncated);
+        assert!(trigram_index_stats(&root).is_none());
+    }
+
+    #[test]
+    fn build_budget_bounds_the_finished_index_not_the_builder_maps() {
+        let dir = tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for i in 0..TRIGRAM_MIN_FILES {
+            let body = format!("needle{i:04}zq{:05}xk\n", i * 37);
+            std::fs::write(root.join(format!("f{i:04}.rs")), body).unwrap();
+        }
+        let files = collect_walk_files_cached(&root).unwrap();
+        let full = RootTrigramIndex::build(
+            &root,
+            Arc::clone(&files),
+            None,
+            TRIGRAM_CACHE_MAX_TOTAL_BYTES,
+        )
+        .unwrap();
+        let exact =
+            RootTrigramIndex::build(&root, Arc::clone(&files), None, full.approx_bytes).unwrap();
+        assert_eq!(exact.approx_bytes, full.approx_bytes);
+        assert_eq!(exact.dict.len(), full.dict.len());
+        assert!(matches!(
+            RootTrigramIndex::build(&root, files, None, full.approx_bytes - 1),
+            Err(TrigramBuildError::OverBudget)
+        ));
+    }
+
+    #[test]
+    fn single_pass_postings_preserve_fid_order_dedup_and_stop_trigrams() {
+        let dir = tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let files = budget_fixture(&root);
+        let batch = TRIGRAM_BUILD_FILE_BATCH as u32;
+        let expected = vec![0, batch - 1, batch, 300, 511];
+        for &fid in &expected {
+            std::fs::write(&files[fid as usize].abs_path, "common common xyzxyzxyz\n").unwrap();
+        }
+        let index =
+            RootTrigramIndex::build(&root, files, None, TRIGRAM_CACHE_MAX_TOTAL_BYTES).unwrap();
+        let &(off, len) = index
+            .dict
+            .get(&pack_trigram_lower(b'x', b'y', b'z'))
+            .unwrap();
+        let mut postings = Vec::new();
+        decode_posting_list(
+            &index.arena[off as usize..(off + len) as usize],
+            &mut postings,
+        );
+        assert_eq!(postings, expected);
+        assert_eq!(
+            index.dict[&pack_trigram_lower(b'c', b'o', b'm')],
+            (UNIVERSAL_STOP_OFFSET, TRIGRAM_MIN_FILES as u32)
+        );
+    }
+
     #[test]
     fn regex_hir_trigram_extractor_handles_alternation_unicode_and_quantifiers() {
         let mut tris = Vec::new();
@@ -1389,6 +1673,7 @@ mod tests {
 
     #[test]
     fn trigram_index_accelerates_600_file_repo_and_stays_coherent_across_edits_adds_deletes() {
+        let _guard = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         clear_trigram_caches();
         let dir = tempdir().unwrap();
         let root = dir.path();

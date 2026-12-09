@@ -1,5 +1,6 @@
 use olem_proto::{FileOutline, GrammarId, SymbolEntry};
 use tree_sitter::Node;
+pub use tree_sitter::Tree;
 
 use crate::grammars::parse_tree;
 
@@ -17,21 +18,43 @@ pub struct SymbolSpan {
 
 /// Extracts a flat symbol outline for a source file using its language grammar.
 pub fn extract_outline(path: &str, grammar: GrammarId, source: &str) -> FileOutline {
+    let tree = parse_tree(grammar, source);
+    extract_outline_with_tree(path, grammar, source, tree.as_ref())
+}
+
+/// Extracts a flat symbol outline reusing a pre-parsed Tree-sitter `Tree`.
+pub fn extract_outline_with_tree(
+    path: &str,
+    grammar: GrammarId,
+    source: &str,
+    tree: Option<&Tree>,
+) -> FileOutline {
     let total_lines = if source.is_empty() {
         0
     } else {
         source.lines().count()
     };
+    let spans = tree
+        .map(|t| collect_symbol_spans_with_tree(grammar, source, t))
+        .unwrap_or_default();
+    extract_outline_from_spans(path, grammar, total_lines, &spans)
+}
 
-    let spans = collect_symbol_spans(grammar, source);
+/// Builds a `FileOutline` from pre-collected `SymbolSpan`s and pre-computed `total_lines`.
+pub fn extract_outline_from_spans(
+    path: &str,
+    grammar: GrammarId,
+    total_lines: usize,
+    spans: &[SymbolSpan],
+) -> FileOutline {
     let symbols = spans
-        .into_iter()
+        .iter()
         .map(|s| SymbolEntry {
-            name: s.qualified_name,
-            kind: s.kind,
+            name: s.qualified_name.clone(),
+            kind: s.kind.clone(),
             start_line: s.start_line,
             end_line: s.end_line,
-            signature: s.signature,
+            signature: s.signature.clone(),
         })
         .collect();
 
@@ -43,9 +66,19 @@ pub fn extract_outline(path: &str, grammar: GrammarId, source: &str) -> FileOutl
     }
 }
 
-/// Finds all symbol byte ranges matching `symbol` (either simple name or qualified `Parent::name`).
-pub fn find_symbol_spans(grammar: GrammarId, source: &str, symbol: &str) -> Vec<SymbolSpan> {
-    let spans = collect_symbol_spans(grammar, source);
+/// Collects all symbol spans from a pre-parsed Tree-sitter `Tree`.
+pub fn collect_symbol_spans_with_tree(
+    grammar: GrammarId,
+    source: &str,
+    tree: &Tree,
+) -> Vec<SymbolSpan> {
+    let mut out = Vec::new();
+    walk_node(tree.root_node(), grammar, source, None, &mut out);
+    out
+}
+
+/// Filters pre-collected `SymbolSpan`s for `symbol` (exact qualified name first, then simple name).
+pub fn find_symbol_spans_in(spans: &[SymbolSpan], symbol: &str) -> Vec<SymbolSpan> {
     let target = symbol.trim();
 
     // First try exact qualified name match; fall back to simple name match.
@@ -58,12 +91,42 @@ pub fn find_symbol_spans(grammar: GrammarId, source: &str, symbol: &str) -> Vec<
         return qualified;
     }
 
-    spans.into_iter().filter(|s| s.name == target).collect()
+    spans
+        .iter()
+        .filter(|s| s.name == target)
+        .cloned()
+        .collect()
+}
+
+/// Finds all symbol byte ranges matching `symbol` (either simple name or qualified `Parent::name`).
+pub fn find_symbol_spans(grammar: GrammarId, source: &str, symbol: &str) -> Vec<SymbolSpan> {
+    let spans = collect_symbol_spans(grammar, source);
+    find_symbol_spans_in(&spans, symbol)
+}
+
+/// Finds all symbol byte ranges matching `symbol` reusing a pre-parsed Tree-sitter `Tree`.
+pub fn find_symbol_spans_with_tree(
+    grammar: GrammarId,
+    source: &str,
+    tree: &Tree,
+    symbol: &str,
+) -> Vec<SymbolSpan> {
+    let spans = collect_symbol_spans_with_tree(grammar, source, tree);
+    find_symbol_spans_in(&spans, symbol)
 }
 
 /// Finds the contiguous top-of-file import block span for supported languages.
 pub fn find_import_block_span(grammar: GrammarId, source: &str) -> Option<SymbolSpan> {
     let tree = parse_tree(grammar, source)?;
+    find_import_block_span_with_tree(grammar, source, &tree)
+}
+
+/// Finds the contiguous top-of-file import block span reusing a pre-parsed Tree-sitter `Tree`.
+pub fn find_import_block_span_with_tree(
+    grammar: GrammarId,
+    source: &str,
+    tree: &Tree,
+) -> Option<SymbolSpan> {
     let root = tree.root_node();
     let mut cursor = root.walk();
 
@@ -153,21 +216,33 @@ pub fn leading_attributed_start_byte(source: &str, sym_start_byte: usize) -> (us
     if source.is_empty() {
         return (0, 1);
     }
-    let clamped = sym_start_byte.min(source.len());
     let mut line_starts = vec![0usize];
     for (idx, b) in source.bytes().enumerate() {
         if b == b'\n' && idx + 1 < source.len() {
             line_starts.push(idx + 1);
         }
     }
+    leading_attributed_start_byte_with_offsets(source, &line_starts, sym_start_byte)
+}
 
-    let mut cur = line_starts
+/// Same as [`leading_attributed_start_byte`], reusing a pre-computed `line_offsets` table
+/// (byte offset of the start of each 0-based line in `source`).
+pub fn leading_attributed_start_byte_with_offsets(
+    source: &str,
+    line_offsets: &[usize],
+    sym_start_byte: usize,
+) -> (usize, usize) {
+    if source.is_empty() || line_offsets.is_empty() {
+        return (0, 1);
+    }
+    let clamped = sym_start_byte.min(source.len());
+    let mut cur = line_offsets
         .partition_point(|&s| s <= clamped)
         .saturating_sub(1);
 
     let line_slice = |idx: usize| -> &str {
-        let start = line_starts[idx];
-        let end = line_starts.get(idx + 1).copied().unwrap_or(source.len());
+        let start = line_offsets[idx];
+        let end = line_offsets.get(idx + 1).copied().unwrap_or(source.len());
         source[start..end].trim_end_matches(&['\r', '\n'][..])
     };
 
@@ -222,16 +297,14 @@ pub fn leading_attributed_start_byte(source: &str, sym_start_byte: usize) -> (us
         break;
     }
 
-    (line_starts[cur], cur + 1)
+    (line_offsets[cur], cur + 1)
 }
 
 fn collect_symbol_spans(grammar: GrammarId, source: &str) -> Vec<SymbolSpan> {
     let Some(tree) = parse_tree(grammar, source) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    walk_node(tree.root_node(), grammar, source, None, &mut out);
-    out
+    collect_symbol_spans_with_tree(grammar, source, &tree)
 }
 
 fn first_line_signature(source: &str, node: Node<'_>) -> String {
@@ -508,5 +581,48 @@ mod tests {
         let (adj_byte, adj_line) = leading_attributed_start_byte(src, spans[0].start_byte);
         assert_eq!(adj_line, 5);
         assert!(src[adj_byte..].starts_with("/// Doc comment"));
+    }
+
+    #[test]
+    fn tree_and_line_offset_reusing_helpers_match_direct_apis() {
+        let src = "use std::fs;\r\n\r\n/** Multi-line\r\n * doc\r\n */\r\n#[derive(Clone)]\r\npub struct Boxed;\r\nimpl Boxed {\r\n    pub fn run(&self) {}\r\n}\r\n";
+        let tree = parse_tree(GrammarId::Rust, src).expect("tree expected");
+        let base = src.as_ptr() as usize;
+        let line_offsets: Vec<usize> = src
+            .lines()
+            .map(|l| l.as_ptr() as usize - base)
+            .collect();
+
+        let direct_outline = extract_outline("lib.rs", GrammarId::Rust, src);
+        let reused_outline =
+            extract_outline_with_tree("lib.rs", GrammarId::Rust, src, Some(&tree));
+        assert_eq!(direct_outline.total_lines, reused_outline.total_lines);
+        assert_eq!(direct_outline.symbols.len(), reused_outline.symbols.len());
+        for (a, b) in direct_outline.symbols.iter().zip(&reused_outline.symbols) {
+            assert_eq!(
+                (&a.name, &a.kind, a.start_line, a.end_line, &a.signature),
+                (&b.name, &b.kind, b.start_line, b.end_line, &b.signature)
+            );
+        }
+
+        let direct_imp = find_import_block_span(GrammarId::Rust, src).unwrap();
+        let reused_imp = find_import_block_span_with_tree(GrammarId::Rust, src, &tree).unwrap();
+        assert_eq!(
+            (direct_imp.start_byte, direct_imp.end_byte, direct_imp.start_line, direct_imp.end_line),
+            (reused_imp.start_byte, reused_imp.end_byte, reused_imp.start_line, reused_imp.end_line)
+        );
+
+        let direct_sym = find_symbol_spans(GrammarId::Rust, src, "Boxed::run");
+        let reused_sym = find_symbol_spans_with_tree(GrammarId::Rust, src, &tree, "Boxed::run");
+        assert_eq!(direct_sym.len(), 1);
+        assert_eq!(reused_sym.len(), 1);
+        assert_eq!(direct_sym[0].start_byte, reused_sym[0].start_byte);
+
+        let boxed = find_symbol_spans_with_tree(GrammarId::Rust, src, &tree, "Boxed");
+        assert_eq!(
+            leading_attributed_start_byte(src, boxed[0].start_byte),
+            leading_attributed_start_byte_with_offsets(src, &line_offsets, boxed[0].start_byte)
+        );
+        assert_eq!(leading_attributed_start_byte_with_offsets("", &[], 0), (0, 1));
     }
 }
