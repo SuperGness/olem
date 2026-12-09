@@ -9,7 +9,14 @@ pub const MAX_EXPLORE_OUTLINES: usize = 40;
 pub const MAX_EXPLORE_SLICES: usize = 30;
 pub const FIREWALL_SPILL_THRESHOLD_BYTES: usize = 8 * 1024;
 pub const FIREWALL_SUMMARY_TARGET_BYTES: usize = 4 * 1024;
-pub const AGY_SLICE_INLINE_CAP_BYTES: usize = 8_600;
+/// Devin Desktop hard-truncates every tool result at 8,192 bytes.
+pub const DSH_TOTAL_INLINE_CAP_BYTES: usize = 7_700;
+/// Antigravity replaces tool outputs above ~10,000 chars with a middle-truncated preview.
+pub const AGY_TOTAL_INLINE_CAP_BYTES: usize = 9_500;
+/// Claude Code persists MCP text results above 50,000 chars to a file.
+pub const CLAUDE_TOTAL_INLINE_CAP_BYTES: usize = 46_000;
+/// Fallback total budget for hosts that do not truncate tool output.
+pub const DEFAULT_TOTAL_INLINE_CAP_BYTES: usize = 56 * 1024;
 pub const DEFAULT_SLICE_INLINE_CAP_BYTES: usize = 48 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -53,10 +60,12 @@ impl HostKind {
         }
     }
 
-    pub fn slice_inline_cap_bytes(&self) -> usize {
+    pub fn total_inline_cap_bytes(&self) -> Option<usize> {
         match self {
-            Self::Agy => AGY_SLICE_INLINE_CAP_BYTES,
-            _ => DEFAULT_SLICE_INLINE_CAP_BYTES,
+            Self::Dsh => Some(DSH_TOTAL_INLINE_CAP_BYTES),
+            Self::Agy => Some(AGY_TOTAL_INLINE_CAP_BYTES),
+            Self::Claude => Some(CLAUDE_TOTAL_INLINE_CAP_BYTES),
+            Self::Codex | Self::Auto => None,
         }
     }
 }
@@ -86,6 +95,10 @@ pub struct FileSliceResult {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub saved_bytes: usize,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<MatchScope>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -192,12 +205,15 @@ pub struct ExploreRequest {
     /// resolved in one Rust batch with automatic `SessionReadMap` deduplication.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_files: Vec<String>,
-    /// Optional host-aware inline cap for pure slice reads (e.g. 8,600 bytes on Antigravity).
+    /// Optional total rendered-text budget for the whole explore response (queries, outlines and slices combined).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_inline_bytes: Option<usize>,
     /// Optional WarpGrep search pruning when an inference sidecar is configured and healthy.
     #[serde(default, skip_serializing_if = "is_false")]
     pub warp_grep: bool,
+    /// Host-internal reads that must not arm or trigger the session dedup insist logic.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub internal_peek: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +222,16 @@ pub struct SearchMatch {
     pub line: usize,
     pub column: usize,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<MatchScope>,
+}
+
+/// Innermost symbol enclosing a match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchScope {
+    pub name: String,
+    pub start_line: usize,
+    pub end_line: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,6 +278,8 @@ pub enum ExploreResultItem {
         matches: Vec<SearchMatch>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        not_shown: Vec<(String, usize)>,
     },
     Git {
         query_index: usize,
@@ -275,6 +303,9 @@ pub enum ExploreResultItem {
     Error {
         query_index: usize,
         message: String,
+    },
+    Note {
+        text: String,
     },
 }
 

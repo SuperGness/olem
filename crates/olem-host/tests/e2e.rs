@@ -314,7 +314,7 @@ async fn inline_verify_infra_failure_preserves_committed_edit_status_and_readonl
 }
 
 #[tokio::test]
-async fn workspace_reverse_dep_verify_and_explore_spill_rolls_back_unread_slice_dedup() {
+async fn workspace_reverse_dep_verify_and_explore_budget_defers_slice_without_false_cache_hit() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
@@ -377,7 +377,7 @@ async fn workspace_reverse_dep_verify_and_explore_spill_rolls_back_unread_slice_
         v_ws.output
     );
 
-    // 2. Mixed `Explore` exceeding 8 KB spill threshold clears `Slices` -> next pure slice read MUST NOT falsely `[Cache Hit]`!
+    // 2. Mixed `Explore` over a tight budget defers its `Slices` -> next pure slice read MUST NOT falsely `[Cache Hit]`!
     let mut big_lines = String::new();
     for i in 0..160 {
         big_lines.push_str(&format!(
@@ -400,24 +400,33 @@ async fn workspace_reverse_dep_verify_and_explore_spill_rolls_back_unread_slice_
                     output_mode: None,
                     max_results: Some(150),
                 }],
-                read_files: vec!["crates/core_lib/src/calc/mod.rs".into()],
+                read_files: vec!["crates/core_lib/src/heavy.rs:1-100".into()],
+                max_inline_bytes: Some(2048),
                 ..Default::default()
             },
             Some("spill-sess"),
         )
         .await
         .unwrap();
+    assert!(spilled.spill_id.is_none(), "explore must not spill");
     assert!(
-        spilled.spill_id.is_some(),
-        "expected >8KB mixed response to spill"
+        !spilled
+            .results
+            .iter()
+            .any(|i| matches!(i, ExploreResultItem::Slices { .. })),
+        "slice must be deferred under the tight budget: {:?}",
+        spilled.results
     );
-    assert!(spilled.results.is_empty());
+    assert!(spilled.results.iter().any(|i| matches!(
+        i,
+        ExploreResultItem::Note { text } if text.contains("deferred (budget)")
+    )));
 
     let follow_up_read = engine
         .explore_with_session(
             ExploreRequest {
                 worktree_root: Some(root.to_path_buf()),
-                read_files: vec!["crates/core_lib/src/calc/mod.rs".into()],
+                read_files: vec!["crates/core_lib/src/heavy.rs:1-100".into()],
                 ..Default::default()
             },
             Some("spill-sess"),
@@ -429,7 +438,7 @@ async fn workspace_reverse_dep_verify_and_explore_spill_rolls_back_unread_slice_
     };
     assert!(
         !slices[0].cache_hit,
-        "slice wiped by FTS5 spill on previous turn MUST serve full text on follow-up read!"
+        "slice deferred by budget on previous turn MUST serve full text on follow-up read!"
     );
 
     engine.shutdown().await;

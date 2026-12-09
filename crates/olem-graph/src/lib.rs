@@ -4,6 +4,7 @@ pub mod grammars;
 pub mod impact;
 pub mod map;
 pub mod outline;
+pub mod rank;
 pub mod scip_wire;
 pub mod search;
 pub mod semantic_rust;

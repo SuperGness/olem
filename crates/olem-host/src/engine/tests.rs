@@ -618,7 +618,7 @@ mod tests {
 }
 
 #[tokio::test]
-async fn apply_invalidates_stale_reads_without_cross_session_false_cache_hit_and_agy_cap_spills_at_8600b()
+async fn apply_invalidates_stale_reads_without_cross_session_false_cache_hit_and_agy_cap_converts_whole_file_to_outline_at_9500b()
  {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -716,13 +716,13 @@ async fn apply_invalidates_stale_reads_without_cross_session_false_cache_hit_and
         "Session B second read after receiving body should hit cache"
     );
 
-    // 2. `--host agy` 8,600-byte inline cap spills ~14KB slice, whereas default 32KB stays inline!
+    // 2. `--host agy` 9,500-byte total budget turns a ~14KB whole-file read into outline + note, whereas default stays inline!
     let agy_resp = engine
         .explore_with_session(
             ExploreRequest {
                 worktree_root: Some(root.to_path_buf()),
                 read_files: vec!["src/big.rs".into()],
-                max_inline_bytes: Some(olem_proto::AGY_SLICE_INLINE_CAP_BYTES),
+                max_inline_bytes: Some(olem_proto::AGY_TOTAL_INLINE_CAP_BYTES),
                 ..Default::default()
             },
             Some("agy-cap-sess"),
@@ -730,8 +730,19 @@ async fn apply_invalidates_stale_reads_without_cross_session_false_cache_hit_and
         .await
         .unwrap();
     assert!(
-        agy_resp.spill_id.is_some(),
-        "14KB slice must spill under AGY 8,600-byte cap"
+        agy_resp.spill_id.is_none(),
+        "explore never spills its own results"
+    );
+    assert!(
+        agy_resp
+            .results
+            .iter()
+            .any(|i| matches!(i, ExploreResultItem::Outlines { .. })),
+        "14KB whole-file read must degrade to an outline under AGY budget"
+    );
+    assert!(
+        crate::mcp::render_explore_mcp_text(&agy_resp).len()
+            <= olem_proto::AGY_TOTAL_INLINE_CAP_BYTES
     );
 
     let default_resp = engine
@@ -1025,7 +1036,7 @@ fn verify_status_and_scope_reusable_rejects_cross_scope_and_plan_mismatch() {
 }
 
 #[tokio::test]
-async fn multi_query_explore_spills_only_oversized_item_preserving_small_sibling_and_slices() {
+async fn multi_query_explore_degrades_only_oversized_item_preserving_small_sibling_and_slices() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     fs::create_dir_all(root.join("src")).unwrap();
@@ -1076,20 +1087,29 @@ async fn multi_query_explore_spills_only_oversized_item_preserving_small_sibling
         .await
         .unwrap();
 
+    assert!(resp.spill_id.is_none() && resp.summary.is_none());
     assert!(
-        resp.spill_id.is_none(),
-        "multi-query batch must spill per-item instead of wiping whole response: {:?}",
-        resp.summary
+        !resp
+            .results
+            .iter()
+            .any(|item| matches!(item, ExploreResultItem::Spilled { .. })),
+        "explore must degrade structurally instead of spilling: {:?}",
+        resp.results
     );
     assert!(
         resp.results.iter().any(|item| matches!(
             item,
-            ExploreResultItem::Spilled {
-                query_index: Some(0),
-                ..
-            }
+            ExploreResultItem::Matches { query_index: 0, matches, .. } if !matches.is_empty()
         )),
-        "oversized q#0 must become ExploreResultItem::Spilled: {:?}",
+        "oversized q#0 must keep at least one match: {:?}",
+        resp.results
+    );
+    assert!(
+        resp.results.iter().any(|item| matches!(
+            item,
+            ExploreResultItem::Note { text } if text.contains("q#0: showing")
+        )),
+        "oversized q#0 must carry a budget note: {:?}",
         resp.results
     );
     assert!(
@@ -1098,10 +1118,11 @@ async fn multi_query_explore_spills_only_oversized_item_preserving_small_sibling
             ExploreResultItem::Matches {
                 query_index: 1,
                 total_matches: 2,
+                matches,
                 ..
-            }
+            } if matches.len() == 2
         )),
-        "small sibling q#1 must remain inline unspilled: {:?}",
+        "small sibling q#1 must remain fully inline: {:?}",
         resp.results
     );
     assert!(
@@ -1109,14 +1130,1223 @@ async fn multi_query_explore_spills_only_oversized_item_preserving_small_sibling
             item,
             ExploreResultItem::Slices { slices } if slices.len() == 1 && !slices[0].content.is_empty()
         )),
-        "inline slice must remain intact alongside per-item spill: {:?}",
+        "inline slice must remain intact alongside degraded q#0: {:?}",
         resp.results
     );
 
     let rendered = crate::mcp::render_explore_mcp_text(&resp);
-    assert!(rendered.contains("[Spill spill_id="), "{rendered}");
     assert!(rendered.contains("target_currency"), "{rendered}");
     assert!(rendered.contains("=== Slice src/small.rs"), "{rendered}");
 
+    engine.shutdown().await;
+}
+
+fn explore_regex(pattern: &str, max_results: usize) -> ExploreQuery {
+    ExploreQuery::Regex {
+        pattern: pattern.into(),
+        path: None,
+        glob: None,
+        case_sensitive: Some(true),
+        word: None,
+        output_mode: None,
+        max_results: Some(max_results),
+    }
+}
+
+fn deferred_specs(resp: &ExploreResponse) -> Vec<String> {
+    let text = resp
+        .results
+        .iter()
+        .find_map(|item| match item {
+            ExploreResultItem::Note { text } if text.contains("deferred (budget)") => Some(text),
+            _ => None,
+        })
+        .expect("deferred note");
+    let inner = text
+        .split("read_files=[")
+        .nth(1)
+        .and_then(|rest| rest.split(']').next())
+        .expect("read_files list");
+    inner
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn dsh_budget_keeps_total_under_cap_and_defers_slices() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let mut body = String::new();
+    for i in 1..=400 {
+        body.push_str(&format!(
+            "pub fn func_{i:03}() -> &'static str {{ \"{}\" }}\n",
+            "x".repeat(10)
+        ));
+    }
+    fs::write(root.join("src/lib.rs"), body).unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+
+    let specs = ["1-55", "100-155", "160-215", "220-275", "280-335"];
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                read_files: specs.iter().map(|r| format!("src/lib.rs:{r}")).collect(),
+                max_inline_bytes: Some(olem_proto::DSH_TOTAL_INLINE_CAP_BYTES),
+                ..Default::default()
+            },
+            Some("dsh-sess"),
+        )
+        .await
+        .unwrap();
+
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert!(
+        rendered.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES,
+        "{} bytes: {rendered}",
+        rendered.len()
+    );
+    assert!(resp.spill_id.is_none());
+    let slices = resp
+        .results
+        .iter()
+        .find_map(|item| match item {
+            ExploreResultItem::Slices { slices } => Some(slices),
+            _ => None,
+        })
+        .expect("slices");
+    assert_eq!(slices[0].start_line, 1);
+    assert_eq!(slices[0].end_line, 55);
+    assert!(slices[0].content.contains("func_055"));
+    assert!(
+        slices
+            .iter()
+            .filter(|s| s.content.contains("... [truncated:"))
+            .count()
+            <= 1
+    );
+    assert!(slices.len() < specs.len());
+
+    let deferred = deferred_specs(&resp);
+    assert!(!deferred.is_empty());
+    let replay = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                read_files: deferred.clone(),
+                max_inline_bytes: Some(olem_proto::DSH_TOTAL_INLINE_CAP_BYTES),
+                ..Default::default()
+            },
+            Some("dsh-sess"),
+        )
+        .await
+        .unwrap();
+    let replay_text = crate::mcp::render_explore_mcp_text(&replay);
+    assert!(!replay_text.contains("[Cache Hit]"), "{replay_text}");
+    let ExploreResultItem::Slices { slices: replayed } = &replay.results[0] else {
+        panic!("expected replayed slices: {replay_text}");
+    };
+    assert!(!replayed.is_empty());
+    for s in replayed {
+        assert!(!s.cache_hit);
+        assert!(s.content.contains(&format!("func_{:03}", s.start_line)));
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn mixed_batch_over_discovery_cap_degrades_structurally_without_spill() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    for f in 0..5 {
+        let mut body = String::new();
+        for j in 0..40 {
+            body.push_str(&format!(
+                "pub fn alpha_{f}_{j}() {{}}\npub fn beta_{f}_{j}() {{}}\npub fn gamma_{f}_{j}() {{}}\n"
+            ));
+        }
+        fs::write(root.join(format!("src/mod_{f}.rs")), body).unwrap();
+    }
+    let mut big = String::new();
+    for i in 0..40 {
+        big.push_str(&format!(
+            "pub fn top_level_{i}(value: u32) -> u32 {{ value + {i} }}\n"
+        ));
+    }
+    big.push_str("#[cfg(test)]\nmod tests {\n    use super::*;\n");
+    for i in 0..120 {
+        big.push_str(&format!(
+            "    #[test]\n    fn check_case_{i}() {{ assert_eq!(top_level_0({i}), {i}); }}\n"
+        ));
+    }
+    big.push_str("}\n");
+    fs::write(root.join("src/big.rs"), big).unwrap();
+    fs::write(
+        root.join("src/small.rs"),
+        "pub const SMALL_MARKER: u32 = 7;\n",
+    )
+    .unwrap();
+
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                queries: vec![
+                    explore_regex("alpha_", 200),
+                    explore_regex("beta_", 200),
+                    explore_regex("gamma_", 200),
+                ],
+                outline_paths: vec!["src/big.rs".into()],
+                read_files: vec!["src/small.rs".into()],
+                ..Default::default()
+            },
+            Some("mixed-sess"),
+        )
+        .await
+        .unwrap();
+
+    assert!(resp.spill_id.is_none());
+    assert!(
+        !resp
+            .results
+            .iter()
+            .any(|i| matches!(i, ExploreResultItem::Spilled { .. }))
+    );
+    for qi in 0..3 {
+        assert!(
+            resp.results.iter().any(|i| matches!(
+                i,
+                ExploreResultItem::Matches { query_index, matches, .. }
+                    if *query_index == qi && !matches.is_empty()
+            )),
+            "q#{qi} must keep >=1 match"
+        );
+    }
+    assert!(
+        resp.results
+            .iter()
+            .any(|i| matches!(i, ExploreResultItem::Note { text } if text.contains("showing")))
+    );
+    let slices = resp
+        .results
+        .iter()
+        .find_map(|i| match i {
+            ExploreResultItem::Slices { slices } => Some(slices),
+            _ => None,
+        })
+        .expect("small slice stays");
+    assert!(slices[0].content.contains("SMALL_MARKER"));
+
+    let discovery_bytes: usize = resp
+        .results
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                ExploreResultItem::Matches { .. }
+                    | ExploreResultItem::Outlines { .. }
+                    | ExploreResultItem::Note { .. }
+            )
+        })
+        .filter_map(crate::mcp::render_explore_item_text)
+        .map(|t| t.len() + 2)
+        .sum();
+    assert!(discovery_bytes <= 8 * 1024 + 600, "{discovery_bytes}");
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert!(rendered.contains("nested symbols folded"), "{rendered}");
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn whole_file_read_over_budget_returns_outline_and_note() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut body = String::new();
+    for i in 1..=3000 {
+        if i % 50 == 1 {
+            body.push_str(&format!("pub fn section_{i}() -> u32 {{ {i} }}\n"));
+        } else {
+            body.push_str(&format!("// filler line {i}\n"));
+        }
+    }
+    fs::write(root.join("big.rs"), body).unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                read_files: vec!["big.rs".into()],
+                max_inline_bytes: Some(olem_proto::AGY_TOTAL_INLINE_CAP_BYTES),
+                ..Default::default()
+            },
+            Some("agy-sess"),
+        )
+        .await
+        .unwrap();
+    assert!(resp.results.iter().any(|i| matches!(
+        i,
+        ExploreResultItem::Outlines { outlines } if outlines.iter().any(|o| o.path == "big.rs")
+    )));
+    assert!(resp.results.iter().any(|i| matches!(
+        i,
+        ExploreResultItem::Note { text } if text.contains("outline shown instead")
+    )));
+    assert!(
+        !resp
+            .results
+            .iter()
+            .any(|i| matches!(i, ExploreResultItem::Slices { .. }))
+    );
+    assert!(
+        crate::mcp::render_explore_mcp_text(&resp).len() <= olem_proto::AGY_TOTAL_INLINE_CAP_BYTES
+    );
+
+    let follow = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                read_files: vec!["big.rs:1-40".into()],
+                max_inline_bytes: Some(olem_proto::AGY_TOTAL_INLINE_CAP_BYTES),
+                ..Default::default()
+            },
+            Some("agy-sess"),
+        )
+        .await
+        .unwrap();
+    let ExploreResultItem::Slices { slices } = &follow.results[0] else {
+        panic!("expected slices");
+    };
+    assert!(!slices[0].cache_hit);
+    assert!(slices[0].content.contains("section_1"));
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn tight_outline_truncation_keeps_fn_names_over_consts_and_mods() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut body = String::new();
+    for i in 0..80 {
+        body.push_str(&format!("pub const C_{i}: u32 = {i};\n"));
+    }
+    for i in 0..20 {
+        body.push_str(&format!("pub mod m_{i} {{}}\n"));
+    }
+    for i in 0..400 {
+        body.push_str(&format!(
+            "pub fn handler_{i}(arg: u32, other: &str) -> Result<String, std::io::Error> {{ Ok(other.into()) }}\n"
+        ));
+    }
+    fs::write(root.join("wide.rs"), body).unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                outline_paths: vec!["wide.rs".into()],
+                ..Default::default()
+            },
+            Some("wide-sess"),
+        )
+        .await
+        .unwrap();
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert!(rendered.contains("handler_0"), "{rendered}");
+    assert!(!rendered.contains("C_0"), "{rendered}");
+    assert!(!rendered.contains("m_0"), "{rendered}");
+    assert!(rendered.contains("outlines trimmed (budget)"), "{rendered}");
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn symbol_less_whole_file_read_over_budget_is_head_trimmed_not_outlined() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut body = String::new();
+    for i in 1..=600 {
+        body.push_str(&format!(
+            "plain notes line number {i} with some padding text\n"
+        ));
+    }
+    fs::write(root.join("notes.txt"), body).unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                read_files: vec!["notes.txt".into()],
+                max_inline_bytes: Some(olem_proto::AGY_TOTAL_INLINE_CAP_BYTES),
+                ..Default::default()
+            },
+            Some("txt-sess"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !resp
+            .results
+            .iter()
+            .any(|i| matches!(i, ExploreResultItem::Outlines { .. }))
+    );
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert!(rendered.contains("... [truncated:"), "{rendered}");
+    assert!(rendered.len() <= olem_proto::AGY_TOTAL_INLINE_CAP_BYTES);
+    engine.shutdown().await;
+}
+
+fn numbered_fixture(root: &Path, name: &str, lines: usize, pad: usize) {
+    let mut body = String::new();
+    for i in 1..=lines {
+        body.push_str(&format!(
+            "pub fn line_{i:03}() {{ let _ = \"{}\"; }}\n",
+            "p".repeat(pad)
+        ));
+    }
+    fs::write(root.join(name), body).unwrap();
+}
+
+async fn explore_reads(
+    engine: &OlemEngine,
+    root: &Path,
+    session: &str,
+    reads: &[&str],
+    budget: Option<usize>,
+) -> ExploreResponse {
+    engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                read_files: reads.iter().map(|s| s.to_string()).collect(),
+                max_inline_bytes: budget,
+                ..Default::default()
+            },
+            Some(session),
+        )
+        .await
+        .unwrap()
+}
+
+fn slices_of(resp: &ExploreResponse) -> Vec<FileSliceResult> {
+    resp.results
+        .iter()
+        .find_map(|i| match i {
+            ExploreResultItem::Slices { slices } => Some(slices.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn partial_overlap_reads_split_into_cache_hit_and_raw_segments() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    numbered_fixture(root, "p.rs", 130, 4);
+    numbered_fixture(root, "other.rs", 20, 4);
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+
+    explore_reads(&engine, root, "s", &["p.rs:1-60"], None).await;
+
+    let second = explore_reads(&engine, root, "s", &["p.rs:40-120"], None).await;
+    let slices = slices_of(&second);
+    assert_eq!(slices.len(), 2, "{slices:?}");
+    assert!(slices[0].cache_hit);
+    assert_eq!((slices[0].start_line, slices[0].end_line), (40, 60));
+    assert!(
+        slices[0]
+            .content
+            .starts_with("[Cache Hit] L40-L60 unchanged since call #1")
+    );
+    assert!(!slices[1].cache_hit);
+    assert_eq!((slices[1].start_line, slices[1].end_line), (61, 120));
+    let rendered = crate::mcp::render_explore_mcp_text(&second);
+    assert!(!rendered.contains("line_040"), "{rendered}");
+    assert!(rendered.contains("61|pub fn line_061"), "{rendered}");
+
+    explore_reads(&engine, root, "s", &["other.rs"], None).await;
+    let third = explore_reads(&engine, root, "s", &["p.rs:1-120"], None).await;
+    let slices = slices_of(&third);
+    assert_eq!(slices.len(), 1);
+    assert!(slices[0].cache_hit);
+    assert_eq!((slices[0].start_line, slices[0].end_line), (1, 120));
+
+    let retry = explore_reads(&engine, root, "s", &["p.rs:1-120"], None).await;
+    let slices = slices_of(&retry);
+    assert!(!slices[0].cache_hit, "consecutive retry must reload raw");
+    assert!(slices[0].content.contains("line_001"));
+
+    fs::write(root.join("p.rs"), "pub fn changed() {}\n".repeat(130)).unwrap();
+    explore_reads(&engine, root, "s", &["other.rs:1-2"], None).await;
+    let after_edit = explore_reads(&engine, root, "s", &["p.rs:1-120"], None).await;
+    let slices = slices_of(&after_edit);
+    assert_eq!(slices.len(), 1);
+    assert!(!slices[0].cache_hit);
+    assert!(slices[0].content.contains("changed"));
+
+    numbered_fixture(root, "q.rs", 120, 4);
+    explore_reads(&engine, root, "s2", &["q.rs:1-60"], None).await;
+    let small_overlap = explore_reads(&engine, root, "s2", &["q.rs:56-100"], None).await;
+    let slices = slices_of(&small_overlap);
+    assert_eq!(slices.len(), 1);
+    assert!(!slices[0].cache_hit);
+    assert_eq!((slices[0].start_line, slices[0].end_line), (56, 100));
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn partial_overlap_under_tight_budget_defers_raw_segment_and_replays_real_lines() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    numbered_fixture(root, "r.rs", 300, 70);
+    numbered_fixture(root, "t.rs", 300, 70);
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    explore_reads(&engine, root, "s3", &["r.rs:1-60"], None).await;
+
+    let resp = explore_reads(
+        &engine,
+        root,
+        "s3",
+        &["r.rs:40-200", "t.rs:1-100"],
+        Some(2048),
+    )
+    .await;
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert!(
+        rendered.len() <= 2048,
+        "{} bytes\n{rendered}",
+        rendered.len()
+    );
+    assert!(rendered.contains("[Cache Hit] L40-L60"), "{rendered}");
+    let deferred = deferred_specs(&resp);
+    assert!(
+        deferred.iter().any(|s| s.starts_with("t.rs:")),
+        "{deferred:?}"
+    );
+
+    let replay = explore_reads(
+        &engine,
+        root,
+        "s3",
+        &deferred.iter().map(String::as_str).collect::<Vec<_>>(),
+        None,
+    )
+    .await;
+    let replayed = slices_of(&replay);
+    assert!(!replayed.is_empty());
+    for s in &replayed {
+        assert!(!s.cache_hit, "{s:?}");
+        assert!(s.content.contains(&format!("line_{:03}", s.start_line)));
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn matches_carry_enclosing_scope_only_for_small_result_sets() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("scope.rs"),
+        "pub fn alpha() {\n    let needle_a = 1;\n    let needle_b = 2;\n}\n\npub fn needle_fn() {\n    let x = 1;\n    let y = 2;\n}\n",
+    )
+    .unwrap();
+    let mut many = String::new();
+    for i in 0..30 {
+        many.push_str(&format!("pub fn many_{i}() {{ let wide_hit = {i}; }}\n"));
+    }
+    fs::write(root.join("many.rs"), many).unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                queries: vec![explore_regex("needle", 50), explore_regex("wide_hit", 50)],
+                ..Default::default()
+            },
+            Some("scope-sess"),
+        )
+        .await
+        .unwrap();
+    let small = resp
+        .results
+        .iter()
+        .find_map(|i| match i {
+            ExploreResultItem::Matches {
+                query_index: 0,
+                matches,
+                ..
+            } => Some(matches),
+            _ => None,
+        })
+        .unwrap();
+    let def = small.iter().find(|m| m.line == 6).unwrap();
+    assert_eq!(
+        def.scope.as_ref().map(|s| (s.start_line, s.end_line)),
+        Some((6, 9))
+    );
+    let body: Vec<_> = small
+        .iter()
+        .filter(|m| m.line == 2 || m.line == 3)
+        .collect();
+    assert!(
+        body.iter()
+            .all(|m| m.scope.as_ref().is_some_and(|s| s.name == "alpha"))
+    );
+    let big = resp
+        .results
+        .iter()
+        .find_map(|i| match i {
+            ExploreResultItem::Matches {
+                query_index: 1,
+                matches,
+                ..
+            } => Some(matches),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(big.len(), 30);
+    assert!(big.iter().all(|m| m.scope.is_none()));
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert_eq!(rendered.matches("@ alpha L1-4").count(), 1, "{rendered}");
+    assert!(
+        rendered.contains("6: pub fn needle_fn() { [→L9]"),
+        "{rendered}"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn zero_hit_restricted_query_gets_widening_note() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/a")).unwrap();
+    fs::create_dir_all(root.join("src/b")).unwrap();
+    fs::write(root.join("src/a/foo.rs"), "pub fn other() {}\n").unwrap();
+    fs::write(root.join("src/b/x.rs"), "\n\nfn target_fn() {}\n").unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let lexical = |pattern: &str, path: Option<&str>| ExploreQuery::Lexical {
+        pattern: pattern.into(),
+        path: path.map(String::from),
+        glob: None,
+        case_sensitive: Some(true),
+        word: None,
+        output_mode: None,
+        max_results: Some(20),
+    };
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                queries: vec![
+                    lexical("fn target_fn", Some("src/a")),
+                    lexical("nonexistent_zzz", None),
+                    lexical("nonexistent_zzz", Some(".")),
+                ],
+                ..Default::default()
+            },
+            Some("widen-sess"),
+        )
+        .await
+        .unwrap();
+    let notes: Vec<&String> = resp
+        .results
+        .iter()
+        .filter_map(|i| match i {
+            ExploreResultItem::Note { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].starts_with("[q#0: 0 matches under path=\"src/a\"; elsewhere: src/b/x.rs:3"));
+    let pos_matches = resp
+        .results
+        .iter()
+        .position(|i| matches!(i, ExploreResultItem::Matches { query_index: 0, .. }))
+        .unwrap();
+    assert!(matches!(
+        resp.results[pos_matches + 1],
+        ExploreResultItem::Note { .. }
+    ));
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn progressive_reads_keep_deduplicating_every_call() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    numbered_fixture(root, "prog.rs", 420, 4);
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+
+    explore_reads(&engine, root, "prog", &["prog.rs:245-320"], None).await;
+    let n1 = slices_of(&explore_reads(&engine, root, "prog", &["prog.rs:273-340"], None).await);
+    assert_eq!(n1.len(), 2, "{n1:?}");
+    assert!(n1[0].cache_hit && (n1[0].start_line, n1[0].end_line) == (273, 320));
+    assert!(!n1[1].cache_hit && (n1[1].start_line, n1[1].end_line) == (321, 340));
+
+    let n2 = slices_of(&explore_reads(&engine, root, "prog", &["prog.rs:300-400"], None).await);
+    let ranges: Vec<_> = n2
+        .iter()
+        .map(|s| (s.start_line, s.end_line, s.cache_hit))
+        .collect();
+    assert_eq!(
+        ranges,
+        vec![(300, 320, false), (321, 340, true), (341, 400, false)],
+        "{n2:?}"
+    );
+    assert!(n2[0].content.contains("line_300") && n2[2].content.contains("line_400"));
+
+    let n3 = slices_of(&explore_reads(&engine, root, "prog", &["prog.rs:321-340"], None).await);
+    assert!(
+        !n3[0].cache_hit,
+        "exact repeat of a range just answered with a notice must come back raw"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn max_results_overflow_keeps_definitions_and_reports_not_shown() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let comments: String = (0..60).map(|i| format!("// quota note {i}\n")).collect();
+    fs::write(root.join("a.rs"), comments).unwrap();
+    fs::write(root.join("z.rs"), "pub const QUOTA_LIMIT: u32 = 7;\n").unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                queries: vec![ExploreQuery::Lexical {
+                    pattern: "quota".into(),
+                    path: None,
+                    glob: None,
+                    case_sensitive: Some(false),
+                    word: None,
+                    output_mode: None,
+                    max_results: None,
+                }],
+                ..Default::default()
+            },
+            Some("rank-sess"),
+        )
+        .await
+        .unwrap();
+    let ExploreResultItem::Matches {
+        total_matches,
+        matches,
+        ..
+    } = &resp.results[0]
+    else {
+        panic!("expected Matches");
+    };
+    assert_eq!(*total_matches, 61);
+    assert!(matches.iter().any(|m| m.path == "z.rs" && m.line == 1));
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert!(rendered.contains("z.rs"), "{rendered}");
+    assert!(
+        rendered.contains(
+            "showing 50/61 matches (max_results, definitions first). Not shown: a.rs (+11)"
+        ),
+        "{rendered}"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn zero_hit_widening_shows_the_matching_lines_not_only_locations() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/a")).unwrap();
+    fs::create_dir_all(root.join("src/b")).unwrap();
+    fs::write(root.join("src/a/foo.rs"), "pub fn other() {}\n").unwrap();
+    fs::write(
+        root.join("src/b/x.rs"),
+        "fn target_fn() {}\nfn target_fn_two() {}\n",
+    )
+    .unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                queries: vec![ExploreQuery::Lexical {
+                    pattern: "fn target_fn".into(),
+                    path: Some("src/a".into()),
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: None,
+                    output_mode: None,
+                    max_results: Some(20),
+                }],
+                ..Default::default()
+            },
+            Some("widen-lines"),
+        )
+        .await
+        .unwrap();
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert!(
+        rendered.contains(
+            "[q#0: 0 matches under path=\"src/a\"; elsewhere: src/b/x.rs:1, src/b/x.rs:2]"
+        ),
+        "{rendered}"
+    );
+    assert!(rendered.contains("1: fn target_fn() {}"), "{rendered}");
+    assert!(rendered.contains("2: fn target_fn_two() {}"), "{rendered}");
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn definition_match_line_shows_full_multiline_signature() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("sig.rs"),
+        "pub struct S;\nimpl S {\n    async fn dispatch_apply(\n        &self,\n        root: PathBuf,\n        mut req: ApplyRequest,\n    ) -> Result<ApplyResponse> {\n        Ok(())\n    }\n}\n",
+    )
+    .unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                queries: vec![explore_regex("fn dispatch_apply", 20)],
+                ..Default::default()
+            },
+            Some("sig-sess"),
+        )
+        .await
+        .unwrap();
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert!(
+        rendered.contains("async fn dispatch_apply(&self, root: PathBuf, mut req: ApplyRequest) -> Result<ApplyResponse> [→L9]"),
+        "{rendered}"
+    );
+    engine.shutdown().await;
+}
+
+fn symbol_redirect_fixture(root: &Path, extra_definition: bool) {
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.rs"), "pub fn unrelated() {}\n").unwrap();
+    fs::write(
+        root.join("src/b.rs"),
+        "pub fn first() {}\n\npub fn target_fn(x: i32) -> i32 {\n    x + 1\n}\n",
+    )
+    .unwrap();
+    if extra_definition {
+        fs::write(root.join("src/c.rs"), "pub fn target_fn() {}\n").unwrap();
+    }
+}
+
+#[tokio::test]
+async fn symbol_miss_with_single_definition_elsewhere_redirects_and_serves_slice() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    symbol_redirect_fixture(root, false);
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = explore_reads(&engine, root, "redir", &["src/a.rs#target_fn"], None).await;
+    let slices = slices_of(&resp);
+    assert_eq!(slices.len(), 2, "{slices:?}");
+    assert!(
+        slices[0].content.starts_with(
+            "[Redirect] Symbol 'target_fn' is not in 'src/a.rs'; defined at src/b.rs:L3-L5"
+        ),
+        "{}",
+        slices[0].content
+    );
+    assert_eq!(slices[1].path, "src/b.rs");
+    assert!(slices[1].content.contains("x + 1"));
+    assert!(slices[1].rev.is_some());
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn symbol_miss_with_several_definitions_lists_them_and_unknown_symbol_keeps_old_error() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    symbol_redirect_fixture(root, true);
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = explore_reads(&engine, root, "redir2", &["src/a.rs#target_fn"], None).await;
+    let slices = slices_of(&resp);
+    assert_eq!(slices.len(), 1, "{slices:?}");
+    assert!(
+        slices[0].content.starts_with("[Error]"),
+        "{}",
+        slices[0].content
+    );
+    assert!(
+        slices[0]
+            .content
+            .contains("Defined elsewhere: src/b.rs:L3-L5, src/c.rs:L1-L1"),
+        "{}",
+        slices[0].content
+    );
+
+    let resp = explore_reads(
+        &engine,
+        root,
+        "redir2",
+        &["src/a.rs#no_such_symbol_zz"],
+        None,
+    )
+    .await;
+    let slices = slices_of(&resp);
+    assert!(
+        slices[0].content.contains("Available symbols"),
+        "{}",
+        slices[0].content
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn mid_symbol_slice_header_names_enclosing_function() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut body = String::from("pub fn before() {}\n\n");
+    body.push_str("pub fn big_handler() {\n");
+    for i in 0..30 {
+        body.push_str(&format!("    let v{i} = {i};\n"));
+    }
+    body.push_str("}\n");
+    fs::write(root.join("scoped.rs"), body).unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = explore_reads(
+        &engine,
+        root,
+        "slice-scope",
+        &[
+            "scoped.rs:10-14",
+            "scoped.rs:3-5",
+            "scoped.rs:1-2",
+            "scoped.rs:34-34",
+            "scoped.rs:32-34",
+        ],
+        None,
+    )
+    .await;
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert!(
+        rendered.contains(", in big_handler L3-34) ==="),
+        "{rendered}"
+    );
+    let slices = slices_of(&resp);
+    assert!(slices[0].scope.is_some());
+    assert!(slices[1].scope.is_none(), "{:?}", slices[1]);
+    assert!(slices[2].scope.is_none());
+    assert!(slices[3].scope.is_none(), "{:?}", slices[3]);
+    assert!(slices[4].scope.is_none(), "{:?}", slices[4]);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn converted_full_file_read_does_not_duplicate_explicit_outline() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut body = String::new();
+    for i in 1..=3000 {
+        if i % 50 == 1 {
+            body.push_str(&format!("pub fn section_{i}() -> u32 {{ {i} }}\n"));
+        } else {
+            body.push_str(&format!("// filler line {i}\n"));
+        }
+    }
+    fs::write(root.join("big.rs"), body).unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                outline_paths: vec!["big.rs".into()],
+                read_files: vec!["big.rs".into()],
+                max_inline_bytes: Some(olem_proto::AGY_TOTAL_INLINE_CAP_BYTES),
+                ..Default::default()
+            },
+            Some("dup-outline"),
+        )
+        .await
+        .unwrap();
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert_eq!(
+        rendered.matches("=== Outline big.rs").count(),
+        1,
+        "{rendered}"
+    );
+    assert!(rendered.contains("outline shown instead"), "{rendered}");
+    engine.shutdown().await;
+}
+
+async fn lexical_explore(
+    engine: &OlemEngine,
+    root: &Path,
+    pattern: &str,
+    path: Option<&str>,
+) -> (ExploreResponse, String) {
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                queries: vec![ExploreQuery::Lexical {
+                    pattern: pattern.into(),
+                    path: path.map(String::from),
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: None,
+                    output_mode: None,
+                    max_results: Some(20),
+                }],
+                ..Default::default()
+            },
+            Some("relax-sess"),
+        )
+        .await
+        .unwrap();
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    (resp, rendered)
+}
+
+#[tokio::test]
+async fn zero_hit_lexical_regex_like_pattern_is_retried_as_regex() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("a.rs"), "fn alpha_fn() {}\nfn beta_fn() {}\n").unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let (_, rendered) = lexical_explore(&engine, root, "alpha_fn|beta_fn", None).await;
+    assert!(
+        rendered.contains("[q#0: 0 literal matches; retried as regex]"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("fn alpha_fn() {}") && rendered.contains("fn beta_fn() {}"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("pattern=\"alpha_fn|beta_fn\""),
+        "{rendered}"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn zero_hit_lexical_identifier_tokens_and_word_lists_are_relaxed() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("a.rs"),
+        "// sends hard SIGKILL after the kill timeout\npub const FOO_LIMIT: u32 = 1;\n\npub const BAR_LIMIT: u32 = 2;\n",
+    )
+    .unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let (_, rendered) = lexical_explore(&engine, root, "hard_kill", None).await;
+    assert!(
+        rendered.contains("[q#0: 0 literal matches; showing lines containing all of: hard, kill (case-insensitive)]"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("sends hard SIGKILL after the kill timeout"),
+        "{rendered}"
+    );
+
+    let (_, rendered) = lexical_explore(&engine, root, "FOO_LIMIT BAR_LIMIT", None).await;
+    assert!(
+        rendered.contains("showing lines matching any of: FOO_LIMIT, BAR_LIMIT"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("FOO_LIMIT: u32") && rendered.contains("BAR_LIMIT: u32"),
+        "{rendered}"
+    );
+
+    let (resp, rendered) = lexical_explore(&engine, root, "zzz_qqq", None).await;
+    assert!(rendered.contains("total=0"), "{rendered}");
+    assert!(!rendered.contains("literal matches;"), "{rendered}");
+    assert!(matches!(
+        &resp.results[0],
+        ExploreResultItem::Matches {
+            total_matches: 0,
+            ..
+        }
+    ));
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn literal_pipe_hit_is_not_relaxed_and_scoped_regex_like_query_widens() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/a")).unwrap();
+    fs::create_dir_all(root.join("src/b")).unwrap();
+    fs::write(root.join("src/a/lit.txt"), "x = a|b\n").unwrap();
+    fs::write(root.join("src/a/foo.rs"), "pub fn other() {}\n").unwrap();
+    fs::write(
+        root.join("src/b/x.rs"),
+        "fn alpha_fn() {}\nfn beta_fn() {}\n",
+    )
+    .unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let (_, rendered) = lexical_explore(&engine, root, "a|b", Some("src/a/lit.txt")).await;
+    assert!(rendered.contains("x = a|b"), "{rendered}");
+    assert!(!rendered.contains("literal matches;"), "{rendered}");
+
+    let (_, rendered) = lexical_explore(&engine, root, "alpha_fn|beta_fn", Some("src/a")).await;
+    assert!(
+        rendered.contains("[q#0: 0 matches under path=\"src/a\"; elsewhere: "),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("fn alpha_fn() {}") && rendered.contains("fn beta_fn() {}"),
+        "{rendered}"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn outline_paths_expand_directories_into_source_files() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("big")).unwrap();
+    fs::create_dir_all(root.join("empty")).unwrap();
+    for n in ["a", "b", "c"] {
+        fs::write(
+            root.join(format!("src/{n}.rs")),
+            format!("pub fn {n}_fn() {{}}\n"),
+        )
+        .unwrap();
+    }
+    for i in 0..15 {
+        fs::write(
+            root.join(format!("big/f{i:02}.rs")),
+            format!("pub fn f{i}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let outline = |paths: &[&str]| ExploreRequest {
+        worktree_root: Some(root.to_path_buf()),
+        outline_paths: paths.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    };
+    let resp = engine
+        .explore_with_session(outline(&["src"]), Some("od"))
+        .await
+        .unwrap();
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert_eq!(
+        rendered.matches("=== Outline src/").count(),
+        3,
+        "{rendered}"
+    );
+
+    let resp = engine
+        .explore_with_session(outline(&["big"]), Some("od"))
+        .await
+        .unwrap();
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert_eq!(
+        rendered.matches("=== Outline big/").count(),
+        12,
+        "{rendered}"
+    );
+    assert!(rendered.contains("[dir big: outlined 12/15 source files; not outlined: big/f12.rs, big/f13.rs, big/f14.rs]"), "{rendered}");
+
+    let resp = engine
+        .explore_with_session(outline(&["empty"]), Some("od"))
+        .await
+        .unwrap();
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert!(
+        rendered.contains("[dir empty: no source files]"),
+        "{rendered}"
+    );
+    engine.shutdown().await;
+}
+
+#[test]
+fn read_file_specs_accept_range_placeholders() {
+    let range = |spec: &str| {
+        let r = parse_read_file_spec(spec);
+        (r.path, r.start_line, r.end_line, r.symbol)
+    };
+    assert_eq!(range("a.rs:s-40"), ("a.rs".into(), Some(1), Some(40), None));
+    assert_eq!(
+        range("a.rs:100-e"),
+        ("a.rs".into(), Some(100), Some(usize::MAX), None)
+    );
+    assert_eq!(
+        range("a.rs:s-e"),
+        ("a.rs".into(), Some(1), Some(usize::MAX), None)
+    );
+    assert_eq!(
+        range("a.rs:120-"),
+        ("a.rs".into(), Some(120), Some(usize::MAX), None)
+    );
+    assert_eq!(range("a.rs:-50"), ("a.rs".into(), Some(1), Some(50), None));
+    assert_eq!(
+        range("a.rs#s-e"),
+        ("a.rs".into(), Some(1), Some(usize::MAX), None)
+    );
+    assert_eq!(
+        range("a.rs#some-symbol"),
+        ("a.rs".into(), None, None, Some("some-symbol".into()))
+    );
+    assert_eq!(
+        range("a.rs:L10-L20"),
+        ("a.rs".into(), Some(10), Some(20), None)
+    );
+}
+
+#[tokio::test]
+async fn placeholder_range_reads_clamp_to_file_length() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    numbered_fixture(root, "p.rs", 30, 4);
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = explore_reads(&engine, root, "ph", &["p.rs:20-e"], None).await;
+    let slices = slices_of(&resp);
+    assert_eq!((slices[0].start_line, slices[0].end_line), (20, 30));
+    engine.shutdown().await;
+}
+
+async fn peek_reads(engine: &OlemEngine, root: &Path, reads: &[&str]) -> ExploreResponse {
+    engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                read_files: reads.iter().map(|s| s.to_string()).collect(),
+                internal_peek: true,
+                ..Default::default()
+            },
+            Some("peek"),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn internal_peek_reads_neither_arm_nor_trigger_insist_logic() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    numbered_fixture(root, "f.rs", 60, 4);
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    explore_reads(&engine, root, "peek", &["f.rs:1-40"], None).await;
+
+    let first = peek_reads(&engine, root, &["f.rs:10-20"]).await;
+    assert!(slices_of(&first)[0].cache_hit);
+    let second = peek_reads(&engine, root, &["f.rs:10-20"]).await;
+    assert!(slices_of(&second)[0].cache_hit, "{:?}", slices_of(&second));
+
+    let normal = explore_reads(&engine, root, "peek", &["f.rs:10-20"], None).await;
+    assert!(slices_of(&normal)[0].cache_hit);
+    let again = explore_reads(&engine, root, "peek", &["f.rs:10-20"], None).await;
+    assert!(!slices_of(&again)[0].cache_hit);
+
+    let fresh = peek_reads(&engine, root, &["f.rs:50-60"]).await;
+    let slices = slices_of(&fresh);
+    assert!(!slices[0].cache_hit && slices[0].content.contains("line_050"));
+    let follow = explore_reads(&engine, root, "peek", &["f.rs:50-60"], None).await;
+    assert!(slices_of(&follow)[0].cache_hit);
     engine.shutdown().await;
 }

@@ -3,7 +3,7 @@ use olem_firewall::{
     order_u_shaped, redact_json_strings, redact_secrets, redact_secrets_keep_lines,
 };
 use olem_proto::{
-    AGY_SLICE_INLINE_CAP_BYTES, ApplyRequest, ApplyResponse, CodeModeRequest, DaemonRequest,
+    ApplyRequest, ApplyResponse, CodeModeRequest, DaemonRequest,
     DaemonResponse, EditStatus, ExploreRequest, ExploreResponse, ExploreResultItem, HostKind,
     ImpactRequest, ImpactResponse, OlemMode, VerifyRequest, VerifyResponse, VerifyStatus,
 };
@@ -66,9 +66,10 @@ fn suggest_nested_field(context: &str, bad_key: &str) -> Option<&'static str> {
             "query:lexical" | "query:regex" | "query:ast" | "slice",
             "paths" | "file" | "files" | "dir",
         ) => Some("path"),
-        ("query:lexical" | "query:regex" | "query:ast", "query" | "text" | "regex") => {
-            Some("pattern")
-        }
+        (
+            "query:lexical" | "query:regex" | "query:ast",
+            "query" | "text" | "regex" | "q" | "term" | "search" | "keyword" | "needle" | "string",
+        ) => Some("pattern"),
         ("query:lexical" | "query:regex" | "query:ast", "limit") => Some("max_results"),
         ("query:ast", "language" | "file_type" | "fileType") => Some("lang"),
         ("query:git", "query" | "q" | "cmd" | "command" | "pattern") => Some("args"),
@@ -232,6 +233,24 @@ fn quote_git_arg_for_split(arg: &str) -> String {
     }
 }
 
+pub(crate) fn looks_like_regex(p: &str) -> bool {
+    if p.contains('|')
+        || p.contains(".*")
+        || p.contains(".+")
+        || p.contains("(?")
+        || p.starts_with('^')
+    {
+        return true;
+    }
+    if p.ends_with('$') && !p.ends_with("\\$") {
+        return true;
+    }
+    let chars: Vec<char> = p.chars().collect();
+    chars
+        .windows(2)
+        .any(|w| w[0] == '\\' && "sSbBwWdD().[]{}|+*?^$".contains(w[1]))
+}
+
 fn normalize_mcp_aliases(tool_name: &str, args: &mut JsonObject) -> Vec<String> {
     let mut notes = Vec::new();
     if matches!(
@@ -265,6 +284,12 @@ fn normalize_mcp_aliases(tool_name: &str, args: &mut JsonObject) -> Vec<String> 
                             Some("spill")
                         } else if qobj.contains_key("paths") {
                             Some("outline")
+                        } else if let Some(pat) = qobj.get("pattern").and_then(Value::as_str) {
+                            Some(if looks_like_regex(pat) {
+                                "regex"
+                            } else {
+                                "lexical"
+                            })
                         } else if qobj.contains_key("pattern") {
                             Some("lexical")
                         } else {
@@ -1079,6 +1104,23 @@ fn append_archive_capped_lines<T, FPath, FRender>(
     }
 }
 
+const MAX_NOT_SHOWN_PATHS: usize = 6;
+
+pub(crate) fn format_not_shown_list<S: AsRef<str>>(omitted: &[(S, usize)]) -> String {
+    let mut listed: Vec<String> = omitted
+        .iter()
+        .take(MAX_NOT_SHOWN_PATHS)
+        .map(|(p, n)| format!("{} (+{n})", p.as_ref()))
+        .collect();
+    if omitted.len() > MAX_NOT_SHOWN_PATHS {
+        listed.push(format!(
+            "(+{} more files)",
+            omitted.len() - MAX_NOT_SHOWN_PATHS
+        ));
+    }
+    listed.join(", ")
+}
+
 /// Renders a single `ExploreResultItem` as compact, unescaped plain text for MCP or per-item
 /// spill sizing. Returns `None` only when an `Outlines` or `Slices` item contains zero entries.
 pub(crate) fn render_explore_item_text(item: &ExploreResultItem) -> Option<String> {
@@ -1090,6 +1132,7 @@ pub(crate) fn render_explore_item_text(item: &ExploreResultItem) -> Option<Strin
             count_truncated,
             matches,
             files,
+            not_shown,
         } => {
             let plus = if *count_truncated { "+" } else { "" };
             let mut sec = format!(
@@ -1106,14 +1149,51 @@ pub(crate) fn render_explore_item_text(item: &ExploreResultItem) -> Option<Strin
                     },
                 );
             } else {
+                let last_path = std::cell::RefCell::new(String::new());
+                let last_scope: std::cell::RefCell<Option<olem_proto::MatchScope>> =
+                    std::cell::RefCell::new(None);
                 append_archive_capped_lines(
                     &mut sec,
                     matches,
                     |m| m.path.as_str(),
                     |out, m| {
-                        out.push_str(&format!("\n{}:{}:{}: {}", m.path, m.line, m.column, m.text));
+                        let mut last = last_path.borrow_mut();
+                        let mut cur_scope = last_scope.borrow_mut();
+                        if *last != m.path {
+                            out.push('\n');
+                            out.push_str(&m.path);
+                            last.clone_from(&m.path);
+                            *cur_scope = None;
+                        }
+                        let mut suffix = String::new();
+                        match &m.scope {
+                            Some(sc) if m.line == sc.start_line => {
+                                if sc.end_line > sc.start_line {
+                                    suffix = format!(" [→L{}]", sc.end_line);
+                                }
+                                *cur_scope = Some(sc.clone());
+                            }
+                            Some(sc) => {
+                                if cur_scope.as_ref() != Some(sc) {
+                                    out.push_str(&format!(
+                                        "\n  @ {} L{}-{}",
+                                        sc.name, sc.start_line, sc.end_line
+                                    ));
+                                    *cur_scope = Some(sc.clone());
+                                }
+                            }
+                            None => *cur_scope = None,
+                        }
+                        out.push_str(&format!("\n  {}: {}{suffix}", m.line, m.text.trim_start()));
                     },
                 );
+            }
+            if !not_shown.is_empty() && files.is_empty() {
+                sec.push_str(&format!(
+                    "\n[q#{query_index}: showing {}/{total_matches} matches (max_results, definitions first). Not shown: {}. Narrow with path/glob or a more specific pattern.]",
+                    matches.len(),
+                    format_not_shown_list(not_shown)
+                ));
             }
             Some(sec)
         }
@@ -1129,6 +1209,7 @@ pub(crate) fn render_explore_item_text(item: &ExploreResultItem) -> Option<Strin
                 return None;
             }
             let mut secs = Vec::with_capacity(outlines.len());
+            let mut tip_emitted = false;
             for o in outlines {
                 let mut sec = format!(
                     "=== Outline {} ({}, {}L) ===",
@@ -1137,14 +1218,13 @@ pub(crate) fn render_explore_item_text(item: &ExploreResultItem) -> Option<Strin
                     o.total_lines
                 );
                 for s in &o.symbols {
-                    sec.push_str(&format!(
-                        "\n  L{}-L{} [{}] {}: {}",
-                        s.start_line, s.end_line, s.kind, s.name, s.signature
-                    ));
+                    sec.push('\n');
+                    sec.push_str(&render_outline_symbol_line(s));
                 }
-                if o.total_lines >= 200 {
+                if o.total_lines >= 200 && !tip_emitted {
+                    tip_emitted = true;
                     sec.push_str(&format!(
-                        "\n  [Tip: fetch exact spans via olem_explore read_files: [\"{}#Symbol\", \"{}#imports\"] instead of full-file Read]",
+                        "\n  [Tip: read spans via read_files \"{}#Symbol\" or \"{}:s-e\"]",
                         o.path, o.path
                     ));
                 }
@@ -1156,25 +1236,7 @@ pub(crate) fn render_explore_item_text(item: &ExploreResultItem) -> Option<Strin
             if slices.is_empty() {
                 return None;
             }
-            let mut secs = Vec::with_capacity(slices.len());
-            for s in slices {
-                let hdr = if s.cache_hit {
-                    format!(
-                        "=== Slice {}:L{}-L{} ({}L, cache_hit=true, saved={}B) ===",
-                        s.path, s.start_line, s.end_line, s.total_lines, s.saved_bytes
-                    )
-                } else {
-                    format!(
-                        "=== Slice {}:L{}-L{} ({}L) ===",
-                        s.path, s.start_line, s.end_line, s.total_lines
-                    )
-                };
-                if s.content.is_empty() {
-                    secs.push(hdr);
-                } else {
-                    secs.push(format!("{hdr}\n{}", s.content));
-                }
-            }
+            let secs: Vec<String> = slices.iter().map(render_slice_section).collect();
             Some(secs.join("\n\n"))
         }
         ExploreResultItem::Spill(page) => {
@@ -1202,12 +1264,132 @@ pub(crate) fn render_explore_item_text(item: &ExploreResultItem) -> Option<Strin
             query_index,
             message,
         } => Some(format!("=== Error [q#{query_index}] ===\n{message}")),
+        ExploreResultItem::Note { text } => Some(text.clone()),
     }
+}
+
+pub(crate) fn render_slice_section(s: &olem_proto::FileSliceResult) -> String {
+    let hdr = if s.cache_hit {
+        format!(
+            "=== Slice {}:L{}-L{} ({}L, cache_hit=true, saved={}B) ===",
+            s.path, s.start_line, s.end_line, s.total_lines, s.saved_bytes
+        )
+    } else {
+        let within = s.scope.as_ref().map_or_else(String::new, |sc| {
+            format!("in {} L{}-{}", sc.name, sc.start_line, sc.end_line)
+        });
+        match (&s.rev, within.is_empty()) {
+            (Some(rev), false) => format!(
+                "=== Slice {}:L{}-L{} ({}L, rev={rev}, {within}) ===",
+                s.path, s.start_line, s.end_line, s.total_lines
+            ),
+            (Some(rev), true) => format!(
+                "=== Slice {}:L{}-L{} ({}L, rev={rev}) ===",
+                s.path, s.start_line, s.end_line, s.total_lines
+            ),
+            (None, false) => format!(
+                "=== Slice {}:L{}-L{} ({}L, {within}) ===",
+                s.path, s.start_line, s.end_line, s.total_lines
+            ),
+            (None, true) => format!(
+                "=== Slice {}:L{}-L{} ({}L) ===",
+                s.path, s.start_line, s.end_line, s.total_lines
+            ),
+        }
+    };
+    if s.content.is_empty() {
+        hdr
+    } else {
+        format!("{hdr}\n{}", s.content)
+    }
+}
+
+fn render_outline_symbol_line(s: &olem_proto::SymbolEntry) -> String {
+    let range = if s.start_line == s.end_line {
+        format!("L{}", s.start_line)
+    } else {
+        format!("L{}-{}", s.start_line, s.end_line)
+    };
+    let sig = s.signature.trim_end();
+    let sig = sig.strip_suffix('{').unwrap_or(sig).trim_end();
+    let last_segment = s.name.rsplit("::").next().unwrap_or(&s.name);
+    if sig.is_empty() || !sig.contains(last_segment) {
+        return if sig.is_empty() {
+            format!("  {range} [{}] {}", s.kind, s.name)
+        } else {
+            format!("  {range} [{}] {}: {sig}", s.kind, s.name)
+        };
+    }
+    let depth = s.name.matches("::").count();
+    format!("  {range} {}{sig}", "  ".repeat(depth))
+}
+
+/// Combines the caller-supplied budget with the host cap: the smaller of the two when both exist.
+pub(crate) fn effective_explore_budget(user: Option<usize>, host: HostKind) -> Option<usize> {
+    match (user, host.total_inline_cap_bytes()) {
+        (Some(u), Some(h)) => Some(u.min(h)),
+        (u, h) => u.or(h),
+    }
+}
+
+fn extract_safe_dotenv_keys(root: &Path, rel_path: &str) -> Option<Vec<String>> {
+    let p = Path::new(rel_path);
+    let fname = p.file_name()?.to_str()?;
+    let is_dotenv = fname == ".env" || fname.starts_with(".env.");
+    if !is_dotenv {
+        return None;
+    }
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        canon_root.join(p)
+    };
+    let canon = std::fs::canonicalize(candidate).ok()?;
+    if !canon.starts_with(&canon_root) {
+        return None;
+    }
+    let bytes = std::fs::read(&canon).ok()?;
+    let slice = &bytes[..bytes.len().min(16 * 1024)];
+    let text = std::str::from_utf8(slice).ok()?;
+    let mut keys = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let Some((k_raw, _)) = body.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim();
+        let valid_upper_env = !key.is_empty()
+            && key.len() <= 64
+            && key.as_bytes()[0].is_ascii_uppercase()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && redact_secrets(key).1 == 0;
+        if valid_upper_env && !keys.iter().any(|existing| existing == key) {
+            keys.push(key.to_string());
+            if keys.len() >= 32 {
+                break;
+            }
+        }
+    }
+    if keys.is_empty() { None } else { Some(keys) }
 }
 
 /// Renders an `ExploreResponse` as compact, unescaped plain text for MCP `ContentBlock::text`,
 /// preserving U-shaped attention ordering (signatures/errors top, excerpts middle, tests bottom).
 pub fn render_explore_mcp_text(resp: &ExploreResponse) -> String {
+    render_explore_mcp_text_for_root(resp, None)
+}
+
+pub fn render_explore_mcp_text_for_root(resp: &ExploreResponse, root: Option<&Path>) -> String {
     let mut parts: Vec<String> = Vec::new();
 
     if let Some(ref sid) = resp.spill_id {
@@ -1224,9 +1406,22 @@ pub fn render_explore_mcp_text(resp: &ExploreResponse) -> String {
     }
 
     if !resp.redacted_paths.is_empty() {
+        let formatted: Vec<String> = resp
+            .redacted_paths
+            .iter()
+            .map(|rp| {
+                if let Some(r) = root
+                    && let Some(keys) = extract_safe_dotenv_keys(r, rp)
+                {
+                    format!("{rp} (values withheld; keys: {})", keys.join(", "))
+                } else {
+                    rp.clone()
+                }
+            })
+            .collect();
         parts.push(format!(
             "[Redacted sensitive paths: {}]",
-            resp.redacted_paths.join(", ")
+            formatted.join(", ")
         ));
     }
 
@@ -1619,7 +1814,11 @@ impl DynamicDaemonRouter {
         }
     }
 
-    pub fn resolve_worktree(&self, explicit_wt: Option<&Path>, hint_path: Option<&Path>) -> PathBuf {
+    pub fn resolve_worktree(
+        &self,
+        explicit_wt: Option<&Path>,
+        hint_path: Option<&Path>,
+    ) -> PathBuf {
         if let Some(wt) = explicit_wt {
             let base = if wt.is_file() {
                 wt.parent().unwrap_or(wt)
@@ -1701,14 +1900,35 @@ impl DynamicDaemonRouter {
     }
 }
 
+fn is_line_range_tail(tail: &str) -> bool {
+    if tail
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '-' || c == 'L')
+    {
+        return true;
+    }
+    let Some((s, e)) = tail.split_once('-') else {
+        return false;
+    };
+    let side_ok = |side: &str, placeholders: &[&str]| {
+        let lower = side.to_ascii_lowercase();
+        lower.is_empty()
+            || placeholders.contains(&lower.as_str())
+            || side
+                .strip_prefix('L')
+                .unwrap_or(side)
+                .chars()
+                .all(|c| c.is_ascii_digit())
+    };
+    side_ok(s, &["s", "start"]) && side_ok(e, &["e", "end", "$"])
+}
+
 fn strip_read_file_spec_decorations(raw: &str) -> &str {
     let no_query = raw.split('?').next().unwrap_or(raw);
     let no_frag = no_query.split('#').next().unwrap_or(no_query);
     if let Some((prefix, tail)) = no_frag.rsplit_once(':')
         && !prefix.is_empty()
-        && tail
-            .chars()
-            .all(|c| c.is_ascii_digit() || c == '-' || c == 'L')
+        && is_line_range_tail(tail)
     {
         // Guard Windows drive prefix like `C:\foo` where `prefix` is 1 char
         if prefix.len() > 1 {
@@ -1757,7 +1977,11 @@ fn first_absolute_path_hint(args: &JsonObject) -> Option<PathBuf> {
     None
 }
 
-fn relativize_path_string_to_root(raw: &str, root: &Path, root_canon: Option<&Path>) -> Option<String> {
+fn relativize_path_string_to_root(
+    raw: &str,
+    root: &Path,
+    root_canon: Option<&Path>,
+) -> Option<String> {
     let trimmed = raw.trim();
     let clean_path_part = strip_read_file_spec_decorations(trimmed);
     let suffix = &trimmed[clean_path_part.len()..];
@@ -1767,20 +1991,32 @@ fn relativize_path_string_to_root(raw: &str, root: &Path, root_canon: Option<&Pa
     }
     if let Ok(rel) = p.strip_prefix(root) {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let norm = if rel_str.is_empty() { ".".to_string() } else { rel_str };
+        let norm = if rel_str.is_empty() {
+            ".".to_string()
+        } else {
+            rel_str
+        };
         return Some(format!("{norm}{suffix}"));
     }
     if let Some(rc) = root_canon {
         if let Ok(rel) = p.strip_prefix(rc) {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let norm = if rel_str.is_empty() { ".".to_string() } else { rel_str };
+            let norm = if rel_str.is_empty() {
+                ".".to_string()
+            } else {
+                rel_str
+            };
             return Some(format!("{norm}{suffix}"));
         }
         if let Ok(pc) = std::fs::canonicalize(p)
             && let Ok(rel) = pc.strip_prefix(rc)
         {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let norm = if rel_str.is_empty() { ".".to_string() } else { rel_str };
+            let norm = if rel_str.is_empty() {
+                ".".to_string()
+            } else {
+                rel_str
+            };
             return Some(format!("{norm}{suffix}"));
         }
     }
@@ -1841,7 +2077,7 @@ impl Drop for InFlightGuard {
 }
 
 /// Stdio MCP server supporting `lite` (3 tools) and `full`/`ultra` (5 tools), host-aware
-/// slice inline budgets (`--host agy` -> 8,600 B), and idle binary-update tracking.
+/// slice inline budgets (`--host dsh|agy|claude` total caps), and idle binary-update tracking.
 #[derive(Clone)]
 pub struct OlemMcpServer {
     backend: ExecutionBackend,
@@ -2013,7 +2249,8 @@ impl OlemMcpServer {
                 } else {
                     None
                 };
-                let resolved_root = router.resolve_worktree(explicit_wt.as_deref(), hint.as_deref());
+                let resolved_root =
+                    router.resolve_worktree(explicit_wt.as_deref(), hint.as_deref());
                 relativize_arg_paths_to_root(&mut args, &resolved_root);
                 Ok((resolved_root, Value::Object(args)))
             }
@@ -2066,9 +2303,7 @@ impl OlemMcpServer {
         mut req: ExploreRequest,
     ) -> Result<ExploreResponse> {
         req.worktree_root = Some(effective_root.clone());
-        if req.max_inline_bytes.is_none() && self.host == HostKind::Agy {
-            req.max_inline_bytes = Some(AGY_SLICE_INLINE_CAP_BYTES);
-        }
+        req.max_inline_bytes = effective_explore_budget(req.max_inline_bytes, self.host);
         match &self.backend {
             ExecutionBackend::Direct(engine) => {
                 engine
@@ -2277,8 +2512,12 @@ impl OlemMcpServer {
             "olem_explore" => {
                 let req: ExploreRequest = serde_json::from_value(args_val)
                     .map_err(|e| anyhow::anyhow!("invalid olem_explore arguments: {e}"))?;
-                let resp = self.dispatch_explore(effective_root, req).await?;
-                Ok(redact_secrets_keep_lines(&render_explore_mcp_text(&resp)).0)
+                let resp = self.dispatch_explore(effective_root.clone(), req).await?;
+                Ok(redact_secrets_keep_lines(&render_explore_mcp_text_for_root(
+                    &resp,
+                    Some(&effective_root),
+                ))
+                .0)
             }
             "olem_apply" => {
                 let req: ApplyRequest = serde_json::from_value(args_val)
@@ -2401,7 +2640,9 @@ impl ServerHandler for OlemMcpServer {
                     None,
                 ));
             }
-            let result_text = self.dispatch_tool_text(name, effective_root, args_val).await;
+            let result_text = self
+                .dispatch_tool_text(name, effective_root, args_val)
+                .await;
 
             match result_text {
                 Ok(text) => Ok(CallToolResponse::Complete(CallToolResult::success(vec![
@@ -2752,13 +2993,15 @@ mod tests {
         let resp = ExploreResponse {
             results: vec![ExploreResultItem::Slices {
                 slices: vec![olem_proto::FileSliceResult {
+                    rev: None,
+                    scope: None,
                     path: "src/lib.rs".into(),
                     start_line: 1,
                     end_line: 2,
                     total_lines: 2,
                     cache_hit: false,
                     saved_bytes: 0,
-                    content: "   1 | let msg = \"hello\";\n   2 | println!(\"{msg}\");".into(),
+                    content: "1|let msg = \"hello\";\n2|println!(\"{msg}\");".into(),
                 }],
             }],
             spill_id: None,
@@ -2963,6 +3206,7 @@ mod tests {
     #[test]
     fn render_explore_caps_archive_decoy_matches_only_when_primary_matches_exist() {
         let mut mixed_matches = vec![olem_proto::SearchMatch {
+            scope: None,
             path: "src/dto.rs".into(),
             line: 4,
             column: 1,
@@ -2970,6 +3214,7 @@ mod tests {
         }];
         for i in 0..20 {
             mixed_matches.push(olem_proto::SearchMatch {
+                scope: None,
                 path: format!("legacy/v1/order_{i:03}.rs"),
                 line: 2,
                 column: 1,
@@ -2983,9 +3228,13 @@ mod tests {
             count_truncated: false,
             matches: mixed_matches,
             files: vec![],
+            not_shown: vec![],
         })
         .unwrap();
-        assert!(mixed.contains("src/dto.rs:4:1: pub struct OrderDto"));
+        assert!(
+            mixed.contains("src/dto.rs\n  4: pub struct OrderDto"),
+            "{mixed}"
+        );
         assert!(mixed.contains("legacy/v1/order_000.rs"));
         assert!(mixed.contains("legacy/v1/order_001.rs"));
         assert!(!mixed.contains("legacy/v1/order_002.rs"));
@@ -2998,6 +3247,7 @@ mod tests {
 
         let pure_archive_matches: Vec<olem_proto::SearchMatch> = (0..10)
             .map(|i| olem_proto::SearchMatch {
+                scope: None,
                 path: format!("legacy/v1/order_{i:03}.rs"),
                 line: 2,
                 column: 1,
@@ -3011,6 +3261,7 @@ mod tests {
             count_truncated: false,
             matches: pure_archive_matches,
             files: vec![],
+            not_shown: vec![],
         })
         .unwrap();
         assert!(pure.contains("legacy/v1/order_009.rs"));
@@ -3259,6 +3510,15 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(foo_err.contains("unknown parameter 'foo'"), "{foo_err}");
+        let peek_err = srv
+            .invoke_tool_json("olem_explore", json!({ "internal_peek": true }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            peek_err.contains("unknown parameter 'internal_peek'"),
+            "{peek_err}"
+        );
 
         // (f) ambiguous top-level `query` still rejected with did-you-mean `queries`
         let q_err = srv
@@ -3418,6 +3678,282 @@ mod tests {
         assert!(!rendered_fail.contains("[Diagnostic |"));
         assert!(rendered_fail.contains("details: olem status --op mcp-op-1-2"));
     }
+
+    #[tokio::test]
+    async fn concurrent_session_reads_coalesce_and_dotenv_redaction_exposes_only_safe_keys() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mut src_body = String::new();
+        for i in 1..=80 {
+            src_body.push_str(&format!("pub fn helper_{i:02}() -> usize {{ {i} }}\n"));
+        }
+        std::fs::write(root.join("src/big.rs"), &src_body).unwrap();
+        std::fs::write(
+            root.join(".env"),
+            "# comment\nAPP_TIMEOUT=30s\nexport STRIPE_SECRET_KEY=SuperSecretValue\nlowercase_ignored=secret123\n",
+        )
+        .unwrap();
+
+        let engine = OlemEngine::open(root).unwrap();
+        let req_a = ExploreRequest {
+            read_files: vec!["src/big.rs".into(), "src/big.rs:1-10".into(), ".env".into()],
+            ..Default::default()
+        };
+        let req_b = ExploreRequest {
+            read_files: vec!["src/big.rs".into()],
+            ..Default::default()
+        };
+        let eng1 = engine.clone();
+        let eng2 = engine.clone();
+        let (r1, r2) = tokio::join!(
+            eng1.explore_with_session(req_a, Some("sess-concurrent")),
+            eng2.explore_with_session(req_b, Some("sess-concurrent"))
+        );
+        let resp1 = r1.unwrap();
+        let resp2 = r2.unwrap();
+
+        // Intra-batch second slice (`src/big.rs:1-10`) in resp1 MUST be a cache hit
+        let ExploreResultItem::Slices { slices: s1 } = &resp1.results[0] else {
+            panic!("expected slices in resp1");
+        };
+        assert_eq!(s1.len(), 2);
+        assert!(
+            s1[1].cache_hit,
+            "intra-batch sub-range must hit cache: {:?}",
+            s1[1]
+        );
+
+        // Across the two concurrent calls on `sess-concurrent`, exactly one `src/big.rs` full read
+        // loads raw text and the other MUST hit SessionReadMap!
+        let ExploreResultItem::Slices { slices: s2 } = &resp2.results[0] else {
+            panic!("expected slices in resp2");
+        };
+        assert_ne!(
+            s1[0].cache_hit, s2[0].cache_hit,
+            "concurrent identical session reads must serialize and deduplicate one call"
+        );
+
+        // Safe dotenv key skeleton: lists APP_TIMEOUT & STRIPE_SECRET_KEY, zero values or lowercase keys
+        let rendered = render_explore_mcp_text_for_root(&resp1, Some(root));
+        assert!(rendered.contains("APP_TIMEOUT"));
+        assert!(rendered.contains("STRIPE_SECRET_KEY"));
+        assert!(!rendered.contains("SuperSecretValue"));
+        assert!(!rendered.contains("lowercase_ignored"));
+        assert!(!rendered.contains("secret123"));
+
+        // Multi-slice inline isolation: 2 small files + 1 large file (>3KB cap) keeps small files inline
+        // without whole-response spill, and leaves truncated tail lines unread in SessionReadMap
+        std::fs::write(root.join("src/small.rs"), "pub const SMALL: u32 = 7;\n").unwrap();
+        let mut huge = String::new();
+        for i in 1..=220 {
+            huge.push_str(&format!(
+                "pub fn long_fn_{i:03}() -> usize {{ {i} * 1000 }}\n"
+            ));
+        }
+        std::fs::write(root.join("src/huge.rs"), &huge).unwrap();
+        let iso_resp = engine
+            .explore_with_session(
+                ExploreRequest {
+                    read_files: vec!["src/small.rs".into(), "src/huge.rs:1-200".into()],
+                    max_inline_bytes: Some(3000),
+                    ..Default::default()
+                },
+                Some("sess-iso"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            iso_resp.spill_id.is_none(),
+            "must not spill whole response when multi-slice isolation trims huge.rs"
+        );
+        let ExploreResultItem::Slices { slices: iso_slices } = &iso_resp.results[0] else {
+            panic!("expected inline slices");
+        };
+        assert!(iso_slices[0].content.contains("SMALL"));
+        assert!(iso_slices[1].content.contains("... [truncated: L"));
+        let tail_start = iso_slices[1].end_line + 1;
+        let tail_end = (tail_start + 40).min(200);
+        let tail_resp = engine
+            .explore_with_session(
+                ExploreRequest {
+                    read_files: vec![format!("src/huge.rs:{tail_start}-{tail_end}")],
+                    max_inline_bytes: Some(8000),
+                    ..Default::default()
+                },
+                Some("sess-iso"),
+            )
+            .await
+            .unwrap();
+        let ExploreResultItem::Slices {
+            slices: tail_slices,
+        } = &tail_resp.results[0]
+        else {
+            panic!("expected tail slices");
+        };
+        assert!(
+            !tail_slices[0].cache_hit,
+            "truncated unread tail must NOT false-hit SessionReadMap"
+        );
+        assert!(
+            tail_slices[0]
+                .content
+                .contains(&format!("long_fn_{tail_end:03}"))
+        );
+        engine.shutdown().await;
+    }
+
+    fn sym(
+        name: &str,
+        kind: &str,
+        start: usize,
+        end: usize,
+        signature: &str,
+    ) -> olem_proto::SymbolEntry {
+        olem_proto::SymbolEntry {
+            name: name.into(),
+            kind: kind.into(),
+            start_line: start,
+            end_line: end,
+            signature: signature.into(),
+        }
+    }
+
+    #[test]
+    fn render_matches_groups_by_path_without_column_and_indentation() {
+        let m = |path: &str, line: usize, text: &str| olem_proto::SearchMatch {
+            scope: None,
+            path: path.into(),
+            line,
+            column: 9,
+            text: text.into(),
+        };
+        let rendered = render_explore_item_text(&ExploreResultItem::Matches {
+            query_index: 0,
+            pattern: "foo".into(),
+            total_matches: 3,
+            count_truncated: false,
+            matches: vec![
+                m("src/a.rs", 47, "    /// leading spaces"),
+                m("src/a.rs", 173, "pub fn managed() -> usize {"),
+                m("src/b.rs", 9, "\t\tuse foo;"),
+            ],
+            files: vec![],
+            not_shown: vec![],
+        })
+        .unwrap();
+        assert_eq!(
+            rendered,
+            "=== Matches [q#0 pattern=\"foo\" total=3] ===\nsrc/a.rs\n  47: /// leading spaces\n  173: pub fn managed() -> usize {\nsrc/b.rs\n  9: use foo;"
+        );
+    }
+
+    #[test]
+    fn render_outline_is_compact_with_nested_indent_and_fallback() {
+        let outline = olem_proto::FileOutline {
+            path: "src/x.rs".into(),
+            grammar: olem_proto::GrammarId::Rust,
+            total_lines: 300,
+            symbols: vec![
+                sym("Widget", "struct", 5, 5, "pub struct Widget {"),
+                sym("Widget::new", "fn", 7, 12, "    pub fn new() -> Self {  "),
+                sym("Widget::inner::deep", "fn", 8, 9, "fn deep()"),
+                sym("odd", "const", 20, 21, "const OTHER: u8 = 1;"),
+                sym("empty", "mod", 30, 40, ""),
+            ],
+        };
+        let two = olem_proto::FileOutline {
+            path: "src/y.rs".into(),
+            total_lines: 400,
+            symbols: vec![],
+            ..outline.clone()
+        };
+        let rendered = render_explore_item_text(&ExploreResultItem::Outlines {
+            outlines: vec![outline, two],
+        })
+        .unwrap();
+        assert!(rendered.contains("\n  L5 pub struct Widget"), "{rendered}");
+        assert!(
+            rendered.contains("\n  L7-12       pub fn new() -> Self"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("\n  L8-9     fn deep()"), "{rendered}");
+        assert!(
+            rendered.contains("\n  L20-21 [const] odd: const OTHER: u8 = 1;"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("\n  L30-40 [mod] empty"), "{rendered}");
+        assert_eq!(rendered.matches("[Tip:").count(), 1, "{rendered}");
+        assert!(
+            rendered.contains(
+                "[Tip: read spans via read_files \"src/x.rs#Symbol\" or \"src/x.rs:s-e\"]"
+            )
+        );
+    }
+
+    #[test]
+    fn render_note_is_verbatim() {
+        let text = "[deferred (budget): call olem_explore again with read_files=[\"a.rs:1-2\"]]";
+        assert_eq!(
+            render_explore_item_text(&ExploreResultItem::Note { text: text.into() }).unwrap(),
+            text
+        );
+    }
+
+    #[test]
+    fn lexical_q_alias_normalizes_to_pattern_with_note() {
+        let mut args = json!({ "queries": [{ "kind": "lexical", "q": "foo" }] })
+            .as_object()
+            .cloned()
+            .unwrap();
+        let notes = normalize_mcp_aliases("olem_explore", &mut args);
+        assert_eq!(args["queries"][0]["pattern"], json!("foo"));
+        assert!(args["queries"][0].get("q").is_none());
+        assert_eq!(notes, vec!["queries[0].q→pattern"]);
+        for alias in ["term", "search", "keyword", "needle", "string"] {
+            let mut a = json!({ "queries": [{ "kind": "regex", alias: "x" }] })
+                .as_object()
+                .cloned()
+                .unwrap();
+            normalize_mcp_aliases("olem_explore", &mut a);
+            assert_eq!(a["queries"][0]["pattern"], json!("x"), "{alias}");
+        }
+    }
+
+    #[test]
+    fn effective_explore_budget_combines_user_and_host_caps() {
+        use olem_proto::{
+            AGY_TOTAL_INLINE_CAP_BYTES, CLAUDE_TOTAL_INLINE_CAP_BYTES, DSH_TOTAL_INLINE_CAP_BYTES,
+        };
+        assert_eq!(
+            effective_explore_budget(None, HostKind::Dsh),
+            Some(DSH_TOTAL_INLINE_CAP_BYTES)
+        );
+        assert_eq!(
+            effective_explore_budget(None, HostKind::Agy),
+            Some(AGY_TOTAL_INLINE_CAP_BYTES)
+        );
+        assert_eq!(
+            effective_explore_budget(None, HostKind::Claude),
+            Some(CLAUDE_TOTAL_INLINE_CAP_BYTES)
+        );
+        assert_eq!(effective_explore_budget(None, HostKind::Codex), None);
+        assert_eq!(effective_explore_budget(None, HostKind::Auto), None);
+        assert_eq!(
+            effective_explore_budget(Some(3000), HostKind::Dsh),
+            Some(3000)
+        );
+        assert_eq!(
+            effective_explore_budget(Some(100_000), HostKind::Dsh),
+            Some(DSH_TOTAL_INLINE_CAP_BYTES)
+        );
+        assert_eq!(
+            effective_explore_budget(Some(100_000), HostKind::Codex),
+            Some(100_000)
+        );
+        assert_eq!(effective_explore_budget(Some(1), HostKind::Claude), Some(1));
+    }
+
     #[test]
     fn verify_render_keeps_panic_block_from_tail_of_long_output() {
         let mut output = String::new();
@@ -3463,4 +3999,97 @@ mod tests {
         assert!(rendered.contains("panicked at"), "{rendered}");
     }
 
+    #[test]
+    fn regex_detection_and_kind_inference() {
+        for p in [
+            "a|b",
+            "fn .*x",
+            "foo\\s*\\(",
+            "^use ",
+            "x$",
+            "(?i)abc",
+            "cost $",
+            "cost\\$",
+        ] {
+            assert!(looks_like_regex(p), "{p}");
+        }
+        for p in ["dispatch_apply", "a.b", "Vec<u8>", "price(usd)"] {
+            assert!(!looks_like_regex(p), "{p}");
+        }
+        let kind_of = |pattern: &str| {
+            let mut args = serde_json::json!({"queries": [{"pattern": pattern}]})
+                .as_object()
+                .cloned()
+                .unwrap();
+            normalize_mcp_aliases("olem_explore", &mut args);
+            args["queries"][0]["kind"].as_str().unwrap().to_string()
+        };
+        assert_eq!(kind_of("foo\\s*\\("), "regex");
+        assert_eq!(kind_of("foo"), "lexical");
+    }
+
+    #[test]
+    fn slice_header_names_enclosing_symbol_only_when_scoped() {
+        let mut s = olem_proto::FileSliceResult {
+            path: "src/lib.rs".into(),
+            start_line: 20,
+            end_line: 30,
+            total_lines: 90,
+            cache_hit: false,
+            saved_bytes: 0,
+            content: "20|x".into(),
+            rev: Some("abc123".into()),
+            scope: None,
+        };
+        assert!(
+            render_slice_section(&s)
+                .starts_with("=== Slice src/lib.rs:L20-L30 (90L, rev=abc123) ===\n")
+        );
+        s.scope = Some(olem_proto::MatchScope {
+            name: "handler".into(),
+            start_line: 10,
+            end_line: 40,
+        });
+        assert!(render_slice_section(&s).starts_with(
+            "=== Slice src/lib.rs:L20-L30 (90L, rev=abc123, in handler L10-40) ===\n"
+        ));
+    }
+
+    #[test]
+    fn render_matches_shows_scope_markers() {
+        let sc = |name: &str, s: usize, e: usize| {
+            Some(olem_proto::MatchScope {
+                name: name.into(),
+                start_line: s,
+                end_line: e,
+            })
+        };
+        let m = |line: usize, text: &str, scope| olem_proto::SearchMatch {
+            path: "crates/x/lib.rs".into(),
+            line,
+            column: 1,
+            text: text.into(),
+            scope,
+        };
+        let rendered = render_explore_item_text(&ExploreResultItem::Matches {
+            query_index: 0,
+            pattern: "p".into(),
+            total_matches: 5,
+            count_truncated: false,
+            matches: vec![
+                m(825, "pub fn recover() {", sc("recover", 825, 897)),
+                m(533, "// one", sc("apply", 208, 812)),
+                m(652, "let prep = 1;", sc("apply", 208, 812)),
+                m(900, "const ONE: u8 = 1;", sc("one_liner", 900, 900)),
+                m(950, "plain", None),
+            ],
+            files: vec![],
+            not_shown: vec![],
+        })
+        .unwrap();
+        assert_eq!(
+            rendered,
+            "=== Matches [q#0 pattern=\"p\" total=5] ===\ncrates/x/lib.rs\n  825: pub fn recover() { [→L897]\n  @ apply L208-812\n  533: // one\n  652: let prep = 1;\n  900: const ONE: u8 = 1;\n  950: plain"
+        );
+    }
 }

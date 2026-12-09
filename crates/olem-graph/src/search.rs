@@ -21,6 +21,7 @@ use std::time::UNIX_EPOCH;
 
 use crate::grammars::AstLang;
 use crate::outline::extract_outline;
+use crate::rank::select_ranked_matches;
 
 const DEFAULT_MAX_RESULTS: usize = 50;
 const FILE_CACHE_SHARDS: usize = 16;
@@ -1190,6 +1191,7 @@ struct CompiledQuery {
     query_index: usize,
     pattern_raw: String,
     max_results: usize,
+    result_cap: usize,
     output_mode: SearchOutputMode,
     matcher: CompiledMatcher,
 }
@@ -1255,7 +1257,11 @@ pub fn execute_explore_indexed_cancellable(
                         .push(CompiledQuery {
                             query_index: idx,
                             pattern_raw: pattern.clone(),
-                            max_results: max_results.unwrap_or(DEFAULT_MAX_RESULTS),
+                            max_results: scan_cap(
+                                max_results.unwrap_or(DEFAULT_MAX_RESULTS),
+                                *output_mode,
+                            ),
+                            result_cap: max_results.unwrap_or(DEFAULT_MAX_RESULTS),
                             output_mode: output_mode.unwrap_or(SearchOutputMode::Content),
                             matcher: CompiledMatcher::PlainLiteral,
                         });
@@ -1269,7 +1275,11 @@ pub fn execute_explore_indexed_cancellable(
                                 .push(CompiledQuery {
                                     query_index: idx,
                                     pattern_raw: pattern.clone(),
-                                    max_results: max_results.unwrap_or(DEFAULT_MAX_RESULTS),
+                                    max_results: scan_cap(
+                                        max_results.unwrap_or(DEFAULT_MAX_RESULTS),
+                                        *output_mode,
+                                    ),
+                                    result_cap: max_results.unwrap_or(DEFAULT_MAX_RESULTS),
                                     output_mode: output_mode.unwrap_or(SearchOutputMode::Content),
                                     matcher: CompiledMatcher::Text {
                                         matcher: m,
@@ -1315,7 +1325,11 @@ pub fn execute_explore_indexed_cancellable(
                             .push(CompiledQuery {
                                 query_index: idx,
                                 pattern_raw: pattern.clone(),
-                                max_results: max_results.unwrap_or(DEFAULT_MAX_RESULTS),
+                                max_results: scan_cap(
+                                    max_results.unwrap_or(DEFAULT_MAX_RESULTS),
+                                    *output_mode,
+                                ),
+                                result_cap: max_results.unwrap_or(DEFAULT_MAX_RESULTS),
                                 output_mode: output_mode.unwrap_or(SearchOutputMode::Content),
                                 matcher: CompiledMatcher::Text {
                                     matcher: m,
@@ -1349,7 +1363,8 @@ pub fn execute_explore_indexed_cancellable(
                         .push(CompiledQuery {
                             query_index: idx,
                             pattern_raw: pattern.clone(),
-                            max_results: max_results.unwrap_or(DEFAULT_MAX_RESULTS),
+                            max_results: scan_cap(max_results.unwrap_or(DEFAULT_MAX_RESULTS), None),
+                            result_cap: max_results.unwrap_or(DEFAULT_MAX_RESULTS),
                             output_mode: SearchOutputMode::Content,
                             matcher: cm,
                         });
@@ -1548,6 +1563,7 @@ fn run_single_text_query_on_slice(
                         .map(|m| raw_line[..m.start().min(raw_line.len())].chars().count() + 1)
                         .unwrap_or(1);
                     slot_out.matches.push(SearchMatch {
+                        scope: None,
                         path: rel_path.to_string(),
                         line: line_idx + 1,
                         column: col,
@@ -1579,6 +1595,7 @@ fn run_single_text_query_on_slice(
                     .map(|m| trimmed[..m.start().min(trimmed.len())].chars().count() + 1)
                     .unwrap_or(1);
                 slot_out.matches.push(SearchMatch {
+                    scope: None,
                     path: rel_path.to_string(),
                     line: line_num as usize,
                     column: col,
@@ -1603,6 +1620,7 @@ fn run_single_text_query_on_slice(
                         .map(|m| raw_line[..m.start().min(raw_line.len())].chars().count() + 1)
                         .unwrap_or(1);
                     slot_out.matches.push(SearchMatch {
+                        scope: None,
                         path: rel_path.to_string(),
                         line: line_idx + 1,
                         column: col,
@@ -3094,6 +3112,7 @@ fn execute_query_group_single_pass(
                 count_truncated: false,
                 matches: Vec::new(),
                 files: Vec::new(),
+                not_shown: Vec::new(),
             })
             .collect());
     }
@@ -3125,6 +3144,7 @@ fn execute_query_group_single_pass(
                 count_truncated: false,
                 matches: Vec::new(),
                 files: Vec::new(),
+                not_shown: Vec::new(),
             })
             .collect());
     }
@@ -3393,6 +3413,7 @@ fn execute_query_group_single_pass(
                                         1
                                     };
                                     slot_out.matches.push(SearchMatch {
+                                        scope: None,
                                         path: f_entry.rel_path.clone(),
                                         line: line_idx + 1,
                                         column: col,
@@ -3486,6 +3507,7 @@ fn execute_query_group_single_pass(
                                 let snippet =
                                     m.text().lines().next().unwrap_or("").trim().to_string();
                                 slot_out.matches.push(SearchMatch {
+                                    scope: None,
                                     path: f_entry.rel_path.clone(),
                                     line: pos.line() + 1,
                                     column: pos.column(m.get_node()) + 1,
@@ -3529,13 +3551,15 @@ fn execute_query_group_single_pass(
                     match q.output_mode {
                         SearchOutputMode::Content => {
                             let collected = &mut collected_by_q[qi];
-                            if collected.len() < q.max_results {
+                            let pool_cap = q.max_results;
+                            if collected.len() < pool_cap {
                                 if let Some(first_sp) = fh.first_span {
                                     if let Some(text_arc) = text_opt.as_ref() {
                                         let rel = &files[fi].rel_path;
                                         let push_span =
                                             |sp: InlineMatchSpan, out: &mut Vec<SearchMatch>| {
                                                 out.push(SearchMatch {
+                                                    scope: None,
                                                     path: rel.clone(),
                                                     line: sp.line as usize,
                                                     column: sp.col as usize,
@@ -3546,14 +3570,14 @@ fn execute_query_group_single_pass(
                                             };
                                         push_span(first_sp, collected);
                                         for &sp in &fh.extra_spans {
-                                            if collected.len() >= q.max_results {
+                                            if collected.len() >= pool_cap {
                                                 break;
                                             }
                                             push_span(sp, collected);
                                         }
                                     }
                                 } else if !fh.matches.is_empty() {
-                                    let needed = q.max_results - collected.len();
+                                    let needed = pool_cap - collected.len();
                                     collected.extend(fh.matches.iter().take(needed).cloned());
                                 }
                             }
@@ -3674,13 +3698,26 @@ fn execute_query_group_single_pass(
 
     let mut final_items = Vec::with_capacity(q_len);
     for (qi, q) in queries.iter().enumerate() {
+        let pool = std::mem::take(&mut collected_by_q[qi]);
+        let pool_len = pool.len();
+        let (matches, mut not_shown) = select_ranked_matches(pool, q.result_cap);
+        if q.output_mode == SearchOutputMode::Content
+            && total_matches_by_q[qi] > pool_len
+            && !count_truncated_by_q[qi]
+        {
+            not_shown.push((
+                "(other files)".to_string(),
+                total_matches_by_q[qi] - pool_len,
+            ));
+        }
         final_items.push(ExploreResultItem::Matches {
             query_index: q.query_index,
             pattern: q.pattern_raw.clone(),
             total_matches: total_matches_by_q[qi],
             count_truncated: count_truncated_by_q[qi],
-            matches: std::mem::take(&mut collected_by_q[qi]),
+            matches,
             files: std::mem::take(&mut matched_files_by_q[qi]),
+            not_shown,
         });
     }
 
@@ -3690,18 +3727,47 @@ fn execute_query_group_single_pass(
     Ok(final_items)
 }
 
+fn scan_cap(max_results: usize, output_mode: Option<SearchOutputMode>) -> usize {
+    match output_mode.unwrap_or(SearchOutputMode::Content) {
+        SearchOutputMode::Content => (max_results * 4).min(max_results + 256),
+        _ => max_results,
+    }
+}
+
 fn resolve_safe_path_with_canon(canon_root: &Path, sub: &str) -> Option<PathBuf> {
     let candidate = if Path::new(sub).is_absolute() {
         PathBuf::from(sub)
     } else {
         canon_root.join(sub)
     };
-    let canon_cand = std::fs::canonicalize(&candidate).ok()?;
+    let canon_cand = match std::fs::canonicalize(&candidate) {
+        Ok(c) => c,
+        Err(_) => unique_stem_sibling(canon_root, &candidate)?,
+    };
     if canon_cand.starts_with(canon_root) {
         Some(canon_cand)
     } else {
         None
     }
+}
+
+fn unique_stem_sibling(canon_root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let name = candidate.file_name()?;
+    let parent = std::fs::canonicalize(candidate.parent()?).ok()?;
+    if !parent.starts_with(canon_root) {
+        return None;
+    }
+    let mut found: Option<PathBuf> = None;
+    for entry in std::fs::read_dir(&parent).ok()?.flatten() {
+        let path = entry.path();
+        if path.file_stem() == Some(name) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(path);
+        }
+    }
+    std::fs::canonicalize(found?).ok()
 }
 
 pub(crate) fn collect_walk_files_cached(canon_root: &Path) -> Result<Arc<Vec<WalkedFileEntry>>> {
@@ -3757,20 +3823,25 @@ fn collect_walk_files(
     // Fast in-memory glob filtering over the cached `(canon_root, sub_path)` file list:
     // avoids re-walking 50k+ directories on disk whenever a caller passes `glob`!
     if let Some(g) = glob {
-        let mut ob = OverrideBuilder::new(&search_root);
+        let glob_base = if search_root.is_file() {
+            search_root.parent().unwrap_or(&search_root).to_path_buf()
+        } else {
+            search_root.clone()
+        };
+        let mut ob = OverrideBuilder::new(&glob_base);
         ob.add(g).with_context(|| format!("invalid glob '{g}'"))?;
         let ov = ob.build()?;
         let base_files = collect_walk_files(canon_root, sub_path, None, redacted_paths, cancel)?;
         let filtered: Vec<WalkedFileEntry> = if base_files.len() >= 2048 {
             base_files
                 .par_iter()
-                .filter(|e| override_matches_entry(&ov, &search_root, &e.abs_path))
+                .filter(|e| override_matches_entry(&ov, &glob_base, &e.abs_path))
                 .cloned()
                 .collect()
         } else {
             base_files
                 .iter()
-                .filter(|e| override_matches_entry(&ov, &search_root, &e.abs_path))
+                .filter(|e| override_matches_entry(&ov, &glob_base, &e.abs_path))
                 .cloned()
                 .collect()
         };
@@ -4906,6 +4977,101 @@ export function renderBadge(p: Props) {
             "primary src/dto.rs must rank ahead of legacy/v1/* decoys: {:?}",
             matches.iter().map(|m| &m.path).collect::<Vec<_>>()
         );
+    }
+
+    fn quota_lexical(path: Option<&str>) -> ExploreRequest {
+        ExploreRequest {
+            queries: vec![ExploreQuery::Lexical {
+                pattern: "quota".into(),
+                path: path.map(str::to_string),
+                glob: None,
+                case_sensitive: Some(false),
+                word: None,
+                output_mode: None,
+                max_results: None,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn definitions_outrank_comment_lines_when_max_results_is_exceeded() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let comments: String = (0..60).map(|i| format!("// quota note {i}\n")).collect();
+        fs::write(root.join("a.rs"), comments).unwrap();
+        fs::write(root.join("z.rs"), "pub const QUOTA_LIMIT: u32 = 7;\n").unwrap();
+        let resp = execute_explore(root, &quota_lexical(None)).unwrap();
+        let ExploreResultItem::Matches {
+            total_matches,
+            matches,
+            not_shown,
+            ..
+        } = &resp.results[0]
+        else {
+            panic!("expected Matches");
+        };
+        assert_eq!(*total_matches, 61);
+        assert_eq!(matches.len(), 50);
+        assert!(matches.iter().any(|m| m.path == "z.rs"));
+        assert_eq!(not_shown, &vec![("a.rs".to_string(), 11)]);
+    }
+
+    #[test]
+    fn glob_combined_with_single_file_path_filters_by_name() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.rs"), "// dedup here\n").unwrap();
+        let run = |path: &str, glob: &str| -> usize {
+            let resp = execute_explore(
+                root,
+                &ExploreRequest {
+                    queries: vec![ExploreQuery::Regex {
+                        pattern: "dedup".into(),
+                        path: Some(path.into()),
+                        glob: Some(glob.into()),
+                        case_sensitive: Some(true),
+                        word: None,
+                        output_mode: None,
+                        max_results: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let ExploreResultItem::Matches { total_matches, .. } = &resp.results[0] else {
+                panic!("expected Matches");
+            };
+            *total_matches
+        };
+        assert_eq!(run("src/a.rs", "*.rs"), 1);
+        assert_eq!(run("src/a.rs", "*.ts"), 0);
+        assert_eq!(run("src", "*.rs"), 1);
+    }
+
+    #[test]
+    fn search_path_resolves_unique_extensionless_stem() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/worker.rs"), "// quota here\n").unwrap();
+        let resp = execute_explore(root, &quota_lexical(Some("src/worker"))).unwrap();
+        let ExploreResultItem::Matches { matches, .. } = &resp.results[0] else {
+            panic!("expected Matches");
+        };
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].path, "src/worker.rs");
+
+        fs::write(root.join("src/worker.ts"), "// quota there\n").unwrap();
+        let resp = execute_explore(root, &quota_lexical(Some("src/worker")));
+        let unresolved = match resp {
+            Err(_) => true,
+            Ok(r) => {
+                !matches!(&r.results[0], ExploreResultItem::Matches { matches, .. } if !matches.is_empty())
+            }
+        };
+        assert!(unresolved, "ambiguous stem must not resolve");
     }
 
     #[test]

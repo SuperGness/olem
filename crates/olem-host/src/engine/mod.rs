@@ -1,5 +1,7 @@
 mod apply;
 mod explore;
+mod explore_budget;
+mod explore_hints;
 mod impact_verify;
 #[cfg(test)]
 mod tests;
@@ -11,7 +13,7 @@ use olem_edit::{
     committed_journal_path_for_op, list_committed_journals, read_committed_journal,
     recover_pending_journals,
 };
-use olem_firewall::{is_sensitive_path, process_output, redact_secrets, redact_secrets_keep_lines};
+use olem_firewall::{is_sensitive_path, redact_secrets, redact_secrets_keep_lines};
 use olem_graph::{
     analyze_impact_shared, build_l0_map, build_warpgrep_prompt, compute_rust_stamps,
     compute_ts_stamps, compute_worktree_l0_stamp, configure_repo_walker,
@@ -22,17 +24,17 @@ use olem_graph::{
 };
 use olem_proto::{
     ApplyRequest, ApplyResponse, CodeModeRequest, CodeModeResponse, DEFAULT_SLICE_INLINE_CAP_BYTES,
-    DecodedFile, EditStatus, ExploreQuery, ExploreRequest, ExploreResponse, ExploreResultItem,
-    ExportedSymbolSig, FIREWALL_SPILL_THRESHOLD_BYTES, FileOutline, FileSliceResult, GrammarId,
-    HistoricalFixHint, ImpactRequest, ImpactResponse, MAX_EXPLORE_OUTLINES, MAX_EXPLORE_QUERIES,
-    MAX_EXPLORE_SLICES, RepoIdentity, SemanticIndexSnapshot, SliceRequest, TxLock, VerifyRequest,
-    VerifyResponse, VerifyScope, VerifyStatus, WorktreeIndexStats, discover_repo,
-    discover_repo_fast,
+    DEFAULT_TOTAL_INLINE_CAP_BYTES, DecodedFile, EditStatus, ExploreQuery, ExploreRequest,
+    ExploreResponse, ExploreResultItem, ExportedSymbolSig, FIREWALL_SPILL_THRESHOLD_BYTES,
+    FileOutline, FileSliceResult, GrammarId, HistoricalFixHint, ImpactRequest, ImpactResponse,
+    MAX_EXPLORE_OUTLINES, MAX_EXPLORE_QUERIES, MAX_EXPLORE_SLICES, RepoIdentity, SearchMatch,
+    SemanticIndexSnapshot, SliceRequest, TxLock, VerifyRequest, VerifyResponse, VerifyScope,
+    VerifyStatus, WorktreeIndexStats, discover_repo, discover_repo_fast,
 };
 use olem_store::{KvMutateTryOutcome, KvWriteOutcome, OverlayFileEntry, StoreHandle};
 use parking_lot::Mutex;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -442,7 +444,7 @@ struct ReadSpanRecord {
     start_line: usize,
     end_line: usize,
     loaded_at_call: u64,
-    last_cache_hit_call: Option<u64>,
+    last_hit: Option<(u64, usize, usize)>,
 }
 
 #[derive(Default)]
@@ -470,7 +472,6 @@ struct PendingSliceCommit {
     call_seq: u64,
     saved_bytes_added: usize,
     loaded_spans: Vec<((PathBuf, String), usize, usize)>,
-    prior_entries_snapshot: HashMap<(PathBuf, String), Vec<ReadSpanRecord>>,
 }
 
 type SemanticCacheMap = HashMap<(String, String), (String, String, Arc<SemanticIndexSnapshot>)>;
@@ -483,6 +484,7 @@ pub struct OlemEngine {
     pub store: StoreHandle,
     runtime_instance_id: Arc<str>,
     read_dedup: Arc<Mutex<SessionReadRegistry>>,
+    session_read_locks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     tx_mutex: Arc<tokio::sync::Mutex<()>>,
     op_locks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     recent_ops: Arc<Mutex<OpRegistry>>,
@@ -506,6 +508,7 @@ impl OlemEngine {
             store,
             runtime_instance_id,
             read_dedup: Arc::new(Mutex::new(SessionReadRegistry::default())),
+            session_read_locks: Arc::new(Mutex::new(HashMap::new())),
             tx_mutex: Arc::new(tokio::sync::Mutex::new(())),
             op_locks: Arc::new(Mutex::new(HashMap::new())),
             recent_ops: Arc::new(Mutex::new(OpRegistry::default())),
@@ -527,6 +530,7 @@ impl OlemEngine {
             store,
             runtime_instance_id,
             read_dedup: Arc::new(Mutex::new(SessionReadRegistry::default())),
+            session_read_locks: Arc::new(Mutex::new(HashMap::new())),
             tx_mutex: Arc::new(tokio::sync::Mutex::new(())),
             op_locks: Arc::new(Mutex::new(HashMap::new())),
             recent_ops: Arc::new(Mutex::new(OpRegistry::default())),
@@ -548,6 +552,19 @@ impl OlemEngine {
         }
         let m = Arc::new(tokio::sync::Mutex::new(()));
         g.insert(op_id.to_string(), Arc::downgrade(&m));
+        m
+    }
+
+    pub(super) fn session_read_lock_for(&self, session_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut g = self.session_read_locks.lock();
+        if let Some(existing) = g.get(session_key).and_then(|w| w.upgrade()) {
+            return existing;
+        }
+        if g.len() > MAX_ACTIVE_DEDUP_SESSIONS * 2 {
+            g.retain(|_, w| w.strong_count() > 0);
+        }
+        let m = Arc::new(tokio::sync::Mutex::new(()));
+        g.insert(session_key.to_string(), Arc::downgrade(&m));
         m
     }
 
@@ -922,19 +939,28 @@ fn append_continuity_entry(repo: &RepoIdentity, line: &str) {
     let _ = fs::write(&path, format!("{joined}\n"));
 }
 
-fn parse_line_range_token(token: &str) -> Option<(usize, usize)> {
-    let clean = token.trim_start_matches('L');
-    if let Some((s, e)) = clean.split_once('-') {
-        if let (Ok(start), Ok(end)) = (
-            s.parse::<usize>(),
-            e.trim_start_matches('L').parse::<usize>(),
-        ) {
-            return Some((start, end));
-        }
-    } else if let Ok(single) = clean.parse::<usize>() {
-        return Some((single, single));
+fn parse_range_side(side: &str, placeholders: &[&str], default: usize) -> Option<usize> {
+    let lower = side.to_ascii_lowercase();
+    if lower.is_empty() || placeholders.contains(&lower.as_str()) {
+        return Some(default);
     }
-    None
+    side.strip_prefix('L').unwrap_or(side).parse::<usize>().ok()
+}
+
+fn parse_line_range_token(token: &str) -> Option<(usize, usize)> {
+    if let Some((s, e)) = token.split_once('-') {
+        if s.is_empty() && e.is_empty() {
+            return None;
+        }
+        let start = parse_range_side(s, &["s", "start"], 1)?;
+        let end = parse_range_side(e, &["e", "end", "$"], usize::MAX)?;
+        return Some((start, end));
+    }
+    token
+        .trim_start_matches('L')
+        .parse::<usize>()
+        .ok()
+        .map(|single| (single, single))
 }
 
 fn parse_read_file_spec(spec: &str) -> SliceRequest {

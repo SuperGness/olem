@@ -75,6 +75,10 @@ Olem 是一个用 Rust 2024 编写的本地代码智能引擎，编译为**单�
 - 单次最多 **20 条查询**（词法、正则、`ast-grep` 模式、Git 只读状态、`spill_id` 取回）与 **40 个文件大纲**。
 - 内置 10 种语言：Rust、TypeScript、TSX、JavaScript、Python、Go、Java、C、C++、Bash。
 - 支持 `path#Symbol` 符号切片与 `path:start-end` 行范围读取；未变化的文件命中会话缓存（`[Cache Hit]`），`?fresh` 可强制刷新。
+- 响应按宿主总预算自适应收敛（DSH 7.7 KB、Antigravity 9.5 KB、Claude Code 46 KB）：先对匹配、大纲与 Git 输出做结构化降级，再对读取内容小文件优先放行、必要时截断或改为大纲；超出预算的范围以可直接复制的 `read_files` 列出，不再整体溢出到 FTS5。
+- 与本会话已读范围部分重叠的读取只返回新增行，重叠部分以 `[Cache Hit] Lx-Ly` 提示代替；刚用提示回答过的范围再次请求时重新返回原文。
+- 结果较少时，匹配行带所在符号标记（`[→L结束行]` 或 `@ 符号 L起-止`），便于下一步直接读取 `path#Symbol`；带 `path` / `glob` 限定却零命中的查询，会提示其他位置的少量命中。
+- 切片使用 `行号|代码` 格式，表头携带 `rev=xxxxxx` 内容版本。
 
 ### `olem_impact` · 影响面分析
 

@@ -80,18 +80,21 @@ mod tests {
     fn warpgrep_prompt_and_pruning_handle_array_object_and_fenced_responses() {
         let matches = vec![
             SearchMatch {
+                scope: None,
                 path: "src/billing.rs".into(),
                 line: 12,
                 column: 5,
                 text: "pub fn compute_total(x: i64) -> i64".into(),
             },
             SearchMatch {
+                scope: None,
                 path: "docs/notes.md".into(),
                 line: 4,
                 column: 1,
                 text: "// mention of compute_total in comment".into(),
             },
             SearchMatch {
+                scope: None,
                 path: "src/checkout.rs".into(),
                 line: 30,
                 column: 9,
