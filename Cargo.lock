@@ -2034,7 +2034,6 @@ dependencies = [
  "rquickjs",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "windows-sys",
 ]
