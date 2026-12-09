@@ -3,10 +3,189 @@ use olem_proto::{CodeModeRequest, CodeModeResponse, CodeModeStatus};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::process::{Child, Command};
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 
-use crate::worker::{DEFAULT_COOP_TIMEOUT_MS, DEFAULT_KILL_TIMEOUT_MS, WorkerEnvelope};
+use crate::worker::{
+    DEFAULT_COOP_TIMEOUT_MS, DEFAULT_KILL_TIMEOUT_MS, DEFAULT_MAX_OUTPUT_BYTES, MAX_ERROR_BYTES,
+    MAX_OUTPUT_BYTES, WorkerEnvelope, encode_envelope, failure_response, limit_response,
+    validate_request,
+};
+
+const MAX_CONCURRENT_WORKERS: usize = 4;
+// Only Code Mode consumes these permits. SDK Explore/Impact requests never wait on them.
+// Fail-fast admission bounds both active workers and queued request memory.
+static WORKER_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_WORKERS);
+const RSS_BACKSTOP_BYTES: u64 = 256 * 1024 * 1024;
+// Worst-case JSON escaping for both bounded text fields, plus fixed protocol metadata.
+const MAX_STDOUT_BYTES: usize = 6 * (MAX_OUTPUT_BYTES + MAX_ERROR_BYTES) + 2048;
+const MAX_STDERR_BYTES: usize = 8 * 1024;
+
+#[derive(Clone, Copy)]
+struct Deadlines {
+    coop: Instant,
+    kill: Instant,
+    reap: Instant,
+}
+
+impl Deadlines {
+    fn new(started: Instant, coop_ms: u64, kill_ms: u64) -> Self {
+        let kill = started + Duration::from_millis(kill_ms);
+        Self {
+            coop: started + Duration::from_millis(coop_ms),
+            kill,
+            // Fixed absolute cleanup allowance: default kill at 650ms, reap by 690ms.
+            reap: kill + Duration::from_millis(40),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Capture {
+    bytes: Vec<u8>,
+    overflow: bool,
+}
+
+async fn capture_bounded(
+    mut reader: impl AsyncRead + Unpin,
+    limit: usize,
+) -> std::io::Result<Capture> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let remaining = limit - bytes.len();
+        let read_len = chunk.len().min(remaining.saturating_add(1));
+        let n = reader.read(&mut chunk[..read_len]).await?;
+        let keep = n.min(remaining);
+        bytes.extend_from_slice(&chunk[..keep]);
+        if n == 0 || n > remaining {
+            // Closing the pipe on overflow prevents an unbounded drain task as well.
+            return Ok(Capture {
+                bytes,
+                overflow: n > remaining,
+            });
+        }
+    }
+}
+
+struct CaptureTask(Option<JoinHandle<std::io::Result<Capture>>>);
+impl CaptureTask {
+    fn spawn(reader: impl AsyncRead + Unpin + Send + 'static, limit: usize) -> Self {
+        Self(Some(tokio::spawn(capture_bounded(reader, limit))))
+    }
+
+    async fn finish(&mut self, deadline: Instant) -> Result<Capture> {
+        let task = self.0.as_mut().context("worker reader already joined")?;
+        match tokio::time::timeout_at(deadline.into(), task).await {
+            Ok(result) => {
+                self.0.take();
+                Ok(result.context("worker reader task failed")??)
+            }
+            Err(_) => {
+                self.abort_and_join().await;
+                anyhow::bail!("worker pipe remained open at absolute deadline")
+            }
+        }
+    }
+
+    async fn abort_and_join(&mut self) {
+        if let Some(task) = self.0.as_mut() {
+            task.abort();
+            let _ = task.await;
+            // Keep ownership until the await completes: an outer deadline may cancel
+            // finish() while it is joining, and the cleanup path must still join it.
+            self.0.take();
+        }
+    }
+}
+impl Drop for CaptureTask {
+    fn drop(&mut self) {
+        // Also cover caller cancellation. Normal timeout paths explicitly await abort.
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
+
+struct KillTreeOnDrop(Option<olem_proto::ProcessTreeGuard>);
+impl KillTreeOnDrop {
+    fn kill(&mut self) {
+        if let Some(guard) = self.0.take() {
+            guard.kill_tree();
+        }
+    }
+}
+impl Drop for KillTreeOnDrop {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+async fn transfer_and_wait(
+    child: &mut Child,
+    mut stdin: impl AsyncWrite + Unpin,
+    payload: &[u8],
+    coop: Instant,
+) -> std::io::Result<std::process::ExitStatus> {
+    let first_stage = tokio::time::timeout_at(coop.into(), async {
+        stdin.write_all(payload).await?;
+        stdin.flush().await?;
+        child.wait().await
+    })
+    .await;
+    // Includes a blocked/partial stdin write: EOF is still sent at the same absolute 500ms point.
+    drop(stdin);
+    match first_stage {
+        Ok(result) => result,
+        Err(_) => child.wait().await,
+    }
+}
+
+/// Best-effort resident-memory sampling, not an OS hard RSS limit. Unix JobQuotaLimits
+/// are intentionally NOT relied on. No cgroups, task_for_pid rights or sandbox widening.
+fn worker_rss(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut info: libc::proc_taskinfo = std::mem::zeroed();
+        let size = std::mem::size_of_val(&info) as libc::c_int;
+        let read = libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&mut info as *mut libc::proc_taskinfo).cast(),
+            size,
+        );
+        (read == size).then_some(info.pti_resident_size)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+        let pages = raw.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        (page_size > 0).then(|| pages.saturating_mul(page_size as u64))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+async fn rss_exceeded(pid: Option<u32>) -> u64 {
+    let mut interval = tokio::time::interval(Duration::from_millis(10));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        if let Some(rss) = pid
+            .and_then(worker_rss)
+            .filter(|rss| *rss > RSS_BACKSTOP_BYTES)
+        {
+            return rss;
+        }
+    }
+}
 
 fn resolve_olem_worker_bin() -> Result<PathBuf> {
     if let Ok(explicit) = std::env::var("OLEM_WORKER_BIN") {
@@ -392,10 +571,10 @@ pub(crate) fn apply_macos_worker_seatbelt(
     }
 }
 
-/// Spawns an isolated `olem __code-mode-worker` subprocess and enforces the two-stage deadline:
-/// 1. `coop_timeout_ms` (default 500 ms): closes worker stdin to trigger cooperative interrupt.
-/// 2. `kill_timeout_ms` (default 650 ms): sends hard `SIGKILL` and reaps child, returning to
-///    caller within `< 700 ms`.
+/// Spawns a fresh worker/runtime after bounded, fail-fast admission. Absolute deadlines
+/// start at entry and cover preparation, transfer, native work, JS, serialization and pipes:
+/// 500ms closes stdin, 650ms kills the tree, with an absolute 40ms reap allowance, so with the
+/// default deadlines the caller gets its result within `< 700 ms`.
 pub async fn run_code_mode(
     worktree_root: &Path,
     daemon_socket: Option<&Path>,
@@ -403,6 +582,35 @@ pub async fn run_code_mode(
     req: CodeModeRequest,
 ) -> Result<CodeModeResponse> {
     let started = Instant::now();
+    if let Err(error) = validate_request(&req) {
+        return Ok(failure_response(
+            started,
+            CodeModeStatus::RuntimeError,
+            &error.to_string(),
+        ));
+    }
+    let _permit = match WORKER_SLOTS.try_acquire() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return Ok(failure_response(
+                started,
+                CodeModeStatus::RuntimeError,
+                "code_mode worker capacity exhausted; retry after an active request finishes",
+            ));
+        }
+    };
+    if [Some(worktree_root), daemon_socket, db_path]
+        .into_iter()
+        .flatten()
+        .any(|path| path.as_os_str().len() > 16 * 1024)
+    {
+        return Ok(failure_response(
+            started,
+            CodeModeStatus::RuntimeError,
+            "worker path exceeds byte limit",
+        ));
+    }
+    let max_output = req.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
     let coop_ms = req.coop_timeout_ms.unwrap_or(DEFAULT_COOP_TIMEOUT_MS);
     let kill_ms = req
         .kill_timeout_ms
@@ -416,8 +624,18 @@ pub async fn run_code_mode(
         db_path: db_path.map(Path::to_path_buf),
         request: req,
     };
-    let mut payload = serde_json::to_string(&envelope)?;
-    payload.push('\n');
+    let payload = match encode_envelope(&envelope) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return Ok(failure_response(
+                started,
+                CodeModeStatus::RuntimeError,
+                &error.to_string(),
+            ));
+        }
+    };
+    let deadlines = Deadlines::new(started, coop_ms, kill_ms);
+    drop(envelope);
 
     #[cfg(target_os = "linux")]
     let disable_os_sandbox =
@@ -462,120 +680,386 @@ pub async fn run_code_mode(
         }
     }
 
-    let mut child = cmd
+    if Instant::now() >= deadlines.coop {
+        return Ok(failure_response(
+            started,
+            CodeModeStatus::TimedOutCooperative,
+            "code_mode deadline expired during worker preparation",
+        ));
+    }
+    let child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn {}", olem_bin.display()))?;
-    let tree_guard = olem_proto::ProcessTreeGuard::attach_tokio_child(
+    supervise_child(child, &payload, started, deadlines, max_output).await
+}
+
+async fn supervise_child(
+    mut child: Child,
+    payload: &[u8],
+    started: Instant,
+    deadlines: Deadlines,
+    max_output: usize,
+) -> Result<CodeModeResponse> {
+    let mut tree_guard = KillTreeOnDrop(Some(olem_proto::ProcessTreeGuard::attach_tokio_child(
         &child,
         olem_proto::JobQuotaLimits {
-            process_memory_bytes: Some(256 * 1024 * 1024),
+            // Effective on Windows only (Job process committed-memory limit, not RSS).
+            process_memory_bytes: Some(RSS_BACKSTOP_BYTES as usize),
             active_processes: Some(4),
             isolate_ui: true,
         },
-    );
+    )));
+    let pid = child.id();
+    let stdin = child.stdin.take().context("missing worker stdin")?;
+    let stdout = child.stdout.take().context("missing worker stdout")?;
+    let stderr = child.stderr.take().context("missing worker stderr")?;
+    // Start readers BEFORE sending the envelope, avoiding full-duplex pipe deadlock.
+    let mut stdout_task = CaptureTask::spawn(stdout, MAX_STDOUT_BYTES);
+    let mut stderr_task = CaptureTask::spawn(stderr, MAX_STDERR_BYTES);
 
-    let mut stdin = child.stdin.take().context("missing worker stdin")?;
-    let mut stdout = child.stdout.take().context("missing worker stdout")?;
-    let mut stderr = child.stderr.take().context("missing worker stderr")?;
+    enum Completion {
+        Finished(Result<(std::process::ExitStatus, Capture, Capture)>),
+        TimedOut,
+        Rss(u64),
+    }
+    let completion = {
+        let exchange = async {
+            let status = transfer_and_wait(&mut child, stdin, payload, deadlines.coop).await?;
+            let (out, err) = tokio::join!(
+                stdout_task.finish(deadlines.kill),
+                stderr_task.finish(deadlines.kill)
+            );
+            Ok((status, out?, err?))
+        };
+        tokio::select! {
+            biased;
+            result = tokio::time::timeout_at(deadlines.kill.into(), exchange) => match result {
+                Ok(result) if Instant::now() < deadlines.kill => Completion::Finished(result),
+                _ => Completion::TimedOut,
+            },
+            rss = rss_exceeded(pid) => Completion::Rss(rss),
+        }
+    };
 
-    stdin.write_all(payload.as_bytes()).await?;
-    stdin.flush().await?;
-    // Keep `stdin` open until `coop_ms` so dropping `stdin` signals cooperative cancel!
+    // Kill descendants even after the direct child exits: they may still own inherited pipes.
+    // No new relative timeout is granted to transfer, readers or reaping.
+    tree_guard.kill();
+    if !matches!(&completion, Completion::Finished(Ok(_))) {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout_at(deadlines.reap.into(), child.wait()).await;
+    }
+    tokio::join!(stdout_task.abort_and_join(), stderr_task.abort_and_join());
 
-    let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf).await;
-        buf
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf).await;
-        buf
-    });
-
-    let coop_deadline = started + Duration::from_millis(coop_ms);
-    let kill_deadline = started + Duration::from_millis(kill_ms);
-
-    let mut killed = false;
-    let exit_status =
-        match tokio::time::timeout_at(tokio::time::Instant::from_std(coop_deadline), child.wait())
-            .await
-        {
-            Ok(res) => {
-                drop(stdin);
-                Some(res?)
-            }
-            Err(_) => {
-                // Stage 1 (500 ms): Close stdin to trigger cooperative interrupt inside worker!
-                drop(stdin);
-                match tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(kill_deadline),
-                    child.wait(),
-                )
-                .await
-                {
-                    Ok(res) => Some(res?),
-                    Err(_) => {
-                        // Stage 2 (650 ms): Hard SIGKILL / Job termination + immediate reap!
-                        killed = true;
-                        tree_guard.kill_tree();
-                        let _ = child.start_kill();
-                        let _ = tokio::time::timeout(Duration::from_millis(40), child.wait()).await;
-                        None
-                    }
+    let mut response = match completion {
+        Completion::TimedOut => failure_response(
+            started,
+            CodeModeStatus::TimedOutKilled,
+            "code_mode worker exceeded its absolute hard deadline (including transport and capture)",
+        ),
+        Completion::Rss(rss) => {
+            let mut response = failure_response(
+                started,
+                CodeModeStatus::ManagedQuotaExceeded,
+                "code_mode worker exceeded the sampled process RSS backstop",
+            );
+            response.rss_bytes = rss;
+            response
+        }
+        Completion::Finished(Err(error)) => {
+            failure_response(started, CodeModeStatus::RuntimeError, &error.to_string())
+        }
+        Completion::Finished(Ok((status, out, err))) => {
+            if out.overflow || err.overflow {
+                let mut response = failure_response(
+                    started,
+                    CodeModeStatus::RuntimeError,
+                    "code_mode worker stdout/stderr exceeded capture byte limit",
+                );
+                response.truncated = true;
+                response
+            } else {
+                let out_str = String::from_utf8_lossy(&out.bytes);
+                let parsed = out_str
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .and_then(|line| serde_json::from_str::<CodeModeResponse>(line.trim()).ok());
+                match parsed {
+                    Some(response) if status.success() => response,
+                    _ => failure_response(
+                        started,
+                        CodeModeStatus::RuntimeError,
+                        &format!(
+                            "code_mode worker exited ({status}) without valid JSON payload: {}",
+                            String::from_utf8_lossy(&err.bytes).trim()
+                        ),
+                    ),
                 }
             }
-        };
+        }
+    };
+    limit_response(&mut response, max_output);
+    if Instant::now() >= deadlines.kill && response.status == CodeModeStatus::Ok {
+        response = failure_response(
+            started,
+            CodeModeStatus::TimedOutKilled,
+            "code_mode absolute deadline expired while decoding the worker response",
+        );
+    }
+    response.duration_ms = started.elapsed().as_millis() as u64;
+    Ok(response)
+}
 
-    if killed {
-        stdout_task.abort();
-        stderr_task.abort();
-        return Ok(CodeModeResponse {
-            status: CodeModeStatus::TimedOutKilled,
-            output: String::new(),
-            truncated: false,
-            js_heap_peak_bytes: 0,
-            managed_heap_peak_bytes: 0,
-            rss_bytes: 0,
-            duration_ms: started.elapsed().as_millis() as u64,
-            sdk_calls: 0,
-            error: Some(format!(
-                "code_mode worker exceeded {kill_ms}ms hard deadline and was terminated via SIGKILL"
-            )),
-        });
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context as TaskContext, Poll};
+    use tokio::io::ReadBuf;
+
+    #[tokio::test]
+    async fn invalid_policy_requests_are_responses_not_panics_or_spawns() {
+        for request in [
+            CodeModeRequest {
+                code: "x".repeat(crate::worker::MAX_CODE_BYTES + 1),
+                ..Default::default()
+            },
+            CodeModeRequest {
+                kill_timeout_ms: Some(u64::MAX),
+                ..Default::default()
+            },
+            CodeModeRequest {
+                managed_quota_bytes: Some(usize::MAX),
+                ..Default::default()
+            },
+        ] {
+            let response =
+                run_code_mode(Path::new("/nonexistent/worker/root"), None, None, request)
+                    .await
+                    .unwrap();
+            assert_eq!(response.status, CodeModeStatus::RuntimeError);
+            assert!(response.error.unwrap().len() <= MAX_ERROR_BYTES);
+        }
     }
 
-    let out_bytes = tokio::time::timeout(Duration::from_millis(30), stdout_task)
+    #[tokio::test]
+    async fn admission_is_bounded_and_does_not_queue_nested_work() {
+        let permits: Vec<_> = (0..MAX_CONCURRENT_WORKERS)
+            .map(|_| WORKER_SLOTS.try_acquire().unwrap())
+            .collect();
+        let response = run_code_mode(
+            Path::new("."),
+            None,
+            None,
+            CodeModeRequest {
+                code: "1".to_owned(),
+                ..Default::default()
+            },
+        )
         .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    let err_bytes = tokio::time::timeout(Duration::from_millis(30), stderr_task)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-
-    let out_str = String::from_utf8_lossy(&out_bytes);
-    if let Some(first_line) = out_str.lines().find(|l| !l.trim().is_empty())
-        && let Ok(mut parsed) = serde_json::from_str::<CodeModeResponse>(first_line.trim())
-    {
-        parsed.duration_ms = started.elapsed().as_millis() as u64;
-        return Ok(parsed);
+        .unwrap();
+        assert_eq!(response.status, CodeModeStatus::RuntimeError);
+        assert!(response.error.unwrap().contains("capacity exhausted"));
+        // Simulate the independent SDK request path while every worker is waiting on it.
+        let callback = tokio::spawn(async { 42 });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), callback)
+                .await
+                .unwrap()
+                .unwrap(),
+            42
+        );
+        drop(permits);
+        assert_eq!(WORKER_SLOTS.available_permits(), MAX_CONCURRENT_WORKERS);
     }
 
-    let err_str = String::from_utf8_lossy(&err_bytes).trim().to_string();
-    Ok(CodeModeResponse {
-        status: CodeModeStatus::RuntimeError,
-        output: String::new(),
-        truncated: false,
-        js_heap_peak_bytes: 0,
-        managed_heap_peak_bytes: 0,
-        rss_bytes: 0,
-        duration_ms: started.elapsed().as_millis() as u64,
-        sdk_calls: 0,
-        error: Some(format!(
-            "code_mode worker exited ({exit_status:?}) without JSON payload: {err_str}"
-        )),
-    })
+    #[tokio::test]
+    async fn captures_keep_only_the_byte_budget() {
+        for cap in [0, 1, 4096, MAX_STDERR_BYTES, MAX_STDOUT_BYTES] {
+            let input = vec![b'x'; cap + 10000];
+            let capture = capture_bounded(input.as_slice(), cap).await.unwrap();
+            assert_eq!(capture.bytes.len(), cap);
+            assert!(capture.overflow);
+            let exact = capture_bounded(&input[..cap], cap).await.unwrap();
+            assert_eq!(exact.bytes.len(), cap);
+            assert!(!exact.overflow);
+        }
+    }
+
+    struct PendingReader(Arc<AtomicBool>);
+    impl AsyncRead for PendingReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+    impl Drop for PendingReader {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_out_readers_are_aborted_and_joined_not_detached() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut task = CaptureTask::spawn(PendingReader(Arc::clone(&dropped)), 10);
+        assert!(
+            task.finish(Instant::now() + Duration::from_millis(20))
+                .await
+                .is_err()
+        );
+        assert!(task.0.is_none());
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "finish must await the reader's destruction"
+        );
+        task.abort_and_join().await;
+
+        // A surrounding timeout may cancel finish() at the same instant as its own
+        // deadline. Ownership must survive until the outer cleanup joins the task.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut task = CaptureTask::spawn(PendingReader(Arc::clone(&dropped)), 10);
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let _ = tokio::time::timeout_at(deadline.into(), task.finish(deadline)).await;
+        task.abort_and_join().await;
+        assert!(task.0.is_none() && dropped.load(Ordering::Acquire));
+
+        let mut ready = CaptureTask::spawn(tokio::io::empty(), 10);
+        assert!(
+            ready
+                .finish(Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap()
+                .bytes
+                .is_empty()
+        );
+        ready.abort_and_join().await; // Completed handles must not be polled a second time.
+    }
+
+    #[cfg(unix)]
+    fn shell(script: &str) -> Child {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn blocked_stdin_is_inside_the_original_two_stage_deadline() {
+        let started = Instant::now();
+        let child = shell("printf 'started'; exec sleep 5");
+        // Well beyond pipe capacity; the child never reads it.
+        let payload = vec![b'x'; 1024 * 1024];
+        let response = supervise_child(
+            child,
+            &payload,
+            started,
+            Deadlines::new(started, 50, 150),
+            128,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status, CodeModeStatus::TimedOutKilled);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inherited_pipes_share_the_hard_deadline_and_are_closed() {
+        let started = Instant::now();
+        let child = shell("sleep 5 & exit 0");
+        let response = supervise_child(child, b"", started, Deadlines::new(started, 50, 150), 128)
+            .await
+            .unwrap();
+        assert_eq!(response.status, CodeModeStatus::TimedOutKilled);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parent_caps_untrusted_response_fields_and_stderr() {
+        let mut fake = failure_response(Instant::now(), CodeModeStatus::RuntimeError, "error");
+        fake.error = Some("x".repeat(MAX_ERROR_BYTES * 2));
+        fake.output = "y".repeat(1024);
+        let json = serde_json::to_string(&fake).unwrap();
+        let started = Instant::now();
+        let response = supervise_child(
+            shell(&format!("printf '%s\\n' '{json}'")),
+            b"",
+            started,
+            Deadlines::new(started, 1000, 1500),
+            127,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.output.len(), 127);
+        assert_eq!(response.error.unwrap().len(), MAX_ERROR_BYTES);
+        assert!(response.truncated);
+
+        let started = Instant::now();
+        let child = shell(&format!(
+            "printf '%s' '{}' >&2; exit 0",
+            "x".repeat(MAX_STDERR_BYTES * 2)
+        ));
+        let response = supervise_child(
+            child,
+            b"",
+            started,
+            Deadlines::new(started, 1000, 1500),
+            128,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status, CodeModeStatus::RuntimeError);
+        assert!(response.truncated);
+        assert!(response.error.unwrap().len() <= MAX_ERROR_BYTES);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_death_is_reported_and_a_clean_exit_keeps_the_worker_status() {
+        let quota = failure_response(Instant::now(), CodeModeStatus::JsQuotaExceeded, "quota");
+        let json = serde_json::to_string(&quota).unwrap();
+        for (script, expected) in [
+            (
+                format!("printf '%s\\n' '{json}'"),
+                CodeModeStatus::JsQuotaExceeded,
+            ),
+            (
+                format!("printf '%s\\n' '{json}'; exit 3"),
+                CodeModeStatus::RuntimeError,
+            ),
+            (
+                "echo boom >&2; exit 3".to_owned(),
+                CodeModeStatus::RuntimeError,
+            ),
+            ("kill -9 $$".to_owned(), CodeModeStatus::RuntimeError),
+        ] {
+            let started = Instant::now();
+            let deadlines = Deadlines::new(started, 1000, 1500);
+            let response = supervise_child(shell(&script), b"", started, deadlines, 128)
+                .await
+                .unwrap();
+            assert_eq!(response.status, expected, "{script}: {response:?}");
+            if expected == CodeModeStatus::RuntimeError {
+                assert!(response.error.unwrap().contains("code_mode worker exited"));
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn rss_sampling_uses_an_available_unprivileged_platform_api() {
+        assert!(worker_rss(std::process::id()).is_some_and(|bytes| bytes > 0));
+    }
 }

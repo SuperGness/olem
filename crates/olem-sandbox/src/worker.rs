@@ -30,6 +30,111 @@ use crate::transpile::transpile_typescript;
 pub const DEFAULT_COOP_TIMEOUT_MS: u64 = 500;
 pub const DEFAULT_KILL_TIMEOUT_MS: u64 = 650;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 6 * 1024;
+pub const MAX_CODE_BYTES: usize = 256 * 1024;
+pub const MAX_ENVELOPE_BYTES: usize = 6 * MAX_CODE_BYTES + 16 * 1024;
+pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+pub const MAX_ERROR_BYTES: usize = 4 * 1024;
+const MAX_TIMEOUT_MS: u64 = 30_000;
+
+/// Policy ceilings, not caller-controlled allocations. Validate before copying or transpiling.
+pub(crate) fn validate_request(req: &CodeModeRequest) -> Result<()> {
+    anyhow::ensure!(
+        req.code.len() <= MAX_CODE_BYTES,
+        "code_mode code exceeds {MAX_CODE_BYTES} bytes"
+    );
+    anyhow::ensure!(
+        req.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES) <= MAX_OUTPUT_BYTES,
+        "code_mode output budget exceeds {MAX_OUTPUT_BYTES} bytes"
+    );
+    let js = req.js_quota_bytes.unwrap_or(DEFAULT_JS_QUOTA_BYTES);
+    let managed = req
+        .managed_quota_bytes
+        .unwrap_or(DEFAULT_MANAGED_QUOTA_BYTES);
+    anyhow::ensure!(
+        js <= DEFAULT_JS_QUOTA_BYTES && managed <= DEFAULT_MANAGED_QUOTA_BYTES && js <= managed,
+        "code_mode memory quota exceeds policy or managed quota is smaller than JS quota"
+    );
+    let coop = req.coop_timeout_ms.unwrap_or(DEFAULT_COOP_TIMEOUT_MS);
+    let kill = req.kill_timeout_ms.unwrap_or(DEFAULT_KILL_TIMEOUT_MS);
+    anyhow::ensure!(
+        coop <= MAX_TIMEOUT_MS - 50 && kill <= MAX_TIMEOUT_MS,
+        "code_mode timeout exceeds {MAX_TIMEOUT_MS}ms policy"
+    );
+    Ok(())
+}
+
+pub(crate) fn limit_response(resp: &mut CodeModeResponse, max_output: usize) {
+    let (output, truncated) = truncate_utf8(&resp.output, max_output.min(MAX_OUTPUT_BYTES));
+    resp.output = output;
+    resp.truncated |= truncated;
+    if let Some(error) = &mut resp.error {
+        let (text, truncated) = truncate_utf8(error, MAX_ERROR_BYTES);
+        *error = text;
+        resp.truncated |= truncated;
+    }
+}
+
+pub(crate) fn failure_response(
+    started: Instant,
+    status: CodeModeStatus,
+    message: &str,
+) -> CodeModeResponse {
+    let (error, truncated) = truncate_utf8(message, MAX_ERROR_BYTES);
+    CodeModeResponse {
+        status,
+        output: String::new(),
+        truncated,
+        js_heap_peak_bytes: 0,
+        managed_heap_peak_bytes: 0,
+        rss_bytes: 0,
+        duration_ms: started.elapsed().as_millis() as u64,
+        sdk_calls: 0,
+        error: Some(error),
+    }
+}
+
+/// Reject before extending the buffer, including JSON escaping overhead.
+struct EnvelopeWriter(Vec<u8>);
+impl Write for EnvelopeWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > MAX_ENVELOPE_BYTES.saturating_sub(self.0.len()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "worker envelope byte limit exceeded",
+            ));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn encode_envelope(envelope: &WorkerEnvelope) -> Result<Vec<u8>> {
+    validate_request(&envelope.request)?;
+    let mut writer = EnvelopeWriter(Vec::new());
+    serde_json::to_writer(&mut writer, envelope)?;
+    writer.write_all(b"\n")?;
+    Ok(writer.0)
+}
+
+fn read_envelope(reader: &mut impl BufRead) -> Result<WorkerEnvelope> {
+    let mut bytes = Vec::new();
+    // Bound the read itself, not a String after an unbounded read_line allocation.
+    reader
+        .take((MAX_ENVELOPE_BYTES + 1) as u64)
+        .read_until(b'\n', &mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() <= MAX_ENVELOPE_BYTES,
+        "worker envelope byte limit exceeded"
+    );
+    anyhow::ensure!(!bytes.is_empty(), "empty worker envelope on stdin");
+    let envelope: WorkerEnvelope =
+        serde_json::from_slice(&bytes).context("invalid WorkerEnvelope JSON on stdin")?;
+    validate_request(&envelope.request)?;
+    Ok(envelope)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerEnvelope {
@@ -56,30 +161,30 @@ struct SdkBridge {
 }
 
 impl SdkBridge {
-    fn bump_call(&self) {
+    fn bump_call(&self) -> Result<()> {
+        self.remaining_timeout()?;
         self.sdk_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
-    fn remaining_timeout(&self) -> Duration {
-        let now = Instant::now();
-        if now >= self.deadline {
-            Duration::from_millis(5)
-        } else {
-            self.deadline
-                .duration_since(now)
-                .max(Duration::from_millis(5))
-        }
+    fn remaining_timeout(&self) -> Result<Duration> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(
+            !remaining.is_zero() && !self.cancel_flag.load(Ordering::Acquire),
+            "code_mode interrupted at absolute deadline"
+        );
+        Ok(remaining)
     }
 
     fn send_daemon(&self, req: &DaemonRequest) -> Result<DaemonResponse> {
         let Some(ref sock) = self.daemon_socket else {
             anyhow::bail!("no daemon socket configured");
         };
-        send_daemon_sync(sock, req, self.remaining_timeout())
+        send_daemon_sync(sock, req, self.remaining_timeout()?)
     }
 
     fn explore_json(&self, req_json: &str) -> Result<String> {
-        self.bump_call();
+        self.bump_call()?;
         let mut req: ExploreRequest = serde_json::from_str(req_json)
             .context("olem.explore expects a valid ExploreRequest JSON/object")?;
         req.worktree_root = Some(self.worktree_root.clone());
@@ -117,6 +222,7 @@ impl SdkBridge {
                 .unwrap_or_else(|_| self.worktree_root.clone());
             let mut outlines = Vec::new();
             for rel in outline_paths {
+                self.remaining_timeout()?;
                 let abs = canon_root.join(&rel);
                 let Ok(canon_abs) = fs::canonicalize(&abs) else {
                     continue;
@@ -125,11 +231,11 @@ impl SdkBridge {
                     continue;
                 }
                 if let Ok(bytes) = fs::read(&canon_abs) {
-                    let dec = DecodedFile::from_bytes(&bytes);
+                    let text = DecodedFile::decode_text(&bytes);
                     outlines.push(extract_outline(
                         &rel,
                         GrammarId::from_path(&canon_abs),
-                        &dec.text,
+                        &text,
                     ));
                 }
             }
@@ -215,7 +321,7 @@ impl SdkBridge {
     }
 
     fn callers_json(&self, arg_json: &str) -> Result<String> {
-        self.bump_call();
+        self.bump_call()?;
         let val: serde_json::Value = serde_json::from_str(arg_json)?;
         let req = if let Some(sym) = val.as_str() {
             ImpactRequest {
@@ -267,7 +373,7 @@ impl SdkBridge {
     }
 
     fn slice_json(&self, path: &str, line: usize, var: Option<String>) -> Result<String> {
-        self.bump_call();
+        self.bump_call()?;
         let canon_root =
             fs::canonicalize(&self.worktree_root).unwrap_or_else(|_| self.worktree_root.clone());
         let abs = canon_root.join(path);
@@ -280,7 +386,7 @@ impl SdkBridge {
             anyhow::bail!("path '{path}' is blocked by sensitivity policy");
         }
         let bytes = fs::read(&canon_abs)?;
-        let text = DecodedFile::from_bytes(&bytes).text;
+        let text = DecodedFile::decode_text(&bytes);
         let grammar = GrammarId::from_path(&canon_abs);
         let mut sl = backward_slice(path, grammar, &text, line, var.as_deref())?;
         redact_slice_lines(&mut sl);
@@ -288,7 +394,7 @@ impl SdkBridge {
     }
 
     fn cochange_json(&self, paths_json: &str) -> Result<String> {
-        self.bump_call();
+        self.bump_call()?;
         let val: serde_json::Value = serde_json::from_str(paths_json)?;
         let paths: Vec<String> = if let Some(s) = val.as_str() {
             vec![s.to_string()]
@@ -306,7 +412,7 @@ impl SdkBridge {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<String> {
-        self.bump_call();
+        self.bump_call()?;
         if self.daemon_socket.is_some() {
             let req = ExploreRequest {
                 worktree_root: Some(self.worktree_root.clone()),
@@ -342,7 +448,7 @@ impl SdkBridge {
     /// native allocations in the worker's managed Rust heap so combined JS + native `128 MB` quota
     /// enforcement is deterministic and fallible (never `SIGABRT`).
     fn retain_native_parse(&self, source: &str, repeat_mb: usize) -> Result<usize> {
-        self.bump_call();
+        self.bump_call()?;
         // Actually run a native Tree-sitter parse so real native parser work executes
         let _ = olem_graph::parse_tree(GrammarId::TypeScript, source);
         let chunk_bytes = 1024 * 1024usize;
@@ -354,6 +460,7 @@ impl SdkBridge {
         };
 
         for _ in 0..repeat_mb.max(1) {
+            self.remaining_timeout()?;
             let current_total = if managed_is_armed() {
                 managed_heap_current()
             } else {
@@ -438,6 +545,128 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
     (s[..cut].to_string(), true)
 }
 
+// A private, captured-intrinsics serializer: never materialize the full JSON result.
+// Each native emission is at most 256 UTF-16 units (1538 bytes when JSON escaped).
+// Stop at the first over-budget chunk, without visiting the rest of a large graph.
+// User getters/toJSON still run under the runtime interrupt and heap quota.
+const BOUNDED_SERIALIZER: &str = r#"
+(() => {
+    'use strict'; // Do not expose private callbacks through legacy caller/arguments access.
+    const apply = Reflect.apply, keys = Object.keys, isArray = Array.isArray;
+    const stringify = JSON.stringify, slice = String.prototype.slice;
+    const charCodeAt = String.prototype.charCodeAt, StringCtor = String;
+    const numberValue = Number.prototype.valueOf, stringValue = String.prototype.valueOf;
+    const booleanValue = Boolean.prototype.valueOf, bigintValue = BigInt.prototype.valueOf;
+    const SetCtor = Set, setHas = Set.prototype.has, setAdd = Set.prototype.add, setDelete = Set.prototype.delete;
+    const TypeErrorCtor = TypeError, floor = Math.floor, min = Math.min, max = Math.max;
+    return (root, emit, errorMode) => {
+        const stop = {}, seen = new SetCtor();
+        function put(s) { if (!emit(s)) throw stop; }
+        function chunks(s, quoted) {
+            if (quoted) put('"');
+            for (let i = 0; i < s.length;) {
+                let end = min(i + 256, s.length);
+                const last = apply(charCodeAt, s, [end - 1]);
+                if (end < s.length && last >= 0xD800 && last <= 0xDBFF) end--;
+                const part = apply(slice, s, [i, end]);
+                if (quoted) {
+                    const escaped = stringify(part);
+                    put(apply(slice, escaped, [1, escaped.length - 1]));
+                } else put(part);
+                i = end;
+            }
+            if (quoted) put('"');
+        }
+        function prepare(v, key) {
+            if ((v !== null && (typeof v === 'object' || typeof v === 'function')) || typeof v === 'bigint') {
+                const toJSON = v.toJSON;
+                if (typeof toJSON === 'function') v = apply(toJSON, v, [key]);
+            }
+            if (v !== null && typeof v === 'object') {
+                // Test internal boxed-primitive slots without consulting Symbol.toStringTag.
+                let kind = 0, unboxed;
+                try { unboxed = apply(numberValue, v, []); kind = 1; } catch (_) {}
+                if (!kind) try { unboxed = apply(stringValue, v, []); kind = 2; } catch (_) {}
+                if (!kind) try { unboxed = apply(booleanValue, v, []); kind = 3; } catch (_) {}
+                if (!kind) try { unboxed = apply(bigintValue, v, []); kind = 4; } catch (_) {}
+                if (kind === 1) v = +v;
+                else if (kind === 2) v = StringCtor(v);
+                else if (kind) v = unboxed;
+            }
+            return v;
+        }
+        function omitted(v) { return typeof v === 'undefined' || typeof v === 'function' || typeof v === 'symbol'; }
+        function visit(v) {
+            if (typeof v === 'string') { chunks(v, true); return; }
+            if (typeof v === 'bigint') throw new TypeErrorCtor('BigInt cannot be serialized to JSON');
+            if (v === null || typeof v !== 'object') { put(stringify(v)); return; }
+            if (apply(setHas, seen, [v])) throw new TypeErrorCtor('circular JSON value');
+            apply(setAdd, seen, [v]);
+            if (isArray(v)) {
+                const length = min(max(floor(+v.length) || 0, 0), 9007199254740991);
+                put('[');
+                for (let i = 0; i < length; i++) {
+                    if (i) put(',');
+                    const item = prepare(v[i], StringCtor(i));
+                    if (omitted(item)) put('null'); else visit(item);
+                }
+                put(']');
+            } else {
+                const names = keys(v);
+                let first = true;
+                put('{');
+                for (let i = 0; i < names.length; i++) {
+                    const key = names[i], item = prepare(v[key], key);
+                    if (omitted(item)) continue;
+                    if (!first) put(',');
+                    first = false;
+                    chunks(key, true); put(':'); visit(item);
+                }
+                put('}');
+            }
+            apply(setDelete, seen, [v]);
+        }
+        try {
+            if (errorMode) {
+                let message = root;
+                if (typeof message !== 'string') message = root == null ? undefined : root.message;
+                chunks(typeof message === 'string' ? message : 'script evaluation or serialization failed', false);
+            } else if (typeof root === 'string') chunks(root, false);
+            else if (typeof root === 'undefined') put('undefined');
+            else {
+                const value = prepare(root, '');
+                if (omitted(value)) put('null'); else visit(value);
+            }
+        } catch (e) { if (e !== stop) throw e; }
+    };
+})()
+"#;
+
+fn serialize_bounded<'js>(
+    ctx: &Ctx<'js>,
+    serializer: &Function<'js>,
+    value: Value<'js>,
+    limit: usize,
+    error_mode: bool,
+) -> rquickjs::Result<(String, bool)> {
+    let output = Arc::new(Mutex::new((String::new(), false)));
+    let target = Arc::clone(&output);
+    let emit = Function::new(
+        ctx.clone(),
+        move |chunk: rquickjs::String<'js>| -> rquickjs::Result<bool> {
+            let raw = chunk.to_string_lossy()?;
+            let mut out = target.lock();
+            let (part, truncated) = truncate_utf8(&raw, limit.saturating_sub(out.0.len()));
+            out.0.push_str(&part);
+            out.1 |= truncated;
+            Ok(!truncated)
+        },
+    )?;
+    serializer.call::<_, ()>((value, emit, error_mode))?;
+    let mut output = output.lock();
+    Ok((std::mem::take(&mut output.0), output.1))
+}
+
 /// Runs one isolated Code Mode execution inside the current process.
 /// When called from `olem __code-mode-worker`, `arm_global_allocator` should be `true` so
 /// `ManagedTrackingAllocator` tracks both QuickJS (`RustAllocator`) and native Rust allocations.
@@ -446,8 +675,24 @@ pub fn execute_worker_envelope(
     arm_global_allocator: bool,
     external_cancel: Option<Arc<AtomicBool>>,
 ) -> CodeModeResponse {
-    let started = Instant::now();
+    execute_worker_envelope_at(
+        envelope,
+        arm_global_allocator,
+        external_cancel,
+        Instant::now(),
+    )
+}
+
+fn execute_worker_envelope_at(
+    envelope: WorkerEnvelope,
+    arm_global_allocator: bool,
+    external_cancel: Option<Arc<AtomicBool>>,
+    started: Instant,
+) -> CodeModeResponse {
     let req = &envelope.request;
+    if let Err(error) = validate_request(req) {
+        return failure_response(started, CodeModeStatus::RuntimeError, &error.to_string());
+    }
     let js_quota = req.js_quota_bytes.unwrap_or(DEFAULT_JS_QUOTA_BYTES);
     let managed_quota = req
         .managed_quota_bytes
@@ -456,22 +701,30 @@ pub fn execute_worker_envelope(
     let coop_timeout_ms = req.coop_timeout_ms.unwrap_or(DEFAULT_COOP_TIMEOUT_MS);
     let max_output_bytes = req.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
 
-    // 1. Transpile TypeScript -> ES2022 JS via Oxc BEFORE arming JS execution runtime
-    let js_code = match transpile_typescript(&req.code) {
+    let coop_deadline = started + Duration::from_millis(coop_timeout_ms);
+    let cancel_flag = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let expired = || Instant::now() >= coop_deadline || cancel_flag.load(Ordering::Acquire);
+    if expired() {
+        return failure_response(
+            started,
+            CodeModeStatus::TimedOutCooperative,
+            "interrupted before transpilation",
+        );
+    }
+    // Oxc uses infallible allocations: bound its source BEFORE invoking it rather than
+    // arming a null-returning global allocator around it. The parent's absolute kill
+    // deadline and OS RSS sampling also cover this native, non-interruptible phase.
+    let transpiled = transpile_typescript(&req.code);
+    if expired() {
+        return failure_response(
+            started,
+            CodeModeStatus::TimedOutCooperative,
+            "interrupted during transpilation",
+        );
+    }
+    let js_code = match transpiled {
         Ok(js) => js,
-        Err(e) => {
-            return CodeModeResponse {
-                status: CodeModeStatus::TranspileError,
-                output: String::new(),
-                truncated: false,
-                js_heap_peak_bytes: 0,
-                managed_heap_peak_bytes: 0,
-                rss_bytes: current_process_rss_bytes(),
-                duration_ms: started.elapsed().as_millis() as u64,
-                sdk_calls: 0,
-                error: Some(e.to_string()),
-            };
-        }
+        Err(e) => return failure_response(started, CodeModeStatus::TranspileError, &e.to_string()),
     };
 
     if arm_global_allocator {
@@ -479,13 +732,11 @@ pub fn execute_worker_envelope(
     }
 
     let counters = JsQuotaCounters::new(js_quota, managed_quota);
-    let cancel_flag = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let eval_armed = Arc::new(AtomicBool::new(false));
     let coop_triggered = Arc::new(AtomicBool::new(false));
     let sdk_calls = Arc::new(AtomicUsize::new(0));
     let retained_native = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let native_retained_bytes = Arc::new(AtomicUsize::new(0));
-    let coop_deadline = started + Duration::from_millis(coop_timeout_ms);
 
     let (status, output, truncated, error) = {
         let rt_res = Runtime::new_with_alloc(QuotaRustAllocator::new(Arc::clone(&counters)));
@@ -556,50 +807,57 @@ pub fn execute_worker_envelope(
                                 );
                             }
 
+                            // Capture intrinsics before user code can replace them. Keep the
+                            // interrupt armed through serialization AND exception message getters.
                             eval_armed.store(true, Ordering::Release);
-                            let eval_res = ctx.eval::<Value<'_>, _>(js_code.as_str());
-                            eval_armed.store(false, Ordering::Release);
-
-                            match eval_res {
-                                Ok(val) => {
-                                    let serialized = if val.is_undefined() {
-                                        "undefined".to_string()
-                                    } else if let Some(s) = val.as_string() {
-                                        s.to_string().unwrap_or_default()
-                                    } else {
-                                        match ctx.json_stringify(val) {
-                                            Ok(Some(js_s)) => js_s.to_string().unwrap_or_default(),
-                                            Ok(None) => "null".to_string(),
-                                            Err(_) => String::new(),
-                                        }
-                                    };
-                                    let (out, trunc) = truncate_utf8(&serialized, max_output_bytes);
-                                    (CodeModeStatus::Ok, out, trunc, None)
+                            let serializer = match ctx.eval::<Function<'_>, _>(BOUNDED_SERIALIZER) {
+                                Ok(serializer) => serializer,
+                                Err(_) => {
+                                    return (
+                                        CodeModeStatus::RuntimeError,
+                                        String::new(),
+                                        false,
+                                        Some("failed to initialize bounded serializer".to_string()),
+                                    );
                                 }
+                            };
+                            let result =
+                                ctx.eval::<Value<'_>, _>(js_code.as_str())
+                                    .and_then(|value| {
+                                        serialize_bounded(
+                                            &ctx,
+                                            &serializer,
+                                            value,
+                                            max_output_bytes,
+                                            false,
+                                        )
+                                    });
+                            match result {
+                                Ok((out, trunc)) => (CodeModeStatus::Ok, out, trunc, None),
                                 Err(err) => {
                                     let caught = ctx.catch();
-                                    let err_msg = caught
-                                        .as_exception()
-                                        .and_then(|ex| ex.message())
-                                        .or_else(|| {
-                                            caught.as_string().and_then(|s| s.to_string().ok())
-                                        })
-                                        .unwrap_or_else(|| err.to_string());
-
+                                    let (err_msg, truncated) = serialize_bounded(
+                                        &ctx,
+                                        &serializer,
+                                        caught,
+                                        MAX_ERROR_BYTES,
+                                        true,
+                                    )
+                                    .unwrap_or_else(|_| (err.to_string(), false));
+                                    // Clear any secondary exception (e.g. a throwing message getter).
+                                    let _ = ctx.catch();
                                     let status = if counters.is_managed_tripped()
                                         || err_msg.contains("OLEM_MANAGED_QUOTA_EXCEEDED")
                                     {
                                         CodeModeStatus::ManagedQuotaExceeded
                                     } else if counters.is_js_tripped() {
                                         CodeModeStatus::JsQuotaExceeded
-                                    } else if coop_triggered.load(Ordering::Acquire)
-                                        || err_msg.to_ascii_lowercase().contains("interrupted")
-                                    {
+                                    } else if coop_triggered.load(Ordering::Acquire) || expired() {
                                         CodeModeStatus::TimedOutCooperative
                                     } else {
                                         CodeModeStatus::RuntimeError
                                     };
-                                    (status, String::new(), false, Some(err_msg))
+                                    (status, String::new(), truncated, Some(err_msg))
                                 }
                             }
                         })
@@ -623,7 +881,7 @@ pub fn execute_worker_envelope(
         disarm_managed_quota();
     }
 
-    CodeModeResponse {
+    let mut response = CodeModeResponse {
         status,
         output,
         truncated,
@@ -633,7 +891,19 @@ pub fn execute_worker_envelope(
         duration_ms: started.elapsed().as_millis() as u64,
         sdk_calls: sdk_calls.load(Ordering::Relaxed),
         error,
+    };
+    if counters.is_managed_tripped() {
+        response.status = CodeModeStatus::ManagedQuotaExceeded;
+    } else if counters.is_js_tripped() {
+        response.status = CodeModeStatus::JsQuotaExceeded;
     }
+    if expired() || coop_triggered.load(Ordering::Acquire) {
+        response.status = CodeModeStatus::TimedOutCooperative;
+        response.output.clear();
+        response.error = Some("interrupted at code_mode absolute deadline".to_string());
+    }
+    limit_response(&mut response, max_output_bytes);
+    response
 }
 
 fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Result<()> {
@@ -806,15 +1076,17 @@ fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Re
 /// cooperative cancellation, executes in an isolated `Runtime::new_with_alloc`, and writes 1 JSON
 /// line `CodeModeResponse` to stdout.
 pub fn run_worker_stdio() -> Result<()> {
+    let started = Instant::now();
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin);
-    let mut first_line = String::new();
-    let n = reader.read_line(&mut first_line)?;
-    if n == 0 || first_line.trim().is_empty() {
-        anyhow::bail!("empty worker envelope on stdin");
-    }
-    let envelope: WorkerEnvelope =
-        serde_json::from_str(first_line.trim()).context("invalid WorkerEnvelope JSON on stdin")?;
+    let envelope = match read_envelope(&mut reader) {
+        Ok(envelope) => envelope,
+        Err(error) => {
+            let response =
+                failure_response(started, CodeModeStatus::RuntimeError, &error.to_string());
+            return write_worker_response(&response);
+        }
+    };
 
     // Pin worker CWD to `worktree_root` BEFORE entering OS sandbox so `std::env::current_dir()`
     // never hits `EPERM` when the parent process started from an unallowed `$HOME` directory.
@@ -839,11 +1111,188 @@ pub fn run_worker_stdio() -> Result<()> {
         cancel_watcher.store(true, Ordering::Release);
     });
 
-    let resp = execute_worker_envelope(envelope, true, Some(cancel_flag));
+    let resp = execute_worker_envelope_at(envelope, true, Some(cancel_flag), started);
+    write_worker_response(&resp)
+}
+
+fn write_worker_response(resp: &CodeModeResponse) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
-    let encoded = serde_json::to_string(&resp)?;
-    stdout.write_all(encoded.as_bytes())?;
+    // Response fields are already capped; stream the escaping rather than building another String.
+    // The supervisor's original hard deadline remains active during this write and process teardown.
+    serde_json::to_writer(&mut stdout, resp)?;
     stdout.write_all(b"\n")?;
     stdout.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn envelope(code: &str) -> WorkerEnvelope {
+        WorkerEnvelope {
+            worktree_root: PathBuf::from("."),
+            daemon_socket: None,
+            db_path: None,
+            request: CodeModeRequest {
+                code: code.to_owned(),
+                coop_timeout_ms: Some(3000),
+                kill_timeout_ms: Some(3500),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_envelope_before_reading_the_stream_to_end() {
+        struct Endless {
+            read: usize,
+        }
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(b' ');
+                self.read += buf.len();
+                Ok(buf.len())
+            }
+        }
+        let mut reader = BufReader::with_capacity(128, Endless { read: 0 });
+        assert!(
+            read_envelope(&mut reader)
+                .unwrap_err()
+                .to_string()
+                .contains("byte limit")
+        );
+        assert!(reader.get_ref().read <= MAX_ENVELOPE_BYTES + 128);
+    }
+
+    #[test]
+    fn rejects_code_and_caller_controlled_limit_overrides_without_transpiling() {
+        let mut request = envelope(&"x".repeat(MAX_CODE_BYTES + 1));
+        assert!(encode_envelope(&request).is_err());
+        // The worker reader independently rejects a bounded but oversized code field.
+        let raw = serde_json::to_vec(&request).unwrap();
+        assert!(raw.len() < MAX_ENVELOPE_BYTES);
+        assert!(read_envelope(&mut std::io::Cursor::new(raw)).is_err());
+        let response = execute_worker_envelope(request.clone(), false, None);
+        assert_eq!(response.status, CodeModeStatus::RuntimeError);
+        assert_eq!(response.js_heap_peak_bytes, 0);
+        request.request.code = "1".to_owned();
+        request.request.kill_timeout_ms = Some(u64::MAX);
+        assert!(validate_request(&request.request).is_err());
+        request.request.kill_timeout_ms = None;
+        request.request.js_quota_bytes = Some(usize::MAX);
+        assert!(validate_request(&request.request).is_err());
+        request.request.js_quota_bytes = None;
+        request.request.max_output_bytes = Some(usize::MAX);
+        assert!(validate_request(&request.request).is_err());
+    }
+
+    #[test]
+    fn envelope_cap_includes_escaping_and_non_code_fields() {
+        let request = envelope(&"\0".repeat(MAX_CODE_BYTES));
+        let bytes = encode_envelope(&request).unwrap();
+        assert_eq!(
+            read_envelope(&mut std::io::Cursor::new(bytes))
+                .unwrap()
+                .request
+                .code,
+            request.request.code
+        );
+        let mut request = envelope("1");
+        request.db_path = Some(PathBuf::from("x".repeat(MAX_ENVELOPE_BYTES)));
+        assert!(encode_envelope(&request).is_err());
+    }
+
+    #[test]
+    fn serialization_and_exception_getters_remain_interruptible() {
+        for code in [
+            "({ toJSON() { while (true) {} } })",
+            "({ get value() { while (true) {} } })",
+            "throw { get message() { while (true) {} } };",
+        ] {
+            let mut request = envelope(code);
+            request.request.coop_timeout_ms = Some(100);
+            let started = Instant::now();
+            let response = execute_worker_envelope(request, false, None);
+            assert_eq!(
+                response.status,
+                CodeModeStatus::TimedOutCooperative,
+                "{response:?}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+    }
+
+    #[test]
+    fn output_and_errors_are_byte_bounded_before_full_materialization() {
+        for code in [
+            "'中'.repeat(1000000)",
+            "({ first: '中'.repeat(1000000), get neverVisit() { while (true) {} } })",
+            "new Array(1000000).fill('large')",
+        ] {
+            let mut request = envelope(code);
+            request.request.max_output_bytes = Some(127);
+            let response = execute_worker_envelope(request, false, None);
+            assert_eq!(response.status, CodeModeStatus::Ok, "{response:?}");
+            assert!(response.truncated);
+            assert!(response.output.len() <= 127);
+        }
+        for code in [
+            "throw '中'.repeat(1000000)",
+            "throw new Error('x'.repeat(1000000))",
+        ] {
+            let response = execute_worker_envelope(envelope(code), false, None);
+            assert_eq!(response.status, CodeModeStatus::RuntimeError);
+            assert!(response.truncated);
+            assert!(response.error.as_ref().unwrap().len() <= MAX_ERROR_BYTES);
+        }
+        let mut request = envelope("'nonempty'");
+        request.request.max_output_bytes = Some(0);
+        let response = execute_worker_envelope(request, false, None);
+        assert!(response.output.is_empty() && response.truncated);
+    }
+
+    #[test]
+    fn bounded_serialization_preserves_json_semantics_and_captured_intrinsics() {
+        let rt = Runtime::new().unwrap();
+        let ctx = JsContext::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            let serializer: Function<'_> = ctx.eval(BOUNDED_SERIALIZER).unwrap();
+            for code in [
+                "({ a: undefined, b: [undefined, NaN, Infinity], c: -0, d: true })",
+                "({ a: new Number(3), b: new String('text'), c: new Boolean(false) })",
+                "({ toJSON(key) { return { key, value: 'date' }; } })",
+                "({ a: 'x'.repeat(255) + '\\ud83d\\ude00' + '\\ud800', b: '\\n\\t\\u0000' })",
+            ] {
+                let value: Value<'_> = ctx.eval(code).unwrap();
+                let expected = ctx.json_stringify(value.clone()).unwrap().unwrap().to_string().unwrap();
+                let (actual, truncated) = serialize_bounded(&ctx, &serializer, value, MAX_OUTPUT_BYTES, false).unwrap();
+                assert_eq!(actual, expected);
+                assert!(!truncated);
+            }
+            let value: Value<'_> = ctx.eval("JSON.stringify = () => 'wrong'; String.prototype.slice = () => 'wrong'; ({ a: 'yes' })").unwrap();
+            assert_eq!(serialize_bounded(&ctx, &serializer, value, 100, false).unwrap().0, "{\"a\":\"yes\"}");
+        });
+        let error = execute_worker_envelope(
+            envelope("({ toJSON() { throw 'bad JSON'; } })"),
+            false,
+            None,
+        );
+        assert_eq!(error.status, CodeModeStatus::RuntimeError);
+        assert_eq!(error.error.as_deref(), Some("bad JSON"));
+    }
+
+    #[test]
+    fn deadline_includes_time_before_worker_execution_and_runtime_is_fresh() {
+        let started = Instant::now() - Duration::from_secs(4);
+        let response =
+            execute_worker_envelope_at(envelope("not valid ! typescript"), false, None, started);
+        assert_eq!(response.status, CodeModeStatus::TimedOutCooperative);
+        let first =
+            execute_worker_envelope(envelope("globalThis.privateValue = 42; 1"), false, None);
+        assert_eq!(first.status, CodeModeStatus::Ok);
+        let second =
+            execute_worker_envelope(envelope("typeof globalThis.privateValue"), false, None);
+        assert_eq!(second.output, "undefined");
+    }
 }
