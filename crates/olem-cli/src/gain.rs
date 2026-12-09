@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -187,13 +187,19 @@ pub async fn compute_gain_report(
     opts: &GainOptions,
     store: Option<&StoreHandle>,
 ) -> Result<GainReport> {
-    // 1. Local Olem telemetry (100% traceable to `telemetry_events` rows in SQLite)
+    // 1. Local Olem telemetry (100% traceable to `telemetry_events` rows in SQLite, scoped to this worktree)
+    let worktree_id = discover_repo(canon_root).worktree_id;
     let local_olem = if let Some(s) = store {
-        let events = s
-            .load_telemetry_events(None, 50_000)
-            .await
-            .unwrap_or_default();
-        aggregate_local_telemetry(Some(s.db_path().to_string_lossy().to_string()), &events)
+        match load_local_telemetry(s.db_path(), Some(&worktree_id)) {
+            Ok(totals) => totals,
+            Err(_) => {
+                let events = s
+                    .load_telemetry_events(Some(worktree_id.clone()), 50_000)
+                    .await
+                    .unwrap_or_default();
+                aggregate_local_telemetry(Some(s.db_path().to_string_lossy().to_string()), &events)
+            }
+        }
     } else {
         LocalOlemGain::default()
     };
@@ -268,7 +274,7 @@ pub async fn compute_gain_report(
     let mut missing = Vec::new();
 
     if let Some(dir) = claude_dir {
-        let (m, miss) = parse_claude_logs(&dir);
+        let (m, miss) = parse_claude_logs(&dir, store).await;
         if m.entries_measured > 0 || m.files_scanned > 0 {
             measured.push(m);
         }
@@ -278,7 +284,7 @@ pub async fn compute_gain_report(
     }
 
     if let Some(dir) = codex_dir {
-        let (m, miss) = parse_codex_logs(&dir);
+        let (m, miss) = parse_codex_logs(&dir, store).await;
         if m.entries_measured > 0 || m.files_scanned > 0 {
             measured.push(m);
         }
@@ -288,7 +294,7 @@ pub async fn compute_gain_report(
     }
 
     if let Some(dir) = dsh_dir {
-        let (m, miss) = parse_dsh_logs(&dir);
+        let (m, miss) = parse_dsh_logs_cached(&dir, store).await;
         if m.entries_measured > 0 || m.files_scanned > 0 {
             measured.push(m);
         }
@@ -318,6 +324,71 @@ pub async fn compute_gain_report(
         missing,
         antigravity_dual_layer: agy_report,
     })
+}
+
+fn load_local_telemetry(db_path: &Path, worktree_id: Option<&str>) -> Result<LocalOlemGain> {
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(2))?;
+    let mut out = LocalOlemGain {
+        db_path: Some(db_path.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let mut process_rows = |mut rows: rusqlite::Rows<'_>| -> Result<()> {
+        while let Some(row) = rows.next()? {
+            anyhow::ensure!(row.get::<_, i64>(7)? == 0, "malformed telemetry row");
+            let entry = ToolTelemetryTotals {
+                events: row.get::<_, i64>(1)? as usize,
+                saved_read_bytes: row.get::<_, i64>(2)? as u64,
+                raw_bytes: row.get::<_, i64>(3)? as u64,
+                folded_bytes: row.get::<_, i64>(4)? as u64,
+                saved_log_bytes: row.get::<_, i64>(5)? as u64,
+                redaction_count: row.get::<_, i64>(6)? as u64,
+            };
+            out.event_count += entry.events;
+            out.duplicate_read_saved_bytes += entry.saved_read_bytes;
+            out.raw_log_bytes += entry.raw_bytes;
+            out.folded_log_bytes += entry.folded_bytes;
+            out.log_saved_bytes += entry.saved_log_bytes;
+            out.redaction_count += entry.redaction_count;
+            out.by_tool.insert(row.get(0)?, entry);
+        }
+        Ok(())
+    };
+    if let Some(wt_id) = worktree_id {
+        let mut stmt = conn.prepare(
+            "SELECT tool, COUNT(*), SUM(MAX(saved_read_bytes, 0)), SUM(MAX(raw_bytes, 0)),
+                    SUM(MAX(folded_bytes, 0)), SUM(MAX(MAX(raw_bytes, 0) - MAX(folded_bytes, 0), 0)),
+                    SUM(MAX(redaction_count, 0)), SUM(malformed)
+             FROM (SELECT tool, saved_read_bytes, raw_bytes, folded_bytes, redaction_count,
+                          typeof(ts_ms) != 'integer' OR typeof(worktree_id) != 'text'
+                          OR typeof(tool) != 'text' OR typeof(detail) != 'text'
+                          OR typeof(saved_read_bytes) != 'integer' OR typeof(raw_bytes) != 'integer'
+                          OR typeof(folded_bytes) != 'integer'
+                          OR typeof(redaction_count) != 'integer' AS malformed
+                   FROM telemetry_events
+                   WHERE worktree_id = ?1
+                   ORDER BY ts_ms DESC, id DESC LIMIT 50000)
+             GROUP BY tool",
+        )?;
+        process_rows(stmt.query([wt_id])?)?;
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT tool, COUNT(*), SUM(MAX(saved_read_bytes, 0)), SUM(MAX(raw_bytes, 0)),
+                    SUM(MAX(folded_bytes, 0)), SUM(MAX(MAX(raw_bytes, 0) - MAX(folded_bytes, 0), 0)),
+                    SUM(MAX(redaction_count, 0)), SUM(malformed)
+             FROM (SELECT tool, saved_read_bytes, raw_bytes, folded_bytes, redaction_count,
+                          typeof(ts_ms) != 'integer' OR typeof(worktree_id) != 'text'
+                          OR typeof(tool) != 'text' OR typeof(detail) != 'text'
+                          OR typeof(saved_read_bytes) != 'integer' OR typeof(raw_bytes) != 'integer'
+                          OR typeof(folded_bytes) != 'integer'
+                          OR typeof(redaction_count) != 'integer' AS malformed
+                   FROM telemetry_events ORDER BY ts_ms DESC, id DESC LIMIT 50000)
+             GROUP BY tool",
+        )?;
+        process_rows(stmt.query([])?)?;
+    }
+    out.total_saved_bytes = out.duplicate_read_saved_bytes + out.log_saved_bytes;
+    Ok(out)
 }
 
 fn aggregate_local_telemetry(db_path: Option<String>, events: &[TelemetryEvent]) -> LocalOlemGain {
@@ -376,7 +447,221 @@ fn collect_files_matching(
     out
 }
 
-fn parse_claude_logs(dir: &Path) -> (MeasuredHostUsage, MissingUsageReport) {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct JsonlUsage {
+    entries: usize,
+    missing: usize,
+    input: u64,
+    cache_read: u64,
+    cache_create: u64,
+    output: u64,
+}
+
+impl JsonlUsage {
+    fn add(&mut self, other: &Self) {
+        self.entries += other.entries;
+        self.missing += other.missing;
+        self.input += other.input;
+        self.cache_read += other.cache_read;
+        self.cache_create += other.cache_create;
+        self.output += other.output;
+    }
+
+    fn record(&mut self, bytes: &[u8], host: &str) -> Result<()> {
+        let line = std::str::from_utf8(bytes)?.trim();
+        if !line.starts_with('{') {
+            return Ok(());
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return Ok(());
+        };
+        let usage = if host == "claude" {
+            v.pointer("/message/usage").or_else(|| v.get("usage"))
+        } else {
+            v.pointer("/payload/info/last_token_usage")
+                .or_else(|| v.get("usage"))
+        };
+        let Some(u) = usage else {
+            if v.get("type").and_then(Value::as_str)
+                == Some(if host == "claude" {
+                    "assistant"
+                } else {
+                    "token_count"
+                })
+            {
+                self.missing += 1;
+            }
+            return Ok(());
+        };
+        let number = |key: &str| u.get(key).and_then(Value::as_u64).unwrap_or(0);
+        if host == "claude" {
+            if u.get("cache_read_input_tokens").is_none()
+                && u.get("cache_creation_input_tokens").is_none()
+            {
+                self.missing += 1;
+                return Ok(());
+            }
+            self.input += number("input_tokens");
+            self.cache_read += number("cache_read_input_tokens");
+            self.cache_create += number("cache_creation_input_tokens");
+        } else {
+            let cached = u
+                .get("cached_input_tokens")
+                .or_else(|| u.get("cached_tokens"))
+                .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
+                .and_then(Value::as_u64);
+            let Some(cached) = cached else {
+                self.missing += 1;
+                return Ok(());
+            };
+            self.input += number("input_tokens").saturating_sub(cached);
+            self.cache_read += cached;
+        }
+        self.entries += 1;
+        self.output += number("output_tokens");
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct JsonlStamp {
+    identity: String,
+    modified_ns: u64,
+    size: u64,
+}
+
+fn jsonl_stamp(meta: &fs::Metadata) -> JsonlStamp {
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}", meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let identity = format!("{:?}", meta.created().ok());
+    JsonlStamp {
+        identity,
+        modified_ns: meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+            .unwrap_or(0),
+        size: meta.len(),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct JsonlCache {
+    stamp: JsonlStamp,
+    guards: [String; 2],
+    committed: JsonlUsage,
+    terminal: JsonlUsage,
+}
+
+fn jsonl_guards(file: &mut File, size: u64) -> std::io::Result<[String; 2]> {
+    let mut buf = [0u8; 4096];
+    let len = size.min(buf.len() as u64) as usize;
+    let mut hashes = [String::new(), String::new()];
+    for (idx, offset) in [0, size.saturating_sub(len as u64)].into_iter().enumerate() {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut buf[..len])?;
+        hashes[idx] = olem_store::blake3_hex(&buf[..len]);
+    }
+    Ok(hashes)
+}
+
+fn read_head_blake3(path: &Path, len: usize) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = vec![0u8; len];
+    if len > 0 {
+        file.read_exact(&mut buf).ok()?;
+    }
+    Some(olem_store::blake3_hex(&buf))
+}
+
+async fn cached_jsonl_usage(
+    path: &Path,
+    host: &str,
+    store: Option<&StoreHandle>,
+) -> Result<JsonlUsage> {
+    let path = fs::canonicalize(path)?;
+    let source_key = format!("gain-jsonl-v2:{host}:{}", path.to_string_lossy());
+    let previous = match store {
+        Some(store) => store.load_log_watermark(&source_key).await.ok().flatten(),
+        None => None,
+    };
+    let mut file = File::open(&path)?;
+    let stamp = jsonl_stamp(&file.metadata()?);
+    let mut offset = 0;
+    let mut committed = JsonlUsage::default();
+    if let Some(wm) = previous
+        && let Ok(cache) = serde_json::from_str::<JsonlCache>(&wm.state_json)
+        && cache.stamp.identity == stamp.identity
+        && wm.byte_offset <= cache.stamp.size
+        && cache.stamp.size <= stamp.size
+        && jsonl_guards(&mut file, cache.stamp.size)? == cache.guards
+    {
+        if cache.stamp == stamp {
+            let mut totals = cache.committed;
+            totals.add(&cache.terminal);
+            return Ok(totals);
+        }
+        if stamp.size > cache.stamp.size {
+            offset = wm.byte_offset;
+            committed = cache.committed;
+        }
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut reader = BufReader::new((&mut file).take(stamp.size - offset));
+    let mut line = Vec::new();
+    let mut terminal = JsonlUsage::default();
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        if line.last() == Some(&b'\n') {
+            committed.record(&line, host)?;
+            offset += n as u64;
+        } else {
+            terminal.record(&line, host)?;
+            break;
+        }
+    }
+    drop(reader);
+    let mut totals = committed.clone();
+    totals.add(&terminal);
+    if let Some(store) = store
+        && jsonl_stamp(&file.metadata()?) == stamp
+    {
+        let guards = jsonl_guards(&mut file, stamp.size)?;
+        if jsonl_stamp(&file.metadata()?) == stamp {
+            let cache = JsonlCache {
+                stamp: stamp.clone(),
+                guards,
+                committed,
+                terminal,
+            };
+            let _ = store
+                .save_log_watermark(LogWatermark {
+                    source_path: source_key,
+                    byte_offset: offset,
+                    file_size: stamp.size,
+                    mtime_ms: (stamp.modified_ns / 1_000_000) as i64,
+                    state_json: serde_json::to_string(&cache)?,
+                    updated_at: 0,
+                })
+                .await;
+        }
+    }
+    Ok(totals)
+}
+
+async fn parse_claude_logs(
+    dir: &Path,
+    store: Option<&StoreHandle>,
+) -> (MeasuredHostUsage, MissingUsageReport) {
     let files = collect_files_matching(dir, 4, &|p| {
         p.extension().and_then(|s| s.to_str()) == Some("jsonl")
     });
@@ -390,48 +675,16 @@ fn parse_claude_logs(dir: &Path) -> (MeasuredHostUsage, MissingUsageReport) {
     let mut sample_files = Vec::new();
 
     for path in &files {
-        let Ok(content) = fs::read_to_string(path) else {
+        let Ok(totals) = cached_jsonl_usage(path, "claude", store).await else {
             continue;
         };
-        let mut file_had_usage = false;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || !trimmed.starts_with('{') {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            let usage = v
-                .get("message")
-                .and_then(|m| m.get("usage"))
-                .or_else(|| v.get("usage"));
-            let Some(u) = usage else {
-                if v.get("type").and_then(Value::as_str) == Some("assistant") {
-                    entries_missing += 1;
-                }
-                continue;
-            };
-            let has_cache_field = u.get("cache_read_input_tokens").is_some()
-                || u.get("cache_creation_input_tokens").is_some();
-            if !has_cache_field {
-                entries_missing += 1;
-                continue;
-            }
-            file_had_usage = true;
-            entries_measured += 1;
-            input_tokens += u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-            cache_read_tokens += u
-                .get("cache_read_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            cache_creation_tokens += u
-                .get("cache_creation_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            output_tokens += u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-        }
-        if file_had_usage {
+        entries_missing += totals.missing;
+        entries_measured += totals.entries;
+        input_tokens += totals.input;
+        cache_read_tokens += totals.cache_read;
+        cache_creation_tokens += totals.cache_create;
+        output_tokens += totals.output;
+        if totals.entries > 0 {
             if sample_files.len() < 10 {
                 sample_files.push(path.to_string_lossy().to_string());
             }
@@ -463,7 +716,10 @@ fn parse_claude_logs(dir: &Path) -> (MeasuredHostUsage, MissingUsageReport) {
     )
 }
 
-fn parse_codex_logs(dir: &Path) -> (MeasuredHostUsage, MissingUsageReport) {
+async fn parse_codex_logs(
+    dir: &Path,
+    store: Option<&StoreHandle>,
+) -> (MeasuredHostUsage, MissingUsageReport) {
     let files = collect_files_matching(dir, 5, &|p| {
         p.extension().and_then(|s| s.to_str()) == Some("jsonl")
     });
@@ -476,44 +732,15 @@ fn parse_codex_logs(dir: &Path) -> (MeasuredHostUsage, MissingUsageReport) {
     let mut sample_files = Vec::new();
 
     for path in &files {
-        let Ok(content) = fs::read_to_string(path) else {
+        let Ok(totals) = cached_jsonl_usage(path, "codex", store).await else {
             continue;
         };
-        let mut file_had_usage = false;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || !trimmed.starts_with('{') {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            let usage = v
-                .pointer("/payload/info/last_token_usage")
-                .or_else(|| v.get("usage"));
-            let Some(u) = usage else {
-                if v.get("type").and_then(Value::as_str) == Some("token_count") {
-                    entries_missing += 1;
-                }
-                continue;
-            };
-            let cached_opt = u
-                .get("cached_input_tokens")
-                .or_else(|| u.get("cached_tokens"))
-                .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
-                .and_then(Value::as_u64);
-            let Some(cached) = cached_opt else {
-                entries_missing += 1;
-                continue;
-            };
-            file_had_usage = true;
-            entries_measured += 1;
-            let raw_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-            input_tokens += raw_in.saturating_sub(cached);
-            cache_read_tokens += cached;
-            output_tokens += u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-        }
-        if file_had_usage {
+        entries_missing += totals.missing;
+        entries_measured += totals.entries;
+        input_tokens += totals.input;
+        cache_read_tokens += totals.cache_read;
+        output_tokens += totals.output;
+        if totals.entries > 0 {
             if sample_files.len() < 10 {
                 sample_files.push(path.to_string_lossy().to_string());
             }
@@ -543,7 +770,66 @@ fn parse_codex_logs(dir: &Path) -> (MeasuredHostUsage, MissingUsageReport) {
     )
 }
 
-fn parse_dsh_logs(dsh_dir: &Path) -> (MeasuredHostUsage, MissingUsageReport) {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum DshFileOutcome {
+    Measured {
+        input: u64,
+        cache_read: u64,
+        cache_create: u64,
+        output: u64,
+    },
+    MissingCacheField,
+    WithoutUsage,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DshFileCache {
+    stamp: JsonlStamp,
+    outcome: DshFileOutcome,
+}
+
+fn parse_dsh_file(path: &Path) -> DshFileOutcome {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return DshFileOutcome::Skipped;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return DshFileOutcome::WithoutUsage;
+    };
+    let Some(totals) = v.pointer("/record/rows/tokenUsage/val/totals") else {
+        return DshFileOutcome::WithoutUsage;
+    };
+    let uncached = totals
+        .get("uncachedInputTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let out_tok = totals
+        .get("outputTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = totals
+        .get("cacheWriteTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let Some(cache_read) = totals.get("cacheReadTokens").and_then(Value::as_u64) else {
+        return if uncached + out_tok > 0 {
+            DshFileOutcome::MissingCacheField
+        } else {
+            DshFileOutcome::WithoutUsage
+        };
+    };
+    if uncached + cache_read + cache_write + out_tok == 0 {
+        return DshFileOutcome::WithoutUsage;
+    }
+    DshFileOutcome::Measured {
+        input: uncached,
+        cache_read,
+        cache_create: cache_write,
+        output: out_tok,
+    }
+}
+
+fn collect_dsh_session_files(dsh_dir: &Path) -> Vec<PathBuf> {
     let proj_sessions = dsh_dir
         .join("storages")
         .join("session_projcache")
@@ -553,13 +839,72 @@ fn parse_dsh_logs(dsh_dir: &Path) -> (MeasuredHostUsage, MissingUsageReport) {
     } else {
         dsh_dir
     };
-    let files = collect_files_matching(scan_root, 3, &|p| {
+    collect_files_matching(scan_root, 3, &|p| {
         p.extension().and_then(|s| s.to_str()) == Some("json")
             && p.file_name()
                 .and_then(|s| s.to_str())
                 .is_some_and(|n| n.starts_with("session-") || n.len() >= 20)
-    });
+    })
+}
 
+#[cfg(test)]
+fn parse_dsh_logs(dsh_dir: &Path) -> (MeasuredHostUsage, MissingUsageReport) {
+    let files = collect_dsh_session_files(dsh_dir);
+    let outcomes: Vec<(&PathBuf, DshFileOutcome)> =
+        files.iter().map(|p| (p, parse_dsh_file(p))).collect();
+    aggregate_dsh_outcomes(files.len(), outcomes)
+}
+
+async fn parse_dsh_logs_cached(
+    dsh_dir: &Path,
+    store: Option<&StoreHandle>,
+) -> (MeasuredHostUsage, MissingUsageReport) {
+    let files = collect_dsh_session_files(dsh_dir);
+    let mut outcomes: Vec<(&PathBuf, DshFileOutcome)> = Vec::with_capacity(files.len());
+
+    for path in &files {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let stamp_opt = fs::metadata(&canon).ok().map(|m| jsonl_stamp(&m));
+        let wm_key = format!("gain-dsh-v1:{}", canon.to_string_lossy());
+        if let (Some(store), Some(stamp)) = (store, stamp_opt.as_ref())
+            && let Some(wm) = store.load_log_watermark(&wm_key).await.ok().flatten()
+            && let Ok(cached) = serde_json::from_str::<DshFileCache>(&wm.state_json)
+            && &cached.stamp == stamp
+        {
+            outcomes.push((path, cached.outcome));
+            continue;
+        }
+        let outcome = parse_dsh_file(&canon);
+        if let (Some(store), Some(stamp)) = (store, stamp_opt)
+            && fs::metadata(&canon)
+                .ok()
+                .is_some_and(|m| jsonl_stamp(&m) == stamp)
+            && let Ok(state_json) = serde_json::to_string(&DshFileCache {
+                stamp: stamp.clone(),
+                outcome: outcome.clone(),
+            })
+        {
+            let _ = store
+                .save_log_watermark(LogWatermark {
+                    source_path: wm_key,
+                    byte_offset: stamp.size,
+                    file_size: stamp.size,
+                    mtime_ms: (stamp.modified_ns / 1_000_000) as i64,
+                    state_json,
+                    updated_at: 0,
+                })
+                .await;
+        }
+        outcomes.push((path, outcome));
+    }
+
+    aggregate_dsh_outcomes(files.len(), outcomes)
+}
+
+fn aggregate_dsh_outcomes(
+    files_scanned: usize,
+    outcomes: Vec<(&PathBuf, DshFileOutcome)>,
+) -> (MeasuredHostUsage, MissingUsageReport) {
     let mut input_tokens = 0u64;
     let mut cache_read_tokens = 0u64;
     let mut cache_create_tokens = 0u64;
@@ -569,56 +914,33 @@ fn parse_dsh_logs(dsh_dir: &Path) -> (MeasuredHostUsage, MissingUsageReport) {
     let mut files_without_usage = 0usize;
     let mut sample_files = Vec::new();
 
-    for path in &files {
-        let Ok(raw) = fs::read_to_string(path) else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-            files_without_usage += 1;
-            continue;
-        };
-        let Some(totals) = v.pointer("/record/rows/tokenUsage/val/totals") else {
-            files_without_usage += 1;
-            continue;
-        };
-        let uncached = totals
-            .get("uncachedInputTokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let out_tok = totals
-            .get("outputTokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let cache_write = totals
-            .get("cacheWriteTokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let Some(cache_read) = totals.get("cacheReadTokens").and_then(Value::as_u64) else {
-            if uncached + out_tok > 0 {
-                entries_missing += 1;
-            } else {
-                files_without_usage += 1;
+    for (path, outcome) in outcomes {
+        match outcome {
+            DshFileOutcome::Measured {
+                input,
+                cache_read,
+                cache_create,
+                output,
+            } => {
+                entries_measured += 1;
+                input_tokens += input;
+                cache_read_tokens += cache_read;
+                cache_create_tokens += cache_create;
+                output_tokens += output;
+                if sample_files.len() < 10 {
+                    sample_files.push(path.to_string_lossy().to_string());
+                }
             }
-            continue;
-        };
-        if uncached + cache_read + cache_write + out_tok == 0 {
-            files_without_usage += 1;
-            continue;
-        }
-        entries_measured += 1;
-        input_tokens += uncached;
-        cache_read_tokens += cache_read;
-        cache_create_tokens += cache_write;
-        output_tokens += out_tok;
-        if sample_files.len() < 10 {
-            sample_files.push(path.to_string_lossy().to_string());
+            DshFileOutcome::MissingCacheField => entries_missing += 1,
+            DshFileOutcome::WithoutUsage => files_without_usage += 1,
+            DshFileOutcome::Skipped => {}
         }
     }
 
     (
         build_measured_host_usage(
             "dsh",
-            files.len(),
+            files_scanned,
             entries_measured,
             input_tokens,
             cache_read_tokens,
@@ -658,6 +980,83 @@ struct AgyTranscriptState {
     entries_missing_cache: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AgyTranscriptWatermark {
+    stamp: JsonlStamp,
+    head_len: usize,
+    head_hash: String,
+    state: AgyTranscriptState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AgyLayer2Stamp {
+    db_stamp: JsonlStamp,
+    wal_stamp: Option<JsonlStamp>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AgyLayer2Cache {
+    stamp: AgyLayer2Stamp,
+    enrichment: Option<SingleConvEnrichment>,
+}
+
+fn agy_db_wal_path(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+fn agy_layer2_stamp(db_path: &Path) -> Option<AgyLayer2Stamp> {
+    let db_meta = fs::metadata(db_path).ok()?;
+    let wal_stamp = fs::metadata(agy_db_wal_path(db_path))
+        .ok()
+        .map(|m| jsonl_stamp(&m));
+    Some(AgyLayer2Stamp {
+        db_stamp: jsonl_stamp(&db_meta),
+        wal_stamp,
+    })
+}
+
+async fn enrich_agy_conversation_db_cached(
+    db_path: &Path,
+    store: Option<&StoreHandle>,
+) -> Option<SingleConvEnrichment> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let canon = fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let stamp_opt = agy_layer2_stamp(&canon);
+    let wm_key = format!("gain-agy-l2-v1:{}", canon.to_string_lossy());
+    if let (Some(store), Some(stamp)) = (store, stamp_opt.as_ref())
+        && let Some(wm) = store.load_log_watermark(&wm_key).await.ok().flatten()
+        && let Ok(cached) = serde_json::from_str::<AgyLayer2Cache>(&wm.state_json)
+        && &cached.stamp == stamp
+    {
+        return cached.enrichment;
+    }
+
+    let enrichment = enrich_agy_conversation_db_readonly(&canon);
+    if let (Some(store), Some(stamp)) = (store, stamp_opt)
+        && agy_layer2_stamp(&canon).as_ref() == Some(&stamp)
+        && let Ok(state_json) = serde_json::to_string(&AgyLayer2Cache {
+            stamp: stamp.clone(),
+            enrichment: enrichment.clone(),
+        })
+    {
+        let _ = store
+            .save_log_watermark(LogWatermark {
+                source_path: wm_key,
+                byte_offset: stamp.db_stamp.size,
+                file_size: stamp.db_stamp.size,
+                mtime_ms: (stamp.db_stamp.modified_ns / 1_000_000) as i64,
+                state_json,
+                updated_at: 0,
+            })
+            .await;
+    }
+    enrichment
+}
+
 async fn parse_antigravity_dual_layer(
     agy_dirs: &[PathBuf],
     store: Option<&StoreHandle>,
@@ -691,40 +1090,37 @@ async fn parse_antigravity_dual_layer(
     let mut all_ttft_ms: Vec<u64> = Vec::new();
 
     for (agy_dir, path) in &transcripts {
-        let source_key = path.to_string_lossy().to_string();
-        let Ok(meta) = fs::metadata(path) else {
+        let display_path = path.to_string_lossy().to_string();
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let wm_key = format!("gain-agy-l1-v2:{}", canon.to_string_lossy());
+        let Ok(meta) = fs::metadata(&canon) else {
             continue;
         };
-        let file_size = meta.len();
-        let mtime_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let stamp = jsonl_stamp(&meta);
+        let file_size = stamp.size;
+        let mtime_ms = (stamp.modified_ns / 1_000_000) as i64;
 
         let prev_wm = match store {
-            Some(s) => s.load_log_watermark(&source_key).await.ok().flatten(),
+            Some(s) => s.load_log_watermark(&wm_key).await.ok().flatten(),
             None => None,
         };
 
-        let (mut state, new_offset, bytes_read, was_hit) = if let Some(ref wm) = prev_wm {
-            if wm.file_size == file_size && wm.mtime_ms == mtime_ms && wm.byte_offset <= file_size {
-                if let Ok(parsed) = serde_json::from_str::<AgyTranscriptState>(&wm.state_json) {
-                    (parsed, wm.byte_offset, 0u64, true)
-                } else {
-                    scan_agy_transcript_incremental(path, 0, AgyTranscriptState::default())
-                }
-            } else if file_size < wm.byte_offset {
-                // File truncated/rotated -> reset watermark to 0!
-                scan_agy_transcript_incremental(path, 0, AgyTranscriptState::default())
+        let (mut state, new_offset, bytes_read, was_hit) = if let Some(ref wm) = prev_wm
+            && let Ok(prev) = serde_json::from_str::<AgyTranscriptWatermark>(&wm.state_json)
+            && prev.stamp.identity == stamp.identity
+            && wm.byte_offset <= prev.stamp.size
+            && prev.stamp.size <= file_size
+            && prev.head_len <= prev.stamp.size as usize
+            && read_head_blake3(&canon, prev.head_len).as_deref() == Some(prev.head_hash.as_str())
+        {
+            if prev.stamp == stamp {
+                (prev.state, wm.byte_offset, 0u64, true)
             } else {
-                let prior_state =
-                    serde_json::from_str::<AgyTranscriptState>(&wm.state_json).unwrap_or_default();
-                scan_agy_transcript_incremental(path, wm.byte_offset, prior_state)
+                scan_agy_transcript_incremental(&canon, wm.byte_offset, prev.state)
             }
         } else {
-            scan_agy_transcript_incremental(path, 0, AgyTranscriptState::default())
+            // Missing watermark, inode/dev rotation, truncation, or rewritten head -> full rescan from 0.
+            scan_agy_transcript_incremental(&canon, 0, AgyTranscriptState::default())
         };
 
         if was_hit {
@@ -734,18 +1130,33 @@ async fn parse_antigravity_dual_layer(
 
         if let Some(s) = store
             && !was_hit
-            && let Ok(state_json) = serde_json::to_string(&state)
+            && fs::metadata(&canon)
+                .ok()
+                .is_some_and(|m| jsonl_stamp(&m) == stamp)
         {
-            let _ = s
-                .save_log_watermark(LogWatermark {
-                    source_path: source_key.clone(),
-                    byte_offset: new_offset,
-                    file_size,
-                    mtime_ms,
-                    state_json,
-                    updated_at: 0,
+            let head_len = file_size.min(4096) as usize;
+            if let Some(head_hash) = read_head_blake3(&canon, head_len)
+                && fs::metadata(&canon)
+                    .ok()
+                    .is_some_and(|m| jsonl_stamp(&m) == stamp)
+                && let Ok(state_json) = serde_json::to_string(&AgyTranscriptWatermark {
+                    stamp: stamp.clone(),
+                    head_len,
+                    head_hash,
+                    state: state.clone(),
                 })
-                .await;
+            {
+                let _ = s
+                    .save_log_watermark(LogWatermark {
+                        source_path: wm_key,
+                        byte_offset: new_offset,
+                        file_size,
+                        mtime_ms,
+                        state_json,
+                        updated_at: 0,
+                    })
+                    .await;
+            }
         }
 
         // Aggregate Layer 1 metrics over active (non-rewound) steps!
@@ -820,15 +1231,15 @@ async fn parse_antigravity_dual_layer(
 
         if file_had_usage {
             if sample_files.len() < 10 {
-                sample_files.push(source_key);
+                sample_files.push(display_path);
             }
         } else {
             files_without_usage += 1;
         }
 
-        // Layer 2: Fault-tolerant read-only `conversations/<id>.db` Protobuf enricher
+        // Layer 2: Fault-tolerant read-only `conversations/<id>.db` Protobuf enricher (watermark-cached)
         let conv_db = agy_dir.join("conversations").join(format!("{conv_id}.db"));
-        if let Some(enr) = enrich_agy_conversation_db_readonly(&conv_db) {
+        if let Some(enr) = enrich_agy_conversation_db_cached(&conv_db, store).await {
             dual.layer2_enrichment.conversations_enriched += 1;
             dual.layer2_enrichment.total_thinking_tokens += enr.thinking_tokens;
             dual.layer2_enrichment.total_visible_output_tokens += enr.visible_output_tokens;
@@ -995,6 +1406,7 @@ fn extract_agy_conversation_id(transcript_path: &Path) -> String {
         .to_string()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SingleConvEnrichment {
     ttft_ms_samples: Vec<u64>,
     thinking_tokens: u64,
@@ -1519,12 +1931,18 @@ mod tests {
         fs::create_dir_all(root.join(".olem")).unwrap();
         let db_path = root.join(".olem/olem.db");
         let store = StoreHandle::open(&db_path).unwrap();
+        let wt_id = discover_repo(&root).worktree_id;
         store
-            .record_telemetry("wt1", "olem_explore", 8_000, 20_000, 4_000, 3, "spill")
+            .record_telemetry(&wt_id, "olem_explore", 8_000, 20_000, 4_000, 3, "spill")
             .await
             .unwrap();
         store
-            .record_telemetry("wt1", "olem_verify", 0, 12_000, 2_000, 1, "cargo")
+            .record_telemetry(&wt_id, "olem_verify", 0, 12_000, 2_000, 1, "cargo")
+            .await
+            .unwrap();
+        // Telemetry from a different worktree sharing the same DB must be filtered out.
+        store
+            .record_telemetry("other-wt", "olem_explore", 99_999, 99_999, 0, 9, "other")
             .await
             .unwrap();
 
@@ -1787,6 +2205,341 @@ mod tests {
             .unwrap();
         assert_eq!(agy_m3.cache_read_tokens, 292_000);
 
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn local_telemetry_sql_matches_event_aggregation() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("olem.db");
+        let store = StoreHandle::open(&db_path).unwrap();
+        for (tool, saved, raw, folded, redactions) in [
+            ("olem_explore", 8_000, 20_000, 4_000, 3),
+            ("olem_verify", 0, 12_000, 2_000, 1),
+            ("olem_explore", 5, 100, 900, 0),
+        ] {
+            store
+                .record_telemetry("wt1", tool, saved, raw, folded, redactions, "d")
+                .await
+                .unwrap();
+        }
+        let conn = Connection::open(&db_path).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let insert = "INSERT INTO telemetry_events(ts_ms, worktree_id, tool, saved_read_bytes, raw_bytes, folded_bytes, redaction_count, detail) VALUES ";
+        conn.execute(
+            &format!("{insert}(1, 'wt1', 'olem_verify', -7, -5, 40, -1, '')"),
+            [],
+        )
+        .unwrap();
+
+        let expected = |events: &[TelemetryEvent]| {
+            serde_json::to_value(aggregate_local_telemetry(
+                Some(store.db_path().to_string_lossy().to_string()),
+                events,
+            ))
+            .unwrap()
+        };
+        let events = store.load_telemetry_events(None, 50_000).await.unwrap();
+        assert_eq!(events.len(), 4);
+        let sql = load_local_telemetry(store.db_path(), None).unwrap();
+        assert_eq!(sql.by_tool["olem_explore"].saved_log_bytes, 16_000);
+        assert_eq!(serde_json::to_value(&sql).unwrap(), expected(&events));
+
+        let wt1_sql = load_local_telemetry(store.db_path(), Some("wt1")).unwrap();
+        assert_eq!(wt1_sql.event_count, 4);
+        let wt2_sql = load_local_telemetry(store.db_path(), Some("wt2")).unwrap();
+        assert_eq!(wt2_sql.event_count, 0);
+
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let root_wt = discover_repo(&root).worktree_id;
+        conn.execute(
+            &format!("{insert}(2, 'wt1', 'olem_verify', 1, 'abc', 1, 1, '')"),
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            &format!("{insert}(3, ?1, 'olem_verify', 1, 'abc', 1, 1, '')"),
+            [&root_wt],
+        )
+        .unwrap();
+        assert!(store.load_telemetry_events(None, 50_000).await.is_err());
+        assert!(load_local_telemetry(store.db_path(), None).is_err());
+        assert!(load_local_telemetry(store.db_path(), Some(&root_wt)).is_err());
+        let opts = GainOptions {
+            root: root.clone(),
+            claude_dir: Some(root.clone()),
+            codex_dir: Some(root.clone()),
+            agy_dir: Some(root.clone()),
+            dsh_dir: Some(root.clone()),
+            json: true,
+        };
+        let report = compute_gain_report(&root, &opts, Some(&store))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&report.local_olem).unwrap(),
+            expected(&[])
+        );
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn jsonl_usage_cache_matches_full_scan_and_head_line_rules() {
+        let dir = tempdir().unwrap();
+        let store = StoreHandle::open(dir.path().join("olem.db")).unwrap();
+        let logs = dir.path().join("claude");
+        fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("sess.jsonl");
+        let usage = |input: u64, read: u64, create: u64, output: u64| {
+            format!(
+                r#"{{"type":"assistant","message":{{"usage":{{"input_tokens":{input},"cache_read_input_tokens":{read},"cache_creation_input_tokens":{create},"output_tokens":{output}}}}}}}"#
+            )
+        };
+        let split = usage(7, 70, 0, 1);
+        let (split_head, split_tail) = split.split_at(40);
+        fs::write(
+            &path,
+            format!(
+                "{}\r\n\u{c}{}\u{a0}\nnot json\n[1]\n{}\n{split_head}",
+                usage(1000, 9000, 500, 300),
+                usage(10, 20, 0, 5),
+                r#"{"type":"assistant","message":{"usage":{"input_tokens":200}}}"#,
+            ),
+        )
+        .unwrap();
+
+        async fn scan(dir: &Path, store: Option<&StoreHandle>) -> [u64; 8] {
+            let (m, miss) = parse_claude_logs(dir, store).await;
+            [
+                m.files_scanned as u64,
+                m.entries_measured as u64,
+                m.input_tokens,
+                m.cache_read_tokens,
+                m.cache_creation_tokens,
+                m.output_tokens,
+                miss.entries_missing_cache_fields as u64,
+                miss.files_without_usage as u64,
+            ]
+        }
+        let append = |bytes: &[u8]| {
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(bytes).unwrap();
+        };
+
+        for expected in [
+            [1, 2, 1010, 9020, 500, 305, 1, 0],
+            [1, 4, 1018, 9092, 500, 309, 1, 0],
+            [1, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            assert_eq!(scan(&logs, None).await, expected);
+            assert_eq!(scan(&logs, Some(&store)).await, expected);
+            assert_eq!(scan(&logs, Some(&store)).await, expected);
+            if expected[1] == 2 {
+                append(format!("{split_tail}\n{}", usage(1, 2, 0, 3)).as_bytes());
+            } else {
+                append(b"\n{\"note\":\"\xff\"}\n");
+            }
+        }
+        store.shutdown().await;
+    }
+
+    #[test]
+    fn dsh_file_with_invalid_utf8_is_skipped_like_an_unreadable_file() {
+        let dir = tempdir().unwrap();
+        let mut body = br#"{"record":{"rows":{"tokenUsage":{"val":{"totals":{"uncachedInputTokens":5,"cacheReadTokens":9}}}}},"note":""#.to_vec();
+        body.extend_from_slice(b"\xff\"}");
+        fs::write(dir.path().join("session-0001.json"), body).unwrap();
+        fs::write(
+            dir.path().join("session-0002.json"),
+            r#"{"record":{"rows":{"tokenUsage":{"val":{"totals":{"cacheReadTokens":1}}}}},"record":{"rows":{"tokenUsage":{"val":{"totals":{"uncachedInputTokens":3,"cacheReadTokens":4}}}}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("session-0003.json"),
+            r#"{"record":{"rows":[]}}"#,
+        )
+        .unwrap();
+        let (m, miss) = parse_dsh_logs(dir.path());
+        assert_eq!(m.files_scanned, 3);
+        assert_eq!(m.entries_measured, 1);
+        assert_eq!((m.input_tokens, m.cache_read_tokens), (3, 4));
+        assert_eq!(miss.files_without_usage, 1);
+    }
+
+    #[tokio::test]
+    async fn agy_transcript_watermark_detects_rotation_and_in_place_head_rewrite() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir_all(root.join(".olem")).unwrap();
+        let store = StoreHandle::open(root.join(".olem/olem.db")).unwrap();
+
+        let agy_dir = dir.path().join("agy");
+        let log_dir = agy_dir
+            .join("brain")
+            .join("conv-rot-1")
+            .join(".system_generated/logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        let transcript = log_dir.join("transcript.jsonl");
+
+        let line_v1 = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-03T10:00:00Z","model":"m1","input_tokens":100,"cache_read_tokens":5000,"output_tokens":50}"#;
+        fs::write(&transcript, format!("{line_v1}\n")).unwrap();
+
+        let empty_dir = dir.path().join("empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let opts = GainOptions {
+            root: root.clone(),
+            claude_dir: Some(empty_dir.clone()),
+            codex_dir: Some(empty_dir.clone()),
+            agy_dir: Some(agy_dir.clone()),
+            dsh_dir: Some(empty_dir),
+            json: true,
+        };
+
+        let agy_cache_read = |r: &GainReport| {
+            r.measured
+                .iter()
+                .find(|m| m.host == "antigravity")
+                .unwrap()
+                .cache_read_tokens
+        };
+
+        let r1 = compute_gain_report(&root, &opts, Some(&store))
+            .await
+            .unwrap();
+        assert_eq!(agy_cache_read(&r1), 5_000);
+        assert_eq!(r1.antigravity_dual_layer.incremental_watermark_hits, 0);
+
+        // Pass 2: unchanged -> exact watermark hit.
+        let r2 = compute_gain_report(&root, &opts, Some(&store))
+            .await
+            .unwrap();
+        assert_eq!(r2.antigravity_dual_layer.incremental_watermark_hits, 1);
+        assert_eq!(r2.antigravity_dual_layer.incremental_bytes_read, 0);
+
+        // Pass 3: atomic rename rotation (new inode/dev, larger file so byte_offset <= file_size).
+        let line_v2 = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-03T10:05:00Z","model":"m2","input_tokens":200,"cache_read_tokens":12345,"output_tokens":60}"#;
+        let tmp = log_dir.join("transcript.jsonl.new");
+        fs::write(&tmp, format!("{line_v2}\n{line_v2}\n")).unwrap();
+        fs::rename(&tmp, &transcript).unwrap();
+
+        let r3 = compute_gain_report(&root, &opts, Some(&store))
+            .await
+            .unwrap();
+        assert_eq!(r3.antigravity_dual_layer.incremental_watermark_hits, 0);
+        assert_eq!(agy_cache_read(&r3), 12_345);
+
+        // Pass 4: in-place overwrite (same inode, same or larger size, changed head blake3 hash).
+        let line_v3 = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-03T10:06:00Z","model":"m3","input_tokens":300,"cache_read_tokens":54321,"output_tokens":70}"#;
+        {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .truncate(false)
+                .open(&transcript)
+                .unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            let payload = format!("{line_v3}\n{line_v3}\n");
+            f.write_all(payload.as_bytes()).unwrap();
+            f.set_len(payload.len() as u64).unwrap();
+        }
+
+        let r4 = compute_gain_report(&root, &opts, Some(&store))
+            .await
+            .unwrap();
+        assert_eq!(r4.antigravity_dual_layer.incremental_watermark_hits, 0);
+        assert_eq!(agy_cache_read(&r4), 54_321);
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dsh_and_agy_layer2_cache_watermarks_and_invalidate_on_wal_updates() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir_all(root.join(".olem")).unwrap();
+        let store = StoreHandle::open(root.join(".olem/olem.db")).unwrap();
+
+        // 1. DSH session watermark caching & invalidation
+        let dsh_dir = dir.path().join("dsh");
+        let sessions = dsh_dir.join("storages/session_projcache/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let sess_path = sessions.join("session-aaaa1111-bbbb-cccc-dddd-eeeeeeeeeeee.json");
+        fs::write(
+            &sess_path,
+            r#"{"version":1,"record":{"rows":{"tokenUsage":{"val":{"totals":{"uncachedInputTokens":100,"outputTokens":20,"cacheReadTokens":900,"cacheWriteTokens":10}}}}}}"#,
+        )
+        .unwrap();
+
+        let (m1, _) = parse_dsh_logs_cached(&dsh_dir, Some(&store)).await;
+        assert_eq!((m1.input_tokens, m1.cache_read_tokens), (100, 900));
+        let canon_sess = fs::canonicalize(&sess_path).unwrap();
+        let dsh_wm_key = format!("gain-dsh-v1:{}", canon_sess.to_string_lossy());
+        assert!(
+            store.load_log_watermark(&dsh_wm_key).await.unwrap().is_some(),
+            "DSH session watermark must be persisted in log_watermarks"
+        );
+        let (m2, _) = parse_dsh_logs_cached(&dsh_dir, Some(&store)).await;
+        assert_eq!((m2.input_tokens, m2.cache_read_tokens), (100, 900));
+
+        // Update DSH file -> watermark invalidates and picks up new totals.
+        fs::write(
+            &sess_path,
+            r#"{"version":1,"record":{"rows":{"tokenUsage":{"val":{"totals":{"uncachedInputTokens":250,"outputTokens":40,"cacheReadTokens":1800,"cacheWriteTokens":15}}}}}}"#,
+        )
+        .unwrap();
+        let (m3, _) = parse_dsh_logs_cached(&dsh_dir, Some(&store)).await;
+        assert_eq!((m3.input_tokens, m3.cache_read_tokens), (250, 1_800));
+
+        // 2. Antigravity Layer-2 `.db` + `-wal` watermark caching & WAL-write invalidation
+        let conv_db = dir.path().join("conv-wal.db");
+        let conn = Connection::open(&conv_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+        let make_step = |thinking: u64, visible: u64| {
+            let mut usage_pb = Vec::new();
+            encode_field_varint(9, thinking, &mut usage_pb);
+            encode_field_varint(10, visible, &mut usage_pb);
+            let mut step_pb = Vec::new();
+            encode_field_bytes(9, &usage_pb, &mut step_pb);
+            step_pb
+        };
+        conn.execute(
+            "INSERT INTO steps(idx, metadata) VALUES (1, ?1)",
+            [make_step(111, 222)],
+        )
+        .unwrap();
+
+        let enr1 = enrich_agy_conversation_db_cached(&conv_db, Some(&store))
+            .await
+            .unwrap();
+        assert_eq!((enr1.thinking_tokens, enr1.visible_output_tokens), (111, 222));
+        let canon_db = fs::canonicalize(&conv_db).unwrap();
+        let l2_wm_key = format!("gain-agy-l2-v1:{}", canon_db.to_string_lossy());
+        assert!(
+            store.load_log_watermark(&l2_wm_key).await.unwrap().is_some(),
+            "Layer-2 conversation DB watermark must be persisted in log_watermarks"
+        );
+        let enr2 = enrich_agy_conversation_db_cached(&conv_db, Some(&store))
+            .await
+            .unwrap();
+        assert_eq!(enr2, enr1);
+
+        // Append a second row in WAL mode (updates `-wal` without checkpointing `.db`).
+        conn.execute(
+            "INSERT INTO steps(idx, metadata) VALUES (2, ?1)",
+            [make_step(333, 444)],
+        )
+        .unwrap();
+        let enr3 = enrich_agy_conversation_db_cached(&conv_db, Some(&store))
+            .await
+            .unwrap();
+        assert_eq!((enr3.thinking_tokens, enr3.visible_output_tokens), (444, 666));
+        drop(conn);
         store.shutdown().await;
     }
 }
