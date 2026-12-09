@@ -16,9 +16,8 @@ use olem_firewall::{is_sensitive_path, redact_secrets, redact_secrets_keep_lines
 use olem_graph::{
     analyze_impact_shared, build_l0_map, build_warpgrep_prompt, compute_rust_stamps,
     compute_ts_stamps, compute_worktree_l0_stamp, configure_repo_walker,
-    execute_explore_indexed_cancellable, extract_outline, find_import_block_span,
-    find_symbol_spans, index_rust_worktree, index_typescript_worktree,
-    invalidate_walk_cache_for_root, leading_attributed_start_byte, parse_warpgrep_kept_indices,
+    execute_explore_indexed_cancellable, extract_outline, index_rust_worktree,
+    index_typescript_worktree, invalidate_walk_cache_for_root, parse_warpgrep_kept_indices,
     prune_matches_by_indices,
 };
 use olem_proto::{
@@ -33,7 +32,7 @@ use olem_proto::{
 use olem_store::{KvMutateTryOutcome, KvWriteOutcome, OverlayFileEntry, StoreHandle};
 use parking_lot::Mutex;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -450,6 +449,7 @@ struct ReadSpanRecord {
 struct SessionReadState {
     created_seq: u64,
     call_seq: u64,
+    clear_epoch: u64,
     last_active_secs: u64,
     worktree_root: Option<PathBuf>,
     client_pid: Option<u32>,
@@ -459,20 +459,55 @@ struct SessionReadState {
     entries: HashMap<(PathBuf, String), Vec<ReadSpanRecord>>,
 }
 
+struct SessionShard {
+    created_seq: u64,
+    last_active_secs: AtomicU64,
+    state: Mutex<SessionReadState>,
+}
+
+impl SessionShard {
+    fn new(created_seq: u64, now: u64) -> Self {
+        let state = SessionReadState {
+            created_seq,
+            last_active_secs: now,
+            ..Default::default()
+        };
+        Self {
+            created_seq,
+            last_active_secs: AtomicU64::new(now),
+            state: Mutex::new(state),
+        }
+    }
+}
+
 #[derive(Default)]
 struct SessionReadRegistry {
     next_created_seq: u64,
-    sessions: HashMap<String, SessionReadState>,
-    total_saved_bytes: usize,
+    sessions: HashMap<String, Arc<SessionShard>>,
+}
+
+struct WholeFileShortcut {
+    document: Arc<explore::ExploreDocument>,
+    estimated_content_bytes: usize,
 }
 
 struct PendingSliceCommit {
     session_key: String,
+    canon_root: PathBuf,
     call_seq: u64,
+    observed_clear_epoch: u64,
     saved_bytes_added: usize,
+    updated_entries: HashMap<(PathBuf, String), Vec<ReadSpanRecord>>,
     loaded_spans: Vec<((PathBuf, String), usize, usize)>,
+    whole_file_shortcuts: HashMap<usize, WholeFileShortcut>,
 }
 
+fn explore_compute_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(4, 16)
+}
 
 /// Core repository engine combining Store (WAL + FTS5 + AST cache + overlays), Graph, Firewall,
 /// Edit (with durable tx journal under exclusive TxLock), per-session Read Deduplication, and Frozen Snapshot Verification.
@@ -482,7 +517,9 @@ pub struct OlemEngine {
     pub store: StoreHandle,
     runtime_instance_id: Arc<str>,
     read_dedup: Arc<Mutex<SessionReadRegistry>>,
+    total_dedup_saved_bytes: Arc<AtomicUsize>,
     session_read_locks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
+    explore_compute_permits: Arc<tokio::sync::Semaphore>,
     tx_mutex: Arc<tokio::sync::Mutex<()>>,
     op_locks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     recent_ops: Arc<Mutex<OpRegistry>>,
@@ -507,7 +544,11 @@ impl OlemEngine {
             store,
             runtime_instance_id,
             read_dedup: Arc::new(Mutex::new(SessionReadRegistry::default())),
+            total_dedup_saved_bytes: Arc::new(AtomicUsize::new(0)),
             session_read_locks: Arc::new(Mutex::new(HashMap::new())),
+            explore_compute_permits: Arc::new(tokio::sync::Semaphore::new(
+                explore_compute_concurrency(),
+            )),
             tx_mutex: Arc::new(tokio::sync::Mutex::new(())),
             op_locks: Arc::new(Mutex::new(HashMap::new())),
             recent_ops: Arc::new(Mutex::new(OpRegistry::default())),
@@ -530,7 +571,11 @@ impl OlemEngine {
             store,
             runtime_instance_id,
             read_dedup: Arc::new(Mutex::new(SessionReadRegistry::default())),
+            total_dedup_saved_bytes: Arc::new(AtomicUsize::new(0)),
             session_read_locks: Arc::new(Mutex::new(HashMap::new())),
+            explore_compute_permits: Arc::new(tokio::sync::Semaphore::new(
+                explore_compute_concurrency(),
+            )),
             tx_mutex: Arc::new(tokio::sync::Mutex::new(())),
             op_locks: Arc::new(Mutex::new(HashMap::new())),
             recent_ops: Arc::new(Mutex::new(OpRegistry::default())),
@@ -541,6 +586,45 @@ impl OlemEngine {
             l0_rebuild_count: Arc::new(AtomicU64::new(0)),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    fn session_shard_get(&self, session_key: &str) -> Option<Arc<SessionShard>> {
+        self.read_dedup.lock().sessions.get(session_key).cloned()
+    }
+
+    fn session_shard_get_or_create(
+        &self,
+        session_key: &str,
+        now: u64,
+        enforce_cap: bool,
+    ) -> Arc<SessionShard> {
+        let mut guard = self.read_dedup.lock();
+        if enforce_cap {
+            guard.sessions.retain(|k, s| {
+                k == session_key
+                    || now.saturating_sub(s.last_active_secs.load(Ordering::Relaxed))
+                        < DEDUP_SESSION_TTL_SECS
+            });
+            if !guard.sessions.contains_key(session_key)
+                && guard.sessions.len() >= MAX_ACTIVE_DEDUP_SESSIONS
+                && let Some(oldest_key) = guard
+                    .sessions
+                    .iter()
+                    .min_by_key(|(_, s)| s.last_active_secs.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone())
+            {
+                guard.sessions.remove(&oldest_key);
+            }
+        }
+        if let Some(existing) = guard.sessions.get(session_key) {
+            return Arc::clone(existing);
+        }
+        guard.next_created_seq += 1;
+        let shard = Arc::new(SessionShard::new(guard.next_created_seq, now));
+        guard
+            .sessions
+            .insert(session_key.to_string(), Arc::clone(&shard));
+        shard
     }
 
     pub(super) fn op_lock_for(&self, op_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -691,17 +775,9 @@ impl OlemEngine {
         let canon_wt =
             fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
         let now = now_secs();
-        let mut guard = self.read_dedup.lock();
-        let seq = if !guard.sessions.contains_key(session_id) {
-            guard.next_created_seq += 1;
-            Some(guard.next_created_seq)
-        } else {
-            None
-        };
-        let sess = guard.sessions.entry(session_id.to_string()).or_default();
-        if let Some(s) = seq {
-            sess.created_seq = s;
-        }
+        let shard = self.session_shard_get_or_create(session_id, now, false);
+        shard.last_active_secs.store(now, Ordering::Relaxed);
+        let mut sess = shard.state.lock();
         sess.last_active_secs = now;
         sess.worktree_root = Some(canon_wt);
         if client_pid.is_some() {
@@ -734,9 +810,9 @@ impl OlemEngine {
     ) {
         let canon_wt =
             worktree_root.map(|wt| fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf()));
-        let mut guard = self.read_dedup.lock();
 
         let clear_one = |sess: &mut SessionReadState| {
+            sess.clear_epoch = sess.clear_epoch.wrapping_add(1);
             if let Some(ref cwt) = canon_wt {
                 sess.entries.retain(|(p, _), _| !p.starts_with(cwt));
             } else {
@@ -754,91 +830,102 @@ impl OlemEngine {
 
         if let Some(sid) = session_id {
             // 1. Exact internal MCP session_id match
-            if let Some(sess) = guard.sessions.get_mut(sid) {
-                clear_one(sess);
+            if let Some(shard) = self.session_shard_get(sid) {
+                let mut sess = shard.state.lock();
+                clear_one(&mut sess);
                 return;
             }
+            let snapshot: Vec<(String, Arc<SessionShard>)> = {
+                let guard = self.read_dedup.lock();
+                guard
+                    .sessions
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                    .collect()
+            };
             // 2. Previously bound host_session_alias match
-            if let Some(target_key) = guard
-                .sessions
-                .iter()
-                .find(|(_, s)| s.host_session_alias.as_deref() == Some(sid))
-                .map(|(k, _)| k.clone())
-            {
-                if let Some(sess) = guard.sessions.get_mut(&target_key) {
-                    clear_one(sess);
+            for (_, shard) in &snapshot {
+                let mut sess = shard.state.lock();
+                if sess.host_session_alias.as_deref() == Some(sid) {
+                    clear_one(&mut sess);
+                    return;
                 }
-                return;
             }
             // 3. Unique OS parent-PID lineage match (binds real multi-host `claude` instances accurately!)
             if let Some(ppid) = caller_parent_pid {
-                let pid_matches: Vec<String> = guard
-                    .sessions
-                    .iter()
-                    .filter(|(_, s)| {
-                        matches_wt(s) && (s.parent_pid == Some(ppid) || s.client_pid == Some(ppid))
-                    })
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                if pid_matches.len() == 1 {
-                    if let Some(sess) = guard.sessions.get_mut(&pid_matches[0]) {
-                        sess.host_session_alias = Some(sid.to_string());
-                        clear_one(sess);
+                let mut pid_matches: Vec<Arc<SessionShard>> = Vec::new();
+                for (_, shard) in &snapshot {
+                    let sess = shard.state.lock();
+                    if matches_wt(&sess)
+                        && (sess.parent_pid == Some(ppid) || sess.client_pid == Some(ppid))
+                    {
+                        pid_matches.push(Arc::clone(shard));
                     }
+                }
+                if pid_matches.len() == 1 {
+                    let mut sess = pid_matches[0].state.lock();
+                    sess.host_session_alias = Some(sid.to_string());
+                    clear_one(&mut sess);
                     return;
                 }
             }
             // 4. FIFO binding onto the earliest unbound real session (preferring non-default MCP sessions)
             //    for this worktree — NEVER wipe sibling sessions when an explicit `session_id` was provided!
-            if let Some(target_key) = guard
-                .sessions
-                .iter()
-                .filter(|(k, s)| {
-                    k.as_str() != DEFAULT_SESSION_ID
-                        && matches_wt(s)
-                        && s.host_session_alias.is_none()
-                })
-                .min_by_key(|(_, s)| s.created_seq)
-                .or_else(|| {
-                    guard
-                        .sessions
-                        .iter()
-                        .filter(|(_, s)| matches_wt(s) && s.host_session_alias.is_none())
-                        .min_by_key(|(_, s)| s.created_seq)
-                })
-                .map(|(k, _)| k.clone())
-                && let Some(sess) = guard.sessions.get_mut(&target_key)
-            {
+            let mut best_non_default: Option<(u64, Arc<SessionShard>)> = None;
+            let mut best_any: Option<(u64, Arc<SessionShard>)> = None;
+            for (k, shard) in &snapshot {
+                let sess = shard.state.lock();
+                if !matches_wt(&sess) || sess.host_session_alias.is_some() {
+                    continue;
+                }
+                let seq = sess.created_seq.max(shard.created_seq);
+                if k.as_str() != DEFAULT_SESSION_ID
+                    && best_non_default.as_ref().is_none_or(|(b, _)| seq < *b)
+                {
+                    best_non_default = Some((seq, Arc::clone(shard)));
+                }
+                if best_any.as_ref().is_none_or(|(b, _)| seq < *b) {
+                    best_any = Some((seq, Arc::clone(shard)));
+                }
+            }
+            if let Some((_, target)) = best_non_default.or(best_any) {
+                let mut sess = target.state.lock();
                 sess.host_session_alias = Some(sid.to_string());
-                clear_one(sess);
+                clear_one(&mut sess);
             }
             return;
         }
 
+        let snapshot: Vec<Arc<SessionShard>> = {
+            let guard = self.read_dedup.lock();
+            guard.sessions.values().cloned().collect()
+        };
+
         // No explicit session_id: try unique parent_pid match first, otherwise clear matching worktree
         if let Some(ppid) = caller_parent_pid {
-            let pid_matches: Vec<String> = guard
-                .sessions
-                .iter()
-                .filter(|(_, s)| {
-                    matches_wt(s) && (s.parent_pid == Some(ppid) || s.client_pid == Some(ppid))
-                })
-                .map(|(k, _)| k.clone())
-                .collect();
-            if pid_matches.len() == 1 {
-                if let Some(sess) = guard.sessions.get_mut(&pid_matches[0]) {
-                    clear_one(sess);
+            let mut pid_matches: Vec<Arc<SessionShard>> = Vec::new();
+            for shard in &snapshot {
+                let sess = shard.state.lock();
+                if matches_wt(&sess)
+                    && (sess.parent_pid == Some(ppid) || sess.client_pid == Some(ppid))
+                {
+                    pid_matches.push(Arc::clone(shard));
                 }
+            }
+            if pid_matches.len() == 1 {
+                let mut sess = pid_matches[0].state.lock();
+                clear_one(&mut sess);
                 return;
             }
         }
-        for sess in guard.sessions.values_mut() {
-            clear_one(sess);
+        for shard in snapshot {
+            let mut sess = shard.state.lock();
+            clear_one(&mut sess);
         }
     }
 
     pub fn total_dedup_saved_bytes(&self) -> usize {
-        self.read_dedup.lock().total_saved_bytes
+        self.total_dedup_saved_bytes.load(Ordering::Relaxed)
     }
 
     /// Invalidates stale `(canon_path, old_hash)` read-dedup entries across sessions after `olem_apply`.
@@ -859,8 +946,12 @@ impl OlemEngine {
             updated_paths.push((canon, new_hash.clone()));
         }
 
-        let mut reg = self.read_dedup.lock();
-        for state in reg.sessions.values_mut() {
+        let shards: Vec<Arc<SessionShard>> = {
+            let reg = self.read_dedup.lock();
+            reg.sessions.values().cloned().collect()
+        };
+        for shard in shards {
+            let mut state = shard.state.lock();
             for (canon_path, new_hash) in &updated_paths {
                 state
                     .entries

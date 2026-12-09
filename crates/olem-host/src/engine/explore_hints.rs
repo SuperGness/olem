@@ -1,3 +1,4 @@
+use super::explore::{ExploreDocuments, ExploreFallbackBudget};
 use super::*;
 use crate::mcp::looks_like_regex;
 use olem_proto::MatchScope;
@@ -308,6 +309,7 @@ impl OlemEngine {
         &self,
         root: &Path,
         results: &mut [ExploreResultItem],
+        documents: &Arc<ExploreDocuments>,
     ) {
         let mut paths: BTreeSet<String> = BTreeSet::new();
         for item in results.iter() {
@@ -321,14 +323,14 @@ impl OlemEngine {
             return;
         }
         let paths: Vec<String> = paths.into_iter().collect();
-        let Ok((outlines, _)) = self.resolve_cached_outlines(root, &paths).await else {
+        let Ok((outlines, _)) = self.resolve_cached_outlines(root, &paths, documents).await else {
             return;
         };
         let by_path: HashMap<&str, &FileOutline> =
             outlines.iter().map(|o| (o.path.as_str(), o)).collect();
 
-        let mut file_cache: HashMap<String, Option<Vec<String>>> = HashMap::new();
-        for item in results.iter_mut() {
+        let mut sig_jobs: Vec<(usize, usize, String, usize, usize)> = Vec::new();
+        for (item_idx, item) in results.iter_mut().enumerate() {
             if !scope_eligible(item) {
                 continue;
             }
@@ -356,37 +358,53 @@ impl OlemEngine {
                     }
                 }
             }
-            for m in matches.iter_mut() {
+            for (match_idx, m) in matches.iter().enumerate() {
                 let Some(scope) = m.scope.as_ref() else {
                     continue;
                 };
                 if scope.start_line != m.line || paren_delta(&m.text) <= 0 {
                     continue;
                 }
-                let end_line = scope.end_line;
-                let file_lines = file_cache.entry(m.path.clone()).or_insert_with(|| {
-                    fs::read(root.join(&m.path)).ok().map(|bytes| {
-                        DecodedFile::from_bytes(&bytes)
-                            .text
-                            .lines()
-                            .map(str::to_string)
-                            .collect()
-                    })
-                });
-                let Some(file_lines) = file_lines else {
-                    continue;
-                };
-                let from = m.line.saturating_sub(1);
-                let to = end_line
-                    .min(file_lines.len())
-                    .min(from + SIGNATURE_MAX_LINES);
-                if from >= to {
-                    continue;
+                sig_jobs.push((item_idx, match_idx, m.path.clone(), m.line, scope.end_line));
+            }
+        }
+        if sig_jobs.is_empty() {
+            return;
+        }
+        let docs = Arc::clone(documents);
+        let Ok(patches) = self
+            .run_explore_blocking(documents, move || {
+                let mut patches = Vec::with_capacity(sig_jobs.len());
+                for (item_idx, match_idx, path, line, end_line) in sig_jobs {
+                    if docs.check_cancelled().is_err() {
+                        break;
+                    }
+                    let Ok(document) = docs.get(Path::new(&path)) else {
+                        continue;
+                    };
+                    let from = line.saturating_sub(1);
+                    let to = end_line
+                        .min(document.line_count())
+                        .min(from + SIGNATURE_MAX_LINES);
+                    if from >= to {
+                        continue;
+                    }
+                    let window: Vec<&str> = (from..to).filter_map(|i| document.line(i)).collect();
+                    if let Some(sig) = join_multiline_signature(&window) {
+                        patches.push((item_idx, match_idx, redact_secrets(&sig).0));
+                    }
                 }
-                let window: Vec<&str> = file_lines[from..to].iter().map(String::as_str).collect();
-                if let Some(sig) = join_multiline_signature(&window) {
-                    m.text = redact_secrets(&sig).0;
-                }
+                patches
+            })
+            .await
+        else {
+            return;
+        };
+        for (item_idx, match_idx, new_text) in patches {
+            if let Some(ExploreResultItem::Matches { matches, .. }) = results.get_mut(item_idx)
+                && let Some(m) = matches.get_mut(match_idx)
+            {
+                m.text = new_text;
             }
         }
     }
@@ -397,6 +415,7 @@ impl OlemEngine {
         &self,
         root: &Path,
         results: &mut [ExploreResultItem],
+        documents: &Arc<ExploreDocuments>,
     ) {
         let eligible = |s: &FileSliceResult| {
             !s.cache_hit
@@ -418,7 +437,7 @@ impl OlemEngine {
         if paths.is_empty() {
             return;
         }
-        let Ok((outlines, _)) = self.resolve_cached_outlines(root, &paths).await else {
+        let Ok((outlines, _)) = self.resolve_cached_outlines(root, &paths, documents).await else {
             return;
         };
         let by_path: HashMap<&str, &FileOutline> =
@@ -444,7 +463,8 @@ impl OlemEngine {
         root: &Path,
         req_queries: &[ExploreQuery],
         results: &mut [(usize, ExploreResultItem)],
-        cancel: Option<Arc<AtomicBool>>,
+        documents: &Arc<ExploreDocuments>,
+        fallback_budget: &Arc<ExploreFallbackBudget>,
     ) -> (Vec<ExploreQuery>, Vec<(usize, String)>) {
         let mut effective: Vec<ExploreQuery> = req_queries.to_vec();
         let mut relaxations: HashMap<usize, Relaxation> = HashMap::new();
@@ -475,19 +495,25 @@ impl OlemEngine {
             }
         }
 
+        let Some(_fb_guard) = fallback_budget.try_acquire(documents) else {
+            return (effective, Vec::new());
+        };
         let batch: Vec<(usize, ExploreQuery)> = relaxations
             .iter()
             .map(|(qi, r)| (*qi, r.query.clone()))
             .collect();
         let root_owned = root.to_path_buf();
         let active_ref = Arc::clone(&self.active_explore_scans);
-        active_ref.fetch_add(1, Ordering::Relaxed);
-        let run = tokio::task::spawn_blocking(move || {
-            let res = execute_explore_indexed_cancellable(&root_owned, &batch, cancel.as_deref());
-            active_ref.fetch_sub(1, Ordering::Relaxed);
-            res
-        })
-        .await;
+        let scan_cancel = documents.scan_cancel();
+        let run = self
+            .run_explore_blocking(documents, move || {
+                active_ref.fetch_add(1, Ordering::Relaxed);
+                let res =
+                    execute_explore_indexed_cancellable(&root_owned, &batch, scan_cancel.as_deref());
+                active_ref.fetch_sub(1, Ordering::Relaxed);
+                res
+            })
+            .await;
         let Ok(Ok(resp)) = run else {
             return (effective, Vec::new());
         };
@@ -536,7 +562,8 @@ impl OlemEngine {
         root: &Path,
         req_queries: &[ExploreQuery],
         results: &[(usize, ExploreResultItem)],
-        cancel: Option<Arc<AtomicBool>>,
+        documents: &Arc<ExploreDocuments>,
+        fallback_budget: &Arc<ExploreFallbackBudget>,
     ) -> Vec<(usize, String, Vec<SearchMatch>, usize)> {
         let mut widened: Vec<(usize, ExploreQuery)> = Vec::new();
         let mut labels: HashMap<usize, String> = HashMap::new();
@@ -564,16 +591,25 @@ impl OlemEngine {
         if widened.is_empty() {
             return Vec::new();
         }
+        let Some(_fb_guard) = fallback_budget.try_acquire(documents) else {
+            return Vec::new();
+        };
 
         let root_owned = root.to_path_buf();
         let active_ref = Arc::clone(&self.active_explore_scans);
-        active_ref.fetch_add(1, Ordering::Relaxed);
-        let run = tokio::task::spawn_blocking(move || {
-            let res = execute_explore_indexed_cancellable(&root_owned, &widened, cancel.as_deref());
-            active_ref.fetch_sub(1, Ordering::Relaxed);
-            res
-        })
-        .await;
+        let scan_cancel = documents.scan_cancel();
+        let run = self
+            .run_explore_blocking(documents, move || {
+                active_ref.fetch_add(1, Ordering::Relaxed);
+                let res = execute_explore_indexed_cancellable(
+                    &root_owned,
+                    &widened,
+                    scan_cancel.as_deref(),
+                );
+                active_ref.fetch_sub(1, Ordering::Relaxed);
+                res
+            })
+            .await;
         let Ok(Ok(resp)) = run else {
             return Vec::new();
         };

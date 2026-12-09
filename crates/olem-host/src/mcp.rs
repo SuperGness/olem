@@ -14,6 +14,8 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer, ServiceExt};
 use rmcp::{ErrorData as McpError, ServerHandler};
 use serde_json::{Value, json};
+use std::fmt;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1057,34 +1059,28 @@ fn strip_verify_internal_banners(output: &str) -> &str {
     }
 }
 
-fn append_archive_capped_lines<T, FPath, FRender>(
-    sec: &mut String,
-    items: &[T],
+fn append_archive_capped_lines<'a, T, W, FPath, FRender>(
+    out: &mut W,
+    items: &'a [T],
     path_fn: FPath,
-    render_fn: FRender,
-) where
+    mut render_fn: FRender,
+) -> fmt::Result
+where
+    W: fmt::Write + ?Sized,
     FPath: Fn(&T) -> &str,
-    FRender: Fn(&mut String, &T),
+    FRender: FnMut(&mut W, &'a T) -> fmt::Result,
 {
-    let mut primary: Vec<&T> = Vec::new();
-    let mut aux: Vec<&T> = Vec::new();
-    for item in items {
-        if olem_graph::map::is_aux_or_archive_rel(path_fn(item)) {
-            aux.push(item);
-        } else {
-            primary.push(item);
+    let is_aux = |item: &&T| olem_graph::map::is_aux_or_archive_rel(path_fn(item));
+    let aux_count = items.iter().filter(is_aux).count();
+    if aux_count < items.len() && aux_count > 2 {
+        for item in items.iter().filter(|item| !is_aux(item)) {
+            render_fn(out, item)?;
         }
-    }
-    if !primary.is_empty() && aux.len() > 2 {
-        for item in primary {
-            render_fn(sec, item);
+        for item in items.iter().filter(is_aux).take(2) {
+            render_fn(out, item)?;
         }
-        for item in aux.iter().take(2) {
-            render_fn(sec, item);
-        }
-        let omitted = &aux[2..];
-        let mut dirs: Vec<&str> = Vec::new();
-        for item in omitted {
+        let mut dirs = Vec::with_capacity(3);
+        for item in items.iter().filter(is_aux).skip(2) {
             let p = path_fn(item);
             let top = p.split('/').next().unwrap_or(p);
             if !dirs.contains(&top) {
@@ -1094,40 +1090,99 @@ fn append_archive_capped_lines<T, FPath, FRender>(
                 }
             }
         }
-        let hint_dir = dirs.first().copied().unwrap_or("legacy");
-        sec.push_str(&format!(
-            "\n  ... [+{} more in archive/fixture dirs ({}); pass path=\"{}/\" to inspect]",
-            omitted.len(),
-            dirs.join(", "),
-            hint_dir
-        ));
+        write!(
+            out,
+            "\n  ... [+{} more in archive/fixture dirs (",
+            aux_count - 2
+        )?;
+        for (i, dir) in dirs.iter().enumerate() {
+            if i > 0 {
+                out.write_str(", ")?;
+            }
+            out.write_str(dir)?;
+        }
+        write!(
+            out,
+            "); pass path=\"{}/\" to inspect]",
+            dirs.first().copied().unwrap_or("legacy")
+        )?;
     } else {
         for item in items {
-            render_fn(sec, item);
+            render_fn(out, item)?;
         }
     }
+    Ok(())
 }
 
 const MAX_NOT_SHOWN_PATHS: usize = 6;
 
 pub(crate) fn format_not_shown_list<S: AsRef<str>>(omitted: &[(S, usize)]) -> String {
-    let mut listed: Vec<String> = omitted
-        .iter()
-        .take(MAX_NOT_SHOWN_PATHS)
-        .map(|(p, n)| format!("{} (+{n})", p.as_ref()))
-        .collect();
-    if omitted.len() > MAX_NOT_SHOWN_PATHS {
-        listed.push(format!(
-            "(+{} more files)",
-            omitted.len() - MAX_NOT_SHOWN_PATHS
-        ));
+    let mut out = String::new();
+    write_not_shown_list(&mut out, omitted).expect("String writer cannot fail");
+    out
+}
+
+fn write_not_shown_list<W: fmt::Write + ?Sized, S: AsRef<str>>(
+    out: &mut W,
+    omitted: &[(S, usize)],
+) -> fmt::Result {
+    for (i, (path, n)) in omitted.iter().take(MAX_NOT_SHOWN_PATHS).enumerate() {
+        if i > 0 {
+            out.write_str(", ")?;
+        }
+        write!(out, "{} (+{n})", path.as_ref())?;
     }
-    listed.join(", ")
+    if omitted.len() > MAX_NOT_SHOWN_PATHS {
+        write!(
+            out,
+            ", (+{} more files)",
+            omitted.len() - MAX_NOT_SHOWN_PATHS
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct TextByteCount(usize);
+
+impl fmt::Write for TextByteCount {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0 += text.len();
+        Ok(())
+    }
+}
+
+pub(crate) fn explore_item_text_len(item: &ExploreResultItem) -> usize {
+    let mut count = TextByteCount::default();
+    write_explore_item_text(&mut count, item).expect("counting writer cannot fail");
+    count.0
+}
+
+pub(crate) fn slice_section_len(s: &olem_proto::FileSliceResult) -> usize {
+    let mut count = TextByteCount::default();
+    write_slice_section(&mut count, s).expect("counting writer cannot fail");
+    count.0
+}
+
+pub(crate) fn outline_text_len(o: &olem_proto::FileOutline) -> usize {
+    let mut count = TextByteCount::default();
+    write_outline_section(&mut count, o, &mut false).expect("counting writer cannot fail");
+    count.0
 }
 
 /// Renders a single `ExploreResultItem` as compact, unescaped plain text for MCP or per-item
 /// spill sizing. Returns `None` only when an `Outlines` or `Slices` item contains zero entries.
 pub(crate) fn render_explore_item_text(item: &ExploreResultItem) -> Option<String> {
+    let mut out = String::new();
+    write_explore_item_text(&mut out, item)
+        .expect("String writer cannot fail")
+        .then_some(out)
+}
+
+fn write_explore_item_text<W: fmt::Write + ?Sized>(
+    out: &mut W,
+    item: &ExploreResultItem,
+) -> Result<bool, fmt::Error> {
     match item {
         ExploreResultItem::Matches {
             query_index,
@@ -1139,193 +1194,217 @@ pub(crate) fn render_explore_item_text(item: &ExploreResultItem) -> Option<Strin
             not_shown,
         } => {
             let plus = if *count_truncated { "+" } else { "" };
-            let mut sec = format!(
+            write!(
+                out,
                 "=== Matches [q#{query_index} pattern=\"{pattern}\" total={total_matches}{plus}] ==="
-            );
+            )?;
             if !files.is_empty() {
                 append_archive_capped_lines(
-                    &mut sec,
+                    out,
                     files,
                     |f| f.as_str(),
-                    |out, f| {
-                        out.push('\n');
-                        out.push_str(f);
-                    },
-                );
+                    |out, f| write!(out, "\n{f}"),
+                )?;
             } else {
-                let last_path = std::cell::RefCell::new(String::new());
-                let last_scope: std::cell::RefCell<Option<olem_proto::MatchScope>> =
-                    std::cell::RefCell::new(None);
+                let mut last_path = "";
+                let mut last_scope: Option<&olem_proto::MatchScope> = None;
                 append_archive_capped_lines(
-                    &mut sec,
+                    out,
                     matches,
                     |m| m.path.as_str(),
                     |out, m| {
-                        let mut last = last_path.borrow_mut();
-                        let mut cur_scope = last_scope.borrow_mut();
-                        if *last != m.path {
-                            out.push('\n');
-                            out.push_str(&m.path);
-                            last.clone_from(&m.path);
-                            *cur_scope = None;
+                        if last_path != m.path {
+                            write!(out, "\n{}", m.path)?;
+                            last_path = &m.path;
+                            last_scope = None;
                         }
-                        let mut suffix = String::new();
+                        let mut suffix_end = None;
                         match &m.scope {
                             Some(sc) if m.line == sc.start_line => {
                                 if sc.end_line > sc.start_line {
-                                    suffix = format!(" [→L{}]", sc.end_line);
+                                    suffix_end = Some(sc.end_line);
                                 }
-                                *cur_scope = Some(sc.clone());
+                                last_scope = Some(sc);
                             }
                             Some(sc) => {
-                                if cur_scope.as_ref() != Some(sc) {
-                                    out.push_str(&format!(
+                                if last_scope != Some(sc) {
+                                    write!(
+                                        out,
                                         "\n  @ {} L{}-{}",
                                         sc.name, sc.start_line, sc.end_line
-                                    ));
-                                    *cur_scope = Some(sc.clone());
+                                    )?;
+                                    last_scope = Some(sc);
                                 }
                             }
-                            None => *cur_scope = None,
+                            None => last_scope = None,
                         }
-                        out.push_str(&format!("\n  {}: {}{suffix}", m.line, m.text.trim_start()));
+                        write!(out, "\n  {}: {}", m.line, m.text.trim_start())?;
+                        if let Some(end) = suffix_end {
+                            write!(out, " [→L{end}]")?;
+                        }
+                        Ok(())
                     },
-                );
+                )?;
             }
             if !not_shown.is_empty() && files.is_empty() {
-                sec.push_str(&format!(
-                    "\n[q#{query_index}: showing {}/{total_matches} matches (max_results, definitions first). Not shown: {}. Narrow with path/glob or a more specific pattern.]",
-                    matches.len(),
-                    format_not_shown_list(not_shown)
-                ));
+                write!(
+                    out,
+                    "\n[q#{query_index}: showing {}/{total_matches} matches (max_results, definitions first). Not shown: ",
+                    matches.len()
+                )?;
+                write_not_shown_list(out, not_shown)?;
+                out.write_str(". Narrow with path/glob or a more specific pattern.]")?;
             }
-            Some(sec)
         }
         ExploreResultItem::Git {
             query_index,
             args,
             output,
-        } => Some(format!(
-            "=== Git [q#{query_index} git {args}] ===\n{output}"
-        )),
+        } => {
+            write!(out, "=== Git [q#{query_index} git {args}] ===\n{output}")?;
+        }
         ExploreResultItem::Outlines { outlines } => {
             if outlines.is_empty() {
-                return None;
+                return Ok(false);
             }
-            let mut secs = Vec::with_capacity(outlines.len());
             let mut tip_emitted = false;
-            for o in outlines {
-                let mut sec = format!(
-                    "=== Outline {} ({}, {}L) ===",
-                    o.path,
-                    o.grammar.as_str(),
-                    o.total_lines
-                );
-                for s in &o.symbols {
-                    sec.push('\n');
-                    sec.push_str(&render_outline_symbol_line(s));
+            for (i, outline) in outlines.iter().enumerate() {
+                if i > 0 {
+                    out.write_str("\n\n")?;
                 }
-                if o.total_lines >= 200 && !tip_emitted {
-                    tip_emitted = true;
-                    sec.push_str(&format!(
-                        "\n  [Tip: read spans via read_files \"{}#Symbol\" or \"{}:s-e\"]",
-                        o.path, o.path
-                    ));
-                }
-                secs.push(sec);
+                write_outline_section(out, outline, &mut tip_emitted)?;
             }
-            Some(secs.join("\n\n"))
         }
         ExploreResultItem::Slices { slices } => {
             if slices.is_empty() {
-                return None;
+                return Ok(false);
             }
-            let secs: Vec<String> = slices.iter().map(render_slice_section).collect();
-            Some(secs.join("\n\n"))
+            for (i, slice) in slices.iter().enumerate() {
+                if i > 0 {
+                    out.write_str("\n\n")?;
+                }
+                write_slice_section(out, slice)?;
+            }
         }
         ExploreResultItem::Spill(page) => {
-            let mut sec = format!(
+            write!(
+                out,
                 "=== SpillPage [spill_id={} offset={}/{}] ===",
                 page.spill_id, page.offset, page.total_chunks
-            );
+            )?;
             for ch in &page.chunks {
-                sec.push_str(&format!(
+                write!(
+                    out,
                     "\n--- chunk #{} (score={:.2}) ---\n{}",
                     ch.chunk_index, ch.score, ch.content
-                ));
+                )?;
             }
-            Some(sec)
         }
         ExploreResultItem::Spilled {
             label,
             spill_id,
             summary,
             ..
-        } => Some(format!(
-            "=== {label} [Spill spill_id={spill_id}] ===\n{summary}"
-        )),
+        } => {
+            write!(
+                out,
+                "=== {label} [Spill spill_id={spill_id}] ===\n{summary}"
+            )?;
+        }
         ExploreResultItem::Error {
             query_index,
             message,
-        } => Some(format!("=== Error [q#{query_index}] ===\n{message}")),
-        ExploreResultItem::Note { text } => Some(text.clone()),
+        } => {
+            write!(out, "=== Error [q#{query_index}] ===\n{message}")?;
+        }
+        ExploreResultItem::Note { text } => out.write_str(text)?,
     }
+    Ok(true)
 }
 
 pub(crate) fn render_slice_section(s: &olem_proto::FileSliceResult) -> String {
-    let hdr = if s.cache_hit {
-        format!(
-            "=== Slice {}:L{}-L{} ({}L, cache_hit=true, saved={}B) ===",
-            s.path, s.start_line, s.end_line, s.total_lines, s.saved_bytes
-        )
-    } else {
-        let within = s.scope.as_ref().map_or_else(String::new, |sc| {
-            format!("in {} L{}-{}", sc.name, sc.start_line, sc.end_line)
-        });
-        match (&s.rev, within.is_empty()) {
-            (Some(rev), false) => format!(
-                "=== Slice {}:L{}-L{} ({}L, rev={rev}, {within}) ===",
-                s.path, s.start_line, s.end_line, s.total_lines
-            ),
-            (Some(rev), true) => format!(
-                "=== Slice {}:L{}-L{} ({}L, rev={rev}) ===",
-                s.path, s.start_line, s.end_line, s.total_lines
-            ),
-            (None, false) => format!(
-                "=== Slice {}:L{}-L{} ({}L, {within}) ===",
-                s.path, s.start_line, s.end_line, s.total_lines
-            ),
-            (None, true) => format!(
-                "=== Slice {}:L{}-L{} ({}L) ===",
-                s.path, s.start_line, s.end_line, s.total_lines
-            ),
-        }
-    };
-    if s.content.is_empty() {
-        hdr
-    } else {
-        format!("{hdr}\n{}", s.content)
-    }
+    let mut out = String::new();
+    write_slice_section(&mut out, s).expect("String writer cannot fail");
+    out
 }
 
-fn render_outline_symbol_line(s: &olem_proto::SymbolEntry) -> String {
-    let range = if s.start_line == s.end_line {
-        format!("L{}", s.start_line)
+fn write_slice_section<W: fmt::Write + ?Sized>(
+    out: &mut W,
+    s: &olem_proto::FileSliceResult,
+) -> fmt::Result {
+    write!(
+        out,
+        "=== Slice {}:L{}-L{} ({}L",
+        s.path, s.start_line, s.end_line, s.total_lines
+    )?;
+    if s.cache_hit {
+        write!(out, ", cache_hit=true, saved={}B", s.saved_bytes)?;
     } else {
-        format!("L{}-{}", s.start_line, s.end_line)
-    };
+        if let Some(rev) = &s.rev {
+            write!(out, ", rev={rev}")?;
+        }
+        if let Some(sc) = &s.scope {
+            write!(out, ", in {} L{}-{}", sc.name, sc.start_line, sc.end_line)?;
+        }
+    }
+    out.write_str(") ===")?;
+    if !s.content.is_empty() {
+        write!(out, "\n{}", s.content)?;
+    }
+    Ok(())
+}
+
+fn write_outline_section<W: fmt::Write + ?Sized>(
+    out: &mut W,
+    o: &olem_proto::FileOutline,
+    tip_emitted: &mut bool,
+) -> fmt::Result {
+    write!(
+        out,
+        "=== Outline {} ({}, {}L) ===",
+        o.path,
+        o.grammar.as_str(),
+        o.total_lines
+    )?;
+    for s in &o.symbols {
+        out.write_char('\n')?;
+        write_outline_symbol_line(out, s)?;
+    }
+    if o.total_lines >= 200 && !*tip_emitted {
+        *tip_emitted = true;
+        write!(
+            out,
+            "\n  [Tip: read spans via read_files \"{}#Symbol\" or \"{}:s-e\"]",
+            o.path, o.path
+        )?;
+    }
+    Ok(())
+}
+
+fn write_outline_symbol_line<W: fmt::Write + ?Sized>(
+    out: &mut W,
+    s: &olem_proto::SymbolEntry,
+) -> fmt::Result {
+    write!(out, "  L{}", s.start_line)?;
+    if s.start_line != s.end_line {
+        write!(out, "-{}", s.end_line)?;
+    }
     let sig = s.signature.trim_end();
     let sig = sig.strip_suffix('{').unwrap_or(sig).trim_end();
     let last_segment = s.name.rsplit("::").next().unwrap_or(&s.name);
     if sig.is_empty() || !sig.contains(last_segment) {
-        return if sig.is_empty() {
-            format!("  {range} [{}] {}", s.kind, s.name)
-        } else {
-            format!("  {range} [{}] {}: {sig}", s.kind, s.name)
-        };
+        write!(out, " [{}] {}", s.kind, s.name)?;
+        if !sig.is_empty() {
+            write!(out, ": {sig}")?;
+        }
+    } else {
+        out.write_char(' ')?;
+        for _ in s.name.matches("::") {
+            out.write_str("  ")?;
+        }
+        out.write_str(sig)?;
     }
-    let depth = s.name.matches("::").count();
-    format!("  {range} {}{sig}", "  ".repeat(depth))
+    Ok(())
 }
 
 /// Combines the caller-supplied budget with the host cap: the smaller of the two when both exist.
@@ -1353,9 +1432,13 @@ fn extract_safe_dotenv_keys(root: &Path, rel_path: &str) -> Option<Vec<String>> 
     if !canon.starts_with(&canon_root) {
         return None;
     }
-    let bytes = std::fs::read(&canon).ok()?;
-    let slice = &bytes[..bytes.len().min(16 * 1024)];
-    let text = std::str::from_utf8(slice).ok()?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&canon)
+        .ok()?
+        .take(16 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
     let mut keys = Vec::new();
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
