@@ -44,23 +44,7 @@ impl DecodedFile {
     /// Decodes raw bytes preserving original encoding (UTF-8 / BOM / UTF-16 / GB18030) and line endings,
     /// flagging binary NUL bytes or lossy decode round-trips so edits never silently corrupt files.
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        let (encoding, slice, has_utf8_bom, mut had_decode_errors) =
-            if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                let body = &bytes[3..];
-                let bad = std::str::from_utf8(body).is_err() || body.contains(&0);
-                (UTF_8, body, true, bad)
-            } else if bytes.starts_with(&[0xFF, 0xFE]) {
-                let body = &bytes[2..];
-                (UTF_16LE, body, false, !body.len().is_multiple_of(2))
-            } else if bytes.starts_with(&[0xFE, 0xFF]) {
-                let body = &bytes[2..];
-                (UTF_16BE, body, false, !body.len().is_multiple_of(2))
-            } else if std::str::from_utf8(bytes).is_ok() {
-                (UTF_8, bytes, false, bytes.contains(&0))
-            } else {
-                // Enterprise legacy fallback: GB18030 (superset of GBK)
-                (GB18030, bytes, false, bytes.contains(&0))
-            };
+        let (encoding, slice, has_utf8_bom, mut had_decode_errors) = select_encoding(bytes);
 
         let (cow, decode_err) = encoding.decode_without_bom_handling(slice);
         if decode_err {
@@ -78,7 +62,7 @@ impl DecodedFile {
 
         let crlf = raw_text.matches("\r\n").count();
         let total_lf = raw_text.matches('\n').count();
-        let line_ending = detect_line_ending(&raw_text);
+        let line_ending = line_ending_from_counts(crlf, total_lf);
         let mixed_line_endings = crlf > 0 && crlf < total_lf;
 
         let raw_mixed_lines = if mixed_line_endings {
@@ -101,6 +85,19 @@ impl DecodedFile {
             had_decode_errors,
             mixed_line_endings,
             raw_mixed_lines,
+        }
+    }
+
+    /// Read-only decoding, exactly equivalent to `from_bytes(bytes).text`, including
+    /// BOM detection, legacy fallback and replacement characters. Skips edit-only
+    /// round-trip validation and per-line copies. Never use this to authorize edits.
+    pub fn decode_text(bytes: &[u8]) -> String {
+        let (encoding, slice, _, _) = select_encoding(bytes);
+        let (text, _) = encoding.decode_without_bom_handling(slice);
+        if text.contains("\r\n") {
+            text.replace("\r\n", "\n")
+        } else {
+            text.into_owned()
         }
     }
 
@@ -240,9 +237,26 @@ fn reconstruct_mixed_endings(
     out
 }
 
-fn detect_line_ending(text: &str) -> LineEnding {
-    let crlf = text.matches("\r\n").count();
-    let total_lf = text.matches('\n').count();
+fn select_encoding(bytes: &[u8]) -> (&'static Encoding, &[u8], bool, bool) {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        let body = &bytes[3..];
+        let bad = std::str::from_utf8(body).is_err() || body.contains(&0);
+        (UTF_8, body, true, bad)
+    } else if bytes.starts_with(&[0xFF, 0xFE]) {
+        let body = &bytes[2..];
+        (UTF_16LE, body, false, !body.len().is_multiple_of(2))
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        let body = &bytes[2..];
+        (UTF_16BE, body, false, !body.len().is_multiple_of(2))
+    } else if std::str::from_utf8(bytes).is_ok() {
+        (UTF_8, bytes, false, bytes.contains(&0))
+    } else {
+        // Enterprise legacy fallback: GB18030 (superset of GBK).
+        (GB18030, bytes, false, bytes.contains(&0))
+    }
+}
+
+fn line_ending_from_counts(crlf: usize, total_lf: usize) -> LineEnding {
     if crlf > 0 && crlf * 2 >= total_lf {
         LineEnding::CrLf
     } else {
@@ -263,6 +277,74 @@ mod tests {
         assert_eq!(dec.text, "fn a() {}\nfn b() {}\n");
         let re = dec.encode_text("fn a() {}\nfn c() {}\n");
         assert_eq!(re, b"\xEF\xBB\xBFfn a() {}\r\nfn c() {}\r\n");
+    }
+
+    #[test]
+    fn readonly_decode_matches_edit_decode_for_all_fallbacks() {
+        let mut samples: Vec<Vec<u8>> = vec![
+            vec![],
+            b"a\r\nb\nc\r\nlast\r".to_vec(),
+            b"\xEF\xBB\xBFbom\r\n".to_vec(),
+            b"a\0b".to_vec(),
+            b"\xEF\xBB\xBF\xFF\r\n".to_vec(),
+            b"\xFF\xFE\x00".to_vec(),
+            b"\xFE\xFF\xD8\x00".to_vec(),
+            b"\x81\x30\xFF".to_vec(),
+        ];
+        let text = "中文\r\nsecond\nlast\r";
+        samples.push(GB18030.encode(text).0.into_owned());
+        for little in [true, false] {
+            let mut raw = if little {
+                vec![0xFF, 0xFE]
+            } else {
+                vec![0xFE, 0xFF]
+            };
+            for unit in text.encode_utf16() {
+                raw.extend_from_slice(&if little {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                });
+            }
+            samples.push(raw);
+        }
+        // Exercise invalid UTF-8/legacy tails and binary inputs without a new dependency.
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                let bytes = [a, b, b'\r', b'\n'];
+                assert_eq!(
+                    DecodedFile::decode_text(&bytes),
+                    DecodedFile::from_bytes(&bytes).text
+                );
+            }
+        }
+        for bytes in samples {
+            let decoded = DecodedFile::from_bytes(&bytes);
+            assert_eq!(DecodedFile::decode_text(&bytes), decoded.text);
+            if !decoded.had_decode_errors {
+                assert_eq!(decoded.try_encode_text(&decoded.text).unwrap(), bytes);
+            } else {
+                assert!(decoded.try_encode_text(&decoded.text).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn line_ending_statistics_keep_majority_and_tie_behavior() {
+        for (text, ending, mixed) in [
+            ("a\r\nb\n", LineEnding::CrLf, true),
+            ("a\r\nb\nc\n", LineEnding::Lf, true),
+            ("a\r\nb\r\n", LineEnding::CrLf, false),
+            ("no newline", LineEnding::Lf, false),
+        ] {
+            let decoded = DecodedFile::from_bytes(text.as_bytes());
+            assert_eq!(decoded.line_ending, ending);
+            assert_eq!(decoded.mixed_line_endings, mixed);
+            assert_eq!(
+                decoded.try_encode_text(&decoded.text).unwrap(),
+                text.as_bytes()
+            );
+        }
     }
 
     #[test]
