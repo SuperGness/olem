@@ -381,11 +381,291 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let command = if is_sync_command(&cli.command) {
+        let _ = run_sync_command_or_return(cli.command)?;
+        return Ok(());
+    } else {
+        cli.command
+    };
+    let mut builder = if uses_current_thread_runtime(&command) {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    let rt = builder
         .enable_all()
         .build()
         .context("failed to initialize tokio runtime")?;
-    rt.block_on(async_main(cli))
+    rt.block_on(async_main(command))
+}
+
+fn is_sync_command(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Hook { .. }
+            | Commands::ExecSlice { .. }
+            | Commands::Setup { .. }
+            | Commands::Install { .. }
+            | Commands::Uninstall { .. }
+            | Commands::AuditLicenses { .. }
+    )
+}
+
+fn uses_current_thread_runtime(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Status { .. }
+            | Commands::Stop { .. }
+            | Commands::Doctor { .. }
+            | Commands::Setup { .. }
+            | Commands::Install { .. }
+            | Commands::Uninstall { .. }
+            | Commands::AuditLicenses { .. }
+            | Commands::ExecSlice { .. }
+    )
+}
+
+fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
+    match command {
+        Commands::Hook { event, host, root } => {
+            run_sync_hook(&event, &host, root.as_deref())?;
+            Ok(None)
+        }
+        Commands::ExecSlice {
+            root,
+            path,
+            line,
+            var,
+        } => {
+            let repo = discover_repo(&root);
+            let abs = repo.worktree_root.join(&path);
+            let bytes =
+                std::fs::read(&abs).with_context(|| format!("failed to read {}", abs.display()))?;
+            let text = DecodedFile::decode_text(&bytes);
+            let grammar = GrammarId::from_path(&abs);
+            let slice = olem_graph::backward_slice(&path, grammar, &text, line, var.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&slice)?);
+            Ok(None)
+        }
+        Commands::Setup {
+            host,
+            mode,
+            binary,
+            dsh_profile,
+            dsh_home,
+            dry_run,
+            json: as_json,
+        } => {
+            let bin = match binary {
+                Some(b) => b,
+                None => std::env::current_exe().context("cannot determine current olem binary")?,
+            };
+            let mut gpaths = GlobalHostPaths::from_env()?;
+            if let Some(dh) = dsh_home {
+                gpaths.dsh_dir = dh;
+            }
+            let selected_hosts: Vec<CliHost> = if !host.is_empty() {
+                host
+            } else {
+                let detected = detect_installed_hosts(&gpaths);
+                if detected.is_empty() {
+                    vec![CliHost::Agy, CliHost::Claude, CliHost::Codex]
+                } else {
+                    detected
+                        .into_iter()
+                        .filter_map(|name| match name {
+                            "agy" => Some(CliHost::Agy),
+                            "claude" => Some(CliHost::Claude),
+                            "codex" => Some(CliHost::Codex),
+                            "dsh" => Some(CliHost::Dsh),
+                            _ => None,
+                        })
+                        .collect()
+                }
+            };
+
+            let olem_mode: OlemMode = mode.into();
+            let mut reports = Vec::new();
+            for h in selected_hosts {
+                let rep = match h {
+                    CliHost::Agy => install_agy_global(&gpaths, &bin, olem_mode, dry_run)?,
+                    CliHost::Claude => install_claude_global(&gpaths, &bin, olem_mode, dry_run)?,
+                    CliHost::Codex => install_codex_global(&gpaths, &bin, olem_mode, dry_run)?,
+                    CliHost::Dsh => install_dsh_global(
+                        &gpaths,
+                        &bin,
+                        olem_mode,
+                        dsh_profile.as_deref(),
+                        dry_run,
+                    )?,
+                };
+                reports.push(rep);
+            }
+
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "scope": "global",
+                        "mode": olem_mode,
+                        "dry_run": dry_run,
+                        "reports": reports,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Olem v{} global setup complete (mode={}, dry_run={}):",
+                    env!("CARGO_PKG_VERSION"),
+                    olem_mode.as_str(),
+                    dry_run
+                );
+                let mut printed_warnings = std::collections::HashSet::new();
+                for rep in &reports {
+                    println!("  [OK] {} ({} file action(s))", rep.host, rep.actions.len());
+                    for act in &rep.actions {
+                        println!("       - {}", act.path.display());
+                    }
+                    for w in &rep.warnings {
+                        if printed_warnings.insert(w.clone()) {
+                            eprintln!("  [note] {w}");
+                        }
+                    }
+                }
+                println!(
+                    "\nRun `olem doctor` anytime to verify host connections and daemon health."
+                );
+            }
+            Ok(None)
+        }
+        Commands::Install {
+            host,
+            target_dir,
+            global,
+            repo_root,
+            binary,
+            mode,
+            dsh_profile,
+            dsh_home,
+            dry_run,
+        } => {
+            let bin = match binary {
+                Some(b) => b,
+                None => std::env::current_exe().context("cannot determine current olem binary")?,
+            };
+            if global {
+                let mut gpaths = GlobalHostPaths::from_env()?;
+                if let Some(dh) = dsh_home {
+                    gpaths.dsh_dir = dh;
+                }
+                let olem_mode: OlemMode = mode.into();
+                let report = match host {
+                    CliHost::Claude => install_claude_global(&gpaths, &bin, olem_mode, dry_run)?,
+                    CliHost::Codex => install_codex_global(&gpaths, &bin, olem_mode, dry_run)?,
+                    CliHost::Agy => install_agy_global(&gpaths, &bin, olem_mode, dry_run)?,
+                    CliHost::Dsh => install_dsh_global(
+                        &gpaths,
+                        &bin,
+                        olem_mode,
+                        dsh_profile.as_deref(),
+                        dry_run,
+                    )?,
+                };
+                for warn in &report.warnings {
+                    eprintln!("[olem install warning] {warn}");
+                }
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let resolved_target = target_dir.unwrap_or_else(|| PathBuf::from("."));
+                let repo = repo_root.unwrap_or_else(|| resolved_target.clone());
+                let opts = InstallOptions {
+                    target_dir: resolved_target,
+                    olem_binary: bin,
+                    repo_root: repo,
+                    mode: mode.into(),
+                    dry_run,
+                };
+                let repo_for_warm = opts.repo_root.clone();
+                let report = match host {
+                    CliHost::Claude => install_claude(&opts)?,
+                    CliHost::Codex => install_codex(&opts)?,
+                    CliHost::Agy => install_agy(&opts)?,
+                    CliHost::Dsh => {
+                        let mut rep = install_dsh(&opts)?;
+                        if let Some(ref prof) = dsh_profile {
+                            let resolved_home = resolve_dsh_home_path(dsh_home)?;
+                            let act = install_dsh_profile(&opts, &resolved_home, prof)?;
+                            rep.actions.push(act);
+                        }
+                        rep
+                    }
+                };
+                if !dry_run {
+                    let repo_id = discover_repo_fast(&repo_for_warm);
+                    if repo_id.is_git_repo {
+                        ensure_git_info_excludes(&repo_id.git_dir);
+                        let _ = read_or_build_l0_with_async_prewarm(&repo_for_warm);
+                    }
+                }
+                for warn in &report.warnings {
+                    eprintln!("[olem install warning] {warn}");
+                }
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            Ok(None)
+        }
+        Commands::Uninstall {
+            host,
+            target_dir,
+            global,
+            dsh_profile,
+            dsh_home,
+            dry_run,
+        } => {
+            if global {
+                let mut gpaths = GlobalHostPaths::from_env()?;
+                if let Some(dh) = dsh_home {
+                    gpaths.dsh_dir = dh;
+                }
+                let report = match host {
+                    CliHost::Claude => uninstall_claude_global(&gpaths, dry_run)?,
+                    CliHost::Codex => uninstall_codex_global(&gpaths, dry_run)?,
+                    CliHost::Agy => uninstall_agy_global(&gpaths, dry_run)?,
+                    CliHost::Dsh => uninstall_dsh_global(&gpaths, dsh_profile.as_deref(), dry_run)?,
+                };
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let resolved_target = target_dir.unwrap_or_else(|| PathBuf::from("."));
+                let report = match host {
+                    CliHost::Claude => uninstall_claude(&resolved_target, dry_run)?,
+                    CliHost::Codex => uninstall_codex(&resolved_target, dry_run)?,
+                    CliHost::Agy => uninstall_agy(&resolved_target, dry_run)?,
+                    CliHost::Dsh => {
+                        let mut rep = uninstall_dsh(&resolved_target, dry_run)?;
+                        if let Some(ref prof) = dsh_profile {
+                            let resolved_home = resolve_dsh_home_path(dsh_home)?;
+                            if let Some(act) = uninstall_dsh_profile(&resolved_home, prof, dry_run)?
+                            {
+                                rep.actions.push(act);
+                            }
+                        }
+                        rep
+                    }
+                };
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            Ok(None)
+        }
+        Commands::AuditLicenses {
+            workspace_root,
+            write_notices,
+            json,
+        } => {
+            run_license_audit(&workspace_root, write_notices.as_deref(), json)?;
+            Ok(None)
+        }
+        other => Ok(Some(other)),
+    }
 }
 
 const EXEC_STREAM_HEAD_BYTES: usize = 128 * 1024;
@@ -1068,8 +1348,8 @@ async fn capture_exec_pipes(
     sink
 }
 
-async fn async_main(cli: Cli) -> Result<()> {
-    match cli.command {
+async fn async_main(command: Commands) -> Result<()> {
+    match command {
         Commands::Daemon { root, socket } => {
             let engine = OlemEngine::open(&root)?;
             if let Ok(log_file) =
@@ -1180,8 +1460,13 @@ async fn async_main(cli: Cli) -> Result<()> {
                 }))?
             );
         }
-        Commands::Hook { event, host, root } => {
-            run_sync_hook(&event, &host, root.as_deref())?;
+        Commands::Hook { .. }
+        | Commands::ExecSlice { .. }
+        | Commands::Setup { .. }
+        | Commands::Install { .. }
+        | Commands::Uninstall { .. }
+        | Commands::AuditLicenses { .. } => {
+            unreachable!("purely synchronous commands execute before Tokio runtime startup")
         }
         Commands::Prewarm { root } => {
             let repo = discover_repo(&root);
@@ -1469,111 +1754,6 @@ async fn async_main(cli: Cli) -> Result<()> {
                 std::process::exit(exit_code);
             }
         }
-        Commands::ExecSlice {
-            root,
-            path,
-            line,
-            var,
-        } => {
-            let repo = discover_repo(&root);
-            let abs = repo.worktree_root.join(&path);
-            let bytes =
-                std::fs::read(&abs).with_context(|| format!("failed to read {}", abs.display()))?;
-            let text = DecodedFile::from_bytes(&bytes).text;
-            let grammar = GrammarId::from_path(&abs);
-            let slice = olem_graph::backward_slice(&path, grammar, &text, line, var.as_deref())?;
-            println!("{}", serde_json::to_string_pretty(&slice)?);
-        }
-        Commands::Setup {
-            host,
-            mode,
-            binary,
-            dsh_profile,
-            dsh_home,
-            dry_run,
-            json: as_json,
-        } => {
-            let bin = match binary {
-                Some(b) => b,
-                None => std::env::current_exe().context("cannot determine current olem binary")?,
-            };
-            let mut gpaths = GlobalHostPaths::from_env()?;
-            if let Some(dh) = dsh_home {
-                gpaths.dsh_dir = dh;
-            }
-            let selected_hosts: Vec<CliHost> = if !host.is_empty() {
-                host
-            } else {
-                let detected = detect_installed_hosts(&gpaths);
-                if detected.is_empty() {
-                    vec![CliHost::Agy, CliHost::Claude, CliHost::Codex]
-                } else {
-                    detected
-                        .into_iter()
-                        .filter_map(|name| match name {
-                            "agy" => Some(CliHost::Agy),
-                            "claude" => Some(CliHost::Claude),
-                            "codex" => Some(CliHost::Codex),
-                            "dsh" => Some(CliHost::Dsh),
-                            _ => None,
-                        })
-                        .collect()
-                }
-            };
-
-            let olem_mode: OlemMode = mode.into();
-            let mut reports = Vec::new();
-            for h in selected_hosts {
-                let rep = match h {
-                    CliHost::Agy => install_agy_global(&gpaths, &bin, olem_mode, dry_run)?,
-                    CliHost::Claude => install_claude_global(&gpaths, &bin, olem_mode, dry_run)?,
-                    CliHost::Codex => install_codex_global(&gpaths, &bin, olem_mode, dry_run)?,
-                    CliHost::Dsh => install_dsh_global(
-                        &gpaths,
-                        &bin,
-                        olem_mode,
-                        dsh_profile.as_deref(),
-                        dry_run,
-                    )?,
-                };
-                reports.push(rep);
-            }
-
-            if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "scope": "global",
-                        "mode": olem_mode,
-                        "dry_run": dry_run,
-                        "reports": reports,
-                    }))?
-                );
-            } else {
-                println!(
-                    "Olem v{} global setup complete (mode={}, dry_run={}):",
-                    env!("CARGO_PKG_VERSION"),
-                    olem_mode.as_str(),
-                    dry_run
-                );
-                let mut printed_warnings = std::collections::HashSet::new();
-                for rep in &reports {
-                    println!("  [OK] {} ({} file action(s))", rep.host, rep.actions.len());
-                    for act in &rep.actions {
-                        println!("       - {}", act.path.display());
-                    }
-                    for w in &rep.warnings {
-                        if printed_warnings.insert(w.clone()) {
-                            eprintln!("  [note] {w}");
-                        }
-                    }
-                }
-                println!(
-                    "\nRun `olem doctor` anytime to verify host connections and daemon health."
-                );
-            }
-        }
         Commands::Doctor {
             root,
             json: as_json,
@@ -1584,129 +1764,6 @@ async fn async_main(cli: Cli) -> Result<()> {
             } else {
                 print!("{}", doctor::render_doctor_terminal(&report));
             }
-        }
-        Commands::Install {
-            host,
-            target_dir,
-            global,
-            repo_root,
-            binary,
-            mode,
-            dsh_profile,
-            dsh_home,
-            dry_run,
-        } => {
-            let bin = match binary {
-                Some(b) => b,
-                None => std::env::current_exe().context("cannot determine current olem binary")?,
-            };
-            if global {
-                let mut gpaths = GlobalHostPaths::from_env()?;
-                if let Some(dh) = dsh_home {
-                    gpaths.dsh_dir = dh;
-                }
-                let olem_mode: OlemMode = mode.into();
-                let report = match host {
-                    CliHost::Claude => install_claude_global(&gpaths, &bin, olem_mode, dry_run)?,
-                    CliHost::Codex => install_codex_global(&gpaths, &bin, olem_mode, dry_run)?,
-                    CliHost::Agy => install_agy_global(&gpaths, &bin, olem_mode, dry_run)?,
-                    CliHost::Dsh => install_dsh_global(
-                        &gpaths,
-                        &bin,
-                        olem_mode,
-                        dsh_profile.as_deref(),
-                        dry_run,
-                    )?,
-                };
-                for warn in &report.warnings {
-                    eprintln!("[olem install warning] {warn}");
-                }
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                let resolved_target = target_dir.unwrap_or_else(|| PathBuf::from("."));
-                let repo = repo_root.unwrap_or_else(|| resolved_target.clone());
-                let opts = InstallOptions {
-                    target_dir: resolved_target,
-                    olem_binary: bin,
-                    repo_root: repo,
-                    mode: mode.into(),
-                    dry_run,
-                };
-                let repo_for_warm = opts.repo_root.clone();
-                let report = match host {
-                    CliHost::Claude => install_claude(&opts)?,
-                    CliHost::Codex => install_codex(&opts)?,
-                    CliHost::Agy => install_agy(&opts)?,
-                    CliHost::Dsh => {
-                        let mut rep = install_dsh(&opts)?;
-                        if let Some(ref prof) = dsh_profile {
-                            let resolved_home = resolve_dsh_home_path(dsh_home)?;
-                            let act = install_dsh_profile(&opts, &resolved_home, prof)?;
-                            rep.actions.push(act);
-                        }
-                        rep
-                    }
-                };
-                if !dry_run {
-                    let repo_id = discover_repo_fast(&repo_for_warm);
-                    if repo_id.is_git_repo {
-                        ensure_git_info_excludes(&repo_id.git_dir);
-                        let _ = read_or_build_l0_with_async_prewarm(&repo_for_warm);
-                    }
-                }
-                for warn in &report.warnings {
-                    eprintln!("[olem install warning] {warn}");
-                }
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            }
-        }
-        Commands::Uninstall {
-            host,
-            target_dir,
-            global,
-            dsh_profile,
-            dsh_home,
-            dry_run,
-        } => {
-            if global {
-                let mut gpaths = GlobalHostPaths::from_env()?;
-                if let Some(dh) = dsh_home {
-                    gpaths.dsh_dir = dh;
-                }
-                let report = match host {
-                    CliHost::Claude => uninstall_claude_global(&gpaths, dry_run)?,
-                    CliHost::Codex => uninstall_codex_global(&gpaths, dry_run)?,
-                    CliHost::Agy => uninstall_agy_global(&gpaths, dry_run)?,
-                    CliHost::Dsh => uninstall_dsh_global(&gpaths, dsh_profile.as_deref(), dry_run)?,
-                };
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                let resolved_target = target_dir.unwrap_or_else(|| PathBuf::from("."));
-                let report = match host {
-                    CliHost::Claude => uninstall_claude(&resolved_target, dry_run)?,
-                    CliHost::Codex => uninstall_codex(&resolved_target, dry_run)?,
-                    CliHost::Agy => uninstall_agy(&resolved_target, dry_run)?,
-                    CliHost::Dsh => {
-                        let mut rep = uninstall_dsh(&resolved_target, dry_run)?;
-                        if let Some(ref prof) = dsh_profile {
-                            let resolved_home = resolve_dsh_home_path(dsh_home)?;
-                            if let Some(act) = uninstall_dsh_profile(&resolved_home, prof, dry_run)?
-                            {
-                                rep.actions.push(act);
-                            }
-                        }
-                        rep
-                    }
-                };
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            }
-        }
-        Commands::AuditLicenses {
-            workspace_root,
-            write_notices,
-            json,
-        } => {
-            run_license_audit(&workspace_root, write_notices.as_deref(), json)?;
         }
         Commands::Gain {
             root,
@@ -2534,6 +2591,68 @@ mod tests {
         assert!(!combined2.contains("@@ -1 +1 @@"), "{combined2}");
         assert!(!combined2.contains("password: |"), "{combined2}");
         assert!(combined2.contains(olem_firewall::REDACTED_MARKER), "{combined2}");
+    }
+
+    #[test]
+    fn sync_commands_bypass_tokio_and_status_stop_use_current_thread_runtime() {
+        let sync_cases = [
+            Commands::ExecSlice {
+                root: PathBuf::from("."),
+                path: "a.rs".into(),
+                line: 1,
+                var: None,
+            },
+            Commands::Setup {
+                host: vec![],
+                mode: CliMode::Full,
+                binary: None,
+                dsh_profile: None,
+                dsh_home: None,
+                dry_run: true,
+                json: true,
+            },
+            Commands::Install {
+                host: CliHost::Claude,
+                target_dir: None,
+                global: false,
+                repo_root: None,
+                binary: None,
+                mode: CliMode::Full,
+                dsh_profile: None,
+                dsh_home: None,
+                dry_run: true,
+            },
+            Commands::Uninstall {
+                host: CliHost::Claude,
+                target_dir: None,
+                global: false,
+                dsh_profile: None,
+                dsh_home: None,
+                dry_run: true,
+            },
+            Commands::AuditLicenses {
+                workspace_root: PathBuf::from("."),
+                write_notices: None,
+                json: true,
+            },
+        ];
+        for cmd in &sync_cases {
+            assert!(is_sync_command(cmd), "expected sync dispatch for {cmd:?}");
+        }
+
+        let status_cmd = Commands::Status {
+            root: PathBuf::from("."),
+            socket: None,
+            op: None,
+        };
+        let stop_cmd = Commands::Stop {
+            root: PathBuf::from("."),
+            socket: None,
+        };
+        assert!(!is_sync_command(&status_cmd));
+        assert!(!is_sync_command(&stop_cmd));
+        assert!(uses_current_thread_runtime(&status_cmd));
+        assert!(uses_current_thread_runtime(&stop_cmd));
     }
 
     #[tokio::test]
