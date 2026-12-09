@@ -388,6 +388,686 @@ fn main() -> Result<()> {
     rt.block_on(async_main(cli))
 }
 
+const EXEC_STREAM_HEAD_BYTES: usize = 128 * 1024;
+const EXEC_STREAM_TAIL_BYTES: usize = 896 * 1024;
+const MAX_EXEC_TEE_BYTES: usize = 16 * 1024 * 1024;
+const EXEC_TEE_TRUNC_NOTICE: &[u8] = b"\n[olem exec: raw failure tee truncated at 16 MiB limit]\n";
+const EXEC_READ_BYTES: usize = 16 * 1024;
+const EXEC_PARTIAL_LINE_BYTES: usize = 64 * 1024;
+
+struct ExecTee {
+    writer: std::io::BufWriter<std::fs::File>,
+    max_bytes: usize,
+    written_bytes: usize,
+    truncated: bool,
+    dirty: bool,
+}
+
+impl ExecTee {
+    fn open(path: &Path, max_bytes: usize) -> Option<Self> {
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        Some(Self {
+            writer: std::io::BufWriter::with_capacity(64 * 1024, options.open(path).ok()?),
+            max_bytes,
+            written_bytes: 0,
+            truncated: false,
+            dirty: false,
+        })
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        use std::io::Write as _;
+        if bytes.is_empty() || self.truncated || self.written_bytes >= self.max_bytes {
+            return;
+        }
+        let notice = if self.max_bytes >= EXEC_TEE_TRUNC_NOTICE.len() {
+            EXEC_TEE_TRUNC_NOTICE
+        } else {
+            &[]
+        };
+        let data_cap = self.max_bytes.saturating_sub(notice.len());
+        if self.written_bytes.saturating_add(bytes.len()) <= data_cap {
+            if self.writer.write_all(bytes).is_ok() {
+                self.written_bytes += bytes.len();
+                self.dirty = true;
+            }
+            return;
+        }
+        let avail = data_cap.saturating_sub(self.written_bytes);
+        if avail > 0 && self.writer.write_all(&bytes[..avail]).is_ok() {
+            self.written_bytes += avail;
+            self.dirty = true;
+        }
+        if !notice.is_empty() && self.writer.write_all(notice).is_ok() {
+            self.written_bytes += notice.len();
+            self.dirty = true;
+        }
+        self.truncated = true;
+    }
+
+    fn flush(&mut self) {
+        use std::io::Write as _;
+        if std::mem::take(&mut self.dirty) {
+            let _ = self.writer.flush();
+        }
+    }
+}
+
+/// Tracks multi-line secret redaction state across evicted middle lines of an exec stream so
+/// secrets split across the head/tail truncation boundary are still redacted without leaking
+/// synthetic context lines (`Bearer`, `password: |`, `@@ -1 +1 @@`, PEM headers) into output.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct LogTailContext {
+    diff_mode: bool,
+    in_pem: bool,
+    yaml_block: Option<(usize, bool)>,
+    trailing_bearer: bool,
+}
+
+impl LogTailContext {
+    fn is_empty(&self) -> bool {
+        !self.diff_mode && !self.in_pem && self.yaml_block.is_none() && !self.trailing_bearer
+    }
+
+    fn observe_evicted_line(&mut self, raw_line: &str) {
+        let full_body = raw_line.trim_end_matches(['\r', '\n']);
+        if full_body.starts_with("@@ -")
+            && full_body[4..].contains(" +")
+            && full_body.contains(" @@")
+        {
+            self.diff_mode = true;
+        }
+
+        // Track PEM private key blocks.
+        if full_body.contains("-----BEGIN") && full_body.contains("PRIVATE KEY-----") {
+            self.in_pem = !full_body.contains("-----END");
+            self.yaml_block = None;
+            self.trailing_bearer = false;
+            return;
+        }
+        if self.in_pem {
+            let trimmed = full_body.trim();
+            if trimmed.contains("-----END") || !is_pem_continuation_line(trimmed) {
+                self.in_pem = false;
+            }
+        }
+
+        // Track trailing `Bearer` header whose token may appear on the next non-blank line.
+        let trimmed_end = full_body.trim_end_matches([' ', '\t']);
+        if trimmed_end.is_empty() {
+            // Preserve `trailing_bearer` across blank lines because `Bearer\s+` matches newlines.
+        } else {
+            self.trailing_bearer = ends_with_bearer_word(trimmed_end);
+        }
+
+        // Track multi-line YAML secret block state matching `olem-firewall`'s `YamlBlock`.
+        let body = if self.diff_mode && full_body.starts_with(['+', '-', ' ']) {
+            &full_body[1..]
+        } else {
+            full_body
+        };
+        let trimmed = body.trim_start();
+        if let Some((key_indent, has_indicator)) = self.yaml_block {
+            if trimmed.is_empty() && has_indicator {
+                return;
+            }
+            let indent = body[..body.len() - trimmed.len()].chars().count();
+            let is_item = trimmed == "-" || trimmed.starts_with("- ");
+            let payload = if is_item {
+                trimmed[1..].trim_start()
+            } else {
+                trimmed
+            };
+            let in_block =
+                indent > key_indent || (!has_indicator && is_item && indent >= key_indent);
+            if !trimmed.is_empty()
+                && in_block
+                && (has_indicator
+                    || !(payload.contains(": ") || payload.ends_with([':', ',', ';', '(', '{'])))
+            {
+                return;
+            }
+            self.yaml_block = None;
+        }
+        if let Some((indent, has_indicator)) = parse_yaml_secret_key_line(body) {
+            self.yaml_block = Some((indent, has_indicator));
+        }
+    }
+}
+
+fn is_pem_continuation_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with("Proc-Type:") || trimmed.starts_with("DEK-Info:") {
+        return true;
+    }
+    trimmed.len() >= 2
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+fn ends_with_bearer_word(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 6 {
+        return false;
+    }
+    let start = bytes.len() - 6;
+    if !bytes[start..].eq_ignore_ascii_case(b"bearer") {
+        return false;
+    }
+    start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
+}
+
+fn parse_yaml_secret_key_line(body: &str) -> Option<(usize, bool)> {
+    let trimmed = body.trim_start_matches([' ', '\t']);
+    let indent = body[..body.len() - trimmed.len()].chars().count();
+    let rest = if let Some(after_dash) = trimmed.strip_prefix('-') {
+        let after_ws = after_dash.trim_start_matches([' ', '\t']);
+        if after_ws.len() == after_dash.len() {
+            trimmed
+        } else {
+            after_ws
+        }
+    } else {
+        trimmed
+    };
+    let colon = rest.find(':')?;
+    let raw_key = rest[..colon].trim_matches(['"', '\'']);
+    if raw_key.is_empty()
+        || !raw_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return None;
+    }
+    let after_colon = rest[colon + 1..].trim_start_matches([' ', '\t']);
+    let before_comment = match after_colon.find('#') {
+        Some(idx) => after_colon[..idx].trim_end_matches([' ', '\t']),
+        None => after_colon.trim_end_matches([' ', '\t']),
+    };
+    let has_indicator = if before_comment.is_empty() {
+        false
+    } else if before_comment.starts_with(['|', '>'])
+        && before_comment[1..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-'))
+    {
+        true
+    } else {
+        return None;
+    };
+    if is_yaml_secret_key_candidate(raw_key) {
+        Some((indent, has_indicator))
+    } else {
+        None
+    }
+}
+
+fn is_yaml_secret_key_candidate(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    const SECRET_SUBSTRINGS: &[&str] = &[
+        "api_key",
+        "api-key",
+        "apikey",
+        "secret",
+        "access_key",
+        "access-key",
+        "accesskey",
+        "token",
+        "password",
+        "passwd",
+        "pwd",
+        "salt",
+        "database_url",
+        "connection_string",
+        "connection-string",
+        "conn_str",
+        "conn-str",
+        "private_key",
+        "private-key",
+        "passphrase",
+        "credential",
+    ];
+    SECRET_SUBSTRINGS.iter().any(|w| lower.contains(w))
+}
+
+fn strip_first_line(s: &str) -> Option<&str> {
+    s.find('\n').map(|idx| &s[idx + 1..])
+}
+
+/// Redacts a truncated stream tail using synthetic `LogTailContext` lines, then strips every
+/// synthetic prefix line so `Bearer`, `password: |`, `@@ -1 +1 @@`, or PEM headers never leak.
+fn redact_tail_with_context(ctx: &LogTailContext, tail: &str) -> String {
+    if tail.is_empty() {
+        return String::new();
+    }
+    if ctx.is_empty() {
+        return olem_firewall::redact_secrets(tail).0;
+    }
+
+    let has_diff = ctx.diff_mode;
+    let yaml = if ctx.in_pem { None } else { ctx.yaml_block };
+    let has_pem = ctx.in_pem;
+    let has_bearer = ctx.trailing_bearer;
+
+    let mut prefix = String::new();
+    if has_diff {
+        prefix.push_str("@@ -1 +1 @@\n");
+    }
+    if let Some((indent, has_indicator)) = yaml {
+        if has_diff {
+            prefix.push(' ');
+        }
+        for _ in 0..indent {
+            prefix.push(' ');
+        }
+        prefix.push_str("password:");
+        if has_indicator {
+            prefix.push_str(" |");
+        }
+        prefix.push('\n');
+    }
+    if has_pem {
+        prefix.push_str("-----BEGIN PRIVATE KEY-----\n");
+    }
+    if has_bearer {
+        prefix.push_str("Bearer\n");
+    }
+
+    let mut combined = String::with_capacity(prefix.len() + tail.len());
+    combined.push_str(&prefix);
+    combined.push_str(tail);
+
+    let (redacted, _) = olem_firewall::redact_secrets_keep_lines(&combined);
+    let mut rest: &str = &redacted;
+    if has_diff && let Some(after) = strip_first_line(rest) {
+        rest = after;
+    }
+    if yaml.is_some() && let Some(after) = strip_first_line(rest) {
+        rest = after;
+    }
+    if has_pem {
+        if let Some(after) = strip_first_line(rest) {
+            rest = after;
+        }
+        let orig_first_nonempty = tail
+            .split('\n')
+            .next()
+            .is_some_and(|l| !l.trim().is_empty());
+        let rest_first_empty = rest.split('\n').next().is_some_and(|l| l.is_empty());
+        if orig_first_nonempty && rest_first_empty {
+            let mut fixed =
+                String::with_capacity(olem_firewall::REDACTED_MARKER.len() + rest.len());
+            fixed.push_str(olem_firewall::REDACTED_MARKER);
+            fixed.push_str(rest);
+            if has_bearer {
+                if let Some(after) = fixed.strip_prefix("Bearer\n") {
+                    return after.to_string();
+                }
+                if fixed == "Bearer" {
+                    return String::new();
+                }
+            }
+            return fixed;
+        }
+    }
+    if has_bearer {
+        if let Some(after) = rest.strip_prefix("Bearer\n") {
+            rest = after;
+        } else if rest == "Bearer" {
+            rest = "";
+        }
+    }
+    rest.to_string()
+}
+
+struct StreamCapture {
+    head_cap: usize,
+    tail_cap: usize,
+    head: Vec<(u64, Vec<u8>)>,
+    head_bytes: usize,
+    head_full: bool,
+    tail: std::collections::VecDeque<(u64, Vec<u8>)>,
+    tail_bytes: usize,
+    dropped_bytes: usize,
+    dropped_lines: usize,
+    tail_ctx: LogTailContext,
+}
+
+impl StreamCapture {
+    fn new(head_cap: usize, tail_cap: usize) -> Self {
+        Self {
+            head_cap,
+            tail_cap,
+            head: Vec::new(),
+            head_bytes: 0,
+            head_full: head_cap == 0,
+            tail: std::collections::VecDeque::new(),
+            tail_bytes: 0,
+            dropped_bytes: 0,
+            dropped_lines: 0,
+            tail_ctx: LogTailContext::default(),
+        }
+    }
+
+    fn push_line(&mut self, seq: u64, mut line: Vec<u8>) {
+        if line.is_empty() {
+            return;
+        }
+        if !self.head_full {
+            if self.head_bytes + line.len() <= self.head_cap {
+                self.tail_ctx
+                    .observe_evicted_line(&String::from_utf8_lossy(&line));
+                self.head_bytes += line.len();
+                self.head.push((seq, line));
+                return;
+            }
+            if self.head.is_empty() && self.head_cap > 0 {
+                let tail_part = line.split_off(self.head_cap);
+                self.tail_ctx
+                    .observe_evicted_line(&String::from_utf8_lossy(&line));
+                self.head_bytes = line.len();
+                self.head.push((seq, line));
+                self.head_full = true;
+                self.push_tail(seq, tail_part);
+                return;
+            }
+            self.head_full = true;
+        }
+        self.push_tail(seq, line);
+    }
+
+    fn push_tail(&mut self, seq: u64, line: Vec<u8>) {
+        if self.tail_cap == 0 {
+            self.dropped_bytes += line.len();
+            self.dropped_lines += 1;
+            self.tail_ctx
+                .observe_evicted_line(&String::from_utf8_lossy(&line));
+            return;
+        }
+        if line.len() > self.tail_cap {
+            while let Some((_, old)) = self.tail.pop_front() {
+                self.tail_bytes -= old.len();
+                self.dropped_bytes += old.len();
+                self.dropped_lines += 1;
+                self.tail_ctx
+                    .observe_evicted_line(&String::from_utf8_lossy(&old));
+            }
+            let drop_n = line.len() - self.tail_cap;
+            self.dropped_bytes += drop_n;
+            self.dropped_lines += 1;
+            self.tail_ctx
+                .observe_evicted_line(&String::from_utf8_lossy(&line[..drop_n]));
+            let kept = line[drop_n..].to_vec();
+            self.tail_bytes = kept.len();
+            self.tail.push_back((seq, kept));
+            return;
+        }
+        while self.tail_bytes + line.len() > self.tail_cap {
+            let Some((_, old)) = self.tail.pop_front() else {
+                break;
+            };
+            self.tail_bytes -= old.len();
+            self.dropped_bytes += old.len();
+            self.dropped_lines += 1;
+            self.tail_ctx
+                .observe_evicted_line(&String::from_utf8_lossy(&old));
+        }
+        self.tail_bytes += line.len();
+        self.tail.push_back((seq, line));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.head.is_empty() && self.tail.is_empty()
+    }
+
+    fn render_stream(&self, label: &str) -> String {
+        let mut head_raw = Vec::with_capacity(self.head_bytes);
+        for (_, chunk) in &self.head {
+            head_raw.extend_from_slice(chunk);
+        }
+        let mut out = String::from_utf8_lossy(&head_raw).into_owned();
+        if self.dropped_bytes > 0 {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "[olem exec: omitted {} bytes ({} lines) from {} middle; kept head + tail]\n",
+                self.dropped_bytes, self.dropped_lines, label
+            ));
+            let mut tail_raw = Vec::with_capacity(self.tail_bytes);
+            for (_, chunk) in &self.tail {
+                tail_raw.extend_from_slice(chunk);
+            }
+            let tail_str = String::from_utf8_lossy(&tail_raw);
+            out.push_str(&redact_tail_with_context(&self.tail_ctx, &tail_str));
+        } else if !self.tail.is_empty() {
+            let mut tail_raw = Vec::with_capacity(self.tail_bytes);
+            for (_, chunk) in &self.tail {
+                tail_raw.extend_from_slice(chunk);
+            }
+            out.push_str(&String::from_utf8_lossy(&tail_raw));
+        }
+        out
+    }
+}
+
+// Only whole lines leave `partial`, so chunked stdout and stderr interleave by line, never mid-line.
+struct ExecSink {
+    partial: [Vec<u8>; 2],
+    streams: [StreamCapture; 2],
+    notices: Vec<u8>,
+    next_seq: u64,
+    tee: Option<ExecTee>,
+}
+
+impl ExecSink {
+    fn new(tee_path: &Path) -> Self {
+        Self::new_with_limits(
+            tee_path,
+            EXEC_STREAM_HEAD_BYTES,
+            EXEC_STREAM_TAIL_BYTES,
+            MAX_EXEC_TEE_BYTES,
+        )
+    }
+
+    fn new_with_limits(
+        tee_path: &Path,
+        head_cap: usize,
+        tail_cap: usize,
+        max_tee_bytes: usize,
+    ) -> Self {
+        Self {
+            partial: [Vec::new(), Vec::new()],
+            streams: [
+                StreamCapture::new(head_cap, tail_cap),
+                StreamCapture::new(head_cap, tail_cap),
+            ],
+            notices: Vec::new(),
+            next_seq: 0,
+            tee: ExecTee::open(tee_path, max_tee_bytes),
+        }
+    }
+
+    fn push(&mut self, stream: usize, bytes: &[u8]) {
+        let complete = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        if complete == 0 && self.partial[stream].len() + bytes.len() <= EXEC_PARTIAL_LINE_BYTES {
+            self.partial[stream].extend_from_slice(bytes);
+            return;
+        }
+        let end = if complete > 0 { complete } else { bytes.len() };
+        let head = std::mem::take(&mut self.partial[stream]);
+        self.emit(stream, &head, &bytes[..end]);
+        let mut rest = head;
+        rest.clear();
+        rest.extend_from_slice(&bytes[end..]);
+        self.partial[stream] = rest;
+    }
+
+    fn end_stream(&mut self, stream: usize) {
+        let head = std::mem::take(&mut self.partial[stream]);
+        if !head.is_empty() {
+            self.emit(stream, &head, b"\n");
+        }
+    }
+
+    // `head` plus `body` is one run of lines; tee writes up to `max_tee_bytes` while each stream
+    // independently retains a 128 KiB head window + 896 KiB tail ring buffer (1 MiB/stream cap).
+    fn emit(&mut self, stream: usize, head: &[u8], body: &[u8]) {
+        if let Some(tee) = &mut self.tee {
+            tee.write_bytes(head);
+            tee.write_bytes(body);
+        }
+        let mut head = head;
+        let mut rest = body;
+        while !head.is_empty() || !rest.is_empty() {
+            let line_end = rest
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(rest.len(), |i| i + 1);
+            let mut line = Vec::with_capacity(head.len() + line_end);
+            line.extend_from_slice(std::mem::take(&mut head));
+            line.extend_from_slice(&rest[..line_end]);
+            rest = &rest[line_end..];
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            self.streams[stream].push_line(seq, line);
+        }
+    }
+
+    fn push_notice(&mut self, notice: &str) {
+        self.notices.extend_from_slice(notice.as_bytes());
+        if let Some(tee) = &mut self.tee {
+            tee.write_bytes(notice.as_bytes());
+        }
+        self.flush_tee();
+    }
+
+    fn flush_tee(&mut self) {
+        if let Some(tee) = &mut self.tee {
+            tee.flush();
+        }
+    }
+
+    fn finish(mut self) -> (String, bool) {
+        self.end_stream(0);
+        self.end_stream(1);
+        self.flush_tee();
+
+        let tee_written = self.tee.is_some();
+        let any_dropped = self.streams.iter().any(|s| s.dropped_bytes > 0);
+        let mut combined = if !any_dropped {
+            let mut merged: Vec<(u64, &[u8])> = Vec::with_capacity(
+                self.streams[0].head.len()
+                    + self.streams[0].tail.len()
+                    + self.streams[1].head.len()
+                    + self.streams[1].tail.len(),
+            );
+            for s in &self.streams {
+                for (seq, bytes) in &s.head {
+                    merged.push((*seq, bytes.as_slice()));
+                }
+                for (seq, bytes) in &s.tail {
+                    merged.push((*seq, bytes.as_slice()));
+                }
+            }
+            merged.sort_by_key(|(seq, _)| *seq);
+            let total_len: usize = merged.iter().map(|(_, b)| b.len()).sum();
+            let mut raw = Vec::with_capacity(total_len + self.notices.len());
+            for (_, bytes) in merged {
+                raw.extend_from_slice(bytes);
+            }
+            raw.extend_from_slice(&self.notices);
+            String::from_utf8_lossy(&raw).into_owned()
+        } else {
+            let mut out = String::new();
+            for (label, stream) in [("stdout", &self.streams[0]), ("stderr", &self.streams[1])] {
+                if stream.is_empty() {
+                    continue;
+                }
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&stream.render_stream(label));
+            }
+            if !self.notices.is_empty() {
+                out.push_str(&String::from_utf8_lossy(&self.notices));
+            }
+            out
+        };
+
+        // Ensure notices are always attached even if both streams were empty.
+        if combined.is_empty() && !self.notices.is_empty() {
+            combined = String::from_utf8_lossy(&self.notices).into_owned();
+        }
+        (combined, tee_written)
+    }
+}
+
+async fn capture_exec_pipes(
+    mut stdout: impl tokio::io::AsyncRead + Unpin,
+    mut stderr: impl tokio::io::AsyncRead + Unpin,
+    stream_live: bool,
+    mut sink: ExecSink,
+) -> ExecSink {
+    use std::io::Write as _;
+    use tokio::io::AsyncReadExt;
+    let mut out_buf = vec![0u8; EXEC_READ_BYTES];
+    let mut err_buf = vec![0u8; EXEC_READ_BYTES];
+    let mut out_open = true;
+    let mut err_open = true;
+    let mut tee_tick = tokio::time::interval(std::time::Duration::from_millis(100));
+    tee_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    while out_open || err_open {
+        tokio::select! {
+            result = stdout.read(&mut out_buf), if out_open => {
+                match result {
+                    Ok(0) | Err(_) => {
+                        out_open = false;
+                        sink.end_stream(0);
+                    }
+                    Ok(n) => {
+                        if stream_live {
+                            let mut out = std::io::stdout().lock();
+                            let _ = out.write_all(&out_buf[..n]);
+                            let _ = out.flush();
+                        }
+                        sink.push(0, &out_buf[..n]);
+                    }
+                }
+            }
+            result = stderr.read(&mut err_buf), if err_open => {
+                match result {
+                    Ok(0) | Err(_) => {
+                        err_open = false;
+                        sink.end_stream(1);
+                    }
+                    Ok(n) => {
+                        if stream_live {
+                            let mut err = std::io::stderr().lock();
+                            let _ = err.write_all(&err_buf[..n]);
+                            let _ = err.flush();
+                        }
+                        sink.push(1, &err_buf[..n]);
+                    }
+                }
+            }
+            _ = tee_tick.tick() => sink.flush_tee(),
+        }
+    }
+    sink.flush_tee();
+    sink
+}
+
 async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Daemon { root, socket } => {
@@ -670,8 +1350,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
         }
         Commands::Exec { root, command } => {
-            use std::io::{IsTerminal, Write as _};
-            use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
+            use std::io::IsTerminal;
 
             let repo = discover_repo(&root);
             let stream_live = std::io::stdout().is_terminal()
@@ -683,22 +1362,6 @@ async fn async_main(cli: Cli) -> Result<()> {
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|&n| n >= 1)
                 .unwrap_or(110);
-
-            let tee_dir = repo.tee_dir();
-            let _ = std::fs::create_dir_all(&tee_dir);
-            let live_tee_path = tee_dir.join("last-fail.log");
-            let tee_writer = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&live_tee_path)
-                .ok()
-                .map(|f| {
-                    std::sync::Arc::new(std::sync::Mutex::new(std::io::BufWriter::with_capacity(
-                        64 * 1024,
-                        f,
-                    )))
-                });
 
             let mut proc_cmd = tokio::process::Command::new(&command[0]);
             proc_cmd
@@ -720,71 +1383,13 @@ async fn async_main(cli: Cli) -> Result<()> {
                 olem_proto::JobQuotaLimits::default(),
             );
 
-            const MAX_EXEC_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
-            let combined_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-
-            let out_pipe = child.stdout.take();
-            let err_pipe = child.stderr.take();
-
-            let tee_flusher = tee_writer.clone().map(|tw| {
-                tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
-                    loop {
-                        tick.tick().await;
-                        if let Ok(mut f) = tw.lock() {
-                            let _ = f.flush();
-                        }
-                    }
-                })
-            });
-
-            let comb_out = std::sync::Arc::clone(&combined_buf);
-            let tee_out = tee_writer.clone();
-            let out_task = tokio::spawn(async move {
-                if let Some(pipe) = out_pipe {
-                    let mut lines = TokioBufReader::new(pipe).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if stream_live {
-                            println!("{line}");
-                        }
-                        if let Some(ref tw) = tee_out
-                            && let Ok(mut f) = tw.lock()
-                        {
-                            let _ = writeln!(f, "{line}");
-                        }
-                        if let Ok(mut cb) = comb_out.lock()
-                            && cb.len() < MAX_EXEC_CAPTURE_BYTES
-                        {
-                            cb.push_str(&line);
-                            cb.push('\n');
-                        }
-                    }
-                }
-            });
-
-            let comb_err = std::sync::Arc::clone(&combined_buf);
-            let tee_err = tee_writer.clone();
-            let err_task = tokio::spawn(async move {
-                if let Some(pipe) = err_pipe {
-                    let mut lines = TokioBufReader::new(pipe).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if stream_live {
-                            eprintln!("{line}");
-                        }
-                        if let Some(ref tw) = tee_err
-                            && let Ok(mut f) = tw.lock()
-                        {
-                            let _ = writeln!(f, "{line}");
-                        }
-                        if let Ok(mut cb) = comb_err.lock()
-                            && cb.len() < MAX_EXEC_CAPTURE_BYTES
-                        {
-                            cb.push_str(&line);
-                            cb.push('\n');
-                        }
-                    }
-                }
-            });
+            let live_tee_path = repo.tee_dir().join("last-fail.log");
+            let output_task = tokio::spawn(capture_exec_pipes(
+                child.stdout.take().context("missing child stdout")?,
+                child.stderr.take().context("missing child stderr")?,
+                stream_live,
+                ExecSink::new(&live_tee_path),
+            ));
 
             let mut timed_out = false;
             let exit_code = match tokio::time::timeout(
@@ -804,37 +1409,19 @@ async fn async_main(cli: Cli) -> Result<()> {
                     124
                 }
             };
-            let _ = out_task.await;
-            let _ = err_task.await;
-            if let Some(h) = tee_flusher {
-                h.abort();
-            }
-            if let Some(ref tw) = tee_writer
-                && let Ok(mut f) = tw.lock()
-            {
-                let _ = f.flush();
-            }
-
-            let mut combined = combined_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            let mut sink = output_task.await.context("exec output reader failed")?;
             if timed_out {
-                let notice = format!(
+                sink.push_notice(&format!(
                     "\n[olem exec] command timed out after {timeout_secs}s and process group was terminated.\n"
-                );
-                combined.push_str(&notice);
-                if let Some(ref tw) = tee_writer
-                    && let Ok(mut f) = tw.lock()
-                {
-                    let _ = f.write_all(notice.as_bytes());
-                    let _ = f.flush();
-                }
+                ));
             }
-
+            let (combined, tee_written) = sink.finish();
             let succeeded = exit_code == 0 && !timed_out;
-            let tee_path_saved = if !succeeded {
-                Some(live_tee_path)
-            } else {
+            let tee_path_saved = if succeeded {
                 let _ = std::fs::remove_file(&live_tee_path);
                 None
+            } else {
+                tee_written.then_some(live_tee_path)
             };
 
             let store_opt = if repo.db_path().exists() {
@@ -1793,6 +2380,161 @@ fn _assert_daemon_response(_r: DaemonResponse) {}
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn exec_sink_interleaves_whole_lines_and_keeps_head_plus_tail_within_stream_cap() {
+        assert_eq!(EXEC_STREAM_HEAD_BYTES, 128 * 1024);
+        assert_eq!(EXEC_STREAM_TAIL_BYTES, 896 * 1024);
+        assert_eq!(EXEC_STREAM_HEAD_BYTES + EXEC_STREAM_TAIL_BYTES, 1024 * 1024);
+        assert_eq!(MAX_EXEC_TEE_BYTES, 16 * 1024 * 1024);
+
+        let dir = tempdir().unwrap();
+        let tee_path = dir.path().join("tee").join("last-fail.log");
+        let mut sink = ExecSink::new(&tee_path);
+        sink.push(0, b"out one\nout par");
+        sink.push(1, b"err one\nerr par");
+        sink.push(0, b"tial\n");
+        sink.end_stream(1);
+        sink.end_stream(0);
+        let (small_combined, small_tee) = sink.finish();
+        assert!(small_tee);
+        assert_eq!(small_combined, "out one\nerr one\nout partial\nerr par\n");
+
+        // Flood stdout past 1 MiB: early root-cause error in 128 KiB head AND late error in 896 KiB tail survive!
+        let tee_path2 = dir.path().join("tee").join("flood.log");
+        let mut flood_sink = ExecSink::new(&tee_path2);
+        let early_err = "error[E0308]: early root cause in src/core.rs:12\n";
+        flood_sink.push(0, early_err.as_bytes());
+        let filler = format!("{}\n", "x".repeat(1023));
+        for _ in 0..1400 {
+            flood_sink.push(0, filler.as_bytes());
+        }
+        let late_err = "test final::summary ... FAILED\n";
+        flood_sink.push(0, late_err.as_bytes());
+        flood_sink.push_notice("[notice]\n");
+        let (combined, tee_written) = flood_sink.finish();
+
+        assert!(tee_written);
+        assert!(combined.starts_with(early_err), "head root-cause must survive");
+        assert!(
+            combined.contains("[olem exec: omitted "),
+            "middle omission marker expected"
+        );
+        assert!(
+            combined.ends_with(&format!("{late_err}[notice]\n")),
+            "tail failure + notice must survive"
+        );
+        assert!(
+            combined.len() <= EXEC_STREAM_HEAD_BYTES + EXEC_STREAM_TAIL_BYTES + 256,
+            "stream capture exceeded 1 MiB cap: {}",
+            combined.len()
+        );
+    }
+
+    #[test]
+    fn exec_tee_caps_disk_writes_at_max_limit() {
+        let dir = tempdir().unwrap();
+        let tee_path = dir.path().join("tee").join("capped.log");
+        let cap = 2048;
+        let mut sink = ExecSink::new_with_limits(&tee_path, 256, 512, cap);
+        let line = format!("{}\n", "a".repeat(127));
+        for _ in 0..64 {
+            sink.push(0, line.as_bytes());
+        }
+        sink.push_notice("[timeout]\n");
+        let (_combined, tee_written) = sink.finish();
+        assert!(tee_written);
+        let bytes = std::fs::read(&tee_path).unwrap();
+        assert!(
+            bytes.len() <= cap,
+            "ExecTee wrote {} bytes, exceeding cap {cap}",
+            bytes.len()
+        );
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("raw failure tee truncated at 16 MiB limit"),
+            "expected truncation notice in capped tee: {text:?}"
+        );
+    }
+
+    #[test]
+    fn log_tail_context_strips_synthetic_prefixes_and_redacts_split_secrets() {
+        // 1. Bearer context with benign tail -> synthetic `Bearer` MUST NOT leak!
+        let mut ctx_bearer = LogTailContext::default();
+        ctx_bearer.observe_evicted_line("Authorization: Bearer\n");
+        let out_benign = redact_tail_with_context(&ctx_bearer, "normal output line\n");
+        assert_eq!(out_benign, "normal output line\n");
+        assert!(!out_benign.contains("Bearer"));
+
+        // 2. Bearer context with continuation token -> token redacted AND synthetic `Bearer` stripped!
+        let out_token = redact_tail_with_context(
+            &ctx_bearer,
+            "  eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_secret\nok\n",
+        );
+        assert!(!out_token.contains("Bearer"), "{out_token:?}");
+        assert!(!out_token.contains("eyJhbGci"), "{out_token:?}");
+        assert!(out_token.contains(olem_firewall::REDACTED_MARKER), "{out_token:?}");
+        assert!(out_token.ends_with("ok\n"), "{out_token:?}");
+
+        // 3. Diff + YAML block scalar context -> continuation secret redacted AND synthetic `@@ -1 +1 @@` + `password: |` stripped!
+        let mut ctx_yaml = LogTailContext::default();
+        ctx_yaml.observe_evicted_line("@@ -1,4 +1,6 @@\n");
+        ctx_yaml.observe_evicted_line("+  password: |\n");
+        ctx_yaml.observe_evicted_line("+    evicted_line_one\n");
+        let out_yaml = redact_tail_with_context(
+            &ctx_yaml,
+            "+    super_secret_continuation_value\n+  port: 5432\n",
+        );
+        assert!(!out_yaml.contains("@@ -1 +1 @@"), "{out_yaml:?}");
+        assert!(!out_yaml.contains("password: |"), "{out_yaml:?}");
+        assert!(!out_yaml.contains("super_secret_continuation_value"), "{out_yaml:?}");
+        assert!(
+            out_yaml.contains(&format!("+    {}", olem_firewall::REDACTED_MARKER)),
+            "{out_yaml:?}"
+        );
+        assert!(out_yaml.contains("+  port: 5432\n"), "{out_yaml:?}");
+
+        // 4. Diff-only context with normal tail -> synthetic `@@ -1 +1 @@` MUST NOT leak!
+        let mut ctx_diff = LogTailContext::default();
+        ctx_diff.observe_evicted_line("@@ -10,2 +10,3 @@\n");
+        ctx_diff.observe_evicted_line("+plain line\n");
+        let out_diff = redact_tail_with_context(&ctx_diff, "+still plain\n");
+        assert_eq!(out_diff, "+still plain\n");
+        assert!(!out_diff.contains("@@ -1 +1 @@"));
+
+        // 5a. End-to-end ExecSink truncation when YAML secret header lives in `head` and middle is omitted:
+        // tail continuation secret is still redacted AND synthetic `@@ -1 +1 @@` never leaks!
+        let dir = tempdir().unwrap();
+        let mut sink = ExecSink::new_with_limits(&dir.path().join("t1.log"), 64, 128, 4096);
+        sink.push(0, b"early error marker\n");
+        sink.push(0, b"@@ -1,4 +1,6 @@\n");
+        sink.push(0, b"+  password: |\n");
+        sink.push(0, b"+    evicted_secret_1_padding_padding_padding_padding_padding\n");
+        sink.push(0, b"+    evicted_secret_2_padding_padding_padding_padding_padding\n");
+        sink.push(0, b"+    surviving_tail_secret_value\n");
+        sink.push(0, b"+  port: 8080\n");
+        let (combined, _) = sink.finish();
+        assert!(combined.contains("early error marker"));
+        assert!(!combined.contains("surviving_tail_secret_value"), "{combined}");
+        assert!(!combined.contains("@@ -1 +1 @@"), "{combined}");
+        assert!(combined.contains(olem_firewall::REDACTED_MARKER), "{combined}");
+
+        // 5b. End-to-end ExecSink truncation when `@@ -1,4 +1,6 @@` and `+  password: |` were evicted in middle:
+        // tail continuation secret is redacted AND neither `@@ -1 +1 @@` nor `password: |` leaks!
+        let mut sink2 = ExecSink::new_with_limits(&dir.path().join("t2.log"), 32, 96, 4096);
+        sink2.push(0, b"early error marker line 1\n");
+        sink2.push(0, b"@@ -1,4 +1,6 @@\n");
+        sink2.push(0, b"+  password: |\n");
+        sink2.push(0, b"+    evicted_middle_secret_padding_padding_padding_padding\n");
+        sink2.push(0, b"+    surviving_tail_secret_value_two\n");
+        sink2.push(0, b"+  port: 9090\n");
+        let (combined2, _) = sink2.finish();
+        assert!(combined2.contains("early error marker line 1"));
+        assert!(!combined2.contains("surviving_tail_secret_value_two"), "{combined2}");
+        assert!(!combined2.contains("@@ -1 +1 @@"), "{combined2}");
+        assert!(!combined2.contains("password: |"), "{combined2}");
+        assert!(combined2.contains(olem_firewall::REDACTED_MARKER), "{combined2}");
+    }
 
     #[tokio::test]
     async fn session_start_l0_cache_serves_linked_worktree_and_invalidates_on_editor_save() {
