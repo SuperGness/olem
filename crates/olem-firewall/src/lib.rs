@@ -291,12 +291,20 @@ pub async fn process_output(
         });
     }
 
+    let (compact, _) = fold_similar_runs(&folded.text);
+    let compact_fits = compact.len() <= FIREWALL_SPILL_THRESHOLD_BYTES;
+
     let Some(store) = store else {
-        let truncated = build_bounded_summary(&folded.text, None, None);
+        let folded_bytes = compact.len().min(folded.folded_bytes);
+        let text = if compact_fits {
+            compact
+        } else {
+            build_bounded_summary(&compact, None, None)
+        };
         return Ok(ProcessedOutput {
-            text: truncated,
+            text,
             raw_bytes: folded.raw_bytes,
-            folded_bytes: folded.folded_bytes,
+            folded_bytes,
             redaction_count: folded.redaction_count,
             spill_id: None,
             total_chunks: None,
@@ -305,6 +313,17 @@ pub async fn process_output(
 
     // Store ALREADY-REDACTED text into SQLite FTS5
     let meta = store.spill_put(source, &folded.text).await?;
+
+    if compact_fits {
+        return Ok(ProcessedOutput {
+            folded_bytes: compact.len(),
+            text: compact,
+            raw_bytes: folded.raw_bytes,
+            redaction_count: folded.redaction_count,
+            spill_id: Some(meta.spill_id),
+            total_chunks: Some(meta.total_chunks),
+        });
+    }
 
     // Retrieve top RRF chunks for the hint (or default error query)
     let rrf_query = query_hint
@@ -330,7 +349,7 @@ pub async fn process_output(
     });
 
     let summary = build_bounded_summary(
-        &folded.text,
+        &compact,
         Some((&meta.spill_id, meta.total_chunks)),
         rrf_page.as_ref(),
     );
@@ -343,6 +362,204 @@ pub async fn process_output(
         spill_id: Some(meta.spill_id),
         total_chunks: Some(meta.total_chunks),
     })
+}
+
+const MIN_SIMILAR_RUN_LINES: usize = 5;
+const MIN_SIMILAR_KEY_LEN: usize = 16;
+
+struct TemplatePatterns {
+    hex_prefixed: Regex,
+    hex_token: Regex,
+    digits: Regex,
+}
+
+fn template_patterns() -> &'static TemplatePatterns {
+    static PATS: OnceLock<TemplatePatterns> = OnceLock::new();
+    PATS.get_or_init(|| TemplatePatterns {
+        hex_prefixed: Regex::new(r"0x[0-9a-fA-F]+").unwrap(),
+        hex_token: Regex::new(r"\b[0-9a-fA-F]{8,}\b").unwrap(),
+        digits: Regex::new(r"[0-9]+").unwrap(),
+    })
+}
+
+fn similarity_key(line: &str) -> String {
+    let pats = template_patterns();
+    let step1 = pats.hex_prefixed.replace_all(line, "0x#");
+    let step2 = pats
+        .hex_token
+        .replace_all(&step1, |caps: &regex::Captures| {
+            let tok = &caps[0];
+            if tok.bytes().any(|b| b.is_ascii_digit()) {
+                "#".to_string()
+            } else {
+                tok.to_string()
+            }
+        });
+    pats.digits.replace_all(&step2, "#").into_owned()
+}
+
+/// Folds runs of >= 5 consecutive near-identical lines (equal after numeric/hex templating)
+/// into `first line`, `[folded N similar lines]`, `last line`. Error-marker lines never fold.
+/// Returns the folded text and the number of lines removed.
+pub fn fold_similar_runs(text: &str) -> (String, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    let keys: Vec<Option<String>> = lines
+        .iter()
+        .map(|l| {
+            if l.trim().is_empty() || is_error_marker_line(l) {
+                return None;
+            }
+            let key = similarity_key(l);
+            (key.len() >= MIN_SIMILAR_KEY_LEN).then_some(key)
+        })
+        .collect();
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut folded_total = 0usize;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let Some(key) = &keys[i] else {
+            out.push(lines[i].to_string());
+            i += 1;
+            continue;
+        };
+        let mut j = i + 1;
+        while j < lines.len() && keys[j].as_ref() == Some(key) {
+            j += 1;
+        }
+        let run = j - i;
+        if run >= MIN_SIMILAR_RUN_LINES {
+            out.push(lines[i].to_string());
+            out.push(format!("[folded {} similar lines]", run - 2));
+            out.push(lines[j - 1].to_string());
+            folded_total += run - 2;
+        } else {
+            out.extend(lines[i..j].iter().map(|l| l.to_string()));
+        }
+        i = j;
+    }
+    (out.join("\n"), folded_total)
+}
+
+/// Failure anchor priority: 1 = panic/assertion/traceback/compiler error, 2 = error/FAILED line,
+/// 3 = any other error marker.
+fn failure_anchor_priority(line: &str) -> Option<u8> {
+    if line.contains("panicked at")
+        || line.contains("assertion `")
+        || line.contains("AssertionError")
+        || line.contains("Traceback (most recent call last)")
+        || line.contains("error[E")
+    {
+        return Some(1);
+    }
+    let t = line.trim();
+    if t.starts_with("error:")
+        || t.starts_with("Error:")
+        || line.contains(" ... FAILED")
+        || t.starts_with("--- FAIL")
+        || t.starts_with("FAIL ")
+    {
+        return Some(2);
+    }
+    is_error_marker_line(line).then_some(3)
+}
+
+struct FocusWindow {
+    anchor: usize,
+    prio: u8,
+    before: usize,
+    after: usize,
+}
+
+impl FocusWindow {
+    fn range(&self, n: usize) -> (usize, usize) {
+        (
+            self.anchor.saturating_sub(self.before),
+            (self.anchor + self.after + 1).min(n),
+        )
+    }
+}
+
+fn render_focus_windows(lines: &[&str], windows: &[FocusWindow]) -> String {
+    let n = lines.len();
+    let mut ranges: Vec<(usize, usize)> = windows.iter().map(|w| w.range(n)).collect();
+    ranges.push((0, 3.min(n)));
+    ranges.push((n.saturating_sub(5), n));
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in ranges {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+    for (s, e) in merged {
+        if s > cursor {
+            out.push(format!("… [{} lines elided]", s - cursor));
+        }
+        out.extend(
+            lines[s..e]
+                .iter()
+                .map(|l| clip_long_line(l, MAX_SINGLE_LINE_CHARS)),
+        );
+        cursor = e;
+    }
+    out.join("\n")
+}
+
+/// Keeps the head, windows around the most significant failure anchors (panic/assertion first)
+/// and the tail of a log so the actual failure survives size caps; elided gaps are marked.
+pub fn focus_failure_windows(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let n = lines.len();
+    let mut candidates: Vec<(u8, usize)> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| failure_anchor_priority(l).map(|p| (p, i)))
+        .collect();
+    candidates.sort_unstable();
+
+    let mut windows: Vec<FocusWindow> = Vec::new();
+    for (prio, idx) in candidates {
+        if windows.len() >= 3 {
+            break;
+        }
+        if windows.iter().any(|w| {
+            let (s, e) = w.range(n);
+            idx >= s && idx < e
+        }) {
+            continue;
+        }
+        let primary = windows.is_empty();
+        windows.push(FocusWindow {
+            anchor: idx,
+            prio,
+            before: if primary { 3 } else { 2 },
+            after: if primary { 14 } else { 8 },
+        });
+    }
+
+    let mut rendered = render_focus_windows(&lines, &windows);
+    while rendered.len() > max_bytes && windows.len() > 1 {
+        let drop = (1..windows.len())
+            .max_by_key(|&i| (windows[i].prio, i))
+            .unwrap_or(windows.len() - 1);
+        windows.remove(drop);
+        rendered = render_focus_windows(&lines, &windows);
+    }
+    while rendered.len() > max_bytes && windows.first().is_some_and(|w| w.after > 0) {
+        windows[0].after -= 1;
+        rendered = render_focus_windows(&lines, &windows);
+    }
+    if rendered.len() > max_bytes {
+        rendered = truncate_utf8(&rendered, max_bytes).to_string();
+    }
+    rendered
 }
 
 fn extract_file_groups(folded_text: &str) -> Vec<(String, Vec<&str>)> {
@@ -445,7 +662,13 @@ fn build_bounded_summary(
     }
 
     // U-shaped TOP priority: First error window (guaranteed locatable)
-    if let Some(err_idx) = lines.iter().position(|l| is_error_marker_line(l)) {
+    let first_error = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| failure_anchor_priority(l).map(|p| (p, i)))
+        .min()
+        .map(|(_, i)| i);
+    if let Some(err_idx) = first_error {
         let start = err_idx.saturating_sub(2);
         let end = (err_idx + 18).min(lines.len());
         let mut snippet = String::from("--- First Error Context ---\n");
@@ -729,14 +952,18 @@ mod tests {
         let mut payload = String::new();
         payload.push_str("=== Slice src/mod_00.rs:L1-L200 (200L) ===\n");
         for i in 1..=160 {
+            let name: String = format!("{i:x}")
+                .chars()
+                .map(|c| (c as u8 + 17) as char)
+                .collect();
             payload.push_str(&format!(
-                "  {i} | pub fn big_fn_{i}() {{ let payload = \"{}\"; }}\n",
+                "{i}|pub fn big_fn_{name}() {{ let payload = \"{}\"; }}\n",
                 "A".repeat(80)
             ));
         }
         for f in 1..10 {
             payload.push_str(&format!(
-                "\n=== Slice src/mod_{f:02}.rs:L1-L5 (5L) ===\n  1 | pub fn tiny_{f}() -> i32 {{ {f} }}\n"
+                "\n=== Slice src/mod_{f:02}.rs:L1-L5 (5L) ===\n1|pub fn tiny_{f}() -> i32 {{ {f} }}\n"
             ));
         }
 
@@ -762,5 +989,142 @@ mod tests {
             processed.text
         );
         store.shutdown().await;
+    }
+
+    fn cargo_failure_log() -> String {
+        let mut log = String::from(
+            "   Compiling demo v0.1.0\n    Finished `test` profile\n     Running tests/integration_suite.rs\n\nrunning 31 tests\n",
+        );
+        for i in 0..30 {
+            log.push_str(&format!("test case_{i} ... ok\n"));
+            if i == 14 {
+                log.push_str("test t ... FAILED\n");
+            }
+        }
+        log.push_str("\nfailures:\n\n---- t stdout ----\n");
+        for i in 1..=246 {
+            log.push_str(&format!(
+                "[AUDIT-TRACE] seq={i:04} shard=us-east-1 tenant=ent-9921 stage=finalize raw_mc={} disc_bps=0 tax_bps=0 rounded_mc={} status=OK checksum=0x{:08x}\n",
+                i * 7,
+                i * 7,
+                0xdead_0000u32 + i as u32
+            ));
+        }
+        log.push_str("[AUDIT-TRACE] seq=0247 shard=us-east-1 tenant=ent-9921 stage=finalize raw_mc=-15 disc_bps=0 tax_bps=0 rounded_mc=-10 status=CHECK checksum=0xdead00f7\n\n");
+        log.push_str("thread 't' (123) panicked at tests/integration_suite.rs:204:5:\n");
+        log.push_str("assertion `left == right` failed: credit memo #247 rounding\n  left: -10\n right: -20\n");
+        log.push_str("note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\nfailures:\n    t\n\n");
+        log.push_str("test result: FAILED. 30 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s\n");
+        log
+    }
+
+    fn assert_failure_digest(text: &str) {
+        assert!(text.len() <= 2_500, "{} bytes:\n{text}", text.len());
+        for needle in [
+            "panicked at",
+            "left: -10",
+            "right: -20",
+            "status=CHECK",
+            "[folded",
+        ] {
+            assert!(text.contains(needle), "missing {needle}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn fold_similar_runs_folds_numeric_variants_only_when_safe() {
+        let mut run = String::new();
+        for i in 0..250 {
+            run.push_str(&format!(
+                "[TRACE] seq={i:04} value={} checksum=0x{:08x}\n",
+                i * 3,
+                0xabc0_0000u32 + i
+            ));
+        }
+        let (out, folded) = fold_similar_runs(&run);
+        assert_eq!(folded, 248);
+        assert_eq!(out.lines().count(), 3);
+        assert!(out.contains("[folded 248 similar lines]"));
+        assert!(out.contains("seq=0000") && out.contains("seq=0249"));
+
+        let mut failing = String::new();
+        for i in 0..8 {
+            failing.push_str(&format!("test a::b_{i} ... FAILED\n"));
+        }
+        let (out, folded) = fold_similar_runs(&failing);
+        assert_eq!(folded, 0);
+        assert_eq!(out.lines().count(), 8);
+
+        let short = (0..10)
+            .map(|i| format!("l {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(fold_similar_runs(&short).1, 0);
+
+        let four: String = (0..4)
+            .map(|i| format!("[TRACE] long enough line number {i}\n"))
+            .collect();
+        assert_eq!(fold_similar_runs(&four).1, 0);
+    }
+
+    #[tokio::test]
+    async fn near_identical_trace_flood_keeps_panic_without_store() {
+        let log = cargo_failure_log();
+        assert!(log.len() > 30_000);
+        let processed = process_output(None, "olem_exec", &log, None).await.unwrap();
+        assert_failure_digest(&processed.text);
+        assert!(processed.spill_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn near_identical_trace_flood_keeps_panic_and_spills_full_text_with_store() {
+        let dir = tempdir().unwrap();
+        let store = StoreHandle::open(dir.path().join("olem.db")).unwrap();
+        let log = cargo_failure_log();
+        let processed = process_output(Some(&store), "olem_exec", &log, None)
+            .await
+            .unwrap();
+        assert_failure_digest(&processed.text);
+        assert!(!processed.text.contains("[Spill Summary]"));
+        let sid = processed.spill_id.clone().expect("spill id");
+        let page = store
+            .spill_query(&sid, Some("seq=0100".into()), 0, 5)
+            .await
+            .unwrap();
+        assert!(
+            page.chunks.iter().any(|c| c.content.contains("seq=0100")),
+            "spilled text must keep the unfolded trace lines"
+        );
+        store.shutdown().await;
+    }
+
+    #[test]
+    fn focus_failure_windows_keeps_full_assertion_block_from_large_log() {
+        let mut log = String::from("header one\nheader two\nheader three\n");
+        log.push_str("test early ... FAILED\n");
+        for i in 0..400 {
+            log.push_str(&format!(
+                "filler line {i} with padding to grow the log size ok\n"
+            ));
+        }
+        log.push_str("thread 't' panicked at src/lib.rs:9:5:\nassertion `left == right` failed\n  left: 1\n right: 2\n");
+        for i in 0..30 {
+            log.push_str(&format!("tail filler {i}\n"));
+        }
+        log.push_str("test result: FAILED. 0 passed; 1 failed\n");
+        assert!(log.len() > 20_000);
+        let out = focus_failure_windows(&log, 3_000);
+        assert!(out.len() <= 3_000, "{}", out.len());
+        for needle in [
+            "panicked at",
+            "left: 1",
+            "right: 2",
+            "header one",
+            "test result: FAILED",
+            "lines elided]",
+        ] {
+            assert!(out.contains(needle), "missing {needle}:\n{out}");
+        }
+        assert_eq!(focus_failure_windows("short", 100), "short");
     }
 }

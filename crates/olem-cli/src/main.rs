@@ -1204,6 +1204,40 @@ fn run_license_audit(
     Ok(())
 }
 
+fn is_safe_line_truncation_filter(rhs_raw: &str) -> bool {
+    let mut rhs = rhs_raw.trim();
+    if let Some(prefix) = rhs.strip_suffix("2>&1")
+        && prefix.ends_with(char::is_whitespace)
+    {
+        rhs = prefix.trim_end();
+    }
+    if rhs.contains(['|', '>', '<', '&', ';', '\n', '\r', '`', '$', '\'', '"']) {
+        return false;
+    }
+    let parts: Vec<&str> = rhs.split_whitespace().collect();
+    let is_line_count = |s: &str| -> bool {
+        let digits = s
+            .strip_prefix('+')
+            .or_else(|| s.strip_prefix('-'))
+            .unwrap_or(s);
+        (1..=5).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    match parts.as_slice() {
+        ["tail" | "head"] => true,
+        ["tail" | "head", arg] => {
+            if let Some(num) = arg.strip_prefix("-n") {
+                is_line_count(num)
+            } else if let Some(num) = arg.strip_prefix('-') {
+                (1..=5).contains(&num.len()) && num.bytes().all(|b| b.is_ascii_digit())
+            } else {
+                false
+            }
+        }
+        ["tail" | "head", "-n" | "--lines", num] => is_line_count(num),
+        _ => false,
+    }
+}
+
 pub(crate) fn rewrite_bash_for_olem(
     exe: &Path,
     root: &Path,
@@ -1253,6 +1287,21 @@ pub(crate) fn rewrite_bash_for_olem(
         && prefix.ends_with(char::is_whitespace)
     {
         cmd = prefix.trim_end();
+    }
+
+    // Safely unwrap a single pure trailing `| tail ...` or `| head ...` line-truncation pipe
+    // (common LLM Bash pattern like `cargo test 2>&1 | tail -60` which otherwise swallows non-zero
+    // exit status and bypasses Olem's log-noise folding & secret redaction firewall).
+    if let Some((lhs, rhs)) = cmd.split_once('|')
+        && is_safe_line_truncation_filter(rhs)
+    {
+        let mut base = lhs.trim_end();
+        if let Some(prefix) = base.strip_suffix("2>&1")
+            && prefix.ends_with(char::is_whitespace)
+        {
+            base = prefix.trim_end();
+        }
+        cmd = base;
     }
 
     if cmd.is_empty()
@@ -1901,11 +1950,35 @@ mod tests {
             "\"/usr/local/bin/olem\" exec --root \"/tmp/repo\" -- cargo test --workspace"
         );
 
-        // Compound, different-dir cd, or piped commands must NOT be rewritten
-        for skipped in [
-            "cargo test && echo done",
+        // Pure trailing `| tail` / `| head` line-truncation pipes on allowed test commands
+        // MUST be safely distilled through `olem exec` (preserving true exit codes & firewall folding)
+        for piped in [
             "cargo test | head -n 20",
             "cargo test 2>&1 | tail -80",
+            "cargo test --workspace 2>&1 | tail -n 60",
+        ] {
+            let mut pm = serde_json::Map::new();
+            pm.insert("command".into(), Value::String(piped.into()));
+            let pout = rewrite_bash_for_olem(exe, root, &pm)
+                .unwrap_or_else(|| panic!("expected '{piped}' to be distilled via olem exec"));
+            let rewritten_cmd = pout["hookSpecificOutput"]["updatedInput"]["command"]
+                .as_str()
+                .unwrap();
+            assert!(
+                rewritten_cmd
+                    .starts_with("\"/usr/local/bin/olem\" exec --root \"/tmp/repo\" -- cargo test")
+                    && !rewritten_cmd.contains('|'),
+                "unexpected rewrite for '{piped}': {rewritten_cmd}"
+            );
+        }
+
+        // Compound, different-dir cd, filtering/side-effect pipes, or arbitrary commands must NOT be rewritten
+        for skipped in [
+            "cargo test && echo done",
+            "cargo test | grep FAILED",
+            "cargo test | tee test.log",
+            "cargo test | tail -f test.log",
+            "cargo test | head -n 20 extra_file.txt",
             "cd /other/repo && cargo test",
             "git status --short",
             "ls -la",

@@ -823,7 +823,10 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
         ));
         let cleaned_output = strip_verify_internal_banners(&v.output);
         if !cleaned_output.trim().is_empty() {
-            lines.push(truncate_utf8_chars(cleaned_output, 3_000));
+            lines.push(olem_firewall::focus_failure_windows(
+                cleaned_output.trim(),
+                3_000,
+            ));
         }
         if let Some(ref diag) = v.diagnostic_snapshot {
             let mut d = format!("diagnostic ({:?}): {}", diag.diagnostic_source, diag.reason);
@@ -3415,4 +3418,49 @@ mod tests {
         assert!(!rendered_fail.contains("[Diagnostic |"));
         assert!(rendered_fail.contains("details: olem status --op mcp-op-1-2"));
     }
+    #[test]
+    fn verify_render_keeps_panic_block_from_tail_of_long_output() {
+        let mut output = String::new();
+        for i in 0..80 {
+            output.push_str(&format!("noise line {i} with some padding text to fill\n"));
+        }
+        output.push_str("thread 't' panicked at tests/x.rs:4:5:\nassertion `left == right` failed\n  left: -10\n right: -20\n");
+        assert!(output.len() > 3_500);
+        let resp = VerifyResponse {
+            passed: false,
+            exit_code: 101,
+            scope: olem_proto::VerifyScope::Full,
+            toolchain: "cargo".into(),
+            executed_targets: vec!["cargo test".into()],
+            executed_test_count: Some(1),
+            zero_tests_executed: false,
+            selection_rationale: "full".into(),
+            uncovered_scope: vec![],
+            shell_checks: vec![],
+            raw_bytes: output.len(),
+            folded_bytes: output.len(),
+            output,
+            spill_id: None,
+            input_snapshot_id: String::new(),
+            plan_id: String::new(),
+            sandbox_backend: String::new(),
+            tainted_by_concurrent_edit: false,
+            workspace_cloned: true,
+            write_fenced: false,
+            network_isolated: false,
+            snapshot_isolated: true,
+            queue_wait_ms: 0,
+            duration_ms: 10,
+            diagnostic_snapshot: None,
+            mutation_report: None,
+            persistence_warning: None,
+        };
+        let rendered = render_verify_mcp_text(&resp);
+        assert!(
+            rendered.contains("left: -10") && rendered.contains("right: -20"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("panicked at"), "{rendered}");
+    }
+
 }
