@@ -127,7 +127,7 @@ Olem 是一个用 Rust 2024 编写的本地代码智能引擎，编译为**单�
 
 | 宿主 | 写入的配置 | 集成方式 |
 | :--- | :--- | :--- |
-| **Claude Code** | `.mcp.json`、Hook、受管规则 | `SessionStart` 注入 L0 项目地图；`PreToolUse` 改写简单搜索命令；`PostToolUse` 与 `PreCompact` 维护会话状态 |
+| **Claude Code** | `.mcp.json`、Hook、受管规则 | `SessionStart` 注入 L0 项目地图；`PreToolUse` 改写简单搜索命令；`PostToolUse` 与 `PreCompact` 维护会话状态；MCP 条目带 `alwaysLoad`，工具随会话直接加载，省去一次 `ToolSearch` |
 | **Codex CLI** | `.codex/config.toml`、`.agents/skills/olem/SKILL.md` | MCP 工具，外加 `olem exec`（日志蒸馏）与 `olem exec-slice`（逆向切片）CLI 降级 |
 | **Antigravity** | MCP 配置、`PreInvocation` Hook、规则 | 识别 `/compact` 后重置读去重状态并注入连续性账本；检测到二进制更新时空闲退出 |
 | **DeepSeek Harness** | `.dsh/olem.patch.yml`、`AGENTS.md`、`.dsh/skills/olem/SKILL.md` | 通过 MCP `initialize.instructions` 注入 L0 地图；`--dsh-profile` 可写入 Profile，保留 `!!js` 标签与注释 |

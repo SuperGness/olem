@@ -2783,7 +2783,7 @@ impl ServerHandler for OlemMcpServer {
                 "Olem: olem_explore (search/outline/slice), olem_apply (edit+AST gate+verify), olem_verify, olem_impact (callers/co-change/slice/hints), olem_code_mode (read-only TS sandbox)."
             }
         };
-        let instr = if self.host == HostKind::Dsh {
+        let instr = if matches!(self.host, HostKind::Dsh | HostKind::Codex) {
             // Avoid scanning user `$HOME` when running in `--global` unbound mode outside a Git repo!
             let dsh_repo = olem_proto::discover_repo_fast(self.bound_root());
             if !self.is_dynamic() || dsh_repo.is_git_repo {

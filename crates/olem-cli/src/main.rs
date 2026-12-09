@@ -982,7 +982,9 @@ async fn async_main(cli: Cli) -> Result<()> {
                         }
                     }
                 }
-                println!("\nRun `olem doctor` anytime to verify host connections and daemon health.");
+                println!(
+                    "\nRun `olem doctor` anytime to verify host connections and daemon health."
+                );
             }
         }
         Commands::Doctor {
@@ -1088,9 +1090,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     CliHost::Claude => uninstall_claude_global(&gpaths, dry_run)?,
                     CliHost::Codex => uninstall_codex_global(&gpaths, dry_run)?,
                     CliHost::Agy => uninstall_agy_global(&gpaths, dry_run)?,
-                    CliHost::Dsh => {
-                        uninstall_dsh_global(&gpaths, dsh_profile.as_deref(), dry_run)?
-                    }
+                    CliHost::Dsh => uninstall_dsh_global(&gpaths, dsh_profile.as_deref(), dry_run)?,
                 };
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -1103,8 +1103,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                         let mut rep = uninstall_dsh(&resolved_target, dry_run)?;
                         if let Some(ref prof) = dsh_profile {
                             let resolved_home = resolve_dsh_home_path(dsh_home)?;
-                            if let Some(act) =
-                                uninstall_dsh_profile(&resolved_home, prof, dry_run)?
+                            if let Some(act) = uninstall_dsh_profile(&resolved_home, prof, dry_run)?
                             {
                                 rep.actions.push(act);
                             }

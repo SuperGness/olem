@@ -84,23 +84,18 @@ fn active_tool_names(mode: OlemMode) -> &'static [&'static str] {
 }
 
 fn claude_managed_rules(mode: OlemMode) -> String {
-    let tools = active_tool_names(mode)
-        .iter()
-        .map(|t| format!("mcp__olem__{t}"))
-        .collect::<Vec<_>>()
-        .join(",");
     let extra = if mode == OlemMode::Lite {
         ""
     } else {
-        "\n- Use `olem_impact` for 2-hop callers, Git co-changes, slices & fix hints; trust `=== Git Co-Changes ===` directly without extra `git log`/`git show`. Use `olem_code_mode` for read-only multi-step TypeScript batches."
+        "\n- `olem_impact` before cross-file edits only (callers, `=== Git Co-Changes ===` — trust directly; skip `git log` — & backward slices); `olem_code_mode` for read-only TS batches."
     };
     format!(
         r#"{CLAUDE_BLOCK_START}
 ## Olem Workflow (mode={}, v{})
 
-1. **Selective Turn-1 Load**: Trust `[olem L0 map]` (`other:` landmarks like `Cargo.toml`, `db/*.sql`, `tests/*`). If deferred, select tools once via `ToolSearch`: `select:{tools}`. Batch ONLY task-relevant `read_files` (`path#Sym`, `path:10-60`), `queries`, and outlines into Turn 1; skip unrelated modules, dir listings, and `legacy/`/`fixtures/`/`vendor/` unless referenced.{extra}
-2. **Minimal Hunks + Inline Verify**: Edit via `olem_apply` with tight `{{path, target, replacement}}` spans (never rewrite unchanged functions/files), `best_effort: true` for >=3 files, and `verify: "full"` or `"affected"`. When `olem_apply` or `olem_verify` reports `verify PASSED: <cmd>`, reply immediately without re-running tests or post-verify diffs.
-3. **Partial Commit**: Fix only `failed_files` on `partially_committed`; never re-apply committed edits.
+1. **Turn-1 Batched Explore**: `mcp__olem__*` tools are preloaded — call them directly, never through `ToolSearch`. Trust `[olem L0 map]` (`other:` lists sibling modules, schemas, tests). Never fall back to `Bash` `rg`/`grep`/`find`/`cat` loops — batch all `queries`, `outline_paths`, and `read_files` (`path`, `path:s-e`, `path#Sym`) in ONE `olem_explore` call. `Matches` include definitions (full signature) + callers (`@ Scope`) — answer lookups directly.{extra}
+2. **Strict Scope + Inline Verify**: Edit ONLY task-requested files via `olem_apply` with minimal hunks — `{{path, target, replacement}}`, or for 6+ line blocks you already read `{{path, start_line, end_line, rev, replacement}}` (`rev` from the `Slice` header; no old text needed) (`best_effort: true` for >=3 files, `verify: "affected"` or `"full"`). Do not create unrequested files (`.gitignore`/docs) or run unrequested linters. Once `verify PASSED` appears, reply immediately without re-reading, `git diff`, or re-running tests. Run tests/builds only via `olem_verify` or `olem_apply` `verify` (failure logs return folded), never raw shell.
+3. **Partial Commit**: Fix only `failed_files` on `partially_committed`.
 {CLAUDE_BLOCK_END}"#,
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
@@ -119,22 +114,22 @@ fn agy_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
         .collect();
     let tool_list = eager_tools.join("`, `");
     let global_cwd_hint = if is_global {
-        " Pass `\"cwd\": \"<workspace_root>\"` on Olem MCP calls in Desktop 2.0 / multi-root sessions."
+        " Pass `\"cwd\": \"<workspace_root>\"` in multi-root sessions."
     } else {
         ""
     };
     let extra = if mode == OlemMode::Lite {
         ""
     } else {
-        "\n- Use `olem_impact` for callers, slices, fix hints & `=== Git Co-Changes ===` (trust co-change history directly; skip `git log`/`git show`). Call lazy `olem_code_mode` via `call_mcp_tool` (`olem_olem` / `olem_code_mode`, `{code}`) without reading schemas."
+        "\n- `olem_impact` before cross-file edits only (callers, slices & `=== Git Co-Changes ===` — trust directly; skip `git log`). Call lazy `olem_code_mode` via `call_mcp_tool` (`olem_olem`/`olem_code_mode`) without reading schemas."
     };
     format!(
         r#"{CLAUDE_BLOCK_START}
 ## Olem Workflow (Antigravity, mode={}, v{})
 
-1. **Selective Turn-1 Load**: Trust `[olem L0 map]` (`other:` landmarks like `Cargo.toml`, `db/*.sql`, `tests/*`). Guided by `[olem L0 map]` (or `olem_verify` failure output), batch ONLY task-relevant `<=800`-line files via parallel `read_file` alongside `olem_explore` / `olem_impact` in Turn 1 — skip unrelated modules, dir listings, and `legacy/`/`fixtures/`/`vendor/` unless referenced. Eager tools: `{tool_list}` (`mcp_olem_olem_<tool>`); pass concise `toolSummary` and never read `mcp/olem/*.json`.{global_cwd_hint} Prefer Olem over global text-batch plugins for repo search, impact, AST-gated edits, and verification (batch searches/outlines/`path#Symbol` slices in one `olem_explore`, 8.6 KB cap).{extra}
-2. **Minimal Hunks + Immediate Finish**: Apply multi-file edits via `olem_apply` using tight `{{path, target, replacement}}` spans around changed lines (do not rewrite unchanged functions/files), `best_effort: true` for >=3 files, and `verify: "affected"` or `"full"`. When `olem_apply` or `olem_verify` reports `verify PASSED: <cmd>`, reply immediately — do not re-run via `run_command`, `git diff`, or `read_file`.
-3. **Compaction**: `/compact` triggers Olem's `PreInvocation` hook to reset read dedup and inject a continuity digest.
+1. **Turn-1 Batched Explore**: Trust `[olem L0 map]` (`other:` lists sibling modules, schemas, tests). Batch `>=2` file reads, `path#Symbol` / `path:s-e` slices, `outline_paths`, and repo/git `queries` in ONE `olem_explore` (`mcp_olem_olem_olem_explore`, auto-fit <=9.5 KB; deferred ranges are listed for the next call) call on Turn 1 (`read_file` only for a single known file). Eager tools: `{tool_list}`; pass concise `toolSummary` and never read `mcp/olem/*.json`. `Matches` include definitions (full signature) + callers (`@ Scope`) — answer lookups directly.{global_cwd_hint}{extra}
+2. **Strict Scope + Immediate Finish**: Edit ONLY task-requested files via `olem_apply` with minimal hunks — `{{path, target, replacement}}`, or for 6+ line blocks you already read `{{path, start_line, end_line, rev, replacement}}` (`rev` from the `Slice` header; no old text needed) (`best_effort: true` for >=3 files, `verify: "affected"` or `"full"`). Keep reasoning direct; once `olem_apply` or `olem_verify` reports `verify PASSED`, reply immediately without `run_command`, `git diff`, `read_file`, or unrequested extras. Run tests/builds only via `olem_verify` or `olem_apply` `verify` (failure logs return folded), never raw shell.
+3. **Compaction**: `/compact` triggers `PreInvocation` to reset read dedup and inject Olem's continuity digest.
 {CLAUDE_BLOCK_END}"#,
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
@@ -143,14 +138,18 @@ fn agy_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
 
 fn codex_managed_rules(mode: OlemMode) -> String {
     let tool_list = active_tool_names(mode).join("`, `");
+    let extra = if mode == OlemMode::Lite {
+        ""
+    } else {
+        "\n- `olem_impact` before cross-file edits only (callers, `=== Git Co-Changes ===` — trust directly; skip `git log` — & backward slices); `olem_code_mode` for read-only TS batches."
+    };
     format!(
         r#"{CLAUDE_BLOCK_START}
-## Olem Acceleration Workflow (Codex, mode={}, v{})
+## Olem Workflow (Codex, mode={}, v{})
 
-- Prefer Olem MCP tools (`{tool_list}`) configured in `config.toml` under `[mcp_servers.olem]`.
-- `olem_apply` with `verify` runs the project test command in an isolated snapshot; when its result says `verify PASSED: <cmd>`, that command has passed — do not re-run it via shell unless files changed afterwards.
-- For non-MCP shell workflows, inspect backward slices directly with `olem exec-slice --root . --path <file> --line <N> [--var <name>]` and run distilled checks with `olem exec --root . -- <cmd>`.
-- See `skills/olem/SKILL.md` for full tool invocation examples.
+1. **Turn-1 Batched Explore**: Trust `[olem L0 map]` from MCP `olem` instructions (`other:` lists sibling modules, schemas, tests). Always use Olem MCP tools (`{tool_list}`) INSTEAD OF shell `rg`/`grep`/`find`/`cat`/`ls` — pack `queries`, `outline_paths`, and `read_files` (`path`, `path:s-e`, `path#Sym`) in ONE `olem_explore` call on Turn 1 (skip reading `SKILL.md` when Olem MCP tools are active). `Matches` include definitions (full signature) + callers (`@ Scope`) — answer lookups directly.{extra}
+2. **Strict Scope + Immediate Finish**: Edit ONLY task-requested files via `olem_apply` with minimal hunks — `{{path, target, replacement}}`, or for 6+ line blocks you already read `{{path, start_line, end_line, rev, replacement}}` (`rev` from the `Slice` header; no old text needed) (`best_effort: true` for >=3 files, `verify: "full"` or `"affected"`). Never create unrequested files (`.gitignore`/docs) or run unrequested `clippy`/linters. Once `verify PASSED` appears, reply immediately without post-verify shell commands or `git diff`. Run tests/builds only via `olem_verify` or `olem_apply` `verify` (failure logs return folded), never raw shell.
+3. **Fallback**: Fix only `failed_files` on `partially_committed`; without MCP use `olem exec --root . -- <cmd>` and `olem exec-slice`.
 {CLAUDE_BLOCK_END}"#,
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
@@ -166,15 +165,15 @@ fn dsh_managed_rules(mode: OlemMode) -> String {
     let extra = if mode == OlemMode::Lite {
         ""
     } else {
-        "\n- Use `mcp__olem__olem_impact` for 2-hop callers, `=== Git Co-Changes ===` (trust co-change history directly; skip extra `git log`/`git show`), backward slices, and fix hints. Use `mcp__olem__olem_code_mode` for read-only multi-step TypeScript exploration batches."
+        "\n- `mcp__olem__olem_impact` before cross-file edits only (callers, `=== Git Co-Changes ===` — trust directly; skip `git log` — & slices); `mcp__olem__olem_code_mode` for read-only TS batches."
     };
     format!(
         r#"{CLAUDE_BLOCK_START}
 ## Olem Workflow (DeepSeek Harness, mode={}, v{})
 
-1. **Selective Turn-1 Load**: Trust `[olem L0 map]` injected in the `mcp:olem` system section (including `other:` landmarks like `Cargo.toml`, `db/*.sql`, `tests/*`). Active Olem MCP tools: {tools} (skip calling `skill` for `olem` when `mcp__olem__*` tools are present — rules & `[olem L0 map]` are already preloaded). Batch task-relevant `read_files` (`path#Symbol`, `path:start-end`), `queries`, and `outline_paths` in ONE `mcp__olem__olem_explore` call on Turn 1; skip unrelated modules, dir listings, and `legacy/`/`fixtures/`/`vendor/` unless referenced.{extra}
-2. **Minimal Hunks + Immediate Finish**: Edit via `mcp__olem__olem_apply` with tight `{{path, target, replacement}}` spans around changed lines (do not rewrite unchanged functions/files), `best_effort: true` for >=3 files, and `verify: "full"` or `"affected"`. When `mcp__olem__olem_apply` or `mcp__olem__olem_verify` reports `verify PASSED: <cmd>`, reply immediately — do not re-run tests via `bash`.
-3. **Partial Commit & CLI Fallback**: Fix only `failed_files` on `partially_committed`; for shell-only workflows use `olem exec --root . -- <cmd>` and `olem exec-slice --root . --path <file> --line <N>`.
+1. **Turn-1 Batched Explore**: Trust `[olem L0 map]` in `mcp:olem` (`other:` lists sibling modules, schemas, tests). Always use `mcp__olem__olem_explore` INSTEAD OF built-in `grep`/`glob`/`bash ls` or multi-file `read` (even for 1-step constant/symbol lookups) — pack `queries`, `outline_paths`, and `read_files` (`path`, `path:s-e`, `path#Sym`) in ONE Turn-1 call. Tools: {tools} (skip `skill` for `olem`). `Matches` include definitions (full signature) + callers (`@ Scope`) — answer lookups directly.{extra}
+2. **Strict Scope + Immediate Finish**: Edit ONLY task-requested files via `mcp__olem__olem_apply` with minimal hunks — `{{path, target, replacement}}`, or for 6+ line blocks you already read `{{path, start_line, end_line, rev, replacement}}` (`rev` from the `Slice` header; no old text needed) (`best_effort: true` for >=3 files, `verify: "full"` or `"affected"`). Never create unrequested files (`.gitignore`/docs) or run unrequested `clippy`/linters. Once `verify PASSED` appears, reply immediately — do NOT re-read edited files, run `git diff`, or re-run tests via `bash`. Run tests/builds only via `mcp__olem__olem_verify` or `mcp__olem__olem_apply` `verify` (failure logs return folded), never raw shell.
+3. **Fallback**: Fix only `failed_files` on `partially_committed`; without MCP use `olem exec` / `olem exec-slice`.
 {CLAUDE_BLOCK_END}"#,
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
@@ -276,19 +275,17 @@ fn dsh_skill_md(mode: OlemMode) -> String {
     format!(
         r#"---
 name: olem
-description: CLI-only fallback reference (olem exec / olem exec-slice) when mcp__olem__* MCP tools are NOT loaded. Do NOT call this skill when mcp__olem__* tools are already in your tool list.
+description: Shell fallback (olem exec / exec-slice) ONLY when mcp__olem__* tools are absent.
 ---
 
-# Olem CLI Fallback Reference (mode={})
+# Olem CLI Fallback (mode={})
 
-When `mcp__olem__*` MCP tools are registered, follow `AGENTS.md` and `[olem L0 map]` in `mcp:olem` directly:
+If `mcp__olem__*` tools exist, follow `AGENTS.md` directly:
 {tool_list}
 
-## Non-MCP Shell Fallback (`exec-slice` & `exec`)
-- Backward program slice:
-  `olem exec-slice --root . --path src/lib.rs --line 42 --var total`
-- Distilled command execution with failure teeing:
-  `olem exec --root . -- cargo test`
+## Shell Fallback
+- `olem exec-slice --root . --path src/lib.rs --line 42 --var total`
+- `olem exec --root . -- cargo test`
 "#,
         mode.as_str(),
     )
@@ -555,7 +552,8 @@ pub fn install_claude(opts: &InstallOptions) -> Result<InstallReport> {
                 "--root", root_arg,
                 "--host", "claude",
                 "--mode", opts.mode.as_str()
-            ]
+            ],
+            "alwaysLoad": true
         }),
     );
 
@@ -1387,11 +1385,7 @@ pub struct GlobalHostPaths {
 impl GlobalHostPaths {
     pub fn under_home(home: &Path) -> Self {
         #[cfg(windows)]
-        let default_bin = home
-            .join("AppData")
-            .join("Local")
-            .join("olem")
-            .join("bin");
+        let default_bin = home.join("AppData").join("Local").join("olem").join("bin");
         #[cfg(not(windows))]
         let default_bin = home.join(".local").join("bin");
 
@@ -1791,7 +1785,8 @@ pub fn install_claude_global(
                 "--global",
                 "--host", "claude",
                 "--mode", mode.as_str()
-            ]
+            ],
+            "alwaysLoad": true
         }),
     );
 
@@ -1841,9 +1836,9 @@ pub fn install_claude_global(
     let perms_val = settings_obj
         .entry("permissions".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
-    let perms_obj = perms_val
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("permissions in ~/.claude/settings.json must be an object"))?;
+    let perms_obj = perms_val.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!("permissions in ~/.claude/settings.json must be an object")
+    })?;
     let allow_val = perms_obj
         .entry("allow".to_string())
         .or_insert_with(|| Value::Array(Vec::new()));
@@ -2040,7 +2035,14 @@ pub fn install_codex_global(
     let mut olem_tbl = toml_edit::Table::new();
     olem_tbl["command"] = toml_edit::value(olem_cmd.as_str());
     let mut args_arr = toml_edit::Array::new();
-    for a in ["mcp", "--global", "--host", "codex", "--mode", mode.as_str()] {
+    for a in [
+        "mcp",
+        "--global",
+        "--host",
+        "codex",
+        "--mode",
+        mode.as_str(),
+    ] {
         args_arr.push(a);
     }
     olem_tbl["args"] = toml_edit::value(args_arr);
@@ -2325,6 +2327,13 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn claude_full_rules_forbid_tool_search() {
+        let rules = claude_managed_rules(OlemMode::Full);
+        assert!(rules.contains("never through `ToolSearch`"));
+        assert!(!rules.contains("select:mcp__olem__"));
+    }
+
+    #[test]
     fn claude_install_mode_switch_dry_run_and_idempotent_uninstall_preserve_user_content() {
         let dir = tempdir().unwrap();
         let target = dir.path();
@@ -2386,6 +2395,11 @@ mod tests {
         install_claude(&real_opts).unwrap();
 
         let mcp_raw = fs::read_to_string(target.join(".mcp.json")).unwrap();
+        let mcp_val: Value = serde_json::from_str(&mcp_raw).unwrap();
+        assert_eq!(
+            mcp_val["mcpServers"]["olem"]["alwaysLoad"],
+            serde_json::json!(true)
+        );
         assert!(
             !mcp_raw.contains("/machine/specific"),
             ".mcp.json must not leak machine-specific paths: {mcp_raw}"
@@ -2742,12 +2756,14 @@ mod tests {
         assert!(!r_dsh.actions.is_empty());
 
         // Ephemeral `_npx` binary MUST have been staged into permanent `~/.local/bin`!
-        let staged = gpaths.bin_install_dir.join(if cfg!(windows) {
-            "olem.exe"
-        } else {
-            "olem"
-        });
-        assert!(staged.is_file(), "expected staged binary at {}", staged.display());
+        let staged = gpaths
+            .bin_install_dir
+            .join(if cfg!(windows) { "olem.exe" } else { "olem" });
+        assert!(
+            staged.is_file(),
+            "expected staged binary at {}",
+            staged.display()
+        );
 
         // Antigravity global plugin has rich manifest, logo.svg, and `--global` MCP flag
         let agy_manifest: Value = serde_json::from_str(
@@ -2755,7 +2771,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(agy_manifest["displayName"].as_str(), Some("Olem"));
-        assert_eq!(agy_manifest["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            agy_manifest["version"].as_str(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
         assert!(
             gpaths
                 .agy_config_dir
@@ -2767,6 +2786,12 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
+        let claude_global: Value =
+            serde_json::from_str(&fs::read_to_string(&gpaths.claude_json_path).unwrap()).unwrap();
+        assert_eq!(
+            claude_global["mcpServers"]["olem"]["alwaysLoad"],
+            serde_json::json!(true)
+        );
         let agy_args = agy_mcp["mcpServers"]["olem"]["args"].as_array().unwrap();
         assert!(agy_args.iter().any(|v| v.as_str() == Some("--global")));
 
@@ -2794,12 +2819,8 @@ mod tests {
         assert!(codex_after.contains("# Keep user comment"));
         assert!(!codex_after.contains("[mcp_servers.olem]"));
 
-        let dsh_after = fs::read_to_string(
-            gpaths
-                .dsh_dir
-                .join("profiles/desktop/cordis.patch.yml"),
-        )
-        .unwrap();
+        let dsh_after =
+            fs::read_to_string(gpaths.dsh_dir.join("profiles/desktop/cordis.patch.yml")).unwrap();
         assert!(dsh_after.contains("root: !!js process.cwd()"));
         assert!(!dsh_after.contains("mcp-olem"));
     }
