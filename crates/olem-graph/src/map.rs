@@ -139,15 +139,144 @@ fn is_l0_landmark(rel: &str) -> bool {
         || rel.ends_with(".graphql")
 }
 
-fn format_l0_other_line(tail_files: &[String], outlined_dirs: &HashSet<String>) -> Option<String> {
+const GENERIC_SYMBOL_NAMES: &[&str] = &[
+    "from",
+    "into",
+    "try_from",
+    "try_into",
+    "fmt",
+    "new",
+    "default",
+    "clone",
+    "eq",
+    "ne",
+    "hash",
+    "drop",
+    "deref",
+    "deref_mut",
+    "as_ref",
+    "as_mut",
+    "next",
+    "cmp",
+    "partial_cmp",
+    "from_str",
+    "to_string",
+    "serialize",
+    "deserialize",
+];
+
+fn is_generic_symbol_name(name: &str) -> bool {
+    let last = name.rsplit("::").next().unwrap_or(name);
+    GENERIC_SYMBOL_NAMES.contains(&last)
+}
+
+fn is_meta_or_asset_rel(rel: &str) -> bool {
+    const LOCKFILES: &[&str] = &[
+        "Cargo.lock",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "bun.lockb",
+        "go.sum",
+        "poetry.lock",
+        "uv.lock",
+        "Gemfile.lock",
+        "composer.lock",
+    ];
+    const NAME_PREFIXES: &[&str] = &[
+        "LICENSE",
+        "NOTICE",
+        "THIRD_PARTY",
+        "CHANGELOG",
+        ".gitignore",
+        ".gitattributes",
+        ".editorconfig",
+    ];
+    const ASSET_EXTS: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "svg", "ico", "webp", "pdf", "woff", "woff2", "ttf", "zip",
+        "gz",
+    ];
+    const MANIFESTS: &[&str] = &[
+        "Cargo.toml",
+        "package.json",
+        "go.mod",
+        "pyproject.toml",
+        "setup.py",
+        "build.gradle",
+        "pom.xml",
+    ];
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    if rel.contains('/') && MANIFESTS.contains(&name) {
+        return true;
+    }
+    if LOCKFILES.contains(&name) || NAME_PREFIXES.iter().any(|p| name.starts_with(p)) {
+        return true;
+    }
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ASSET_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+struct OtherGroup {
+    dir: String,
+    files: Vec<String>,
+    rendered: String,
+    collapsible: bool,
+}
+
+impl OtherGroup {
+    fn collapsed_token(&self) -> String {
+        format!("{}/ ({} files)", self.dir, self.files.len())
+    }
+
+    fn is_test_dir(&self) -> bool {
+        self.dir
+            .split('/')
+            .any(|seg| matches!(seg, "tests" | "test" | "__tests__" | "spec"))
+    }
+}
+
+fn brace_or_count_token(dir: &str, list: &[&str], outlined: bool) -> (String, bool) {
+    if list.len() == 1 {
+        return (list[0].to_string(), false);
+    }
+    if !is_aux_or_archive_rel(dir) && list.len() <= 6 {
+        let names: Vec<&str> = list
+            .iter()
+            .map(|p| {
+                p.strip_prefix(dir)
+                    .and_then(|r| r.strip_prefix('/'))
+                    .unwrap_or(p)
+            })
+            .collect();
+        return (format!("{dir}/{{{}}}", names.join(",")), true);
+    }
+    if is_aux_or_archive_rel(dir) && list.len() < 4 {
+        return (list.join(", "), false);
+    }
+    if outlined {
+        (format!("{dir}/ (+{} more)", list.len()), false)
+    } else {
+        (format!("{dir}/ ({} files)", list.len()), false)
+    }
+}
+
+fn format_l0_other_line(
+    tail_files: &[String],
+    outlined_dirs: &HashSet<String>,
+    budget: usize,
+) -> Option<String> {
     if tail_files.is_empty() {
         return None;
     }
+    const PREFIX: &str = "  other: ";
     let mut landmark_dirs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut rest_dirs: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    let mut noise = 0usize;
 
     for rel in tail_files {
-        if is_l0_landmark(rel) {
+        if is_meta_or_asset_rel(rel) {
+            noise += 1;
+        } else if is_l0_landmark(rel) {
             let par = rel.rsplit_once('/').map_or("", |(d, _)| d);
             landmark_dirs.entry(par).or_default().push(rel.as_str());
         } else {
@@ -165,39 +294,97 @@ fn format_l0_other_line(tail_files: &[String], outlined_dirs: &HashSet<String>) 
         }
     }
 
-    let mut tokens: Vec<String> = Vec::new();
-    for (dir, mut list) in landmark_dirs {
-        list.sort_unstable();
-        if dir.is_empty() || list.len() <= 6 {
-            for p in list {
-                tokens.push(p.to_string());
-            }
-        } else {
-            for p in list.iter().take(3) {
-                tokens.push((*p).to_string());
-            }
-            tokens.push(format!("{dir}/ (+{} more)", list.len() - 3));
-        }
+    let mut root_files: Vec<&str> = Vec::new();
+    if let Some(list) = rest_dirs.remove("") {
+        root_files.extend(list);
+    }
+    if let Some(list) = landmark_dirs.remove("") {
+        root_files.extend(list);
     }
 
+    let mut groups: Vec<OtherGroup> = Vec::new();
     for (dir, mut list) in rest_dirs {
         list.sort_unstable();
-        if dir.is_empty() || list.len() < 4 {
-            for p in list {
-                tokens.push(p.to_string());
-            }
-        } else if outlined_dirs.contains(&dir) {
-            tokens.push(format!("{dir}/ (+{} more)", list.len()));
+        let (rendered, collapsible) =
+            brace_or_count_token(&dir, &list, outlined_dirs.contains(&dir));
+        groups.push(OtherGroup {
+            files: list.iter().map(|p| p.to_string()).collect(),
+            dir,
+            rendered,
+            collapsible: collapsible || list.len() > 1,
+        });
+    }
+    for (dir, mut list) in landmark_dirs {
+        list.sort_unstable();
+        let rendered = if list.len() <= 6 {
+            list.join(", ")
         } else {
-            tokens.push(format!("{dir}/ ({} files)", list.len()));
-        }
+            let mut parts: Vec<String> = list.iter().take(3).map(|p| p.to_string()).collect();
+            parts.push(format!("{dir}/ (+{} more)", list.len() - 3));
+            parts.join(", ")
+        };
+        groups.push(OtherGroup {
+            collapsible: list.len() > 1,
+            files: list.iter().map(|p| p.to_string()).collect(),
+            dir: dir.to_string(),
+            rendered,
+        });
     }
 
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(format!("  other: {}", tokens.join(", ")))
+    root_files.sort_unstable();
+    let mut tail_tokens: Vec<String> = root_files.into_iter().map(str::to_string).collect();
+    if noise > 0 {
+        tail_tokens.push(format!("+{noise} meta/asset files"));
     }
+
+    let assemble =
+        |groups: &[OtherGroup], tail: &[String], extra: Option<String>| -> Option<String> {
+            let mut tokens: Vec<&str> = groups.iter().map(|g| g.rendered.as_str()).collect();
+            tokens.extend(tail.iter().map(String::as_str));
+            if let Some(e) = &extra {
+                tokens.push(e.as_str());
+            }
+            (!tokens.is_empty()).then(|| format!("{PREFIX}{}", tokens.join(", ")))
+        };
+
+    let fits = |line: &Option<String>| line.as_ref().is_none_or(|l| l.len() <= budget);
+    let mut line = assemble(&groups, &tail_tokens, None);
+    while !fits(&line) {
+        let candidate = groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.collapsible && g.collapsed_token().len() < g.rendered.len())
+            .max_by_key(|(_, g)| (g.is_test_dir(), g.rendered.len()))
+            .map(|(i, _)| i);
+        let Some(i) = candidate else {
+            break;
+        };
+        groups[i].rendered = groups[i].collapsed_token();
+        groups[i].collapsible = false;
+        line = assemble(&groups, &tail_tokens, None);
+    }
+    if !fits(&line) {
+        let mut tokens: Vec<String> = groups
+            .iter()
+            .map(|g| g.rendered.clone())
+            .chain(tail_tokens.iter().cloned())
+            .collect();
+        let total = tokens.len();
+        loop {
+            let dropped = total - tokens.len();
+            let suffix = format!("+{dropped} more dirs");
+            let mut parts: Vec<&str> = tokens.iter().map(String::as_str).collect();
+            parts.push(&suffix);
+            let candidate = format!("{PREFIX}{}", parts.join(", "));
+            if candidate.len() <= budget {
+                return Some(candidate);
+            }
+            if tokens.pop().is_none() {
+                return None;
+            }
+        }
+    }
+    line
 }
 
 fn is_test_or_meta_rel(rel: &str) -> bool {
@@ -364,8 +551,7 @@ pub fn build_l0_map(root: &Path, max_bytes: usize, budget_ms: u64) -> L0RepoMap 
     let total_files = files.len();
 
     let mut header = format!(
-        "[olem L0 map] root={} toolchain={} files={}{}\n",
-        canon_root.display(),
+        "[olem L0 map] toolchain={} files={}{}\n",
         toolchain,
         total_files,
         if timed_out { " (200ms-partial)" } else { "" }
@@ -468,12 +654,13 @@ pub fn build_l0_map(root: &Path, max_bytes: usize, budget_ms: u64) -> L0RepoMap 
     let mut body_lines: Vec<String> = Vec::new();
     let mut outlined = 0usize;
     let mut est_bytes = header.len();
+    let other_reserve = (max_bytes / 5).min(300);
     let mut outlined_dirs: HashSet<String> = HashSet::new();
     let mut nested_leaf_counts: HashMap<String, usize> = HashMap::new();
 
     for cand in source_candidates {
         if outlined >= MAX_L0_RANKED_OUTLINES
-            || est_bytes >= max_bytes
+            || est_bytes + other_reserve >= max_bytes
             || Instant::now() >= deadline
         {
             if Instant::now() >= deadline {
@@ -503,11 +690,30 @@ pub fn build_l0_map(root: &Path, max_bytes: usize, budget_ms: u64) -> L0RepoMap 
 
         if let Some(text) = text_opt {
             let outline = extract_outline(&cand.rel, cand.grammar, &text);
-            let syms: Vec<String> = outline
+            let eligible: Vec<&olem_proto::SymbolEntry> = outline
                 .symbols
                 .iter()
-                .filter(|s| s.kind != "impl")
+                .filter(|s| {
+                    s.kind != "impl"
+                        && !is_generic_symbol_name(&s.name)
+                        && !matches!(s.kind.as_str(), "imports" | "import")
+                        && !(s.kind == "mod" && s.start_line == s.end_line)
+                })
+                .collect();
+            let is_public = |s: &&olem_proto::SymbolEntry| {
+                let sig = s.signature.trim_start();
+                sig.starts_with("pub") || sig.starts_with("export")
+            };
+            let mut chosen: Vec<&olem_proto::SymbolEntry> = eligible
+                .iter()
+                .filter(|s| is_public(s))
+                .chain(eligible.iter().filter(|s| !is_public(s)))
                 .take(outline_symbol_cap)
+                .copied()
+                .collect();
+            chosen.sort_by_key(|s| s.start_line);
+            let syms: Vec<String> = chosen
+                .iter()
                 .map(|s| format!("{}({} L{}-{})", s.name, s.kind, s.start_line, s.end_line))
                 .collect();
             let line = if syms.is_empty() {
@@ -526,22 +732,17 @@ pub fn build_l0_map(root: &Path, max_bytes: usize, budget_ms: u64) -> L0RepoMap 
         }
     }
 
-    if let Some(other_line) = format_l0_other_line(&compact_tail_files, &outlined_dirs) {
+    let other_budget = max_bytes
+        .saturating_sub(header.len() + body_lines.iter().map(|l| l.len() + 1).sum::<usize>());
+    if let Some(other_line) =
+        format_l0_other_line(&compact_tail_files, &outlined_dirs, other_budget)
+    {
         body_lines.push(other_line);
     }
 
     let mut truncated = timed_out;
     for line in body_lines {
         if header.len() + line.len() + 1 > max_bytes {
-            if line.starts_with("  other: ") && max_bytes > header.len() + 20 {
-                let avail = max_bytes - header.len() - 5;
-                let mut cut = avail.min(line.len());
-                while cut > 0 && !line.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                header.push_str(&line[..cut]);
-                header.push_str("...\n");
-            }
             truncated = true;
             break;
         }
@@ -604,10 +805,8 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
     scored_files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut header = format!(
-        "[olem L0 map] root={} toolchain={} files={}\n",
-        canon_root.display(),
-        toolchain,
-        total_files
+        "[olem L0 map] toolchain={} files={}\n",
+        toolchain, total_files
     );
 
     let has_primary_sources = scored_files.iter().any(|(_, rel, path)| {
@@ -623,6 +822,7 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
     let sym_cap = if total_files <= 20 { 6 } else { 3 };
     let mut scanned = 0usize;
     let mut est_bytes = header.len();
+    let other_reserve = (max_bytes / 5).min(300);
     // Always grant at least 2 ms for lightweight symbol-header scanning on top-ranked source files.
     let scan_deadline = walk_deadline.max(Instant::now() + Duration::from_millis(2));
 
@@ -632,7 +832,7 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
             && grammar != GrammarId::PlainText
             && !(has_primary_sources && is_aux_or_archive_rel(&rel))
             && scanned < MAX_L0_FAST_OUTLINES
-            && est_bytes < max_bytes
+            && est_bytes + other_reserve < max_bytes
             && (scanned < 8 || Instant::now() < scan_deadline)
         {
             if should_cap_nested_leaf(&rel, &mut nested_leaf_counts) {
@@ -660,22 +860,15 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
         tail_files.push(rel);
     }
 
-    if let Some(other_line) = format_l0_other_line(&tail_files, &outlined_dirs) {
+    let other_budget = max_bytes
+        .saturating_sub(header.len() + body_lines.iter().map(|l| l.len() + 1).sum::<usize>());
+    if let Some(other_line) = format_l0_other_line(&tail_files, &outlined_dirs, other_budget) {
         body_lines.push(other_line);
     }
 
     let mut truncated = timed_out;
     for line in body_lines {
         if header.len() + line.len() + 1 > max_bytes {
-            if line.starts_with("  other: ") && max_bytes > header.len() + 20 {
-                let avail = max_bytes - header.len() - 5;
-                let mut cut = avail.min(line.len());
-                while cut > 0 && !line.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                header.push_str(&line[..cut]);
-                header.push_str("...\n");
-            }
             truncated = true;
             break;
         }
@@ -738,44 +931,64 @@ fn collect_files_fast(
 }
 
 fn scan_top_symbols_fast(content: &str, max_syms: usize) -> (usize, Vec<String>) {
+    const PREFIXES: &[(&str, &str)] = &[
+        ("pub async fn ", "fn"),
+        ("pub fn ", "fn"),
+        ("fn ", "fn"),
+        ("pub struct ", "struct"),
+        ("pub enum ", "enum"),
+        ("pub trait ", "trait"),
+        ("pub const ", "const"),
+        ("pub type ", "type"),
+        ("export async function ", "fn"),
+        ("export function ", "fn"),
+        ("export class ", "class"),
+        ("export interface ", "interface"),
+        ("def ", "def"),
+        ("class ", "class"),
+        ("func ", "func"),
+    ];
     let mut line_count = 0usize;
-    let mut syms = Vec::new();
+    let mut candidates: Vec<(u8, usize, String)> = Vec::new();
     for (idx, raw_line) in content.lines().enumerate() {
         line_count = idx + 1;
-        if syms.len() >= max_syms {
-            continue;
-        }
         let t = raw_line.trim_start();
-        for (prefix, kind) in [
-            ("pub async fn ", "fn"),
-            ("pub fn ", "fn"),
-            ("fn ", "fn"),
-            ("pub struct ", "struct"),
-            ("pub enum ", "enum"),
-            ("pub trait ", "trait"),
-            ("pub const ", "const"),
-            ("pub type ", "type"),
-            ("export async function ", "fn"),
-            ("export function ", "fn"),
-            ("export class ", "class"),
-            ("export interface ", "interface"),
-            ("def ", "def"),
-            ("class ", "class"),
-            ("func ", "func"),
-        ] {
-            if let Some(rest) = t.strip_prefix(prefix) {
-                let name: String = rest
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                if !name.is_empty() {
-                    syms.push(format!("{name}({kind} L{})", idx + 1));
+        let at_column_zero = t.len() == raw_line.len();
+        for (prefix, kind) in PREFIXES {
+            let Some(rest) = t.strip_prefix(prefix) else {
+                continue;
+            };
+            let tier = if at_column_zero {
+                if prefix.starts_with("pub ")
+                    || prefix.starts_with("export ")
+                    || matches!(*prefix, "def " | "class " | "func ")
+                {
+                    0
+                } else {
+                    1
                 }
+            } else if matches!(*prefix, "pub fn " | "pub async fn ") {
+                2
+            } else {
                 break;
+            };
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() && !is_generic_symbol_name(&name) {
+                candidates.push((tier, idx, format!("{name}({kind} L{})", idx + 1)));
             }
+            break;
         }
     }
-    (line_count, syms)
+    candidates.sort_by_key(|(tier, idx, _)| (*tier, *idx));
+    candidates.truncate(max_syms);
+    candidates.sort_by_key(|(_, idx, _)| *idx);
+    (
+        line_count,
+        candidates.into_iter().map(|(_, _, s)| s).collect(),
+    )
 }
 
 fn detect_toolchain(root: &Path) -> String {
@@ -1008,6 +1221,36 @@ mod tests {
         assert!(map.rendered.contains("Money(struct L1-1)"));
         assert!(map.rendered.contains("tests/flow.rs"));
         assert!(!map.rendered.contains(".env"));
+    }
+
+    #[test]
+    fn l0_header_omits_absolute_root_and_is_path_independent() {
+        let files = [
+            ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+            ("src/money.rs", "pub struct Money { pub cents: i64 }\n"),
+        ];
+        let mut fast_rendered = Vec::new();
+        for _ in 0..2 {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            fs::create_dir_all(root.join("src")).unwrap();
+            for (rel, body) in files {
+                fs::write(root.join(rel), body).unwrap();
+            }
+            let full = build_l0_map(root, DEFAULT_L0_MAX_BYTES, DEFAULT_L0_BUDGET_MS);
+            let fast = build_l0_map_fast(root, DEFAULT_L0_MAX_BYTES, DEFAULT_L0_BUDGET_MS);
+            let root_str = root.to_string_lossy().to_string();
+            for map in [&full, &fast] {
+                assert!(
+                    map.rendered.starts_with("[olem L0 map] toolchain="),
+                    "{}",
+                    map.rendered
+                );
+                assert!(!map.rendered.contains(&root_str));
+            }
+            fast_rendered.push(fast.rendered);
+        }
+        assert_eq!(fast_rendered[0], fast_rendered[1]);
     }
 
     #[test]
@@ -1248,5 +1491,208 @@ mod tests {
                 map.rendered
             );
         }
+    }
+
+    #[test]
+    fn l0_map_groups_small_sibling_sets_with_visible_brace_filenames() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("crates/sandbox/src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/sandbox\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/sandbox/src/lib.rs"),
+            "pub mod allocator;\npub mod worker;\n",
+        )
+        .unwrap();
+        for name in ["allocator.rs", "supervisor.rs", "transpile.rs", "worker.rs"] {
+            fs::write(
+                root.join("crates/sandbox/src").join(name),
+                "pub const LIMIT: usize = 64;\n",
+            )
+            .unwrap();
+        }
+        // Add 29 top-ranked crate entry files so `sandbox/src/lib.rs` is #30 and its 4 siblings land in `other:`
+        for i in 0..29 {
+            let cdir = root.join(format!("crates/c{i:02}/src"));
+            fs::create_dir_all(&cdir).unwrap();
+            fs::write(cdir.join("lib.rs"), format!("pub fn api_{i}() {{}}\n")).unwrap();
+        }
+        let fast = build_l0_map_fast(root, 4096, 40);
+        assert!(
+            fast.rendered
+                .contains("crates/sandbox/src/{allocator.rs,supervisor.rs,transpile.rs,worker.rs}"),
+            "expected brace-grouped sibling visibility in other:, got:\n{}",
+            fast.rendered
+        );
+    }
+
+    #[test]
+    fn l0_other_line_prefers_source_groups_and_summarises_meta_files_without_generic_symbols() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for f in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "README.md",
+            "THIRD_PARTY_NOTICES.md",
+            ".gitignore",
+        ] {
+            fs::write(root.join(f), "x\n").unwrap();
+        }
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("assets/olem-hero.jpg"), "jpg").unwrap();
+        for i in 0..9 {
+            let cdir = root.join(format!("crates/c{i:02}/src"));
+            fs::create_dir_all(&cdir).unwrap();
+            fs::write(
+                cdir.join("lib.rs"),
+                format!(
+                    "pub struct S{i};\nimpl From<u8> for S{i} {{\n    fn from(v: u8) -> Self {{ S{i} }}\n}}\npub fn api_{i}() {{}}\n"
+                ),
+            )
+            .unwrap();
+        }
+        for i in 0..32 {
+            let cdir = root.join(format!("crates/filler{i:02}/src"));
+            fs::create_dir_all(&cdir).unwrap();
+            fs::write(cdir.join("lib.rs"), format!("pub fn filler_{i}() {{}}\n")).unwrap();
+        }
+        for name in ["alpha.rs", "beta.rs", "gamma.rs", "delta.rs"] {
+            fs::write(
+                root.join("crates/c00/src").join(name),
+                "pub const LIMIT: usize = 64;\n",
+            )
+            .unwrap();
+        }
+        let map = build_l0_map(root, 4096, 2000);
+        let other = map
+            .rendered
+            .lines()
+            .find(|l| l.starts_with("  other: "))
+            .unwrap_or_else(|| panic!("no other line:\n{}", map.rendered));
+        assert!(
+            !other.contains("Cargo.lock") && !other.contains(".jpg"),
+            "{other}"
+        );
+        assert!(other.contains("meta/asset files"), "{other}");
+        assert!(
+            other.contains("crates/c00/src/{alpha.rs,beta.rs,delta.rs,gamma.rs}"),
+            "{other}"
+        );
+        assert!(
+            other.find("crates/").unwrap() < other.find("Cargo.toml").unwrap_or(usize::MAX),
+            "source groups must precede root files: {other}"
+        );
+        assert!(!map.rendered.contains("from(fn"), "{}", map.rendered);
+
+        let fast = build_l0_map_fast(root, 4096, 40);
+        assert!(!fast.rendered.contains("from(fn"), "{}", fast.rendered);
+    }
+
+    #[test]
+    fn l0_other_line_collapses_instead_of_cutting_for_benchmark_shaped_workspace() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(root.join("Cargo.lock"), "x\n").unwrap();
+        fs::write(root.join("README.md"), "x\n").unwrap();
+        let crates = [
+            "olem-cli",
+            "olem-edit",
+            "olem-firewall",
+            "olem-graph",
+            "olem-host",
+            "olem-proto",
+            "olem-sandbox",
+            "olem-store",
+            "olem-verify",
+        ];
+        for c in crates {
+            let base = root.join("crates").join(c);
+            fs::create_dir_all(base.join("src")).unwrap();
+            fs::create_dir_all(base.join("tests")).unwrap();
+            fs::write(base.join("Cargo.toml"), "[package]\n").unwrap();
+            fs::write(base.join("src/lib.rs"), "pub fn entry() {}\n").unwrap();
+            let extra: &[&str] = if c == "olem-sandbox" {
+                &["allocator", "supervisor", "transpile", "worker"]
+            } else {
+                &[
+                    "alpha_module",
+                    "beta_module",
+                    "gamma_module",
+                    "delta_module",
+                    "epsilon_module",
+                    "zeta_module",
+                ]
+            };
+            for name in extra {
+                fs::write(
+                    base.join("src").join(format!("{name}.rs")),
+                    "pub const LIMIT: u8 = 1;\n",
+                )
+                .unwrap();
+            }
+            for t in ["it_one", "it_two", "it_three"] {
+                fs::write(
+                    base.join("tests").join(format!("{t}.rs")),
+                    "#[test]\nfn t() {}\n",
+                )
+                .unwrap();
+            }
+        }
+        let map = build_l0_map(root, 1500, 2000);
+        assert!(map.rendered.len() <= 1500, "{}", map.rendered.len());
+        let other = map
+            .rendered
+            .lines()
+            .find(|l| l.starts_with("  other: "))
+            .unwrap_or_else(|| panic!("no other line:\n{}", map.rendered));
+        assert!(
+            !other.contains("Cargo.toml") || !other.contains("crates/olem-cli/Cargo.toml"),
+            "{other}"
+        );
+        assert!(!other.contains("..."), "{other}");
+        for c in crates {
+            assert!(
+                map.rendered.contains(&format!("crates/{c}/")),
+                "crate {c} missing from map:\n{}",
+                map.rendered
+            );
+        }
+        assert!(
+            other.contains(
+                "crates/olem-sandbox/src/{allocator.rs,supervisor.rs,transpile.rs,worker.rs}"
+            ) || other.contains("crates/olem-sandbox/src/ (4 files)")
+                || map.rendered.contains("crates/olem-sandbox/src/lib.rs"),
+            "{}",
+            map.rendered
+        );
+    }
+
+    #[test]
+    fn l0_other_line_tiny_budget_drops_whole_tokens_and_reports_more_dirs() {
+        let files: Vec<String> = (0..12)
+            .flat_map(|d| (0..3).map(move |f| format!("crates/pkg{d:02}/src/module_{f}.rs")))
+            .collect();
+        let line = format_l0_other_line(&files, &HashSet::new(), 120).unwrap();
+        assert!(line.len() <= 120, "{line}");
+        assert!(line.contains("more dirs"), "{line}");
+        let body = line.strip_prefix("  other: ").unwrap();
+        for tok in body.split(", ") {
+            assert!(
+                tok.starts_with("crates/") && (tok.ends_with('}') || tok.ends_with(" files)"))
+                    || tok.ends_with("more dirs"),
+                "partial token {tok:?} in {line}"
+            );
+        }
+        let roomy = format_l0_other_line(&files, &HashSet::new(), 10_000).unwrap();
+        assert!(
+            roomy.contains("crates/pkg00/src/{module_0.rs,module_1.rs,module_2.rs}"),
+            "{roomy}"
+        );
     }
 }

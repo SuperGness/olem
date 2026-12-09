@@ -1578,6 +1578,7 @@ fn read_or_build_l0_with_deferred_prewarm(
     if let Some(ref cpath) = cache_path
         && let Ok(cached) = std::fs::read_to_string(cpath)
         && !cached.trim().is_empty()
+        && !cached.starts_with("[olem L0 map] root=")
     {
         let current_stamp = compute_worktree_l0_stamp(&canon, &repo.git_dir);
         let stamp_valid = match (&current_stamp, &stamp_path) {
@@ -1822,6 +1823,33 @@ mod tests {
             "SessionStart must detect external editor save and refresh L0 symbols; got:\n{refreshed_main}"
         );
         assert!(!refreshed_main.contains("original_symbol_alpha"));
+    }
+
+    #[test]
+    fn session_start_ignores_legacy_root_header_l0_cache() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        std::fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn legacy_probe() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let repo = discover_repo_fast(&ws);
+        let cache = repo.l0_cache_path();
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, "[olem L0 map] root=/x toolchain=cargo files=1\n").unwrap();
+        let (rendered, _, _) = read_or_build_l0_with_deferred_prewarm(&ws);
+        assert!(!rendered.contains("root="), "{rendered}");
+        assert!(
+            rendered.starts_with("[olem L0 map] toolchain="),
+            "{rendered}"
+        );
     }
 
     #[test]

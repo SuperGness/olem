@@ -70,6 +70,8 @@ Olem 是一个用 Rust 2024 编写的本地代码智能引擎，编译为**单�
 
 ### `olem_explore` · 批量探索
 
+- L0 项目地图优先列出业务符号（跳过 `from` / `fmt` 等通用方法），`other:` 先列源码目录，根目录文件置后，锁文件与图片等归并为 `+N meta/asset files`。
+
 - 单次最多 **20 条查询**（词法、正则、`ast-grep` 模式、Git 只读状态、`spill_id` 取回）与 **40 个文件大纲**。
 - 内置 10 种语言：Rust、TypeScript、TSX、JavaScript、Python、Go、Java、C、C++、Bash。
 - 支持 `path#Symbol` 符号切片与 `path:start-end` 行范围读取；未变化的文件命中会话缓存（`[Cache Hit]`），`?fresh` 可强制刷新。
