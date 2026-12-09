@@ -1999,6 +1999,36 @@ pub fn render_impact_u_shaped_capped(resp: &ImpactResponse, cap: usize) -> Strin
     out
 }
 
+#[derive(Default)]
+struct RouterState {
+    runtimes: std::collections::HashMap<PathBuf, Arc<WorkspaceRuntime>>,
+    workspace_locks: std::collections::HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    pending_inits: usize,
+}
+
+struct PendingInitGuard {
+    state: Arc<parking_lot::Mutex<RouterState>>,
+    armed: bool,
+}
+
+impl PendingInitGuard {
+    fn disarm_locked(&mut self, state: &mut RouterState) {
+        if self.armed {
+            self.armed = false;
+            state.pending_inits = state.pending_inits.saturating_sub(1);
+        }
+    }
+}
+
+impl Drop for PendingInitGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.state.lock();
+            state.pending_inits = state.pending_inits.saturating_sub(1);
+        }
+    }
+}
+
 /// Multi-repository router for globally installed MCP servers (`olem mcp --global`).
 /// Lazily discovers and connects to each target repository's UDS/Named-Pipe daemon on demand,
 /// allowing a single global plugin installation to serve Desktop Hub and multi-workspace sessions.
@@ -2010,7 +2040,199 @@ pub struct DynamicDaemonRouter {
     client_pid: Option<u32>,
     parent_pid: Option<u32>,
     host_session_id: Option<String>,
-    clients: Arc<parking_lot::Mutex<std::collections::HashMap<PathBuf, DaemonSessionClient>>>,
+    state: Arc<parking_lot::Mutex<RouterState>>,
+    canonical_roots:
+        Arc<parking_lot::Mutex<std::collections::HashMap<PathBuf, (PathBuf, std::time::Instant)>>>,
+    requests: Arc<parking_lot::Mutex<RouterRequests>>,
+    drained: Arc<tokio::sync::Notify>,
+    shutdown_lock: Arc<tokio::sync::Mutex<()>>,
+    in_flight: Arc<AtomicUsize>,
+    capacity: usize,
+    idle_timeout: Duration,
+    identity_check_ttl: Duration,
+}
+
+const MAX_WORKSPACE_RUNTIMES: usize = 8;
+const WORKSPACE_RUNTIME_IDLE: Duration = Duration::from_secs(300);
+const WORKSPACE_CHECK_CACHE_TTL: Duration = Duration::from_secs(2);
+const MAX_CANONICAL_ROOT_CACHE_ENTRIES: usize = 64;
+
+#[derive(Default)]
+struct RouterRequests {
+    closed: bool,
+    active: usize,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+struct RouterRequestGuard {
+    requests: Arc<parking_lot::Mutex<RouterRequests>>,
+    drained: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for RouterRequestGuard {
+    fn drop(&mut self) {
+        self.requests.lock().active -= 1;
+        self.drained.notify_waiters();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoutePathStamp {
+    canonical: PathBuf,
+    created: Option<SystemTime>,
+    file_signature: Option<BinarySignature>,
+    #[cfg(unix)]
+    device_inode: (u64, u64),
+}
+
+fn route_path_stamp(path: &Path) -> Option<RoutePathStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(RoutePathStamp {
+        canonical: std::fs::canonicalize(path).ok()?,
+        created: meta.created().ok(),
+        file_signature: meta.is_file().then(|| BinarySignature {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        }),
+        #[cfg(unix)]
+        device_inode: {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        },
+    })
+}
+
+struct WorkspaceIdentity(Vec<(PathBuf, Option<RoutePathStamp>)>);
+
+impl WorkspaceIdentity {
+    fn capture(repo: &olem_proto::RepoIdentity) -> Self {
+        let mut paths = vec![
+            repo.worktree_root.clone(),
+            repo.git_dir.clone(),
+            repo.common_dir.clone(),
+            repo.git_dir.join("commondir"),
+        ];
+        paths.extend(repo.worktree_root.ancestors().map(|p| p.join(".git")));
+        Self(
+            paths
+                .into_iter()
+                .map(|p| {
+                    let stamp = route_path_stamp(&p);
+                    (p, stamp)
+                })
+                .collect(),
+        )
+    }
+
+    fn is_current(&self) -> bool {
+        self.0
+            .iter()
+            .all(|(p, stamp)| route_path_stamp(p) == *stamp)
+    }
+}
+
+enum WorkspaceBackend {
+    Direct(OlemEngine),
+    Managed(DaemonSessionClient),
+}
+
+struct WorkspaceRuntime {
+    identity: WorkspaceIdentity,
+    backend: WorkspaceBackend,
+    last_used: parking_lot::Mutex<std::time::Instant>,
+    identity_verified_at: parking_lot::Mutex<std::time::Instant>,
+    active_leases: AtomicUsize,
+}
+
+impl WorkspaceRuntime {
+    fn acquire_lease(self: &Arc<Self>) -> WorkspaceLease {
+        self.active_leases.fetch_add(1, Ordering::AcqRel);
+        WorkspaceLease(Arc::clone(self))
+    }
+
+    fn is_identity_fresh(&self, ttl: Duration) -> bool {
+        !ttl.is_zero() && self.identity_verified_at.lock().elapsed() < ttl
+    }
+
+    fn refresh_identity_if_current(&self, ttl: Duration) -> bool {
+        if self.is_identity_fresh(ttl) {
+            return true;
+        }
+        if self.identity.is_current() {
+            *self.identity_verified_at.lock() = std::time::Instant::now();
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn close(&self) {
+        match &self.backend {
+            WorkspaceBackend::Direct(engine) => engine.shutdown().await,
+            WorkspaceBackend::Managed(client) => {
+                client.clear_pooled_stream();
+                let live_ep = olem_proto::discover_repo(&client.root).socket_path();
+                let detach_req = DaemonRequest::DetachSession {
+                    session_id: client.session_id.clone(),
+                };
+                let sent = DaemonClient::send(&live_ep, &detach_req).await.is_ok();
+                if !sent && live_ep != client.socket_path {
+                    let _ = DaemonClient::send(&client.socket_path, &detach_req).await;
+                }
+            }
+        }
+    }
+
+    async fn send(&self, request: &DaemonRequest) -> Result<DaemonResponse> {
+        let WorkspaceBackend::Managed(client) = &self.backend else {
+            anyhow::bail!("workspace is running in direct mode");
+        };
+        client.send(request).await
+    }
+}
+
+struct WorkspaceLease(Arc<WorkspaceRuntime>);
+
+impl Drop for WorkspaceLease {
+    fn drop(&mut self) {
+        *self.0.last_used.lock() = std::time::Instant::now();
+        self.0.active_leases.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone)]
+pub struct DynamicDaemonClient {
+    router: DynamicDaemonRouter,
+    root: PathBuf,
+}
+
+impl DynamicDaemonClient {
+    pub async fn send(&self, request: &DaemonRequest) -> Result<DaemonResponse> {
+        let mut request = request.clone();
+        self.router
+            .execute(self.root.clone(), move |runtime| async move {
+                if let (
+                    WorkspaceBackend::Managed(client),
+                    DaemonRequest::ExploreSession { session_id, .. },
+                ) = (&runtime.backend, &mut request)
+                {
+                    session_id.clone_from(&client.session_id);
+                }
+                runtime.send(&request).await
+            })
+            .await
+    }
+
+    pub async fn apply_two_phase(&self, request: ApplyRequest) -> Result<ApplyResponse> {
+        self.router
+            .execute(self.root.clone(), move |runtime| async move {
+                let WorkspaceBackend::Managed(client) = &runtime.backend else {
+                    anyhow::bail!("workspace is running in direct mode");
+                };
+                client.apply_two_phase(request).await
+            })
+            .await
+    }
 }
 
 impl DynamicDaemonRouter {
@@ -2029,8 +2251,32 @@ impl DynamicDaemonRouter {
             client_pid,
             parent_pid,
             host_session_id,
-            clients: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            state: Arc::new(parking_lot::Mutex::new(RouterState::default())),
+            canonical_roots: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            requests: Arc::new(parking_lot::Mutex::new(RouterRequests::default())),
+            drained: Arc::new(tokio::sync::Notify::new()),
+            shutdown_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            capacity: MAX_WORKSPACE_RUNTIMES,
+            idle_timeout: WORKSPACE_RUNTIME_IDLE,
+            identity_check_ttl: WORKSPACE_CHECK_CACHE_TTL,
         }
+    }
+
+    fn with_in_flight(mut self, in_flight: Arc<AtomicUsize>) -> Self {
+        self.in_flight = in_flight;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_identity_check_ttl(mut self, ttl: Duration) -> Self {
+        self.identity_check_ttl = ttl;
+        self
+    }
+
+    #[cfg(test)]
+    fn in_flight_handle(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.in_flight)
     }
 
     pub fn resolve_worktree(
@@ -2044,7 +2290,7 @@ impl DynamicDaemonRouter {
             } else {
                 wt
             };
-            return olem_proto::discover_repo(base).worktree_root;
+            return olem_proto::discover_repo_fast(base).worktree_root;
         }
         if let Some(hp) = hint_path
             && hp.is_absolute()
@@ -2055,7 +2301,7 @@ impl DynamicDaemonRouter {
                 hp.parent().unwrap_or(hp)
             };
             if base.exists() {
-                return olem_proto::discover_repo(base).worktree_root;
+                return olem_proto::discover_repo_fast(base).worktree_root;
             }
         }
         for env_key in [
@@ -2066,56 +2312,315 @@ impl DynamicDaemonRouter {
             if let Ok(val) = std::env::var(env_key) {
                 let p = Path::new(val.trim());
                 if !val.trim().is_empty() && p.exists() {
-                    return olem_proto::discover_repo(p).worktree_root;
+                    return olem_proto::discover_repo_fast(p).worktree_root;
                 }
             }
         }
-        olem_proto::discover_repo(&self.default_root).worktree_root
+        olem_proto::discover_repo_fast(&self.default_root).worktree_root
     }
 
-    pub async fn client_for(&self, worktree_root: &Path) -> Result<DaemonSessionClient> {
-        let repo = olem_proto::discover_repo(worktree_root);
-        let wt = repo.worktree_root.clone();
-        if let Some(existing) = self.clients.lock().get(&wt).cloned() {
-            return Ok(existing);
+    pub async fn client_for(&self, worktree_root: &Path) -> Result<DynamicDaemonClient> {
+        if self.requests.lock().closed {
+            anyhow::bail!("workspace router is shutting down");
+        }
+        Ok(DynamicDaemonClient {
+            router: self.clone(),
+            root: worktree_root.to_path_buf(),
+        })
+    }
+
+    async fn execute<T, F, Fut>(&self, root: PathBuf, operation: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<WorkspaceRuntime>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut requests = self.requests.lock();
+            if requests.closed {
+                anyhow::bail!("workspace router is shutting down");
+            }
+            requests.tasks.retain(|task| !task.is_finished());
+            requests.active += 1;
+            let in_flight_guard = InFlightGuard::acquire(Arc::clone(&self.in_flight));
+            let guard = RouterRequestGuard {
+                requests: self.requests.clone(),
+                drained: self.drained.clone(),
+            };
+            let router = self.clone();
+            requests.tasks.push(tokio::spawn(async move {
+                let _in_flight = in_flight_guard;
+                let _guard = guard;
+                let result = match router.runtime_for(&root).await {
+                    Ok(lease) => operation(lease.0.clone()).await,
+                    Err(err) => Err(err),
+                };
+                let _ = tx.send(result);
+            }));
+        }
+        rx.await
+            .map_err(|_| anyhow::anyhow!("workspace request task failed"))?
+    }
+
+    fn canonicalize_cached(&self, root: &Path) -> Result<PathBuf> {
+        if !self.identity_check_ttl.is_zero() {
+            let cache = self.canonical_roots.lock();
+            if let Some((canon, checked_at)) = cache.get(root)
+                && checked_at.elapsed() < self.identity_check_ttl
+            {
+                return Ok(canon.clone());
+            }
+        }
+        let canon = std::fs::canonicalize(root)?;
+        if !self.identity_check_ttl.is_zero() {
+            let now = std::time::Instant::now();
+            let mut cache = self.canonical_roots.lock();
+            if cache.len() >= MAX_CANONICAL_ROOT_CACHE_ENTRIES {
+                let ttl = self.identity_check_ttl;
+                cache.retain(|_, (_, ts)| ts.elapsed() < ttl);
+                if cache.len() >= MAX_CANONICAL_ROOT_CACHE_ENTRIES {
+                    cache.clear();
+                }
+            }
+            cache.insert(root.to_path_buf(), (canon.clone(), now));
+        }
+        Ok(canon)
+    }
+
+    fn invalidate_canonical_root(&self, canon: &Path) {
+        self.canonical_roots
+            .lock()
+            .retain(|k, (v, _)| k != canon && v != canon);
+    }
+
+    fn workspace_lock_for(&self, root: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let mut state = self.state.lock();
+        if let Some(existing) = state.workspace_locks.get(root).and_then(|w| w.upgrade()) {
+            return existing;
+        }
+        if state.workspace_locks.len() > self.capacity.saturating_mul(4).max(16) {
+            state.workspace_locks.retain(|_, w| w.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        state
+            .workspace_locks
+            .insert(root.to_path_buf(), Arc::downgrade(&lock));
+        lock
+    }
+
+    fn pop_evictable_locked(
+        state: &mut RouterState,
+        idle_timeout: Duration,
+        capacity: usize,
+        reserve_slot: bool,
+    ) -> Vec<(PathBuf, Arc<WorkspaceRuntime>)> {
+        let mut evicted = Vec::new();
+        loop {
+            let candidate = state
+                .runtimes
+                .iter()
+                .filter(|(_, runtime)| runtime.active_leases.load(Ordering::Acquire) == 0)
+                .map(|(root, runtime)| (root.clone(), *runtime.last_used.lock()))
+                .min_by_key(|(_, used)| *used);
+            let Some((root, used)) = candidate else {
+                break;
+            };
+            let over_capacity =
+                reserve_slot && (state.runtimes.len() + state.pending_inits >= capacity);
+            if used.elapsed() < idle_timeout && !over_capacity {
+                break;
+            }
+            if let Some(runtime) = state.runtimes.remove(&root) {
+                evicted.push((root, runtime));
+            }
+        }
+        evicted
+    }
+
+    async fn reserve_init_slot(&self) -> Result<PendingInitGuard> {
+        let (evicted, guard) = {
+            let mut state = self.state.lock();
+            let evicted =
+                Self::pop_evictable_locked(&mut state, self.idle_timeout, self.capacity, true);
+            let guard = if state.runtimes.len() + state.pending_inits < self.capacity {
+                state.pending_inits += 1;
+                Some(PendingInitGuard {
+                    state: Arc::clone(&self.state),
+                    armed: true,
+                })
+            } else {
+                None
+            };
+            (evicted, guard)
+        };
+        for (root, runtime) in evicted {
+            self.invalidate_canonical_root(&root);
+            runtime.close().await;
+        }
+        if let Some(guard) = guard {
+            return Ok(guard);
+        }
+        anyhow::bail!("workspace runtime capacity reached; all workspaces have active requests")
+    }
+
+    async fn runtime_for(&self, root: &Path) -> Result<WorkspaceLease> {
+        let canon = self.canonicalize_cached(root)?;
+        {
+            let state = self.state.lock();
+            if let Some(runtime) = state.runtimes.get(&canon)
+                && runtime.is_identity_fresh(self.identity_check_ttl)
+            {
+                return Ok(runtime.acquire_lease());
+            }
         }
 
-        let sock = repo.socket_path();
-        if let Some(ref bin) = self.olem_bin {
-            DaemonClient::ensure_running(bin, &wt, &sock).await?;
-            let _ = DaemonClient::send(
-                &repo.socket_path(),
+        // Per-workspace async lock coalesces concurrent cold inits for the same workspace
+        // without ever blocking lookups or requests on already-warm workspaces.
+        let ws_lock = self.workspace_lock_for(&canon);
+        let _ws_guard = ws_lock.lock().await;
+
+        let existing = { self.state.lock().runtimes.get(&canon).cloned() };
+        if let Some(runtime) = existing {
+            if runtime.refresh_identity_if_current(self.identity_check_ttl) {
+                let state = self.state.lock();
+                if let Some(cur) = state.runtimes.get(&canon)
+                    && Arc::ptr_eq(cur, &runtime)
+                {
+                    return Ok(cur.acquire_lease());
+                }
+            } else {
+                let to_close = {
+                    let mut state = self.state.lock();
+                    match state.runtimes.get(&canon) {
+                        Some(cur) if Arc::ptr_eq(cur, &runtime) => {
+                            if cur.active_leases.load(Ordering::Acquire) > 0 {
+                                anyhow::bail!(
+                                    "workspace identity changed while requests are active; retry after they finish"
+                                );
+                            }
+                            state.runtimes.remove(&canon)
+                        }
+                        _ => None,
+                    }
+                };
+                self.invalidate_canonical_root(&canon);
+                if let Some(old) = to_close {
+                    old.close().await;
+                }
+            }
+        }
+
+        let mut pending_slot = self.reserve_init_slot().await?;
+
+        let root_for_discover = canon.clone();
+        let repo = tokio::task::spawn_blocking(move || olem_proto::discover_repo(&root_for_discover))
+            .await
+            .map_err(|err| anyhow::anyhow!("workspace discovery task failed: {err}"))?;
+        if repo.worktree_root != canon {
+            self.invalidate_canonical_root(&canon);
+            anyhow::bail!("workspace root changed; retry with the current repository root");
+        }
+        let backend = if let Some(bin) = &self.olem_bin {
+            DaemonClient::ensure_running(bin, &canon, &repo.socket_path()).await?;
+            let endpoint = repo.socket_path();
+            match DaemonClient::send(&endpoint, &DaemonRequest::Ping).await? {
+                DaemonResponse::Pong { repo_id, .. } if repo_id == repo.repo_id => {}
+                _ => anyhow::bail!("daemon endpoint does not match workspace repository identity"),
+            }
+            let session_id = format!("{}:{}", self.session_id, next_mcp_session_id());
+            match DaemonClient::send(
+                &endpoint,
                 &DaemonRequest::AttachSession {
-                    session_id: self.session_id.clone(),
-                    worktree_root: wt.clone(),
+                    session_id: session_id.clone(),
+                    worktree_root: canon.clone(),
                     client_pid: self.client_pid,
                     parent_pid: self.parent_pid,
                     host_session_id: self.host_session_id.clone(),
                 },
             )
-            .await;
-        }
-
-        let client = DaemonSessionClient::new(
-            wt.clone(),
-            repo.socket_path(),
-            self.olem_bin.clone(),
-            self.session_id.clone(),
-            self.client_pid,
-            self.parent_pid,
-            self.host_session_id.clone(),
-        );
-        let mut guard = self.clients.lock();
-        let entry = guard.entry(wt).or_insert_with(|| client.clone());
-        Ok(entry.clone())
+            .await
+            {
+                Ok(DaemonResponse::SessionAck { .. }) => {}
+                result => {
+                    let _ =
+                        DaemonClient::send(&endpoint, &DaemonRequest::DetachSession { session_id })
+                            .await;
+                    anyhow::bail!("failed to attach workspace session: {result:?}");
+                }
+            }
+            let client = DaemonSessionClient::new(
+                canon.clone(),
+                endpoint.clone(),
+                self.olem_bin.clone(),
+                session_id,
+                self.client_pid,
+                self.parent_pid,
+                self.host_session_id.clone(),
+            );
+            client.seed_verified_endpoint(repo.clone(), endpoint);
+            WorkspaceBackend::Managed(client)
+        } else {
+            let root_for_open = canon.clone();
+            let engine = tokio::task::spawn_blocking(move || OlemEngine::open(&root_for_open))
+                .await
+                .map_err(|err| anyhow::anyhow!("workspace open task failed: {err}"))??;
+            WorkspaceBackend::Direct(engine)
+        };
+        let now = std::time::Instant::now();
+        let runtime = Arc::new(WorkspaceRuntime {
+            identity: WorkspaceIdentity::capture(&repo),
+            backend,
+            last_used: parking_lot::Mutex::new(now),
+            identity_verified_at: parking_lot::Mutex::new(now),
+            active_leases: AtomicUsize::new(0),
+        });
+        let lease = {
+            let mut state = self.state.lock();
+            pending_slot.disarm_locked(&mut state);
+            let lease = runtime.acquire_lease();
+            state.runtimes.insert(canon, runtime);
+            lease
+        };
+        Ok(lease)
     }
 
-    pub fn attached_endpoints(&self) -> Vec<PathBuf> {
-        self.clients
-            .lock()
-            .keys()
-            .map(|wt| olem_proto::discover_repo(wt).socket_path())
-            .collect()
+    async fn reap_idle(&self) {
+        let evicted = {
+            let mut state = self.state.lock();
+            Self::pop_evictable_locked(&mut state, self.idle_timeout, self.capacity, false)
+        };
+        for (root, runtime) in evicted {
+            self.invalidate_canonical_root(&root);
+            runtime.close().await;
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        let _shutdown = self.shutdown_lock.lock().await;
+        self.requests.lock().closed = true;
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.requests.lock().active == 0 {
+                break;
+            }
+            notified.await;
+        }
+        let tasks = std::mem::take(&mut self.requests.lock().tasks);
+        for task in tasks {
+            let _ = task.await;
+        }
+        let drained: Vec<Arc<WorkspaceRuntime>> = {
+            let mut state = self.state.lock();
+            state.workspace_locks.clear();
+            state.runtimes.drain().map(|(_, rt)| rt).collect()
+        };
+        self.canonical_roots.lock().clear();
+        for runtime in drained {
+            runtime.close().await;
+        }
     }
 }
 
@@ -2343,6 +2848,12 @@ enum ExecutionBackend {
 }
 
 struct InFlightGuard(Arc<AtomicUsize>);
+impl InFlightGuard {
+    fn acquire(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
@@ -2465,6 +2976,7 @@ impl OlemMcpServer {
         host: HostKind,
     ) -> Self {
         let sidecar_active = olem_edit::sidecar::is_sidecar_active(&default_root);
+        let in_flight = Arc::new(AtomicUsize::new(0));
         let router = DynamicDaemonRouter::new(
             default_root,
             olem_bin,
@@ -2472,14 +2984,15 @@ impl OlemMcpServer {
             client_pid,
             parent_pid,
             host_session_id,
-        );
+        )
+        .with_in_flight(Arc::clone(&in_flight));
         Self {
             backend: ExecutionBackend::DynamicDaemon(router),
             session_id,
             mode,
             host,
             tools: tool_definitions_with_sidecar(mode, sidecar_active),
-            in_flight: Arc::new(AtomicUsize::new(0)),
+            in_flight,
         }
     }
 
@@ -2598,12 +3111,15 @@ impl OlemMcpServer {
             }
             ExecutionBackend::DynamicDaemon(router) => {
                 if router.olem_bin.is_none() {
-                    let engine = OlemEngine::open(&effective_root)?;
-                    let res = engine
-                        .explore_with_session(req, Some(&self.session_id))
+                    let session_id = self.session_id.clone();
+                    return router
+                        .execute(effective_root, move |runtime| async move {
+                            let WorkspaceBackend::Direct(engine) = &runtime.backend else {
+                                anyhow::bail!("expected direct workspace runtime");
+                            };
+                            engine.explore_with_session(req, Some(&session_id)).await
+                        })
                         .await;
-                    engine.shutdown().await;
-                    return res;
                 }
                 let client = router.client_for(&effective_root).await?;
                 match client
@@ -2632,10 +3148,14 @@ impl OlemMcpServer {
             ExecutionBackend::Daemon(client) => client.apply_two_phase(req).await,
             ExecutionBackend::DynamicDaemon(router) => {
                 if router.olem_bin.is_none() {
-                    let engine = OlemEngine::open(&effective_root)?;
-                    let res = engine.apply(req).await;
-                    engine.shutdown().await;
-                    return res;
+                    return router
+                        .execute(effective_root, move |runtime| async move {
+                            let WorkspaceBackend::Direct(engine) = &runtime.backend else {
+                                anyhow::bail!("expected direct workspace runtime");
+                            };
+                            engine.apply(req).await
+                        })
+                        .await;
                 }
                 let client = router.client_for(&effective_root).await?;
                 client.apply_two_phase(req).await
@@ -2668,10 +3188,14 @@ impl OlemMcpServer {
             }
             ExecutionBackend::DynamicDaemon(router) => {
                 if router.olem_bin.is_none() {
-                    let engine = OlemEngine::open(&effective_root)?;
-                    let res = engine.verify(req).await;
-                    engine.shutdown().await;
-                    return res;
+                    return router
+                        .execute(effective_root, move |runtime| async move {
+                            let WorkspaceBackend::Direct(engine) = &runtime.backend else {
+                                anyhow::bail!("expected direct workspace runtime");
+                            };
+                            engine.verify(req).await
+                        })
+                        .await;
                 }
                 let client = router.client_for(&effective_root).await?;
                 match client.send(&DaemonRequest::Verify(req)).await? {
@@ -2700,10 +3224,14 @@ impl OlemMcpServer {
             }
             ExecutionBackend::DynamicDaemon(router) => {
                 if router.olem_bin.is_none() {
-                    let engine = OlemEngine::open(&effective_root)?;
-                    let res = engine.impact(req).await;
-                    engine.shutdown().await;
-                    return res;
+                    return router
+                        .execute(effective_root, move |runtime| async move {
+                            let WorkspaceBackend::Direct(engine) = &runtime.backend else {
+                                anyhow::bail!("expected direct workspace runtime");
+                            };
+                            engine.impact(req).await
+                        })
+                        .await;
                 }
                 let client = router.client_for(&effective_root).await?;
                 match client.send(&DaemonRequest::Impact(req)).await? {
@@ -2735,10 +3263,14 @@ impl OlemMcpServer {
             }
             ExecutionBackend::DynamicDaemon(router) => {
                 if router.olem_bin.is_none() {
-                    let engine = OlemEngine::open(&effective_root)?;
-                    let res = engine.code_mode(req, None).await;
-                    engine.shutdown().await;
-                    return Ok(serde_json::to_value(res?)?);
+                    return router
+                        .execute(effective_root, move |runtime| async move {
+                            let WorkspaceBackend::Direct(engine) = &runtime.backend else {
+                                anyhow::bail!("expected direct workspace runtime");
+                            };
+                            Ok(serde_json::to_value(engine.code_mode(req, None).await?)?)
+                        })
+                        .await;
                 }
                 let client = router.client_for(&effective_root).await?;
                 match client.send(&DaemonRequest::CodeMode(req)).await? {
@@ -2911,8 +3443,7 @@ impl ServerHandler for OlemMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<CallToolResponse, McpError>> + Send + '_ {
         async move {
-            self.in_flight.fetch_add(1, Ordering::AcqRel);
-            let _guard = InFlightGuard(Arc::clone(&self.in_flight));
+            let _guard = InFlightGuard::acquire(Arc::clone(&self.in_flight));
 
             let name = request.name.as_ref();
             if self.mode == OlemMode::Lite && matches!(name, "olem_impact" | "olem_code_mode") {
@@ -3118,6 +3649,16 @@ pub async fn run_stdio_mcp_global(
         _ => None,
     };
     let watcher = spawn_binary_watcher(srv.in_flight_handle());
+    let reaper = router_ref.clone().map(|router| {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                router.reap_idle().await;
+            }
+        })
+    });
     let run_res = async {
         let running = srv.serve(rmcp::transport::io::stdio()).await?;
         let _ = running.waiting().await?;
@@ -3127,16 +3668,12 @@ pub async fn run_stdio_mcp_global(
     if let Some(h) = watcher {
         h.abort();
     }
+    if let Some(h) = reaper {
+        h.abort();
+        let _ = h.await;
+    }
     if let Some(router) = router_ref {
-        for sock in router.attached_endpoints() {
-            let _ = DaemonClient::send(
-                &sock,
-                &DaemonRequest::DetachSession {
-                    session_id: session_id.clone(),
-                },
-            )
-            .await;
-        }
+        router.shutdown().await;
     }
     run_res
 }
@@ -4598,5 +5135,417 @@ mod tests {
             rendered,
             "=== Matches [q#0 pattern=\"p\" total=5] ===\ncrates/x/lib.rs\n  825: pub fn recover() { [→L897]\n  @ apply L208-812\n  533: // one\n  652: let prep = 1;\n  900: const ONE: u8 = 1;\n  950: plain"
         );
+    }
+
+    fn init_router_test_git_repo(dir: &Path, body: &str) {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "T"],
+            vec!["config", "user.email", "t@t"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(dir.join("src/lib.rs"), body).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "."])
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-q", "-m", "init"])
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_router_survives_daemon_restart_keeping_session_id_and_active_sibling_calls() {
+        let dir = tempdir().unwrap();
+        let repo_dir = dir.path().join("repo-restart");
+        init_router_test_git_repo(&repo_dir, "pub fn restart_fn() -> i32 { 7 }\n");
+
+        let sock1 = dir.path().join("d1.sock");
+        let engine1 = OlemEngine::open(&repo_dir).unwrap();
+        let srv1 = crate::daemon::DaemonServer::new(engine1, sock1.clone());
+        let handle1 = tokio::spawn(async move { srv1.serve().await });
+        for _ in 0..50 {
+            if DaemonClient::send(&sock1, &DaemonRequest::Ping)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Disable TTL cache so every lookup exercises WorkspaceIdentity::is_current() on disk.
+        let router = DynamicDaemonRouter::new(
+            repo_dir.clone(),
+            Some(PathBuf::from("unused-test-binary")),
+            "global-restart".into(),
+            Some(std::process::id()),
+            None,
+            None,
+        )
+        .with_identity_check_ttl(Duration::ZERO);
+
+        let client = router.client_for(&repo_dir).await.unwrap();
+        let init_resp = client
+            .send(&DaemonRequest::KvPut {
+                key: "before".into(),
+                value: "v1".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(init_resp, DaemonResponse::KvOk));
+
+        let session_id_before = router
+            .execute(repo_dir.clone(), |rt| async move {
+                let WorkspaceBackend::Managed(ref c) = rt.backend else {
+                    anyhow::bail!("expected managed backend");
+                };
+                Ok(c.session_id.clone())
+            })
+            .await
+            .unwrap();
+
+        // Hold an active sibling request in flight on the same workspace.
+        let sibling_started = Arc::new(tokio::sync::Notify::new());
+        let sibling_release = Arc::new(tokio::sync::Notify::new());
+        let started_c = Arc::clone(&sibling_started);
+        let release_c = Arc::clone(&sibling_release);
+        let router_sib = router.clone();
+        let repo_sib = repo_dir.clone();
+        let sibling = tokio::spawn(async move {
+            router_sib
+                .execute(repo_sib, move |rt| async move {
+                    started_c.notify_one();
+                    release_c.notified().await;
+                    let WorkspaceBackend::Managed(ref c) = rt.backend else {
+                        anyhow::bail!("expected managed backend");
+                    };
+                    Ok(c.session_id.clone())
+                })
+                .await
+        });
+        sibling_started.notified().await;
+
+        // Restart daemon on a brand-new socket (rewrites daemon.json + new socket inode)
+        // while the sibling call is STILL active!
+        let _ = DaemonClient::send(&sock1, &DaemonRequest::Shutdown).await;
+        handle1.await.unwrap().unwrap();
+
+        let sock2 = dir.path().join("d2.sock");
+        let engine2 = OlemEngine::open(&repo_dir).unwrap();
+        let srv2 = crate::daemon::DaemonServer::new(engine2, sock2.clone());
+        let handle2 = tokio::spawn(async move { srv2.serve().await });
+        for _ in 0..50 {
+            if DaemonClient::send(&sock2, &DaemonRequest::Ping)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Concurrent request during active sibling must NOT fail with
+        // "workspace identity or endpoint changed" and must auto-recover onto sock2!
+        let after_resp = client
+            .send(&DaemonRequest::KvPut {
+                key: "after".into(),
+                value: "v2".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(after_resp, DaemonResponse::KvOk));
+
+        let session_id_after = router
+            .execute(repo_dir.clone(), |rt| async move {
+                let WorkspaceBackend::Managed(ref c) = rt.backend else {
+                    anyhow::bail!("expected managed backend");
+                };
+                Ok(c.session_id.clone())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            session_id_after, session_id_before,
+            "daemon restart must preserve workspace session_id"
+        );
+
+        sibling_release.notify_one();
+        assert_eq!(sibling.await.unwrap().unwrap(), session_id_before);
+
+        // Shutdown must detach against the LIVE restarted daemon endpoint (sock2), not stale sock1.
+        router.shutdown().await;
+        match DaemonClient::send(&sock2, &DaemonRequest::Status)
+            .await
+            .unwrap()
+        {
+            DaemonResponse::Status {
+                active_sessions, ..
+            } => {
+                assert_eq!(
+                    active_sessions, 0,
+                    "WorkspaceRuntime::close must detach against live restarted endpoint"
+                );
+            }
+            other => panic!("unexpected status: {other:?}"),
+        }
+
+        let _ = DaemonClient::send(&sock2, &DaemonRequest::Shutdown).await;
+        handle2.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn dynamic_router_cold_workspace_init_does_not_block_warm_workspace_and_coalesces_concurrent_callers()
+     {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempdir().unwrap();
+        let repo_a = dir.path().join("repo-warm");
+        let repo_b = dir.path().join("repo-cold");
+        init_router_test_git_repo(&repo_a, "pub fn warm() -> i32 { 1 }\n");
+        init_router_test_git_repo(&repo_b, "pub fn cold() -> i32 { 2 }\n");
+
+        // Start a real daemon for warm workspace A.
+        let sock_a = dir.path().join("warm-a.sock");
+        let engine_a = OlemEngine::open(&repo_a).unwrap();
+        let srv_a = crate::daemon::DaemonServer::new(engine_a, sock_a.clone());
+        let handle_a = tokio::spawn(async move { srv_a.serve().await });
+        for _ in 0..50 {
+            if DaemonClient::send(&sock_a, &DaemonRequest::Ping)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Bind a controllable mock IPC daemon for cold workspace B that pauses on its first Ping.
+        let repo_b_id = olem_proto::discover_repo(&repo_b);
+        let sock_b = dir.path().join("cold-b.sock");
+        let mut listener_b = olem_proto::IpcListener::bind(&sock_b).unwrap();
+        repo_b_id
+            .write_daemon_discovery(&olem_proto::DaemonDiscoveryRecord {
+                endpoint: sock_b.to_string_lossy().into_owned(),
+                pid: std::process::id(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                protocol_version: olem_proto::DAEMON_PROTOCOL_VERSION,
+                repo_id: repo_b_id.repo_id.clone(),
+                started_at_epoch_secs: 1,
+            })
+            .unwrap();
+
+        let b_ping_started = Arc::new(tokio::sync::Notify::new());
+        let b_ping_release = Arc::new(tokio::sync::Notify::new());
+        let b_pings = Arc::new(AtomicUsize::new(0));
+        let b_attaches = Arc::new(AtomicUsize::new(0));
+
+        let started_c = Arc::clone(&b_ping_started);
+        let release_c = Arc::clone(&b_ping_release);
+        let pings_c = Arc::clone(&b_pings);
+        let attaches_c = Arc::clone(&b_attaches);
+        let repo_b_id_str = repo_b_id.repo_id.clone();
+        let repo_b_root = repo_b_id.worktree_root.clone();
+        let mock_b = tokio::spawn(async move {
+            loop {
+                let Ok(stream) = listener_b.accept().await else {
+                    break;
+                };
+                let started_c = Arc::clone(&started_c);
+                let release_c = Arc::clone(&release_c);
+                let pings_c = Arc::clone(&pings_c);
+                let attaches_c = Arc::clone(&attaches_c);
+                let repo_b_id_str = repo_b_id_str.clone();
+                let repo_b_root = repo_b_root.clone();
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(read_half);
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let req: DaemonRequest = serde_json::from_str(line.trim()).unwrap();
+                        let resp = match req {
+                            DaemonRequest::Ping => {
+                                if pings_c.fetch_add(1, Ordering::AcqRel) == 0 {
+                                    started_c.notify_one();
+                                    release_c.notified().await;
+                                }
+                                DaemonResponse::Pong {
+                                    pid: std::process::id(),
+                                    repo_id: repo_b_id_str.clone(),
+                                    worktree_root: repo_b_root.clone(),
+                                    version: env!("CARGO_PKG_VERSION").to_string(),
+                                    protocol_version: olem_proto::DAEMON_PROTOCOL_VERSION,
+                                }
+                            }
+                            DaemonRequest::AttachSession { .. } => {
+                                attaches_c.fetch_add(1, Ordering::AcqRel);
+                                DaemonResponse::SessionAck { active_sessions: 1 }
+                            }
+                            DaemonRequest::DetachSession { .. } => {
+                                DaemonResponse::SessionAck { active_sessions: 0 }
+                            }
+                            DaemonRequest::KvGet { key } => {
+                                DaemonResponse::KvValue { value: Some(key) }
+                            }
+                            other => panic!("unexpected mock B request: {other:?}"),
+                        };
+                        let mut encoded = serde_json::to_vec(&resp).unwrap();
+                        encoded.push(b'\n');
+                        write_half.write_all(&encoded).await.unwrap();
+                        write_half.flush().await.unwrap();
+                    }
+                });
+            }
+        });
+
+        let router = DynamicDaemonRouter::new(
+            repo_a.clone(),
+            Some(PathBuf::from("unused-test-binary")),
+            "global-nonblock".into(),
+            Some(std::process::id()),
+            None,
+            None,
+        );
+
+        // Warm up workspace A first.
+        let client_a = router.client_for(&repo_a).await.unwrap();
+        assert!(matches!(
+            client_a.send(&DaemonRequest::Ping).await.unwrap(),
+            DaemonResponse::Pong { .. }
+        ));
+
+        // Launch two concurrent cold callers against workspace B.
+        let client_b1 = router.client_for(&repo_b).await.unwrap();
+        let client_b2 = router.client_for(&repo_b).await.unwrap();
+        let task_b1 = tokio::spawn(async move {
+            client_b1
+                .send(&DaemonRequest::KvGet { key: "b1".into() })
+                .await
+        });
+        let task_b2 = tokio::spawn(async move {
+            client_b2
+                .send(&DaemonRequest::KvGet { key: "b2".into() })
+                .await
+        });
+
+        // Wait until workspace B is actively paused inside slow initialization.
+        b_ping_started.notified().await;
+
+        // Warm workspace A must complete promptly while cold workspace B is still initializing!
+        let warm_res = tokio::time::timeout(
+            Duration::from_millis(500),
+            client_a.send(&DaemonRequest::Ping),
+        )
+        .await
+        .expect("warm workspace A lookup must not block on cold workspace B init")
+        .unwrap();
+        assert!(matches!(warm_res, DaemonResponse::Pong { .. }));
+
+        // Release cold workspace B and confirm both concurrent callers succeed and coalesced.
+        b_ping_release.notify_one();
+        let res_b1 = task_b1.await.unwrap().unwrap();
+        let res_b2 = task_b2.await.unwrap().unwrap();
+        assert!(matches!(
+            res_b1,
+            DaemonResponse::KvValue { value: Some(ref v) } if v == "b1"
+        ));
+        assert!(matches!(
+            res_b2,
+            DaemonResponse::KvValue { value: Some(ref v) } if v == "b2"
+        ));
+        assert_eq!(
+            b_attaches.load(Ordering::Acquire),
+            1,
+            "concurrent cold callers for workspace B must coalesce to a single AttachSession"
+        );
+
+        router.shutdown().await;
+        mock_b.abort();
+        let _ = mock_b.await;
+        olem_proto::cleanup_endpoint_file(&sock_b);
+        let _ = DaemonClient::send(&sock_a, &DaemonRequest::Shutdown).await;
+        handle_a.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn dynamic_router_execute_keeps_in_flight_nonzero_after_caller_cancellation() {
+        let dir = tempdir().unwrap();
+        let repo_dir = dir.path().join("repo-direct");
+        init_router_test_git_repo(&repo_dir, "pub fn direct_fn() -> i32 { 3 }\n");
+
+        let srv = OlemMcpServer::via_dynamic_daemon(
+            repo_dir.clone(),
+            None,
+            "direct-cancel".into(),
+            None,
+            None,
+            None,
+            OlemMode::Full,
+            HostKind::Agy,
+        );
+        let in_flight = srv.in_flight_handle();
+        let router = match &srv.backend {
+            ExecutionBackend::DynamicDaemon(r) => r.clone(),
+            _ => panic!("expected DynamicDaemon backend"),
+        };
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+        assert!(Arc::ptr_eq(&in_flight, &router.in_flight_handle()));
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started_c = Arc::clone(&started);
+        let release_c = Arc::clone(&release);
+        let router_c = router.clone();
+        let repo_c = repo_dir.clone();
+
+        let caller = tokio::spawn(async move {
+            router_c
+                .execute(repo_c, move |_rt| async move {
+                    started_c.notify_one();
+                    release_c.notified().await;
+                    Ok(())
+                })
+                .await
+        });
+        started.notified().await;
+        assert_eq!(in_flight.load(Ordering::Acquire), 1);
+
+        // Cancel the caller waiting on `router.execute` while the spawned task is still running.
+        caller.abort();
+        let _ = caller.await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            in_flight.load(Ordering::Acquire),
+            1,
+            "in_flight must remain > 0 while detached router.execute task is still running"
+        );
+
+        release.notify_one();
+        router.shutdown().await;
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
     }
 }
