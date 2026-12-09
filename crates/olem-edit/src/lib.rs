@@ -1,10 +1,9 @@
 pub mod sidecar;
 
 use anyhow::{Context, Result};
-use olem_graph::{
-    extract_outline, find_import_block_span, find_symbol_spans, is_sensitive_path,
-    leading_attributed_start_byte, parse_tree,
-};
+use olem_graph::{SymbolSpan, is_sensitive_path, leading_attributed_start_byte, ts_language};
+#[cfg(test)]
+use olem_graph::{extract_outline, find_symbol_spans, parse_tree};
 use olem_proto::{
     ApplyRequest, ApplyResponse, AstDiagnostic, DecodedFile, EditStatus, EditedFileSummary,
     FailedFileEdit, FileEdit, GrammarId, LineEnding, TextBlock, VerifyStatus,
@@ -14,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use tree_sitter::Node;
+use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy)]
@@ -27,14 +26,530 @@ struct ByteEdit {
 struct StagedFile {
     rel_path: String,
     abs_path: PathBuf,
+    canon_root: PathBuf,
     existed_before: bool,
     grammar: GrammarId,
     decoded: DecodedFile,
     original_bytes: Vec<u8>,
     original_hash: String,
     original_mode: u32,
+    original_line_offsets: Vec<usize>,
     current_text: String,
+    line_offsets: Vec<usize>,
     edits_log: Vec<ByteEdit>,
+    syntax: StagedSyntax,
+}
+
+struct StagedSyntax {
+    parser: Option<Parser>,
+    baseline: Option<Tree>,
+    current: Option<Tree>,
+    dirty: bool,
+    symbols: Option<Vec<SymbolSpan>>,
+}
+
+impl StagedSyntax {
+    fn new(grammar: GrammarId, text: &str) -> Self {
+        let mut parser = ts_language(grammar).and_then(|lang| {
+            let mut parser = Parser::new();
+            parser.set_language(&lang).ok()?;
+            Some(parser)
+        });
+        let baseline = parser.as_mut().and_then(|p| p.parse(text, None));
+        Self {
+            parser,
+            current: baseline.clone(),
+            baseline,
+            dirty: false,
+            symbols: None,
+        }
+    }
+
+    fn refresh(&mut self, text: &str) {
+        if self.dirty {
+            self.current = self
+                .parser
+                .as_mut()
+                .and_then(|p| p.parse(text, self.current.as_ref()));
+            self.dirty = false;
+        }
+    }
+}
+
+impl StagedFile {
+    fn point_at_offset(&self, offset: usize) -> Point {
+        point_from_line_offsets(&self.line_offsets, offset.min(self.current_text.len()))
+    }
+
+    fn line_bounds_to_byte_range(
+        &self,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+    ) -> (usize, usize) {
+        line_bounds_to_byte_range_indexed(
+            &self.line_offsets,
+            self.current_text.len(),
+            start_line,
+            end_line,
+        )
+    }
+
+    fn original_line_bounds_to_byte_range(
+        &self,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+    ) -> (usize, usize) {
+        line_bounds_to_byte_range_indexed(
+            &self.original_line_offsets,
+            self.decoded.text.len(),
+            start_line,
+            end_line,
+        )
+    }
+
+    fn original_line_count(&self) -> usize {
+        line_count_from_offsets(&self.original_line_offsets, self.decoded.text.len())
+    }
+
+    fn byte_offset_to_line(&self, offset: usize) -> usize {
+        byte_offset_to_line_indexed(&self.line_offsets, self.current_text.len(), offset)
+    }
+
+    fn replace_range(&mut self, start: usize, end: usize, replacement: &str) {
+        let start_position = self.point_at_offset(start);
+        let old_end_position = self.point_at_offset(end);
+        if let Some(tree) = self.syntax.current.as_mut() {
+            tree.edit(&InputEdit {
+                start_byte: start,
+                old_end_byte: end,
+                new_end_byte: start + replacement.len(),
+                start_position,
+                old_end_position,
+                new_end_position: advance_point(start_position, replacement),
+            });
+        }
+        self.current_text.replace_range(start..end, replacement);
+        update_line_offsets_for_replace(&mut self.line_offsets, start, end, replacement);
+        self.edits_log.push(ByteEdit {
+            pos: start,
+            deleted_len: end - start,
+            inserted_len: replacement.len(),
+        });
+        self.syntax.dirty = true;
+        self.syntax.symbols = None;
+    }
+
+    /// Applies sorted, pairwise non-overlapping byte edits `(start, end, replacement)` in a single
+    /// linear `String` rebuild (O(file_len + K)) instead of K quadratic `String::replace_range` shifts.
+    fn replace_ranges_batch(&mut self, edits: Vec<(usize, usize, String)>) {
+        if edits.is_empty() {
+            return;
+        }
+        if edits.len() == 1 {
+            let (start, end, rep) = edits.into_iter().next().unwrap();
+            self.replace_range(start, end, &rep);
+            return;
+        }
+        debug_assert!(edits.windows(2).all(|w| w[0].1 <= w[1].0));
+        // Apply Tree-sitter edits and `edits_log` entries from highest offset downward so earlier
+        // (higher-offset) edits never shift byte offsets or `Point` positions of lower-offset edits.
+        for (start, end, rep) in edits.iter().rev() {
+            let start_position = self.point_at_offset(*start);
+            let old_end_position = self.point_at_offset(*end);
+            if let Some(tree) = self.syntax.current.as_mut() {
+                tree.edit(&InputEdit {
+                    start_byte: *start,
+                    old_end_byte: *end,
+                    new_end_byte: *start + rep.len(),
+                    start_position,
+                    old_end_position,
+                    new_end_position: advance_point(start_position, rep),
+                });
+            }
+            self.edits_log.push(ByteEdit {
+                pos: *start,
+                deleted_len: *end - *start,
+                inserted_len: rep.len(),
+            });
+        }
+
+        let total_deleted: usize = edits.iter().map(|(s, e, _)| e - s).sum();
+        let total_inserted: usize = edits.iter().map(|(_, _, r)| r.len()).sum();
+        let new_len = self.current_text.len() - total_deleted + total_inserted;
+        let mut rebuilt = String::with_capacity(new_len);
+        let mut cursor = 0usize;
+        for (start, end, rep) in &edits {
+            rebuilt.push_str(&self.current_text[cursor..*start]);
+            rebuilt.push_str(rep);
+            cursor = *end;
+        }
+        rebuilt.push_str(&self.current_text[cursor..]);
+        self.current_text = rebuilt;
+        self.line_offsets = build_line_offsets(&self.current_text);
+        self.syntax.dirty = true;
+        self.syntax.symbols = None;
+    }
+
+    fn symbols(&mut self) -> &[SymbolSpan] {
+        self.syntax.refresh(&self.current_text);
+        self.syntax.symbols.get_or_insert_with(|| {
+            let mut spans = Vec::new();
+            if let Some(tree) = &self.syntax.current {
+                collect_staged_symbols(
+                    tree.root_node(),
+                    self.grammar,
+                    &self.current_text,
+                    None,
+                    &mut spans,
+                );
+            }
+            spans
+        })
+    }
+
+    fn find_symbols(&mut self, symbol: &str) -> Vec<SymbolSpan> {
+        let target = symbol.trim();
+        let spans = self.symbols();
+        let qualified: Vec<_> = spans
+            .iter()
+            .filter(|s| s.qualified_name == target)
+            .cloned()
+            .collect();
+        if !qualified.is_empty() {
+            return qualified;
+        }
+        spans.iter().filter(|s| s.name == target).cloned().collect()
+    }
+
+    fn import_span(&mut self) -> Option<SymbolSpan> {
+        self.syntax.refresh(&self.current_text);
+        let root = self.syntax.current.as_ref()?.root_node();
+        let mut cursor = root.walk();
+        let mut first = None;
+        let mut last = None;
+        let mut pending_attr = None;
+        for child in root.named_children(&mut cursor) {
+            let kind = child.kind();
+            let is_import = match self.grammar {
+                GrammarId::Rust => matches!(kind, "use_declaration" | "extern_crate_declaration"),
+                GrammarId::TypeScript | GrammarId::Tsx | GrammarId::JavaScript => {
+                    kind == "import_statement"
+                }
+                GrammarId::Python => matches!(kind, "import_statement" | "import_from_statement"),
+                GrammarId::Go | GrammarId::Java => kind == "import_declaration",
+                GrammarId::C | GrammarId::Cpp => kind == "preproc_include",
+                GrammarId::Bash | GrammarId::PlainText => false,
+            };
+            if is_import {
+                let start = pending_attr
+                    .take()
+                    .unwrap_or((child.start_byte(), child.start_position().row + 1));
+                first.get_or_insert(start);
+                last = Some((child.end_byte(), child.end_position().row + 1));
+                continue;
+            }
+            if self.grammar == GrammarId::Rust
+                && kind == "attribute_item"
+                && !self.current_text[child.byte_range()].starts_with("#![")
+            {
+                pending_attr.get_or_insert((child.start_byte(), child.start_position().row + 1));
+                continue;
+            }
+            pending_attr = None;
+            if matches!(
+                kind,
+                "line_comment"
+                    | "block_comment"
+                    | "comment"
+                    | "shebang"
+                    | "inner_attribute_item"
+                    | "package_clause"
+                    | "package_declaration"
+            ) {
+                continue;
+            }
+            if first.is_some() {
+                break;
+            }
+        }
+        let ((start_byte, start_line), (end_byte, end_line)) = (first?, last?);
+        Some(SymbolSpan {
+            name: "imports".into(),
+            qualified_name: "imports".into(),
+            kind: "imports".into(),
+            start_byte,
+            end_byte,
+            start_line,
+            end_line,
+            signature: self.current_text[start_byte..end_byte]
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .into(),
+        })
+    }
+}
+
+fn build_line_offsets(text: &str) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    offsets.push(0);
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            offsets.push(idx + 1);
+        }
+    }
+    offsets
+}
+
+fn update_line_offsets_for_replace(
+    line_offsets: &mut Vec<usize>,
+    start: usize,
+    end: usize,
+    replacement: &str,
+) {
+    let rm_start = line_offsets.partition_point(|&o| o <= start);
+    let rm_end = line_offsets.partition_point(|&o| o <= end);
+    let mut inserted = Vec::new();
+    for (i, b) in replacement.bytes().enumerate() {
+        if b == b'\n' {
+            inserted.push(start + i + 1);
+        }
+    }
+    let delta = replacement.len() as isize - (end - start) as isize;
+    if delta != 0 {
+        for o in &mut line_offsets[rm_end..] {
+            *o = (*o as isize + delta) as usize;
+        }
+    }
+    line_offsets.splice(rm_start..rm_end, inserted);
+}
+
+fn line_count_from_offsets(line_offsets: &[usize], text_len: usize) -> usize {
+    if text_len == 0 {
+        0
+    } else if line_offsets.last().copied() == Some(text_len) {
+        line_offsets.len() - 1
+    } else {
+        line_offsets.len()
+    }
+}
+
+fn point_from_line_offsets(line_offsets: &[usize], offset: usize) -> Point {
+    let row = line_offsets
+        .partition_point(|&start| start <= offset)
+        .saturating_sub(1);
+    let col = offset.saturating_sub(line_offsets[row]);
+    Point::new(row, col)
+}
+
+fn line_bounds_to_byte_range_indexed(
+    line_offsets: &[usize],
+    text_len: usize,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> (usize, usize) {
+    if start_line.is_none() && end_line.is_none() {
+        return (0, text_len);
+    }
+    let start_l = start_line.unwrap_or(1).max(1);
+    let end_l = end_line.unwrap_or(usize::MAX);
+    if end_l >= 1 && end_l < start_l {
+        return (text_len, text_len);
+    }
+    let n_lines = line_count_from_offsets(line_offsets, text_len);
+    let start_byte = if start_l <= n_lines {
+        line_offsets[start_l - 1]
+    } else {
+        text_len
+    };
+    let end_byte = if end_l == 0 || end_l >= n_lines {
+        text_len
+    } else {
+        line_offsets[end_l]
+    };
+    (start_byte, end_byte.max(start_byte))
+}
+
+fn byte_offset_to_line_indexed(line_offsets: &[usize], text_len: usize, offset: usize) -> usize {
+    let clamped = offset.min(text_len);
+    line_offsets.partition_point(|&start| start <= clamped)
+}
+
+#[cfg(test)]
+fn text_point(text: &str) -> Point {
+    advance_point(Point::new(0, 0), text)
+}
+
+fn advance_point(start: Point, text: &str) -> Point {
+    let rows = text.bytes().filter(|&b| b == b'\n').count();
+    match text.rfind('\n') {
+        Some(last) => Point::new(start.row + rows, text.len() - last - 1),
+        None => Point::new(start.row, start.column + text.len()),
+    }
+}
+
+fn staged_symbol_kind(
+    node: Node<'_>,
+    grammar: GrammarId,
+    source: &str,
+) -> Option<(String, String, Option<String>)> {
+    let field = |field: &str| {
+        node.child_by_field_name(field)
+            .map(|n| source[n.byte_range()].trim().to_owned())
+    };
+    let node_kind = node.kind();
+    let (kind, scope) = match grammar {
+        GrammarId::Rust => match node_kind {
+            "function_item" => ("fn", false),
+            "struct_item" => ("struct", false),
+            "enum_item" => ("enum", false),
+            "trait_item" => ("trait", true),
+            "mod_item" => ("mod", true),
+            "const_item" => ("const", false),
+            "static_item" => ("static", false),
+            "type_item" => ("type", false),
+            "impl_item" => {
+                let ty = field("type")?;
+                let name = field("trait").map_or_else(|| ty.clone(), |tr| format!("{tr} for {ty}"));
+                return Some((name, "impl".into(), Some(ty)));
+            }
+            _ => return None,
+        },
+        GrammarId::TypeScript | GrammarId::Tsx | GrammarId::JavaScript => match node_kind {
+            "function_declaration" => ("function", false),
+            "class_declaration" => ("class", true),
+            "interface_declaration" => ("interface", false),
+            "type_alias_declaration" => ("type", false),
+            "enum_declaration" => ("enum", false),
+            "method_definition" => ("method", false),
+            "variable_declarator"
+                if matches!(
+                    node.child_by_field_name("value")?.kind(),
+                    "arrow_function" | "function_expression" | "function"
+                ) =>
+            {
+                ("function", false)
+            }
+            _ => return None,
+        },
+        GrammarId::Python => match node_kind {
+            "function_definition" => ("def", false),
+            "class_definition" => ("class", true),
+            _ => return None,
+        },
+        GrammarId::Go => match node_kind {
+            "function_declaration" => ("func", false),
+            "method_declaration" => ("method", false),
+            "type_spec" => ("type", false),
+            _ => return None,
+        },
+        GrammarId::Java => match node_kind {
+            "class_declaration" => ("class", true),
+            "interface_declaration" => ("interface", true),
+            "enum_declaration" => ("enum", true),
+            "method_declaration" | "constructor_declaration" => ("method", false),
+            _ => return None,
+        },
+        GrammarId::C | GrammarId::Cpp => match node_kind {
+            "function_definition" => {
+                let mut cur = node.child_by_field_name("declarator")?;
+                for _ in 0..8 {
+                    if matches!(
+                        cur.kind(),
+                        "identifier"
+                            | "field_identifier"
+                            | "type_identifier"
+                            | "destructor_name"
+                            | "qualified_identifier"
+                    ) {
+                        return Some((
+                            source[cur.byte_range()].trim().into(),
+                            "function".into(),
+                            None,
+                        ));
+                    }
+                    cur = cur.child_by_field_name("declarator").or_else(|| {
+                        let mut cursor = cur.walk();
+                        cur.named_children(&mut cursor).find(|n| {
+                            matches!(
+                                n.kind(),
+                                "identifier"
+                                    | "field_identifier"
+                                    | "qualified_identifier"
+                                    | "function_declarator"
+                                    | "pointer_declarator"
+                            )
+                        })
+                    })?;
+                }
+                return None;
+            }
+            "struct_specifier" | "class_specifier" => {
+                node.child_by_field_name("body")?;
+                (
+                    if node_kind == "class_specifier" {
+                        "class"
+                    } else {
+                        "struct"
+                    },
+                    true,
+                )
+            }
+            _ => return None,
+        },
+        GrammarId::Bash if node_kind == "function_definition" => ("function", false),
+        _ => return None,
+    };
+    let name = field("name")?;
+    let child_scope = scope.then(|| name.clone());
+    Some((name, kind.into(), child_scope))
+}
+
+fn collect_staged_symbols(
+    node: Node<'_>,
+    grammar: GrammarId,
+    source: &str,
+    scope: Option<&str>,
+    out: &mut Vec<SymbolSpan>,
+) {
+    let mut child_scope = None;
+    if let Some((name, kind, nested_scope)) = staged_symbol_kind(node, grammar, source) {
+        let qualified_name = match scope {
+            Some(parent) if kind != "impl" => format!("{parent}::{name}"),
+            _ => name.clone(),
+        };
+        let first = source[node.byte_range()]
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim();
+        let signature = if first.len() > 120 {
+            let mut end = 120;
+            while !first.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...", &first[..end])
+        } else {
+            first.into()
+        };
+        out.push(SymbolSpan {
+            name,
+            qualified_name,
+            kind,
+            signature,
+            start_byte: node.start_byte(),
+            end_byte: node.end_byte(),
+            start_line: node.start_position().row + 1,
+            end_line: node.end_position().row + 1,
+        });
+        child_scope = nested_scope;
+    }
+    let scope = child_scope.as_deref().or(scope);
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_staged_symbols(child, grammar, source, scope, out);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +627,47 @@ pub struct ApplyOutcome {
     pub response: ApplyResponse,
     pub post_apply_hashes: BTreeMap<String, String>,
     pub committed_journal_path: Option<PathBuf>,
+}
+
+type PreparedEditEntry = (StagedFile, Vec<u8>, String, Vec<String>, Vec<String>);
+
+pub struct PreparedApply {
+    request: ApplyRequest,
+    staged: std::result::Result<PreparedFiles, ApplyOutcome>,
+}
+
+struct PreparedFiles {
+    canon_root: PathBuf,
+    files: Vec<PreparedEditEntry>,
+    failed_files: Vec<FailedFileEdit>,
+    ast_diagnostics: Vec<AstDiagnostic>,
+}
+
+fn aborted_outcome(
+    request: &ApplyRequest,
+    status: EditStatus,
+    err: String,
+    diags: Vec<AstDiagnostic>,
+    failed: Vec<FailedFileEdit>,
+) -> ApplyOutcome {
+    ApplyOutcome {
+        response: ApplyResponse {
+            op_id: request.op_id.clone(),
+            edit_status: status,
+            verify_status: if request.verify.is_some() {
+                VerifyStatus::SkippedEditAborted
+            } else {
+                VerifyStatus::NotRequested
+            },
+            files: vec![],
+            failed_files: failed,
+            ast_diagnostics: diags,
+            error: Some(err),
+            verify_report: None,
+        },
+        post_apply_hashes: BTreeMap::new(),
+        committed_journal_path: None,
+    }
 }
 
 /// Optional deterministic fault-injection callback invoked right after each file's `rename(tmp, target)`.
@@ -213,29 +769,19 @@ pub fn apply_edits_with_tx_receipt_and_hooks(
     post_rename_hook: PostRenameHook<'_>,
     post_commit_hook: PostCommitJournalHook<'_>,
 ) -> Result<ApplyOutcome> {
-    let verify_requested = request.verify.is_some();
-    let aborted_verify_status = if verify_requested {
-        VerifyStatus::SkippedEditAborted
-    } else {
-        VerifyStatus::NotRequested
-    };
+    commit_prepared_edits_with_hooks(
+        prepare_edits(root, request)?,
+        tx_dir,
+        commit_meta,
+        post_rename_hook,
+        post_commit_hook,
+    )
+}
 
-    let make_aborted = |status: EditStatus,
-                        err: String,
-                        diags: Vec<AstDiagnostic>,
-                        failed: Vec<FailedFileEdit>| ApplyOutcome {
-        response: ApplyResponse {
-            op_id: request.op_id.clone(),
-            edit_status: status,
-            verify_status: aborted_verify_status,
-            files: vec![],
-            failed_files: failed,
-            ast_diagnostics: diags,
-            error: Some(err),
-            verify_report: None,
-        },
-        post_apply_hashes: BTreeMap::new(),
-        committed_journal_path: None,
+pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedApply> {
+    let make_aborted = |status, err, diags, failed| PreparedApply {
+        request: request.clone(),
+        staged: Err(aborted_outcome(request, status, err, diags, failed)),
     };
 
     if request.edits.is_empty() {
@@ -270,10 +816,11 @@ pub fn apply_edits_with_tx_receipt_and_hooks(
     }
 
     // Phase 1 & 2: Stage, AST-validate, and encode each file independently in memory (zero disk writes).
-    type PreparedEditEntry = (StagedFile, Vec<u8>, String, Vec<String>, Vec<String>);
     let mut prepared_owned: Vec<PreparedEditEntry> = Vec::with_capacity(file_order.len());
     let mut failed_files: Vec<FailedFileEdit> = Vec::new();
     let mut all_ast_diagnostics: Vec<AstDiagnostic> = Vec::new();
+    let mut shared_sidecar: Option<(Option<sidecar::SidecarConfig>, Option<std::time::Instant>)> =
+        None;
 
     for rel_path in file_order {
         let file_edits = &edits_by_file[&rel_path];
@@ -358,22 +905,46 @@ pub fn apply_edits_with_tx_receipt_and_hooks(
         };
 
         let current_text = decoded.text.clone();
+        let original_line_offsets = build_line_offsets(&current_text);
+        let line_offsets = original_line_offsets.clone();
         let grammar = GrammarId::from_path(&abs_path);
         let mut staged_file = StagedFile {
             rel_path: rel_path.clone(),
             abs_path,
+            canon_root: canon_root.clone(),
             existed_before,
             grammar,
+            syntax: StagedSyntax::new(grammar, &current_text),
             decoded,
             original_bytes,
             original_hash,
             original_mode,
+            original_line_offsets,
             current_text,
+            line_offsets,
             edits_log: Vec::new(),
         };
 
         let mut edit_err: Option<String> = None;
-        for edit in file_edits {
+        let mut edit_idx = 0usize;
+        while edit_idx < file_edits.len() {
+            if matches!(file_edits[edit_idx], FileEdit::ReplaceLines { .. }) {
+                let run_start = edit_idx;
+                while edit_idx < file_edits.len()
+                    && matches!(file_edits[edit_idx], FileEdit::ReplaceLines { .. })
+                {
+                    edit_idx += 1;
+                }
+                if let Err(e) =
+                    apply_line_replacements_batch(&mut staged_file, &file_edits[run_start..edit_idx])
+                {
+                    edit_err = Some(e.to_string());
+                    break;
+                }
+                continue;
+            }
+            let edit = file_edits[edit_idx];
+            edit_idx += 1;
             let res = match edit {
                 FileEdit::ReplaceSymbolBody {
                     symbol,
@@ -389,19 +960,7 @@ pub fn apply_edits_with_tx_receipt_and_hooks(
                 FileEdit::ReplaceBlocks { blocks, .. } => {
                     apply_block_replacements(&mut staged_file, blocks)
                 }
-                FileEdit::ReplaceLines {
-                    start_line,
-                    end_line,
-                    replacement,
-                    rev,
-                    ..
-                } => apply_line_replacement(
-                    &mut staged_file,
-                    *start_line,
-                    *end_line,
-                    replacement,
-                    rev.as_deref(),
-                ),
+                FileEdit::ReplaceLines { .. } => unreachable!("handled by ReplaceLines batch path"),
                 FileEdit::CreateFile {
                     create, overwrite, ..
                 } => {
@@ -413,39 +972,46 @@ pub fn apply_edits_with_tx_receipt_and_hooks(
                         ))
                     } else {
                         let normalized = create.replace("\r\n", "\n");
-                        let prev_len = staged_file.current_text.len();
-                        staged_file.edits_log.push(ByteEdit {
-                            pos: 0,
-                            deleted_len: prev_len,
-                            inserted_len: normalized.len(),
-                        });
-                        staged_file.current_text = normalized;
+                        staged_file.replace_range(0, staged_file.current_text.len(), &normalized);
                         Ok(())
                     }
                 }
                 FileEdit::FastApplyDraft { draft, .. } => {
-                    let Some(cfg) = sidecar::SidecarConfig::from_env_or_repo(&canon_root) else {
+                    let (cfg_opt, deadline_opt) = shared_sidecar.get_or_insert_with(|| {
+                        let cfg = sidecar::SidecarConfig::from_env_or_repo(&canon_root);
+                        let deadline = cfg
+                            .as_ref()
+                            .and_then(|c| sidecar::compute_request_deadline(c).ok());
+                        (cfg, deadline)
+                    });
+                    let Some(cfg) = cfg_opt.as_ref() else {
                         edit_err = Some(
                             "fast_apply_draft unavailable: no inference sidecar configured"
                                 .to_string(),
                         );
                         break;
                     };
-                    match sidecar::merge_fast_apply_draft(
-                        &cfg,
+                    let Some(deadline) = *deadline_opt else {
+                        edit_err = Some(
+                            "fast_apply_draft sidecar merge failed: invalid sidecar timeout"
+                                .to_string(),
+                        );
+                        break;
+                    };
+                    match sidecar::merge_fast_apply_draft_with_deadline(
+                        cfg,
                         &staged_file.rel_path,
                         &staged_file.current_text,
                         draft,
+                        deadline,
                     ) {
                         Ok(merged) => {
                             let normalized = merged.replace("\r\n", "\n");
-                            let prev_len = staged_file.current_text.len();
-                            staged_file.edits_log.push(ByteEdit {
-                                pos: 0,
-                                deleted_len: prev_len,
-                                inserted_len: normalized.len(),
-                            });
-                            staged_file.current_text = normalized;
+                            staged_file.replace_range(
+                                0,
+                                staged_file.current_text.len(),
+                                &normalized,
+                            );
                             Ok(())
                         }
                         Err(e) => Err(anyhow::anyhow!(
@@ -469,7 +1035,7 @@ pub fn apply_edits_with_tx_receipt_and_hooks(
             continue;
         }
 
-        if let Some(diag) = check_ast_regression(&staged_file) {
+        if let Some(diag) = check_ast_regression(&mut staged_file) {
             let likely_partial_symbol = file_edits.iter().any(|ed| match ed {
                 FileEdit::ReplaceSymbolBody {
                     symbol,
@@ -514,7 +1080,7 @@ pub fn apply_edits_with_tx_receipt_and_hooks(
         };
 
         let new_hash = blake3::hash(&new_bytes).to_hex().to_string();
-        let (changed_ranges, modified_symbols) = compute_post_edit_locations(&staged_file);
+        let (changed_ranges, modified_symbols) = compute_post_edit_locations(&mut staged_file);
         prepared_owned.push((
             staged_file,
             new_bytes,
@@ -541,6 +1107,54 @@ pub fn apply_edits_with_tx_receipt_and_hooks(
             all_ast_diagnostics,
             failed_files,
         ));
+    }
+
+    Ok(PreparedApply {
+        request: request.clone(),
+        staged: Ok(PreparedFiles {
+            canon_root,
+            files: prepared_owned,
+            failed_files,
+            ast_diagnostics: all_ast_diagnostics,
+        }),
+    })
+}
+
+pub fn commit_prepared_edits_with_hooks(
+    prepared: PreparedApply,
+    tx_dir: Option<&Path>,
+    commit_meta: Option<&TxCommitMeta>,
+    post_rename_hook: PostRenameHook<'_>,
+    post_commit_hook: PostCommitJournalHook<'_>,
+) -> Result<ApplyOutcome> {
+    let request = prepared.request;
+    let staged = match prepared.staged {
+        Ok(staged) => staged,
+        Err(outcome) => return Ok(outcome),
+    };
+    let PreparedFiles {
+        canon_root,
+        files: prepared_owned,
+        mut failed_files,
+        ast_diagnostics: all_ast_diagnostics,
+    } = staged;
+    let verify_requested = request.verify.is_some();
+    let make_aborted =
+        |status, err, diags, failed| aborted_outcome(&request, status, err, diags, failed);
+    for (file, _, _, _, _) in &prepared_owned {
+        if let Err(err) = validate_prepared_file(&canon_root, file) {
+            failed_files.push(FailedFileEdit {
+                path: file.rel_path.clone(),
+                error: err.to_string(),
+                ast_diagnostic: None,
+            });
+            return Ok(make_aborted(
+                EditStatus::AbortedConflict,
+                err.to_string(),
+                all_ast_diagnostics,
+                failed_files,
+            ));
+        }
     }
 
     // Phase 3: Build durable `Prepared` journal (plus embedded committed receipt when requested)
@@ -1019,7 +1633,7 @@ fn resolve_target_path(canon_root: &Path, rel: &str, allow_missing: bool) -> Res
 
 /// Computes exact post-edit 1-based changed line ranges and overlapping symbol spans so callers
 /// can cite `#Lstart-Lend` immediately without re-reading edited files.
-fn compute_post_edit_locations(file: &StagedFile) -> (Vec<String>, Vec<String>) {
+fn compute_post_edit_locations(file: &mut StagedFile) -> (Vec<String>, Vec<String>) {
     let old_lines: Vec<&str> = file.decoded.text.lines().collect();
     let new_lines: Vec<&str> = file.current_text.lines().collect();
 
@@ -1050,13 +1664,12 @@ fn compute_post_edit_locations(file: &StagedFile) -> (Vec<String>, Vec<String>) 
         format!("L{start_line}-L{end_line}")
     };
 
-    let outline = extract_outline(&file.rel_path, file.grammar, &file.current_text);
-    let modified_symbols: Vec<String> = outline
-        .symbols
-        .into_iter()
+    let modified_symbols: Vec<String> = file
+        .symbols()
+        .iter()
         .filter(|s| s.kind != "impl" && s.start_line <= end_line && s.end_line >= start_line)
         .take(8)
-        .map(|s| format!("{} (L{}-L{})", s.name, s.start_line, s.end_line))
+        .map(|s| format!("{} (L{}-L{})", s.qualified_name, s.start_line, s.end_line))
         .collect();
 
     (vec![range_str], modified_symbols)
@@ -1080,13 +1693,12 @@ fn find_import_insert_offset(grammar: GrammarId, text: &str) -> usize {
     pos
 }
 
-fn format_symbol_not_found_err(file: &StagedFile, symbol: &str) -> String {
-    let outline = extract_outline(&file.rel_path, file.grammar, &file.current_text);
-    let available: Vec<String> = outline
-        .symbols
+fn format_symbol_not_found_err(file: &mut StagedFile, symbol: &str) -> String {
+    let available: Vec<String> = file
+        .symbols()
         .iter()
         .take(12)
-        .map(|s| format!("{} (L{}-L{})", s.name, s.start_line, s.end_line))
+        .map(|s| format!("{} (L{}-L{})", s.qualified_name, s.start_line, s.end_line))
         .collect();
     let lower = symbol.to_ascii_lowercase();
     let extra_hint = if lower.contains("import") || lower.contains("use") {
@@ -1110,17 +1722,8 @@ fn apply_symbol_replacement(file: &mut StagedFile, symbol: &str, replacement: &s
     let normalized_rep = replacement.replace("\r\n", "\n");
     if symbol == "imports" || symbol == "__imports__" {
         let trimmed_rep = normalized_rep.trim_end_matches('\n');
-        if let Some(span) = find_import_block_span(file.grammar, &file.current_text) {
-            file.edits_log.push(ByteEdit {
-                pos: span.start_byte,
-                deleted_len: span.end_byte - span.start_byte,
-                inserted_len: trimmed_rep.len(),
-            });
-            let mut updated = String::with_capacity(file.current_text.len() + trimmed_rep.len());
-            updated.push_str(&file.current_text[..span.start_byte]);
-            updated.push_str(trimmed_rep);
-            updated.push_str(&file.current_text[span.end_byte..]);
-            file.current_text = updated;
+        if let Some(span) = file.import_span() {
+            file.replace_range(span.start_byte, span.end_byte, trimmed_rep);
         } else {
             let pos = find_import_insert_offset(file.grammar, &file.current_text);
             let mut payload = String::new();
@@ -1132,21 +1735,12 @@ fn apply_symbol_replacement(file: &mut StagedFile, symbol: &str, replacement: &s
             if pos < file.current_text.len() && !file.current_text[pos..].starts_with('\n') {
                 payload.push('\n');
             }
-            file.edits_log.push(ByteEdit {
-                pos,
-                deleted_len: 0,
-                inserted_len: payload.len(),
-            });
-            let mut updated = String::with_capacity(file.current_text.len() + payload.len());
-            updated.push_str(&file.current_text[..pos]);
-            updated.push_str(&payload);
-            updated.push_str(&file.current_text[pos..]);
-            file.current_text = updated;
+            file.replace_range(pos, pos, &payload);
         }
         return Ok(());
     }
 
-    let spans = find_symbol_spans(file.grammar, &file.current_text, symbol);
+    let spans = file.find_symbols(symbol);
     if spans.is_empty() {
         anyhow::bail!("{}", format_symbol_not_found_err(file, symbol));
     }
@@ -1201,16 +1795,7 @@ fn apply_symbol_replacement(file: &mut StagedFile, symbol: &str, replacement: &s
         span.start_byte
     };
 
-    file.edits_log.push(ByteEdit {
-        pos: effective_start,
-        deleted_len: span.end_byte - effective_start,
-        inserted_len: final_rep.len(),
-    });
-    let mut updated = String::with_capacity(file.current_text.len() + final_rep.len());
-    updated.push_str(&file.current_text[..effective_start]);
-    updated.push_str(&final_rep);
-    updated.push_str(&file.current_text[span.end_byte..]);
-    file.current_text = updated;
+    file.replace_range(effective_start, span.end_byte, &final_rep);
     Ok(())
 }
 
@@ -1264,7 +1849,7 @@ fn apply_symbol_insert(
 ) -> Result<()> {
     let normalized_ins = insert.replace("\r\n", "\n");
     let span = if symbol == "imports" || symbol == "__imports__" {
-        match find_import_block_span(file.grammar, &file.current_text) {
+        match file.import_span() {
             Some(s) => s,
             None => {
                 let pos = find_import_insert_offset(file.grammar, &file.current_text);
@@ -1277,21 +1862,12 @@ fn apply_symbol_insert(
                 if pos < file.current_text.len() && !file.current_text[pos..].starts_with('\n') {
                     payload.push('\n');
                 }
-                file.edits_log.push(ByteEdit {
-                    pos,
-                    deleted_len: 0,
-                    inserted_len: payload.len(),
-                });
-                let mut updated = String::with_capacity(file.current_text.len() + payload.len());
-                updated.push_str(&file.current_text[..pos]);
-                updated.push_str(&payload);
-                updated.push_str(&file.current_text[pos..]);
-                file.current_text = updated;
+                file.replace_range(pos, pos, &payload);
                 return Ok(());
             }
         }
     } else {
-        let spans = find_symbol_spans(file.grammar, &file.current_text, symbol);
+        let spans = file.find_symbols(symbol);
         if spans.is_empty() {
             anyhow::bail!("{}", format_symbol_not_found_err(file, symbol));
         }
@@ -1335,16 +1911,7 @@ fn apply_symbol_insert(
         (line_end, p)
     };
 
-    file.edits_log.push(ByteEdit {
-        pos,
-        deleted_len: 0,
-        inserted_len: payload.len(),
-    });
-    let mut updated = String::with_capacity(file.current_text.len() + payload.len());
-    updated.push_str(&file.current_text[..pos]);
-    updated.push_str(&payload);
-    updated.push_str(&file.current_text[pos..]);
-    file.current_text = updated;
+    file.replace_range(pos, pos, &payload);
     Ok(())
 }
 
@@ -1389,11 +1956,268 @@ fn format_block_failure_context(text: &str, target: &str, hint_line: Option<usiz
     )
 }
 
+fn resolve_block_spans(
+    file: &StagedFile,
+    idx: usize,
+    block: &TextBlock,
+    target: &str,
+    replacement: &str,
+) -> Result<Vec<(usize, usize, String)>> {
+    const MAX_DRIFT_LINES: usize = 50;
+
+    let (scope_start, scope_end) = file.line_bounds_to_byte_range(block.start_line, block.end_line);
+    let scope = &file.current_text[scope_start..scope_end];
+
+    // 1. Exact substring match inside line scope
+    let exact_hits: Vec<usize> = scope
+        .match_indices(target)
+        .map(|(off, _)| scope_start + off)
+        .collect();
+
+    if !exact_hits.is_empty() {
+        if exact_hits.len() > 1 && !block.replace_all {
+            let lines: Vec<String> = exact_hits
+                .iter()
+                .map(|off| format!("L{}", file.byte_offset_to_line(*off)))
+                .collect();
+            let ctx = format_block_failure_context(&file.current_text, target, block.start_line);
+            anyhow::bail!(
+                "ambiguous target in '{}' (block #{idx}): matched {} occurrences at [{}]; provide more context, line bounds, or replace_all=true{ctx}",
+                file.rel_path,
+                exact_hits.len(),
+                lines.join(", ")
+            );
+        }
+        return if block.replace_all {
+            Ok(exact_hits
+                .into_iter()
+                .map(|pos| (pos, pos + target.len(), replacement.to_string()))
+                .collect())
+        } else {
+            let pos = exact_hits[0];
+            Ok(vec![(pos, pos + target.len(), replacement.to_string())])
+        };
+    }
+
+    // 2. Whitespace-tolerant line-normalized fallback within bounds
+    let tolerant_hits = find_whitespace_tolerant_matches(
+        &file.current_text,
+        target,
+        block.start_line,
+        block.end_line,
+    );
+    if !tolerant_hits.is_empty() {
+        if tolerant_hits.len() > 1 && !block.replace_all {
+            let lines: Vec<String> = tolerant_hits
+                .iter()
+                .map(|(s, _)| format!("L{}", file.byte_offset_to_line(*s)))
+                .collect();
+            let ctx = format_block_failure_context(&file.current_text, target, block.start_line);
+            anyhow::bail!(
+                "ambiguous whitespace-tolerant match in '{}' (block #{idx}): matched {} occurrences at [{}]{ctx}",
+                file.rel_path,
+                tolerant_hits.len(),
+                lines.join(", ")
+            );
+        }
+        return Ok(tolerant_hits
+            .into_iter()
+            .map(|(start, end)| {
+                let matched_slice = &file.current_text[start..end];
+                let rep = if matched_slice.ends_with('\n') && !replacement.ends_with('\n') {
+                    format!("{replacement}\n")
+                } else {
+                    replacement.to_string()
+                };
+                (start, end, rep)
+            })
+            .collect());
+    }
+
+    // 3. Unique <=50-line drift auto-recovery when caller supplied stale line bounds
+    if block.start_line.is_some() || block.end_line.is_some() {
+        let hint_line = block.start_line.or(block.end_line).unwrap_or(1);
+        let full_exact: Vec<usize> = file
+            .current_text
+            .match_indices(target)
+            .map(|(off, _)| off)
+            .collect();
+        if full_exact.len() == 1 {
+            let pos = full_exact[0];
+            let actual_line = file.byte_offset_to_line(pos);
+            if actual_line.abs_diff(hint_line) <= MAX_DRIFT_LINES {
+                return Ok(vec![(pos, pos + target.len(), replacement.to_string())]);
+            }
+        }
+
+        let full_tolerant =
+            find_whitespace_tolerant_matches(&file.current_text, target, None, None);
+        if full_tolerant.len() == 1 {
+            let (start, end) = full_tolerant[0];
+            let actual_line = file.byte_offset_to_line(start);
+            if actual_line.abs_diff(hint_line) <= MAX_DRIFT_LINES {
+                let matched_slice = &file.current_text[start..end];
+                let rep = if matched_slice.ends_with('\n') && !replacement.ends_with('\n') {
+                    format!("{replacement}\n")
+                } else {
+                    replacement.to_string()
+                };
+                return Ok(vec![(start, end, rep)]);
+            }
+        }
+    }
+
+    let ctx = format_block_failure_context(&file.current_text, target, block.start_line);
+    let sym_hint = if !target.contains('\n')
+        && (target.contains("::")
+            || target.starts_with("impl ")
+            || target.starts_with("fn ")
+            || target.starts_with("pub fn "))
+    {
+        "\nHint: 'target' matches literal source lines; to replace a function/type by name, use {\"path\": \"...\", \"symbol\": \"...\", \"replacement\": \"...\"} instead."
+    } else {
+        ""
+    };
+    anyhow::bail!(
+        "target block #{idx} not found in '{}' (tried exact, whitespace-tolerant, and <=50-line drift recovery){sym_hint}{ctx}",
+        file.rel_path
+    );
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn spans_overlap_pending(pending: &BTreeMap<usize, (usize, String)>, start: usize, end: usize) -> bool {
+    if let Some((_, &(prev_end, _))) = pending.range(..=start).next_back()
+        && prev_end > start
+    {
+        return true;
+    }
+    if let Some((&next_start, _)) = pending.range(start..).next()
+        && next_start < end
+    {
+        return true;
+    }
+    false
+}
+
+/// Checks whether applying `pending` edits could create a new exact or whitespace-tolerant match
+/// for `target` anywhere in the stitched local neighborhood around those pending edits.
+/// Also updates `batch_scan_bytes`; returns `true` (forcing a flush) if cumulative neighborhood
+/// scanning would exceed `file.current_text.len()`, keeping multi-block work strictly linear.
+fn pending_edits_could_create_match(
+    file: &StagedFile,
+    pending: &BTreeMap<usize, (usize, String)>,
+    target: &str,
+    batch_scan_bytes: &mut usize,
+) -> bool {
+    if pending.is_empty() {
+        return false;
+    }
+    let text = file.current_text.as_str();
+    let tlen = target.len();
+    let t_lines = target.lines().count().max(1);
+
+    // Build merged local windows around every pending edit (already sorted by `start`).
+    let mut windows: Vec<(usize, usize, Vec<(usize, usize, &str)>)> = Vec::new();
+    let mut est_bytes = 0usize;
+    for (&start, (end, rep)) in pending {
+        let start_line = file.byte_offset_to_line(start);
+        let end_line = file.byte_offset_to_line(*end);
+        let (line_win_start, line_win_end) = file.line_bounds_to_byte_range(
+            Some(start_line.saturating_sub(t_lines).max(1)),
+            Some(end_line.saturating_add(t_lines)),
+        );
+        let win_start = floor_char_boundary(text, start.saturating_sub(tlen)).min(line_win_start);
+        let win_end = ceil_char_boundary(text, end.saturating_add(tlen)).max(line_win_end);
+        if let Some(last) = windows.last_mut()
+            && win_start <= last.1
+        {
+            let added_tail = win_end.saturating_sub(last.1);
+            last.1 = last.1.max(win_end);
+            last.2.push((start, *end, rep.as_str()));
+            est_bytes = est_bytes.saturating_add(added_tail).saturating_add(rep.len());
+        } else {
+            est_bytes = est_bytes
+                .saturating_add(win_end.saturating_sub(win_start))
+                .saturating_add(rep.len());
+            windows.push((win_start, win_end, vec![(start, *end, rep.as_str())]));
+        }
+    }
+
+    *batch_scan_bytes = batch_scan_bytes.saturating_add(est_bytes);
+    if *batch_scan_bytes > text.len().max(4096) {
+        return true;
+    }
+
+    for (win_start, win_end, edits) in windows {
+        let mut stitched = String::with_capacity(win_end - win_start + 64);
+        let mut cursor = win_start;
+        for (s, e, rep) in edits {
+            stitched.push_str(&text[cursor..s]);
+            stitched.push_str(rep);
+            cursor = e;
+        }
+        stitched.push_str(&text[cursor..win_end]);
+        if stitched.contains(target)
+            || !find_whitespace_tolerant_matches(&stitched, target, None, None).is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn spans_overlap_occupied(occupied: &BTreeMap<usize, usize>, start: usize, end: usize) -> bool {
+    if let Some((_, &prev_end)) = occupied.range(..=start).next_back()
+        && prev_end > start
+    {
+        return true;
+    }
+    if let Some((&next_start, _)) = occupied.range(start..).next()
+        && next_start < end
+    {
+        return true;
+    }
+    false
+}
+
 fn apply_block_replacements(file: &mut StagedFile, blocks: &[TextBlock]) -> Result<()> {
     if blocks.is_empty() {
         anyhow::bail!("empty blocks list for '{}'", file.rel_path);
     }
-    const MAX_DRIFT_LINES: usize = 50;
+
+    let mut pending: BTreeMap<usize, (usize, String)> = BTreeMap::new();
+    let mut line_shifting_starts: Vec<usize> = Vec::new();
+    let mut batch_scan_bytes = 0usize;
+
+    let flush_pending = |file: &mut StagedFile,
+                         pending: &mut BTreeMap<usize, (usize, String)>,
+                         line_shifting_starts: &mut Vec<usize>,
+                         batch_scan_bytes: &mut usize| {
+        if !pending.is_empty() {
+            let batch: Vec<(usize, usize, String)> = std::mem::take(pending)
+                .into_iter()
+                .map(|(s, (e, rep))| (s, e, rep))
+                .collect();
+            file.replace_ranges_batch(batch);
+            line_shifting_starts.clear();
+            *batch_scan_bytes = 0;
+        }
+    };
 
     for (idx, block) in blocks.iter().enumerate() {
         let target = block.target.replace("\r\n", "\n");
@@ -1402,167 +2226,78 @@ fn apply_block_replacements(file: &mut StagedFile, blocks: &[TextBlock]) -> Resu
             anyhow::bail!("block #{idx} in '{}' has empty target", file.rel_path);
         }
 
-        let (scope_start, scope_end) =
-            line_bounds_to_byte_range(&file.current_text, block.start_line, block.end_line);
-        let scope = &file.current_text[scope_start..scope_end];
-
-        // 1. Exact substring match inside line scope
-        let exact_hits: Vec<usize> = scope
-            .match_indices(&target)
-            .map(|(off, _)| scope_start + off)
-            .collect();
-
-        if !exact_hits.is_empty() {
-            if exact_hits.len() > 1 && !block.replace_all {
-                let lines: Vec<String> = exact_hits
-                    .iter()
-                    .map(|off| format!("L{}", byte_offset_to_line(&file.current_text, *off)))
-                    .collect();
-                let ctx =
-                    format_block_failure_context(&file.current_text, &target, block.start_line);
-                anyhow::bail!(
-                    "ambiguous target in '{}' (block #{idx}): matched {} occurrences at [{}]; provide more context, line bounds, or replace_all=true{ctx}",
-                    file.rel_path,
-                    exact_hits.len(),
-                    lines.join(", ")
-                );
-            }
-            if block.replace_all {
-                let mut updated = file.current_text.clone();
-                for &pos in exact_hits.iter().rev() {
-                    file.edits_log.push(ByteEdit {
-                        pos,
-                        deleted_len: target.len(),
-                        inserted_len: replacement.len(),
-                    });
-                    updated.replace_range(pos..pos + target.len(), &replacement);
-                }
-                file.current_text = updated;
+        // Flush accumulated batch first if any pending edit's stitched neighborhood could create a
+        // match for this block's target, or if a line-count-changing edit sits above this block's bounds.
+        if !pending.is_empty() {
+            let line_bounds_shifted = if block.start_line.is_some() || block.end_line.is_some() {
+                let (_, scope_end) = file.line_bounds_to_byte_range(block.start_line, block.end_line);
+                line_shifting_starts.iter().any(|&pos| pos < scope_end)
             } else {
-                let pos = exact_hits[0];
-                file.edits_log.push(ByteEdit {
-                    pos,
-                    deleted_len: target.len(),
-                    inserted_len: replacement.len(),
-                });
-                let mut updated = String::with_capacity(file.current_text.len());
-                updated.push_str(&file.current_text[..pos]);
-                updated.push_str(&replacement);
-                updated.push_str(&file.current_text[pos + target.len()..]);
-                file.current_text = updated;
-            }
-            continue;
-        }
-
-        // 2. Whitespace-tolerant line-normalized fallback within bounds
-        let tolerant_hits = find_whitespace_tolerant_matches(
-            &file.current_text,
-            &target,
-            block.start_line,
-            block.end_line,
-        );
-        if !tolerant_hits.is_empty() {
-            if tolerant_hits.len() > 1 && !block.replace_all {
-                let lines: Vec<String> = tolerant_hits
-                    .iter()
-                    .map(|(s, _)| format!("L{}", byte_offset_to_line(&file.current_text, *s)))
-                    .collect();
-                let ctx =
-                    format_block_failure_context(&file.current_text, &target, block.start_line);
-                anyhow::bail!(
-                    "ambiguous whitespace-tolerant match in '{}' (block #{idx}): matched {} occurrences at [{}]{ctx}",
-                    file.rel_path,
-                    tolerant_hits.len(),
-                    lines.join(", ")
+                false
+            };
+            if line_bounds_shifted
+                || pending_edits_could_create_match(file, &pending, &target, &mut batch_scan_bytes)
+            {
+                flush_pending(
+                    file,
+                    &mut pending,
+                    &mut line_shifting_starts,
+                    &mut batch_scan_bytes,
                 );
             }
+        }
 
-            let mut updated = file.current_text.clone();
-            for (start, end) in tolerant_hits.into_iter().rev() {
-                let matched_slice = &updated[start..end];
-                let rep = if matched_slice.ends_with('\n') && !replacement.ends_with('\n') {
-                    format!("{replacement}\n")
+        let resolved = match resolve_block_spans(file, idx, block, &target, &replacement) {
+            Ok(spans) => {
+                let overlaps = spans
+                    .iter()
+                    .any(|(s, e, _)| spans_overlap_pending(&pending, *s, *e));
+                if overlaps && !pending.is_empty() {
+                    flush_pending(
+                        file,
+                        &mut pending,
+                        &mut line_shifting_starts,
+                        &mut batch_scan_bytes,
+                    );
+                    resolve_block_spans(file, idx, block, &target, &replacement)?
                 } else {
-                    replacement.clone()
-                };
-                file.edits_log.push(ByteEdit {
-                    pos: start,
-                    deleted_len: end - start,
-                    inserted_len: rep.len(),
-                });
-                updated.replace_range(start..end, &rep);
-            }
-            file.current_text = updated;
-            continue;
-        }
-
-        // 3. Unique <=50-line drift auto-recovery when caller supplied stale line bounds
-        if block.start_line.is_some() || block.end_line.is_some() {
-            let hint_line = block.start_line.or(block.end_line).unwrap_or(1);
-            let full_exact: Vec<usize> = file
-                .current_text
-                .match_indices(&target)
-                .map(|(off, _)| off)
-                .collect();
-            if full_exact.len() == 1 {
-                let pos = full_exact[0];
-                let actual_line = byte_offset_to_line(&file.current_text, pos);
-                if actual_line.abs_diff(hint_line) <= MAX_DRIFT_LINES {
-                    file.edits_log.push(ByteEdit {
-                        pos,
-                        deleted_len: target.len(),
-                        inserted_len: replacement.len(),
-                    });
-                    let mut updated = String::with_capacity(file.current_text.len());
-                    updated.push_str(&file.current_text[..pos]);
-                    updated.push_str(&replacement);
-                    updated.push_str(&file.current_text[pos + target.len()..]);
-                    file.current_text = updated;
-                    continue;
+                    spans
                 }
             }
-
-            let full_tolerant =
-                find_whitespace_tolerant_matches(&file.current_text, &target, None, None);
-            if full_tolerant.len() == 1 {
-                let (start, end) = full_tolerant[0];
-                let actual_line = byte_offset_to_line(&file.current_text, start);
-                if actual_line.abs_diff(hint_line) <= MAX_DRIFT_LINES {
-                    let matched_slice = &file.current_text[start..end];
-                    let rep = if matched_slice.ends_with('\n') && !replacement.ends_with('\n') {
-                        format!("{replacement}\n")
-                    } else {
-                        replacement.clone()
-                    };
-                    file.edits_log.push(ByteEdit {
-                        pos: start,
-                        deleted_len: end - start,
-                        inserted_len: rep.len(),
-                    });
-                    let mut updated = file.current_text.clone();
-                    updated.replace_range(start..end, &rep);
-                    file.current_text = updated;
-                    continue;
+            Err(err) => {
+                if !pending.is_empty() {
+                    flush_pending(
+                        file,
+                        &mut pending,
+                        &mut line_shifting_starts,
+                        &mut batch_scan_bytes,
+                    );
+                    resolve_block_spans(file, idx, block, &target, &replacement)?
+                } else {
+                    return Err(err);
                 }
             }
-        }
-
-        let ctx = format_block_failure_context(&file.current_text, &target, block.start_line);
-        let sym_hint = if !target.contains('\n')
-            && (target.contains("::")
-                || target.starts_with("impl ")
-                || target.starts_with("fn ")
-                || target.starts_with("pub fn "))
-        {
-            "\nHint: 'target' matches literal source lines; to replace a function/type by name, use {\"path\": \"...\", \"symbol\": \"...\", \"replacement\": \"...\"} instead."
-        } else {
-            ""
         };
-        anyhow::bail!(
-            "target block #{idx} not found in '{}' (tried exact, whitespace-tolerant, and <=50-line drift recovery){sym_hint}{ctx}",
-            file.rel_path
-        );
+
+        for (start, end, rep) in resolved {
+            let old_nls = file.current_text[start..end]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+            let new_nls = rep.bytes().filter(|&b| b == b'\n').count();
+            if old_nls != new_nls {
+                line_shifting_starts.push(start);
+            }
+            pending.insert(start, (end, rep));
+        }
     }
+
+    flush_pending(
+        file,
+        &mut pending,
+        &mut line_shifting_starts,
+        &mut batch_scan_bytes,
+    );
     Ok(())
 }
 
@@ -1584,106 +2319,92 @@ fn map_old_end_to_new(edits: &[ByteEdit], old_end: usize) -> Option<usize> {
     Some(cur)
 }
 
-/// Replaces whole lines `start_line..=end_line` (1-based, ORIGINAL file numbering) guarded by the
-/// short content revision shown in the `Slice` header.
-fn apply_line_replacement(
-    file: &mut StagedFile,
-    start_line: usize,
-    end_line: usize,
-    replacement: &str,
-    rev: Option<&str>,
-) -> Result<()> {
+/// Validates and batch-splices a consecutive run of `FileEdit::ReplaceLines` edits (1-based,
+/// ORIGINAL file numbering) in a single linear `String` rebuild (O(file_len + K log K)).
+fn apply_line_replacements_batch(file: &mut StagedFile, edits: &[&FileEdit]) -> Result<()> {
     let path = file.rel_path.clone();
-    let Some(rev) = rev.map(str::trim).filter(|r| !r.is_empty()) else {
-        anyhow::bail!(
-            "line-range edit needs \"rev\" from the \"=== Slice … rev=xxxxxx ===\" header of the read that showed these lines; re-read \"{path}:{start_line}-{end_line}\" or use {{path,target,replacement}}"
-        );
-    };
     let current = short_rev(&file.original_hash);
-    if !rev.eq_ignore_ascii_case(&current) {
-        anyhow::bail!(
-            "stale rev {rev} (file is now {current}): \"{path}\" changed since it was read; re-read \"{path}:{start_line}-{end_line}\""
-        );
+    let line_count = file.original_line_count();
+    let mut occupied: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut batch: Vec<(usize, usize, String)> = Vec::with_capacity(edits.len());
+
+    for edit in edits {
+        let FileEdit::ReplaceLines {
+            start_line,
+            end_line,
+            replacement,
+            rev,
+            ..
+        } = edit
+        else {
+            continue;
+        };
+        let Some(rev) = rev.as_deref().map(str::trim).filter(|r| !r.is_empty()) else {
+            anyhow::bail!(
+                "line-range edit needs \"rev\" from the \"=== Slice … rev=xxxxxx ===\" header of the read that showed these lines; re-read \"{path}:{start_line}-{end_line}\" or use {{path,target,replacement}}"
+            );
+        };
+        if !rev.eq_ignore_ascii_case(&current) {
+            anyhow::bail!(
+                "stale rev {rev} (file is now {current}): \"{path}\" changed since it was read; re-read \"{path}:{start_line}-{end_line}\""
+            );
+        }
+        if *start_line < 1 || *start_line > *end_line || *end_line > line_count {
+            anyhow::bail!(
+                "line range L{start_line}-L{end_line} is out of range for '{path}' ({line_count} lines)"
+            );
+        }
+        let (old_start, old_end) =
+            file.original_line_bounds_to_byte_range(Some(*start_line), Some(*end_line));
+        let ended_with_newline = file.decoded.text[old_start..old_end].ends_with('\n');
+        let (new_start, new_end) = if file.edits_log.is_empty() {
+            (old_start, old_end)
+        } else {
+            let (Some(ns), Some(ne)) = (
+                map_old_offset_to_new(&file.edits_log, old_start),
+                map_old_end_to_new(&file.edits_log, old_end),
+            ) else {
+                anyhow::bail!(
+                    "line range L{start_line}-L{end_line} overlaps an earlier edit in this request"
+                );
+            };
+            (ns, ne)
+        };
+        if new_start > new_end
+            || new_end > file.current_text.len()
+            || spans_overlap_occupied(&occupied, new_start, new_end)
+        {
+            anyhow::bail!(
+                "line range L{start_line}-L{end_line} overlaps an earlier edit in this request"
+            );
+        }
+        occupied.insert(new_start, new_end);
+        let mut rep = replacement.replace("\r\n", "\n");
+        if ended_with_newline && !rep.is_empty() && !rep.ends_with('\n') {
+            rep.push('\n');
+        }
+        batch.push((new_start, new_end, rep));
     }
-    let original = file.decoded.text.as_str();
-    let line_count = original.lines().count();
-    if start_line < 1 || start_line > end_line || end_line > line_count {
-        anyhow::bail!(
-            "line range L{start_line}-L{end_line} is out of range for '{path}' ({line_count} lines)"
-        );
-    }
-    let (old_start, old_end) =
-        line_bounds_to_byte_range(original, Some(start_line), Some(end_line));
-    let ended_with_newline = original[old_start..old_end].ends_with('\n');
-    let (Some(new_start), Some(new_end)) = (
-        map_old_offset_to_new(&file.edits_log, old_start),
-        map_old_end_to_new(&file.edits_log, old_end),
-    ) else {
-        anyhow::bail!(
-            "line range L{start_line}-L{end_line} overlaps an earlier edit in this request"
-        );
-    };
-    if new_start > new_end || new_end > file.current_text.len() {
-        anyhow::bail!(
-            "line range L{start_line}-L{end_line} overlaps an earlier edit in this request"
-        );
-    }
-    let mut rep = replacement.replace("\r\n", "\n");
-    if ended_with_newline && !rep.is_empty() && !rep.ends_with('\n') {
-        rep.push('\n');
-    }
-    file.edits_log.push(ByteEdit {
-        pos: new_start,
-        deleted_len: new_end - new_start,
-        inserted_len: rep.len(),
-    });
-    let mut updated = String::with_capacity(file.current_text.len() + rep.len());
-    updated.push_str(&file.current_text[..new_start]);
-    updated.push_str(&rep);
-    updated.push_str(&file.current_text[new_end..]);
-    file.current_text = updated;
+
+    batch.sort_by_key(|(s, e, _)| (*s, *e));
+    file.replace_ranges_batch(batch);
     Ok(())
 }
 
+#[cfg(test)]
 fn line_bounds_to_byte_range(
     text: &str,
     start_line: Option<usize>,
     end_line: Option<usize>,
 ) -> (usize, usize) {
-    if start_line.is_none() && end_line.is_none() {
-        return (0, text.len());
-    }
-    let start_l = start_line.unwrap_or(1).max(1);
-    let end_l = end_line.unwrap_or(usize::MAX);
-
-    let mut start_byte = text.len();
-    let mut end_byte = text.len();
-    let mut pos = 0usize;
-    let mut found_start = false;
-
-    for (cur_line, seg) in (1usize..).zip(text.split_inclusive('\n')) {
-        if cur_line == start_l {
-            start_byte = pos;
-            found_start = true;
-        }
-        pos += seg.len();
-        if cur_line == end_l {
-            end_byte = pos;
-            break;
-        }
-    }
-
-    if !found_start {
-        start_byte = text.len();
-    }
-    if end_byte < start_byte {
-        end_byte = start_byte;
-    }
-    (start_byte, end_byte)
+    let offsets = build_line_offsets(text);
+    line_bounds_to_byte_range_indexed(&offsets, text.len(), start_line, end_line)
 }
 
+#[cfg(test)]
 fn byte_offset_to_line(text: &str, offset: usize) -> usize {
-    text[..offset.min(text.len())].matches('\n').count() + 1
+    let offsets = build_line_offsets(text);
+    byte_offset_to_line_indexed(&offsets, text.len(), offset)
 }
 
 fn find_whitespace_tolerant_matches(
@@ -1740,6 +2461,9 @@ fn find_whitespace_tolerant_matches(
 }
 
 fn collect_syntax_errors(node: Node<'_>, out: &mut Vec<SyntaxErrorSite>) {
+    if !node.has_error() && !node.is_missing() && !node.is_error() {
+        return;
+    }
     if node.is_missing() {
         let pos = node.start_position();
         out.push(SyntaxErrorSite {
@@ -1836,9 +2560,10 @@ fn error_touches_edited_range(err: &SyntaxErrorSite, edited_ranges: &[(usize, us
     })
 }
 
-fn check_ast_regression(file: &StagedFile) -> Option<AstDiagnostic> {
-    let baseline_tree = parse_tree(file.grammar, &file.decoded.text)?;
-    let new_tree = parse_tree(file.grammar, &file.current_text)?;
+fn check_ast_regression(file: &mut StagedFile) -> Option<AstDiagnostic> {
+    file.syntax.refresh(&file.current_text);
+    let baseline_tree = file.syntax.baseline.as_ref()?;
+    let new_tree = file.syntax.current.as_ref()?;
 
     let mut baseline_sites = Vec::new();
     collect_syntax_errors(baseline_tree.root_node(), &mut baseline_sites);
@@ -1931,6 +2656,41 @@ fn sync_temp_file_ordered(f: &fs::File) -> std::io::Result<()> {
     f.sync_all()
 }
 
+fn validate_prepared_file(canon_root: &Path, file: &StagedFile) -> Result<()> {
+    let resolved = resolve_target_path(canon_root, &file.rel_path, !file.existed_before)?;
+    if resolved != file.abs_path || is_sensitive_path(&resolved) {
+        anyhow::bail!(
+            "concurrent target path change detected on '{}'",
+            file.rel_path
+        );
+    }
+    if file.existed_before {
+        let meta = fs::metadata(&resolved)?;
+        let (expected_mode, current_mode) = (
+            file.original_mode & 0o7777,
+            get_unix_mode(&meta.permissions()) & 0o7777,
+        );
+        if current_mode != expected_mode {
+            anyhow::bail!(
+                "concurrent external permission change detected on '{}' ({expected_mode:o} -> {current_mode:o}) before rename",
+                file.rel_path
+            );
+        }
+        if blake3::hash(&fs::read(&resolved)?).to_hex().as_str() != file.original_hash {
+            anyhow::bail!(
+                "concurrent external modification detected on '{}' before rename",
+                file.rel_path
+            );
+        }
+    } else if fs::symlink_metadata(&resolved).is_ok() {
+        anyhow::bail!(
+            "concurrent external file creation detected on '{}' before rename",
+            file.rel_path
+        );
+    }
+    Ok(())
+}
+
 fn write_file_atomically(file: &StagedFile, new_bytes: &[u8]) -> Result<()> {
     let parent = file
         .abs_path
@@ -1958,47 +2718,9 @@ fn write_file_atomically(file: &StagedFile, new_bytes: &[u8]) -> Result<()> {
     }
 
     // 2. Re-verify target file hash AND Unix permissions right before rename (minimal race window)
-    if file.existed_before {
-        let current_meta = match fs::metadata(&file.abs_path) {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(e.into());
-            }
-        };
-        let current_mode = get_unix_mode(&current_meta.permissions()) & 0o7777;
-        let expected_mode = file.original_mode & 0o7777;
-        if current_mode != expected_mode {
-            let _ = fs::remove_file(&tmp_path);
-            anyhow::bail!(
-                "concurrent external permission change detected on '{}' ({:o} -> {:o}) before rename",
-                file.rel_path,
-                expected_mode,
-                current_mode
-            );
-        }
-
-        let current_disk_bytes = match fs::read(&file.abs_path) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(e.into());
-            }
-        };
-        let current_disk_hash = blake3::hash(&current_disk_bytes).to_hex().to_string();
-        if current_disk_hash != file.original_hash {
-            let _ = fs::remove_file(&tmp_path);
-            anyhow::bail!(
-                "concurrent external modification detected on '{}' before rename",
-                file.rel_path
-            );
-        }
-    } else if file.abs_path.exists() {
+    if let Err(err) = validate_prepared_file(&file.canon_root, file) {
         let _ = fs::remove_file(&tmp_path);
-        anyhow::bail!(
-            "concurrent external file creation detected on '{}' before rename",
-            file.rel_path
-        );
+        return Err(err);
     }
 
     // 3. Atomic rename
@@ -2139,6 +2861,309 @@ mod tests {
     use super::*;
     use olem_proto::VerifyScope;
     use tempfile::tempdir;
+
+    fn staged_fixture(grammar: GrammarId, source: &str) -> StagedFile {
+        let offsets = build_line_offsets(source);
+        StagedFile {
+            rel_path: "fixture".into(),
+            abs_path: PathBuf::from("fixture"),
+            canon_root: PathBuf::new(),
+            existed_before: true,
+            grammar,
+            decoded: DecodedFile::from_bytes(source.as_bytes()),
+            original_bytes: source.as_bytes().to_vec(),
+            original_hash: blake3::hash(source.as_bytes()).to_hex().to_string(),
+            original_mode: 0o644,
+            original_line_offsets: offsets.clone(),
+            current_text: source.into(),
+            line_offsets: offsets,
+            edits_log: Vec::new(),
+            syntax: StagedSyntax::new(grammar, source),
+        }
+    }
+
+    #[test]
+    fn cached_symbols_match_graph_for_all_grammars_and_incremental_edits() {
+        let cases = [
+            (
+                GrammarId::Rust,
+                "use std::fmt;\nmod m { pub struct T; impl T { pub fn f() {} } }\n",
+            ),
+            (
+                GrammarId::TypeScript,
+                "import x from 'x';\nclass A { f() { return 1; } }\nconst g = () => 2;\n",
+            ),
+            (
+                GrammarId::Tsx,
+                "import x from 'x';\nconst App = () => <div/>;\n",
+            ),
+            (
+                GrammarId::JavaScript,
+                "import x from 'x';\nfunction f() {}\nclass A { g() {} }\n",
+            ),
+            (
+                GrammarId::Python,
+                "import os\nclass A:\n    def f(self):\n        return 1\n",
+            ),
+            (
+                GrammarId::Go,
+                "package p\nimport \"fmt\"\ntype A struct {}\nfunc f() {}\n",
+            ),
+            (
+                GrammarId::Java,
+                "package p;\nimport java.util.List;\nclass A { A() {} public void f() {} }\n",
+            ),
+            (
+                GrammarId::C,
+                "#include <stdio.h>\nstruct A { int x; };\nint f(void) { return 1; }\n",
+            ),
+            (
+                GrammarId::Cpp,
+                "#include <vector>\nclass A { public: int f() { return 1; } };\n",
+            ),
+            (GrammarId::Bash, "function f() { true; }\n"),
+        ];
+        for (grammar, source) in cases {
+            let mut file = staged_fixture(grammar, source);
+            for pass in 0..3 {
+                let outline = extract_outline("fixture", grammar, &file.current_text);
+                let cached = file.symbols().to_vec();
+                assert_eq!(cached.len(), outline.symbols.len(), "{grammar:?}");
+                for symbol in &outline.symbols {
+                    assert_eq!(
+                        format!("{:?}", file.find_symbols(&symbol.name)),
+                        format!(
+                            "{:?}",
+                            find_symbol_spans(grammar, &file.current_text, &symbol.name)
+                        ),
+                        "{grammar:?} pass {pass}"
+                    );
+                }
+                assert_eq!(
+                    format!("{:?}", file.import_span()),
+                    format!(
+                        "{:?}",
+                        olem_graph::find_import_block_span(grammar, &file.current_text)
+                    )
+                );
+                assert_eq!(
+                    file.syntax.current.as_ref().unwrap().root_node().to_sexp(),
+                    parse_tree(grammar, &file.current_text)
+                        .unwrap()
+                        .root_node()
+                        .to_sexp()
+                );
+                assert!(check_ast_regression(&mut file).is_none(), "{grammar:?}");
+                file.replace_range(0, 0, "\n");
+            }
+        }
+    }
+
+    #[test]
+    fn sequential_symbol_lookup_rejects_new_ambiguity_and_ast_regression() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let original = "pub fn first() {}\npub fn second() {}\n";
+        fs::write(root.join("ambiguous.rs"), original).unwrap();
+        let response = apply_edits(
+            root,
+            &ApplyRequest {
+                edits: vec![
+                    FileEdit::ReplaceSymbolBody {
+                        path: "ambiguous.rs".into(),
+                        symbol: "first".into(),
+                        replacement: "pub fn second() {}".into(),
+                    },
+                    FileEdit::ReplaceSymbolBody {
+                        path: "ambiguous.rs".into(),
+                        symbol: "second".into(),
+                        replacement: "pub fn changed() {}".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(response.edit_status, EditStatus::AbortedConflict);
+        assert!(response.error.unwrap().contains("ambiguous"));
+        assert_eq!(
+            fs::read_to_string(root.join("ambiguous.rs")).unwrap(),
+            original
+        );
+        let mut file = staged_fixture(GrammarId::Rust, original);
+        apply_symbol_replacement(
+            &mut file,
+            "first",
+            "pub fn first() { let text = \"中文\"; }",
+        )
+        .unwrap();
+        apply_symbol_replacement(&mut file, "second", "pub fn second() { let bad = ( ; }").unwrap();
+        assert!(check_ast_regression(&mut file).is_some());
+        assert_eq!(
+            file.syntax.current.as_ref().unwrap().root_node().to_sexp(),
+            parse_tree(GrammarId::Rust, &file.current_text)
+                .unwrap()
+                .root_node()
+                .to_sexp()
+        );
+        assert_eq!(
+            file.syntax.baseline.as_ref().unwrap().root_node().to_sexp(),
+            parse_tree(GrammarId::Rust, original)
+                .unwrap()
+                .root_node()
+                .to_sexp()
+        );
+    }
+
+    #[test]
+    fn sequential_symbols_and_original_lines_preserve_bom_crlf_and_reports() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("multi.rs");
+        let original = "\u{feff}pub fn first() -> i32 { 1 }\r\npub fn second() -> i32 { 2 }\r\npub fn third() -> i32 { 3 }\r\n";
+        fs::write(&path, original).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o751)).unwrap();
+        }
+        let req = ApplyRequest {
+            edits: vec![
+                FileEdit::ReplaceSymbolBody {
+                    path: "multi.rs".into(),
+                    symbol: "first".into(),
+                    replacement: "pub fn renamed() -> i32 {\n    10\n}".into(),
+                },
+                FileEdit::InsertBeforeSymbol {
+                    path: "multi.rs".into(),
+                    symbol: "second".into(),
+                    insert: "pub fn inserted() {}".into(),
+                },
+                FileEdit::ReplaceSymbolBody {
+                    path: "multi.rs".into(),
+                    symbol: "second".into(),
+                    replacement: "pub fn second() -> i32 { 20 }".into(),
+                },
+                FileEdit::ReplaceSymbolBody {
+                    path: "multi.rs".into(),
+                    symbol: "renamed".into(),
+                    replacement: "pub fn first() -> i32 { 11 }".into(),
+                },
+                FileEdit::ReplaceLines {
+                    path: "multi.rs".into(),
+                    start_line: 3,
+                    end_line: 3,
+                    replacement: "pub fn third() -> i32 { 30 }".into(),
+                    rev: Some(short_rev(
+                        blake3::hash(original.as_bytes()).to_hex().as_ref(),
+                    )),
+                },
+            ],
+            ..Default::default()
+        };
+        let prepared = prepare_edits(dir.path(), &req).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let response = commit_prepared_edits_with_hooks(prepared, None, None, None, None)
+            .unwrap()
+            .response;
+        assert_eq!(response.edit_status, EditStatus::Committed, "{response:?}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "\u{feff}pub fn first() -> i32 { 11 }\r\npub fn inserted() {}\r\npub fn second() -> i32 { 20 }\r\npub fn third() -> i32 { 30 }\r\n"
+        );
+        assert_eq!(response.files[0].changed_ranges, ["L1-L4"]);
+        assert_eq!(
+            response.files[0].modified_symbols,
+            [
+                "first (L1-L1)",
+                "inserted (L2-L2)",
+                "second (L3-L3)",
+                "third (L4-L4)"
+            ]
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            get_unix_mode(&fs::metadata(&path).unwrap().permissions()) & 0o7777,
+            0o751
+        );
+    }
+
+    #[test]
+    fn prepared_commit_preflights_every_file_before_any_journal_or_rename() {
+        for conflict in ["content", "mode", "creation"] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            fs::write(root.join("first.txt"), "old").unwrap();
+            if conflict != "creation" {
+                fs::write(root.join("second.txt"), "old").unwrap();
+            }
+            let req = ApplyRequest {
+                edits: vec!["first.txt", "second.txt"]
+                    .into_iter()
+                    .map(|path| FileEdit::CreateFile {
+                        path: path.into(),
+                        create: "new".into(),
+                        overwrite: true,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let prepared = prepare_edits(root, &req).unwrap();
+            if conflict == "mode" {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(root.join("second.txt"), fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                }
+                #[cfg(not(unix))]
+                continue;
+            } else {
+                fs::write(root.join("second.txt"), "external").unwrap();
+            }
+            let tx_dir = root.join("transactions");
+            let hook = |_: usize, _: &str| -> Result<()> { panic!("must not rename any file") };
+            let outcome =
+                commit_prepared_edits_with_hooks(prepared, Some(&tx_dir), None, Some(&hook), None)
+                    .unwrap();
+            assert_eq!(outcome.response.edit_status, EditStatus::AbortedConflict);
+            assert_eq!(fs::read_to_string(root.join("first.txt")).unwrap(), "old");
+            assert!(!tx_dir.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_commit_rejects_a_target_redirected_to_identical_content() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for sub in ["a", "b"] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+            fs::write(root.join(sub).join("f.txt"), "old").unwrap();
+        }
+        let req = ApplyRequest {
+            edits: vec![FileEdit::CreateFile {
+                path: "a/f.txt".into(),
+                create: "new".into(),
+                overwrite: true,
+            }],
+            ..Default::default()
+        };
+        let prepared = prepare_edits(root, &req).unwrap();
+        fs::rename(root.join("a"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(root.join("b"), root.join("a")).unwrap();
+        let tx_dir = root.join("transactions");
+        let outcome =
+            commit_prepared_edits_with_hooks(prepared, Some(&tx_dir), None, None, None).unwrap();
+        assert_eq!(outcome.response.edit_status, EditStatus::AbortedConflict);
+        assert!(
+            outcome.response.failed_files[0]
+                .error
+                .contains("target path change")
+        );
+        assert_eq!(fs::read_to_string(root.join("b/f.txt")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(root.join("moved/f.txt")).unwrap(), "old");
+        assert!(!tx_dir.exists());
+    }
 
     #[test]
     fn cross_file_symbol_and_tolerant_block_edit_preserves_crlf_mode_and_reports_changed_ranges() {
@@ -3230,5 +4255,310 @@ mod tests {
         let r = run_edits(root, vec![line_edit("w.rs", 2, 2, "    1 +\n", Some(&rev))]);
         assert_eq!(r.edit_status, EditStatus::AbortedAst);
         assert_eq!(fs::read_to_string(&w).unwrap(), wsrc);
+    }
+
+    #[test]
+    fn incremental_line_offsets_and_batch_splice_match_linear_reference() {
+        let mut staged = staged_fixture(
+            GrammarId::Rust,
+            "fn a() -> i32 {\n    1\n}\nfn b() -> i32 {\n    2\n}\nfn c() -> i32 {\n    3\n}",
+        );
+
+        let assert_invariants = |f: &StagedFile| {
+            assert_eq!(f.line_offsets, build_line_offsets(&f.current_text));
+            for off in 0..=f.current_text.len() {
+                if !f.current_text.is_char_boundary(off) {
+                    continue;
+                }
+                assert_eq!(
+                    f.point_at_offset(off),
+                    text_point(&f.current_text[..off]),
+                    "point mismatch at byte {off}"
+                );
+                assert_eq!(
+                    f.byte_offset_to_line(off),
+                    byte_offset_to_line(&f.current_text, off),
+                    "line mismatch at byte {off}"
+                );
+                assert_eq!(
+                    f.byte_offset_to_line(off),
+                    f.current_text[..off].matches('\n').count() + 1,
+                    "line reference mismatch at byte {off}"
+                );
+            }
+            for s in [None, Some(1), Some(2), Some(5), Some(99)] {
+                for e in [None, Some(0), Some(1), Some(3), Some(9), Some(99)] {
+                    assert_eq!(
+                        f.line_bounds_to_byte_range(s, e),
+                        line_bounds_to_byte_range(&f.current_text, s, e),
+                        "bounds mismatch for ({s:?}, {e:?})"
+                    );
+                }
+            }
+        };
+
+        assert_invariants(&staged);
+        staged.replace_range(20, 21, "10\n    + 20");
+        assert_invariants(&staged);
+        staged.replace_range(0, 0, "// header\n");
+        assert_invariants(&staged);
+        staged.replace_range(0, 10, "");
+        assert_invariants(&staged);
+
+        // Batch-splice multiple sorted non-overlapping edits in one linear rebuild.
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut src = String::new();
+        for i in 0..40 {
+            src.push_str(&format!("pub fn f_{i:02}() -> i32 {{ {i} }}\n"));
+        }
+        let file = root.join("batch.rs");
+        fs::write(&file, &src).unwrap();
+        let rev = file_rev(&file);
+
+        // Unsorted non-overlapping multi-line ReplaceLines edits -> batch-spliced atomically.
+        let mut edits = Vec::new();
+        for line in [35, 5, 20, 1, 40] {
+            let idx = line - 1;
+            edits.push(line_edit(
+                "batch.rs",
+                line,
+                line,
+                &format!("pub fn f_{idx:02}() -> i32 {{ {} }}\n", idx + 1000),
+                Some(&rev),
+            ));
+        }
+        let resp = run_edits(root, edits);
+        assert_eq!(resp.edit_status, EditStatus::Committed, "{resp:?}");
+        let after = fs::read_to_string(&file).unwrap();
+        for line in [1, 5, 20, 35, 40] {
+            let idx = line - 1;
+            assert!(
+                after.contains(&format!("pub fn f_{idx:02}() -> i32 {{ {} }}", idx + 1000)),
+                "missing updated f_{idx:02}"
+            );
+        }
+
+        // Multi-block + replace_all batch splice.
+        let resp2 = run_edits(
+            root,
+            vec![FileEdit::ReplaceBlocks {
+                path: "batch.rs".into(),
+                blocks: vec![
+                    TextBlock {
+                        target: "-> i32".into(),
+                        replacement: "-> i64".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: true,
+                    },
+                    TextBlock {
+                        target: "f_01() -> i64 { 1 }".into(),
+                        replacement: "f_01() -> i64 { 999 }".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: false,
+                    },
+                ],
+            }],
+        );
+        assert_eq!(resp2.edit_status, EditStatus::Committed, "{resp2:?}");
+        let after2 = fs::read_to_string(&file).unwrap();
+        assert!(!after2.contains("-> i32"));
+        assert!(after2.contains("f_01() -> i64 { 999 }"));
+    }
+
+    #[test]
+    fn best_effort_commit_preserves_prepare_failed_files_on_validation_conflict() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let bad = root.join("bad.rs");
+        let good = root.join("good.rs");
+        fs::write(&bad, "pub fn broken() -> i32 { 1 }\n").unwrap();
+        fs::write(&good, "pub fn ok() -> i32 { 1 }\n").unwrap();
+
+        let req = ApplyRequest {
+            worktree_root: None,
+            op_id: None,
+            edits: vec![
+                FileEdit::ReplaceSymbolBody {
+                    path: "bad.rs".into(),
+                    symbol: "broken".into(),
+                    replacement: "pub fn broken() -> i32 { ((( }".into(),
+                },
+                FileEdit::ReplaceSymbolBody {
+                    path: "good.rs".into(),
+                    symbol: "ok".into(),
+                    replacement: "pub fn ok() -> i32 { 2 }".into(),
+                },
+            ],
+            verify: None,
+            best_effort: true,
+        };
+        let prepared = prepare_edits(root, &req).unwrap();
+
+        // Mutate `good.rs` externally before commit so `validate_prepared_file` fails!
+        fs::write(&good, "pub fn ok() -> i32 { 99 }\n").unwrap();
+        let outcome = commit_prepared_edits_with_hooks(prepared, None, None, None, None).unwrap();
+        assert_eq!(outcome.response.edit_status, EditStatus::AbortedConflict);
+        let failed_paths: Vec<&str> = outcome
+            .response
+            .failed_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(
+            failed_paths.contains(&"bad.rs"),
+            "prepare_edits failed_files must be preserved: {:?}",
+            outcome.response.failed_files
+        );
+        assert!(
+            failed_paths.contains(&"good.rs"),
+            "validate_prepared_file conflict must also be reported: {:?}",
+            outcome.response.failed_files
+        );
+        assert!(
+            !outcome.response.ast_diagnostics.is_empty(),
+            "prepare_edits AST diagnostics should be preserved"
+        );
+    }
+
+    #[test]
+    fn block_batching_flushes_when_pending_edit_stitches_later_target() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        // 1a. Substring edit creating a match for a later block (`replace_all: true`):
+        // "old" -> "new" turns `foo_old_bar()` into `foo_new_bar()`, so both must be replaced.
+        let f1 = root.join("stitch_all.rs");
+        fs::write(&f1, "fn a() { foo_old_bar(); }\nfn b() { foo_new_bar(); }\n").unwrap();
+        let resp = run_edits(
+            root,
+            vec![FileEdit::ReplaceBlocks {
+                path: "stitch_all.rs".into(),
+                blocks: vec![
+                    TextBlock {
+                        target: "old".into(),
+                        replacement: "new".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: false,
+                    },
+                    TextBlock {
+                        target: "foo_new_bar()".into(),
+                        replacement: "baz()".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: true,
+                    },
+                ],
+            }],
+        );
+        assert_eq!(resp.edit_status, EditStatus::Committed, "{resp:?}");
+        assert_eq!(
+            fs::read_to_string(&f1).unwrap(),
+            "fn a() { baz(); }\nfn b() { baz(); }\n"
+        );
+
+        // 1b. Same case with `replace_all: false` MUST detect ambiguity across L1 and L2!
+        let f2 = root.join("stitch_ambig.rs");
+        let orig2 = "fn a() { foo_old_bar(); }\nfn b() { foo_new_bar(); }\n";
+        fs::write(&f2, orig2).unwrap();
+        let resp_ambig = run_edits(
+            root,
+            vec![FileEdit::ReplaceBlocks {
+                path: "stitch_ambig.rs".into(),
+                blocks: vec![
+                    TextBlock {
+                        target: "old".into(),
+                        replacement: "new".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: false,
+                    },
+                    TextBlock {
+                        target: "foo_new_bar()".into(),
+                        replacement: "baz()".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: false,
+                    },
+                ],
+            }],
+        );
+        assert_eq!(resp_ambig.edit_status, EditStatus::AbortedConflict);
+        assert!(
+            resp_ambig
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("ambiguous target"),
+            "{:?}",
+            resp_ambig.error
+        );
+        assert_eq!(fs::read_to_string(&f2).unwrap(), orig2);
+
+        // 2. Deletion-stitching: deleting `/*x*/` stitches `foo/*x*/bar` into `foobar` while
+        // another `foobar` already exists later in the file.
+        let f3 = root.join("stitch_del.rs");
+        fs::write(&f3, "fn a() { foo/*x*/bar(); }\nfn b() { foobar(); }\n").unwrap();
+        let resp_del = run_edits(
+            root,
+            vec![FileEdit::ReplaceBlocks {
+                path: "stitch_del.rs".into(),
+                blocks: vec![
+                    TextBlock {
+                        target: "/*x*/".into(),
+                        replacement: "".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: false,
+                    },
+                    TextBlock {
+                        target: "foobar()".into(),
+                        replacement: "qux()".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: true,
+                    },
+                ],
+            }],
+        );
+        assert_eq!(resp_del.edit_status, EditStatus::Committed, "{resp_del:?}");
+        assert_eq!(
+            fs::read_to_string(&f3).unwrap(),
+            "fn a() { qux(); }\nfn b() { qux(); }\n"
+        );
+
+        // 3. Boundary-stitching: `x_old` -> `x_foo` next to `_y` creates `foo_y` when another `foo_y` exists.
+        let f4 = root.join("stitch_boundary.rs");
+        fs::write(&f4, "fn a() { x_old_y(); }\nfn b() { foo_y(); }\n").unwrap();
+        let resp_b = run_edits(
+            root,
+            vec![FileEdit::ReplaceBlocks {
+                path: "stitch_boundary.rs".into(),
+                blocks: vec![
+                    TextBlock {
+                        target: "x_old".into(),
+                        replacement: "x_foo".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: false,
+                    },
+                    TextBlock {
+                        target: "foo_y".into(),
+                        replacement: "bar_z".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: true,
+                    },
+                ],
+            }],
+        );
+        assert_eq!(resp_b.edit_status, EditStatus::Committed, "{resp_b:?}");
+        assert_eq!(
+            fs::read_to_string(&f4).unwrap(),
+            "fn a() { x_bar_z(); }\nfn b() { bar_z(); }\n"
+        );
     }
 }

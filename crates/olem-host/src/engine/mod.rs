@@ -9,9 +9,8 @@ mod tests;
 use anyhow::Result;
 use ignore::WalkBuilder;
 use olem_edit::{
-    TxCommitMeta, TxCommittedReceipt, apply_edits_with_tx_receipt_and_hooks,
-    committed_journal_path_for_op, list_committed_journals, read_committed_journal,
-    recover_pending_journals,
+    TxCommitMeta, TxCommittedReceipt, committed_journal_path_for_op, list_committed_journals,
+    read_committed_journal, recover_pending_journals,
 };
 use olem_firewall::{is_sensitive_path, redact_secrets, redact_secrets_keep_lines};
 use olem_graph::{

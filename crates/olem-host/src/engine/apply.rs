@@ -385,203 +385,261 @@ impl OlemEngine {
         let edits_fingerprint = serde_json::to_vec(&req.edits)
             .map(|b| blake3::hash(&b).to_hex().to_string())
             .unwrap_or_default();
-        let now = now_secs();
         let verify_requested = req.verify.is_some();
+        let mut prepared = None;
 
-        // Serialize journal recovery, explicit `op_id` dedup, implicit candidate-hash dedup,
-        // edit commit, and SQLite indexing under `tx_mutex` + OS `TxLock`.
-        let _tx_guard = self.tx_mutex.lock().await;
-        check_not_cancelled(cancel_state.as_deref())?;
-        let lock_path_for_acquire = tx_lock_path.clone();
-        let tx_dir_for_recover = tx_dir.clone();
-        let cancel_for_lock = cancel_state.clone();
-        let os_tx_lock = tokio::task::spawn_blocking(move || -> Result<TxLock> {
-            let lock = TxLock::acquire_cancellable(
-                &lock_path_for_acquire,
-                TX_LOCK_TIMEOUT,
-                cancel_for_lock.as_deref(),
-            )?;
-            if cancel_for_lock
-                .as_deref()
-                .is_some_and(|s| s.load(Ordering::Acquire) == APPLY_CANCELLED)
-            {
-                anyhow::bail!("edit request cancelled because client disconnected before commit");
-            }
-            // Roll back any uncommitted `prepared-*.journal` from a prior crashed process BEFORE
-            // checking workspace file hashes for implicit idempotency.
-            recover_pending_journals(&tx_dir_for_recover)?;
-            Ok(lock)
-        })
-        .await??;
-
-        // 1. Explicit `op_id` idempotency lookup inside the commit lock (bound to worktree + edits)
-        if let Some(ref req_oid) = explicit_op_id {
-            let hit = {
-                let op_lock = self.op_lock_for(req_oid);
-                let _op_guard = op_lock.lock().await;
-                self.load_latest_op_record(req_oid).await
-            };
-            if let Some(mut rec) = hit {
-                let rec_canon = fs::canonicalize(&rec.worktree_root)
-                    .unwrap_or_else(|_| rec.worktree_root.clone());
-                let same_worktree = rec_canon == canon_root;
-                let same_edits = rec.edits_fingerprint == edits_fingerprint;
-                if !same_worktree || !same_edits {
-                    let detail = if !same_worktree && !same_edits {
-                        format!(
-                            "op_id '{req_oid}' is already bound to worktree '{}' with a different edits payload; use a distinct op_id",
-                            rec.worktree_root.display()
-                        )
-                    } else if !same_worktree {
-                        format!(
-                            "op_id '{req_oid}' is already bound to worktree '{}' (requested '{}'); use a distinct op_id",
-                            rec.worktree_root.display(),
-                            canon_root.display()
-                        )
-                    } else {
-                        format!(
-                            "op_id '{req_oid}' is already bound to a different edits payload; use a distinct op_id for new edits"
-                        )
-                    };
-                    let conflict_resp = ApplyResponse {
-                        op_id: Some(req_oid.clone()),
-                        edit_status: EditStatus::AbortedConflict,
-                        verify_status: if verify_requested {
-                            VerifyStatus::SkippedEditAborted
-                        } else {
-                            VerifyStatus::NotRequested
-                        },
-                        files: vec![],
-                        failed_files: vec![],
-                        ast_diagnostics: vec![],
-                        error: Some(detail),
-                        verify_report: None,
-                    };
-                    drop(os_tx_lock);
-                    return Ok((req_oid.clone(), conflict_resp, BTreeMap::new(), false));
-                }
-                check_not_cancelled(cancel_state.as_deref())?;
-                if let Some(ref cs) = cancel_state
-                    && cs
-                        .compare_exchange(
-                            APPLY_CANCEL_ARMED,
-                            APPLY_COMMIT_STARTED,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_err()
+        loop {
+            let now = now_secs();
+            // Serialize journal recovery, explicit `op_id` dedup, implicit candidate-hash dedup,
+            // edit commit, and SQLite indexing under `tx_mutex` + OS `TxLock`.
+            let _tx_guard = self.tx_mutex.lock().await;
+            check_not_cancelled(cancel_state.as_deref())?;
+            let lock_path_for_acquire = tx_lock_path.clone();
+            let tx_dir_for_recover = tx_dir.clone();
+            let cancel_for_lock = cancel_state.clone();
+            let os_tx_lock = tokio::task::spawn_blocking(move || -> Result<TxLock> {
+                let lock = TxLock::acquire_cancellable(
+                    &lock_path_for_acquire,
+                    TX_LOCK_TIMEOUT,
+                    cancel_for_lock.as_deref(),
+                )?;
+                if cancel_for_lock
+                    .as_deref()
+                    .is_some_and(|s| s.load(Ordering::Acquire) == APPLY_CANCELLED)
                 {
                     anyhow::bail!(
-                        "edit request cancelled because client disconnected before replay"
+                        "edit request cancelled because client disconnected before commit"
                     );
                 }
-                self.backfill_unpersisted_op_record(&mut rec, &wt_repo.worktree_id)
-                    .await;
-                drop(os_tx_lock);
-                return Ok(self.prepare_replayed_response(rec, verify_requested));
-            }
-        }
+                // Roll back any uncommitted `prepared-*.journal` from a prior crashed process BEFORE
+                // checking workspace file hashes for implicit idempotency.
+                recover_pending_journals(&tx_dir_for_recover)?;
+                Ok(lock)
+            })
+            .await??;
 
-        // 2. Implicit fingerprint idempotency lookup inside the commit lock:
-        // verify current workspace file hashes for EVERY candidate; if an older candidate
-        // (e.g. stale SQLite `op_fp:*` index) does not match disk, continue to subsequent sources
-        // including pending `committed-*.journal` files in `tx_dir`.
-        if explicit_op_id.is_none() && !edits_fingerprint.is_empty() {
-            let candidate_valid = |rec: &PersistedOpRecord| -> bool {
-                let rec_canon = fs::canonicalize(&rec.worktree_root)
-                    .unwrap_or_else(|_| rec.worktree_root.clone());
-                rec_canon == canon_root
-                    && rec.edits_fingerprint == edits_fingerprint
-                    && now.saturating_sub(rec.updated_at_secs) <= IDEMPOTENT_RETRY_WINDOW_SECS
-                    && matches!(
-                        rec.response.edit_status,
-                        EditStatus::Committed | EditStatus::PartiallyCommitted
-                    )
-                    && disk_matches_post_apply_hashes(&canon_root, &rec.post_apply_hashes)
-            };
-
-            let mut matched_rec: Option<PersistedOpRecord> = None;
-
-            // Source 1: in-memory `recent_ops` (newest first, checking disk hash per entry)
-            let mem_match = {
-                let g = self.recent_ops.lock();
-                g.order
-                    .iter()
-                    .rev()
-                    .filter_map(|id| g.by_id.get(id))
-                    .find(|rec| candidate_valid(rec))
-                    .cloned()
-            };
-            if let Some(mem_cand) = mem_match {
-                let refreshed = {
-                    let op_lock = self.op_lock_for(&mem_cand.op_id);
+            // 1. Explicit `op_id` idempotency lookup inside the commit lock (bound to worktree + edits)
+            if let Some(ref req_oid) = explicit_op_id {
+                let hit = {
+                    let op_lock = self.op_lock_for(req_oid);
                     let _op_guard = op_lock.lock().await;
-                    self.load_latest_op_record(&mem_cand.op_id)
-                        .await
-                        .unwrap_or(mem_cand)
+                    self.load_latest_op_record(req_oid).await
                 };
-                if candidate_valid(&refreshed) {
-                    matched_rec = Some(refreshed);
+                if let Some(mut rec) = hit {
+                    let rec_canon = fs::canonicalize(&rec.worktree_root)
+                        .unwrap_or_else(|_| rec.worktree_root.clone());
+                    let same_worktree = rec_canon == canon_root;
+                    let same_edits = rec.edits_fingerprint == edits_fingerprint;
+                    if !same_worktree || !same_edits {
+                        let detail = if !same_worktree && !same_edits {
+                            format!(
+                                "op_id '{req_oid}' is already bound to worktree '{}' with a different edits payload; use a distinct op_id",
+                                rec.worktree_root.display()
+                            )
+                        } else if !same_worktree {
+                            format!(
+                                "op_id '{req_oid}' is already bound to worktree '{}' (requested '{}'); use a distinct op_id",
+                                rec.worktree_root.display(),
+                                canon_root.display()
+                            )
+                        } else {
+                            format!(
+                                "op_id '{req_oid}' is already bound to a different edits payload; use a distinct op_id for new edits"
+                            )
+                        };
+                        let conflict_resp = ApplyResponse {
+                            op_id: Some(req_oid.clone()),
+                            edit_status: EditStatus::AbortedConflict,
+                            verify_status: if verify_requested {
+                                VerifyStatus::SkippedEditAborted
+                            } else {
+                                VerifyStatus::NotRequested
+                            },
+                            files: vec![],
+                            failed_files: vec![],
+                            ast_diagnostics: vec![],
+                            error: Some(detail),
+                            verify_report: None,
+                        };
+                        drop(os_tx_lock);
+                        return Ok((req_oid.clone(), conflict_resp, BTreeMap::new(), false));
+                    }
+                    check_not_cancelled(cancel_state.as_deref())?;
+                    if let Some(ref cs) = cancel_state
+                        && cs
+                            .compare_exchange(
+                                APPLY_CANCEL_ARMED,
+                                APPLY_COMMIT_STARTED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_err()
+                    {
+                        anyhow::bail!(
+                            "edit request cancelled because client disconnected before replay"
+                        );
+                    }
+                    self.backfill_unpersisted_op_record(&mut rec, &wt_repo.worktree_id)
+                        .await;
+                    drop(os_tx_lock);
+                    return Ok(self.prepare_replayed_response(rec, verify_requested));
                 }
             }
 
-            // Source 2: worktree-scoped SQLite `op_fp:<worktree_id>:<fp>` index
-            let mut checked_scoped_oid: Option<String> = None;
-            if matched_rec.is_none() {
-                check_not_cancelled(cancel_state.as_deref())?;
-                let scoped_fp_key = format!("op_fp:{}:{edits_fingerprint}", wt_repo.worktree_id);
-                if let Some(oid) = self.store.kv_get(scoped_fp_key).await.ok().flatten() {
-                    let loaded = {
-                        let op_lock = self.op_lock_for(&oid);
+            // 2. Implicit fingerprint idempotency lookup inside the commit lock:
+            // verify current workspace file hashes for EVERY candidate; if an older candidate
+            // (e.g. stale SQLite `op_fp:*` index) does not match disk, continue to subsequent sources
+            // including pending `committed-*.journal` files in `tx_dir`.
+            if explicit_op_id.is_none() && !edits_fingerprint.is_empty() {
+                let candidate_valid = |rec: &PersistedOpRecord| -> bool {
+                    let rec_canon = fs::canonicalize(&rec.worktree_root)
+                        .unwrap_or_else(|_| rec.worktree_root.clone());
+                    rec_canon == canon_root
+                        && rec.edits_fingerprint == edits_fingerprint
+                        && now.saturating_sub(rec.updated_at_secs) <= IDEMPOTENT_RETRY_WINDOW_SECS
+                        && matches!(
+                            rec.response.edit_status,
+                            EditStatus::Committed | EditStatus::PartiallyCommitted
+                        )
+                        && disk_matches_post_apply_hashes(&canon_root, &rec.post_apply_hashes)
+                };
+
+                let mut matched_rec: Option<PersistedOpRecord> = None;
+
+                // Source 1: in-memory `recent_ops` (newest first, checking disk hash per entry)
+                let mem_match = {
+                    let g = self.recent_ops.lock();
+                    g.order
+                        .iter()
+                        .rev()
+                        .filter_map(|id| g.by_id.get(id))
+                        .find(|rec| candidate_valid(rec))
+                        .cloned()
+                };
+                if let Some(mem_cand) = mem_match {
+                    let refreshed = {
+                        let op_lock = self.op_lock_for(&mem_cand.op_id);
                         let _op_guard = op_lock.lock().await;
-                        self.load_latest_op_record(&oid).await
+                        self.load_latest_op_record(&mem_cand.op_id)
+                            .await
+                            .unwrap_or(mem_cand)
                     };
-                    checked_scoped_oid = Some(oid);
-                    if let Some(rec) = loaded
-                        && candidate_valid(&rec)
-                    {
-                        matched_rec = Some(rec);
+                    if candidate_valid(&refreshed) {
+                        matched_rec = Some(refreshed);
                     }
                 }
-            }
 
-            // Source 3: legacy unscoped SQLite `op_fp:<fp>` index (if distinct `op_id`)
-            if matched_rec.is_none() {
-                check_not_cancelled(cancel_state.as_deref())?;
-                if let Some(oid) = self
-                    .store
-                    .kv_get(format!("op_fp:{edits_fingerprint}"))
-                    .await
-                    .ok()
-                    .flatten()
-                    && checked_scoped_oid.as_deref() != Some(oid.as_str())
-                {
-                    let loaded = {
-                        let op_lock = self.op_lock_for(&oid);
-                        let _op_guard = op_lock.lock().await;
-                        self.load_latest_op_record(&oid).await
-                    };
-                    if let Some(rec) = loaded
-                        && candidate_valid(&rec)
-                    {
-                        matched_rec = Some(rec);
+                // Source 2: worktree-scoped SQLite `op_fp:<worktree_id>:<fp>` index
+                let mut checked_scoped_oid: Option<String> = None;
+                if matched_rec.is_none() {
+                    check_not_cancelled(cancel_state.as_deref())?;
+                    let scoped_fp_key =
+                        format!("op_fp:{}:{edits_fingerprint}", wt_repo.worktree_id);
+                    if let Some(oid) = self.store.kv_get(scoped_fp_key).await.ok().flatten() {
+                        let loaded = {
+                            let op_lock = self.op_lock_for(&oid);
+                            let _op_guard = op_lock.lock().await;
+                            self.load_latest_op_record(&oid).await
+                        };
+                        checked_scoped_oid = Some(oid);
+                        if let Some(rec) = loaded
+                            && candidate_valid(&rec)
+                        {
+                            matched_rec = Some(rec);
+                        }
                     }
+                }
+
+                // Source 3: legacy unscoped SQLite `op_fp:<fp>` index (if distinct `op_id`)
+                if matched_rec.is_none() {
+                    check_not_cancelled(cancel_state.as_deref())?;
+                    if let Some(oid) = self
+                        .store
+                        .kv_get(format!("op_fp:{edits_fingerprint}"))
+                        .await
+                        .ok()
+                        .flatten()
+                        && checked_scoped_oid.as_deref() != Some(oid.as_str())
+                    {
+                        let loaded = {
+                            let op_lock = self.op_lock_for(&oid);
+                            let _op_guard = op_lock.lock().await;
+                            self.load_latest_op_record(&oid).await
+                        };
+                        if let Some(rec) = loaded
+                            && candidate_valid(&rec)
+                        {
+                            matched_rec = Some(rec);
+                        }
+                    }
+                }
+
+                // Source 4: pending durable committed journals (and legacy receipts) in `tx_dir`
+                if matched_rec.is_none() {
+                    matched_rec = find_tx_committed_record_by_fingerprint(
+                        &tx_dir,
+                        &canon_root,
+                        &edits_fingerprint,
+                        now,
+                    );
+                }
+
+                if let Some(mut rec) = matched_rec {
+                    check_not_cancelled(cancel_state.as_deref())?;
+                    if let Some(ref cs) = cancel_state
+                        && cs
+                            .compare_exchange(
+                                APPLY_CANCEL_ARMED,
+                                APPLY_COMMIT_STARTED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_err()
+                    {
+                        anyhow::bail!(
+                            "edit request cancelled because client disconnected before replay"
+                        );
+                    }
+                    self.backfill_unpersisted_op_record(&mut rec, &wt_repo.worktree_id)
+                        .await;
+                    drop(os_tx_lock);
+                    return Ok(self.prepare_replayed_response(rec, verify_requested));
                 }
             }
 
-            // Source 4: pending durable committed journals (and legacy receipts) in `tx_dir`
-            if matched_rec.is_none() {
-                matched_rec = find_tx_committed_record_by_fingerprint(
-                    &tx_dir,
-                    &canon_root,
-                    &edits_fingerprint,
-                    now,
+            check_not_cancelled(cancel_state.as_deref())?;
+
+            if prepared.is_none() {
+                drop(os_tx_lock);
+                drop(_tx_guard);
+                let root_for_prepare = canon_root.clone();
+                let mut req_for_prepare = req.clone();
+                req_for_prepare.op_id = Some(op_id.clone());
+                prepared = Some(
+                    tokio::task::spawn_blocking(move || {
+                        olem_edit::prepare_edits(&root_for_prepare, &req_for_prepare)
+                    })
+                    .await??,
                 );
-            }
-
-            if let Some(mut rec) = matched_rec {
                 check_not_cancelled(cancel_state.as_deref())?;
-                if let Some(ref cs) = cancel_state
+                continue;
+            }
+            let prepared = prepared.take().unwrap();
+            let tx_dir_for_edit = tx_dir.clone();
+            let commit_ts = now_secs();
+            let commit_meta = TxCommitMeta {
+                op_id: op_id.clone(),
+                edits_fingerprint: edits_fingerprint.clone(),
+                active_verify_instance: self.runtime_instance_id.to_string(),
+                active_verify_pid: std::process::id(),
+                updated_at_secs: commit_ts,
+            };
+            let cancel_for_edit = cancel_state.clone();
+            let (outcome, os_tx_lock) = tokio::task::spawn_blocking(move || -> Result<_> {
+                // Linearization point: atomically transition `ARMED -> COMMIT_STARTED` right before
+                // preparing or staging any file on disk. If the client already disconnected (`CANCELLED`),
+                // abort cleanly with zero workspace mutations and zero journals.
+                if let Some(ref cs) = cancel_for_edit
                     && cs
                         .compare_exchange(
                             APPLY_CANCEL_ARMED,
@@ -592,216 +650,177 @@ impl OlemEngine {
                         .is_err()
                 {
                     anyhow::bail!(
-                        "edit request cancelled because client disconnected before replay"
+                        "edit request cancelled because client disconnected before disk write"
                     );
                 }
-                self.backfill_unpersisted_op_record(&mut rec, &wt_repo.worktree_id)
-                    .await;
-                drop(os_tx_lock);
-                return Ok(self.prepare_replayed_response(rec, verify_requested));
-            }
-        }
-
-        check_not_cancelled(cancel_state.as_deref())?;
-
-        // 3. Apply file edits while keeping OS `TxLock` held across unified journal commit + SQLite write
-        let root_for_edit = canon_root.clone();
-        let tx_dir_for_edit = tx_dir.clone();
-        let mut req_for_edit = req.clone();
-        req_for_edit.op_id = Some(op_id.clone());
-        let commit_ts = now_secs();
-        let commit_meta = TxCommitMeta {
-            op_id: op_id.clone(),
-            edits_fingerprint: edits_fingerprint.clone(),
-            active_verify_instance: self.runtime_instance_id.to_string(),
-            active_verify_pid: std::process::id(),
-            updated_at_secs: commit_ts,
-        };
-        let cancel_for_edit = cancel_state.clone();
-        let (outcome, os_tx_lock) = tokio::task::spawn_blocking(move || -> Result<_> {
-            // Linearization point: atomically transition `ARMED -> COMMIT_STARTED` right before
-            // preparing or staging any file on disk. If the client already disconnected (`CANCELLED`),
-            // abort cleanly with zero workspace mutations and zero journals.
-            if let Some(ref cs) = cancel_for_edit
-                && cs
-                    .compare_exchange(
-                        APPLY_CANCEL_ARMED,
-                        APPLY_COMMIT_STARTED,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
+                let rename_fault = |_: usize, rel: &str| -> Result<()> {
+                    anyhow::bail!(
+                        "injected interruption after file write '{rel}' before journal commit"
                     )
-                    .is_err()
-            {
-                anyhow::bail!(
-                    "edit request cancelled because client disconnected before disk write"
-                );
-            }
-            let rename_fault = |_: usize, rel: &str| -> Result<()> {
-                anyhow::bail!(
-                    "injected interruption after file write '{rel}' before journal commit"
-                )
-            };
-            let commit_fault = |jpath: &Path| -> Result<()> {
-                anyhow::bail!(
-                    "injected interruption after journal commit '{}' before SQLite write",
-                    jpath.display()
-                )
-            };
-            let post_rename_hook: olem_edit::PostRenameHook<'_> =
-                if fault_boundary == Some(CommitFaultBoundary::AfterFileWriteBeforeJournalCommit) {
+                };
+                let commit_fault = |jpath: &Path| -> Result<()> {
+                    anyhow::bail!(
+                        "injected interruption after journal commit '{}' before SQLite write",
+                        jpath.display()
+                    )
+                };
+                let post_rename_hook: olem_edit::PostRenameHook<'_> = if fault_boundary
+                    == Some(CommitFaultBoundary::AfterFileWriteBeforeJournalCommit)
+                {
                     Some(&rename_fault)
                 } else {
                     None
                 };
-            let post_commit_hook: olem_edit::PostCommitJournalHook<'_> =
-                if fault_boundary == Some(CommitFaultBoundary::AfterJournalCommitBeforeSqlite) {
+                let post_commit_hook: olem_edit::PostCommitJournalHook<'_> = if fault_boundary
+                    == Some(CommitFaultBoundary::AfterJournalCommitBeforeSqlite)
+                {
                     Some(&commit_fault)
                 } else {
                     None
                 };
-            let out = apply_edits_with_tx_receipt_and_hooks(
-                &root_for_edit,
-                Some(&tx_dir_for_edit),
-                &req_for_edit,
-                Some(&commit_meta),
-                post_rename_hook,
-                post_commit_hook,
-            )?;
-            Ok((out, os_tx_lock))
-        })
-        .await??;
+                let out = olem_edit::commit_prepared_edits_with_hooks(
+                    prepared,
+                    Some(&tx_dir_for_edit),
+                    Some(&commit_meta),
+                    post_rename_hook,
+                    post_commit_hook,
+                )?;
+                Ok((out, os_tx_lock))
+            })
+            .await??;
 
-        let mut resp = outcome.response;
-        resp.op_id = Some(op_id.clone());
-        let post_hashes = outcome.post_apply_hashes;
+            let mut resp = outcome.response;
+            resp.op_id = Some(op_id.clone());
+            let post_hashes = outcome.post_apply_hashes;
 
-        if matches!(
-            resp.edit_status,
-            EditStatus::Committed | EditStatus::PartiallyCommitted
-        ) {
-            let _ = fs::remove_file(wt_repo.l0_cache_path());
-            let _ = fs::remove_file(wt_repo.l0_stamp_path());
-            invalidate_walk_cache_for_root(&canon_root);
+            if matches!(
+                resp.edit_status,
+                EditStatus::Committed | EditStatus::PartiallyCommitted
+            ) {
+                let _ = fs::remove_file(wt_repo.l0_cache_path());
+                let _ = fs::remove_file(wt_repo.l0_stamp_path());
+                invalidate_walk_cache_for_root(&canon_root);
 
-            // Invalidate stale pre-edit hashes across sessions without fabricating fake read entries
-            // for sessions that have not yet received the post-edit body text.
-            self.invalidate_stale_read_hashes_on_apply(&canon_root, &post_hashes);
+                // Invalidate stale pre-edit hashes across sessions without fabricating fake read entries
+                // for sessions that have not yet received the post-edit body text.
+                self.invalidate_stale_read_hashes_on_apply(&canon_root, &post_hashes);
 
-            let warm_root = canon_root.clone();
+                let warm_root = canon_root.clone();
 
-            let in_progress = resp.edit_status == EditStatus::Committed && req.verify.is_some();
-            let mut rec = PersistedOpRecord {
-                op_id: op_id.clone(),
-                worktree_root: canon_root,
-                edits_fingerprint: edits_fingerprint.clone(),
-                post_apply_hashes: post_hashes.clone(),
-                in_progress,
-                verify_attempt: 0,
-                latest_verify_req_ns: 0,
-                state_seq: 1,
-                active_verify_instance: if in_progress {
-                    self.runtime_instance_id.to_string()
-                } else {
-                    String::new()
-                },
-                active_verify_pid: if in_progress { std::process::id() } else { 0 },
-                verified_by_instance: String::new(),
-                verified_env_fingerprint: String::new(),
-                response: resp.clone(),
-                updated_at_secs: commit_ts,
-                receipt_persisted: true,
-                pending_persist_warning: None,
-            };
-            let fp_key = (!edits_fingerprint.is_empty())
-                .then(|| format!("op_fp:{}:{edits_fingerprint}", wt_repo.worktree_id));
-            let mut spawn_backfill = false;
-            {
-                let op_lock = self.op_lock_for(&op_id);
-                let _op_guard = op_lock.lock().await;
-                // `committed-<hash>.journal` is ALREADY atomically renamed & dir-synced by
-                // `olem-edit` Phase 5 before returning `Committed`. Attempt a bounded fast SQLite
-                // write: when unlocked it finishes in ~0.3 ms; when another process holds the
-                // SQLite write lock it returns `DeferredBusy` after 15 ms so the caller still gets
-                // `Committed` + `op_id` immediately without timing out, leaving `committed-*.journal`
-                // on disk and scheduling transparent post-unlock backfill.
-                match self
-                    .write_op_record_to_sqlite(&rec, fp_key.as_deref())
-                    .await
-                {
-                    Ok(KvWriteOutcome::Written) => {
-                        if fault_boundary
-                            == Some(CommitFaultBoundary::AfterSqliteBeforeJournalUnlink)
-                        {
-                            anyhow::bail!(
-                                "injected interruption after SQLite write before unlinking committed journal for op_id={op_id}"
-                            );
-                        }
-                        remove_tx_committed_artifacts(&tx_dir, &op_id);
-                        self.flush_other_committed_records(&tx_dir, &op_id).await;
-                    }
-                    Ok(KvWriteOutcome::DeferredBusy) => {
-                        rec.receipt_persisted = false;
-                        rec.pending_persist_warning = None;
-                        spawn_backfill = true;
-                    }
-                    Err(persist_err) => {
-                        let msg = format!(
-                            "edits committed durably on disk (op_id={op_id}), but failed to persist recovery receipt in SQLite: {persist_err}; file changes are already applied"
-                        );
-                        rec.receipt_persisted = false;
-                        rec.pending_persist_warning = Some(msg.clone());
-                        resp.error = merge_optional_errors(resp.error.take(), Some(msg));
-                    }
-                }
-                // Always retain committed edit state in memory even if SQLite write failed so
-                // same-process retries never duplicate the edit and can backfill the receipt.
-                let mut g = self.recent_ops.lock();
-                g.upsert(rec);
-            }
-            if spawn_backfill {
-                self.spawn_deferred_receipt_backfill(
-                    op_id.clone(),
-                    wt_repo.worktree_id.clone(),
-                    tx_dir.clone(),
-                );
-            } else if fault_boundary.is_none()
-                && std::env::var("OLEM_DISABLE_BG_WARMUP").ok().as_deref() != Some("1")
-                && resp.files.iter().any(|f| {
-                    let p = f.path.as_str();
-                    p.ends_with(".rs")
-                        || p.ends_with("Cargo.toml")
-                        || p.ends_with(".ts")
-                        || p.ends_with(".tsx")
-                        || p.ends_with(".mts")
-                        || p.ends_with(".cts")
-                        || p.ends_with(".js")
-                        || p.ends_with(".jsx")
-                        || p.ends_with("tsconfig.json")
-                        || p.ends_with("package.json")
-                })
-            {
-                let should_spawn = {
-                    let mut g = self.semantic_warm_inflight.lock();
-                    g.insert(warm_root.clone())
+                let in_progress = resp.edit_status == EditStatus::Committed && req.verify.is_some();
+                let mut rec = PersistedOpRecord {
+                    op_id: op_id.clone(),
+                    worktree_root: canon_root,
+                    edits_fingerprint: edits_fingerprint.clone(),
+                    post_apply_hashes: post_hashes.clone(),
+                    in_progress,
+                    verify_attempt: 0,
+                    latest_verify_req_ns: 0,
+                    state_seq: 1,
+                    active_verify_instance: if in_progress {
+                        self.runtime_instance_id.to_string()
+                    } else {
+                        String::new()
+                    },
+                    active_verify_pid: if in_progress { std::process::id() } else { 0 },
+                    verified_by_instance: String::new(),
+                    verified_env_fingerprint: String::new(),
+                    response: resp.clone(),
+                    updated_at_secs: commit_ts,
+                    receipt_persisted: true,
+                    pending_persist_warning: None,
                 };
-                if should_spawn {
-                    let eng = self.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        if !eng.shutdown_flag.load(Ordering::Acquire) {
-                            let _ = eng.ensure_semantic_snapshots_arc(&warm_root).await;
+                let fp_key = (!edits_fingerprint.is_empty())
+                    .then(|| format!("op_fp:{}:{edits_fingerprint}", wt_repo.worktree_id));
+                let mut spawn_backfill = false;
+                {
+                    let op_lock = self.op_lock_for(&op_id);
+                    let _op_guard = op_lock.lock().await;
+                    // `committed-<hash>.journal` is ALREADY atomically renamed & dir-synced by
+                    // `olem-edit` Phase 5 before returning `Committed`. Attempt a bounded fast SQLite
+                    // write: when unlocked it finishes in ~0.3 ms; when another process holds the
+                    // SQLite write lock it returns `DeferredBusy` after 15 ms so the caller still gets
+                    // `Committed` + `op_id` immediately without timing out, leaving `committed-*.journal`
+                    // on disk and scheduling transparent post-unlock backfill.
+                    match self
+                        .write_op_record_to_sqlite(&rec, fp_key.as_deref())
+                        .await
+                    {
+                        Ok(KvWriteOutcome::Written) => {
+                            if fault_boundary
+                                == Some(CommitFaultBoundary::AfterSqliteBeforeJournalUnlink)
+                            {
+                                anyhow::bail!(
+                                    "injected interruption after SQLite write before unlinking committed journal for op_id={op_id}"
+                                );
+                            }
+                            remove_tx_committed_artifacts(&tx_dir, &op_id);
+                            self.flush_other_committed_records(&tx_dir, &op_id).await;
                         }
-                        eng.semantic_warm_inflight.lock().remove(&warm_root);
-                    });
+                        Ok(KvWriteOutcome::DeferredBusy) => {
+                            rec.receipt_persisted = false;
+                            rec.pending_persist_warning = None;
+                            spawn_backfill = true;
+                        }
+                        Err(persist_err) => {
+                            let msg = format!(
+                                "edits committed durably on disk (op_id={op_id}), but failed to persist recovery receipt in SQLite: {persist_err}; file changes are already applied"
+                            );
+                            rec.receipt_persisted = false;
+                            rec.pending_persist_warning = Some(msg.clone());
+                            resp.error = merge_optional_errors(resp.error.take(), Some(msg));
+                        }
+                    }
+                    // Always retain committed edit state in memory even if SQLite write failed so
+                    // same-process retries never duplicate the edit and can backfill the receipt.
+                    let mut g = self.recent_ops.lock();
+                    g.upsert(rec);
                 }
+                if spawn_backfill {
+                    self.spawn_deferred_receipt_backfill(
+                        op_id.clone(),
+                        wt_repo.worktree_id.clone(),
+                        tx_dir.clone(),
+                    );
+                } else if fault_boundary.is_none()
+                    && std::env::var("OLEM_DISABLE_BG_WARMUP").ok().as_deref() != Some("1")
+                    && resp.files.iter().any(|f| {
+                        let p = f.path.as_str();
+                        p.ends_with(".rs")
+                            || p.ends_with("Cargo.toml")
+                            || p.ends_with(".ts")
+                            || p.ends_with(".tsx")
+                            || p.ends_with(".mts")
+                            || p.ends_with(".cts")
+                            || p.ends_with(".js")
+                            || p.ends_with(".jsx")
+                            || p.ends_with("tsconfig.json")
+                            || p.ends_with("package.json")
+                    })
+                {
+                    let should_spawn = {
+                        let mut g = self.semantic_warm_inflight.lock();
+                        g.insert(warm_root.clone())
+                    };
+                    if should_spawn {
+                        let eng = self.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            if !eng.shutdown_flag.load(Ordering::Acquire) {
+                                let _ = eng.ensure_semantic_snapshots_arc(&warm_root).await;
+                            }
+                            eng.semantic_warm_inflight.lock().remove(&warm_root);
+                        });
+                    }
+                }
+                record_apply_continuity(&wt_repo, &resp);
             }
-            record_apply_continuity(&wt_repo, &resp);
+
+            drop(os_tx_lock);
+            drop(_tx_guard);
+
+            return Ok((op_id, resp, post_hashes, false));
         }
-
-        drop(os_tx_lock);
-        drop(_tx_guard);
-
-        Ok((op_id, resp, post_hashes, false))
     }
 
     /// Marks a committed operation as actively undergoing (re-)verification inside an atomic
@@ -1535,5 +1554,239 @@ impl OlemEngine {
         }
 
         Ok(resp)
+    }
+}
+
+#[cfg(test)]
+mod preparation_tests {
+    use super::*;
+    use olem_proto::FileEdit;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+    use tempfile::tempdir;
+
+    fn gated_sidecar(
+        root: &Path,
+    ) -> (
+        tokio::sync::oneshot::Receiver<serde_json::Value>,
+        mpsc::Sender<()>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        fs::create_dir_all(root.join(".olem")).unwrap();
+        fs::write(
+            root.join(".olem/config.toml"),
+            format!("[sidecar]\nendpoint = \"http://{endpoint}\"\ntimeout_ms = 10000\n"),
+        )
+        .unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let payload = loop {
+                let mut buf = [0; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header = std::str::from_utf8(&raw[..end]).unwrap();
+                    let length: usize = header
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    if raw.len() >= end + 4 + length {
+                        break serde_json::from_slice::<serde_json::Value>(
+                            &raw[end + 4..end + 4 + length],
+                        )
+                        .unwrap();
+                    }
+                }
+            };
+            let _ = seen_tx.send(payload);
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            let body =
+                serde_json::json!({"choices": [{"message": {"content": "merged\n"}}]}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        (seen_rx, release_tx, worker)
+    }
+
+    fn draft_request() -> ApplyRequest {
+        ApplyRequest {
+            edits: vec![FileEdit::FastApplyDraft {
+                path: "draft.txt".into(),
+                draft: "merge".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_sidecar_releases_both_commit_locks_and_rejects_stale_text() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("draft.txt"), "original\n").unwrap();
+        let (seen, release, server) = gated_sidecar(root);
+        let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+        let other = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+        let pending_engine = engine.clone();
+        let pending =
+            tokio::spawn(async move { pending_engine.apply_commit_only(draft_request()).await });
+        tokio::time::timeout(Duration::from_secs(3), seen)
+            .await
+            .unwrap()
+            .unwrap();
+        let unrelated = tokio::time::timeout(Duration::from_secs(2), async {
+            for (eng, path) in [(&engine, "same-engine.txt"), (&other, "other-engine.txt")] {
+                let (_, response, _, _) = eng
+                    .apply_commit_only(ApplyRequest {
+                        edits: vec![FileEdit::CreateFile {
+                            path: path.into(),
+                            create: "independent\n".into(),
+                            overwrite: false,
+                        }],
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(response.edit_status, EditStatus::Committed);
+            }
+        })
+        .await;
+        fs::write(root.join("draft.txt"), "external change\n").unwrap();
+        release.send(()).unwrap();
+        let (_, response, _, _) = pending.await.unwrap().unwrap();
+        server.join().unwrap();
+        assert!(unrelated.is_ok(), "sidecar held a commit lock");
+        assert_eq!(response.edit_status, EditStatus::AbortedConflict);
+        assert_eq!(
+            fs::read_to_string(root.join("draft.txt")).unwrap(),
+            "external change\n"
+        );
+        engine.shutdown().await;
+        other.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn draft_preparation_stays_cancellable_without_creating_journals() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("draft.txt"), "original\n").unwrap();
+        let (seen, release, server) = gated_sidecar(root);
+        let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+        let state = Arc::new(AtomicU8::new(APPLY_CANCEL_ARMED));
+        let task_state = state.clone();
+        let pending_engine = engine.clone();
+        let pending = tokio::spawn(async move {
+            pending_engine
+                .apply_commit_only_cancellable(draft_request(), Some(task_state))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), seen)
+            .await
+            .unwrap()
+            .unwrap();
+        let cancelled = state.compare_exchange(
+            APPLY_CANCEL_ARMED,
+            APPLY_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        release.send(()).unwrap();
+        let result = pending.await.unwrap();
+        server.join().unwrap();
+        assert!(cancelled.is_ok());
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(
+            fs::read_to_string(root.join("draft.txt")).unwrap(),
+            "original\n"
+        );
+        assert!(
+            fs::read_dir(engine.repo.tx_dir())
+                .map(|entries| entries
+                    .flatten()
+                    .all(|e| e.path().extension().is_none_or(|x| x != "journal")))
+                .unwrap_or(true)
+        );
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn inference_rechecks_explicit_and_implicit_replay_before_commit() {
+        for explicit in [false, true] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            fs::write(root.join("draft.txt"), "original\n").unwrap();
+            let (seen, release, server) = gated_sidecar(root);
+            let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+            let mut req = draft_request();
+            req.op_id = explicit.then(|| "same-op".into());
+            let task_req = req.clone();
+            let pending_engine = engine.clone();
+            let pending =
+                tokio::spawn(async move { pending_engine.apply_commit_only(task_req).await });
+            tokio::time::timeout(Duration::from_secs(3), seen)
+                .await
+                .unwrap()
+                .unwrap();
+            let fingerprint = blake3::hash(&serde_json::to_vec(&req.edits).unwrap())
+                .to_hex()
+                .to_string();
+            let meta = TxCommitMeta {
+                op_id: "same-op".into(),
+                edits_fingerprint: fingerprint,
+                active_verify_instance: String::new(),
+                active_verify_pid: 0,
+                updated_at_secs: now_secs(),
+            };
+            let _guard = engine.tx_mutex.lock().await;
+            let lock =
+                TxLock::acquire_cancellable(engine.repo.tx_lock_path(), TX_LOCK_TIMEOUT, None)
+                    .unwrap();
+            olem_edit::apply_edits_with_tx_receipt_and_hooks(
+                root,
+                Some(&engine.repo.tx_dir()),
+                &ApplyRequest {
+                    edits: vec![FileEdit::CreateFile {
+                        path: "draft.txt".into(),
+                        create: "other committed result\n".into(),
+                        overwrite: true,
+                    }],
+                    ..Default::default()
+                },
+                Some(&meta),
+                None,
+                None,
+            )
+            .unwrap();
+            drop(lock);
+            drop(_guard);
+            release.send(()).unwrap();
+            let (op_id, response, _, replayed) = pending.await.unwrap().unwrap();
+            server.join().unwrap();
+            assert!(replayed);
+            assert_eq!(op_id, "same-op");
+            assert_eq!(response.edit_status, EditStatus::Committed);
+            assert_eq!(
+                fs::read_to_string(root.join("draft.txt")).unwrap(),
+                "other committed result\n"
+            );
+            engine.shutdown().await;
+        }
     }
 }
