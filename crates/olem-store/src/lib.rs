@@ -7,10 +7,11 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use uuid::Uuid;
 
 const SPILL_CHUNK_TARGET_BYTES: usize = 1200;
@@ -19,6 +20,18 @@ const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5000;
 const WRITER_STEP_BUSY_TIMEOUT_MS: u64 = 15;
 const WRITER_RETRY_BACKOFF_MS: u64 = 20;
 const READ_POOL_SIZE: usize = 4;
+const WRITER_QUEUE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_MAX_UNREFERENCED_AST_BYTES: u64 = 128 * 1024 * 1024;
+const VANISHED_WORKTREE_GRACE_MS: i64 = 604_800_000;
+const WORKTREE_ROOT_KV_PREFIX: &str = "wt_root:";
+const MAINTENANCE_INTERVAL_MS: i64 = 600_000;
+const AST_MAINTENANCE_KEY: &str = "__olem:ast_maintenance:v1";
+const RETENTION_MAINTENANCE_KEY: &str = "__olem:retention_maintenance:v1";
+
+/// Returns the lowercase hexadecimal BLAKE3 digest of `bytes`.
+pub fn blake3_hex(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
 
 /// Outcome of a bounded-wait SQLite KV batch write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,8 +123,14 @@ enum StoreCmd {
     },
     WorktreeOverlaySave {
         worktree_id: String,
+        worktree_root: Option<String>,
         base_commit: Option<String>,
         entries: Vec<OverlayFileEntry>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    WorktreeRootRegister {
+        worktree_id: String,
+        worktree_root: String,
         reply: oneshot::Sender<Result<()>>,
     },
     WorktreeOverlayLoad {
@@ -121,6 +140,13 @@ enum StoreCmd {
     SpillPut {
         source: String,
         content: String,
+        reply: oneshot::Sender<Result<SpillMetadata>>,
+    },
+    SpillPutPrechunked {
+        source: String,
+        content_hash: String,
+        total_bytes: usize,
+        chunks: Arc<[String]>,
         reply: oneshot::Sender<Result<SpillMetadata>>,
     },
     SpillEnsureIndexed {
@@ -224,6 +250,11 @@ enum StoreCmd {
     },
 }
 
+struct QueuedStoreCmd {
+    cmd: StoreCmd,
+    _write_permit: Option<OwnedSemaphorePermit>,
+}
+
 pub const CURRENT_SCHEMA_VERSION: i32 = 4;
 type AstBlobMap = HashMap<(String, String), Vec<u8>>;
 
@@ -238,6 +269,7 @@ pub struct RetentionPolicy {
     pub max_op_receipts: usize,
     pub max_fix_clues: usize,
     pub max_unreferenced_ast_rows: usize,
+    pub max_unreferenced_ast_bytes: u64,
 }
 
 impl Default for RetentionPolicy {
@@ -253,6 +285,7 @@ impl Default for RetentionPolicy {
             max_op_receipts: 500,
             max_fix_clues: 1_000,
             max_unreferenced_ast_rows: 5_000,
+            max_unreferenced_ast_bytes: DEFAULT_MAX_UNREFERENCED_AST_BYTES,
         }
     }
 }
@@ -289,7 +322,7 @@ pub struct SpillMetadata {
     pub total_chunks: usize,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AstCacheMaintenanceStats {
     pub total_rows: usize,
     pub total_bytes: usize,
@@ -324,6 +357,7 @@ struct ReaderPool {
     slots: [std::sync::Mutex<Option<Connection>>; READ_POOL_SIZE],
     next_idx: std::sync::atomic::AtomicUsize,
     closed: std::sync::atomic::AtomicBool,
+    permits: Arc<Semaphore>,
 }
 
 enum ReadAttempt<T, F> {
@@ -339,12 +373,18 @@ impl ReaderPool {
             slots: std::array::from_fn(|_| std::sync::Mutex::new(None)),
             next_idx: std::sync::atomic::AtomicUsize::new(0),
             closed: std::sync::atomic::AtomicBool::new(is_in_memory),
+            permits: Arc::new(Semaphore::new(READ_POOL_SIZE)),
         }
     }
 
     fn close_all(&self) {
         self.closed
             .store(true, std::sync::atomic::Ordering::Release);
+        self.permits.close();
+        self.release_all();
+    }
+
+    fn release_all(&self) {
         for slot in &self.slots {
             let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
             let _ = guard.take();
@@ -352,16 +392,122 @@ impl ReaderPool {
     }
 }
 
+struct SpillIndexFlightGuard {
+    inflight: Arc<std::sync::Mutex<HashMap<String, Arc<Notify>>>>,
+    spill_id: String,
+    notify: Arc<Notify>,
+}
+
+impl Drop for SpillIndexFlightGuard {
+    fn drop(&mut self) {
+        let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+        if map
+            .get(&self.spill_id)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.notify))
+        {
+            map.remove(&self.spill_id);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+struct WriterBudgetCloseGuard(Arc<Semaphore>);
+
+impl Drop for WriterBudgetCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+fn estimate_semantic_snapshot_bytes(snapshot: &SemanticIndexSnapshot) -> usize {
+    let edges: usize = snapshot
+        .edges
+        .iter()
+        .map(|e| {
+            e.from_file.len()
+                + e.from_symbol.len()
+                + e.to_file.len()
+                + e.to_symbol.len()
+                + e.detail.len()
+                + 64
+        })
+        .sum();
+    let exports: usize = snapshot
+        .exports
+        .iter()
+        .map(|e| {
+            e.file.len()
+                + e.symbol.len()
+                + e.kind.len()
+                + e.signature.len()
+                + e.sig_hash.len()
+                + 64
+        })
+        .sum();
+    snapshot.worktree_id.len()
+        + snapshot.lang.len()
+        + snapshot.config_hash.len()
+        + snapshot.tree_stamp.len()
+        + edges
+        + exports
+}
+
+fn estimate_semantic_delta_bytes(delta: &SemanticDeltaUpdate) -> usize {
+    let dirty: usize = delta.dirty_files.iter().map(String::len).sum();
+    let removed: usize = delta.removed_files.iter().map(String::len).sum();
+    let edges: usize = delta
+        .edges
+        .iter()
+        .map(|e| {
+            e.from_file.len()
+                + e.from_symbol.len()
+                + e.to_file.len()
+                + e.to_symbol.len()
+                + e.detail.len()
+                + 64
+        })
+        .sum();
+    let exports: usize = delta
+        .exports
+        .iter()
+        .map(|e| {
+            e.file.len()
+                + e.symbol.len()
+                + e.kind.len()
+                + e.signature.len()
+                + e.sig_hash.len()
+                + 64
+        })
+        .sum();
+    delta.worktree_id.len()
+        + delta.lang.len()
+        + delta.config_hash.len()
+        + delta.prev_tree_stamp.len()
+        + delta.tree_stamp.len()
+        + dirty
+        + removed
+        + edges
+        + exports
+}
+
 /// Async handle to the single-writer SQLite WAL actor + concurrent read-only WAL pool.
 #[derive(Clone)]
 pub struct StoreHandle {
-    tx: mpsc::Sender<StoreCmd>,
+    tx: mpsc::Sender<QueuedStoreCmd>,
     db_path: PathBuf,
     readers: std::sync::Arc<ReaderPool>,
+    write_byte_budget: Arc<Semaphore>,
+    write_byte_capacity: usize,
+    spill_index_inflight: Arc<std::sync::Mutex<HashMap<String, Arc<Notify>>>>,
+    spill_ensure_indexed_enqueued: Arc<AtomicUsize>,
 }
 
 impl StoreHandle {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_write_budget(db_path, WRITER_QUEUE_MAX_BYTES)
+    }
+
+    fn open_with_write_budget(db_path: impl AsRef<Path>, write_byte_capacity: usize) -> Result<Self> {
         let db_path = db_path.as_ref().to_path_buf();
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)
@@ -370,13 +516,18 @@ impl StoreHandle {
 
         // Open and initialize schema synchronously so open() fails fast on permissions/corruption.
         let conn = open_and_init_connection(&db_path)?;
-        let (tx, mut rx) = mpsc::channel::<StoreCmd>(256);
+        let (tx, mut rx) = mpsc::channel::<QueuedStoreCmd>(256);
+        let write_byte_capacity = write_byte_capacity.max(1).min(u32::MAX as usize);
+        let write_byte_budget = Arc::new(Semaphore::new(write_byte_capacity));
+        let budget_close_guard = WriterBudgetCloseGuard(Arc::clone(&write_byte_budget));
 
         thread::Builder::new()
             .name("olem-store-writer".to_string())
             .spawn(move || {
+                let _budget_close = budget_close_guard;
                 let mut conn = conn;
-                while let Some(cmd) = rx.blocking_recv() {
+                while let Some(queued) = rx.blocking_recv() {
+                    let QueuedStoreCmd { cmd, _write_permit } = queued;
                     match cmd {
                         StoreCmd::KvPut { key, value, reply } => {
                             let _ = reply.send(db_kv_put(&conn, &key, &value));
@@ -431,6 +582,7 @@ impl StoreHandle {
                         }
                         StoreCmd::WorktreeOverlaySave {
                             worktree_id,
+                            worktree_root,
                             base_commit,
                             entries,
                             reply,
@@ -438,8 +590,20 @@ impl StoreHandle {
                             let _ = reply.send(db_overlay_save(
                                 &mut conn,
                                 &worktree_id,
+                                worktree_root.as_deref(),
                                 base_commit.as_deref(),
                                 &entries,
+                            ));
+                        }
+                        StoreCmd::WorktreeRootRegister {
+                            worktree_id,
+                            worktree_root,
+                            reply,
+                        } => {
+                            let _ = reply.send(db_register_worktree_root(
+                                &mut conn,
+                                &worktree_id,
+                                &worktree_root,
                             ));
                         }
                         StoreCmd::WorktreeOverlayLoad { worktree_id, reply } => {
@@ -451,6 +615,21 @@ impl StoreHandle {
                             reply,
                         } => {
                             let _ = reply.send(db_spill_put(&mut conn, &source, &content));
+                        }
+                        StoreCmd::SpillPutPrechunked {
+                            source,
+                            content_hash,
+                            total_bytes,
+                            chunks,
+                            reply,
+                        } => {
+                            let _ = reply.send(db_spill_put_prechunked(
+                                &mut conn,
+                                &source,
+                                &content_hash,
+                                total_bytes,
+                                &chunks,
+                            ));
                         }
                         StoreCmd::SpillEnsureIndexed { spill_id, reply } => {
                             let _ = reply.send(db_spill_ensure_indexed(&mut conn, &spill_id));
@@ -633,6 +812,7 @@ impl StoreHandle {
                             break;
                         }
                     }
+                    drop(_write_permit);
                 }
             })
             .context("failed to spawn olem-store writer thread")?;
@@ -642,7 +822,42 @@ impl StoreHandle {
             tx,
             db_path,
             readers,
+            write_byte_budget,
+            write_byte_capacity,
+            spill_index_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            spill_ensure_indexed_enqueued: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    async fn send_cmd(&self, cmd: StoreCmd) -> Result<()> {
+        self.tx
+            .send(QueuedStoreCmd {
+                cmd,
+                _write_permit: None,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))
+    }
+
+    async fn send_write_cmd(&self, cmd: StoreCmd, payload_bytes: usize) -> Result<()> {
+        let permits = payload_bytes.min(self.write_byte_capacity) as u32;
+        let write_permit = if permits > 0 {
+            Some(
+                Arc::clone(&self.write_byte_budget)
+                    .acquire_many_owned(permits)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?,
+            )
+        } else {
+            None
+        };
+        self.tx
+            .send(QueuedStoreCmd {
+                cmd,
+                _write_permit: write_permit,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))
     }
 
     async fn try_read_pool<T, F>(&self, op: F) -> ReadAttempt<T, F>
@@ -658,7 +873,11 @@ impl StoreHandle {
             return ReadAttempt::Fallback(op);
         }
         let pool = std::sync::Arc::clone(&self.readers);
+        let Ok(permit) = Arc::clone(&pool.permits).acquire_owned().await else {
+            return ReadAttempt::Fallback(op);
+        };
         match tokio::task::spawn_blocking(move || -> ReadAttempt<T, F> {
+            let _permit = permit;
             if pool.closed.load(std::sync::atomic::Ordering::Acquire) {
                 return ReadAttempt::Fallback(op);
             }
@@ -714,15 +933,26 @@ impl StoreHandle {
         policy: RetentionPolicy,
         vacuum: bool,
     ) -> Result<StoreRetentionStats> {
+        let _reader_permits = if vacuum {
+            let permits = Arc::clone(&self.readers.permits)
+                .acquire_many_owned(READ_POOL_SIZE as u32)
+                .await
+                .ok();
+            if permits.is_some() {
+                let readers = std::sync::Arc::clone(&self.readers);
+                let _ = tokio::task::spawn_blocking(move || readers.release_all()).await;
+            }
+            permits
+        } else {
+            None
+        };
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::MaintainRetention {
-                policy,
-                vacuum,
-                reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_cmd(StoreCmd::MaintainRetention {
+            policy,
+            vacuum,
+            reply,
+        })
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -735,18 +965,20 @@ impl StoreHandle {
     pub async fn kv_put(&self, key: impl Into<String>, value: impl Into<String>) -> Result<()> {
         let key = key.into();
         let value = value.into();
+        let payload_bytes = key.len().saturating_add(value.len());
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS);
         loop {
             let (reply, rx) = oneshot::channel();
-            self.tx
-                .send(StoreCmd::KvPut {
+            self.send_write_cmd(
+                StoreCmd::KvPut {
                     key: key.clone(),
                     value: value.clone(),
                     reply,
-                })
-                .await
-                .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+                },
+                payload_bytes,
+            )
+            .await?;
             let res = rx
                 .await
                 .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?;
@@ -762,17 +994,22 @@ impl StoreHandle {
     }
 
     pub async fn kv_put_batch(&self, items: Vec<(String, String)>) -> Result<()> {
+        let payload_bytes: usize = items
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.len()))
+            .sum();
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS);
         loop {
             let (reply, rx) = oneshot::channel();
-            self.tx
-                .send(StoreCmd::KvPutBatch {
+            self.send_write_cmd(
+                StoreCmd::KvPutBatch {
                     items: items.clone(),
                     reply,
-                })
-                .await
-                .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+                },
+                payload_bytes,
+            )
+            .await?;
             let res = rx
                 .await
                 .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?;
@@ -795,15 +1032,20 @@ impl StoreHandle {
         items: Vec<(String, String)>,
         busy_timeout_ms: u64,
     ) -> Result<KvWriteOutcome> {
+        let payload_bytes: usize = items
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.len()))
+            .sum();
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::KvPutBatchTry {
+        self.send_write_cmd(
+            StoreCmd::KvPutBatchTry {
                 items,
                 busy_timeout_ms,
                 reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+            },
+            payload_bytes,
+        )
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -847,14 +1089,16 @@ impl StoreHandle {
         let mut closure = KvMutateClosure(Box::new(mutate));
         loop {
             let (reply, rx) = oneshot::channel();
-            self.tx
-                .send(StoreCmd::KvMutateImmediate {
+            let payload_bytes = key.len();
+            self.send_write_cmd(
+                StoreCmd::KvMutateImmediate {
                     key: key.clone(),
                     mutate: closure,
                     reply,
-                })
-                .await
-                .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+                },
+                payload_bytes,
+            )
+            .await?;
             match rx
                 .await
                 .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))??
@@ -888,15 +1132,18 @@ impl StoreHandle {
             + Send
             + 'static,
     {
+        let key = key.into();
+        let payload_bytes = key.len();
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::KvMutateImmediate {
-                key: key.into(),
+        self.send_write_cmd(
+            StoreCmd::KvMutateImmediate {
+                key,
                 mutate: KvMutateClosure(Box::new(mutate)),
                 reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+            },
+            payload_bytes,
+        )
+        .await?;
         match rx
             .await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))??
@@ -917,10 +1164,7 @@ impl StoreHandle {
             ReadAttempt::Fallback(_) => {}
         }
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::KvGet { key, reply })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_cmd(StoreCmd::KvGet { key, reply }).await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -931,16 +1175,23 @@ impl StoreHandle {
         grammar_id: impl Into<String>,
         payload: Vec<u8>,
     ) -> Result<()> {
+        let blake3_hash = blake3_hash.into();
+        let grammar_id = grammar_id.into();
+        let payload_bytes = blake3_hash
+            .len()
+            .saturating_add(grammar_id.len())
+            .saturating_add(payload.len());
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::AstPut {
-                blake3_hash: blake3_hash.into(),
-                grammar_id: grammar_id.into(),
+        self.send_write_cmd(
+            StoreCmd::AstPut {
+                blake3_hash,
+                grammar_id,
                 payload,
                 reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+            },
+            payload_bytes,
+        )
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -962,14 +1213,12 @@ impl StoreHandle {
             ReadAttempt::Fallback(_) => {}
         }
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::AstGet {
-                blake3_hash,
-                grammar_id,
-                reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_cmd(StoreCmd::AstGet {
+            blake3_hash,
+            grammar_id,
+            reply,
+        })
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -990,10 +1239,7 @@ impl StoreHandle {
             ReadAttempt::Fallback(_) => {}
         }
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::AstGetBatch { keys, reply })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_cmd(StoreCmd::AstGetBatch { keys, reply }).await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1014,10 +1260,8 @@ impl StoreHandle {
             ReadAttempt::Fallback(_) => {}
         }
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::AstExistsBatch { keys, reply })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_cmd(StoreCmd::AstExistsBatch { keys, reply })
+            .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1026,11 +1270,13 @@ impl StoreHandle {
         if items.is_empty() {
             return Ok(());
         }
+        let payload_bytes: usize = items
+            .iter()
+            .map(|(h, g, p)| h.len().saturating_add(g.len()).saturating_add(p.len()))
+            .sum();
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::AstPutBatch { items, reply })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_write_cmd(StoreCmd::AstPutBatch { items, reply }, payload_bytes)
+            .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1042,13 +1288,11 @@ impl StoreHandle {
         max_unreferenced_rows: usize,
     ) -> Result<AstCacheMaintenanceStats> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::AstMaintain {
-                max_unreferenced_rows,
-                reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_cmd(StoreCmd::AstMaintain {
+            max_unreferenced_rows,
+            reply,
+        })
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1059,16 +1303,65 @@ impl StoreHandle {
         base_commit: Option<String>,
         entries: Vec<OverlayFileEntry>,
     ) -> Result<()> {
+        self.save_worktree_overlay_with_root(worktree_id, None, base_commit, entries)
+            .await
+    }
+
+    pub async fn save_worktree_overlay_with_root(
+        &self,
+        worktree_id: impl Into<String>,
+        worktree_root: Option<&Path>,
+        base_commit: Option<String>,
+        entries: Vec<OverlayFileEntry>,
+    ) -> Result<()> {
+        let worktree_id = worktree_id.into();
+        let worktree_root = worktree_root.map(|p| p.to_string_lossy().into_owned());
+        let payload_bytes = worktree_id
+            .len()
+            .saturating_add(worktree_root.as_deref().map_or(0, str::len))
+            .saturating_add(base_commit.as_deref().map_or(0, str::len))
+            .saturating_add(
+                entries
+                    .iter()
+                    .map(|e| e.rel_path.len() + e.blake3_hash.len() + e.grammar_id.len() + 32)
+                    .sum::<usize>(),
+            );
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::WorktreeOverlaySave {
-                worktree_id: worktree_id.into(),
+        self.send_write_cmd(
+            StoreCmd::WorktreeOverlaySave {
+                worktree_id,
+                worktree_root,
                 base_commit,
                 entries,
                 reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+            },
+            payload_bytes,
+        )
+        .await?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
+    }
+
+    /// Associates a local `worktree_root` filesystem path with `worktree_id` so retention can
+    /// safely prune vanished worktrees after the 7-day grace window.
+    pub async fn register_worktree_root(
+        &self,
+        worktree_id: impl Into<String>,
+        worktree_root: impl AsRef<Path>,
+    ) -> Result<()> {
+        let worktree_id = worktree_id.into();
+        let worktree_root = worktree_root.as_ref().to_string_lossy().into_owned();
+        let payload_bytes = worktree_id.len().saturating_add(worktree_root.len());
+        let (reply, rx) = oneshot::channel();
+        self.send_write_cmd(
+            StoreCmd::WorktreeRootRegister {
+                worktree_id,
+                worktree_root,
+                reply,
+            },
+            payload_bytes,
+        )
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1087,10 +1380,8 @@ impl StoreHandle {
             ReadAttempt::Fallback(_) => {}
         }
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::WorktreeOverlayLoad { worktree_id, reply })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_cmd(StoreCmd::WorktreeOverlayLoad { worktree_id, reply })
+            .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1102,18 +1393,64 @@ impl StoreHandle {
     ) -> Result<SpillMetadata> {
         let source = source.into();
         let content = redacted_content.into();
+        let payload_bytes = source.len().saturating_add(content.len());
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS);
         loop {
             let (reply, rx) = oneshot::channel();
-            self.tx
-                .send(StoreCmd::SpillPut {
+            self.send_write_cmd(
+                StoreCmd::SpillPut {
                     source: source.clone(),
                     content: content.clone(),
                     reply,
-                })
+                },
+                payload_bytes,
+            )
+            .await?;
+            let res = rx
                 .await
-                .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+                .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?;
+            match res {
+                Ok(meta) => return Ok(meta),
+                Err(err) if is_anyhow_sqlite_busy(&err) && std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(WRITER_RETRY_BACKOFF_MS))
+                        .await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Stores a spill whose content has already been chunked with [`chunk_spill_text`] and hashed
+    /// with [`blake3_hex`], avoiding redundant chunking in callers that also rank chunks in memory.
+    pub async fn spill_put_prechunked(
+        &self,
+        source: impl Into<String>,
+        content_hash: impl Into<String>,
+        total_bytes: usize,
+        chunks: Arc<[String]>,
+    ) -> Result<SpillMetadata> {
+        let source = source.into();
+        let content_hash = content_hash.into();
+        let payload_bytes = source
+            .len()
+            .saturating_add(content_hash.len())
+            .saturating_add(total_bytes);
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS);
+        loop {
+            let (reply, rx) = oneshot::channel();
+            self.send_write_cmd(
+                StoreCmd::SpillPutPrechunked {
+                    source: source.clone(),
+                    content_hash: content_hash.clone(),
+                    total_bytes,
+                    chunks: Arc::clone(&chunks),
+                    reply,
+                },
+                payload_bytes,
+            )
+            .await?;
             let res = rx
                 .await
                 .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?;
@@ -1137,16 +1474,143 @@ impl StoreHandle {
     ) -> Result<SpillPage> {
         let spill_id = spill_id.into();
         if query.as_deref().is_some_and(|q| !q.trim().is_empty()) {
-            let (reply, rx) = oneshot::channel();
-            self.tx
-                .send(StoreCmd::SpillEnsureIndexed {
-                    spill_id: spill_id.clone(),
-                    reply,
+            let s_read = spill_id.clone();
+            let q_read = query.clone();
+            match self
+                .try_read_pool(move |conn| {
+                    let tx = conn.unchecked_transaction()?;
+                    if db_spill_has_unindexed(&tx, &s_read)? {
+                        Ok(None)
+                    } else {
+                        db_spill_query(&tx, &s_read, q_read.as_deref(), offset, limit).map(Some)
+                    }
                 })
                 .await
-                .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
-            rx.await
-                .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))??;
+            {
+                ReadAttempt::Done(Ok(Some(page))) => return Ok(page),
+                ReadAttempt::Done(Err(err)) => return Err(err),
+                _ => {}
+            }
+
+            let ensure_deadline = std::time::Instant::now()
+                + std::time::Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS);
+            loop {
+                enum FlightSlot {
+                    Leader(SpillIndexFlightGuard),
+                    Follower(Arc<Notify>),
+                }
+
+                let slot = {
+                    let mut map = self
+                        .spill_index_inflight
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if let Some(existing) = map.get(&spill_id) {
+                        FlightSlot::Follower(Arc::clone(existing))
+                    } else {
+                        let notify = Arc::new(Notify::new());
+                        map.insert(spill_id.clone(), Arc::clone(&notify));
+                        FlightSlot::Leader(SpillIndexFlightGuard {
+                            inflight: Arc::clone(&self.spill_index_inflight),
+                            spill_id: spill_id.clone(),
+                            notify,
+                        })
+                    }
+                };
+
+                match slot {
+                    FlightSlot::Follower(notify) => {
+                        let mut notified = Box::pin(Arc::clone(&notify).notified_owned());
+                        let still_inflight = {
+                            let map = self
+                                .spill_index_inflight
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            let active = map.get(&spill_id).is_some_and(|n| Arc::ptr_eq(n, &notify));
+                            if active {
+                                notified.as_mut().enable();
+                            }
+                            active
+                        };
+                        if still_inflight {
+                            notified.await;
+                        }
+                        let s_read = spill_id.clone();
+                        let q_read = query.clone();
+                        match self
+                            .try_read_pool(move |conn| {
+                                let tx = conn.unchecked_transaction()?;
+                                if db_spill_has_unindexed(&tx, &s_read)? {
+                                    Ok(None)
+                                } else {
+                                    db_spill_query(&tx, &s_read, q_read.as_deref(), offset, limit)
+                                        .map(Some)
+                                }
+                            })
+                            .await
+                        {
+                            ReadAttempt::Done(Ok(Some(page))) => return Ok(page),
+                            ReadAttempt::Done(Err(err)) => return Err(err),
+                            ReadAttempt::Fallback(_) => break,
+                            ReadAttempt::Done(Ok(None)) => {
+                                if std::time::Instant::now() >= ensure_deadline {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    FlightSlot::Leader(_guard) => {
+                        let s_read = spill_id.clone();
+                        let q_read = query.clone();
+                        match self
+                            .try_read_pool(move |conn| {
+                                let tx = conn.unchecked_transaction()?;
+                                if db_spill_has_unindexed(&tx, &s_read)? {
+                                    Ok(None)
+                                } else {
+                                    db_spill_query(&tx, &s_read, q_read.as_deref(), offset, limit)
+                                        .map(Some)
+                                }
+                            })
+                            .await
+                        {
+                            ReadAttempt::Done(Ok(Some(page))) => return Ok(page),
+                            ReadAttempt::Done(Err(err)) => return Err(err),
+                            _ => {}
+                        }
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS);
+                        loop {
+                            let (reply, rx) = oneshot::channel();
+                            self.spill_ensure_indexed_enqueued
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.send_cmd(StoreCmd::SpillEnsureIndexed {
+                                spill_id: spill_id.clone(),
+                                reply,
+                            })
+                            .await?;
+                            let result = rx
+                                .await
+                                .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?;
+                            match result {
+                                Ok(()) => break,
+                                Err(err)
+                                    if is_anyhow_sqlite_busy(&err)
+                                        && std::time::Instant::now() < deadline =>
+                                {
+                                    tokio::time::sleep(std::time::Duration::from_millis(
+                                        WRITER_RETRY_BACKOFF_MS,
+                                    ))
+                                    .await;
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
         }
         let s_read = spill_id.clone();
         let q_read = query.clone();
@@ -1160,16 +1624,14 @@ impl StoreHandle {
             ReadAttempt::Fallback(_) => {}
         }
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::SpillQuery {
-                spill_id,
-                query,
-                offset,
-                limit,
-                reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_cmd(StoreCmd::SpillQuery {
+            spill_id,
+            query,
+            offset,
+            limit,
+            reply,
+        })
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1183,21 +1645,22 @@ impl StoreHandle {
         snapshot: Arc<SemanticIndexSnapshot>,
     ) -> Result<()> {
         let large_save = snapshot.edges.len() + snapshot.exports.len() > 200_000;
+        let payload_bytes = estimate_semantic_snapshot_bytes(&snapshot);
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::SemanticSave { snapshot, reply })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_write_cmd(StoreCmd::SemanticSave { snapshot, reply }, payload_bytes)
+            .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))??;
-        if large_save {
-            // Release any idle reader connections so `wal_checkpoint(TRUNCATE)` can shrink `.db-wal` to 0 B!
+        if large_save
+            && let Ok(_permits) = Arc::clone(&self.readers.permits)
+                .acquire_many_owned(READ_POOL_SIZE as u32)
+                .await
+        {
             let readers = std::sync::Arc::clone(&self.readers);
-            let _ = tokio::task::spawn_blocking(move || readers.close_all()).await;
+            let _ = tokio::task::spawn_blocking(move || readers.release_all()).await;
             let (cp_tx, cp_rx) = oneshot::channel();
             if self
-                .tx
-                .send(StoreCmd::WalCheckpointTruncate { reply: cp_tx })
+                .send_cmd(StoreCmd::WalCheckpointTruncate { reply: cp_tx })
                 .await
                 .is_ok()
             {
@@ -1211,11 +1674,10 @@ impl StoreHandle {
         &self,
         delta: SemanticDeltaUpdate,
     ) -> Result<Option<Vec<ExportedSymbolSig>>> {
+        let payload_bytes = estimate_semantic_delta_bytes(&delta);
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::SemanticApplyDelta { delta, reply })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_write_cmd(StoreCmd::SemanticApplyDelta { delta, reply }, payload_bytes)
+            .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1237,14 +1699,12 @@ impl StoreHandle {
             ReadAttempt::Fallback(_) => {}
         }
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::SemanticHeader {
-                worktree_id,
-                lang,
-                reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_cmd(StoreCmd::SemanticHeader {
+            worktree_id,
+            lang,
+            reply,
+        })
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1274,17 +1734,15 @@ impl StoreHandle {
             ReadAttempt::Fallback(_) => {}
         }
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::SemanticImpactSubgraph {
-                worktree_id,
-                lang,
-                symbols,
-                paths,
-                extra_export_files,
-                reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_cmd(StoreCmd::SemanticImpactSubgraph {
+            worktree_id,
+            lang,
+            symbols,
+            paths,
+            extra_export_files,
+            reply,
+        })
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1312,16 +1770,14 @@ impl StoreHandle {
             ReadAttempt::Fallback(_) => {}
         }
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::SemanticLoad {
-                worktree_id,
-                lang,
-                config_hash,
-                tree_stamp,
-                reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_cmd(StoreCmd::SemanticLoad {
+            worktree_id,
+            lang,
+            config_hash,
+            tree_stamp,
+            reply,
+        })
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1343,14 +1799,12 @@ impl StoreHandle {
             ReadAttempt::Fallback(_) => {}
         }
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::SemanticLoadLatestExports {
-                worktree_id,
-                lang,
-                reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_cmd(StoreCmd::SemanticLoadLatestExports {
+            worktree_id,
+            lang,
+            reply,
+        })
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1362,17 +1816,27 @@ impl StoreHandle {
         file_path: impl Into<String>,
         error_sig: impl Into<String>,
     ) -> Result<()> {
+        let worktree_id = worktree_id.into();
+        let symbol = symbol.into();
+        let file_path = file_path.into();
+        let error_sig = error_sig.into();
+        let payload_bytes = worktree_id
+            .len()
+            .saturating_add(symbol.len())
+            .saturating_add(file_path.len())
+            .saturating_add(error_sig.len());
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::PendingFailureRecord {
-                worktree_id: worktree_id.into(),
-                symbol: symbol.into(),
-                file_path: file_path.into(),
-                error_sig: error_sig.into(),
+        self.send_write_cmd(
+            StoreCmd::PendingFailureRecord {
+                worktree_id,
+                symbol,
+                file_path,
+                error_sig,
                 reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+            },
+            payload_bytes,
+        )
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1383,16 +1847,22 @@ impl StoreHandle {
         fix_files: Vec<String>,
         verified_targets: Vec<String>,
     ) -> Result<Vec<HistoricalFixHint>> {
+        let worktree_id = worktree_id.into();
+        let payload_bytes = worktree_id
+            .len()
+            .saturating_add(fix_files.iter().map(String::len).sum::<usize>())
+            .saturating_add(verified_targets.iter().map(String::len).sum::<usize>());
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::PendingFailureResolve {
-                worktree_id: worktree_id.into(),
+        self.send_write_cmd(
+            StoreCmd::PendingFailureResolve {
+                worktree_id,
                 fix_files,
                 verified_targets,
                 reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+            },
+            payload_bytes,
+        )
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1426,17 +1896,15 @@ impl StoreHandle {
             ReadAttempt::Fallback(_) => {}
         }
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::FixCluesQuery {
-                worktree_id,
-                symbols,
-                files,
-                error_hint,
-                limit,
-                reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_cmd(StoreCmd::FixCluesQuery {
+            worktree_id,
+            symbols,
+            files,
+            error_hint,
+            limit,
+            reply,
+        })
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1452,20 +1920,29 @@ impl StoreHandle {
         redaction_count: u64,
         detail: impl Into<String>,
     ) -> Result<()> {
+        let worktree_id = worktree_id.into();
+        let tool = tool.into();
+        let detail = detail.into();
+        let payload_bytes = worktree_id
+            .len()
+            .saturating_add(tool.len())
+            .saturating_add(detail.len())
+            .saturating_add(48);
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::TelemetryRecord {
-                worktree_id: worktree_id.into(),
-                tool: tool.into(),
+        self.send_write_cmd(
+            StoreCmd::TelemetryRecord {
+                worktree_id,
+                tool,
                 saved_read_bytes,
                 raw_bytes,
                 folded_bytes,
                 redaction_count,
-                detail: detail.into(),
+                detail,
                 reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+            },
+            payload_bytes,
+        )
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1483,16 +1960,37 @@ impl StoreHandle {
         redaction_count: u64,
         detail: impl Into<String>,
     ) {
+        let worktree_id = worktree_id.into();
+        let tool = tool.into();
+        let detail = detail.into();
+        let payload_bytes = worktree_id
+            .len()
+            .saturating_add(tool.len())
+            .saturating_add(detail.len())
+            .saturating_add(48);
+        let permits = payload_bytes.min(self.write_byte_capacity) as u32;
+        let write_permit = if permits > 0 {
+            let Ok(permit) = Arc::clone(&self.write_byte_budget).try_acquire_many_owned(permits)
+            else {
+                return;
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let (reply, _rx) = oneshot::channel();
-        let _ = self.tx.try_send(StoreCmd::TelemetryRecord {
-            worktree_id: worktree_id.into(),
-            tool: tool.into(),
-            saved_read_bytes,
-            raw_bytes,
-            folded_bytes,
-            redaction_count,
-            detail: detail.into(),
-            reply,
+        let _ = self.tx.try_send(QueuedStoreCmd {
+            cmd: StoreCmd::TelemetryRecord {
+                worktree_id,
+                tool,
+                saved_read_bytes,
+                raw_bytes,
+                folded_bytes,
+                redaction_count,
+                detail,
+                reply,
+            },
+            _write_permit: write_permit,
         });
     }
 
@@ -1510,24 +2008,28 @@ impl StoreHandle {
             ReadAttempt::Fallback(_) => {}
         }
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::TelemetryLoad {
-                worktree_id,
-                limit,
-                reply,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_cmd(StoreCmd::TelemetryLoad {
+            worktree_id,
+            limit,
+            reply,
+        })
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
 
     pub async fn save_log_watermark(&self, watermark: LogWatermark) -> Result<()> {
+        let payload_bytes = watermark
+            .source_path
+            .len()
+            .saturating_add(watermark.state_json.len())
+            .saturating_add(32);
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::LogWatermarkSave { watermark, reply })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_write_cmd(
+            StoreCmd::LogWatermarkSave { watermark, reply },
+            payload_bytes,
+        )
+        .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1546,10 +2048,8 @@ impl StoreHandle {
             ReadAttempt::Fallback(_) => {}
         }
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::LogWatermarkLoad { source_path, reply })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
+        self.send_cmd(StoreCmd::LogWatermarkLoad { source_path, reply })
+            .await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
     }
@@ -1559,7 +2059,7 @@ impl StoreHandle {
         let readers = std::sync::Arc::clone(&self.readers);
         let _ = tokio::task::spawn_blocking(move || readers.close_all()).await;
         let (reply, rx) = oneshot::channel();
-        if self.tx.send(StoreCmd::Shutdown { reply }).await.is_ok() {
+        if self.send_cmd(StoreCmd::Shutdown { reply }).await.is_ok() {
             let _ = rx.await;
         }
     }
@@ -1629,11 +2129,15 @@ fn open_and_init_connection(db_path: &Path) -> Result<Connection> {
             PRIMARY KEY (blake3_hash, grammar_id)
         );
 
+        CREATE INDEX IF NOT EXISTS idx_ast_blobs_updated_at
+            ON ast_blobs(updated_at DESC);
+
         CREATE TABLE IF NOT EXISTS branch_snapshots (
             worktree_id TEXT PRIMARY KEY,
             base_commit TEXT,
             snapshot_json TEXT NOT NULL,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            worktree_root TEXT
         );
 
         CREATE TABLE IF NOT EXISTS spills (
@@ -1713,7 +2217,9 @@ fn open_and_init_connection(db_path: &Path) -> Result<Connection> {
 
     let mut conn = conn;
     migrate_schema_if_needed(&mut conn)?;
-    let _ = db_maintain_retention(&mut conn, &RetentionPolicy::default(), false);
+    if maintenance_value(&conn, RETENTION_MAINTENANCE_KEY)?.is_none() {
+        let _ = db_maintain_retention(&mut conn, &RetentionPolicy::default(), false);
+    }
 
     conn.busy_timeout(std::time::Duration::from_millis(
         WRITER_STEP_BUSY_TIMEOUT_MS,
@@ -1847,6 +2353,7 @@ fn migrate_schema_if_needed(conn: &mut Connection) -> Result<()> {
             edge_count INTEGER NOT NULL DEFAULT 0,
             export_count INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL,
+            worktree_root TEXT,
             PRIMARY KEY (worktree_id, lang)
         );
 
@@ -1901,10 +2408,31 @@ fn migrate_schema_if_needed(conn: &mut Connection) -> Result<()> {
     )
     .context("failed to ensure SQLite v3 incremental semantic tables")?;
 
+    if !table_has_column(conn, "branch_snapshots", "worktree_root")? {
+        conn.execute_batch("ALTER TABLE branch_snapshots ADD COLUMN worktree_root TEXT;")?;
+    }
+    if !table_has_column(conn, "semantic_snapshots", "worktree_root")? {
+        conn.execute_batch("ALTER TABLE semantic_snapshots ADD COLUMN worktree_root TEXT;")?;
+    }
+
     if user_ver < CURRENT_SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
     }
     Ok(())
+}
+
+fn maintenance_value(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM kv_store WHERE key = ?1 AND updated_at > ?2 AND updated_at <= ?3",
+            params![
+                key,
+                now_unix_ms().saturating_sub(MAINTENANCE_INTERVAL_MS),
+                now_unix_ms()
+            ],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 fn db_maintain_retention(
@@ -1969,16 +2497,26 @@ fn db_maintain_retention(
 
     // 3. Operation receipts in kv_store (`op:*`): TTL + row cap
     let op_cutoff = now.saturating_sub(policy.max_op_receipt_age_ms);
-    stats.op_receipts_deleted += conn.execute(
-        "DELETE FROM kv_store WHERE key LIKE 'op:%' AND updated_at < ?1",
-        params![op_cutoff],
-    )?;
-    stats.op_receipts_deleted += conn.execute(
-        "DELETE FROM kv_store WHERE key LIKE 'op:%' AND key NOT IN (
-            SELECT key FROM kv_store WHERE key LIKE 'op:%' ORDER BY updated_at DESC LIMIT ?1
-         )",
-        params![policy.max_op_receipts as i64],
-    )?;
+    {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        stats.op_receipts_deleted += tx.execute(
+            "DELETE FROM kv_store WHERE key GLOB 'op:*' AND updated_at < ?1",
+            params![op_cutoff],
+        )?;
+        stats.op_receipts_deleted += tx.execute(
+            "DELETE FROM kv_store WHERE key GLOB 'op:*' AND key NOT IN (
+                SELECT key FROM kv_store WHERE key GLOB 'op:*' ORDER BY updated_at DESC, key DESC LIMIT ?1
+             )",
+            params![policy.max_op_receipts as i64],
+        )?;
+        tx.execute(
+            "DELETE FROM kv_store AS fp WHERE key GLOB 'op_fp:*' AND NOT EXISTS (
+                SELECT 1 FROM kv_store AS receipt WHERE receipt.key = 'op:' || fp.value
+             )",
+            [],
+        )?;
+        tx.commit()?;
+    }
 
     // 4. Historical fix clues & dev_graph_hints
     stats.fix_clues_deleted += conn.execute(
@@ -1998,11 +2536,22 @@ fn db_maintain_retention(
         params![spill_cutoff],
     );
 
-    // 5. Unreferenced AST blobs
-    if let Ok(ast_stats) = db_ast_maintain(conn, policy.max_unreferenced_ast_rows) {
+    // 4b. Prune vanished local worktrees from `branch_snapshots` & `semantic_snapshots`
+    // ONLY when their recorded `worktree_root` path no longer exists AND `updated_at`
+    // is older than the 7-day grace window (`VANISHED_WORKTREE_GRACE_MS`).
+    let pruned_worktrees = prune_vanished_worktrees(conn, now).unwrap_or(0);
+
+    // 5. Unreferenced AST blobs (row cap + byte budget)
+    if let Ok(ast_stats) = db_ast_maintain_with_force(
+        conn,
+        policy.max_unreferenced_ast_rows,
+        policy.max_unreferenced_ast_bytes,
+        vacuum || pruned_worktrees > 0,
+    ) {
         stats.ast_blobs_evicted = ast_stats.evicted_rows;
     }
 
+    db_kv_put(conn, RETENTION_MAINTENANCE_KEY, "1")?;
     if vacuum {
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
     } else {
@@ -2234,9 +2783,75 @@ fn db_ast_put_batch(conn: &mut Connection, items: &[(String, String, Vec<u8>)]) 
     Ok(())
 }
 
+fn cached_ast_maintenance(
+    conn: &Connection,
+    max_unreferenced_rows: usize,
+    max_unreferenced_bytes: u64,
+) -> Result<Option<AstCacheMaintenanceStats>> {
+    if let Some(raw) = maintenance_value(conn, AST_MAINTENANCE_KEY)?
+        && let Ok((cap_rows, cap_bytes, mut stats)) =
+            serde_json::from_str::<(usize, u64, AstCacheMaintenanceStats)>(&raw)
+        && cap_rows == max_unreferenced_rows
+        && cap_bytes == max_unreferenced_bytes
+    {
+        let (total_rows, total_bytes): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(payload)), 0) FROM ast_blobs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        stats.total_rows = total_rows.max(0) as usize;
+        stats.total_bytes = total_bytes.max(0) as usize;
+        stats.evicted_rows = 0;
+        return Ok(Some(stats));
+    }
+    Ok(None)
+}
+
 fn db_ast_maintain(
     conn: &mut Connection,
     max_unreferenced_rows: usize,
+) -> Result<AstCacheMaintenanceStats> {
+    db_ast_maintain_with_force(
+        conn,
+        max_unreferenced_rows,
+        DEFAULT_MAX_UNREFERENCED_AST_BYTES,
+        false,
+    )
+}
+
+fn db_ast_maintain_with_force(
+    conn: &mut Connection,
+    max_unreferenced_rows: usize,
+    max_unreferenced_bytes: u64,
+    force: bool,
+) -> Result<AstCacheMaintenanceStats> {
+    if !force
+        && let Some(stats) =
+            cached_ast_maintenance(conn, max_unreferenced_rows, max_unreferenced_bytes)?
+    {
+        return Ok(stats);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !force
+        && let Some(stats) =
+            cached_ast_maintenance(&tx, max_unreferenced_rows, max_unreferenced_bytes)?
+    {
+        return Ok(stats);
+    }
+    let stats = db_ast_maintain_uncached(&tx, max_unreferenced_rows, max_unreferenced_bytes)?;
+    db_kv_put(
+        &tx,
+        AST_MAINTENANCE_KEY,
+        &serde_json::to_string(&(max_unreferenced_rows, max_unreferenced_bytes, &stats))?,
+    )?;
+    tx.commit()?;
+    Ok(stats)
+}
+
+fn db_ast_maintain_uncached(
+    conn: &Connection,
+    max_unreferenced_rows: usize,
+    max_unreferenced_bytes: u64,
 ) -> Result<AstCacheMaintenanceStats> {
     let mut live_keys: HashSet<(String, String)> = HashSet::new();
     {
@@ -2255,34 +2870,49 @@ fn db_ast_maintain(
         }
     }
 
-    let mut unreferenced: Vec<(String, String)> = Vec::new();
+    let mut to_delete: Vec<(String, String)> = Vec::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT blake3_hash, grammar_id FROM ast_blobs ORDER BY updated_at DESC, rowid DESC",
+            "SELECT blake3_hash, grammar_id, LENGTH(payload)
+             FROM ast_blobs
+             ORDER BY updated_at DESC, rowid DESC",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?.max(0) as u64,
+            ))
         })?;
+        let mut kept_rows = 0usize;
+        let mut kept_bytes = 0u64;
+        let mut over_cap = false;
         for r in rows {
-            let key = r?;
-            if !live_keys.contains(&key) {
-                unreferenced.push(key);
+            let (hash, grammar, payload_bytes) = r?;
+            let key = (hash, grammar);
+            if live_keys.contains(&key) {
+                continue;
+            }
+            if !over_cap
+                && kept_rows < max_unreferenced_rows
+                && kept_bytes.saturating_add(payload_bytes) <= max_unreferenced_bytes
+            {
+                kept_rows += 1;
+                kept_bytes = kept_bytes.saturating_add(payload_bytes);
+            } else {
+                over_cap = true;
+                to_delete.push(key);
             }
         }
     }
 
     let mut evicted_rows = 0usize;
-    if unreferenced.len() > max_unreferenced_rows {
-        let to_delete = &unreferenced[max_unreferenced_rows..];
-        let tx = conn.transaction()?;
-        {
-            let mut del_stmt =
-                tx.prepare("DELETE FROM ast_blobs WHERE blake3_hash = ?1 AND grammar_id = ?2")?;
-            for (h, g) in to_delete {
-                evicted_rows += del_stmt.execute(params![h, g])?;
-            }
+    if !to_delete.is_empty() {
+        let mut del_stmt =
+            conn.prepare("DELETE FROM ast_blobs WHERE blake3_hash = ?1 AND grammar_id = ?2")?;
+        for (h, g) in &to_delete {
+            evicted_rows += del_stmt.execute(params![h, g])?;
         }
-        tx.commit()?;
     }
 
     let (total_rows, total_bytes): (i64, i64) = conn.query_row(
@@ -2298,21 +2928,173 @@ fn db_ast_maintain(
     })
 }
 
+fn is_vanished_local_worktree_root(root: &str) -> bool {
+    let trimmed = root.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    path.is_absolute() && matches!(path.try_exists(), Ok(false))
+}
+
+fn prune_vanished_worktrees(conn: &mut Connection, now_ms: i64) -> Result<usize> {
+    let cutoff = now_ms.saturating_sub(VANISHED_WORKTREE_GRACE_MS);
+
+    let mut vanished_branch_wts: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT b.worktree_id,
+                    COALESCE(NULLIF(b.worktree_root, ''), kv.value) AS resolved_root
+             FROM branch_snapshots AS b
+             LEFT JOIN kv_store AS kv ON kv.key = ?1 || b.worktree_id
+             WHERE b.updated_at < ?2",
+        )?;
+        let rows = stmt.query_map(params![WORKTREE_ROOT_KV_PREFIX, cutoff], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for r in rows {
+            let (wt_id, root_opt) = r?;
+            if root_opt
+                .as_deref()
+                .is_some_and(is_vanished_local_worktree_root)
+            {
+                vanished_branch_wts.push(wt_id);
+            }
+        }
+    }
+
+    let mut vanished_sem_wts: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT s.worktree_id,
+                    s.lang,
+                    COALESCE(NULLIF(s.worktree_root, ''), kv.value) AS resolved_root
+             FROM semantic_snapshots AS s
+             LEFT JOIN kv_store AS kv ON kv.key = ?1 || s.worktree_id
+             WHERE s.updated_at < ?2",
+        )?;
+        let rows = stmt.query_map(params![WORKTREE_ROOT_KV_PREFIX, cutoff], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for r in rows {
+            let (wt_id, lang, root_opt) = r?;
+            if root_opt
+                .as_deref()
+                .is_some_and(is_vanished_local_worktree_root)
+            {
+                vanished_sem_wts.push((wt_id, lang));
+            }
+        }
+    }
+
+    if vanished_branch_wts.is_empty() && vanished_sem_wts.is_empty() {
+        return Ok(0);
+    }
+
+    let mut pruned = 0usize;
+    let mut touched_wts: HashSet<String> = HashSet::new();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for wt_id in &vanished_branch_wts {
+        pruned += tx.execute(
+            "DELETE FROM branch_snapshots WHERE worktree_id = ?1 AND updated_at < ?2",
+            params![wt_id, cutoff],
+        )?;
+        touched_wts.insert(wt_id.clone());
+    }
+    for (wt_id, lang) in &vanished_sem_wts {
+        let deleted = tx.execute(
+            "DELETE FROM semantic_snapshots WHERE worktree_id = ?1 AND lang = ?2 AND updated_at < ?3",
+            params![wt_id, lang, cutoff],
+        )?;
+        if deleted > 0 {
+            tx.execute(
+                "DELETE FROM semantic_edges WHERE worktree_id = ?1 AND lang = ?2",
+                params![wt_id, lang],
+            )?;
+            tx.execute(
+                "DELETE FROM semantic_exports WHERE worktree_id = ?1 AND lang = ?2",
+                params![wt_id, lang],
+            )?;
+            tx.execute(
+                "DELETE FROM semantic_file_stamps WHERE worktree_id = ?1 AND lang = ?2",
+                params![wt_id, lang],
+            )?;
+            pruned += deleted;
+            touched_wts.insert(wt_id.clone());
+        }
+    }
+    for wt_id in &touched_wts {
+        let still_live: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM branch_snapshots WHERE worktree_id = ?1)
+                 OR EXISTS(SELECT 1 FROM semantic_snapshots WHERE worktree_id = ?1)",
+            params![wt_id],
+            |r| r.get(0),
+        )?;
+        if !still_live {
+            tx.execute(
+                "DELETE FROM kv_store WHERE key = ?1",
+                params![format!("{WORKTREE_ROOT_KV_PREFIX}{wt_id}")],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(pruned)
+}
+
+fn db_register_worktree_root(
+    conn: &mut Connection,
+    worktree_id: &str,
+    worktree_root: &str,
+) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    db_kv_put(
+        &tx,
+        &format!("{WORKTREE_ROOT_KV_PREFIX}{worktree_id}"),
+        worktree_root,
+    )?;
+    tx.execute(
+        "UPDATE branch_snapshots SET worktree_root = ?2 WHERE worktree_id = ?1",
+        params![worktree_id, worktree_root],
+    )?;
+    tx.execute(
+        "UPDATE semantic_snapshots SET worktree_root = ?2 WHERE worktree_id = ?1",
+        params![worktree_id, worktree_root],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn lookup_registered_worktree_root(conn: &Connection, worktree_id: &str) -> Option<String> {
+    db_kv_get(conn, &format!("{WORKTREE_ROOT_KV_PREFIX}{worktree_id}"))
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+}
+
 fn db_overlay_save(
     conn: &mut Connection,
     worktree_id: &str,
+    worktree_root: Option<&str>,
     base_commit: Option<&str>,
     entries: &[OverlayFileEntry],
 ) -> Result<()> {
     let json = serde_json::to_string(entries)?;
+    let registered_root = worktree_root
+        .map(str::to_string)
+        .or_else(|| lookup_registered_worktree_root(conn, worktree_id));
     conn.execute(
-        "INSERT INTO branch_snapshots(worktree_id, base_commit, snapshot_json, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO branch_snapshots(worktree_id, base_commit, snapshot_json, updated_at, worktree_root)
+         VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(worktree_id) DO UPDATE SET
             base_commit = excluded.base_commit,
             snapshot_json = excluded.snapshot_json,
-            updated_at = excluded.updated_at",
-        params![worktree_id, base_commit, json, now_unix_ms()],
+            updated_at = excluded.updated_at,
+            worktree_root = COALESCE(excluded.worktree_root, branch_snapshots.worktree_root)",
+        params![worktree_id, base_commit, json, now_unix_ms(), registered_root],
     )?;
     Ok(())
 }
@@ -2389,7 +3171,7 @@ fn chunk_text(text: &str, target_bytes: usize) -> Vec<String> {
 }
 
 fn db_spill_put(conn: &mut Connection, source: &str, content: &str) -> Result<SpillMetadata> {
-    let content_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
+    let content_hash = blake3_hex(content.as_bytes());
     let now = now_unix_ms();
 
     let existing: Option<(String, i64, i64)> = conn
@@ -2413,15 +3195,47 @@ fn db_spill_put(conn: &mut Connection, source: &str, content: &str) -> Result<Sp
         });
     }
 
-    let spill_id = format!("spill-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let chunks = chunk_text(content, SPILL_CHUNK_TARGET_BYTES);
-    let total_bytes = content.len();
+    db_spill_put_prechunked(conn, source, &content_hash, content.len(), &chunks)
+}
+
+fn db_spill_put_prechunked(
+    conn: &mut Connection,
+    source: &str,
+    content_hash: &str,
+    total_bytes: usize,
+    chunks: &[String],
+) -> Result<SpillMetadata> {
+    let now = now_unix_ms();
+
+    let existing: Option<(String, i64, i64)> = conn
+        .query_row(
+            "SELECT spill_id, total_bytes, total_chunks FROM spills
+             WHERE content_hash = ?1 AND source = ?2
+             ORDER BY created_at DESC LIMIT 1",
+            params![content_hash, source],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((spill_id, total_bytes, total_chunks)) = existing {
+        conn.execute(
+            "UPDATE spills SET created_at = ?1 WHERE spill_id = ?2",
+            params![now, &spill_id],
+        )?;
+        return Ok(SpillMetadata {
+            spill_id,
+            total_bytes: total_bytes as usize,
+            total_chunks: total_chunks as usize,
+        });
+    }
+
+    let spill_id = format!("spill-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let total_chunks = chunks.len();
 
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO spills(spill_id, source, total_bytes, total_chunks, created_at, content_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![&spill_id, source, total_bytes as i64, total_chunks as i64, now, &content_hash],
+        params![&spill_id, source, total_bytes as i64, total_chunks as i64, now, content_hash],
     )?;
 
     {
@@ -2443,16 +3257,19 @@ fn db_spill_put(conn: &mut Connection, source: &str, content: &str) -> Result<Sp
     })
 }
 
-fn db_spill_ensure_indexed(conn: &mut Connection, spill_id: &str) -> Result<()> {
-    let pending: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM spill_chunks WHERE spill_id = ?1 AND fts = 0",
+fn db_spill_has_unindexed(conn: &Connection, spill_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM spill_chunks WHERE spill_id = ?1 AND fts = 0)",
         params![spill_id],
         |r| r.get(0),
-    )?;
-    if pending == 0 {
+    )?)
+}
+
+fn db_spill_ensure_indexed(conn: &mut Connection, spill_id: &str) -> Result<()> {
+    if !db_spill_has_unindexed(conn, spill_id)? {
         return Ok(());
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO spill_fts_porter(rowid, content)
          SELECT rowid, content FROM spill_chunks WHERE spill_id = ?1 AND fts = 0",
@@ -2599,13 +3416,7 @@ fn db_spill_query(
         });
     };
 
-    let has_unindexed: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM spill_chunks WHERE spill_id = ?1 AND fts = 0)",
-            params![spill_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
+    let has_unindexed = db_spill_has_unindexed(conn, spill_id)?;
 
     let mut rrf_scores: HashMap<usize, f64> = HashMap::new();
 
@@ -3025,16 +3836,18 @@ fn db_semantic_save(conn: &mut Connection, snapshot: &SemanticIndexSnapshot) -> 
         }
     }
 
+    let registered_root = lookup_registered_worktree_root(&tx, &snapshot.worktree_id);
     tx.execute(
         "INSERT INTO semantic_snapshots(
-            worktree_id, lang, config_hash, tree_stamp, edge_count, export_count, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            worktree_id, lang, config_hash, tree_stamp, edge_count, export_count, updated_at, worktree_root
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(worktree_id, lang) DO UPDATE SET
             config_hash = excluded.config_hash,
             tree_stamp = excluded.tree_stamp,
             edge_count = excluded.edge_count,
             export_count = excluded.export_count,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at,
+            worktree_root = COALESCE(excluded.worktree_root, semantic_snapshots.worktree_root)",
         params![
             &snapshot.worktree_id,
             &snapshot.lang,
@@ -3042,7 +3855,8 @@ fn db_semantic_save(conn: &mut Connection, snapshot: &SemanticIndexSnapshot) -> 
             &snapshot.tree_stamp,
             snapshot.edges.len() as i64,
             snapshot.exports.len() as i64,
-            now
+            now,
+            registered_root,
         ],
     )?;
 
@@ -3978,6 +4792,301 @@ mod tests {
     use tempfile::tempdir;
 
     #[tokio::test]
+    async fn reader_cleanup_reopens_but_shutdown_wakes_waiters_without_reopening() {
+        let dir = tempdir().unwrap();
+        let store = StoreHandle::open(dir.path().join("olem.db")).unwrap();
+        store.kv_put("seed", "ready").await.unwrap();
+        assert!(matches!(
+            store.try_read_pool(|_| Ok(())).await,
+            ReadAttempt::Done(Ok(()))
+        ));
+        let pool = store.readers.clone();
+        tokio::task::spawn_blocking(move || pool.release_all())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .readers
+                .slots
+                .iter()
+                .all(|slot| slot.lock().unwrap().is_none())
+        );
+        assert!(matches!(
+            store.try_read_pool(|_| Ok(())).await,
+            ReadAttempt::Done(Ok(()))
+        ));
+
+        let permits = store
+            .readers
+            .permits
+            .clone()
+            .acquire_many_owned(READ_POOL_SIZE as u32)
+            .await
+            .unwrap();
+        let read_store = store.clone();
+        let waiter = tokio::spawn(async move {
+            matches!(
+                read_store.try_read_pool(|_| Ok(())).await,
+                ReadAttempt::Fallback(_)
+            )
+        });
+        tokio::task::yield_now().await;
+        let pool = store.readers.clone();
+        let (_, cleanup) = tokio::join!(
+            store.shutdown(),
+            tokio::task::spawn_blocking(move || pool.release_all())
+        );
+        cleanup.unwrap();
+        assert!(waiter.await.unwrap());
+        drop(permits);
+        assert!(matches!(
+            store.try_read_pool(|_| Ok(())).await,
+            ReadAttempt::Fallback(_)
+        ));
+        assert!(
+            store
+                .readers
+                .slots
+                .iter()
+                .all(|slot| slot.lock().unwrap().is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn large_semantic_save_keeps_read_pool_usable() {
+        let dir = tempdir().unwrap();
+        let store = StoreHandle::open(dir.path().join("olem.db")).unwrap();
+        assert!(matches!(
+            store.try_read_pool(|_| Ok(())).await,
+            ReadAttempt::Done(Ok(()))
+        ));
+        let exports = (0..200_001)
+            .map(|i| ExportedSymbolSig {
+                file: "large.rs".into(),
+                symbol: format!("symbol_{i}"),
+                kind: "fn".into(),
+                signature: String::new(),
+                sig_hash: String::new(),
+                line: i + 1,
+            })
+            .collect();
+        store
+            .save_semantic_index(SemanticIndexSnapshot {
+                worktree_id: "wt".into(),
+                lang: "rust".into(),
+                config_hash: "config".into(),
+                tree_stamp: "tree".into(),
+                edges: vec![],
+                exports,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .try_read_pool(|conn| Ok(
+                    conn.query_row("PRAGMA query_only", [], |row| row.get::<_, i64>(0))?
+                ))
+                .await,
+            ReadAttempt::Done(Ok(1))
+        ));
+        store.shutdown().await;
+    }
+
+    #[test]
+    fn reader_waiters_do_not_occupy_blocking_threads() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempdir().unwrap();
+            let store = StoreHandle::open(dir.path().join("olem.db")).unwrap();
+            let permits = store
+                .readers
+                .permits
+                .clone()
+                .acquire_many_owned(READ_POOL_SIZE as u32)
+                .await
+                .unwrap();
+            let guards: Vec<_> = store
+                .readers
+                .slots
+                .iter()
+                .map(|slot| slot.lock().unwrap())
+                .collect();
+            let mut reads = Vec::new();
+            for _ in 0..32 {
+                let store = store.clone();
+                reads.push(tokio::spawn(async move { store.kv_get("seed").await }));
+            }
+            tokio::task::yield_now().await;
+            let probe = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::task::spawn_blocking(|| 42),
+            )
+            .await;
+            drop(guards);
+            drop(permits);
+            for task in reads {
+                task.await.unwrap().unwrap();
+            }
+            store.shutdown().await;
+            assert_eq!(probe.unwrap().unwrap(), 42);
+        });
+    }
+
+    #[tokio::test]
+    async fn indexed_spill_search_bypasses_busy_writer_and_first_search_is_atomic() {
+        let dir = tempdir().unwrap();
+        let store = StoreHandle::open(dir.path().join("olem.db")).unwrap();
+        let spill = store
+            .spill_put("test", big_log(1500, 500, "fastneedle"))
+            .await
+            .unwrap();
+        let other_store = StoreHandle::open(store.db_path()).unwrap();
+        let mut searches = Vec::new();
+        for i in 0..12 {
+            let store = if i % 2 == 0 {
+                store.clone()
+            } else {
+                other_store.clone()
+            };
+            let id = spill.spill_id.clone();
+            searches.push(tokio::spawn(async move {
+                store.spill_query(id, Some("fastneedle".into()), 0, 1).await
+            }));
+        }
+        for search in searches {
+            assert_eq!(search.await.unwrap().unwrap().chunks.len(), 1);
+        }
+        let conn = Connection::open(store.db_path()).unwrap();
+        fts_integrity_ok(&conn);
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_store = store.clone();
+        let writer = tokio::spawn(async move {
+            writer_store
+                .kv_mutate_immediate("blocked", move |_| {
+                    let _ = started_tx.send(());
+                    release_rx.recv().unwrap();
+                    Ok(None)
+                })
+                .await
+        });
+        started_rx.await.unwrap();
+        let page = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            store.spill_query(&spill.spill_id, Some("fastneedle".into()), 0, 1),
+        )
+        .await;
+        release_tx.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+        assert_eq!(page.unwrap().unwrap().chunks.len(), 1);
+        other_store.shutdown().await;
+        store.shutdown().await;
+    }
+
+    #[test]
+    fn retention_prunes_only_fingerprints_without_live_receipts() {
+        let dir = tempdir().unwrap();
+        let mut conn = open_and_init_connection(&dir.path().join("olem.db")).unwrap();
+        let now = now_unix_ms();
+        for (key, value, stamp) in [
+            ("op:expired", "{}", 1),
+            ("op:older", "{}", now - 100),
+            ("op:live", "{}", now),
+            ("op_fp:wt:expired", "expired", now),
+            ("op_fp:legacy", "older", now),
+            ("op_fp:wt:live", "live", 1),
+            ("op_fp:orphan", "missing", now),
+            ("opXfp:unrelated", "missing", now),
+        ] {
+            conn.execute(
+                "INSERT INTO kv_store VALUES (?1, ?2, ?3)",
+                params![key, value, stamp],
+            )
+            .unwrap();
+        }
+        let policy = RetentionPolicy {
+            max_op_receipts: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            db_maintain_retention(&mut conn, &policy, false)
+                .unwrap()
+                .op_receipts_deleted,
+            2
+        );
+        assert_eq!(
+            db_kv_get(&conn, "op_fp:wt:live").unwrap().as_deref(),
+            Some("live")
+        );
+        assert_eq!(
+            db_kv_get(&conn, "opXfp:unrelated").unwrap().as_deref(),
+            Some("missing")
+        );
+        for key in ["op_fp:wt:expired", "op_fp:legacy", "op_fp:orphan"] {
+            assert_eq!(db_kv_get(&conn, key).unwrap(), None);
+        }
+        assert_eq!(
+            db_maintain_retention(&mut conn, &policy, false)
+                .unwrap()
+                .op_receipts_deleted,
+            0
+        );
+    }
+
+    #[test]
+    fn maintenance_throttles_across_reopen_and_expires_without_extending_window() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("olem.db");
+        let mut conn = open_and_init_connection(&db).unwrap();
+        db_ast_put(&conn, "one", "rust", b"ast").unwrap();
+        assert_eq!(db_ast_maintain(&mut conn, 0).unwrap().evicted_rows, 1);
+        db_ast_put(&conn, "two", "rust", b"ast").unwrap();
+        let stamp: i64 = conn
+            .query_row(
+                "SELECT updated_at FROM kv_store WHERE key = ?1",
+                [AST_MAINTENANCE_KEY],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db_kv_put(&conn, "op_fp:orphan", "missing").unwrap();
+        drop(conn);
+        let mut conn = open_and_init_connection(&db).unwrap();
+        assert!(db_kv_get(&conn, "op_fp:orphan").unwrap().is_some());
+        let cached = db_ast_maintain(&mut conn, 0).unwrap();
+        assert_eq!(
+            (cached.total_rows, cached.total_bytes, cached.evicted_rows),
+            (1, 3, 0)
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT updated_at FROM kv_store WHERE key = ?1",
+                [AST_MAINTENANCE_KEY],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            stamp
+        );
+        conn.execute(
+            "UPDATE kv_store SET updated_at = 0 WHERE key = ?1",
+            [AST_MAINTENANCE_KEY],
+        )
+        .unwrap();
+        assert_eq!(db_ast_maintain(&mut conn, 0).unwrap().evicted_rows, 1);
+        conn.execute(
+            "UPDATE kv_store SET updated_at = 0 WHERE key = ?1",
+            [RETENTION_MAINTENANCE_KEY],
+        )
+        .unwrap();
+        drop(conn);
+        let conn = open_and_init_connection(&db).unwrap();
+        assert!(db_kv_get(&conn, "op_fp:orphan").unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn kv_persists_across_reopen_in_wal_mode() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("olem.db");
@@ -4788,6 +5897,308 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn spill_query_singleflight_coalesces_concurrent_first_time_indexing() {
+        let dir = tempdir().unwrap();
+        let store = StoreHandle::open(dir.path().join("olem.db")).unwrap();
+        let spill = store
+            .spill_put("verify", big_log(1200, 600, "singleflightneedle"))
+            .await
+            .unwrap();
+
+        // Hold the writer thread briefly so all 16 concurrent queries enter the singleflight map
+        // before the leader's `SpillEnsureIndexed` finishes.
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker_store = store.clone();
+        let blocker = tokio::spawn(async move {
+            blocker_store
+                .kv_mutate_immediate("sf-gate", move |_| {
+                    let _ = started_tx.send(());
+                    release_rx.recv().unwrap();
+                    Ok(None)
+                })
+                .await
+        });
+        started_rx.await.unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(16));
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let s = store.clone();
+            let id = spill.spill_id.clone();
+            let b = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                b.wait().await;
+                s.spill_query(id, Some("singleflightneedle".into()), 0, 2)
+                    .await
+            }));
+        }
+
+        // Give all 16 tasks time to observe unindexed state and join singleflight.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+
+        for t in tasks {
+            let page = t.await.unwrap().unwrap();
+            assert!(!page.chunks.is_empty());
+        }
+        assert_eq!(
+            store.spill_ensure_indexed_enqueued.load(Ordering::Relaxed),
+            1,
+            "concurrent first-time queries on an unindexed spill must enqueue only 1 SpillEnsureIndexed"
+        );
+        let conn = Connection::open(store.db_path()).unwrap();
+        fts_integrity_ok(&conn);
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn writer_queue_byte_budget_applies_backpressure_and_clamps_oversized_payloads() {
+        assert_eq!(WRITER_QUEUE_MAX_BYTES, 64 * 1024 * 1024);
+        let dir = tempdir().unwrap();
+        let store = StoreHandle::open_with_write_budget(dir.path().join("olem.db"), 256).unwrap();
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate_store = store.clone();
+        let gate = tokio::spawn(async move {
+            gate_store
+                .kv_mutate_immediate("budget-gate", move |_| {
+                    let _ = started_tx.send(());
+                    release_rx.recv().unwrap();
+                    Ok(None)
+                })
+                .await
+        });
+        started_rx.await.unwrap();
+
+        // Queue one 200-byte write (fits in 256-byte budget).
+        let s1 = store.clone();
+        let w1 = tokio::spawn(async move { s1.kv_put("k1", "a".repeat(200)).await });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            store.write_byte_budget.available_permits() < 100,
+            "queued write should consume byte-budget permits"
+        );
+
+        // Second 200-byte write must wait on the semaphore until the writer processes w1.
+        let s2 = store.clone();
+        let w2 = tokio::spawn(async move { s2.kv_put("k2", "b".repeat(200)).await });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(!w2.is_finished());
+
+        release_tx.send(()).unwrap();
+        gate.await.unwrap().unwrap();
+        w1.await.unwrap().unwrap();
+        w2.await.unwrap().unwrap();
+        assert_eq!(store.write_byte_budget.available_permits(), 256);
+
+        // Single payload larger than total budget (1024 > 256) clamps to 256 and completes without deadlock.
+        let huge = "z".repeat(1024);
+        store.kv_put("huge", huge.clone()).await.unwrap();
+        assert_eq!(store.kv_get("huge").await.unwrap().as_deref(), Some(huge.as_str()));
+        assert_eq!(store.write_byte_budget.available_permits(), 256);
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn retention_ast_byte_cap_index_vanished_worktrees_and_vacuum_drain() {
+        assert_eq!(
+            RetentionPolicy::default().max_unreferenced_ast_bytes,
+            128 * 1024 * 1024
+        );
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("olem.db");
+        let store = StoreHandle::open(&db).unwrap();
+
+        // Verify idx_ast_blobs_updated_at index exists.
+        {
+            let conn = Connection::open(&db).unwrap();
+            let has_idx: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_ast_blobs_updated_at')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(has_idx, "idx_ast_blobs_updated_at index must exist");
+        }
+
+        // Create worktree directories: one live, two vanished (one old >7d, one recent <7d), plus one without root.
+        let live_dir = dir.path().join("wt-live");
+        let vanished_old_dir = dir.path().join("wt-vanished-old");
+        let vanished_recent_dir = dir.path().join("wt-vanished-recent");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        std::fs::create_dir_all(&vanished_old_dir).unwrap();
+        std::fs::create_dir_all(&vanished_recent_dir).unwrap();
+
+        let live_blob_hash = blake3_hex(b"live-blob");
+        let vanished_blob_hash = blake3_hex(b"vanished-blob");
+        let unref_old_hash = blake3_hex(b"unref-old");
+        let unref_new_hash = blake3_hex(b"unref-new");
+
+        store
+            .ast_put(&live_blob_hash, "rust", vec![1u8; 500])
+            .await
+            .unwrap();
+        store
+            .ast_put(&vanished_blob_hash, "rust", vec![2u8; 500])
+            .await
+            .unwrap();
+        store
+            .ast_put(&unref_old_hash, "rust", vec![3u8; 120])
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        store
+            .ast_put(&unref_new_hash, "rust", vec![4u8; 120])
+            .await
+            .unwrap();
+
+        let make_overlay = |hash: &str| {
+            vec![OverlayFileEntry {
+                rel_path: "src/lib.rs".into(),
+                blake3_hash: hash.into(),
+                grammar_id: "rust".into(),
+                is_deleted: false,
+            }]
+        };
+        store
+            .save_worktree_overlay_with_root("wt-live", Some(&live_dir), None, make_overlay(&live_blob_hash))
+            .await
+            .unwrap();
+        store
+            .save_worktree_overlay_with_root(
+                "wt-vanished-old",
+                Some(&vanished_old_dir),
+                None,
+                make_overlay(&vanished_blob_hash),
+            )
+            .await
+            .unwrap();
+        store
+            .save_worktree_overlay_with_root(
+                "wt-vanished-recent",
+                Some(&vanished_recent_dir),
+                None,
+                vec![],
+            )
+            .await
+            .unwrap();
+        store
+            .save_worktree_overlay("wt-no-root", None, vec![])
+            .await
+            .unwrap();
+
+        // Save semantic snapshots for vanished_old and live
+        for (wt, root) in [
+            ("wt-live", Some(&live_dir)),
+            ("wt-vanished-old", Some(&vanished_old_dir)),
+            ("wt-vanished-recent", Some(&vanished_recent_dir)),
+        ] {
+            if let Some(r) = root {
+                store.register_worktree_root(wt, r).await.unwrap();
+            }
+            store
+                .save_semantic_index(SemanticIndexSnapshot {
+                    worktree_id: wt.into(),
+                    lang: "rust".into(),
+                    config_hash: "cfg".into(),
+                    tree_stamp: "st".into(),
+                    edges: vec![],
+                    exports: vec![ExportedSymbolSig {
+                        file: "src/lib.rs".into(),
+                        symbol: "f".into(),
+                        kind: "fn".into(),
+                        signature: "pub fn f()".into(),
+                        sig_hash: "h".into(),
+                        line: 1,
+                    }],
+                })
+                .await
+                .unwrap();
+        }
+
+        // Remove the two vanished worktrees from disk and backdate ONLY `wt-vanished-old`, `wt-live`, and `wt-no-root` > 7d.
+        std::fs::remove_dir_all(&vanished_old_dir).unwrap();
+        std::fs::remove_dir_all(&vanished_recent_dir).unwrap();
+        let old_ts = now_unix_ms() - VANISHED_WORKTREE_GRACE_MS - 60_000;
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            for wt in ["wt-vanished-old", "wt-live", "wt-no-root"] {
+                conn.execute(
+                    "UPDATE branch_snapshots SET updated_at = ?1 WHERE worktree_id = ?2",
+                    params![old_ts, wt],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE semantic_snapshots SET updated_at = ?1 WHERE worktree_id = ?2",
+                    params![old_ts, wt],
+                )
+                .unwrap();
+            }
+        }
+
+        // Warm the ReaderPool before running maintain_retention(..., vacuum = true).
+        let _ = store.kv_get("nonexistent").await.unwrap();
+
+        // Policy: allow 5000 unreferenced rows, but cap unreferenced AST bytes at 150 bytes:
+        // - `live_blob_hash` (500B) is referenced by `wt-live` -> MUST be preserved!
+        // - `vanished_blob_hash` (500B) was referenced ONLY by `wt-vanished-old` -> becomes unreferenced and evicted!
+        // - `unref_new_hash` (120B) fits in 150B cap -> kept!
+        // - `unref_old_hash` (120B) exceeds 150B cap (120+120=240>150) -> evicted!
+        let policy = RetentionPolicy {
+            max_unreferenced_ast_rows: 5000,
+            max_unreferenced_ast_bytes: 150,
+            ..RetentionPolicy::default()
+        };
+        let stats = store.maintain_retention(policy, true).await.unwrap();
+        assert_eq!(stats.ast_blobs_evicted, 2);
+
+        assert!(store.ast_get(&live_blob_hash, "rust").await.unwrap().is_some());
+        assert!(store.ast_get(&unref_new_hash, "rust").await.unwrap().is_some());
+        assert!(store.ast_get(&unref_old_hash, "rust").await.unwrap().is_none());
+        assert!(store.ast_get(&vanished_blob_hash, "rust").await.unwrap().is_none());
+
+        assert!(store.load_worktree_overlay("wt-live").await.unwrap().is_some());
+        assert!(store.load_worktree_overlay("wt-vanished-recent").await.unwrap().is_some());
+        assert!(store.load_worktree_overlay("wt-no-root").await.unwrap().is_some());
+        assert!(store.load_worktree_overlay("wt-vanished-old").await.unwrap().is_none());
+
+        assert!(
+            store
+                .semantic_snapshot_header("wt-vanished-old", "rust")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .load_latest_semantic_exports("wt-vanished-old", "rust")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .semantic_snapshot_header("wt-live", "rust")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .semantic_snapshot_header("wt-vanished-recent", "rust")
+                .await
+                .unwrap()
+                .is_some()
+        );
         store.shutdown().await;
     }
 }
