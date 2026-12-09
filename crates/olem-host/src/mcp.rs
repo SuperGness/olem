@@ -3,7 +3,7 @@ use olem_firewall::{
     order_u_shaped, redact_json_strings, redact_secrets, redact_secrets_keep_lines,
 };
 use olem_proto::{
-    ApplyRequest, ApplyResponse, CodeModeRequest, DaemonRequest,
+    ApplyRequest, ApplyResponse, CodeModeRequest, DEFAULT_TOTAL_INLINE_CAP_BYTES, DaemonRequest,
     DaemonResponse, EditStatus, ExploreRequest, ExploreResponse, ExploreResultItem, HostKind,
     ImpactRequest, ImpactResponse, OlemMode, VerifyRequest, VerifyResponse, VerifyStatus,
 };
@@ -1904,6 +1904,60 @@ impl DynamicDaemonRouter {
     }
 }
 
+const FAILING_TEST_READ_MAX_SPAN: usize = 45;
+const FAILING_TEST_READ_TAIL_LINES: usize = 5;
+
+/// Builds a `path:start-end` read spec covering the failing test body from verify diagnostics.
+pub(crate) fn failing_test_read_spec(
+    diag: &olem_proto::FailureDiagnosticSnapshot,
+) -> Option<String> {
+    let (file, line) = diag.frames.iter().find_map(|f| {
+        let file = f.file.as_deref()?;
+        Some((file, f.line?))
+    })?;
+    let path = Path::new(file);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let from_frames = diag
+        .frames
+        .iter()
+        .filter(|f| f.file.as_deref() == Some(file))
+        .filter_map(|f| f.line);
+    let from_slice = diag.source_slice.iter().filter_map(|l| {
+        l.trim_start()
+            .strip_prefix('L')?
+            .split_once(':')?
+            .0
+            .parse::<usize>()
+            .ok()
+    });
+    let start = from_frames.chain(from_slice).chain([line]).min()?;
+    let end = line + FAILING_TEST_READ_TAIL_LINES;
+    (start < line && end - start <= FAILING_TEST_READ_MAX_SPAN)
+        .then(|| format!("{file}:{start}-{end}"))
+}
+
+fn single_fresh_slice(resp: &ExploreResponse) -> Option<&olem_proto::FileSliceResult> {
+    let slices = resp.results.iter().find_map(|i| match i {
+        ExploreResultItem::Slices { slices } => Some(slices),
+        _ => None,
+    })?;
+    let [slice] = slices.as_slice() else {
+        return None;
+    };
+    (!slice.cache_hit
+        && !slice.content.is_empty()
+        && !["[Error]", "[Redirect]", "[Cache Hit]"]
+            .iter()
+            .any(|p| slice.content.starts_with(p)))
+    .then_some(slice)
+}
+
 fn is_line_range_tail(tail: &str) -> bool {
     if tail
         .chars()
@@ -2532,8 +2586,36 @@ impl OlemMcpServer {
             "olem_verify" => {
                 let req: VerifyRequest = serde_json::from_value(args_val)
                     .map_err(|e| anyhow::anyhow!("invalid olem_verify arguments: {e}"))?;
-                let resp = self.dispatch_verify(effective_root, req).await?;
-                Ok(redact_secrets_keep_lines(&render_verify_mcp_text(&resp)).0)
+                let resp = self.dispatch_verify(effective_root.clone(), req).await?;
+                let mut text = redact_secrets_keep_lines(&render_verify_mcp_text(&resp)).0;
+                if !resp.passed
+                    && let Some(spec) = resp
+                        .diagnostic_snapshot
+                        .as_ref()
+                        .and_then(failing_test_read_spec)
+                    && let Ok(explored) = self
+                        .dispatch_explore(
+                            effective_root,
+                            ExploreRequest {
+                                read_files: vec![spec],
+                                internal_peek: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    && let Some(slice) = single_fresh_slice(&explored)
+                {
+                    let extra = redact_secrets_keep_lines(&render_slice_section(slice)).0;
+                    let cap = self
+                        .host
+                        .total_inline_cap_bytes()
+                        .unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
+                    if text.len() + 2 + extra.len() <= cap {
+                        text.push_str("\n\n");
+                        text.push_str(&extra);
+                    }
+                }
+                Ok(text)
             }
             "olem_impact" => {
                 let req: ImpactRequest = serde_json::from_value(args_val)
@@ -4001,6 +4083,55 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("panicked at"), "{rendered}");
+    }
+
+    #[test]
+    fn failing_test_read_spec_derives_enclosing_range() {
+        let frame = |file: Option<&str>, line: Option<usize>| olem_proto::DapFrameView {
+            function: "f".into(),
+            file: file.map(String::from),
+            line,
+            locals: vec![],
+        };
+        let diag = |frames: Vec<olem_proto::DapFrameView>, slice: &[&str]| {
+            olem_proto::FailureDiagnosticSnapshot {
+                diagnostic_source: olem_proto::DiagnosticSource::FallbackBacktraceSlice,
+                adapter: None,
+                fallback_reason: None,
+                failed_test: None,
+                reason: String::new(),
+                frames,
+                source_slice: slice.iter().map(|s| s.to_string()).collect(),
+                redacted_fields: 0,
+                serialized_bytes: 0,
+                truncated: false,
+            }
+        };
+        let both = diag(
+            vec![
+                frame(Some("tests/t.rs"), Some(204)),
+                frame(Some("tests/t.rs"), Some(184)),
+            ],
+            &[],
+        );
+        assert_eq!(
+            failing_test_read_spec(&both).as_deref(),
+            Some("tests/t.rs:184-209")
+        );
+        let sliced = diag(
+            vec![frame(Some("tests/t.rs"), Some(204))],
+            &["L184: fn t() {", "L204: assert_eq!("],
+        );
+        assert_eq!(
+            failing_test_read_spec(&sliced).as_deref(),
+            Some("tests/t.rs:184-209")
+        );
+        let abs = diag(vec![frame(Some("/x/t.rs"), Some(10))], &["L2: fn t() {"]);
+        assert_eq!(failing_test_read_spec(&abs), None);
+        let wide = diag(vec![frame(Some("t.rs"), Some(204))], &["L100: fn t() {"]);
+        assert_eq!(failing_test_read_spec(&wide), None);
+        let lone = diag(vec![frame(Some("t.rs"), Some(204))], &[]);
+        assert_eq!(failing_test_read_spec(&lone), None);
     }
 
     #[test]

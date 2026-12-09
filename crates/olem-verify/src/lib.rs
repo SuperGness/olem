@@ -940,6 +940,7 @@ fn append_macos_home_allowlist_rules(
         ".local/share/uv",
         ".local/share/mise",
         "go/pkg",
+        "hostedtoolcache",
         "Library/Developer",
         ".npm/_cacache",
         ".cache/pip",
@@ -1010,6 +1011,18 @@ fn append_macos_home_allowlist_rules(
             {
                 let cps = escape_sbpl_string(&cp);
                 clauses.push_str(&format!("(allow file-read* (subpath \"{cps}\")) "));
+            }
+        }
+        if let Ok(tc) = std::env::var("RUNNER_TOOL_CACHE")
+            && !tc.trim().is_empty()
+        {
+            let tc_p = PathBuf::from(tc);
+            for cand in [tc_p.clone(), fs::canonicalize(&tc_p).unwrap_or(tc_p)] {
+                if cand != Path::new("/") && cand != *home_p && cand.starts_with(home_p) {
+                    append_ancestor_metadata_allows(clauses, &cand, home_p);
+                    let cs = escape_sbpl_string(&cand);
+                    clauses.push_str(&format!("(allow file-read* (subpath \"{cs}\")) "));
+                }
             }
         }
         for rel in safe_read_literals {
@@ -1378,6 +1391,7 @@ fn linux_landlock_abi_version() -> i32 {
 fn apply_linux_landlock_write_fence(
     writable_dirs: &[PathBuf],
     target_dir: &Path,
+    extra_read_exec: &[PathBuf],
     abi: i32,
     isolate_net: bool,
 ) -> std::io::Result<()> {
@@ -1448,21 +1462,33 @@ fn apply_linux_landlock_write_fence(
             return Err(std::io::Error::last_os_error());
         }
 
+        // Non-directory inodes only accept file-applicable Landlock rights (EXECUTE | WRITE_FILE | READ_FILE);
+        // passing directory-only bits like READ_DIR or REFER on a regular file causes EINVAL.
+        const ACCESS_FS_FILE_MASK: u64 = (1 << 0) | (1 << 1) | (1 << 2);
+
         let add_dir_rule = |path: &Path, access: u64| {
             if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
                 let fd = libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
                 if fd >= 0 {
-                    let pb = LandlockPathBeneathAttr {
-                        allowed_access: access,
-                        parent_fd: fd,
-                    };
-                    let _ = libc::syscall(
-                        libc::SYS_landlock_add_rule,
-                        ruleset_fd,
-                        LANDLOCK_RULE_PATH_BENEATH,
-                        &pb as *const LandlockPathBeneathAttr,
-                        0u32,
-                    );
+                    let mut effective_access = access;
+                    let mut st: libc::stat = std::mem::zeroed();
+                    if libc::fstat(fd, &mut st) == 0 && (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                    {
+                        effective_access &= ACCESS_FS_FILE_MASK;
+                    }
+                    if effective_access != 0 {
+                        let pb = LandlockPathBeneathAttr {
+                            allowed_access: effective_access,
+                            parent_fd: fd,
+                        };
+                        let _ = libc::syscall(
+                            libc::SYS_landlock_add_rule,
+                            ruleset_fd,
+                            LANDLOCK_RULE_PATH_BENEATH,
+                            &pb as *const LandlockPathBeneathAttr,
+                            0u32,
+                        );
+                    }
                     let _ = libc::close(fd);
                 }
             }
@@ -1506,6 +1532,7 @@ fn apply_linux_landlock_write_fence(
                 ".local/share/uv",
                 ".local/share/mise",
                 "go/pkg",
+                "hostedtoolcache",
                 ".npm/_cacache",
                 ".cache/pip",
                 ".cache/uv",
@@ -1517,8 +1544,26 @@ fn apply_linux_landlock_write_fence(
                     add_dir_rule(&p, ACCESS_FS_READ_EXEC);
                 }
             }
+            if let Ok(tc) = std::env::var("RUNNER_TOOL_CACHE")
+                && !tc.trim().is_empty()
+            {
+                let tc_p = PathBuf::from(tc);
+                if tc_p.exists()
+                    && tc_p != Path::new("/")
+                    && tc_p != home_p
+                    && !home_p.starts_with(&tc_p)
+                {
+                    add_dir_rule(&tc_p, ACCESS_FS_READ_EXEC);
+                }
+            }
         } else {
             add_dir_rule(Path::new("/"), ACCESS_FS_READ_EXEC);
+        }
+
+        for extra in extra_read_exec {
+            if extra.exists() {
+                add_dir_rule(extra, ACCESS_FS_READ_EXEC);
+            }
         }
 
         for dir in writable_dirs {
@@ -1570,8 +1615,37 @@ pub(crate) fn build_sandboxed_argv_command(
     args: &[String],
 ) -> tokio::process::Command {
     let mut cmd = if let Some(ref profile) = spec.seatbelt_profile {
+        #[cfg(target_os = "macos")]
+        let effective_profile = {
+            let prog_p = Path::new(program);
+            if prog_p.is_file() {
+                let homes = collect_macos_home_variants(None);
+                let mut extra = String::new();
+                for hp in &homes {
+                    for cand in [
+                        prog_p.to_path_buf(),
+                        fs::canonicalize(prog_p).unwrap_or_else(|_| prog_p.to_path_buf()),
+                    ] {
+                        if cand.starts_with(hp) {
+                            append_ancestor_metadata_allows(&mut extra, &cand, hp);
+                            let cs = escape_sbpl_string(&cand);
+                            extra.push_str(&format!(" (allow file-read* (literal \"{cs}\"))"));
+                        }
+                    }
+                }
+                if extra.is_empty() {
+                    profile.clone()
+                } else {
+                    format!("{profile} {extra}")
+                }
+            } else {
+                profile.clone()
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let effective_profile = profile.clone();
         let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
-        c.arg("-p").arg(profile).arg(program).args(args);
+        c.arg("-p").arg(effective_profile).arg(program).args(args);
         c
     } else {
         let mut c = tokio::process::Command::new(program);
@@ -1589,11 +1663,27 @@ pub(crate) fn build_sandboxed_argv_command(
     if spec.linux_landlock_abi >= 1 {
         let writable = spec.linux_writable_dirs.clone();
         let target = spec.linux_target_dir.clone();
+        let mut extra_read_exec = Vec::new();
+        let prog_path = Path::new(program);
+        if prog_path.is_file() {
+            extra_read_exec.push(prog_path.to_path_buf());
+            if let Ok(canon) = fs::canonicalize(prog_path)
+                && canon != prog_path
+            {
+                extra_read_exec.push(canon);
+            }
+        }
         let abi = spec.linux_landlock_abi;
         let isolate_net = spec.linux_isolate_net;
         unsafe {
             cmd.pre_exec(move || {
-                apply_linux_landlock_write_fence(&writable, &target, abi, isolate_net)
+                apply_linux_landlock_write_fence(
+                    &writable,
+                    &target,
+                    &extra_read_exec,
+                    abi,
+                    isolate_net,
+                )
             });
         }
     }
@@ -2009,6 +2099,74 @@ struct CargoPkgMeta {
     deps: BTreeSet<String>,
 }
 
+fn pkg_has_any_doctest_source(pkg_dir: &Path, lib_src_rel: Option<&str>) -> bool {
+    fn dir_has_doctest(dir: &Path, budget: &mut usize) -> bool {
+        if *budget == 0 {
+            return true;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in rd.flatten() {
+            if *budget == 0 {
+                return true;
+            }
+            let p = entry.path();
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if matches!(
+                    name_s.as_ref(),
+                    "target" | "tests" | "benches" | "examples" | ".git" | "node_modules"
+                ) {
+                    continue;
+                }
+                if dir_has_doctest(&p, budget) {
+                    return true;
+                }
+            } else if ft.is_file() && name_s.ends_with(".rs") {
+                *budget = budget.saturating_sub(1);
+                let Ok(bytes) = fs::read(&p) else {
+                    return true;
+                };
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    return true;
+                };
+                if text.contains("#[doc") {
+                    return true;
+                }
+                if text.contains("```")
+                    && (text.contains("///")
+                        || text.contains("//!")
+                        || text.contains("/**")
+                        || text.contains("/*!"))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    let scan_root = lib_src_rel
+        .and_then(|rel| Path::new(rel).parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| pkg_dir.join(p))
+        .unwrap_or_else(|| {
+            let src = pkg_dir.join("src");
+            if src.is_dir() {
+                src
+            } else {
+                pkg_dir.to_path_buf()
+            }
+        });
+    let mut file_budget = 256usize;
+    dir_has_doctest(&scan_root, &mut file_budget)
+}
+
 fn discover_cargo_workspace_packages(snap_path: &Path) -> Vec<CargoPkgMeta> {
     let meta_out = Command::new("cargo")
         .args([
@@ -2095,7 +2253,10 @@ fn discover_cargo_workspace_packages(snap_path: &Path) -> Vec<CargoPkgMeta> {
                         .iter()
                         .any(|k| matches!(*k, "lib" | "rlib" | "proc-macro"));
                     let doctest_enabled = t.get("doctest").and_then(Value::as_bool).unwrap_or(true);
-                    if supports_doc && doctest_enabled {
+                    if supports_doc
+                        && doctest_enabled
+                        && pkg_has_any_doctest_source(&pkg_dir, lib_src_rel.as_deref())
+                    {
                         has_doctests = true;
                     }
                 }
@@ -3187,8 +3348,12 @@ fn prune_stale_snapshot_entries(
 
 fn try_acquire_persistent_snapshot_slot(
     repo: &olem_proto::RepoIdentity,
+    cache_root_override: Option<&Path>,
 ) -> Option<(PathBuf, PathBuf, olem_proto::LeaderLock)> {
-    let snapshots_root = olem_cache_root().join("snapshots");
+    let snapshots_root = cache_root_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(olem_cache_root)
+        .join("snapshots");
     fs::create_dir_all(&snapshots_root).ok()?;
     let slot_root = snapshots_root.join(format!(
         "{}-{}",
@@ -3310,6 +3475,26 @@ fn sync_one_snapshot_file(
     remove_path_any(dst);
     let is_cow = clone_or_copy_file(src, dst)?;
     let hash = hash_file_streaming(dst)?;
+    // Guard Cargo/tsc/go mtime-based incremental caches against backwards-moving timestamps
+    // (e.g. `cp -p`, archive unpack, or backup restore): if a previously snapshotted file changed
+    // content/len/mode, `dst_mtime` MUST strictly advance past `prev.dst_mtime` so build tools
+    // never skip recompiling the modified file.
+    if let Some(prev) = prev_entry {
+        let meta_now = fs::symlink_metadata(dst)?;
+        let (cur_s, cur_n, _) =
+            metadata_mtime_tuple(&meta_now).unwrap_or((src_secs, src_nanos, src_len));
+        if (cur_s, cur_n) <= (prev.dst_mtime_secs, prev.dst_mtime_nanos) {
+            let min_target_secs = prev.dst_mtime_secs.max(now_secs).saturating_add(1);
+            if min_target_secs > 0
+                && let Ok(f) = fs::OpenOptions::new().write(true).open(dst)
+            {
+                let target_time =
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(min_target_secs as u64);
+                let _ = f.set_modified(target_time);
+                let _ = fs::set_permissions(dst, src_meta.permissions());
+            }
+        }
+    }
     let dst_meta = fs::symlink_metadata(dst)?;
     let (dst_secs, dst_nanos, _) =
         metadata_mtime_tuple(&dst_meta).unwrap_or((src_secs, src_nanos, src_len));
@@ -3349,12 +3534,29 @@ fn create_frozen_snapshot_for_repo(
     explicit_expected_paths: &[String],
     use_persistent_slot: bool,
 ) -> Result<FrozenSnapshot> {
+    create_frozen_snapshot_for_repo_in_cache(
+        source_root,
+        repo,
+        explicit_expected_paths,
+        use_persistent_slot,
+        None,
+    )
+}
+
+fn create_frozen_snapshot_for_repo_in_cache(
+    source_root: &Path,
+    repo: &olem_proto::RepoIdentity,
+    explicit_expected_paths: &[String],
+    use_persistent_slot: bool,
+    cache_root_override: Option<&Path>,
+) -> Result<FrozenSnapshot> {
     let canon_root = fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
     let mut manifest_save_path: Option<PathBuf> = None;
     let mut prev_manifest = PersistentSnapshotManifest::default();
 
     let backing = if use_persistent_slot
-        && let Some((slot_root, work_dir, lock)) = try_acquire_persistent_snapshot_slot(repo)
+        && let Some((slot_root, work_dir, lock)) =
+            try_acquire_persistent_snapshot_slot(repo, cache_root_override)
     {
         let mpath = slot_root.join(".snap-manifest.json");
         if let Ok(raw) = fs::read_to_string(&mpath)
@@ -4397,6 +4599,11 @@ fn checkout_total_matches_expected() {
             }
         });
 
+        let sleep_cmd = if cfg!(windows) {
+            "powershell -NoProfile -Command \"Start-Sleep -Milliseconds 200\""
+        } else {
+            "sleep 0.2"
+        };
         let mut handles = Vec::new();
         for _ in 0..8 {
             let cr = croot.clone();
@@ -4407,7 +4614,7 @@ fn checkout_total_matches_expected() {
                         worktree_root: None,
                         scope: VerifyScope::Full,
                         changed_files: vec![],
-                        commands: vec!["sleep 0.2".into()],
+                        commands: vec![sleep_cmd.into()],
                         expected_post_apply_hashes: BTreeMap::new(),
                         ..Default::default()
                     },
@@ -4721,7 +4928,10 @@ fn checkout_total_matches_expected() {
         assert_eq!(plan.toolchain, "go");
         assert_eq!(
             plan.commands,
-            vec!["go test .".to_string(), "go test './pkg/util'".to_string()]
+            vec![
+                "go test .".to_string(),
+                format!("go test {}", dap::quote_shell_arg("./pkg/util")),
+            ]
         );
 
         let non_go = VerifyRequest {
@@ -4779,6 +4989,7 @@ fn checkout_total_matches_expected() {
         let home_s = escape_sbpl_string(&home);
         let allow_cfg = format!("(allow file-read* (literal \"{home_s}/.gitconfig\"))");
         let allow_xdg = format!("(allow file-read* (literal \"{home_s}/.config/git/config\"))");
+        let allow_toolcache = format!("(allow file-read* (subpath \"{home_s}/hostedtoolcache\"))");
         assert!(
             profile.contains(&allow_cfg),
             "missing .gitconfig read allow"
@@ -4786,6 +4997,10 @@ fn checkout_total_matches_expected() {
         assert!(
             profile.contains(&allow_xdg),
             "missing xdg git config read allow"
+        );
+        assert!(
+            profile.contains(&allow_toolcache),
+            "missing hostedtoolcache read allow"
         );
         for denied in [".git-credentials", ".config/git/credentials"] {
             let deny = format!("(deny file-read* (literal \"{home_s}/{denied}\"))");
@@ -4851,10 +5066,15 @@ fn checkout_total_matches_expected() {
         drop(snap_b);
 
         let cache_dir = tempdir().unwrap();
-        let prev_cache = std::env::var_os("OLEM_CACHE_DIR");
-        unsafe { std::env::set_var("OLEM_CACHE_DIR", cache_dir.path()) };
         let repo = discover_repo(&root);
-        let first = create_frozen_snapshot_for_repo(&root, &repo, &[], true).unwrap();
+        let first = create_frozen_snapshot_for_repo_in_cache(
+            &root,
+            &repo,
+            &[],
+            true,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
         let first_id = first.input_snapshot_id.clone();
         let first_keys: Vec<String> = first.file_hashes.keys().cloned().collect();
         drop(first);
@@ -4865,13 +5085,14 @@ fn checkout_total_matches_expected() {
             )
             .unwrap();
         }
-        let second = create_frozen_snapshot_for_repo(&root, &repo, &[], true).unwrap();
-        unsafe {
-            match prev_cache {
-                Some(v) => std::env::set_var("OLEM_CACHE_DIR", v),
-                None => std::env::remove_var("OLEM_CACHE_DIR"),
-            }
-        }
+        let second = create_frozen_snapshot_for_repo_in_cache(
+            &root,
+            &repo,
+            &[],
+            true,
+            Some(cache_dir.path()),
+        )
+        .unwrap();
         assert_ne!(first_id, second.input_snapshot_id);
         let second_keys: Vec<String> = second.file_hashes.keys().cloned().collect();
         assert_eq!(first_keys, second_keys);
@@ -4888,5 +5109,65 @@ fn checkout_total_matches_expected() {
             & 0o7777;
         assert_eq!(ro_mode, 0o555);
         fs::set_permissions(root.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn backwards_mtime_restore_forces_cargo_rebuild_without_stale_false_pass() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"mtime_guard\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod t { #[test] fn ok() { assert_eq!(super::add(2, 2), 4); } }\n",
+        )
+        .unwrap();
+
+        let pass_res = run_verify(
+            root,
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(pass_res.passed, "initial passing version must pass");
+
+        // Replace `src/lib.rs` with broken logic AND backdate its mtime by 1 hour (simulating `cp -p` / backup restore)
+        let lib_path = root.join("src/lib.rs");
+        fs::write(
+            &lib_path,
+            "pub fn add(a: i32, b: i32) -> i32 { a - b }\n#[cfg(test)]\nmod t { #[test] fn ok() { assert_eq!(super::add(2, 2), 4); } }\n",
+        )
+        .unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&lib_path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+
+        let fail_res = run_verify(
+            root,
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !fail_res.passed,
+            "backwards-mtime content edit MUST trigger Cargo rebuild and catch test failure! output:\n{}",
+            fail_res.output
+        );
     }
 }

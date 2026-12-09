@@ -79,21 +79,24 @@ pub fn probe_dap_adapter() -> DapProbeOutcome {
 
     #[cfg(target_os = "macos")]
     {
-        let dev_enabled = std::process::Command::new("DevToolsSecurity")
-            .arg("-status")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| {
-                let text = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                )
-                .to_ascii_lowercase();
-                text.contains("enabled")
-            })
-            .unwrap_or(false);
+        static DEVTOOLS_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let dev_enabled = *DEVTOOLS_ENABLED.get_or_init(|| {
+            std::process::Command::new("DevToolsSecurity")
+                .arg("-status")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| {
+                    let text = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    )
+                    .to_ascii_lowercase();
+                    text.contains("enabled")
+                })
+                .unwrap_or(false)
+        });
         if !dev_enabled {
             return DapProbeOutcome::Unavailable(
                 "macOS DevToolsSecurity developer mode is disabled; falling back to backtrace + static slice"
@@ -138,6 +141,13 @@ fn resolve_executable(name: &str) -> Option<PathBuf> {
         let cand = dir.join(name);
         if cand.is_file() {
             return Some(cand);
+        }
+        #[cfg(windows)]
+        if !name.to_ascii_lowercase().ends_with(".exe") {
+            let cand_exe = dir.join(format!("{name}.exe"));
+            if cand_exe.is_file() {
+                return Some(cand_exe);
+            }
         }
     }
     None
@@ -1138,13 +1148,34 @@ fn parse_file_line(s: &str) -> Option<(String, usize)> {
     None
 }
 
+fn strip_windows_verbatim(p: &str) -> &str {
+    p.strip_prefix("//?/UNC/")
+        .or_else(|| p.strip_prefix("//?/"))
+        .unwrap_or(p)
+}
+
 fn normalize_frame_path(raw: &str, snap_path: &Path) -> String {
-    let cleaned = raw.trim().trim_start_matches("./");
-    let p = Path::new(cleaned);
-    if let Ok(rel) = p.strip_prefix(snap_path) {
-        return rel.to_string_lossy().replace('\\', "/");
+    let raw_slash = raw.trim().replace('\\', "/");
+    let raw_clean = strip_windows_verbatim(&raw_slash);
+    let cleaned = raw_clean.trim_start_matches("./");
+
+    let snap_slash = snap_path.to_string_lossy().replace('\\', "/");
+    let snap_clean = strip_windows_verbatim(&snap_slash).trim_end_matches('/');
+
+    if let Some(rest) = cleaned.strip_prefix(snap_clean)
+        && let Some(rel) = rest.strip_prefix('/')
+    {
+        return rel.to_string();
     }
-    cleaned.replace('\\', "/")
+    #[cfg(windows)]
+    if cleaned.len() > snap_clean.len()
+        && cleaned.is_char_boundary(snap_clean.len())
+        && cleaned.as_bytes()[snap_clean.len()] == b'/'
+        && cleaned[..snap_clean.len()].eq_ignore_ascii_case(snap_clean)
+    {
+        return cleaned[snap_clean.len() + 1..].to_string();
+    }
+    cleaned.to_string()
 }
 
 fn is_workspace_source(norm_path: &str, snap_path: &Path) -> bool {
@@ -1152,6 +1183,18 @@ fn is_workspace_source(norm_path: &str, snap_path: &Path) -> bool {
         return false;
     }
     if Path::new(norm_path).is_absolute() {
+        let snap_slash = snap_path.to_string_lossy().replace('\\', "/");
+        let snap_clean = strip_windows_verbatim(&snap_slash).trim_end_matches('/');
+        if norm_path.starts_with(snap_clean) {
+            return true;
+        }
+        #[cfg(windows)]
+        if norm_path.len() >= snap_clean.len()
+            && norm_path.is_char_boundary(snap_clean.len())
+            && norm_path[..snap_clean.len()].eq_ignore_ascii_case(snap_clean)
+        {
+            return true;
+        }
         return Path::new(norm_path).starts_with(snap_path);
     }
     snap_path.join(norm_path).is_file()
@@ -1615,16 +1658,25 @@ mod tests {
         )
         .unwrap();
 
-        // Locate compiled `olem` binary from workspace target/debug or target/release
+        // Locate compiled `olem` binary from current_exe sibling or workspace target/{debug,release}
+        let bin_name = format!("olem{}", std::env::consts::EXE_SUFFIX);
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let ws_root = manifest_dir.parent().unwrap().parent().unwrap();
-        let olem_bin = [
-            ws_root.join("target/debug/olem"),
-            ws_root.join("target/release/olem"),
-        ]
-        .into_iter()
-        .find(|p| p.is_file())
-        .expect("build `olem-cli` before running dap live test (`cargo build -p olem-cli`)");
+        let mut candidates = Vec::new();
+        if let Ok(cur) = std::env::current_exe()
+            && let Some(parent) = cur.parent()
+        {
+            candidates.push(parent.join(&bin_name));
+            if let Some(grand) = parent.parent() {
+                candidates.push(grand.join(&bin_name));
+            }
+        }
+        candidates.push(ws_root.join("target/debug").join(&bin_name));
+        candidates.push(ws_root.join("target/release").join(&bin_name));
+        let olem_bin = candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .expect("build `olem-cli` before running dap live test (`cargo build -p olem-cli`)");
 
         // SAFETY: serialized via DAP_ENV_GUARD across DAP tests in this process
         unsafe {
@@ -1770,5 +1822,25 @@ mod tests {
         );
         assert!(!json_str.contains("sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
         assert!(snap.redacted_fields >= 1);
+    }
+
+    #[test]
+    fn normalize_frame_path_handles_windows_verbatim_and_relative_backslashes() {
+        let snap = Path::new(r"\\?\C:\Users\runner\AppData\Local\Temp\snap-1");
+        assert_eq!(normalize_frame_path(r".\src\lib.rs", snap), "src/lib.rs");
+        assert_eq!(
+            normalize_frame_path(
+                r"C:\Users\runner\AppData\Local\Temp\snap-1\src\lib.rs",
+                snap
+            ),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            normalize_frame_path(
+                r"\\?\C:\Users\runner\AppData\Local\Temp\snap-1\tests\checkout.rs",
+                snap
+            ),
+            "tests/checkout.rs"
+        );
     }
 }
