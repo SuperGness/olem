@@ -9,13 +9,18 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tree_sitter::Node;
 
 use crate::grammars::parse_tree;
 use crate::scip_wire::{decode_scip_index, extract_edges_from_scip};
-use crate::search::{cached_file_blake3, collect_walk_files_cached, load_cached_search_text};
+use crate::search::{
+    cached_file_blake3, collect_walk_files_cached, current_walk_invalidation_epoch,
+    load_cached_search_text, now_monotonic_ms,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -237,26 +242,253 @@ pub fn compute_rust_stamps(root: &Path) -> (String, String) {
     run_on_semantic_pool(|| compute_rust_stamps_inner(root))
 }
 
+const RUST_STAMP_MEMO_CAP: usize = 8;
+const RUST_STAMP_FSWATCH_MIN_FILES: usize = 256;
+const RUST_STAMP_UNSUPPORTED_COHERENCE_MS: u64 = 1_500;
+
+struct RustStampMemoEntry {
+    walk_epoch: u64,
+    watch_seq: u64,
+    env_key: [u8; 32],
+    config_hash: String,
+    tree_stamp: String,
+    hashes: Arc<HashMap<String, [u8; 32]>>,
+    walked: Arc<Vec<crate::search::WalkedFileEntry>>,
+    computed_at_ms: u64,
+    last_access_tick: u64,
+    pending_index_handoff: bool,
+}
+
+fn rust_stamp_memo() -> &'static Mutex<HashMap<PathBuf, RustStampMemoEntry>> {
+    static MEMO: OnceLock<Mutex<HashMap<PathBuf, RustStampMemoEntry>>> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn rust_stamp_env_key(canon_root: &Path) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    for name in [
+        "OLEM_FORCE_RA_SCIP",
+        "OLEM_DISABLE_RA",
+        "OLEM_RUST_ANALYZER_BIN",
+        "OLEM_SCIP_PATH",
+        "PATH",
+        "RUSTUP_TOOLCHAIN",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "OLEM_RA_SCIP_TIMEOUT_SECS",
+    ] {
+        h.update(name.as_bytes());
+        h.update(b"=");
+        h.update(
+            std::env::var_os(name)
+                .unwrap_or_default()
+                .as_encoded_bytes(),
+        );
+        h.update(b"\0");
+    }
+    if let Ok(scip) = std::env::var("OLEM_SCIP_PATH") {
+        let scip_path = PathBuf::from(scip);
+        if !scip_path.starts_with(canon_root)
+            && let Some(hash) = cached_file_blake3(&scip_path)
+        {
+            h.update(b"ext_scip:");
+            h.update(&hash);
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
+enum RustStampLookupMode<'a> {
+    ComputeStamps,
+    DeltaExpected {
+        expected_cfg: &'a str,
+        expected_tree: &'a str,
+    },
+    FullIndex,
+}
+
+type RustWalkAndStamps = (
+    Arc<Vec<crate::search::WalkedFileEntry>>,
+    String,
+    String,
+    Arc<HashMap<String, [u8; 32]>>,
+);
+
+fn current_watch_seq_for_root(canon_root: &Path) -> Option<u64> {
+    match crate::fswatch::query_watch_delta(canon_root, 0) {
+        crate::fswatch::WatchDelta::Events { latest_seq, .. }
+        | crate::fswatch::WatchDelta::Overflow(latest_seq) => Some(latest_seq),
+        crate::fswatch::WatchDelta::Unsupported => None,
+    }
+}
+
+fn get_or_compute_rust_stamps(
+    canon_root: &Path,
+    mode: RustStampLookupMode<'_>,
+) -> RustWalkAndStamps {
+    let cur_epoch = current_walk_invalidation_epoch();
+    let env_key = rust_stamp_env_key(canon_root);
+    let now_ms = now_monotonic_ms();
+
+    let candidate = rust_stamp_memo().lock().ok().and_then(|guard| {
+        let entry = guard.get(canon_root)?;
+        if entry.walk_epoch != cur_epoch || entry.env_key != env_key {
+            return None;
+        }
+        let eligible = match mode {
+            RustStampLookupMode::ComputeStamps => {
+                entry.watch_seq != 0 && entry.walked.len() >= RUST_STAMP_FSWATCH_MIN_FILES
+            }
+            RustStampLookupMode::DeltaExpected {
+                expected_cfg,
+                expected_tree,
+            } => entry.config_hash == expected_cfg && entry.tree_stamp == expected_tree,
+            RustStampLookupMode::FullIndex => {
+                entry.pending_index_handoff
+                    || (entry.watch_seq != 0 && entry.walked.len() >= RUST_STAMP_FSWATCH_MIN_FILES)
+            }
+        };
+        if !eligible {
+            return None;
+        }
+        Some((
+            entry.watch_seq,
+            entry.computed_at_ms,
+            entry.pending_index_handoff,
+            Arc::clone(&entry.walked),
+            entry.config_hash.clone(),
+            entry.tree_stamp.clone(),
+            Arc::clone(&entry.hashes),
+        ))
+    });
+
+    if let Some((
+        saved_seq,
+        computed_at_ms,
+        pending_handoff,
+        walked,
+        config_hash,
+        tree_stamp,
+        hashes,
+    )) = candidate
+    {
+        let watch_delta = if saved_seq != 0 {
+            crate::fswatch::query_watch_delta(canon_root, saved_seq)
+        } else {
+            crate::fswatch::WatchDelta::Unsupported
+        };
+        let reuse_seq = match watch_delta {
+            crate::fswatch::WatchDelta::Events { latest_seq, events } if events.is_empty() => {
+                Some(latest_seq)
+            }
+            crate::fswatch::WatchDelta::Unsupported
+                if !matches!(mode, RustStampLookupMode::ComputeStamps)
+                    && (matches!(mode, RustStampLookupMode::DeltaExpected { .. })
+                        || pending_handoff)
+                    && now_ms.saturating_sub(computed_at_ms)
+                        <= RUST_STAMP_UNSUPPORTED_COHERENCE_MS =>
+            {
+                Some(0)
+            }
+            _ => None,
+        };
+        if let Some(next_seq) = reuse_seq {
+            if let Ok(mut guard) = rust_stamp_memo().lock()
+                && let Some(entry) = guard.get_mut(canon_root)
+                && entry.walk_epoch == cur_epoch
+                && entry.env_key == env_key
+                && entry.config_hash == config_hash
+                && entry.tree_stamp == tree_stamp
+            {
+                if next_seq != 0 {
+                    entry.watch_seq = next_seq;
+                }
+                entry.last_access_tick = next_rust_sem_tick();
+                entry.pending_index_handoff = matches!(mode, RustStampLookupMode::ComputeStamps);
+            }
+            return (walked, config_hash, tree_stamp, hashes);
+        }
+    }
+
+    let pre_epoch = current_walk_invalidation_epoch();
+    let pre_watch_seq = current_watch_seq_for_root(canon_root);
+    let walked = collect_walk_files_cached(canon_root).unwrap_or_default();
+    let watch_seq = pre_watch_seq
+        .or_else(|| current_watch_seq_for_root(canon_root))
+        .or_else(|| crate::fswatch::ensure_root_watcher(canon_root, None))
+        .unwrap_or(0);
+    let (config_hash, tree_stamp, hashes) = rust_stamps_from_walk(canon_root, &walked);
+    let hashes = Arc::new(hashes);
+
+    if current_walk_invalidation_epoch() == pre_epoch
+        && let Ok(mut guard) = rust_stamp_memo().lock()
+    {
+        if !guard.contains_key(canon_root)
+            && guard.len() >= RUST_STAMP_MEMO_CAP
+            && let Some(victim) = guard
+                .iter()
+                .min_by_key(|(_, e)| e.last_access_tick)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&victim);
+        }
+        guard.insert(
+            canon_root.to_path_buf(),
+            RustStampMemoEntry {
+                walk_epoch: pre_epoch,
+                watch_seq,
+                env_key,
+                config_hash: config_hash.clone(),
+                tree_stamp: tree_stamp.clone(),
+                hashes: Arc::clone(&hashes),
+                walked: Arc::clone(&walked),
+                computed_at_ms: now_monotonic_ms(),
+                last_access_tick: next_rust_sem_tick(),
+                pending_index_handoff: matches!(mode, RustStampLookupMode::ComputeStamps),
+            },
+        );
+    }
+
+    (walked, config_hash, tree_stamp, hashes)
+}
+
 fn compute_rust_stamps_inner(root: &Path) -> (String, String) {
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let (_, cfg, tree, _) =
+        get_or_compute_rust_stamps(&canon_root, RustStampLookupMode::ComputeStamps);
+    (cfg, tree)
+}
+
+fn rust_stamps_from_walk(
+    canon_root: &Path,
+    walked: &[crate::search::WalkedFileEntry],
+) -> (String, String, HashMap<String, [u8; 32]>) {
     let mut cfg_hasher = blake3::Hasher::new();
     cfg_hasher.update(b"analyzer:");
     cfg_hasher.update(RUST_SEMANTIC_ANALYZER_VERSION.as_bytes());
     cfg_hasher.update(b"\n");
     let mut tree_hasher = blake3::Hasher::new();
 
-    let walked = collect_walk_files_cached(&canon_root).unwrap_or_default();
     let mut cfg_files: Vec<(&str, &Path)> = Vec::new();
     let mut rs_files: Vec<(&str, &Path)> = Vec::new();
     for entry in walked.iter() {
         let rel_s = entry.rel_path.as_str();
-        if rel_s.ends_with("Cargo.toml") || rel_s == ".cargo/config.toml" {
+        if rel_s.ends_with("Cargo.toml")
+            || rel_s.ends_with("Cargo.lock")
+            || rel_s == ".cargo/config.toml"
+            || rel_s == ".cargo/config"
+            || rel_s.ends_with("/.cargo/config.toml")
+            || rel_s.ends_with("/.cargo/config")
+        {
             cfg_files.push((rel_s, entry.abs_path.as_path()));
         } else if rel_s.ends_with(".rs") {
             rs_files.push((rel_s, entry.abs_path.as_path()));
         }
     }
 
+    if let Some(bin) = configured_rust_analyzer(None, rs_files.len()) {
+        cfg_hasher.update(rust_analyzer_key(canon_root, &bin).as_bytes());
+    }
     for (rel, path) in cfg_files {
         cfg_hasher.update(rel.as_bytes());
         cfg_hasher.update(b"\0");
@@ -280,11 +512,13 @@ fn compute_rust_stamps_inner(root: &Path) -> (String, String) {
         .par_iter()
         .map(|&(rel, path)| (rel, cached_file_blake3(path)))
         .collect();
+    let mut hashes = HashMap::with_capacity(rs_hashes.len());
     for (rel, hash_opt) in rs_hashes {
         tree_hasher.update(rel.as_bytes());
         tree_hasher.update(b"\0");
         if let Some(hash) = hash_opt {
             tree_hasher.update(&hash);
+            hashes.insert(rel.to_string(), hash);
         }
         tree_hasher.update(b"\n");
     }
@@ -292,10 +526,17 @@ fn compute_rust_stamps_inner(root: &Path) -> (String, String) {
     (
         cfg_hasher.finalize().to_hex().to_string(),
         tree_hasher.finalize().to_hex().to_string(),
+        hashes,
     )
 }
 
-fn probe_runnable_rust_analyzer(override_bin: Option<&str>) -> Option<String> {
+fn configured_rust_analyzer(override_bin: Option<&str>, file_count: usize) -> Option<String> {
+    if override_bin.is_none()
+        && file_count > 1_500
+        && std::env::var("OLEM_FORCE_RA_SCIP").ok().as_deref() != Some("1")
+    {
+        return None;
+    }
     if override_bin.is_none() && std::env::var("OLEM_DISABLE_RA").ok().as_deref() == Some("1") {
         return None;
     }
@@ -308,26 +549,97 @@ fn probe_runnable_rust_analyzer(override_bin: Option<&str>) -> Option<String> {
         })
         .unwrap_or_else(|| "rust-analyzer".to_string());
 
-    static PROBE_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    Some(bin)
+}
+
+fn rust_analyzer_key(root: &Path, bin: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(root.as_os_str().as_encoded_bytes());
+    h.update(bin.as_bytes());
+    for name in [
+        "PATH",
+        "RUSTUP_TOOLCHAIN",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "OLEM_RA_SCIP_TIMEOUT_SECS",
+    ] {
+        h.update(name.as_bytes());
+        h.update(
+            std::env::var_os(name)
+                .unwrap_or_default()
+                .as_encoded_bytes(),
+        );
+        h.update(b"\0");
+    }
+    for name in ["rust-toolchain", "rust-toolchain.toml"] {
+        h.update(name.as_bytes());
+        if let Some(hash) = cached_file_blake3(&root.join(name)) {
+            h.update(&hash);
+        }
+    }
+    let path = Path::new(bin);
+    let resolved = if path.components().count() > 1 {
+        Some(root.join(path))
+    } else {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|p| root.join(p).join(bin))
+                .find(|p| p.is_file())
+        })
+    };
+    if let Some(path) = resolved {
+        h.update(path.as_os_str().as_encoded_bytes());
+        if let Ok(meta) = fs::metadata(path) {
+            h.update(
+                format!(
+                    "{:?}:{:?}:{:?}",
+                    meta.len(),
+                    meta.modified(),
+                    meta.permissions()
+                )
+                .as_bytes(),
+            );
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn probe_runnable_rust_analyzer(root: &Path, bin: &str) -> bool {
+    static PROBE_CACHE: OnceLock<Mutex<HashMap<String, (bool, Instant)>>> = OnceLock::new();
+    let key = rust_analyzer_key(root, bin);
     let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(&ok) = guard.get(&bin)
+        && let Some(&(ok, expires)) = guard.get(&key)
+        && Instant::now() < expires
     {
-        return ok.then_some(bin);
+        return ok;
     }
-
-    let ok = Command::new(&bin)
-        .arg("--version")
-        .output()
-        .ok()
-        .is_some_and(|o| o.status.success());
+    let ok = run_rust_analyzer_probe(root, bin, Duration::from_secs(5));
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= 32 {
             guard.clear();
         }
-        guard.insert(bin.clone(), ok);
+        guard.insert(
+            key,
+            (
+                ok,
+                Instant::now() + Duration::from_secs(if ok { 300 } else { 30 }),
+            ),
+        );
     }
-    ok.then_some(bin)
+    ok
+}
+
+fn run_rust_analyzer_probe(root: &Path, bin: &str, timeout: Duration) -> bool {
+    olem_proto::run_command_bounded_sync(
+        bin,
+        &["--version".to_string()],
+        root,
+        &[],
+        timeout,
+        16 * 1024,
+    )
+    .is_ok_and(|run| run.success)
 }
 
 fn try_run_rust_analyzer_scip(root: &Path, ra_bin: &str) -> Option<Vec<SemanticEdge>> {
@@ -747,6 +1059,141 @@ fn collect_rust_cargo_pkgs_from_walk(
     }
 
     pkgs
+}
+
+const PREPARED_RUST_WORKSPACE_CACHE_CAP: usize = 8;
+
+struct PreparedRustWorkspace {
+    pkg_layout_key: String,
+    packages: Vec<RustCargoPkg>,
+    units: HashMap<String, (String, String, String)>,
+}
+
+struct CachedPreparedRustWorkspace {
+    key: String,
+    last_used: u64,
+    prepared: Arc<PreparedRustWorkspace>,
+}
+
+fn compute_rust_pkg_layout_key(config_hash: &str, packages: &[RustCargoPkg]) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(&(config_hash.len() as u64).to_le_bytes());
+    h.update(config_hash.as_bytes());
+    h.update(&(packages.len() as u64).to_le_bytes());
+    for p in packages {
+        for s in [p.pkg_dir.as_str(), p.crate_ident.as_str()] {
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        h.update(&[
+            u8::from(p.has_src_lib),
+            u8::from(p.has_src_main),
+            u8::from(p.autobins),
+            u8::from(p.autotests),
+            u8::from(p.autoexamples),
+            u8::from(p.autobenches),
+        ]);
+        match &p.lib_root_rel {
+            Some(rel) => {
+                h.update(&[1]);
+                h.update(&(rel.len() as u64).to_le_bytes());
+                h.update(rel.as_bytes());
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+        h.update(&(p.explicit_targets.len() as u64).to_le_bytes());
+        for t in &p.explicit_targets {
+            for s in [
+                t.unit_id.as_str(),
+                t.root_file.as_str(),
+                t.root_dir.as_str(),
+            ] {
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn prepare_rust_workspace(
+    root: &Path,
+    config_hash: &str,
+    walked: &[crate::search::WalkedFileEntry],
+) -> Arc<PreparedRustWorkspace> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedPreparedRustWorkspace>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut h = blake3::Hasher::new();
+    h.update(config_hash.as_bytes());
+    for e in walked.iter().filter(|e| e.rel_path.ends_with(".rs")) {
+        h.update(e.rel_path.as_bytes());
+        h.update(b"\0");
+    }
+    let key = h.finalize().to_hex().to_string();
+    let prev_cached = if let Ok(mut guard) = cache.lock() {
+        if let Some(hit) = guard.get_mut(root) {
+            if hit.key == key {
+                hit.last_used = next_rust_sem_tick();
+                return Arc::clone(&hit.prepared);
+            }
+            Some(Arc::clone(&hit.prepared))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let packages = collect_rust_cargo_pkgs_from_walk(walked);
+    let pkg_layout_key = compute_rust_pkg_layout_key(config_hash, &packages);
+    if let Some(prev) = prev_cached
+        && prev.pkg_layout_key == pkg_layout_key
+    {
+        if let Ok(mut guard) = cache.lock()
+            && let Some(hit) = guard.get_mut(root)
+            && hit.prepared.pkg_layout_key == pkg_layout_key
+        {
+            hit.key = key;
+            hit.last_used = next_rust_sem_tick();
+        }
+        return prev;
+    }
+    let units = walked
+        .par_iter()
+        .filter(|e| e.rel_path.ends_with(".rs"))
+        .map(|e| {
+            (
+                e.rel_path.clone(),
+                classify_rust_file_unit(&e.rel_path, &packages),
+            )
+        })
+        .collect();
+    let prepared = Arc::new(PreparedRustWorkspace {
+        pkg_layout_key,
+        packages,
+        units,
+    });
+    if let Ok(mut guard) = cache.lock() {
+        if !guard.contains_key(root)
+            && guard.len() >= PREPARED_RUST_WORKSPACE_CACHE_CAP
+            && let Some(victim) = guard
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&victim);
+        }
+        guard.insert(
+            root.to_path_buf(),
+            CachedPreparedRustWorkspace {
+                key,
+                last_used: next_rust_sem_tick(),
+                prepared: Arc::clone(&prepared),
+            },
+        );
+    }
+    prepared
 }
 
 fn rust_module_path_from_rel_in_root_dir(rel_in_root: &str) -> String {
@@ -1263,6 +1710,13 @@ fn extract_rust_file_ast(
     file_mod_path: &str,
     source: &str,
 ) -> ExtractedRustAst {
+    #[cfg(test)]
+    {
+        let mut counts = tests::rust_parse_counts().lock().unwrap();
+        *counts
+            .entry(*blake3::hash(source.as_bytes()).as_bytes())
+            .or_default() += 1;
+    }
     let mut defs = Vec::new();
     let mut imports = Vec::new();
     let mut trait_impls: Vec<RustTraitImpl> = Vec::new();
@@ -1946,10 +2400,22 @@ struct PrevRustFileLinkMeta {
 }
 
 struct RustWorkspacePrevState {
+    root: PathBuf,
     worktree_id: String,
     config_hash: String,
     tree_stamp: String,
+    preparation_key: String,
+    ra_key: Option<String>,
+    ra_retry_after: Option<Instant>,
     files: HashMap<String, PrevRustFileLinkMeta>,
+}
+
+fn rust_syntax_delta_ready(
+    state: &RustWorkspacePrevState,
+    ra_key: &Option<String>,
+    now: Instant,
+) -> bool {
+    state.ra_key == *ra_key && state.ra_retry_after.is_none_or(|deadline| now < deadline)
 }
 
 type RustWorkspaceTracker = Mutex<Vec<RustWorkspacePrevState>>;
@@ -2020,79 +2486,106 @@ fn build_prev_file_link_meta(
     }
 }
 
-fn parse_exports_for_single_file(
+fn parse_rust_body_and_exports(
     canon_root: &Path,
     rel: &str,
     file_mod_path: &str,
-) -> Vec<ExportedSymbolSig> {
+) -> (TransientRustBody, Vec<ExportedSymbolSig>) {
     let abs = canon_root.join(rel);
     let Some(text) = load_cached_search_text(&abs).or_else(|| {
         fs::read(&abs)
             .ok()
-            .map(|b| Arc::from(DecodedFile::from_bytes(&b).text))
+            .map(|b| Arc::from(DecodedFile::decode_text(&b)))
     }) else {
-        return Vec::new();
+        return ((Vec::new(), Vec::new(), Vec::new()), Vec::new());
     };
-    let (_, _, _, _, exports) = extract_rust_file_ast(Some(rel), file_mod_path, &text);
-    exports
+    let (_, imports, traits, calls, exports) =
+        extract_rust_file_ast(Some(rel), file_mod_path, &text);
+    (
+        (
+            imports
+                .into_iter()
+                .filter(|i| i.fn_span.is_some())
+                .collect(),
+            traits,
+            calls,
+        ),
+        exports,
+    )
 }
 
 type ExtractedAllRustOut = (
     Vec<(String, Arc<CachedRustFileExtracted>)>,
-    Vec<ExportedSymbolSig>,
+    Vec<Option<Vec<ExportedSymbolSig>>>,
     Option<Vec<Option<TransientRustBody>>>,
 );
 
 fn extract_all_rust_files_cached(
     canon_root: &Path,
     rs_entries: &[&crate::search::WalkedFileEntry],
-    cargo_pkgs: &[RustCargoPkg],
+    prepared: &PreparedRustWorkspace,
+    hashes: &HashMap<String, [u8; 32]>,
     collect_exports: bool,
     keep_transient_bodies: bool,
+    dirty_candidates: Option<&HashSet<String>>,
 ) -> ExtractedAllRustOut {
     let strip_bodies = rs_entries.len() > STRIP_CACHED_CALLS_FILE_THRESHOLD;
     type ExtractedQuad = (
         String,
         Arc<CachedRustFileExtracted>,
         bool,
-        Vec<ExportedSymbolSig>,
+        Option<Vec<ExportedSymbolSig>>,
         Option<TransientRustBody>,
     );
     let extracted_raw: Vec<ExtractedQuad> = rs_entries
         .par_iter()
         .filter_map(|e| {
-            let file_hash = cached_file_blake3(&e.abs_path)?;
-            let (pkg_dir, unit_id, mod_path) = classify_rust_file_unit(&e.rel_path, cargo_pkgs);
+            let file_hash = *hashes.get(&e.rel_path)?;
+            let keep_transient_bodies = keep_transient_bodies
+                && dirty_candidates.is_none_or(|files| files.contains(&e.rel_path));
+            let want_exports = collect_exports || keep_transient_bodies;
+            let classified_owned;
+            let (pkg_dir, unit_id, mod_path) = match prepared.units.get(&e.rel_path) {
+                Some(hit) => hit,
+                None => {
+                    classified_owned = classify_rust_file_unit(&e.rel_path, &prepared.packages);
+                    &classified_owned
+                }
+            };
             {
                 let guard = rust_file_semantic_cache().read();
                 if let Some(root_map) = guard.get(canon_root)
                     && let Some(hit) = root_map.get(e.rel_path.as_str())
                     && hit.blake3_hash == file_hash
+                    && hit.calls_stripped == strip_bodies
                     && hit.pkg_dir.as_ref() == pkg_dir.as_str()
                     && hit.unit_id.as_ref() == unit_id.as_str()
                     && hit.mod_path.as_ref() == mod_path.as_str()
                 {
                     hit.access_tick
                         .store(next_rust_sem_tick(), std::sync::atomic::Ordering::Relaxed);
-                    let exps = if collect_exports && hit.defs.iter().any(|d| d.is_pub) {
-                        parse_exports_for_single_file(canon_root, &e.rel_path, &mod_path)
-                    } else {
-                        Vec::new()
-                    };
-                    return Some((e.rel_path.clone(), Arc::clone(hit), false, exps, None));
+                    let hit = Arc::clone(hit);
+                    drop(guard);
+                    let need_body = hit.calls_stripped && keep_transient_bodies;
+                    let (exps, body) =
+                        if want_exports && (need_body || hit.defs.iter().any(|d| d.is_pub)) {
+                            let (body, exports) =
+                                parse_rust_body_and_exports(canon_root, &e.rel_path, mod_path);
+                            (Some(exports), need_body.then_some(body))
+                        } else {
+                            (want_exports.then(Vec::new), None)
+                        };
+                    return Some((e.rel_path.clone(), hit, false, exps, body));
                 }
             }
 
             let text = load_cached_search_text(&e.abs_path).or_else(|| {
                 fs::read(&e.abs_path)
                     .ok()
-                    .map(|b| Arc::from(DecodedFile::from_bytes(&b).text))
+                    .map(|b| Arc::from(DecodedFile::decode_text(&b)))
             })?;
-            let (defs, imports, trait_impls, calls, exps) = extract_rust_file_ast(
-                collect_exports.then_some(e.rel_path.as_str()),
-                &mod_path,
-                &text,
-            );
+            let (defs, imports, trait_impls, calls, exps) =
+                extract_rust_file_ast(want_exports.then_some(e.rel_path.as_str()), mod_path, &text);
             let (defs_fp, reexp_fp, priv_fp, ref_bloom) =
                 compute_rust_file_fingerprints(&defs, &imports, &trait_impls, &calls);
             let (packed_defs, sym_arena) = pack_file_defs(defs);
@@ -2130,9 +2623,9 @@ fn extract_all_rust_files_cached(
                 + ref_bloom.approx_bytes();
             let fresh = Arc::new(CachedRustFileExtracted {
                 blake3_hash: file_hash,
-                pkg_dir: pkg_dir.into_boxed_str(),
-                unit_id: unit_id.into_boxed_str(),
-                mod_path: mod_path.into_boxed_str(),
+                pkg_dir: pkg_dir.clone().into_boxed_str(),
+                unit_id: unit_id.clone().into_boxed_str(),
+                mod_path: mod_path.clone().into_boxed_str(),
                 defs: packed_defs,
                 sym_arena,
                 imports: cached_imports,
@@ -2146,7 +2639,13 @@ fn extract_all_rust_files_cached(
                 approx_bytes,
                 access_tick: std::sync::atomic::AtomicU64::new(next_rust_sem_tick()),
             });
-            Some((e.rel_path.clone(), fresh, true, exps, transient_body))
+            Some((
+                e.rel_path.clone(),
+                fresh,
+                true,
+                want_exports.then_some(exps),
+                transient_body,
+            ))
         })
         .collect();
 
@@ -2205,12 +2704,31 @@ fn extract_all_rust_files_cached(
     let mut transients_out = keep_transient_bodies.then(|| Vec::with_capacity(extracted_raw.len()));
     for (rel, arc, _, exps, tbody) in extracted_raw {
         files_out.push((rel, arc));
-        exports_out.extend(exps);
+        exports_out.push(exps);
         if let Some(ref mut tv) = transients_out {
             tv.push(tbody);
         }
     }
     (files_out, exports_out, transients_out)
+}
+
+fn hydrate_dirty_rust_files(
+    root: &Path,
+    files: &[(String, Arc<CachedRustFileExtracted>)],
+    exports: &mut [Option<Vec<ExportedSymbolSig>>],
+    bodies: &mut [Option<TransientRustBody>],
+    indices: &[usize],
+) {
+    for &fi in indices {
+        if exports[fi].is_none() {
+            let (rel, ext) = &files[fi];
+            let (body, file_exports) = parse_rust_body_and_exports(root, rel, &ext.mod_path);
+            exports[fi] = Some(file_exports);
+            if ext.calls_stripped {
+                bodies[fi] = Some(body);
+            }
+        }
+    }
 }
 
 fn resolve_rust_files_subset(
@@ -2329,7 +2847,7 @@ fn resolve_rust_files_subset(
                 let text = load_cached_search_text(&abs).or_else(|| {
                     fs::read(&abs)
                         .ok()
-                        .map(|b| Arc::from(DecodedFile::from_bytes(&b).text))
+                        .map(|b| Arc::from(DecodedFile::decode_text(&b)))
                 })?;
                 let (_, all_imps, trs, cls, _) = extract_rust_file_ast(None, &ext.mod_path, &text);
                 let fn_imps: Vec<RustImport> = all_imps
@@ -2730,7 +3248,7 @@ fn resolve_rust_files_subset(
                 .or_else(|| {
                     fs::read(&abs)
                         .ok()
-                        .map(|b| Arc::from(DecodedFile::from_bytes(&b).text))
+                        .map(|b| Arc::from(DecodedFile::decode_text(&b)))
                 })
                 .map(|text| {
                     let (_, all_imps, trs, cls, _) =
@@ -3257,48 +3775,63 @@ fn try_index_rust_worktree_delta_inner(
     tracker: &RustWorkspaceTracker,
 ) -> Result<Option<SemanticDeltaUpdate>> {
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let scip_path = std::env::var("OLEM_SCIP_PATH")
-        .ok()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| canon_root.join("index.scip"));
-    if scip_path.is_file() {
+    let (walked, config_hash, tree_stamp, hashes) = get_or_compute_rust_stamps(
+        &canon_root,
+        RustStampLookupMode::DeltaExpected {
+            expected_cfg,
+            expected_tree: new_tree_stamp,
+        },
+    );
+    if config_hash != expected_cfg || tree_stamp != new_tree_stamp {
         return Ok(None);
     }
-
-    let walked = collect_walk_files_cached(&canon_root).unwrap_or_default();
     let rs_entries: Vec<&crate::search::WalkedFileEntry> = walked
         .iter()
         .filter(|e| e.rel_path.ends_with(".rs"))
         .collect();
-    let allow_auto_ra = rs_entries.len() <= 1_500
-        || std::env::var("OLEM_FORCE_RA_SCIP").ok().as_deref() == Some("1");
-    if (ra_bin_override.is_some() || allow_auto_ra)
-        && probe_runnable_rust_analyzer(ra_bin_override).is_some()
-    {
-        return Ok(None);
-    }
-
-    // Check if we have a matching prior workspace link state
-    {
+    let ra_key = configured_rust_analyzer(ra_bin_override, rs_entries.len())
+        .map(|bin| rust_analyzer_key(&canon_root, &bin));
+    let prepared = prepare_rust_workspace(&canon_root, expected_cfg, &walked);
+    let changed_files: HashSet<String> = {
         let guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
-        let has_match = guard.iter().any(|st| {
-            st.worktree_id == worktree_id
+        let Some(prev) = guard.iter().find(|st| {
+            st.root == canon_root
+                && st.worktree_id == worktree_id
                 && st.config_hash == expected_cfg
                 && st.tree_stamp == prev_tree_stamp
-        });
-        if !has_match {
+        }) else {
+            return Ok(None);
+        };
+        if !rust_syntax_delta_ready(prev, &ra_key, Instant::now())
+            || prev.preparation_key != prepared.pkg_layout_key
+        {
             return Ok(None);
         }
+        hashes
+            .iter()
+            .filter(|(rel, hash)| prev.files.get(*rel).is_none_or(|f| f.blake3_hash != **hash))
+            .map(|(rel, _)| rel.clone())
+            .collect()
+    };
+    if changed_files.len() > MAX_INCREMENTAL_DIRTY_FILES {
+        return Ok(None);
     }
-
-    let cargo_pkgs = collect_rust_cargo_pkgs_from_walk(&walked);
-    let (extracted_files, _, _) =
-        extract_all_rust_files_cached(&canon_root, &rs_entries, &cargo_pkgs, false, false);
+    let cargo_pkgs = &prepared.packages;
+    let (extracted_files, mut file_exports, mut transient_bodies) = extract_all_rust_files_cached(
+        &canon_root,
+        &rs_entries,
+        &prepared,
+        &hashes,
+        false,
+        true,
+        Some(&changed_files),
+    );
 
     let (dirty_indices, removed_files) = {
         let guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
         let Some(prev_state) = guard.iter().find(|st| {
-            st.worktree_id == worktree_id
+            st.root == canon_root
+                && st.worktree_id == worktree_id
                 && st.config_hash == expected_cfg
                 && st.tree_stamp == prev_tree_stamp
         }) else {
@@ -3428,13 +3961,20 @@ fn try_index_rust_worktree_delta_inner(
         (dirty_vec, removed)
     };
 
+    hydrate_dirty_rust_files(
+        &canon_root,
+        &extracted_files,
+        &mut file_exports,
+        transient_bodies.as_mut().unwrap(),
+        &dirty_indices,
+    );
     let empty_exact = HashSet::new();
     let per_dirty_edges = resolve_rust_files_subset(
         &canon_root,
         &extracted_files,
-        None,
+        transient_bodies.as_deref(),
         Some(&dirty_indices),
-        &cargo_pkgs,
+        cargo_pkgs,
         &empty_exact,
     );
 
@@ -3447,11 +3987,7 @@ fn try_index_rust_worktree_delta_inner(
     for (fi, f_edges) in per_dirty_edges {
         let (ref rel, ref ext) = extracted_files[fi];
         dirty_files.push(rel.clone());
-        delta_exports.extend(parse_exports_for_single_file(
-            &canon_root,
-            rel,
-            &ext.mod_path,
-        ));
+        delta_exports.extend(file_exports[fi].take().unwrap_or_default());
         let meta = build_prev_file_link_meta(ext, &f_edges);
         new_meta_updates.push((rel.clone(), meta));
         delta_edges.extend(f_edges);
@@ -3460,7 +3996,8 @@ fn try_index_rust_worktree_delta_inner(
     {
         let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev_state) = guard.iter_mut().find(|st| {
-            st.worktree_id == worktree_id
+            st.root == canon_root
+                && st.worktree_id == worktree_id
                 && st.config_hash == expected_cfg
                 && st.tree_stamp == prev_tree_stamp
         }) {
@@ -3518,17 +4055,26 @@ fn index_rust_worktree_with_ra_bin_inner(
     tracker: &RustWorkspaceTracker,
 ) -> Result<SemanticIndexSnapshot> {
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let (config_hash, tree_stamp) = compute_rust_stamps(&canon_root);
-    let walked = collect_walk_files_cached(&canon_root).unwrap_or_default();
-    let cargo_pkgs = collect_rust_cargo_pkgs_from_walk(&walked);
+    let (walked, config_hash, tree_stamp, hashes) =
+        get_or_compute_rust_stamps(&canon_root, RustStampLookupMode::FullIndex);
+    let prepared = prepare_rust_workspace(&canon_root, &config_hash, &walked);
+    let cargo_pkgs = &prepared.packages;
 
     let rs_entries: Vec<&crate::search::WalkedFileEntry> = walked
         .iter()
         .filter(|e| e.rel_path.ends_with(".rs"))
         .collect();
 
-    let (extracted_files, exports, transient_bodies) =
-        extract_all_rust_files_cached(&canon_root, &rs_entries, &cargo_pkgs, true, true);
+    let (extracted_files, file_exports, transient_bodies) = extract_all_rust_files_cached(
+        &canon_root,
+        &rs_entries,
+        &prepared,
+        &hashes,
+        true,
+        true,
+        None,
+    );
+    let exports = file_exports.into_iter().flatten().flatten().collect();
 
     // Tier 1 & Tier 2: Capture exact SCIP / rust-analyzer edges if available (auto-RA bounded to <=1,500 .rs files
     // unless OLEM_FORCE_RA_SCIP=1, avoiding 45s multi-GB stalls on 50k+ file monorepos), then supplement any
@@ -3549,15 +4095,33 @@ fn index_rust_worktree_with_ra_bin_inner(
         }
     }
 
-    let allow_auto_ra = rs_entries.len() <= 1_500
-        || std::env::var("OLEM_FORCE_RA_SCIP").ok().as_deref() == Some("1");
+    let ra_bin = configured_rust_analyzer(ra_bin_override, rs_entries.len());
+    let ra_key = ra_bin
+        .as_ref()
+        .map(|bin| rust_analyzer_key(&canon_root, bin));
+    let mut ra_retry_after = tracker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|st| {
+            st.root == canon_root
+                && st.worktree_id == worktree_id
+                && st.config_hash == config_hash
+                && rust_syntax_delta_ready(st, &ra_key, Instant::now())
+        })
+        .and_then(|st| st.ra_retry_after);
     if exact_seed_edges.is_empty()
-        && (ra_bin_override.is_some() || allow_auto_ra)
-        && let Some(ra_bin) = probe_runnable_rust_analyzer(ra_bin_override)
-        && let Some(edges) = try_run_rust_analyzer_scip(&canon_root, &ra_bin)
-        && !edges.is_empty()
+        && let Some(bin) = ra_bin.as_deref()
+        && ra_retry_after.is_none()
+        && probe_runnable_rust_analyzer(&canon_root, bin)
     {
-        exact_seed_edges = edges;
+        if let Some(edges) = try_run_rust_analyzer_scip(&canon_root, bin)
+            && !edges.is_empty()
+        {
+            exact_seed_edges = edges;
+        } else {
+            ra_retry_after = Some(Instant::now() + Duration::from_secs(60));
+        }
     }
     let exact_covered_from_files: HashSet<String> = exact_seed_edges
         .iter()
@@ -3569,7 +4133,7 @@ fn index_rust_worktree_with_ra_bin_inner(
         &extracted_files,
         transient_bodies.as_deref(),
         None,
-        &cargo_pkgs,
+        cargo_pkgs,
         &exact_covered_from_files,
     );
     drop(transient_bodies);
@@ -3583,15 +4147,24 @@ fn index_rust_worktree_with_ra_bin_inner(
         }
         let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|st| st.worktree_id != worktree_id);
-        if guard.len() >= 2 {
+        while guard.len() >= 8 {
             guard.remove(0);
         }
         guard.push(RustWorkspacePrevState {
+            root: canon_root.clone(),
             worktree_id: worktree_id.to_string(),
             config_hash: config_hash.clone(),
             tree_stamp: tree_stamp.clone(),
+            preparation_key: prepared.pkg_layout_key.clone(),
+            ra_key,
+            ra_retry_after,
             files: tracker_files,
         });
+    } else {
+        tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|st| st.worktree_id != worktree_id);
     }
 
     let total_inferred: usize = per_file_resolved.iter().map(|(_, v)| v.len()).sum();
@@ -3638,6 +4211,282 @@ mod tests {
         ScipSymbolInfo, encode_scip_index,
     };
     use tempfile::tempdir;
+
+    pub(super) fn rust_parse_counts() -> &'static Mutex<HashMap<[u8; 32], usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<[u8; 32], usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runnable_ra_without_index_allows_delta_until_cooldown_or_tool_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::write(root.join("lib.rs"), "pub fn ra_fallback_one() {}\n").unwrap();
+        let bin = root.join("mock-ra");
+        fs::write(
+            &bin,
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nprintf x >> attempts\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = bin.to_str().unwrap();
+        let tracker = RustWorkspaceTracker::default();
+        let first =
+            index_rust_worktree_with_ra_bin_inner(&root, "ra-fallback", Some(bin), &tracker)
+                .unwrap();
+        assert_eq!(fs::read(root.join("attempts")).unwrap().as_slice(), b"x");
+        fs::write(
+            root.join("lib.rs"),
+            "pub fn ra_fallback_two() { ra_fallback_helper(); }\nfn ra_fallback_helper() {}\n",
+        )
+        .unwrap();
+        let (cfg, tree) = compute_rust_stamps(&root);
+        let delta = try_index_rust_worktree_delta_inner(
+            &root,
+            "ra-fallback",
+            &cfg,
+            &first.tree_stamp,
+            &tree,
+            Some(bin),
+            &tracker,
+        )
+        .unwrap()
+        .expect("runnable is not the same as successfully indexed");
+        assert!(!delta.edges.is_empty());
+        assert!(
+            delta
+                .edges
+                .iter()
+                .all(|e| e.source == EdgeSource::SyntaxInferred)
+        );
+        assert_eq!(fs::read(root.join("attempts")).unwrap().as_slice(), b"x");
+        let again =
+            index_rust_worktree_with_ra_bin_inner(&root, "ra-fallback", Some(bin), &tracker)
+                .unwrap();
+        assert_eq!(fs::read(root.join("attempts")).unwrap().as_slice(), b"x");
+        {
+            let mut guard = tracker.lock().unwrap();
+            let state = &mut guard[0];
+            assert!(rust_syntax_delta_ready(
+                state,
+                &state.ra_key,
+                Instant::now()
+            ));
+            assert!(!rust_syntax_delta_ready(
+                state,
+                &Some("another-tool".to_string()),
+                Instant::now()
+            ));
+            state.ra_retry_after = Some(Instant::now());
+        }
+        assert!(
+            try_index_rust_worktree_delta_inner(
+                &root,
+                "ra-fallback",
+                &cfg,
+                &again.tree_stamp,
+                &tree,
+                Some(bin),
+                &tracker
+            )
+            .unwrap()
+            .is_none()
+        );
+        let old_key = rust_analyzer_key(&root, bin);
+        fs::write(bin, "#!/bin/sh\nexit 1\n").unwrap();
+        assert_ne!(old_key, rust_analyzer_key(&root, bin));
+        assert!(!probe_runnable_rust_analyzer(&root, bin));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rust_analyzer_probe_is_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let bin = dir.path().join("slow-ra");
+        fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let start = Instant::now();
+        assert!(!run_rust_analyzer_probe(
+            dir.path(),
+            bin.to_str().unwrap(),
+            Duration::from_millis(50)
+        ));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn unrunnable_ra_keeps_syntax_delta_without_cooldown() {
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::write(root.join("lib.rs"), "pub fn ra_absent_one() {}\n").unwrap();
+        let bin = root.join("absent-ra");
+        let tracker = RustWorkspaceTracker::default();
+        index_rust_worktree_with_ra_bin_inner(&root, "ra-absent", bin.to_str(), &tracker).unwrap();
+        let guard = tracker.lock().unwrap();
+        assert!(guard[0].ra_retry_after.is_none());
+        assert!(rust_syntax_delta_ready(
+            &guard[0],
+            &guard[0].ra_key,
+            Instant::now() + Duration::from_secs(3600)
+        ));
+    }
+
+    #[test]
+    fn cached_private_rust_file_is_not_reparsed_for_exports() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let source =
+            "fn private_only_917() { private_helper_917(); }\nfn private_helper_917() {}\n";
+        fs::write(root.join("lib.rs"), source).unwrap();
+        let walked = vec![crate::search::WalkedFileEntry {
+            abs_path: root.join("lib.rs"),
+            rel_path: "lib.rs".to_string(),
+            grammar: GrammarId::Rust,
+        }];
+        let prepared = prepare_rust_workspace(root, "private-only", &walked);
+        let entries: Vec<_> = walked.iter().collect();
+        let hash = *blake3::hash(source.as_bytes()).as_bytes();
+        let hashes = HashMap::from([("lib.rs".to_string(), hash)]);
+        extract_all_rust_files_cached(root, &entries, &prepared, &hashes, true, true, None);
+        let parsed = rust_parse_counts().lock().unwrap()[&hash];
+        let (files, exports, _) =
+            extract_all_rust_files_cached(root, &entries, &prepared, &hashes, true, true, None);
+        assert_eq!(files.len(), 1);
+        assert!(exports[0].as_ref().is_some_and(Vec::is_empty));
+        assert_eq!(rust_parse_counts().lock().unwrap()[&hash], parsed);
+    }
+
+    #[test]
+    fn rust_preparation_reuses_config_but_invalidates_membership() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='prepared'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        let mut walked = vec![crate::search::WalkedFileEntry {
+            abs_path: root.join("Cargo.toml"),
+            rel_path: "Cargo.toml".to_string(),
+            grammar: GrammarId::Rust,
+        }];
+        let first = prepare_rust_workspace(root, "config-a", &walked);
+        assert!(Arc::ptr_eq(
+            &first,
+            &prepare_rust_workspace(root, "config-a", &walked)
+        ));
+        walked.push(crate::search::WalkedFileEntry {
+            abs_path: root.join("src/lib.rs"),
+            rel_path: "src/lib.rs".to_string(),
+            grammar: GrammarId::Rust,
+        });
+        let second = prepare_rust_workspace(root, "config-a", &walked);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(second.packages[0].has_src_lib);
+        assert!(!Arc::ptr_eq(
+            &second,
+            &prepare_rust_workspace(root, "config-b", &walked)
+        ));
+    }
+
+    #[test]
+    fn stripped_rust_dirty_body_and_exports_are_parsed_once() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let source = "pub fn transient_once_731() { transient_helper_731(); }\nfn transient_helper_731() {}\n";
+        fs::write(root.join("lib.rs"), source).unwrap();
+        let mut walked = vec![crate::search::WalkedFileEntry {
+            abs_path: root.join("lib.rs"),
+            rel_path: "lib.rs".to_string(),
+            grammar: GrammarId::Rust,
+        }];
+        for i in 0..STRIP_CACHED_CALLS_FILE_THRESHOLD {
+            walked.push(crate::search::WalkedFileEntry {
+                abs_path: root.join(format!("absent{i}.rs")),
+                rel_path: format!("absent{i}.rs"),
+                grammar: GrammarId::Rust,
+            });
+        }
+        let prepared = prepare_rust_workspace(root, "stripped", &walked);
+        let entries: Vec<_> = walked.iter().collect();
+        let hash = *blake3::hash(source.as_bytes()).as_bytes();
+        let hashes = HashMap::from([("lib.rs".to_string(), hash)]);
+        let dirty = HashSet::from(["lib.rs".to_string()]);
+        let before = *rust_parse_counts().lock().unwrap().get(&hash).unwrap_or(&0);
+        let (files, exports, bodies) = extract_all_rust_files_cached(
+            root,
+            &entries,
+            &prepared,
+            &hashes,
+            false,
+            true,
+            Some(&dirty),
+        );
+        assert_eq!(files.len(), 1);
+        assert!(files[0].1.calls_stripped && files[0].1.calls.is_empty());
+        assert!(bodies.as_ref().unwrap()[0].is_some());
+        assert!(
+            exports[0]
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|e| e.symbol == "transient_once_731")
+        );
+        let edges = resolve_rust_files_subset(
+            root,
+            &files,
+            bodies.as_deref(),
+            Some(&[0]),
+            &prepared.packages,
+            &HashSet::new(),
+        );
+        assert!(
+            edges[0]
+                .1
+                .iter()
+                .any(|e| e.to_symbol == "transient_helper_731")
+        );
+        assert_eq!(rust_parse_counts().lock().unwrap()[&hash] - before, 1);
+        let (cached_files, mut cached_exports, mut cached_bodies) = extract_all_rust_files_cached(
+            root,
+            &entries,
+            &prepared,
+            &hashes,
+            false,
+            true,
+            Some(&HashSet::new()),
+        );
+        assert!(cached_exports[0].is_none());
+        assert!(cached_bodies.as_ref().unwrap()[0].is_none());
+        assert_eq!(rust_parse_counts().lock().unwrap()[&hash] - before, 1);
+        hydrate_dirty_rust_files(
+            root,
+            &cached_files,
+            &mut cached_exports,
+            cached_bodies.as_mut().unwrap(),
+            &[0],
+        );
+        let relinked = resolve_rust_files_subset(
+            root,
+            &cached_files,
+            cached_bodies.as_deref(),
+            Some(&[0]),
+            &prepared.packages,
+            &HashSet::new(),
+        );
+        assert_eq!(relinked[0].1.len(), edges[0].1.len());
+        assert!(
+            cached_exports[0]
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|e| e.symbol == "transient_once_731")
+        );
+        assert_eq!(rust_parse_counts().lock().unwrap()[&hash] - before, 2);
+    }
 
     #[test]
     fn rust_syntax_fallback_tracks_calls_trait_impls_and_signature_changes() {
@@ -4762,5 +5611,314 @@ mod tests {
         assert!(!has("src/lib.rs", "T::b"), "{from_a:?}");
         assert!(!has("src/lib.rs", "S::push"), "{from_a:?}");
         assert!(has("src/other.rs", "S::d"), "{from_a:?}");
+    }
+
+    #[test]
+    fn delta_succeeds_when_adding_and_deleting_rust_module_files() {
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"delta_add_del\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub mod caller;\npub mod untouched;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/caller.rs"),
+            "pub fn invoke() -> i32 { added_mod_helper() }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/untouched.rs"),
+            "pub fn steady() -> i32 { 7 }\n",
+        )
+        .unwrap();
+
+        let tracker = RustWorkspaceTracker::default();
+        let ra_override = Some("/nonexistent-ra");
+        let worktree_id = "wt-delta-add-del";
+        let snap = run_on_semantic_pool(|| {
+            index_rust_worktree_with_ra_bin_inner(&root, worktree_id, ra_override, &tracker)
+        })
+        .unwrap();
+        let (cfg0, tree0) = compute_rust_stamps(&root);
+        assert_eq!(snap.config_hash, cfg0);
+        assert_eq!(snap.tree_stamp, tree0);
+
+        // 1. Add a brand-new `.rs` module file without changing Cargo.toml or target roots
+        fs::write(
+            root.join("src/new_mod.rs"),
+            "pub fn added_mod_helper() -> i32 { 42 }\n",
+        )
+        .unwrap();
+        let (cfg1, tree1) = compute_rust_stamps(&root);
+        assert_eq!(cfg0, cfg1);
+        assert_ne!(tree0, tree1);
+
+        let delta_add = run_on_semantic_pool(|| {
+            try_index_rust_worktree_delta_inner(
+                &root,
+                worktree_id,
+                &cfg1,
+                &tree0,
+                &tree1,
+                ra_override,
+                &tracker,
+            )
+        })
+        .unwrap()
+        .expect("adding a new .rs module file must take incremental delta path");
+        assert!(
+            delta_add.dirty_files.iter().any(|f| f == "src/new_mod.rs"),
+            "dirty_files: {:?}",
+            delta_add.dirty_files
+        );
+        assert!(
+            delta_add.dirty_files.iter().any(|f| f == "src/caller.rs"),
+            "dirty_files: {:?}",
+            delta_add.dirty_files
+        );
+        assert!(
+            !delta_add.dirty_files.iter().any(|f| f == "src/untouched.rs"),
+            "dirty_files: {:?}",
+            delta_add.dirty_files
+        );
+        assert!(delta_add.removed_files.is_empty());
+        assert!(
+            delta_add
+                .exports
+                .iter()
+                .any(|e| e.file == "src/new_mod.rs" && e.symbol == "added_mod_helper"),
+            "exports: {:?}",
+            delta_add.exports
+        );
+        assert!(
+            delta_add.edges.iter().any(|e| {
+                e.from_file == "src/caller.rs"
+                    && e.to_file == "src/new_mod.rs"
+                    && e.to_symbol == "added_mod_helper"
+            }),
+            "edges: {:?}",
+            delta_add.edges
+        );
+
+        // 2. Delete the module file and confirm incremental delta succeeds
+        fs::remove_file(root.join("src/new_mod.rs")).unwrap();
+        let (cfg2, tree2) = compute_rust_stamps(&root);
+        assert_eq!(cfg0, cfg2);
+        assert_eq!(tree0, tree2);
+
+        let delta_del = run_on_semantic_pool(|| {
+            try_index_rust_worktree_delta_inner(
+                &root,
+                worktree_id,
+                &cfg2,
+                &tree1,
+                &tree2,
+                ra_override,
+                &tracker,
+            )
+        })
+        .unwrap()
+        .expect("deleting an existing .rs module file must take incremental delta path");
+        assert_eq!(delta_del.removed_files, vec!["src/new_mod.rs".to_string()]);
+        assert!(
+            delta_del.dirty_files.iter().any(|f| f == "src/caller.rs"),
+            "dirty_files: {:?}",
+            delta_del.dirty_files
+        );
+        assert!(
+            !delta_del.dirty_files.iter().any(|f| f == "src/untouched.rs"),
+            "dirty_files: {:?}",
+            delta_del.dirty_files
+        );
+        assert!(
+            !delta_del
+                .edges
+                .iter()
+                .any(|e| e.to_file == "src/new_mod.rs"),
+            "edges: {:?}",
+            delta_del.edges
+        );
+
+        // 3. Adding `src/main.rs` alters `has_src_main` in `pkg_layout_key` -> must fall back safely
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let (cfg3, tree3) = compute_rust_stamps(&root);
+        let delta_layout = run_on_semantic_pool(|| {
+            try_index_rust_worktree_delta_inner(
+                &root,
+                worktree_id,
+                &cfg3,
+                &tree2,
+                &tree3,
+                ra_override,
+                &tracker,
+            )
+        })
+        .unwrap();
+        assert!(
+            delta_layout.is_none(),
+            "adding target root src/main.rs must change pkg_layout_key and fall back to full index"
+        );
+    }
+
+    #[test]
+    fn rust_workspace_tracker_retains_eight_worktrees() {
+        let tracker = RustWorkspaceTracker::default();
+        let ra_override = Some("/nonexistent-ra");
+        let dirs: Vec<_> = (0..9).map(|_| tempdir().unwrap()).collect();
+        for (i, d) in dirs.iter().enumerate() {
+            let root = fs::canonicalize(d.path()).unwrap();
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(
+                root.join("Cargo.toml"),
+                format!("[package]\nname = \"cap_{i}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+            )
+            .unwrap();
+            fs::write(root.join("src/lib.rs"), format!("pub fn f_{i}() {{}}\n")).unwrap();
+            run_on_semantic_pool(|| {
+                index_rust_worktree_with_ra_bin_inner(
+                    &root,
+                    &format!("wt-cap-{i}"),
+                    ra_override,
+                    &tracker,
+                )
+            })
+            .unwrap();
+            if i < 8 {
+                assert_eq!(tracker.lock().unwrap().len(), i + 1);
+            }
+        }
+        let guard = tracker.lock().unwrap();
+        assert_eq!(guard.len(), 8);
+        assert!(!guard.iter().any(|st| st.worktree_id == "wt-cap-0"));
+        for i in 1..9 {
+            assert!(guard.iter().any(|st| st.worktree_id == format!("wt-cap-{i}")));
+        }
+    }
+
+    #[test]
+    fn rust_stamp_memo_reuses_hashes_and_invalidates_on_epoch_bump() {
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"memo_rs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let mut lib = String::new();
+        for i in 0..260 {
+            lib.push_str(&format!("pub mod m_{i:03};\n"));
+            fs::write(
+                root.join(format!("src/m_{i:03}.rs")),
+                format!("pub fn f_{i:03}() -> i32 {{ {i} }}\n"),
+            )
+            .unwrap();
+        }
+        fs::write(root.join("src/lib.rs"), lib).unwrap();
+
+        let (_, cfg0, tree0, mut prev_hashes) =
+            get_or_compute_rust_stamps(&root, RustStampLookupMode::ComputeStamps);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let mut reused_on_zero_events = false;
+            for _ in 0..10 {
+                let (_, cfg1, tree1, next_hashes) =
+                    get_or_compute_rust_stamps(&root, RustStampLookupMode::ComputeStamps);
+                assert_eq!((cfg0.as_str(), tree0.as_str()), (cfg1.as_str(), tree1.as_str()));
+                if Arc::ptr_eq(&prev_hashes, &next_hashes) {
+                    reused_on_zero_events = true;
+                    break;
+                }
+                prev_hashes = next_hashes;
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            assert!(
+                reused_on_zero_events,
+                "expected fswatch zero-event stamp memo Arc reuse on unchanged 260-file repo"
+            );
+        }
+
+        // Full index immediately after compute_rust_stamps must reuse memoized hashes
+        let (_, _, _, stamp_hashes) =
+            get_or_compute_rust_stamps(&root, RustStampLookupMode::ComputeStamps);
+        let (_, cfg_full, tree_full, full_hashes) =
+            get_or_compute_rust_stamps(&root, RustStampLookupMode::FullIndex);
+        assert_eq!((cfg0.as_str(), tree0.as_str()), (cfg_full.as_str(), tree_full.as_str()));
+        if !Arc::ptr_eq(&stamp_hashes, &full_hashes) {
+            // Retry once if a concurrent test thread bumped global walk epoch between the two calls
+            let (_, _, _, s2) =
+                get_or_compute_rust_stamps(&root, RustStampLookupMode::ComputeStamps);
+            let (_, _, _, f2) = get_or_compute_rust_stamps(&root, RustStampLookupMode::FullIndex);
+            assert!(
+                Arc::ptr_eq(&s2, &f2),
+                "expected FullIndex right after ComputeStamps to reuse memoized hashes Arc"
+            );
+        }
+
+        let tracker = RustWorkspaceTracker::default();
+        let snap = run_on_semantic_pool(|| {
+            index_rust_worktree_with_ra_bin_inner(
+                &root,
+                "wt-memo-rs",
+                Some("/nonexistent-ra"),
+                &tracker,
+            )
+        })
+        .unwrap();
+        assert_eq!(snap.tree_stamp, tree0);
+
+        // Edit file + invalidate walk epoch -> immediate 0ms invalidation & delta memo reuse
+        fs::write(root.join("src/m_000.rs"), "pub fn f_000() -> i32 { 999 }\n").unwrap();
+        crate::search::invalidate_walk_cache_for_root(&root);
+        let (_, cfg2, tree2, hashes2) =
+            get_or_compute_rust_stamps(&root, RustStampLookupMode::ComputeStamps);
+        assert_eq!(cfg0, cfg2);
+        assert_ne!(tree0, tree2);
+        assert!(!Arc::ptr_eq(&prev_hashes, &hashes2));
+
+        let (_, _, _, delta_hashes) = get_or_compute_rust_stamps(
+            &root,
+            RustStampLookupMode::DeltaExpected {
+                expected_cfg: &cfg2,
+                expected_tree: &tree2,
+            },
+        );
+        if !Arc::ptr_eq(&hashes2, &delta_hashes) {
+            let (_, _, _, s2) =
+                get_or_compute_rust_stamps(&root, RustStampLookupMode::ComputeStamps);
+            let (_, _, _, d2) = get_or_compute_rust_stamps(
+                &root,
+                RustStampLookupMode::DeltaExpected {
+                    expected_cfg: &cfg2,
+                    expected_tree: &tree2,
+                },
+            );
+            assert!(
+                Arc::ptr_eq(&s2, &d2),
+                "expected DeltaExpected right after ComputeStamps to reuse memoized hashes Arc"
+            );
+        }
+
+        let delta = run_on_semantic_pool(|| {
+            try_index_rust_worktree_delta_inner(
+                &root,
+                "wt-memo-rs",
+                &cfg2,
+                &tree0,
+                &tree2,
+                Some("/nonexistent-ra"),
+                &tracker,
+            )
+        })
+        .unwrap()
+        .expect("delta should succeed after edit");
+        assert!(delta.dirty_files.iter().any(|f| f == "src/m_000.rs"));
     }
 }

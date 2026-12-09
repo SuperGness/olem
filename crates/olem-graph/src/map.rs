@@ -1,8 +1,9 @@
 use ignore::WalkBuilder;
 use olem_proto::{DecodedFile, GrammarId};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -14,7 +15,14 @@ pub const DEFAULT_L0_MAX_BYTES: usize = 1500;
 pub const DEFAULT_L0_BUDGET_MS: u64 = 200;
 const MAX_L0_RANKED_OUTLINES: usize = 40;
 const MAX_L0_FAST_OUTLINES: usize = 30;
+// Floors that hold even past the deadline, so a slow cold start never yields an empty map.
 const MIN_COLD_L0_FILES: usize = 512;
+const MIN_COLD_L0_ENTRIES: usize = 2048;
+const MIN_COLD_L0_OUTLINES: usize = 8;
+const MAX_COLD_L0_OUTLINE_ATTEMPTS: usize = MIN_COLD_L0_OUTLINES * 3;
+const MAX_L0_FAST_FILE_BYTES: u64 = 128 * 1024;
+const MAX_L0_FAST_FILES: usize = 5000;
+const MAX_STAMP_ENTRIES: usize = 2500;
 
 /// Resolves the user's global gitignore path once via filesystem stat (zero `git config`
 /// subprocess spawns!) so `WalkBuilder` never pays a 5-6 ms child-process penalty per walk.
@@ -265,7 +273,23 @@ fn format_l0_other_line(
     outlined_dirs: &HashSet<String>,
     budget: usize,
 ) -> Option<String> {
+    format_l0_other_line_bounded(tail_files, outlined_dirs, budget, None, None)
+}
+
+fn format_l0_other_line_bounded(
+    tail_files: &[String],
+    outlined_dirs: &HashSet<String>,
+    budget: usize,
+    deadline: Option<&Instant>,
+    mut timed_out_out: Option<&mut bool>,
+) -> Option<String> {
     if tail_files.is_empty() {
+        return None;
+    }
+    if deadline.is_some_and(|d| Instant::now() >= *d) {
+        if let Some(flag) = timed_out_out {
+            *flag = true;
+        }
         return None;
     }
     const PREFIX: &str = "  other: ";
@@ -274,6 +298,12 @@ fn format_l0_other_line(
     let mut noise = 0usize;
 
     for rel in tail_files {
+        if deadline.is_some_and(|d| Instant::now() >= *d) {
+            if let Some(flag) = timed_out_out {
+                *flag = true;
+            }
+            return None;
+        }
         if is_meta_or_asset_rel(rel) {
             noise += 1;
         } else if is_l0_landmark(rel) {
@@ -350,6 +380,12 @@ fn format_l0_other_line(
     let fits = |line: &Option<String>| line.as_ref().is_none_or(|l| l.len() <= budget);
     let mut line = assemble(&groups, &tail_tokens, None);
     while !fits(&line) {
+        if deadline.is_some_and(|d| Instant::now() >= *d) {
+            if let Some(flag) = timed_out_out {
+                *flag = true;
+            }
+            return None;
+        }
         let candidate = groups
             .iter()
             .enumerate()
@@ -371,6 +407,12 @@ fn format_l0_other_line(
             .collect();
         let total = tokens.len();
         loop {
+            if deadline.is_some_and(|d| Instant::now() >= *d) {
+                if let Some(flag) = timed_out_out.as_deref_mut() {
+                    *flag = true;
+                }
+                return None;
+            }
             let dropped = total - tokens.len();
             let suffix = format!("+{dropped} more dirs");
             let mut parts: Vec<&str> = tokens.iter().map(String::as_str).collect();
@@ -379,9 +421,7 @@ fn format_l0_other_line(
             if candidate.len() <= budget {
                 return Some(candidate);
             }
-            if tokens.pop().is_none() {
-                return None;
-            }
+            tokens.pop()?;
         }
     }
     line
@@ -629,9 +669,9 @@ pub fn build_l0_map(root: &Path, max_bytes: usize, budget_ms: u64) -> L0RepoMap 
             let Ok(bytes) = fs::read(&cand.path) else {
                 continue;
             };
-            let decoded = DecodedFile::from_bytes(&bytes);
+            let decoded_text = DecodedFile::decode_text(&bytes);
             refs.clear();
-            collect_import_identifiers(&decoded.text, &mut refs);
+            collect_import_identifiers(&decoded_text, &mut refs);
             for ident in &refs {
                 if let Some(targets) = stem_to_indices.get(ident) {
                     for &t_idx in targets {
@@ -641,7 +681,7 @@ pub fn build_l0_map(root: &Path, max_bytes: usize, budget_ms: u64) -> L0RepoMap 
                     }
                 }
             }
-            cand.cached_text = Some(decoded.text);
+            cand.cached_text = Some(decoded_text);
         }
         for (idx, deg) in in_degrees.into_iter().enumerate() {
             source_candidates[idx].score += deg * 15;
@@ -680,7 +720,7 @@ pub fn build_l0_map(root: &Path, max_bytes: usize, budget_ms: u64) -> L0RepoMap 
             if meta.len() <= 64 * 1024 {
                 fs::read(&cand.path)
                     .ok()
-                    .map(|b| DecodedFile::from_bytes(&b).text)
+                    .map(|b| DecodedFile::decode_text(&b))
             } else {
                 None
             }
@@ -697,7 +737,7 @@ pub fn build_l0_map(root: &Path, max_bytes: usize, budget_ms: u64) -> L0RepoMap 
                     s.kind != "impl"
                         && !is_generic_symbol_name(&s.name)
                         && !matches!(s.kind.as_str(), "imports" | "import")
-                        && !(s.kind == "mod" && s.start_line == s.end_line)
+                        && (s.kind != "mod" || s.start_line != s.end_line)
                 })
                 .collect();
             let is_public = |s: &&olem_proto::SymbolEntry| {
@@ -769,7 +809,8 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
     let max_bytes = max_bytes.clamp(256, 4096);
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let toolchain = detect_toolchain(&canon_root);
-    let walk_deadline = Instant::now() + Duration::from_millis(budget_ms.max(4));
+    let scan_deadline = started + Duration::from_millis(budget_ms);
+    let walk_deadline = started + Duration::from_millis(budget_ms / 2);
 
     let mut files = Vec::new();
     let mut timed_out = false;
@@ -784,7 +825,7 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
     let walk_timed_out = timed_out;
     let total_files = files.len();
 
-    let mut scored_files: Vec<(i32, String, PathBuf)> = files
+    let mut scored_files: Vec<(i32, String, PathBuf, GrammarId)> = files
         .into_iter()
         .map(|path| {
             let rel = path
@@ -792,26 +833,26 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let score = if is_test_or_meta_rel(&rel)
-                || GrammarId::from_path(&path) == GrammarId::PlainText
-            {
+            let grammar = GrammarId::from_path(&path);
+            let score = if is_test_or_meta_rel(&rel) || grammar == GrammarId::PlainText {
                 -10
             } else {
                 path_role_score(&rel)
             };
-            (score, rel, path)
+            (score, rel, path, grammar)
         })
         .collect();
-    scored_files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let cmp_scored = |a: &(i32, String, PathBuf, GrammarId),
+                      b: &(i32, String, PathBuf, GrammarId)| {
+        b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+    };
 
-    let mut header = format!(
-        "[olem L0 map] toolchain={} files={}\n",
-        toolchain, total_files
-    );
+    let base_header = format!("[olem L0 map] toolchain={} files={}", toolchain, total_files);
+    let partial_suffix = format!(" ({budget_ms}ms-partial)");
 
-    let has_primary_sources = scored_files.iter().any(|(_, rel, path)| {
+    let has_primary_sources = scored_files.iter().any(|(_, rel, _, grammar)| {
         !is_test_or_meta_rel(rel)
-            && GrammarId::from_path(path) != GrammarId::PlainText
+            && *grammar != GrammarId::PlainText
             && !is_aux_or_archive_rel(rel)
     });
 
@@ -821,26 +862,67 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
     let mut nested_leaf_counts: HashMap<String, usize> = HashMap::new();
     let sym_cap = if total_files <= 20 { 6 } else { 3 };
     let mut scanned = 0usize;
-    let mut est_bytes = header.len();
+    let mut attempts = 0usize;
+    let mut nested_skips = 0usize;
+    let mut scan_timed_out = false;
+    let mut est_bytes =
+        base_header.len() + 1 + if walk_timed_out { partial_suffix.len() } else { 0 };
     let other_reserve = (max_bytes / 5).min(300);
-    // Always grant at least 2 ms for lightweight symbol-header scanning on top-ranked source files.
-    let scan_deadline = walk_deadline.max(Instant::now() + Duration::from_millis(2));
+    let mut partial = false;
+    let total_scored = scored_files.len();
+    let mut sorted_end = 0usize;
+    let mut idx = 0usize;
 
-    for (_, rel, path) in scored_files {
-        let grammar = GrammarId::from_path(&path);
+    while idx < total_scored {
+        if scanned >= MAX_L0_FAST_OUTLINES
+            || est_bytes + other_reserve >= max_bytes
+            || scan_timed_out
+        {
+            for (_, rel, _, _) in scored_files.drain(idx..) {
+                tail_files.push(rel);
+            }
+            break;
+        }
+        if idx == sorted_end {
+            let remaining = &mut scored_files[sorted_end..];
+            let chunk = MAX_L0_FAST_OUTLINES.min(remaining.len());
+            if chunk > 0 && chunk < remaining.len() {
+                remaining.select_nth_unstable_by(chunk - 1, cmp_scored);
+                remaining[..chunk].sort_by(cmp_scored);
+            } else {
+                remaining.sort_by(cmp_scored);
+            }
+            sorted_end += chunk;
+        }
+
+        let rel = std::mem::take(&mut scored_files[idx].1);
+        let path = std::mem::take(&mut scored_files[idx].2);
+        let grammar = scored_files[idx].3;
+        idx += 1;
+
         if !is_test_or_meta_rel(&rel)
             && grammar != GrammarId::PlainText
             && !(has_primary_sources && is_aux_or_archive_rel(&rel))
-            && scanned < MAX_L0_FAST_OUTLINES
-            && est_bytes + other_reserve < max_bytes
-            && (scanned < 8 || Instant::now() < scan_deadline)
         {
-            if should_cap_nested_leaf(&rel, &mut nested_leaf_counts) {
+            let past_cold_floor = scanned >= MIN_COLD_L0_OUTLINES
+                || attempts >= MAX_COLD_L0_OUTLINE_ATTEMPTS
+                || nested_skips >= MAX_COLD_L0_OUTLINE_ATTEMPTS * 4;
+            let limit = past_cold_floor.then_some(&scan_deadline);
+            if limit.is_some_and(|d| Instant::now() >= *d) {
+                scan_timed_out = true;
+                timed_out = true;
                 tail_files.push(rel);
                 continue;
             }
-            if let Ok(content) = fs::read_to_string(&path) {
-                let (line_count, syms) = scan_top_symbols_fast(&content, sym_cap);
+            if should_cap_nested_leaf(&rel, &mut nested_leaf_counts) {
+                nested_skips += 1;
+                tail_files.push(rel);
+                continue;
+            }
+            attempts += 1;
+            if let Some(content) = read_fast_source(&path, limit)
+                && let Some((line_count, syms)) = scan_top_symbols_fast(&content, sym_cap, limit)
+            {
                 let line = if syms.is_empty() {
                     format!("  {rel} ({line_count}L)")
                 } else {
@@ -854,19 +936,49 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
                 scanned += 1;
                 continue;
             }
-        } else if Instant::now() >= scan_deadline {
-            timed_out = true;
+            partial = true;
+            if limit.is_some_and(|d| Instant::now() >= *d) {
+                scan_timed_out = true;
+                timed_out = true;
+            }
         }
         tail_files.push(rel);
     }
 
+    let header_len_for_other = base_header.len()
+        + 1
+        + if walk_timed_out || timed_out {
+            partial_suffix.len()
+        } else {
+            0
+        };
     let other_budget = max_bytes
-        .saturating_sub(header.len() + body_lines.iter().map(|l| l.len() + 1).sum::<usize>());
-    if let Some(other_line) = format_l0_other_line(&tail_files, &outlined_dirs, other_budget) {
+        .saturating_sub(header_len_for_other + body_lines.iter().map(|l| l.len() + 1).sum::<usize>());
+    let other_deadline = (tail_files.len() > MIN_COLD_L0_FILES).then_some(&scan_deadline);
+    let mut other_timed_out = false;
+    if let Some(other_line) = format_l0_other_line_bounded(
+        &tail_files,
+        &outlined_dirs,
+        other_budget,
+        other_deadline,
+        Some(&mut other_timed_out),
+    ) {
         body_lines.push(other_line);
     }
+    if other_timed_out {
+        timed_out = true;
+    }
 
-    let mut truncated = timed_out;
+    let mut header = format!(
+        "{base_header}{}\n",
+        if walk_timed_out || timed_out {
+            partial_suffix.as_str()
+        } else {
+            ""
+        }
+    );
+
+    let mut truncated = walk_timed_out || timed_out || partial;
     for line in body_lines {
         if header.len() + line.len() + 1 > max_bytes {
             truncated = true;
@@ -895,42 +1007,103 @@ fn collect_files_fast(
     out: &mut Vec<PathBuf>,
     timed_out: &mut bool,
 ) {
-    let mut walker = WalkBuilder::new(root);
-    configure_repo_walker(&mut walker, root, root);
-    walker.max_depth(Some(5)).filter_entry(|entry| {
-        let name = entry.file_name().to_string_lossy();
-        !matches!(
-            name.as_ref(),
-            ".git"
-                | "target"
-                | "node_modules"
-                | ".agents"
-                | ".claude"
-                | ".olem-data"
-                | "dist"
-                | "build"
-        )
-    });
-
-    for entry in walker.build().flatten() {
-        if out.len() >= 5000
-            || (out.len() >= MIN_COLD_L0_FILES
-                && (out.len() & 31) == 0
-                && Instant::now() >= *deadline)
-        {
-            *timed_out = true;
+    let saw_aux = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut visited = 0usize;
+    for aux_pass in [false, true] {
+        if aux_pass && !saw_aux.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-            let path = entry.into_path();
-            if !is_sensitive_path(&path) {
-                out.push(path);
+        let mut walker = WalkBuilder::new(root);
+        configure_repo_walker(&mut walker, root, root);
+        let walk_root = root.to_path_buf();
+        let saw_aux = std::sync::Arc::clone(&saw_aux);
+        walker.max_depth(Some(5)).filter_entry(move |entry| {
+            if skip_fast_dir(&entry.file_name().to_string_lossy()) {
+                return false;
+            }
+            if !aux_pass && entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                let rel = entry
+                    .path()
+                    .strip_prefix(&walk_root)
+                    .unwrap_or(entry.path());
+                if is_aux_or_archive_rel(&format!("{}/", rel.to_string_lossy().replace('\\', "/")))
+                {
+                    saw_aux.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return false;
+                }
+            }
+            true
+        });
+        for entry in walker.build() {
+            let past_floor = out.len() >= MIN_COLD_L0_FILES || visited >= MIN_COLD_L0_ENTRIES;
+            if out.len() >= MAX_L0_FAST_FILES || (past_floor && Instant::now() >= *deadline) {
+                *timed_out = true;
+                return;
+            }
+            visited += 1;
+            let Ok(entry) = entry else { continue };
+            if entry.file_type().is_some_and(|ft| ft.is_file()) {
+                let path = entry.into_path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if aux_pass == is_aux_or_archive_rel(&rel) && !is_sensitive_path(&path) {
+                    out.push(path);
+                }
             }
         }
     }
 }
 
-fn scan_top_symbols_fast(content: &str, max_syms: usize) -> (usize, Vec<String>) {
+fn skip_fast_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "target"
+            | "node_modules"
+            | ".agents"
+            | ".claude"
+            | ".olem-data"
+            | "dist"
+            | "build"
+    )
+}
+
+fn read_fast_source(path: &Path, deadline: Option<&Instant>) -> Option<String> {
+    let expired = || deadline.is_some_and(|d| Instant::now() >= *d);
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_L0_FAST_FILE_BYTES || expired() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_L0_FAST_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_L0_FAST_FILE_BYTES || expired() {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn retain_smallest<T: Ord>(heap: &mut BinaryHeap<T>, value: T, cap: usize) {
+    if cap == 0 {
+        return;
+    }
+    if heap.len() < cap {
+        heap.push(value);
+    } else if heap.peek().is_some_and(|worst| value < *worst) {
+        *heap.peek_mut().unwrap() = value;
+    }
+}
+
+fn scan_top_symbols_fast(
+    content: &str,
+    max_syms: usize,
+    deadline: Option<&Instant>,
+) -> Option<(usize, Vec<String>)> {
     const PREFIXES: &[(&str, &str)] = &[
         ("pub async fn ", "fn"),
         ("pub fn ", "fn"),
@@ -949,8 +1122,11 @@ fn scan_top_symbols_fast(content: &str, max_syms: usize) -> (usize, Vec<String>)
         ("func ", "func"),
     ];
     let mut line_count = 0usize;
-    let mut candidates: Vec<(u8, usize, String)> = Vec::new();
+    let mut candidates: BinaryHeap<(u8, usize, String)> = BinaryHeap::new();
     for (idx, raw_line) in content.lines().enumerate() {
+        if idx & 255 == 255 && deadline.is_some_and(|d| Instant::now() >= *d) {
+            return None;
+        }
         line_count = idx + 1;
         let t = raw_line.trim_start();
         let at_column_zero = t.len() == raw_line.len();
@@ -977,18 +1153,21 @@ fn scan_top_symbols_fast(content: &str, max_syms: usize) -> (usize, Vec<String>)
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
                 .collect();
             if !name.is_empty() && !is_generic_symbol_name(&name) {
-                candidates.push((tier, idx, format!("{name}({kind} L{})", idx + 1)));
+                retain_smallest(
+                    &mut candidates,
+                    (tier, idx, format!("{name}({kind} L{})", idx + 1)),
+                    max_syms,
+                );
             }
             break;
         }
     }
-    candidates.sort_by_key(|(tier, idx, _)| (*tier, *idx));
-    candidates.truncate(max_syms);
+    let mut candidates = candidates.into_vec();
     candidates.sort_by_key(|(_, idx, _)| *idx);
-    (
+    Some((
         line_count,
         candidates.into_iter().map(|(_, _, s)| s).collect(),
-    )
+    ))
 }
 
 fn detect_toolchain(root: &Path) -> String {
@@ -1012,9 +1191,10 @@ fn detect_toolchain(root: &Path) -> String {
 /// a `"partial:<hash>"` directory-mtime + Git-state stamp so untracked file additions/deletions
 /// STILL invalidate immediately while allowing asynchronous background revalidation.
 pub fn compute_worktree_l0_stamp(root: &Path, git_dir: &Path) -> Option<String> {
-    let deadline = Instant::now() + Duration::from_millis(6);
+    let full_deadline = Instant::now() + Duration::from_millis(5);
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut base_hasher = blake3::Hasher::new();
+    hash_meta_stamp(&mut base_hasher, b"ROOT:", &canon_root);
 
     // 1. Include HEAD & resolved ref / index / .gitignore metadata for branch switches, commits, and ignore changes
     let head_path = git_dir.join("HEAD");
@@ -1039,26 +1219,28 @@ pub fn compute_worktree_l0_stamp(root: &Path, git_dir: &Path) -> Option<String> 
 
     // 2. Full bounded deterministic directory & file metadata walk (depth <= 5, max 2,500 entries)
     let mut full_hasher = base_hasher.clone();
-    let mut file_budget = 2500usize;
+    let mut file_budget = MAX_STAMP_ENTRIES;
     if stamp_walk_dir(
         &canon_root,
         &canon_root,
         0,
-        &deadline,
+        &full_deadline,
         &mut file_budget,
         &mut full_hasher,
     ) {
         return Some(full_hasher.finalize().to_hex().to_string());
     }
 
-    // 3. Large-repo fallback: hash directory mtimes (depth <= 3, max 256 dirs, <0.5ms)
-    //    so adding/removing ANY untracked file still invalidates the L0 map immediately!
+    // 3. Large-repo fallback bounded by counts, not time: a timing-dependent stamp could skip a
+    //    directory and keep serving a stale map after files are added or removed.
     let mut dir_budget = 256usize;
+    let mut entry_budget = MAX_STAMP_ENTRIES;
     stamp_walk_dirs_only(
         &canon_root,
         &canon_root,
         0,
         &mut dir_budget,
+        &mut entry_budget,
         &mut base_hasher,
     );
     Some(format!("partial:{}", base_hasher.finalize().to_hex()))
@@ -1069,6 +1251,7 @@ fn stamp_walk_dirs_only(
     cur: &Path,
     depth: usize,
     dir_budget: &mut usize,
+    entry_budget: &mut usize,
     hasher: &mut blake3::Hasher,
 ) {
     if depth > 3 || *dir_budget == 0 {
@@ -1081,37 +1264,55 @@ fn stamp_walk_dirs_only(
     }
     hash_meta_stamp(hasher, b":", cur);
 
-    let Ok(rd) = fs::read_dir(cur) else {
-        return;
-    };
-    let mut subdirs = Vec::new();
-    for entry in rd.flatten() {
-        let name = entry.file_name();
-        let name_s = name.to_string_lossy();
-        if matches!(
-            name_s.as_ref(),
-            ".git"
-                | "target"
-                | "node_modules"
-                | ".agents"
-                | ".claude"
-                | ".olem-data"
-                | "dist"
-                | "build"
-        ) {
-            continue;
-        }
-        if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-            subdirs.push(entry.path());
-        }
-    }
-    subdirs.sort();
-    for sd in subdirs {
+    let (subdirs, _) = bounded_stamp_entries(cur, None, entry_budget, *dir_budget, true);
+    for (sd, _) in subdirs {
         if *dir_budget == 0 {
             break;
         }
-        stamp_walk_dirs_only(root, &sd, depth + 1, dir_budget, hasher);
+        stamp_walk_dirs_only(root, &sd, depth + 1, dir_budget, entry_budget, hasher);
     }
+}
+
+/// Returns up to `cap` entries sorted by path with an is-directory flag, and whether the listing is complete.
+fn bounded_stamp_entries(
+    cur: &Path,
+    deadline: Option<&Instant>,
+    entry_budget: &mut usize,
+    cap: usize,
+    dirs_only: bool,
+) -> (Vec<(PathBuf, bool)>, bool) {
+    let expired = || deadline.is_some_and(|d| Instant::now() >= *d);
+    let mut entries = BinaryHeap::new();
+    if expired() || *entry_budget == 0 {
+        return (Vec::new(), false);
+    }
+    let Ok(mut rd) = fs::read_dir(cur) else {
+        return (Vec::new(), true);
+    };
+    let mut complete = true;
+    loop {
+        if expired() || *entry_budget == 0 {
+            complete = false;
+            break;
+        }
+        let Some(entry) = rd.next() else { break };
+        *entry_budget -= 1;
+        let Ok(entry) = entry else { continue };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if skip_fast_dir(&entry.file_name().to_string_lossy())
+            || (dirs_only && !file_type.is_dir())
+            || !(file_type.is_dir() || file_type.is_file())
+        {
+            continue;
+        }
+        if entries.len() >= cap {
+            complete = false;
+        }
+        retain_smallest(&mut entries, (entry.path(), file_type.is_dir()), cap);
+    }
+    (entries.into_sorted_vec(), complete)
 }
 
 fn hash_meta_stamp(hasher: &mut blake3::Hasher, tag: &[u8], path: &Path) {
@@ -1149,41 +1350,20 @@ fn stamp_walk_dir(
     }
     hash_meta_stamp(hasher, b"D:", cur);
 
-    let Ok(rd) = fs::read_dir(cur) else {
-        return true;
-    };
-    let mut entries: Vec<_> = rd.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-
-    for entry in entries {
-        if *file_budget == 0 || Instant::now() >= *deadline {
+    let cap = *file_budget;
+    let (entries, complete) = bounded_stamp_entries(cur, Some(deadline), file_budget, cap, false);
+    if !complete {
+        return false;
+    }
+    for (path, is_dir) in entries {
+        if Instant::now() >= *deadline {
             return false;
         }
-        let name = entry.file_name();
-        let name_s = name.to_string_lossy();
-        if matches!(
-            name_s.as_ref(),
-            ".git"
-                | "target"
-                | "node_modules"
-                | ".agents"
-                | ".claude"
-                | ".olem-data"
-                | "dist"
-                | "build"
-        ) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_dir() {
+        if is_dir {
             if !stamp_walk_dir(root, &path, depth + 1, deadline, file_budget, hasher) {
                 return false;
             }
-        } else if ft.is_file() && !is_sensitive_path(&path) {
-            *file_budget -= 1;
+        } else if !is_sensitive_path(&path) {
             if let Ok(rel) = path.strip_prefix(root) {
                 hasher.update(b"F:");
                 hasher.update(rel.to_string_lossy().as_bytes());
@@ -1694,5 +1874,89 @@ mod tests {
             roomy.contains("crates/pkg00/src/{module_0.rs,module_1.rs,module_2.rs}"),
             "{roomy}"
         );
+    }
+
+    #[test]
+    fn build_l0_map_fast_caps_large_file_attempts_and_formats_partial_header() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"big_fast\"\n").unwrap();
+        let big_body = format!("pub fn big() {{}}\n{}\n", "// x".repeat(40_000));
+        assert!(big_body.len() as u64 > MAX_L0_FAST_FILE_BYTES);
+        for i in 0..80 {
+            let sub = root.join(format!("crates/p{i:02}/src"));
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("lib.rs"), &big_body).unwrap();
+        }
+        let fast = build_l0_map_fast(root, DEFAULT_L0_MAX_BYTES, 0);
+        assert!(fast.truncated, "expected truncated map:\n{}", fast.rendered);
+        let first_line = fast.rendered.lines().next().unwrap_or("");
+        assert!(
+            first_line.contains("(0ms-partial)"),
+            "expected partial header suffix matching budget_ms, got: {first_line:?}"
+        );
+    }
+
+    #[test]
+    fn format_l0_other_line_bounded_flags_deadline_abort() {
+        let files: Vec<String> = (0..10).map(|i| format!("src/mod_{i}.rs")).collect();
+        let expired = Instant::now() - Duration::from_millis(1);
+        let mut timed_out = false;
+        let line = format_l0_other_line_bounded(
+            &files,
+            &HashSet::new(),
+            512,
+            Some(&expired),
+            Some(&mut timed_out),
+        );
+        assert!(line.is_none());
+        assert!(timed_out);
+    }
+
+    #[test]
+    fn build_l0_map_fast_preserves_strict_score_order_across_skipped_top_chunk() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"chunk_order\"\n").unwrap();
+        let big_body = format!("pub fn oversized() {{}}\n{}\n", "// y".repeat(40_000));
+        assert!(big_body.len() as u64 > MAX_L0_FAST_FILE_BYTES);
+        // 30 oversized `lib.rs` files fill chunk 0 (`..MAX_L0_FAST_OUTLINES`) and all get skipped
+        for i in 0..MAX_L0_FAST_OUTLINES {
+            let sub = root.join(format!("crates/a_big_{i:02}/src"));
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("lib.rs"), &big_body).unwrap();
+        }
+        // 5 small high-score `lib.rs` files sit in chunk 1 alongside 40 lower-score nested leaves
+        for i in 0..5 {
+            let sub = root.join(format!("crates/z_small_{i:02}/src"));
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("lib.rs"), format!("pub fn small_{i:02}() {{}}\n")).unwrap();
+        }
+        for i in 0..40 {
+            let sub = root.join(format!("src/deep/sub/d{i:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("leaf.rs"), format!("pub fn low_{i:02}() {{}}\n")).unwrap();
+        }
+
+        let fast = build_l0_map_fast(root, 4096, 500);
+        let outlined: Vec<&str> = fast
+            .rendered
+            .lines()
+            .skip(1)
+            .filter(|l| !l.starts_with("  other: "))
+            .collect();
+        assert!(
+            outlined.len() >= 5,
+            "expected z_small files outlined, got:\n{}",
+            fast.rendered
+        );
+        for (idx, line) in outlined.iter().take(5).enumerate() {
+            let expected = format!("  crates/z_small_{idx:02}/src/lib.rs ");
+            assert!(
+                line.starts_with(&expected),
+                "expected strict deterministic score+alpha order at pos {idx}: expected {expected:?}, got {line:?}\nfull:\n{}",
+                fast.rendered
+            );
+        }
     }
 }

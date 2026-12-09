@@ -474,7 +474,6 @@ struct PendingSliceCommit {
     loaded_spans: Vec<((PathBuf, String), usize, usize)>,
 }
 
-type SemanticCacheMap = HashMap<(String, String), (String, String, Arc<SemanticIndexSnapshot>)>;
 
 /// Core repository engine combining Store (WAL + FTS5 + AST cache + overlays), Graph, Firewall,
 /// Edit (with durable tx journal under exclusive TxLock), per-session Read Deduplication, and Frozen Snapshot Verification.
@@ -488,10 +487,11 @@ pub struct OlemEngine {
     tx_mutex: Arc<tokio::sync::Mutex<()>>,
     op_locks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     recent_ops: Arc<Mutex<OpRegistry>>,
-    semantic_mem_cache: Arc<Mutex<SemanticCacheMap>>,
+    semantic_mem_cache: Arc<Mutex<impact_verify::SemanticMemoryCache>>,
     semantic_warm_inflight: Arc<Mutex<HashSet<PathBuf>>>,
     active_explore_scans: Arc<AtomicUsize>,
     cancelled_explore_scans: Arc<AtomicU64>,
+    l0_rebuild_count: Arc<AtomicU64>,
     shutdown_flag: Arc<AtomicBool>,
 }
 
@@ -512,10 +512,11 @@ impl OlemEngine {
             tx_mutex: Arc::new(tokio::sync::Mutex::new(())),
             op_locks: Arc::new(Mutex::new(HashMap::new())),
             recent_ops: Arc::new(Mutex::new(OpRegistry::default())),
-            semantic_mem_cache: Arc::new(Mutex::new(HashMap::new())),
+            semantic_mem_cache: Arc::new(Mutex::new(impact_verify::SemanticMemoryCache::default())),
             semantic_warm_inflight: Arc::new(Mutex::new(HashSet::new())),
             active_explore_scans: Arc::new(AtomicUsize::new(0)),
             cancelled_explore_scans: Arc::new(AtomicU64::new(0)),
+            l0_rebuild_count: Arc::new(AtomicU64::new(0)),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -534,10 +535,11 @@ impl OlemEngine {
             tx_mutex: Arc::new(tokio::sync::Mutex::new(())),
             op_locks: Arc::new(Mutex::new(HashMap::new())),
             recent_ops: Arc::new(Mutex::new(OpRegistry::default())),
-            semantic_mem_cache: Arc::new(Mutex::new(HashMap::new())),
+            semantic_mem_cache: Arc::new(Mutex::new(impact_verify::SemanticMemoryCache::default())),
             semantic_warm_inflight: Arc::new(Mutex::new(HashSet::new())),
             active_explore_scans: Arc::new(AtomicUsize::new(0)),
             cancelled_explore_scans: Arc::new(AtomicU64::new(0)),
+            l0_rebuild_count: Arc::new(AtomicU64::new(0)),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -1062,7 +1064,7 @@ fn extract_failure_symbols(
     for rel in changed_files {
         let abs = root.join(rel);
         if let Ok(bytes) = fs::read(&abs) {
-            let text = DecodedFile::from_bytes(&bytes).text;
+            let text = DecodedFile::decode_text(&bytes);
             let grammar = GrammarId::from_path(&abs);
             let outline = extract_outline(rel, grammar, &text);
             for sym in outline.symbols.into_iter().take(4) {

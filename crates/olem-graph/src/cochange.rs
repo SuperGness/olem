@@ -1,8 +1,8 @@
 use anyhow::Result;
-use gix::diff::tree::{Recorder, State, recorder::Change};
+use gix::diff::tree::{Recorder, State, Visit, visit};
 use gix::objs::TreeRefIter;
 use olem_proto::{CoChangeExample, CoChangeMatch};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -27,6 +27,43 @@ const COCHANGE_EXAMPLE_LINE_CHARS: usize = 120;
 fn commit_set_cache() -> &'static Mutex<HashMap<CommitSetCacheKey, FilteredCommitList>> {
     static CACHE: OnceLock<Mutex<HashMap<CommitSetCacheKey, FilteredCommitList>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Default)]
+struct BoundedChanges {
+    paths: Recorder,
+    touched: BTreeSet<String>,
+}
+
+impl Visit for BoundedChanges {
+    fn pop_front_tracked_path_and_set_current(&mut self) {
+        self.paths.pop_front_tracked_path_and_set_current();
+    }
+
+    fn push_back_tracked_path_component(&mut self, component: &gix::objs::bstr::BStr) {
+        self.paths.push_back_tracked_path_component(component);
+    }
+
+    fn push_path_component(&mut self, component: &gix::objs::bstr::BStr) {
+        self.paths.push_path_component(component);
+    }
+
+    fn pop_path_component(&mut self) {
+        self.paths.pop_path_component();
+    }
+
+    fn visit(&mut self, change: visit::Change) -> visit::Action {
+        if !change.entry_mode().is_tree() {
+            let path = normalize_rel(&String::from_utf8_lossy(self.paths.path().as_ref()));
+            if !path.is_empty() {
+                self.touched.insert(path);
+                if self.touched.len() > COCHANGE_MAX_FILES_PER_COMMIT {
+                    return std::ops::ControlFlow::Break(());
+                }
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    }
 }
 
 fn compute_shallow_boundary_stamp(repo: &gix::Repository) -> String {
@@ -121,7 +158,7 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
                 None
             };
             let old_tree = old_tree.as_ref().unwrap_or(&empty_tree);
-            let mut changes = Recorder::default();
+            let mut changes = BoundedChanges::default();
             if gix::diff::tree(
                 TreeRefIter::from_bytes(&old_tree.data, old_tree.id.kind()),
                 TreeRefIter::from_bytes(&new_tree.data, new_tree.id.kind()),
@@ -134,36 +171,10 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
                 continue;
             }
 
-            let mut touched: BTreeSet<String> = BTreeSet::new();
-            let mut exceeded = false;
-            for ch in changes.records {
-                let (loc, mode) = match ch {
-                    Change::Addition {
-                        path, entry_mode, ..
-                    }
-                    | Change::Deletion {
-                        path, entry_mode, ..
-                    }
-                    | Change::Modification {
-                        path, entry_mode, ..
-                    } => (path, entry_mode),
-                };
-                if mode.is_tree() {
-                    continue;
-                }
-                let path_s = normalize_rel(&String::from_utf8_lossy(loc.as_ref()));
-                if !path_s.is_empty() {
-                    touched.insert(path_s);
-                    if touched.len() > COCHANGE_MAX_FILES_PER_COMMIT {
-                        exceeded = true;
-                        break;
-                    }
-                }
-            }
-            if !exceeded && !touched.is_empty() {
+            if !changes.touched.is_empty() {
                 commits_out.push(CommitTouch {
                     id: info.id.to_string(),
-                    files: touched.into_iter().collect(),
+                    files: changes.touched.into_iter().collect(),
                 });
             }
         }
@@ -246,29 +257,69 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
     Ok(matches)
 }
 
+const COCHANGE_EXAMPLE_CACHE_ENTRIES: usize = 64;
+const COCHANGE_EXAMPLE_MAX_BYTES: usize = 32 * 1024;
+type ExampleCache = VecDeque<((PathBuf, String, String), Option<CoChangeExample>)>;
+
+fn example_cache() -> &'static Mutex<ExampleCache> {
+    static CACHE: OnceLock<Mutex<ExampleCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
 fn cochange_example(git_root: &Path, sha: &str, co_file: &str) -> Option<CoChangeExample> {
-    let output = std::process::Command::new("git")
-        .args([
-            "show",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--format=%h%x09%s",
-            "--unified=0",
-            sha,
-            "--",
-            co_file,
-        ])
-        .current_dir(git_root)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    if olem_proto::is_sensitive_path(Path::new(co_file)) {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let root = std::fs::canonicalize(git_root).unwrap_or_else(|_| git_root.to_path_buf());
+    let key = (root, sha.to_string(), co_file.to_string());
+    if let Ok(mut cache) = example_cache().lock()
+        && let Some(pos) = cache.iter().position(|(cached, _)| cached == &key)
+    {
+        let entry = cache.remove(pos)?;
+        let result = entry.1.clone();
+        cache.push_back(entry);
+        return result;
+    }
+    let args: Vec<String> = [
+        "--literal-pathspecs",
+        "show",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--format=%h%x09%s",
+        "--unified=0",
+        sha,
+        "--",
+        co_file,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    // A failed or timed-out `git show` is transient and must not be remembered.
+    let output = olem_proto::run_command_bounded_sync(
+        "git",
+        &args,
+        &key.0,
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+        std::time::Duration::from_millis(500),
+        COCHANGE_EXAMPLE_MAX_BYTES,
+    )
+    .ok()
+    .filter(|output| output.success && !output.timed_out)?;
+    let result = parse_cochange_example(&output.stdout);
+    if let Ok(mut cache) = example_cache().lock() {
+        cache.retain(|(cached, _)| cached != &key);
+        while cache.len() >= COCHANGE_EXAMPLE_CACHE_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back((key, result.clone()));
+    }
+    result
+}
+
+fn parse_cochange_example(stdout: &[u8]) -> Option<CoChangeExample> {
+    let end = stdout.iter().rposition(|&b| b == b'\n')? + 1;
+    let text = String::from_utf8_lossy(&stdout[..end]);
     let mut iter = text.lines();
     let (commit, subject) = iter.next()?.split_once('\t')?;
     let mut lines = Vec::new();
@@ -322,6 +373,92 @@ mod tests {
             .status()
             .expect("git command failed");
         assert!(status.success(), "git {:?} failed", args);
+    }
+
+    #[test]
+    fn bounded_diff_visitor_stops_on_31st_unique_file_and_ignores_trees() {
+        let mut changes = BoundedChanges::default();
+        let addition = |kind| visit::Change::Addition {
+            entry_mode: gix::objs::tree::EntryMode::from(kind),
+            oid: gix::hash::ObjectId::null(gix::hash::Kind::Sha1),
+            relation: None,
+        };
+        changes.push_path_component(gix::bstr::BStr::new("src"));
+        assert!(
+            changes
+                .visit(addition(gix::objs::tree::EntryKind::Tree))
+                .is_continue()
+        );
+        for i in 0..31 {
+            let name = format!("f{i}.rs");
+            changes.push_path_component(gix::bstr::BStr::new(name.as_bytes()));
+            let action = changes.visit(addition(gix::objs::tree::EntryKind::Blob));
+            assert_eq!(action.is_break(), i == 30);
+            if i < 30 {
+                assert!(
+                    changes
+                        .visit(addition(gix::objs::tree::EntryKind::Blob))
+                        .is_continue()
+                );
+            }
+            changes.pop_path_component();
+        }
+        assert_eq!(changes.touched.len(), 31);
+        assert!(changes.touched.contains("src/f30.rs"));
+        assert!(changes.paths.records.is_empty());
+    }
+
+    #[test]
+    fn bounded_examples_keep_complete_lines_and_cache_by_root_commit_path() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        git(root, &["config", "user.name", "OlemTest"]);
+        git(root, &["config", "user.email", "test@olem.dev"]);
+        fs::write(
+            root.join("schema.sql"),
+            "CREATE TABLE orders(id INT);\n".repeat(4000),
+        )
+        .unwrap();
+        git(root, &["add", "schema.sql"]);
+        git(root, &["commit", "-q", "-m", "large schema"]);
+        let repo = olem_proto::discover_gix_repo_isolated(root).unwrap();
+        let sha = repo.head_id().unwrap().detach().to_string();
+        let example = cochange_example(root, &sha, "schema.sql").unwrap();
+        assert_eq!(example.subject, "large schema");
+        assert_eq!(example.lines, vec!["+ CREATE TABLE orders(id INT);"; 4]);
+        fs::rename(root.join(".git"), root.join("saved-git")).unwrap();
+        let cached = cochange_example(root, &sha, "schema.sql").unwrap();
+        assert_eq!(cached.lines, example.lines);
+        assert!(cochange_example(root, &sha, "other.sql").is_none());
+        assert!(cochange_example(root, &"0".repeat(40), "schema.sql").is_none());
+        let other_root = tempdir().unwrap();
+        assert!(cochange_example(other_root.path(), &sha, "schema.sql").is_none());
+        assert!(cochange_example(root, &sha, ".env").is_none());
+        let partial =
+            parse_cochange_example(b"abc1234\tsubject\n@@ -0,0 +1,2 @@\n+complete\n+incomplete")
+                .unwrap();
+        assert_eq!(partial.lines, vec!["+ complete"]);
+    }
+
+    #[test]
+    fn failed_example_lookup_is_retried_instead_of_cached() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        git(root, &["config", "user.name", "OlemTest"]);
+        git(root, &["config", "user.email", "test@olem.dev"]);
+        fs::write(root.join("retry.sql"), "CREATE TABLE retry(id INT);\n").unwrap();
+        git(root, &["add", "retry.sql"]);
+        git(root, &["commit", "-q", "-m", "retry schema"]);
+        let repo = olem_proto::discover_gix_repo_isolated(root).unwrap();
+        let sha = repo.head_id().unwrap().detach().to_string();
+        drop(repo);
+        fs::rename(root.join(".git"), root.join("saved-git")).unwrap();
+        assert!(cochange_example(root, &sha, "retry.sql").is_none());
+        fs::rename(root.join("saved-git"), root.join(".git")).unwrap();
+        let example = cochange_example(root, &sha, "retry.sql").unwrap();
+        assert_eq!(example.lines, vec!["+ CREATE TABLE retry(id INT);"]);
     }
 
     #[test]

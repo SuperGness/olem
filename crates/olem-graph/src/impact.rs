@@ -5,7 +5,7 @@ use olem_proto::{
 };
 use rayon::prelude::*;
 use std::borrow::{Borrow, Cow};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -84,6 +84,68 @@ fn symbol_matches(edge_sym: &str, query: &str) -> bool {
     // Allow fully-qualified query (`crate::a::A::run`) to match type-qualified edge (`A::run`),
     // only when the edge itself carries a qualifier (`e_segs.len() >= 2`).
     e_segs.len() >= 2 && q_segs.ends_with(&e_segs)
+}
+
+fn symbol_match_key(symbol: &str) -> &str {
+    let tail = symbol_tail_name(symbol);
+    if tail.is_empty() {
+        split_sym_segments(symbol).last().copied().unwrap_or("")
+    } else {
+        tail
+    }
+}
+
+#[derive(Default)]
+struct SymbolQueries<'a> {
+    by_tail: HashMap<&'a str, HashSet<&'a str>>,
+}
+
+impl<'a> SymbolQueries<'a> {
+    fn insert(&mut self, symbol: &'a str) {
+        self.by_tail
+            .entry(symbol_match_key(symbol))
+            .or_default()
+            .insert(symbol);
+    }
+
+    fn matches(&self, symbol: &str) -> bool {
+        !symbol.trim().is_empty()
+            && self
+                .by_tail
+                .get(symbol_match_key(symbol))
+                .is_some_and(|queries| {
+                    queries.contains(symbol)
+                        || queries.iter().any(|query| symbol_matches(symbol, query))
+                })
+    }
+}
+
+#[derive(Default)]
+struct ScopedSymbolQueries<'a> {
+    by_file: HashMap<&'a str, SymbolQueries<'a>>,
+    unscoped: SymbolQueries<'a>,
+    scoped_all: SymbolQueries<'a>,
+}
+
+impl<'a> ScopedSymbolQueries<'a> {
+    fn insert(&mut self, file: Option<&'a str>, symbol: &'a str) {
+        if let Some(file) = file {
+            self.scoped_all.insert(symbol);
+            self.by_file.entry(file).or_default().insert(symbol);
+        } else {
+            self.unscoped.insert(symbol);
+        }
+    }
+
+    fn matches(&self, file: &str, symbol: &str, scope_paths: &[String]) -> bool {
+        (file.is_empty() && self.scoped_all.matches(symbol))
+            || self
+                .by_file
+                .get(file)
+                .is_some_and(|queries| queries.matches(symbol))
+            || (self.unscoped.matches(symbol)
+                && (scope_paths.is_empty() || scope_paths.iter().any(|p| path_in_scope(p, file))))
+    }
 }
 
 fn is_test_path(rel: &str) -> bool {
@@ -252,8 +314,49 @@ pub fn analyze_impact_shared(
     )
 }
 
+#[inline]
 fn path_in_scope(tp: &str, file: &str) -> bool {
-    file == tp || file.starts_with(&format!("{}/", tp.trim_end_matches('/')))
+    if file == tp {
+        return true;
+    }
+    let base = tp.trim_end_matches('/');
+    if base.is_empty() {
+        return file.starts_with('/');
+    }
+    file.strip_prefix(base)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+struct EdgeReverseIndex<'a> {
+    by_to_file: HashMap<Cow<'a, str>, Vec<usize>>,
+    by_to_tail: HashMap<&'a str, Vec<usize>>,
+    implements_trait: Vec<usize>,
+}
+
+impl<'a> EdgeReverseIndex<'a> {
+    fn build(all_edges: &[&'a SemanticEdge]) -> Self {
+        let mut by_to_file: HashMap<Cow<'a, str>, Vec<usize>> = HashMap::new();
+        let mut by_to_tail: HashMap<&'a str, Vec<usize>> = HashMap::new();
+        let mut implements_trait: Vec<usize> = Vec::new();
+        for (idx, &edge) in all_edges.iter().enumerate() {
+            let to_f = norm_path_cow(&edge.to_file);
+            by_to_file.entry(to_f).or_default().push(idx);
+            if !edge.to_symbol.trim().is_empty() {
+                by_to_tail
+                    .entry(symbol_match_key(&edge.to_symbol))
+                    .or_default()
+                    .push(idx);
+            }
+            if edge.kind == EdgeKind::ImplementsTrait {
+                implements_trait.push(idx);
+            }
+        }
+        Self {
+            by_to_file,
+            by_to_tail,
+            implements_trait,
+        }
+    }
 }
 
 fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
@@ -266,21 +369,34 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     var: Option<&str>,
 ) -> Result<ImpactResponse> {
     let t0 = Instant::now();
-    let target_paths: Vec<String> = paths
-        .iter()
-        .map(|p| norm_path(p))
-        .filter(|p| !p.is_empty())
-        .collect();
-    let target_symbols: Vec<String> = symbols
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let mut target_paths: Vec<String> = Vec::new();
+    let mut seen_target_paths: HashSet<String> = HashSet::new();
+    for p in paths {
+        let norm = norm_path(p);
+        if !norm.is_empty() && seen_target_paths.insert(norm.clone()) {
+            target_paths.push(norm);
+        }
+    }
+    let mut target_symbols: Vec<String> = Vec::new();
+    let mut seen_target_symbols: HashSet<String> = HashSet::new();
+    for s in symbols {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && seen_target_symbols.insert(trimmed.to_string()) {
+            target_symbols.push(trimmed.to_string());
+        }
+    }
+
+    let target_path_set: HashSet<&str> = target_paths.iter().map(String::as_str).collect();
+    let mut target_symbol_queries = SymbolQueries::default();
+    for symbol in &target_symbols {
+        target_symbol_queries.insert(symbol);
+    }
 
     let all_edges: Vec<&SemanticEdge> = snapshots
         .iter()
         .flat_map(|s| s.borrow().edges.iter())
         .collect();
+    let edge_rev = EdgeReverseIndex::build(&all_edges);
     let all_exports: Vec<&ExportedSymbolSig> = snapshots
         .iter()
         .flat_map(|s| s.borrow().exports.iter())
@@ -317,7 +433,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     // in unrelated files (e.g. `esm/cost.mts::p` vs `common/cost.cts::p`) never cross-bleed.
     let mut seed_files: BTreeSet<String> = target_paths.iter().cloned().collect();
     let mut seed_symbols: BTreeSet<String> = target_symbols.iter().cloned().collect();
-    let mut scoped_seeds: Vec<(Option<String>, String)> =
+    let mut scoped_seeds: BTreeSet<(Option<String>, String)> =
         target_symbols.iter().map(|s| (None, s.clone())).collect();
 
     let scope_paths: Vec<String> = if target_symbols.is_empty() {
@@ -325,15 +441,15 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     } else {
         let in_any = |file: &str| target_paths.iter().any(|tp| path_in_scope(tp, file));
         let symbol_in_paths = all_exports.iter().any(|exp| {
-            target_symbols
-                .iter()
-                .any(|q| symbol_matches(&exp.symbol, q))
-                && in_any(norm_path_cow(&exp.file).as_ref())
-        }) || all_edges.iter().any(|edge| {
-            target_symbols
-                .iter()
-                .any(|q| symbol_matches(&edge.to_symbol, q))
-                && in_any(norm_path_cow(&edge.to_file).as_ref())
+            target_symbol_queries.matches(&exp.symbol) && in_any(norm_path_cow(&exp.file).as_ref())
+        }) || target_symbol_queries.by_tail.keys().any(|tail| {
+            edge_rev.by_to_tail.get(tail).is_some_and(|idxs| {
+                idxs.iter().any(|&idx| {
+                    let edge = all_edges[idx];
+                    target_symbol_queries.matches(&edge.to_symbol)
+                        && in_any(norm_path_cow(&edge.to_file).as_ref())
+                })
+            })
         });
         if symbol_in_paths {
             target_paths.clone()
@@ -344,47 +460,54 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
 
     for exp in &all_exports {
         let exp_file = norm_path_cow(&exp.file);
-        let in_target_paths = !target_paths.is_empty()
-            && target_paths
-                .iter()
-                .any(|tp| tp.as_str() == exp_file.as_ref());
+        let in_target_paths = target_path_set.contains(exp_file.as_ref());
         if in_target_paths && target_symbols.is_empty() {
             seed_symbols.insert(exp.symbol.clone());
-            scoped_seeds.push((Some(exp_file.as_ref().to_string()), exp.symbol.clone()));
+            scoped_seeds.insert((Some(exp_file.as_ref().to_string()), exp.symbol.clone()));
         }
-        if (scope_paths.is_empty()
-            || scope_paths
-                .iter()
-                .any(|tp| path_in_scope(tp, exp_file.as_ref())))
-            && target_symbols
-                .iter()
-                .any(|q| symbol_matches(&exp.symbol, q))
-        {
-            seed_files.insert(exp_file.as_ref().to_string());
-            seed_symbols.insert(exp.symbol.clone());
-            scoped_seeds.push((Some(exp_file.into_owned()), exp.symbol.clone()));
-        }
-    }
-    for edge in &all_edges {
-        let to_f = norm_path_cow(&edge.to_file);
-        if target_symbols
-            .iter()
-            .any(|q| symbol_matches(&edge.to_symbol, q))
+        if target_symbol_queries.matches(&exp.symbol)
             && (scope_paths.is_empty()
                 || scope_paths
                     .iter()
-                    .any(|tp| path_in_scope(tp, to_f.as_ref())))
+                    .any(|tp| path_in_scope(tp, exp_file.as_ref())))
         {
-            let to_owned = if to_f.is_empty() {
-                None
-            } else {
-                let s = to_f.into_owned();
-                seed_files.insert(s.clone());
-                Some(s)
-            };
-            seed_symbols.insert(edge.to_symbol.clone());
-            scoped_seeds.push((to_owned, edge.to_symbol.clone()));
+            seed_files.insert(exp_file.as_ref().to_string());
+            seed_symbols.insert(exp.symbol.clone());
+            scoped_seeds.insert((Some(exp_file.into_owned()), exp.symbol.clone()));
         }
+    }
+    if !target_symbol_queries.by_tail.is_empty() {
+        for tail in target_symbol_queries.by_tail.keys() {
+            let Some(idxs) = edge_rev.by_to_tail.get(tail) else {
+                continue;
+            };
+            for &idx in idxs {
+                let edge = all_edges[idx];
+                if target_symbol_queries.matches(&edge.to_symbol) {
+                    let to_f = norm_path_cow(&edge.to_file);
+                    if scope_paths.is_empty()
+                        || scope_paths
+                            .iter()
+                            .any(|tp| path_in_scope(tp, to_f.as_ref()))
+                    {
+                        let to_owned = if to_f.is_empty() {
+                            None
+                        } else {
+                            let s = to_f.into_owned();
+                            seed_files.insert(s.clone());
+                            Some(s)
+                        };
+                        seed_symbols.insert(edge.to_symbol.clone());
+                        scoped_seeds.insert((to_owned, edge.to_symbol.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut seed_queries = ScopedSymbolQueries::default();
+    for (file, symbol) in &scoped_seeds {
+        seed_queries.insert(file.as_deref(), symbol);
     }
 
     // 1-hop static callers & trait/interface implementors
@@ -392,23 +515,32 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     let mut hop1_files: BTreeSet<String> = BTreeSet::new();
     let mut matched_traits_or_interfaces: BTreeSet<String> = BTreeSet::new();
 
-    for &edge in &all_edges {
+    let mut hop1_candidates: Vec<usize> = Vec::new();
+    if target_symbols.is_empty() {
+        for tp in &target_paths {
+            if let Some(idxs) = edge_rev.by_to_file.get(tp.as_str()) {
+                hop1_candidates.extend_from_slice(idxs);
+            }
+        }
+    }
+    for tail in seed_queries
+        .scoped_all
+        .by_tail
+        .keys()
+        .chain(seed_queries.unscoped.by_tail.keys())
+    {
+        if let Some(idxs) = edge_rev.by_to_tail.get(tail) {
+            hop1_candidates.extend_from_slice(idxs);
+        }
+    }
+    hop1_candidates.sort_unstable();
+    hop1_candidates.dedup();
+
+    for idx in hop1_candidates {
+        let edge = all_edges[idx];
         let to_f = norm_path_cow(&edge.to_file);
-        let hits_path = target_symbols.is_empty()
-            && !target_paths.is_empty()
-            && target_paths.iter().any(|tp| tp == to_f.as_ref());
-        let hits_sym = scoped_seeds.iter().any(|(req_file, sym)| {
-            let file_ok = match req_file {
-                Some(rf) => to_f.is_empty() || to_f.as_ref() == rf.as_str(),
-                None => {
-                    scope_paths.is_empty()
-                        || scope_paths
-                            .iter()
-                            .any(|tp| path_in_scope(tp, to_f.as_ref()))
-                }
-            };
-            file_ok && symbol_matches(&edge.to_symbol, sym)
-        });
+        let hits_path = target_symbols.is_empty() && target_path_set.contains(to_f.as_ref());
+        let hits_sym = seed_queries.matches(to_f.as_ref(), &edge.to_symbol, &scope_paths);
         if !hits_path && !hits_sym {
             continue;
         }
@@ -444,33 +576,63 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         }
         candidate_trait_names.insert(s.clone());
     }
-    for &edge in &all_edges {
-        if edge.kind == EdgeKind::ImplementsTrait
-            && candidate_trait_names
-                .iter()
-                .any(|t| symbol_matches(&edge.to_symbol, t))
-        {
-            let mut dyn_edge = edge.clone();
-            dyn_edge.source = EdgeSource::DynamicCandidate;
-            dyn_edge.detail = format!(
-                "dynamic_dispatch_candidate:{} implements {}",
-                edge.from_symbol, edge.to_symbol
-            );
-            hop1_files.insert(norm_path(&edge.from_file));
-            push_classified(dyn_edge);
+    let mut trait_queries = SymbolQueries::default();
+    for name in &candidate_trait_names {
+        trait_queries.insert(name);
+    }
+    if !trait_queries.by_tail.is_empty() {
+        for &idx in &edge_rev.implements_trait {
+            let edge = all_edges[idx];
+            if trait_queries.matches(&edge.to_symbol) {
+                let mut dyn_edge = edge.clone();
+                dyn_edge.source = EdgeSource::DynamicCandidate;
+                dyn_edge.detail = format!(
+                    "dynamic_dispatch_candidate:{} implements {}",
+                    edge.from_symbol, edge.to_symbol
+                );
+                hop1_files.insert(norm_path(&edge.from_file));
+                push_classified(dyn_edge);
+            }
         }
     }
 
     // 2-hop static callers: callers of any 1-hop caller symbol
     if !hop1_symbols.is_empty() {
-        for &edge in &all_edges {
+        let mut hop1_queries: HashMap<&str, SymbolQueries<'_>> = HashMap::new();
+        for (file, symbol) in &hop1_symbols {
+            hop1_queries.entry(file).or_default().insert(symbol);
+        }
+        let mut hop2_candidates: Vec<usize> = Vec::new();
+        for (&file, queries) in &hop1_queries {
+            let Some(file_idxs) = edge_rev.by_to_file.get(file) else {
+                continue;
+            };
+            let tail_total: usize = queries
+                .by_tail
+                .keys()
+                .map(|tail| edge_rev.by_to_tail.get(tail).map_or(0, Vec::len))
+                .sum();
+            if file_idxs.len() <= tail_total {
+                hop2_candidates.extend_from_slice(file_idxs);
+            } else {
+                for tail in queries.by_tail.keys() {
+                    if let Some(idxs) = edge_rev.by_to_tail.get(tail) {
+                        hop2_candidates.extend_from_slice(idxs);
+                    }
+                }
+            }
+        }
+        hop2_candidates.sort_unstable();
+        hop2_candidates.dedup();
+        for idx in hop2_candidates {
+            let edge = all_edges[idx];
             if edge.kind == EdgeKind::Imports || edge.kind == EdgeKind::ReExports {
                 continue;
             }
             let to_f = norm_path_cow(&edge.to_file);
-            let hits_hop1 = hop1_symbols.iter().any(|(hf, hs)| {
-                hf.as_str() == to_f.as_ref() && symbol_matches(&edge.to_symbol, hs)
-            });
+            let hits_hop1 = hop1_queries
+                .get(to_f.as_ref())
+                .is_some_and(|queries| queries.matches(&edge.to_symbol));
             if !hits_hop1 {
                 continue;
             }
@@ -541,7 +703,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             let text_opt = load_cached_search_text(&abs_p).or_else(|| {
                 fs::read(&abs_p)
                     .ok()
-                    .map(|bytes| Arc::from(DecodedFile::from_bytes(&bytes).text))
+                    .map(|bytes| Arc::from(DecodedFile::decode_text(&bytes)))
             });
             if let Some(text) = text_opt {
                 let grammar = GrammarId::from_path(&abs_p);
@@ -720,6 +882,135 @@ mod tests {
             .chain(resp.inferred_edges.iter())
             .map(|e| format!("{}->{}", e.from_symbol, e.to_symbol))
             .collect()
+    }
+
+    #[test]
+    fn indexed_symbol_queries_preserve_qualified_fuzzy_and_empty_file_semantics() {
+        let names = [
+            "",
+            " ",
+            "run",
+            "A::run",
+            "B.run",
+            "crate::a::A::run",
+            "a.A.run",
+            "A::",
+            "A",
+            "::",
+            "A:: run",
+        ];
+        for query in names {
+            let mut index = SymbolQueries::default();
+            index.insert(query);
+            for edge in names {
+                assert_eq!(
+                    index.matches(edge),
+                    symbol_matches(edge, query),
+                    "{edge:?} vs {query:?}"
+                );
+            }
+        }
+        let seeds = [
+            (Some("src/a.rs"), "A::run"),
+            (Some("src/b.rs"), "B::run"),
+            (None, "plain"),
+        ];
+        let mut index = ScopedSymbolQueries::default();
+        for _ in 0..1000 {
+            for (file, symbol) in seeds {
+                index.insert(file, symbol);
+            }
+        }
+        assert_eq!(index.by_file.len(), 2);
+        assert_eq!(index.scoped_all.by_tail["run"].len(), 2);
+        for scope in [vec![], vec!["src/a.rs".to_string()]] {
+            for file in ["", "src/a.rs", "src/b.rs", "src/c.rs"] {
+                for symbol in names.into_iter().chain(["plain"]) {
+                    let expected = seeds.iter().any(|(req_file, query)| {
+                        let file_ok = match req_file {
+                            Some(req) => file.is_empty() || file == *req,
+                            None => {
+                                scope.is_empty() || scope.iter().any(|p| path_in_scope(p, file))
+                            }
+                        };
+                        file_ok && symbol_matches(symbol, query)
+                    });
+                    assert_eq!(
+                        index.matches(file, symbol, &scope),
+                        expected,
+                        "{file}:{symbol}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_impact_seeds_keep_two_hop_results_deduplicated_and_stable() {
+        let dir = tempdir().unwrap();
+        let edge =
+            |from_file: &str, from_symbol: String, to_file: &str, to_symbol: String| SemanticEdge {
+                from_file: from_file.into(),
+                from_symbol,
+                from_line: 1,
+                to_file: to_file.into(),
+                to_symbol,
+                to_line: 1,
+                kind: EdgeKind::Calls,
+                source: EdgeSource::SyntaxInferred,
+                detail: String::new(),
+            };
+        let mut edges = Vec::new();
+        for i in 0..1024 {
+            edges.push(edge(
+                "src/callers.rs",
+                format!("caller_{i}"),
+                "src/a.rs",
+                "A::run".into(),
+            ));
+            edges.push(edge(
+                "src/outer.rs",
+                format!("outer_{i}"),
+                "src/callers.rs",
+                format!("caller_{i}"),
+            ));
+            edges.push(edge(
+                "src/other.rs",
+                format!("other_{i}"),
+                "src/b.rs",
+                "B::run".into(),
+            ));
+        }
+        let snapshot = SemanticIndexSnapshot {
+            worktree_id: "test".into(),
+            lang: "rust".into(),
+            config_hash: String::new(),
+            tree_stamp: String::new(),
+            edges,
+            exports: Vec::new(),
+        };
+        let response = analyze_impact(ImpactInput {
+            worktree_root: dir.path(),
+            snapshots: &[snapshot.clone(), snapshot],
+            prev_exports: &[],
+            symbols: &["A::run".into(), "A::run".into()],
+            paths: &["src/a.rs".into()],
+            line: None,
+            var: None,
+        })
+        .unwrap();
+        assert_eq!(response.inferred_edges.len(), 2048);
+        for i in 0..1024 {
+            assert_eq!(
+                response.inferred_edges[i].from_symbol,
+                format!("caller_{i}")
+            );
+            assert_eq!(
+                response.inferred_edges[i + 1024].from_symbol,
+                format!("outer_{i}")
+            );
+            assert_eq!(response.inferred_edges[i + 1024].detail, "hop2");
+        }
     }
 
     #[test]
@@ -1034,6 +1325,129 @@ pub fn handle_http(raw: i64) -> i64 {
                 .iter()
                 .any(|e| e.from_file == "esm/main.mts" || e.to_file == "esm/cost.mts"),
             "common/cost.cts impact must NOT bleed esm/main.mts -> esm/cost.mts: {cjs_edges:?}"
+        );
+    }
+
+    #[test]
+    fn path_in_scope_zero_alloc_and_reverse_index_handle_large_graph_and_duplicate_inputs() {
+        assert!(path_in_scope("src/dto.rs", "src/dto.rs"));
+        assert!(path_in_scope("src", "src/dto.rs"));
+        assert!(path_in_scope("src/", "src/dto.rs"));
+        assert!(!path_in_scope("src", "src2/dto.rs"));
+        assert!(path_in_scope("/", "/foo"));
+        assert!(!path_in_scope("/", "foo"));
+        assert!(path_in_scope("", ""));
+        assert!(!path_in_scope("", "foo"));
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut edges = Vec::with_capacity(5005);
+        for i in 0..5000 {
+            edges.push(SemanticEdge {
+                from_file: format!("src/noise_{i}.rs"),
+                from_symbol: format!("noise_fn_{i}"),
+                from_line: 1,
+                to_file: format!("src/other_{i}.rs"),
+                to_symbol: format!("other_fn_{i}"),
+                to_line: 1,
+                kind: EdgeKind::Calls,
+                source: EdgeSource::SyntaxInferred,
+                detail: String::new(),
+            });
+        }
+        edges.push(SemanticEdge {
+            from_file: "src/service.rs".into(),
+            from_symbol: "handle_req".into(),
+            from_line: 10,
+            to_file: "pkg_a/core.rs".into(),
+            to_symbol: "Runner::exec".into(),
+            to_line: 3,
+            kind: EdgeKind::Calls,
+            source: EdgeSource::SyntaxInferred,
+            detail: String::new(),
+        });
+        edges.push(SemanticEdge {
+            from_file: "src/api.rs".into(),
+            from_symbol: "main_route".into(),
+            from_line: 20,
+            to_file: "src/service.rs".into(),
+            to_symbol: "handle_req".into(),
+            to_line: 10,
+            kind: EdgeKind::Calls,
+            source: EdgeSource::SyntaxInferred,
+            detail: String::new(),
+        });
+        edges.push(SemanticEdge {
+            from_file: "src/impls.rs".into(),
+            from_symbol: "FastRunner".into(),
+            from_line: 5,
+            to_file: "pkg_a/core.rs".into(),
+            to_symbol: "Runner".into(),
+            to_line: 1,
+            kind: EdgeKind::ImplementsTrait,
+            source: EdgeSource::SyntaxInferred,
+            detail: String::new(),
+        });
+        edges.push(SemanticEdge {
+            from_file: "pkg_b/caller.rs".into(),
+            from_symbol: "other_call".into(),
+            from_line: 8,
+            to_file: "pkg_b/core.rs".into(),
+            to_symbol: "Runner::exec".into(),
+            to_line: 3,
+            kind: EdgeKind::Calls,
+            source: EdgeSource::SyntaxInferred,
+            detail: String::new(),
+        });
+
+        let snap = SemanticIndexSnapshot {
+            worktree_id: "wt-rev".into(),
+            lang: "rust".into(),
+            config_hash: "c".into(),
+            tree_stamp: "t".into(),
+            edges,
+            exports: vec![],
+        };
+
+        let resp = analyze_impact(ImpactInput {
+            worktree_root: root,
+            snapshots: &[snap],
+            prev_exports: &[],
+            symbols: &["Runner::exec".into(), "Runner::exec".into()],
+            paths: &["pkg_a/".into(), "./pkg_a/".into(), "pkg_a/".into()],
+            line: None,
+            var: None,
+        })
+        .unwrap();
+
+        assert!(
+            resp.inferred_edges
+                .iter()
+                .any(|e| e.from_file == "src/service.rs" && e.to_symbol == "Runner::exec"),
+            "missing 1-hop caller: {:?}",
+            resp.inferred_edges
+        );
+        assert!(
+            resp.inferred_edges
+                .iter()
+                .any(|e| e.from_file == "src/api.rs" && e.to_symbol == "handle_req"),
+            "missing 2-hop caller: {:?}",
+            resp.inferred_edges
+        );
+        assert!(
+            resp.dynamic_candidates
+                .iter()
+                .any(|e| e.from_symbol == "FastRunner" && e.to_symbol == "Runner"),
+            "missing dynamic trait impl candidate: {:?}",
+            resp.dynamic_candidates
+        );
+        assert!(
+            !resp
+                .inferred_edges
+                .iter()
+                .any(|e| e.from_file == "pkg_b/caller.rs"),
+            "pkg_b caller must be excluded by pkg_a/ scope: {:?}",
+            resp.inferred_edges
         );
     }
 }
