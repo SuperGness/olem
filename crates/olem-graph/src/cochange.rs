@@ -1,7 +1,7 @@
 use anyhow::Result;
 use gix::diff::tree::{Recorder, State, recorder::Change};
 use gix::objs::TreeRefIter;
-use olem_proto::CoChangeMatch;
+use olem_proto::{CoChangeExample, CoChangeMatch};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -13,7 +13,16 @@ pub const COCHANGE_MIN_CONFIDENCE: f64 = 0.75;
 const COCHANGE_CACHE_MAX_ENTRIES: usize = 128;
 
 type CommitSetCacheKey = (PathBuf, String, String);
-type FilteredCommitList = std::sync::Arc<Vec<Vec<String>>>;
+struct CommitTouch {
+    id: String,
+    files: Vec<String>,
+}
+
+type FilteredCommitList = std::sync::Arc<Vec<CommitTouch>>;
+const COCHANGE_EXAMPLE_MATCHES: usize = 3;
+const COCHANGE_EXAMPLES_PER_MATCH: usize = 2;
+const COCHANGE_EXAMPLE_LINES: usize = 4;
+const COCHANGE_EXAMPLE_LINE_CHARS: usize = 120;
 
 fn commit_set_cache() -> &'static Mutex<HashMap<CommitSetCacheKey, FilteredCommitList>> {
     static CACHE: OnceLock<Mutex<HashMap<CommitSetCacheKey, FilteredCommitList>>> = OnceLock::new();
@@ -87,7 +96,7 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
         };
         let empty_tree = repo.empty_tree();
         let mut diff_state = State::default();
-        let mut commits_out: Vec<Vec<String>> = Vec::new();
+        let mut commits_out: Vec<CommitTouch> = Vec::new();
 
         for (inspected, info_res) in walk.enumerate() {
             if inspected >= COCHANGE_MAX_COMMITS {
@@ -152,7 +161,10 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
                 }
             }
             if !exceeded && !touched.is_empty() {
-                commits_out.push(touched.into_iter().collect());
+                commits_out.push(CommitTouch {
+                    id: info.id.to_string(),
+                    files: touched.into_iter().collect(),
+                });
             }
         }
 
@@ -169,7 +181,8 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
     let mut target_commit_counts: HashMap<String, usize> = HashMap::new();
     let mut co_counts: HashMap<(String, String), usize> = HashMap::new();
 
-    for touched in filtered_commits.iter() {
+    for commit in filtered_commits.iter() {
+        let touched = &commit.files;
         for f in touched {
             if target_set.contains(f) {
                 *target_commit_counts.entry(f.clone()).or_insert(0) += 1;
@@ -202,6 +215,7 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
                 support,
                 total_target_commits,
                 confidence,
+                examples: Vec::new(),
             });
         }
     }
@@ -213,7 +227,85 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
             .then_with(|| b.support.cmp(&a.support))
             .then_with(|| a.co_file.cmp(&b.co_file))
     });
+
+    let git_root = repo
+        .workdir()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.to_path_buf());
+    for m in matches.iter_mut().take(COCHANGE_EXAMPLE_MATCHES) {
+        if olem_proto::is_sensitive_path(Path::new(&m.co_file)) {
+            continue;
+        }
+        m.examples = filtered_commits
+            .iter()
+            .filter(|c| c.files.contains(&m.target_file) && c.files.contains(&m.co_file))
+            .take(COCHANGE_EXAMPLES_PER_MATCH)
+            .filter_map(|c| cochange_example(&git_root, &c.id, &m.co_file))
+            .collect();
+    }
     Ok(matches)
+}
+
+fn cochange_example(git_root: &Path, sha: &str, co_file: &str) -> Option<CoChangeExample> {
+    let output = std::process::Command::new("git")
+        .args([
+            "show",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--format=%h%x09%s",
+            "--unified=0",
+            sha,
+            "--",
+            co_file,
+        ])
+        .current_dir(git_root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut iter = text.lines();
+    let (commit, subject) = iter.next()?.split_once('\t')?;
+    let mut lines = Vec::new();
+    let mut in_hunk = false;
+    for line in iter {
+        if line.starts_with("@@") {
+            in_hunk = true;
+            continue;
+        }
+        if line.starts_with("diff --git") {
+            in_hunk = false;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        let Some(sign) = line.chars().next().filter(|c| matches!(c, '+' | '-')) else {
+            continue;
+        };
+        let body = line[1..].trim();
+        if body.is_empty() {
+            continue;
+        }
+        let clipped: String = body.chars().take(COCHANGE_EXAMPLE_LINE_CHARS).collect();
+        lines.push(format!("{sign} {clipped}"));
+        if lines.len() >= COCHANGE_EXAMPLE_LINES {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(CoChangeExample {
+        commit: commit.to_string(),
+        subject: subject.to_string(),
+        lines,
+    })
 }
 
 #[cfg(test)]
@@ -310,6 +402,43 @@ mod tests {
         assert_eq!(results[0].support, 3);
         assert_eq!(results[0].total_target_commits, 3);
         assert!((results[0].confidence - 1.0).abs() < 1e-6);
+
+        let examples = &results[0].examples;
+        assert_eq!(examples.len(), 2, "{examples:?}");
+        assert_eq!(examples[0].subject, "dto+sql v3");
+        assert_eq!(examples[1].subject, "dto+sql v2");
+        assert!(examples[0].commit.len() >= 7);
+        assert_eq!(
+            examples[0].lines,
+            vec![
+                "- ALTER TABLE orders ADD COLUMN v2 BIGINT;".to_string(),
+                "+ ALTER TABLE orders ADD COLUMN v3 BIGINT;".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn cochange_examples_are_skipped_for_sensitive_co_files() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        git(root, &["init", "-q"]);
+        git(root, &["config", "user.name", "OlemTest"]);
+        git(root, &["config", "user.email", "test@olem.dev"]);
+        for i in 1..=3 {
+            fs::write(
+                root.join("src/svc.rs"),
+                format!("pub fn v() -> u8 {{ {i} }}\n"),
+            )
+            .unwrap();
+            fs::write(root.join(".env"), format!("TOKEN_{i}=value\n")).unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-q", "-m", &format!("svc+env {i}")]);
+        }
+        let results = compute_cochanges(root, &["src/svc.rs".to_string()]).unwrap();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].co_file, ".env");
+        assert!(results[0].examples.is_empty());
     }
 
     #[test]

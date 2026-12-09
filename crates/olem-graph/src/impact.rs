@@ -252,6 +252,10 @@ pub fn analyze_impact_shared(
     )
 }
 
+fn path_in_scope(tp: &str, file: &str) -> bool {
+    file == tp || file.starts_with(&format!("{}/", tp.trim_end_matches('/')))
+}
+
 fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     worktree_root: &Path,
     snapshots: &[S],
@@ -316,17 +320,42 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     let mut scoped_seeds: Vec<(Option<String>, String)> =
         target_symbols.iter().map(|s| (None, s.clone())).collect();
 
+    let scope_paths: Vec<String> = if target_symbols.is_empty() {
+        target_paths.clone()
+    } else {
+        let in_any = |file: &str| target_paths.iter().any(|tp| path_in_scope(tp, file));
+        let symbol_in_paths = all_exports.iter().any(|exp| {
+            target_symbols
+                .iter()
+                .any(|q| symbol_matches(&exp.symbol, q))
+                && in_any(norm_path_cow(&exp.file).as_ref())
+        }) || all_edges.iter().any(|edge| {
+            target_symbols
+                .iter()
+                .any(|q| symbol_matches(&edge.to_symbol, q))
+                && in_any(norm_path_cow(&edge.to_file).as_ref())
+        });
+        if symbol_in_paths {
+            target_paths.clone()
+        } else {
+            Vec::new()
+        }
+    };
+
     for exp in &all_exports {
         let exp_file = norm_path_cow(&exp.file);
         let in_target_paths = !target_paths.is_empty()
             && target_paths
                 .iter()
                 .any(|tp| tp.as_str() == exp_file.as_ref());
-        if in_target_paths {
+        if in_target_paths && target_symbols.is_empty() {
             seed_symbols.insert(exp.symbol.clone());
             scoped_seeds.push((Some(exp_file.as_ref().to_string()), exp.symbol.clone()));
         }
-        if (target_paths.is_empty() || in_target_paths)
+        if (scope_paths.is_empty()
+            || scope_paths
+                .iter()
+                .any(|tp| path_in_scope(tp, exp_file.as_ref())))
             && target_symbols
                 .iter()
                 .any(|q| symbol_matches(&exp.symbol, q))
@@ -341,7 +370,10 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         if target_symbols
             .iter()
             .any(|q| symbol_matches(&edge.to_symbol, q))
-            && (target_paths.is_empty() || target_paths.iter().any(|tp| tp == to_f.as_ref()))
+            && (scope_paths.is_empty()
+                || scope_paths
+                    .iter()
+                    .any(|tp| path_in_scope(tp, to_f.as_ref())))
         {
             let to_owned = if to_f.is_empty() {
                 None
@@ -362,13 +394,17 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
 
     for &edge in &all_edges {
         let to_f = norm_path_cow(&edge.to_file);
-        let hits_path =
-            !target_paths.is_empty() && target_paths.iter().any(|tp| tp == to_f.as_ref());
+        let hits_path = target_symbols.is_empty()
+            && !target_paths.is_empty()
+            && target_paths.iter().any(|tp| tp == to_f.as_ref());
         let hits_sym = scoped_seeds.iter().any(|(req_file, sym)| {
             let file_ok = match req_file {
                 Some(rf) => to_f.is_empty() || to_f.as_ref() == rf.as_str(),
                 None => {
-                    target_paths.is_empty() || target_paths.iter().any(|tp| tp == to_f.as_ref())
+                    scope_paths.is_empty()
+                        || scope_paths
+                            .iter()
+                            .any(|tp| path_in_scope(tp, to_f.as_ref()))
                 }
             };
             file_ok && symbol_matches(&edge.to_symbol, sym)
@@ -634,6 +670,91 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "git {:?} failed", args);
+    }
+
+    fn scoped_impact_fixture(root: &Path) -> SemanticIndexSnapshot {
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"scoped_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub mod a;\npub mod b;\npub struct S;\nimpl S {\n    fn helper(&self) {}\n    fn run(&self) { self.helper(); }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/a.rs"),
+            "pub fn alpha() {}\npub fn beta() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/b.rs"),
+            "use crate::a::{alpha, beta};\npub fn use_alpha() { alpha(); }\npub fn use_beta() { beta(); }\n",
+        )
+        .unwrap();
+        index_rust_worktree_with_ra_bin(root, "wt-scoped", Some("/no-ra")).unwrap()
+    }
+
+    fn impact_targets(
+        root: &Path,
+        snap: SemanticIndexSnapshot,
+        symbols: &[&str],
+        paths: &[&str],
+    ) -> Vec<String> {
+        let symbols: Vec<String> = symbols.iter().map(|s| s.to_string()).collect();
+        let paths: Vec<String> = paths.iter().map(|s| s.to_string()).collect();
+        let resp = analyze_impact(ImpactInput {
+            worktree_root: root,
+            snapshots: &[snap],
+            prev_exports: &[],
+            symbols: &symbols,
+            paths: &paths,
+            line: None,
+            var: None,
+        })
+        .unwrap();
+        resp.exact_edges
+            .iter()
+            .chain(resp.inferred_edges.iter())
+            .map(|e| format!("{}->{}", e.from_symbol, e.to_symbol))
+            .collect()
+    }
+
+    #[test]
+    fn symbols_with_paths_scope_to_named_symbol_while_paths_only_stays_file_wide() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let snap = scoped_impact_fixture(root);
+
+        let scoped = impact_targets(root, snap.clone(), &["alpha"], &["src/a.rs"]);
+        assert!(scoped.iter().any(|e| e == "use_alpha->alpha"), "{scoped:?}");
+        assert!(!scoped.iter().any(|e| e.ends_with("->beta")), "{scoped:?}");
+
+        let file_wide = impact_targets(root, snap.clone(), &[], &["src/a.rs"]);
+        assert!(
+            file_wide.iter().any(|e| e == "use_alpha->alpha"),
+            "{file_wide:?}"
+        );
+        assert!(
+            file_wide.iter().any(|e| e == "use_beta->beta"),
+            "{file_wide:?}"
+        );
+
+        for paths in [&["src"][..], &["src/does_not_exist"], &["src/b.rs"]] {
+            let t = impact_targets(root, snap.clone(), &["alpha"], paths);
+            assert!(t.iter().any(|e| e == "use_alpha->alpha"), "{paths:?} {t:?}");
+            if paths == ["src"] {
+                assert!(!t.iter().any(|e| e.ends_with("->beta")), "{t:?}");
+            }
+        }
+
+        let private = impact_targets(root, snap, &["S::helper"], &[]);
+        assert!(
+            private.iter().any(|e| e == "S::run->S::helper"),
+            "{private:?}"
+        );
     }
 
     #[test]

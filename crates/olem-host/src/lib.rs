@@ -16,6 +16,6 @@ pub use installer::{
 };
 pub use mcp::{
     BinarySignature, DynamicDaemonRouter, OlemMcpServer, has_binary_changed,
-    render_impact_u_shaped, run_stdio_mcp, run_stdio_mcp_global, run_stdio_mcp_with_options,
-    tool_definitions_for_mode, tool_definitions_with_sidecar,
+    render_impact_u_shaped, render_impact_u_shaped_capped, run_stdio_mcp, run_stdio_mcp_global,
+    run_stdio_mcp_with_options, tool_definitions_for_mode, tool_definitions_with_sidecar,
 };

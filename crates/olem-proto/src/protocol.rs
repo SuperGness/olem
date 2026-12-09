@@ -1118,6 +1118,16 @@ pub struct CoChangeMatch {
     pub support: usize,
     pub total_target_commits: usize,
     pub confidence: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<CoChangeExample>,
+}
+
+/// A recent commit that touched both files of a co-change pair, with a few changed lines of the co-file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoChangeExample {
+    pub commit: String,
+    pub subject: String,
+    pub lines: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -192,6 +192,7 @@ struct RustCallSite {
     line: usize,
     callee: String,
     is_method: bool,
+    on_self: bool,
 }
 
 type RustTraitImpl = (String, String, String, usize, Vec<(String, usize)>);
@@ -201,7 +202,7 @@ fn normalize_sig(raw: &str) -> String {
 }
 
 /// Bump whenever Rust semantic resolution rules change so stale SQLite snapshots invalidate.
-pub const RUST_SEMANTIC_ANALYZER_VERSION: &str = "rust-sem-v9";
+pub const RUST_SEMANTIC_ANALYZER_VERSION: &str = "rust-sem-v10";
 
 static SEMANTIC_POOL_INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1601,6 +1602,9 @@ fn collect_rust_calls_from_root(
                             let mname = source[field_n.start_byte()..field_n.end_byte()]
                                 .trim()
                                 .to_string();
+                            let on_self = func_node
+                                .child_by_field_name("value")
+                                .is_some_and(|v| &source[v.start_byte()..v.end_byte()] == "self");
                             calls.push(RustCallSite {
                                 caller_fn: caller,
                                 call_mod: cur_mod.to_string(),
@@ -1608,6 +1612,7 @@ fn collect_rust_calls_from_root(
                                 line,
                                 callee: mname,
                                 is_method: true,
+                                on_self,
                             });
                         }
                     } else {
@@ -1623,6 +1628,7 @@ fn collect_rust_calls_from_root(
                             line,
                             callee: clean,
                             is_method: false,
+                            on_self: false,
                         });
                     }
                 }
@@ -2963,7 +2969,43 @@ fn resolve_rust_files_subset(
             let mut target_dr: Option<DefRef> = None;
             let mut detail = String::new();
 
-            if is_method {
+            let owner = caller_fn.rsplit_once("::").map(|(o, _)| o);
+            let self_qualified = match owner {
+                Some(o) if is_method && call.on_self => Some(format!("{o}::{callee}")),
+                Some(o) if !is_method => callee
+                    .strip_prefix("Self::")
+                    .map(|rest| format!("{o}::{rest}")),
+                _ => None,
+            };
+            if let Some(q) = self_qualified
+                && let Some(ids) = by_qualified.get(q.as_str())
+            {
+                let in_unit: Vec<DefRef> = ids
+                    .iter()
+                    .copied()
+                    .filter(|&dr| {
+                        let ext = &extracted_files[dr.file_idx as usize].1;
+                        ext.defs[dr.def_idx as usize].kind == RustItemKind::Fn
+                            && ext.unit_id.as_ref() == caller_unit
+                    })
+                    .collect();
+                let own_file: Vec<DefRef> = in_unit
+                    .iter()
+                    .copied()
+                    .filter(|dr| dr.file_idx as usize == file_idx)
+                    .collect();
+                let pick = match in_unit.len() {
+                    1 => Some(in_unit[0]),
+                    _ if own_file.len() == 1 => Some(own_file[0]),
+                    _ => None,
+                };
+                if let Some(dr) = pick {
+                    target_dr = Some(dr);
+                    detail = format!("rust_self_call:{q}");
+                }
+            }
+
+            if is_method && target_dr.is_none() {
                 if let Some(ids) = by_name.get(callee) {
                     let cross: Vec<DefRef> = ids
                         .iter()
@@ -3016,7 +3058,7 @@ fn resolve_rust_files_subset(
                         }
                     }
                 }
-            } else {
+            } else if target_dr.is_none() {
                 if let Some(mapped) = alias_map.get(callee) {
                     target_dr = resolve_target_in_unit(caller_pkg_dir, caller_unit, mapped);
                     detail = format!("rust_use_call:{}", mapped.trim_start_matches("::"));
@@ -4681,5 +4723,44 @@ mod tests {
         let before = crate::semantic_pool_install_count();
         index_rust_worktree_with_ra_bin(root, "wt-pool", Some("/nonexistent-ra")).unwrap();
         assert!(crate::semantic_pool_install_count() > before);
+    }
+
+    #[test]
+    fn self_calls_resolve_to_same_owner_methods_in_same_and_split_impl_files() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"self_calls\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub mod other;\npub struct S { items: Vec<i32> }\npub struct T;\nimpl S {\n    fn a(&self) { self.b(); Self::c(); self.items.push(1); self.d(); }\n    fn b(&self) {}\n    fn c() {}\n    fn push(&self, _x: i32) {}\n}\nimpl T {\n    fn b(&self) {}\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/other.rs"),
+            "use crate::S;\nimpl S {\n    pub fn d(&self) {}\n}\n",
+        )
+        .unwrap();
+        let snap = index_rust_worktree_with_ra_bin(root, "wt-self-calls", Some("/nonexistent-ra"))
+            .unwrap();
+        let from_a: Vec<&SemanticEdge> = snap
+            .edges
+            .iter()
+            .filter(|e| e.from_symbol == "S::a" && e.kind == EdgeKind::Calls)
+            .collect();
+        let has = |to_file: &str, to_sym: &str| {
+            from_a
+                .iter()
+                .any(|e| e.to_file == to_file && e.to_symbol == to_sym)
+        };
+        assert!(has("src/lib.rs", "S::b"), "{from_a:?}");
+        assert!(has("src/lib.rs", "S::c"), "{from_a:?}");
+        assert!(!has("src/lib.rs", "T::b"), "{from_a:?}");
+        assert!(!has("src/lib.rs", "S::push"), "{from_a:?}");
+        assert!(has("src/other.rs", "S::d"), "{from_a:?}");
     }
 }

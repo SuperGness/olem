@@ -221,7 +221,7 @@ fn is_ts_source_file(rel: &str) -> bool {
 }
 
 /// Bump whenever TypeScript/NodeNext resolution rules change so stale SQLite snapshots invalidate.
-pub const TS_SEMANTIC_ANALYZER_VERSION: &str = "ts-sem-v2";
+pub const TS_SEMANTIC_ANALYZER_VERSION: &str = "ts-sem-v3";
 
 /// Computes `(config_hash, tree_stamp)` for TypeScript/TSX sources and tsconfig/package.json.
 pub fn compute_ts_stamps(root: &Path) -> (String, String) {
@@ -471,11 +471,84 @@ fn first_header(node: Node<'_>, source: &str) -> String {
     normalize_sig(head)
 }
 
+#[derive(Debug, Clone)]
+struct TsLocalDef {
+    name: String,
+    start_line: usize,
+    end_line: usize,
+    class: Option<String>,
+}
+
+fn collect_local_defs(
+    node: Node<'_>,
+    source: &str,
+    class: Option<&str>,
+    out: &mut Vec<TsLocalDef>,
+) {
+    let name_of = |n: Node<'_>| -> Option<String> {
+        n.child_by_field_name("name")
+            .map(|x| source[x.start_byte()..x.end_byte()].trim().to_string())
+            .filter(|x| !x.is_empty())
+    };
+    let span = |n: Node<'_>| (n.start_position().row + 1, n.end_position().row + 1);
+    let is_class = matches!(node.kind(), "class_declaration" | "class");
+    let own_class = if is_class { name_of(node) } else { None };
+    let in_class = if is_class {
+        own_class.as_deref()
+    } else {
+        class
+    };
+    match node.kind() {
+        "function_declaration" => {
+            if let Some(name) = name_of(node) {
+                let (start_line, end_line) = span(node);
+                out.push(TsLocalDef {
+                    name,
+                    start_line,
+                    end_line,
+                    class: None,
+                });
+            }
+        }
+        "variable_declarator" => {
+            let is_fn_val = node
+                .child_by_field_name("value")
+                .is_some_and(|v| matches!(v.kind(), "arrow_function" | "function_expression"));
+            if is_fn_val && let Some(name) = name_of(node) {
+                let (start_line, end_line) = span(node);
+                out.push(TsLocalDef {
+                    name,
+                    start_line,
+                    end_line,
+                    class: None,
+                });
+            }
+        }
+        "method_definition" => {
+            if let Some(name) = name_of(node) {
+                let (start_line, end_line) = span(node);
+                out.push(TsLocalDef {
+                    name,
+                    start_line,
+                    end_line,
+                    class: class.map(str::to_string),
+                });
+            }
+        }
+        _ => {}
+    }
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        collect_local_defs(ch, source, in_class, out);
+    }
+}
+
 type ParsedTsFile = (
     Vec<TsExportDef>,
     Vec<TsReExport>,
     Vec<TsImportBinding>,
     Vec<(String, usize, String, EdgeKind)>,
+    Vec<TsLocalDef>,
 );
 
 fn parse_ts_file(rel: &str, grammar: GrammarId, source: &str) -> ParsedTsFile {
@@ -484,9 +557,10 @@ fn parse_ts_file(rel: &str, grammar: GrammarId, source: &str) -> ParsedTsFile {
     let mut imports = Vec::new();
     // (from_symbol, line, referenced_ident, kind)
     let mut usages = Vec::new();
+    let mut local_defs = Vec::new();
 
     let Some(tree) = parse_tree(grammar, source) else {
-        return (exports, reexports, imports, usages);
+        return (exports, reexports, imports, usages, local_defs);
     };
     let root = tree.root_node();
 
@@ -680,8 +754,9 @@ fn parse_ts_file(rel: &str, grammar: GrammarId, source: &str) -> ParsedTsFile {
     }
 
     walk_usages(root, source, None, &mut usages);
+    collect_local_defs(root, source, None, &mut local_defs);
 
-    (exports, reexports, imports, usages)
+    (exports, reexports, imports, usages, local_defs)
 }
 
 fn extract_cjs_require_imports(decl: Node<'_>, source: &str, out: &mut Vec<TsImportBinding>) {
@@ -1053,6 +1128,7 @@ struct CachedTsFileExtracted {
     reexports: Vec<TsReExport>,
     imports: Vec<TsImportBinding>,
     usages: Vec<(String, usize, String, EdgeKind)>,
+    local_defs: Vec<TsLocalDef>,
     approx_bytes: usize,
     access_tick: std::sync::atomic::AtomicU64,
 }
@@ -1075,6 +1151,51 @@ pub fn index_typescript_worktree(root: &Path, worktree_id: &str) -> Result<Seman
     crate::semantic_rust::run_on_semantic_pool(|| {
         index_typescript_worktree_inner(root, worktree_id)
     })
+}
+
+/// Resolves same-file `this.method()` and plain local-function calls to a unique definition.
+fn resolve_local_call(
+    defs: &[TsLocalDef],
+    line: usize,
+    ident: &str,
+) -> Option<(String, usize, String)> {
+    let contains = |d: &TsLocalDef| d.start_line <= line && line <= d.end_line;
+    if let Some(m) = ident.strip_prefix("this.") {
+        if m.is_empty() || m.contains('.') {
+            return None;
+        }
+        let cls = defs
+            .iter()
+            .filter(|d| d.class.is_some() && contains(d))
+            .min_by_key(|d| d.end_line - d.start_line)?
+            .class
+            .as_deref()?;
+        let mut cands = defs
+            .iter()
+            .filter(|d| d.name == m && d.class.as_deref() == Some(cls));
+        let def = cands.next()?;
+        if cands.next().is_some() || contains(def) {
+            return None;
+        }
+        return Some((
+            m.to_string(),
+            def.start_line,
+            format!("ts_this_call:{cls}.{m}"),
+        ));
+    }
+    if ident.contains('.') {
+        return None;
+    }
+    let mut cands = defs.iter().filter(|d| d.name == ident && d.class.is_none());
+    let def = cands.next()?;
+    if cands.next().is_some() || contains(def) {
+        return None;
+    }
+    Some((
+        ident.to_string(),
+        def.start_line,
+        format!("ts_local_call:{ident}"),
+    ))
 }
 
 fn index_typescript_worktree_inner(
@@ -1110,13 +1231,14 @@ fn index_typescript_worktree_inner(
                     .ok()
                     .map(|b| Arc::from(DecodedFile::from_bytes(&b).text))
             })?;
-            let (exports, reexports, imports, usages) =
+            let (exports, reexports, imports, usages, local_defs) =
                 parse_ts_file(&e.rel_path, e.grammar, &text);
             let approx_bytes = 128
                 + exports.len() * 128
                 + reexports.len() * 96
                 + imports.len() * 96
-                + usages.len() * 64;
+                + usages.len() * 64
+                + local_defs.len() * 64;
             let fresh = Arc::new(CachedTsFileExtracted {
                 blake3_hash: file_hash,
                 grammar: e.grammar,
@@ -1124,6 +1246,7 @@ fn index_typescript_worktree_inner(
                 reexports,
                 imports,
                 usages,
+                local_defs,
                 approx_bytes,
                 access_tick: std::sync::atomic::AtomicU64::new(next_ts_sem_tick()),
             });
@@ -1172,6 +1295,7 @@ fn index_typescript_worktree_inner(
     let mut imports_by_file: HashMap<String, Vec<TsImportBinding>> = HashMap::new();
     let mut usages_by_file: HashMap<String, Vec<(String, usize, String, EdgeKind)>> =
         HashMap::new();
+    let mut local_defs_by_file: HashMap<String, Vec<TsLocalDef>> = HashMap::new();
 
     for (rel, extracted, _) in &extracted_files {
         known_files.insert(rel.clone());
@@ -1179,6 +1303,7 @@ fn index_typescript_worktree_inner(
         reexports_by_file.insert(rel.clone(), extracted.reexports.clone());
         imports_by_file.insert(rel.clone(), extracted.imports.clone());
         usages_by_file.insert(rel.clone(), extracted.usages.clone());
+        local_defs_by_file.insert(rel.clone(), extracted.local_defs.clone());
     }
 
     let exports: Vec<ExportedSymbolSig> = exports_by_file
@@ -1505,6 +1630,21 @@ fn index_typescript_worktree_inner(
                         source: EdgeSource::SyntaxInferred,
                         detail: detail.clone(),
                     });
+                } else if *kind == EdgeKind::Calls
+                    && let Some(defs) = local_defs_by_file.get(rel)
+                    && let Some((to_sym, to_line, detail)) = resolve_local_call(defs, *line, ident)
+                {
+                    push_edge(SemanticEdge {
+                        from_file: rel.clone(),
+                        from_symbol: from_sym.clone(),
+                        from_line: *line,
+                        to_file: rel.clone(),
+                        to_symbol: to_sym,
+                        to_line,
+                        kind: *kind,
+                        source: EdgeSource::SyntaxInferred,
+                        detail,
+                    });
                 }
             }
         }
@@ -1797,5 +1937,68 @@ export function CheckoutPage() {
             "expected common/req.cjs require('./cost.cjs') -> common/cost.cts import: {:?}",
             snap.edges
         );
+    }
+    #[test]
+    fn same_file_this_and_local_calls_resolve_but_imports_keep_priority() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/svc.ts"),
+            "export class Svc {\n  run() {\n    this.helper();\n    format(1);\n    other.helper();\n  }\n  helper() {\n    return 1;\n  }\n}\nclass Other {\n  helper() {\n    return 2;\n  }\n}\nfunction format(x: number) {\n  return x;\n}\nexport const arrow = () => {\n  format(2);\n};\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/fmt.ts"),
+            "export function format(x: number) {\n  return x;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/use.ts"),
+            "import { format } from \"./fmt\";\nfunction format2() {}\nexport function go() {\n  format(3);\n}\nfunction format() {}\n",
+        )
+        .unwrap();
+        let snap = index_typescript_worktree(root, "wt-ts-local").unwrap();
+        let from = |file: &str, sym: &str| -> Vec<&SemanticEdge> {
+            snap.edges
+                .iter()
+                .filter(|e| {
+                    e.from_file == file && e.from_symbol == sym && e.kind == EdgeKind::Calls
+                })
+                .collect()
+        };
+        let run = from("src/svc.ts", "run");
+        assert!(
+            run.iter()
+                .any(|e| e.to_file == "src/svc.ts" && e.to_symbol == "helper" && e.to_line == 7),
+            "{run:?}"
+        );
+        assert!(
+            run.iter()
+                .any(|e| e.to_symbol == "format" && e.to_line == 16),
+            "{run:?}"
+        );
+        assert!(
+            !snap
+                .edges
+                .iter()
+                .any(|e| e.to_file == "src/svc.ts" && e.to_line == 12),
+            "{:?}",
+            snap.edges
+        );
+        let arrow = from("src/svc.ts", "arrow");
+        assert!(
+            arrow
+                .iter()
+                .any(|e| e.to_symbol == "format" && e.to_line == 16),
+            "{arrow:?}"
+        );
+        let go = from("src/use.ts", "go");
+        assert!(
+            go.iter()
+                .any(|e| e.to_file == "src/fmt.ts" && e.to_symbol == "format"),
+            "{go:?}"
+        );
+        assert!(!go.iter().any(|e| e.to_file == "src/use.ts"), "{go:?}");
     }
 }

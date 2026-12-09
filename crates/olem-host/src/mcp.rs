@@ -1473,6 +1473,14 @@ enum GroupedImpactEdge<'a> {
     },
 }
 
+fn edge_tag(prefix: &str, source: olem_proto::EdgeSource) -> String {
+    if prefix == "inferred" && source == olem_proto::EdgeSource::SyntaxInferred {
+        String::new()
+    } else {
+        format!("[{prefix}:{source:?}] ")
+    }
+}
+
 fn format_grouped_semantic_edges<'a>(
     prefix: &str,
     edges: impl Iterator<Item = &'a olem_proto::SemanticEdge>,
@@ -1578,8 +1586,14 @@ fn format_grouped_semantic_edges<'a>(
                     return None;
                 }
                 if uncovered.len() == 1 {
+                    let target = if to_file == from_file {
+                        format!("L{first_to_line}")
+                    } else {
+                        format!("{to_file}:{first_to_line}")
+                    };
                     Some(format!(
-                        "  [{prefix}:{source:?}] {from_file}:{first_from_line} (<module>) -> {to_file}:{first_to_line} ({})",
+                        "  {}{from_file}:{first_from_line} (<module>) -> {target} ({})",
+                        edge_tag(prefix, source),
                         uncovered[0]
                     ))
                 } else {
@@ -1593,7 +1607,8 @@ fn format_grouped_semantic_edges<'a>(
                         )
                     };
                     Some(format!(
-                        "  [{prefix}:{source:?}] {from_file}:{first_from_line} (<module>) -> {to_file} ({sym_str})"
+                        "  {}{from_file}:{first_from_line} (<module>) -> {to_file} ({sym_str})",
+                        edge_tag(prefix, source)
                     ))
                 }
             }
@@ -1621,8 +1636,14 @@ fn format_grouped_semantic_edges<'a>(
                         .join(",");
                     format!("{head},+{}", from_lines.len() - 4)
                 };
+                let target = if to_file == from_file {
+                    format!("L{to_line}")
+                } else {
+                    format!("{to_file}:{to_line}")
+                };
                 Some(format!(
-                    "  [{prefix}:{source:?}] {from_file}:{line_str} ({from_symbol}) -> {to_file}:{to_line} ({to_symbol})"
+                    "  {}{from_file}:{line_str} ({from_symbol}) -> {target} ({to_symbol})",
+                    edge_tag(prefix, source)
                 ))
             }
         })
@@ -1668,14 +1689,21 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
         let lines: Vec<String> = dedup
             .iter()
             .map(|c| {
-                format!(
+                let mut entry = format!(
                     "  ! {} <-> {} (support={}/{}, conf={:.2})",
                     c.target_file, c.co_file, c.support, c.total_target_commits, c.confidence
-                )
+                );
+                for ex in &c.examples {
+                    entry.push_str(&format!("\n      e.g. {} {}", ex.commit, ex.subject));
+                    for l in &ex.lines {
+                        entry.push_str(&format!("\n        {}", redact_secrets(l).0));
+                    }
+                }
+                entry
             })
             .collect();
         top.push(format!(
-            "=== Git Co-Changes ({}) — coupled in Git history; inspect & edit together without extra git log ===\n{}",
+            "=== Git Co-Changes ({}) — coupled in Git history; edit together (e.g. = how the coupled file changed in recent co-change commits; no git log/show needed) ===\n{}",
             lines.len(),
             lines.join("\n")
         ));
@@ -1782,6 +1810,110 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
     } else {
         rendered
     }
+}
+
+const IMPACT_SACRIFICE_ORDER: [&str; 6] = [
+    "=== Inferred Edges",
+    "=== Dynamic Candidates",
+    "=== Exact Callers",
+    "=== Git Co-Changes",
+    "=== Associated Tests",
+    "=== Suggested Checks",
+];
+
+struct ImpactSection {
+    header: String,
+    body: Vec<String>,
+    trailing_blanks: usize,
+}
+
+fn impact_more_lines_note(n: usize) -> String {
+    format!("  … +{n} more lines (budget) — narrow with symbols=[…] or a single path")
+}
+
+/// Renders `render_impact_u_shaped` output within `cap` bytes by dropping trailing lines of the
+/// least valuable sections first, then hard-truncating as a last resort.
+pub fn render_impact_u_shaped_capped(resp: &ImpactResponse, cap: usize) -> String {
+    let rendered = render_impact_u_shaped(resp);
+    if rendered.len() <= cap {
+        return rendered;
+    }
+    let mut prelude: Vec<&str> = Vec::new();
+    let mut sections: Vec<ImpactSection> = Vec::new();
+    for line in rendered.split('\n') {
+        if line.starts_with("=== ") {
+            sections.push(ImpactSection {
+                header: line.to_string(),
+                body: Vec::new(),
+                trailing_blanks: 0,
+            });
+        } else if let Some(sec) = sections.last_mut() {
+            if line.is_empty() {
+                sec.trailing_blanks += 1;
+            } else {
+                for _ in 0..sec.trailing_blanks {
+                    sec.body.push(String::new());
+                }
+                sec.trailing_blanks = 0;
+                sec.body.push(line.to_string());
+            }
+        } else {
+            prelude.push(line);
+        }
+    }
+    let render = |sections: &[ImpactSection], notes: &[Option<usize>]| -> String {
+        let mut lines: Vec<String> = prelude.iter().map(|l| l.to_string()).collect();
+        for (sec, note) in sections.iter().zip(notes) {
+            lines.push(sec.header.clone());
+            lines.extend(sec.body.iter().cloned());
+            if let Some(n) = note {
+                lines.push(impact_more_lines_note(*n));
+            }
+            lines.extend(std::iter::repeat_n(String::new(), sec.trailing_blanks));
+        }
+        lines.join("\n")
+    };
+    let mut notes: Vec<Option<usize>> = vec![None; sections.len()];
+    let known = |h: &str| IMPACT_SACRIFICE_ORDER.iter().any(|p| h.starts_with(p));
+    let mut order: Vec<usize> = Vec::new();
+    for prefix in IMPACT_SACRIFICE_ORDER {
+        order.extend((0..sections.len()).filter(|&i| sections[i].header.starts_with(prefix)));
+    }
+    order.extend((0..sections.len()).filter(|&i| !known(&sections[i].header)));
+    let mut total = rendered.len();
+    for i in order {
+        if total <= cap {
+            break;
+        }
+        let original = sections[i].body.len();
+        if original == 0 {
+            continue;
+        }
+        let note_cost = impact_more_lines_note(original).len() + 1;
+        let mut dropped = 0usize;
+        while total + note_cost * usize::from(dropped == 0) > cap && !sections[i].body.is_empty() {
+            let line = sections[i].body.pop().unwrap_or_default();
+            total -= line.len() + 1;
+            dropped += 1;
+            if dropped == 1 {
+                total += note_cost;
+            }
+        }
+        if dropped > 0 {
+            notes[i] = Some(dropped);
+        }
+    }
+    let mut out = render(&sections, &notes);
+    if out.len() > cap {
+        const SUFFIX: &str = "\n… [truncated (budget)]";
+        let mut cut = cap.saturating_sub(SUFFIX.len()).min(out.len());
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push_str(SUFFIX);
+    }
+    out
 }
 
 /// Multi-repository router for globally installed MCP servers (`olem mcp --global`).
@@ -2621,7 +2753,13 @@ impl OlemMcpServer {
                 let req: ImpactRequest = serde_json::from_value(args_val)
                     .map_err(|e| anyhow::anyhow!("invalid olem_impact arguments: {e}"))?;
                 let resp = self.dispatch_impact(effective_root, req).await?;
-                Ok(redact_secrets_keep_lines(&render_impact_u_shaped(&resp)).0)
+                Ok(redact_secrets_keep_lines(&render_impact_u_shaped_capped(
+                    &resp,
+                    self.host
+                        .total_inline_cap_bytes()
+                        .unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES),
+                ))
+                .0)
             }
             "olem_code_mode" => {
                 let req: CodeModeRequest = serde_json::from_value(args_val)
@@ -3136,6 +3274,7 @@ mod tests {
                     support: 3,
                     total_target_commits: 3,
                     confidence: 1.0,
+                    examples: vec![],
                 },
                 olem_proto::CoChangeMatch {
                     target_file: "db/schema.sql".into(),
@@ -3143,6 +3282,7 @@ mod tests {
                     support: 3,
                     total_target_commits: 3,
                     confidence: 1.0,
+                    examples: vec![],
                 },
             ],
             signature_changes: vec!["src/dto.rs: order_total changed".into()],
@@ -3173,7 +3313,8 @@ mod tests {
         assert!(rendered.contains("src/dto.rs <-> db/schema.sql"));
         assert!(!rendered.contains("db/schema.sql <-> src/dto.rs"));
         assert!(!rendered.contains("inferred:GitCoChange"));
-        assert!(rendered.contains("inferred:SyntaxInferred"));
+        assert!(!rendered.contains("inferred:SyntaxInferred"));
+        assert!(rendered.contains("src/repo.rs:22 (render_order) -> src/dto.rs:5 (OrderDto)"));
     }
 
     #[test]
@@ -4085,6 +4226,96 @@ mod tests {
         assert!(rendered.contains("panicked at"), "{rendered}");
     }
 
+    fn synthetic_impact(inferred: usize) -> ImpactResponse {
+        ImpactResponse {
+            exact_edges: vec![],
+            inferred_edges: (0..inferred)
+                .map(|i| olem_proto::SemanticEdge {
+                    from_symbol: format!("caller_{i}"),
+                    from_file: format!("src/caller_{i}.rs"),
+                    from_line: i + 1,
+                    to_symbol: format!("target_{i}"),
+                    to_file: "src/mcp.rs".into(),
+                    to_line: 10,
+                    kind: olem_proto::EdgeKind::Calls,
+                    source: olem_proto::EdgeSource::SyntaxInferred,
+                    detail: String::new(),
+                })
+                .collect(),
+            dynamic_candidates: vec![],
+            co_changes: vec![],
+            signature_changes: vec![],
+            slice: None,
+            affected_tests: vec!["tests/a.rs::t1".into(), "tests/b.rs::t2".into()],
+            suggested_checks: vec![olem_proto::SuggestedCheck {
+                kind: "test".into(),
+                target: "olem-host".into(),
+                command: Some("cargo test -p olem-host".into()),
+                reason: "callers".into(),
+            }],
+            historical_hints: vec![],
+            verify_report: None,
+            duration_ms: 1,
+        }
+    }
+
+    #[test]
+    fn impact_edge_lines_drop_inferred_tag_and_repeated_file() {
+        let mut resp = synthetic_impact(0);
+        let edge =
+            |from_file: &str, to_file: &str, from_line, to_line, source| olem_proto::SemanticEdge {
+                from_symbol: "S::caller".into(),
+                from_file: from_file.into(),
+                from_line,
+                to_symbol: "S::callee".into(),
+                to_file: to_file.into(),
+                to_line,
+                kind: olem_proto::EdgeKind::Calls,
+                source,
+                detail: String::new(),
+            };
+        resp.inferred_edges = vec![
+            edge(
+                "crates/a.rs",
+                "crates/a.rs",
+                2283,
+                2113,
+                olem_proto::EdgeSource::SyntaxInferred,
+            ),
+            edge(
+                "crates/b.rs",
+                "crates/a.rs",
+                9,
+                2113,
+                olem_proto::EdgeSource::SyntaxInferred,
+            ),
+        ];
+        let rendered = render_impact_u_shaped(&resp);
+        assert!(
+            rendered.contains("  crates/a.rs:2283 (S::caller) -> L2113 (S::callee)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("  crates/b.rs:9 (S::caller) -> crates/a.rs:2113 (S::callee)"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("SyntaxInferred"), "{rendered}");
+
+        let mut exact = synthetic_impact(0);
+        exact.exact_edges = vec![edge(
+            "crates/a.rs",
+            "crates/a.rs",
+            5,
+            1,
+            olem_proto::EdgeSource::SyntaxInferred,
+        )];
+        let rendered = render_impact_u_shaped(&exact);
+        assert!(
+            rendered.contains("[exact:SyntaxInferred] crates/a.rs:5 (S::caller) -> L1 (S::callee)"),
+            "{rendered}"
+        );
+    }
+
     #[test]
     fn failing_test_read_spec_derives_enclosing_range() {
         let frame = |file: Option<&str>, line: Option<usize>| olem_proto::DapFrameView {
@@ -4164,6 +4395,27 @@ mod tests {
     }
 
     #[test]
+    fn capped_impact_render_fits_budget_and_keeps_tests_and_leading_edges() {
+        let resp = synthetic_impact(200);
+        let full = render_impact_u_shaped(&resp);
+        assert!(full.len() > 7_700);
+        let capped = render_impact_u_shaped_capped(&resp, 7_700);
+        assert!(capped.len() <= 7_700, "{}", capped.len());
+        assert!(capped.contains("more lines (budget)"), "{capped}");
+        assert!(capped.contains("=== Associated Tests"), "{capped}");
+        assert!(capped.contains("caller_0"), "{capped}");
+
+        let tiny = render_impact_u_shaped_capped(&resp, 300);
+        assert!(tiny.len() <= 300, "{}", tiny.len());
+
+        let small = synthetic_impact(2);
+        assert_eq!(
+            render_impact_u_shaped_capped(&small, 7_700),
+            render_impact_u_shaped(&small)
+        );
+    }
+
+    #[test]
     fn slice_header_names_enclosing_symbol_only_when_scoped() {
         let mut s = olem_proto::FileSliceResult {
             path: "src/lib.rs".into(),
@@ -4188,6 +4440,43 @@ mod tests {
         assert!(render_slice_section(&s).starts_with(
             "=== Slice src/lib.rs:L20-L30 (90L, rev=abc123, in handler L10-40) ===\n"
         ));
+    }
+
+    #[test]
+    fn impact_render_indents_cochange_examples() {
+        let resp = ImpactResponse {
+            exact_edges: vec![],
+            inferred_edges: vec![],
+            dynamic_candidates: vec![],
+            co_changes: vec![olem_proto::CoChangeMatch {
+                target_file: "a.rs".into(),
+                co_file: "migrations/002.sql".into(),
+                support: 6,
+                total_target_commits: 6,
+                confidence: 1.0,
+                examples: vec![olem_proto::CoChangeExample {
+                    commit: "7979113".into(),
+                    subject: "chore(settlement): align schema rev 6 marker".into(),
+                    lines: vec!["- -- Schema rev 5".into(), "+ -- Schema rev 6".into()],
+                }],
+            }],
+            signature_changes: vec![],
+            slice: None,
+            affected_tests: vec![],
+            suggested_checks: vec![],
+            historical_hints: vec![],
+            verify_report: None,
+            duration_ms: 1,
+        };
+        let rendered = render_impact_u_shaped(&resp);
+        assert!(
+            rendered.contains("=== Git Co-Changes (1) — coupled in Git history; edit together"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("  ! a.rs <-> migrations/002.sql (support=6/6, conf=1.00)\n      e.g. 7979113 chore(settlement): align schema rev 6 marker\n        - -- Schema rev 5\n        + -- Schema rev 6"),
+            "{rendered}"
+        );
     }
 
     #[test]
