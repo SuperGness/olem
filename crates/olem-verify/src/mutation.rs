@@ -2,21 +2,47 @@ use anyhow::{Context, Result};
 use olem_firewall::redact_secrets;
 use olem_graph::{is_sensitive_path, parse_tree};
 use olem_proto::{GrammarId, MutantOutcome, MutantResult, MutationReport, OlemMode, VerifyRequest};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
 use tokio::task::JoinSet;
 use tree_sitter::Node;
 
-use crate::{build_sandbox_spec, clone_or_copy_file, execute_command_with_limits};
+use crate::{build_sandbox_spec, execute_command_unqueued};
 
 pub const MAX_MUTANTS: usize = 4;
 pub const MIN_MUTANT_TEST_TIMEOUT: Duration = Duration::from_secs(3);
 pub const MAX_MUTANT_TEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MUTANT_PRECOMPILE_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_TARGET_SEED_BUDGET: Duration = Duration::from_secs(15);
+
+fn bounded_mutant_parallelism() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    (cpus / 2).clamp(1, 4)
+}
+
+fn apply_mutant_cargo_thread_caps(env: &mut BTreeMap<String, String>) {
+    let cap = bounded_mutant_parallelism().to_string();
+    if !env.contains_key("CARGO_BUILD_JOBS") && std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+        env.insert("CARGO_BUILD_JOBS".to_string(), cap.clone());
+    }
+    if !env.contains_key("RUST_TEST_THREADS") && std::env::var_os("RUST_TEST_THREADS").is_none() {
+        env.insert("RUST_TEST_THREADS".to_string(), cap);
+    }
+}
+
+fn mutant_total_budget(test_timeout: Duration) -> Duration {
+    MUTANT_PRECOMPILE_TIMEOUT.saturating_add(test_timeout)
+}
 
 pub fn compute_mutant_test_timeout(baseline_exec_ms: u64) -> Duration {
     let scaled_ms = baseline_exec_ms
@@ -42,10 +68,21 @@ pub(crate) struct MutantCandidate {
     pub rel_path: String,
     pub line: usize,
     pub operator: &'static str,
-    category: CandidateCategory,
     pub mutated_source: String,
     pub diff: String,
     pub equivalence_proof: Option<String>,
+}
+
+#[derive(Debug)]
+struct CandidateEdit {
+    rel_path: String,
+    line: usize,
+    start_byte: usize,
+    end_byte: usize,
+    replacement: String,
+    operator: &'static str,
+    category: CandidateCategory,
+    equivalence_proof: Option<String>,
 }
 
 /// Determines whether mutation testing should run for a passing verification,
@@ -167,9 +204,22 @@ pub async fn run_mutation_testing(
 ) -> Result<MutationReport> {
     let started = Instant::now();
     let test_timeout = compute_mutant_test_timeout(baseline_exec_ms);
-    let target_files = collect_mutation_target_files(snap_path, changed_files, core_dir_filters);
-    let priority_lines = collect_changed_line_ranges(canon_root, &target_files);
-    let candidates = generate_mutants(snap_path, &target_files, &priority_lines, MAX_MUTANTS);
+    let permit = crate::execution_semaphore().clone().acquire_owned().await?;
+    let candidates = tokio::task::spawn_blocking({
+        let snap_path = snap_path.to_path_buf();
+        let canon_root = canon_root.to_path_buf();
+        let changed_files = changed_files.to_vec();
+        let core_dir_filters = core_dir_filters.to_vec();
+        move || {
+            let _permit = permit;
+            let target_files =
+                collect_mutation_target_files(&snap_path, &changed_files, &core_dir_filters);
+            let priority_lines = collect_changed_line_ranges(&canon_root, &target_files);
+            generate_mutants(&snap_path, &target_files, &priority_lines, MAX_MUTANTS)
+        }
+    })
+    .await
+    .context("mutation candidate worker panicked")?;
 
     if candidates.is_empty() {
         return Ok(MutationReport {
@@ -346,26 +396,50 @@ async fn run_single_mutant_in_replica(
     client_env: std::collections::BTreeMap<String, String>,
 ) -> MutantResult {
     let mutant_id = format!("M{}", idx + 1);
-    let prep = tokio::task::spawn_blocking({
-        let snap_path = snap_path.to_path_buf();
-        let canon_target_dir = canon_target_dir.to_path_buf();
-        let rel_path = cand.rel_path.clone();
-        let mutated_source = cand.mutated_source.clone();
-        move || {
-            prepare_mutant_replica(
-                idx,
-                &snap_path,
-                &canon_target_dir,
-                &rel_path,
-                &mutated_source,
-            )
-        }
-    })
+    let cancel = CancelPreparation(Arc::new(AtomicBool::new(false)));
+    let prep: Result<_> = async {
+        // One permit spans the whole mutant, so queueing never eats its own time budgets.
+        let permit = crate::execution_semaphore().clone().acquire_owned().await?;
+        let mutant_started = tokio::time::Instant::now();
+        let mutant_deadline = mutant_started + mutant_total_budget(test_timeout);
+        let precompile_deadline =
+            mutant_deadline.min(mutant_started + MUTANT_PRECOMPILE_TIMEOUT);
+        let prepared = tokio::time::timeout_at(
+            precompile_deadline,
+            tokio::task::spawn_blocking({
+                let cancellation = cancel.0.clone();
+                let snap_path = snap_path.to_path_buf();
+                let canon_target_dir = canon_target_dir.to_path_buf();
+                let rel_path = cand.rel_path.clone();
+                let mutated_source = cand.mutated_source.clone();
+                move || {
+                    prepare_mutant_replica(
+                        idx,
+                        &snap_path,
+                        &canon_target_dir,
+                        &rel_path,
+                        &mutated_source,
+                        &PreparationBudget {
+                            cancelled: cancellation,
+                            deadline: precompile_deadline.into_std(),
+                        },
+                    )
+                }
+            }),
+        )
+        .await???;
+        Ok((permit, prepared, mutant_deadline, precompile_deadline))
+    }
     .await;
 
-    let (replica_tmp, replica_root, replica_target) = match prep {
-        Ok(Ok(tuple)) => tuple,
-        Ok(Err(e)) => {
+    let (
+        _permit,
+        (replica_tmp, replica_root, replica_target),
+        mutant_deadline,
+        precompile_deadline,
+    ) = match prep {
+        Ok(tuple) => tuple,
+        Err(e) => {
             return MutantResult {
                 id: mutant_id,
                 path: cand.rel_path,
@@ -380,18 +454,6 @@ async fn run_single_mutant_in_replica(
                 duration_ms: 0,
             };
         }
-        Err(e) => {
-            return MutantResult {
-                id: mutant_id,
-                path: cand.rel_path,
-                line: cand.line,
-                operator: cand.operator.to_string(),
-                outcome: MutantOutcome::InfraError,
-                diff: cand.diff,
-                evidence: format!("replica worker panic: {e}"),
-                duration_ms: 0,
-            };
-        }
     };
 
     let mut spec = build_sandbox_spec(
@@ -402,16 +464,37 @@ async fn run_single_mutant_in_replica(
         cow_backend,
     );
     spec.client_env = client_env;
+    apply_mutant_cargo_thread_caps(&mut spec.client_env);
 
-    // Phase A: Pre-compile Cargo test targets (`--no-run`) BEFORE starting the test execution timer
+    // Phase A: Pre-compile Cargo test targets (`--no-run`) BEFORE starting the test execution timer,
+    // sharing the unified prep+precompile deadline across all commands.
     for cmd_str in cmds {
         if let Some(compile_cmd) = cargo_precompile_command(cmd_str) {
-            match execute_command_with_limits(
+            let Some(precompile_remaining) = precompile_deadline
+                .checked_duration_since(tokio::time::Instant::now())
+                .filter(|d| *d >= Duration::from_millis(50))
+            else {
+                drop(replica_tmp);
+                return MutantResult {
+                    id: mutant_id,
+                    path: cand.rel_path,
+                    line: cand.line,
+                    operator: cand.operator.to_string(),
+                    outcome: MutantOutcome::InfraError,
+                    diff: cand.diff,
+                    evidence: format!(
+                        "mutant pre-compilation exceeded {}s unified budget before `{compile_cmd}`",
+                        MUTANT_PRECOMPILE_TIMEOUT.as_secs()
+                    ),
+                    duration_ms: 0,
+                };
+            };
+            match execute_command_unqueued(
                 &spec,
                 &compile_cmd,
                 &replica_root,
                 &replica_target,
-                MUTANT_PRECOMPILE_TIMEOUT,
+                precompile_remaining,
             )
             .await
             {
@@ -490,7 +573,9 @@ async fn run_single_mutant_in_replica(
 
     for cmd_str in cmds {
         let elapsed = exec_started.elapsed();
-        let Some(remaining) = test_timeout.checked_sub(elapsed) else {
+        let test_rem = test_timeout.checked_sub(elapsed);
+        let total_rem = mutant_deadline.checked_duration_since(tokio::time::Instant::now());
+        let Some(remaining) = test_rem.zip(total_rem).map(|(a, b)| a.min(b)) else {
             final_outcome = MutantOutcome::Timeout;
             evidence = format!(
                 "exceeded {}ms mutant test execution timeout before completing `{cmd_str}`",
@@ -507,7 +592,7 @@ async fn run_single_mutant_in_replica(
             break;
         }
 
-        match execute_command_with_limits(&spec, cmd_str, &replica_root, &replica_target, remaining)
+        match execute_command_unqueued(&spec, cmd_str, &replica_root, &replica_target, remaining)
             .await
         {
             Ok(run_out) => {
@@ -556,13 +641,93 @@ async fn run_single_mutant_in_replica(
     }
 }
 
+struct CancelPreparation(Arc<AtomicBool>);
+impl Drop for CancelPreparation {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct PreparationBudget {
+    cancelled: Arc<AtomicBool>,
+    deadline: Instant,
+}
+impl PreparationBudget {
+    fn check(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.cancelled.load(Ordering::Acquire),
+            "replica preparation cancelled"
+        );
+        anyhow::ensure!(
+            Instant::now() < self.deadline,
+            "replica preparation deadline exceeded"
+        );
+        Ok(())
+    }
+}
+
+struct ReplicaTempDir(Option<TempDir>);
+impl Drop for ReplicaTempDir {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.0.take() {
+            let cleanup = move || {
+                crate::make_tree_writable_for_remove(tmp.path());
+                drop(tmp);
+            };
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(cleanup);
+            } else {
+                std::thread::spawn(cleanup);
+            }
+        }
+    }
+}
+
+fn target_seed_sub_budget(
+    budget: &PreparationBudget,
+    max_target_seed: Duration,
+) -> Option<PreparationBudget> {
+    let now = Instant::now();
+    let remaining = budget.deadline.checked_duration_since(now)?;
+    let seed_dur = (remaining / 2).min(max_target_seed);
+    if seed_dur.is_zero() {
+        return None;
+    }
+    Some(PreparationBudget {
+        cancelled: Arc::clone(&budget.cancelled),
+        deadline: now + seed_dur,
+    })
+}
+
 fn prepare_mutant_replica(
     idx: usize,
     snap_path: &Path,
     canon_target_dir: &Path,
     rel_path: &str,
     mutated_source: &str,
-) -> Result<(TempDir, PathBuf, PathBuf)> {
+    budget: &PreparationBudget,
+) -> Result<(ReplicaTempDir, PathBuf, PathBuf)> {
+    prepare_mutant_replica_with_seed_cap(
+        idx,
+        snap_path,
+        canon_target_dir,
+        rel_path,
+        mutated_source,
+        budget,
+        MAX_TARGET_SEED_BUDGET,
+    )
+}
+
+fn prepare_mutant_replica_with_seed_cap(
+    idx: usize,
+    snap_path: &Path,
+    canon_target_dir: &Path,
+    rel_path: &str,
+    mutated_source: &str,
+    budget: &PreparationBudget,
+    max_target_seed: Duration,
+) -> Result<(ReplicaTempDir, PathBuf, PathBuf)> {
+    budget.check()?;
     let tmp = tempfile::Builder::new()
         .prefix(&format!("olem-mutant-{idx}-"))
         .tempdir()
@@ -570,16 +735,25 @@ fn prepare_mutant_replica(
     let base = fs::canonicalize(tmp.path()).unwrap_or_else(|_| tmp.path().to_path_buf());
     let replica_root = base.join("ws");
     let replica_target = base.join("target");
+    let tmp = ReplicaTempDir(Some(tmp));
 
-    clone_dir_cow(snap_path, &replica_root)?;
+    copy_dir_recursive(snap_path, &replica_root, budget, false)?;
+    // A target that cannot be seeded within its dedicated sub-budget degrades cleanly to an
+    // empty cold private target while keeping the outer preparation budget alive for `budget.check()?`.
     if canon_target_dir.exists() {
-        if clone_dir_cow(canon_target_dir, &replica_target).is_err() {
-            fs::create_dir_all(&replica_target)?;
+        let seed_res = match target_seed_sub_budget(budget, max_target_seed) {
+            Some(seed_budget) => {
+                copy_dir_recursive(canon_target_dir, &replica_target, &seed_budget, true)
+            }
+            None => Err(anyhow::anyhow!("target seed sub-budget exhausted")),
+        };
+        if seed_res.is_err() {
+            crate::make_tree_writable_for_remove(&replica_target);
+            let _ = fs::remove_dir_all(&replica_target);
         }
-    } else {
-        fs::create_dir_all(&replica_target)?;
     }
-
+    fs::create_dir_all(&replica_target)?;
+    budget.check()?;
     let mutated_file = replica_root.join(rel_path);
     if let Some(parent) = mutated_file.parent() {
         fs::create_dir_all(parent)?;
@@ -595,7 +769,13 @@ fn prepare_mutant_replica(
     Ok((tmp, replica_root, replica_target))
 }
 
-fn clone_dir_cow(src: &Path, dst: &Path) -> Result<()> {
+fn copy_replica_file(
+    src: &Path,
+    dst: &Path,
+    budget: &PreparationBudget,
+    cow_only: bool,
+) -> Result<()> {
+    budget.check()?;
     #[cfg(target_os = "macos")]
     {
         use std::ffi::CString;
@@ -603,31 +783,67 @@ fn clone_dir_cow(src: &Path, dst: &Path) -> Result<()> {
         if let (Ok(c_src), Ok(c_dst)) = (
             CString::new(src.as_os_str().as_bytes()),
             CString::new(dst.as_os_str().as_bytes()),
-        ) {
-            // APFS O(1) directory CoW clone when dst does not yet exist
-            let rc = unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
-            if rc == 0 {
-                return Ok(());
-            }
+        ) && unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) } == 0
+        {
+            return budget.check();
         }
     }
-
-    copy_dir_recursive(src, dst)
+    // On macOS a failed clone means a multi-GB byte copy; elsewhere copying is the only way to seed.
+    anyhow::ensure!(
+        !(cow_only && cfg!(target_os = "macos")),
+        "target CoW unavailable; refusing unbounded target copy"
+    );
+    use std::io::{Read, Write};
+    let mut input = fs::File::open(src)?;
+    let mut output = fs::File::create(dst)?;
+    #[cfg(target_os = "linux")]
+    let cloned = {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: Valid open file descriptors for Linux FICLONE ioctl.
+        unsafe { libc::ioctl(output.as_raw_fd(), libc::FICLONE, input.as_raw_fd()) == 0 }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let cloned = false;
+    if !cloned {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            budget.check()?;
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            output.write_all(&buf[..n])?;
+        }
+    }
+    let meta = input.metadata()?;
+    if let Ok(mtime) = meta.modified() {
+        output.set_modified(mtime)?;
+    }
+    fs::set_permissions(dst, meta.permissions())?;
+    budget.check()?;
+    Ok(())
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+fn copy_dir_recursive(
+    src: &Path,
+    dst: &Path,
+    budget: &PreparationBudget,
+    target_seed: bool,
+) -> Result<()> {
+    budget.check()?;
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
+        budget.check()?;
         let entry = entry?;
         let name = entry.file_name();
-        if name == ".cargo-lock" {
+        if name == ".cargo-lock" || (!target_seed && (name == "target" || name == ".git")) {
             continue;
         }
         let src_path = entry.path();
         let dst_path = dst.join(&name);
         let ft = entry.file_type()?;
         if ft.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
+            copy_dir_recursive(&src_path, &dst_path, budget, target_seed)?;
         } else if ft.is_symlink() {
             #[cfg(unix)]
             if let Ok(target) = fs::read_link(&src_path) {
@@ -641,11 +857,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
                     std::os::windows::fs::symlink_file(&target, &dst_path)
                 };
                 if sym_res.is_err() && src_path.is_file() {
-                    let _ = clone_or_copy_file(&src_path, &dst_path);
+                    let _ = copy_replica_file(&src_path, &dst_path, budget, target_seed);
                 }
             }
         } else if ft.is_file() {
-            let _ = clone_or_copy_file(&src_path, &dst_path)?;
+            copy_replica_file(&src_path, &dst_path, budget, target_seed)?;
         }
     }
     Ok(())
@@ -831,7 +1047,29 @@ pub(crate) fn generate_mutants(
     priority_lines: &HashMap<String, Vec<(usize, usize)>>,
     max_mutants: usize,
 ) -> Vec<MutantCandidate> {
-    let mut all_candidates = Vec::new();
+    generate_mutants_with_validator(
+        snap_path,
+        target_files,
+        priority_lines,
+        max_mutants,
+        |grammar, source| {
+            parse_tree(grammar, source).is_some_and(|tree| !tree.root_node().has_error())
+        },
+    )
+}
+
+fn generate_mutants_with_validator(
+    snap_path: &Path,
+    target_files: &[String],
+    priority_lines: &HashMap<String, Vec<(usize, usize)>>,
+    max_mutants: usize,
+    mut valid: impl FnMut(GrammarId, &str) -> bool,
+) -> Vec<MutantCandidate> {
+    if max_mutants == 0 {
+        return Vec::new();
+    }
+    let mut sources = HashMap::new();
+    let mut groups: BTreeMap<(String, usize), Vec<CandidateEdit>> = BTreeMap::new();
     for rel in target_files {
         let full = snap_path.join(rel);
         let Ok(source) = fs::read_to_string(&full) else {
@@ -841,61 +1079,56 @@ pub(crate) fn generate_mutants(
         let Some(tree) = parse_tree(grammar, &source) else {
             continue;
         };
+        let mut offsets = vec![0];
+        offsets.extend(source.match_indices('\n').map(|(i, _)| i + 1));
         let mut raw = Vec::new();
         collect_ast_candidates(tree.root_node(), rel, grammar, &source, false, &mut raw);
-        for c in raw {
-            // AST syntax gate: only emit syntactically valid mutants!
-            if let Some(m_tree) = parse_tree(grammar, &c.mutated_source)
-                && !m_tree.root_node().has_error()
-            {
-                all_candidates.push(c);
-            }
+        for mut edit in raw {
+            edit.line = offsets.partition_point(|&offset| offset <= edit.start_byte);
+            groups
+                .entry((rel.clone(), edit.line))
+                .or_default()
+                .push(edit);
         }
+        sources.insert(rel.clone(), (grammar, source, offsets));
     }
-
-    // Deduplicate by (rel_path, line), preserving highest-priority category per line
-    all_candidates.sort_by_key(|c| (category_rank(c.category), c.rel_path.clone(), c.line));
-    let mut seen_lines: HashSet<(String, usize)> = HashSet::new();
-    let mut unique: Vec<MutantCandidate> = Vec::new();
-    for c in all_candidates {
-        if seen_lines.insert((c.rel_path.clone(), c.line)) {
-            unique.push(c);
-        }
-    }
-
-    // Partition into category buckets and stable-sort changed diff lines first within each bucket.
-    let mut buckets: [Vec<MutantCandidate>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    for c in unique {
-        buckets[category_rank(c.category)].push(c);
+    let mut buckets: [VecDeque<VecDeque<CandidateEdit>>; 4] =
+        std::array::from_fn(|_| VecDeque::new());
+    for (_, mut group) in groups {
+        group.sort_by_key(|c| category_rank(c.category));
+        buckets[category_rank(group[0].category)].push_back(group.into());
     }
     for bucket in &mut buckets {
-        bucket.sort_by_key(|c| !is_priority_line(priority_lines, &c.rel_path, c.line));
+        bucket
+            .make_contiguous()
+            .sort_by_key(|g| !is_priority_line(priority_lines, &g[0].rel_path, g[0].line));
     }
-
-    // Round-robin over non-equivalent categories first (`RelationalBoundary`, `ArithOrBool`, `LoopStep`),
-    // then fill remaining slots with `EquivalentWitness`.
     let mut selected = Vec::with_capacity(max_mutants);
-    let active_order = [
-        category_rank(CandidateCategory::RelationalBoundary),
-        category_rank(CandidateCategory::ArithOrBool),
-        category_rank(CandidateCategory::LoopStep),
-    ];
-    let mut progress = true;
-    while selected.len() < max_mutants && progress {
-        progress = false;
-        for &b_idx in &active_order {
-            if selected.len() >= max_mutants {
-                break;
-            }
-            if !buckets[b_idx].is_empty() {
-                selected.push(buckets[b_idx].remove(0));
-                progress = true;
-            }
+    let mut cursor = 0;
+    let order = [2, 3, 1];
+    while selected.len() < max_mutants {
+        let active = (0..3)
+            .map(|offset| (cursor + offset) % 3)
+            .find(|&i| !buckets[order[i]].is_empty());
+        let bucket = if let Some(i) = active {
+            cursor = (i + 1) % 3;
+            order[i]
+        } else if !buckets[0].is_empty() {
+            0
+        } else {
+            break;
+        };
+        let mut group = buckets[bucket].pop_front().unwrap();
+        let edit = group.pop_front().unwrap();
+        let (grammar, source, offsets) = &sources[&edit.rel_path];
+        let candidate = materialize_candidate(&edit, source, offsets);
+        if valid(*grammar, &candidate.mutated_source) {
+            selected.push(candidate);
+        } else if let Some(next) = group.front() {
+            // A syntactically invalid high-priority edit must not suppress another on its line.
+            let rank = category_rank(next.category);
+            buckets[rank].push_front(group);
         }
-    }
-    let eq_idx = category_rank(CandidateCategory::EquivalentWitness);
-    while selected.len() < max_mutants && !buckets[eq_idx].is_empty() {
-        selected.push(buckets[eq_idx].remove(0));
     }
     selected
 }
@@ -915,7 +1148,7 @@ fn collect_ast_candidates(
     grammar: GrammarId,
     source: &str,
     in_loop: bool,
-    out: &mut Vec<MutantCandidate>,
+    out: &mut Vec<CandidateEdit>,
 ) {
     // Skip Rust `#[cfg(test)] mod ...` and `#[test] fn ...` blocks completely!
     if grammar == GrammarId::Rust && is_rust_test_item(node, source) {
@@ -990,7 +1223,7 @@ fn is_rust_test_item(node: Node<'_>, source: &str) -> bool {
     false
 }
 
-fn try_loop_step_mutant(node: Node<'_>, rel_path: &str, source: &str) -> Option<MutantCandidate> {
+fn try_loop_step_mutant(node: Node<'_>, rel_path: &str, source: &str) -> Option<CandidateEdit> {
     let text = &source[node.byte_range()];
     if !text.contains("+=") && !text.contains("-=") {
         return None;
@@ -1285,7 +1518,7 @@ fn try_binary_mutant(
     rel_path: &str,
     grammar: GrammarId,
     source: &str,
-) -> Option<MutantCandidate> {
+) -> Option<CandidateEdit> {
     let left = node.child_by_field_name("left").or_else(|| node.child(0))?;
     let right = node.child_by_field_name("right").or_else(|| {
         let c = node.child_count();
@@ -1305,10 +1538,14 @@ fn try_binary_mutant(
     let rust_fn_opt = (grammar == GrammarId::Rust)
         .then(|| enclosing_rust_fn_item(node))
         .flatten();
-    let lhs_is_prim_int = rust_fn_opt
-        .is_some_and(|fn_node| is_provably_rust_primitive_int_expr(left, fn_node, source, 0));
-    let rhs_is_prim_int = rust_fn_opt
-        .is_some_and(|fn_node| is_provably_rust_primitive_int_expr(right, fn_node, source, 0));
+    let may_be_equivalent = ((op == "+" || op == "-") && rhs_txt == "0")
+        || (matches!(op, "<=" | "<" | ">=" | ">") && is_numeric_literal(rhs_txt));
+    let lhs_is_prim_int = may_be_equivalent
+        && rust_fn_opt
+            .is_some_and(|fn_node| is_provably_rust_primitive_int_expr(left, fn_node, source, 0));
+    let rhs_is_prim_int = lhs_is_prim_int
+        && rust_fn_opt
+            .is_some_and(|fn_node| is_provably_rust_primitive_int_expr(right, fn_node, source, 0));
 
     // Check Pattern E2: algebraic additive identity (`x + 0` <-> `x - 0`) on proven Rust primitive ints only
     if lhs_is_prim_int && (op == "+" || op == "-") && rhs_txt == "0" {
@@ -1503,34 +1740,46 @@ fn is_numeric_literal(s: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn build_candidate(
     rel_path: &str,
-    source: &str,
+    _source: &str,
     start_byte: usize,
     end_byte: usize,
     replacement: &str,
     operator: &'static str,
     category: CandidateCategory,
     equivalence_proof: Option<String>,
-) -> MutantCandidate {
-    let mut mutated = String::with_capacity(source.len() + replacement.len());
-    mutated.push_str(&source[..start_byte]);
-    mutated.push_str(replacement);
-    mutated.push_str(&source[end_byte..]);
+) -> CandidateEdit {
+    CandidateEdit {
+        rel_path: rel_path.to_string(),
+        line: 0,
+        start_byte,
+        end_byte,
+        replacement: replacement.to_string(),
+        operator,
+        category,
+        equivalence_proof,
+    }
+}
 
-    let line = source[..start_byte].bytes().filter(|&b| b == b'\n').count() + 1;
-    let orig_line = source.lines().nth(line.saturating_sub(1)).unwrap_or("");
-    let mut_line = mutated.lines().nth(line.saturating_sub(1)).unwrap_or("");
+fn materialize_candidate(edit: &CandidateEdit, source: &str, offsets: &[usize]) -> MutantCandidate {
+    let mut mutated = String::with_capacity(source.len() + edit.replacement.len());
+    mutated.push_str(&source[..edit.start_byte]);
+    mutated.push_str(&edit.replacement);
+    mutated.push_str(&source[edit.end_byte..]);
+    let line = edit.line;
+    let rel_path = &edit.rel_path;
+    let line_start = offsets[line - 1];
+    let orig_line = source[line_start..].lines().next().unwrap_or("");
+    let mut_line = mutated[line_start..].lines().next().unwrap_or("");
     let diff = format!(
         "--- a/{rel_path}\n+++ b/{rel_path}\n@@ -{line},1 +{line},1 @@\n-{orig_line}\n+{mut_line}"
     );
-
     MutantCandidate {
-        rel_path: rel_path.to_string(),
+        rel_path: edit.rel_path.clone(),
         line,
-        operator,
-        category,
+        operator: edit.operator,
         mutated_source: mutated,
         diff,
-        equivalence_proof,
+        equivalence_proof: edit.equivalence_proof.clone(),
     }
 }
 
@@ -1574,7 +1823,153 @@ mod tests {
     use super::*;
     use crate::run_verify;
     use olem_proto::{OlemMode, VerifyRequest, VerifyScope};
+    use std::collections::HashSet;
     use tempfile::tempdir;
+
+    #[test]
+    fn mutation_materializes_only_requested_samples_and_prioritizes_changed_lines() {
+        let dir = tempdir().unwrap();
+        let source: String = (0..2000)
+            .map(|i| format!("fn f{i}(x:i32)->i32 {{ x + 1 }}\n"))
+            .collect();
+        fs::write(dir.path().join("large.rs"), source).unwrap();
+        let priority = HashMap::from([("large.rs".into(), vec![(2000, 2000)])]);
+        let mut validations = 0;
+        let selected = generate_mutants_with_validator(
+            dir.path(),
+            &["large.rs".into()],
+            &priority,
+            4,
+            |grammar, source| {
+                validations += 1;
+                parse_tree(grammar, source).is_some_and(|t| !t.root_node().has_error())
+            },
+        );
+        assert_eq!(validations, 4);
+        assert_eq!(selected.len(), 4);
+        assert_eq!(selected[0].line, 2000);
+        assert_eq!(
+            selected
+                .iter()
+                .map(|c| c.line)
+                .collect::<HashSet<_>>()
+                .len(),
+            4
+        );
+    }
+
+    #[test]
+    fn invalid_mutation_does_not_suppress_valid_edit_on_same_line() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("a.rs"),
+            "fn f(x:i32,y:i32)->i32 { x + y * 2 }\n",
+        )
+        .unwrap();
+        let mut validations = 0;
+        let selected = generate_mutants_with_validator(
+            dir.path(),
+            &["a.rs".into()],
+            &HashMap::new(),
+            4,
+            |_, _| {
+                validations += 1;
+                validations > 1
+            },
+        );
+        assert_eq!(validations, 2);
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0].mutated_source.contains("y + 2"));
+    }
+
+    #[test]
+    fn replica_copy_excludes_workspace_targets_and_never_shares_writable_files() {
+        let source = tempdir().unwrap();
+        let replica = tempdir().unwrap();
+        fs::create_dir_all(source.path().join("nested/target")).unwrap();
+        fs::write(source.path().join("nested/target/huge"), "build artifact").unwrap();
+        fs::write(source.path().join("input"), "original").unwrap();
+        let budget = PreparationBudget {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: Instant::now() + Duration::from_secs(3),
+        };
+        copy_dir_recursive(source.path(), replica.path(), &budget, false).unwrap();
+        assert!(!replica.path().join("nested/target").exists());
+        fs::write(replica.path().join("input"), "mutant").unwrap();
+        assert_eq!(
+            fs::read_to_string(source.path().join("input")).unwrap(),
+            "original"
+        );
+    }
+
+    #[test]
+    fn replica_target_is_seeded_privately_and_unseedable_target_degrades_to_cold() {
+        let snap = tempdir().unwrap();
+        fs::write(snap.path().join("lib.rs"), "pub fn f() {}").unwrap();
+        let target = tempdir().unwrap();
+        fs::write(target.path().join("artifact"), "warm").unwrap();
+        fs::write(target.path().join(".cargo-lock"), "").unwrap();
+        let budget = || PreparationBudget {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        let (_tmp, root, seeded) = prepare_mutant_replica(
+            0,
+            snap.path(),
+            target.path(),
+            "lib.rs",
+            "pub fn g() {}",
+            &budget(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("lib.rs")).unwrap(),
+            "pub fn g() {}"
+        );
+        assert_eq!(
+            fs::read_to_string(snap.path().join("lib.rs")).unwrap(),
+            "pub fn f() {}"
+        );
+        assert_eq!(fs::read_to_string(seeded.join("artifact")).unwrap(), "warm");
+        assert!(!seeded.join(".cargo-lock").exists());
+        fs::write(seeded.join("artifact"), "mutant").unwrap();
+        assert_eq!(
+            fs::read_to_string(target.path().join("artifact")).unwrap(),
+            "warm"
+        );
+
+        let not_a_dir = target.path().join("artifact");
+        let (_tmp, _, cold) =
+            prepare_mutant_replica(1, snap.path(), &not_a_dir, "lib.rs", "", &budget()).unwrap();
+        assert_eq!(fs::read_dir(&cold).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn replica_preparation_observes_cancellation_and_total_deadline() {
+        let source = tempdir().unwrap();
+        let dest = tempdir().unwrap();
+        let mut budget = PreparationBudget {
+            cancelled: Arc::new(AtomicBool::new(true)),
+            deadline: Instant::now() + Duration::from_secs(3),
+        };
+        assert!(
+            copy_dir_recursive(
+                source.path(),
+                &dest.path().join("cancelled"),
+                &budget,
+                false
+            )
+            .is_err()
+        );
+        assert!(!dest.path().join("cancelled").exists());
+        budget.cancelled.store(false, Ordering::Release);
+        budget.deadline = Instant::now();
+        assert!(
+            copy_dir_recursive(source.path(), &dest.path().join("expired"), &budget, false)
+                .is_err()
+        );
+        assert!(!dest.path().join("expired").exists());
+    }
 
     #[tokio::test]
     async fn mutation_testing_classifies_all_four_outcomes_in_parallel_replicas() {
@@ -1936,6 +2331,100 @@ diff --git a/src/calc.rs b/src/calc.rs
         assert_eq!(
             selected[0].line, 5,
             "changed diff line 5 must be selected first in its category bucket"
+        );
+    }
+
+    #[test]
+    fn target_seed_sub_budget_timeout_degrades_cleanly_without_failing_outer_budget() {
+        let snap = tempdir().unwrap();
+        fs::write(snap.path().join("lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        let target = tempdir().unwrap();
+        for i in 0..32 {
+            fs::write(target.path().join(format!("obj_{i}.rlib")), vec![0xABu8; 4096]).unwrap();
+        }
+
+        // Sub-budget calculation obeys min(max_target_seed, remaining / 2) and shares `cancelled`.
+        let outer_cancel = Arc::new(AtomicBool::new(false));
+        let outer = PreparationBudget {
+            cancelled: Arc::clone(&outer_cancel),
+            deadline: Instant::now() + Duration::from_secs(60),
+        };
+        let sub = target_seed_sub_budget(&outer, MAX_TARGET_SEED_BUDGET).unwrap();
+        let sub_rem = sub.deadline.saturating_duration_since(Instant::now());
+        assert!(
+            sub_rem <= Duration::from_secs(15),
+            "sub-budget must be capped at 15s, got {sub_rem:?}"
+        );
+        let short_outer = PreparationBudget {
+            cancelled: Arc::clone(&outer_cancel),
+            deadline: Instant::now() + Duration::from_secs(4),
+        };
+        let short_sub = target_seed_sub_budget(&short_outer, MAX_TARGET_SEED_BUDGET).unwrap();
+        let short_rem = short_sub.deadline.saturating_duration_since(Instant::now());
+        assert!(
+            short_rem <= Duration::from_secs(2) + Duration::from_millis(50),
+            "sub-budget must be <= remaining/2, got {short_rem:?}"
+        );
+        outer_cancel.store(true, Ordering::Release);
+        assert!(
+            sub.check().is_err(),
+            "sub-budget must observe outer cancellation flag"
+        );
+
+        // Even when the target-seed sub-budget immediately expires (1ns cap), `prepare_mutant_replica`
+        // cleans `&replica_target`, degrades cleanly to an empty cold target, and still passes `budget.check()?`.
+        let fresh_outer = PreparationBudget {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        let (_tmp, root, cold_target) = prepare_mutant_replica_with_seed_cap(
+            0,
+            snap.path(),
+            target.path(),
+            "lib.rs",
+            "pub fn a() -> i32 { 2 }\n",
+            &fresh_outer,
+            Duration::from_nanos(1),
+        )
+        .expect("target-seed sub-budget timeout must degrade to cold target instead of failing prep");
+        assert!(cold_target.is_dir());
+        assert_eq!(
+            fs::read_dir(&cold_target).unwrap().count(),
+            0,
+            "timed-out target seed must be cleaned to an empty cold target"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("lib.rs")).unwrap(),
+            "pub fn a() -> i32 { 2 }\n"
+        );
+    }
+
+    #[test]
+    fn mutant_cargo_thread_caps_and_unified_budget_are_bounded() {
+        let cap = bounded_mutant_parallelism();
+        assert!((1..=4).contains(&cap), "cap must be in 1..=4, got {cap}");
+
+        let mut env = BTreeMap::new();
+        apply_mutant_cargo_thread_caps(&mut env);
+        if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+            assert_eq!(env.get("CARGO_BUILD_JOBS"), Some(&cap.to_string()));
+        }
+        if std::env::var_os("RUST_TEST_THREADS").is_none() {
+            assert_eq!(env.get("RUST_TEST_THREADS"), Some(&cap.to_string()));
+        }
+
+        // Caller-supplied overrides in client_env must be preserved untouched.
+        let mut custom = BTreeMap::from([
+            ("CARGO_BUILD_JOBS".to_string(), "7".to_string()),
+            ("RUST_TEST_THREADS".to_string(), "3".to_string()),
+        ]);
+        apply_mutant_cargo_thread_caps(&mut custom);
+        assert_eq!(custom.get("CARGO_BUILD_JOBS").map(String::as_str), Some("7"));
+        assert_eq!(custom.get("RUST_TEST_THREADS").map(String::as_str), Some("3"));
+
+        assert_eq!(
+            mutant_total_budget(Duration::from_secs(12)),
+            MUTANT_PRECOMPILE_TIMEOUT + Duration::from_secs(12)
         );
     }
 }

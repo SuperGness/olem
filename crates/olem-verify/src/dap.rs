@@ -5,7 +5,6 @@ use olem_proto::{
     DapFrameView, DapVariable, DiagnosticSource, FailureDiagnosticSnapshot, GrammarId,
 };
 use serde_json::{Value, json};
-use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,6 +19,8 @@ pub const MAX_DAP_VAR_DEPTH: usize = 2;
 pub const MAX_SNAPSHOT_BYTES: usize = 1_536; // 1.5 KB hard cap
 const DAP_SESSION_TIMEOUT: Duration = Duration::from_secs(4);
 const BACKTRACE_TIMEOUT: Duration = Duration::from_secs(3);
+const DAP_PROBE_MAX_EXECUTABLES: usize = 8;
+const DAP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct DapAdapterSpec {
@@ -161,7 +162,7 @@ pub(crate) async fn capture_failure_diagnostic(
     canon_target_dir: &Path,
     toolchain: &str,
     combined_raw: &str,
-    _executed_targets: &[String],
+    executed_targets: &[String],
 ) -> FailureDiagnosticSnapshot {
     let failed_test = extract_failed_test_name(toolchain, combined_raw);
 
@@ -174,19 +175,26 @@ pub(crate) async fn capture_failure_diagnostic(
                 toolchain,
                 &spec,
                 failed_test.as_deref(),
+                executed_targets,
             )
             .await;
 
-            match run_dap_subprocess(
-                sandbox_spec,
-                &spec,
-                snap_path,
-                canon_target_dir,
-                program_to_debug.as_deref(),
-                failed_test.as_deref(),
-            )
-            .await
-            {
+            let capture = if program_to_debug.is_some() {
+                run_dap_subprocess(
+                    sandbox_spec,
+                    &spec,
+                    snap_path,
+                    canon_target_dir,
+                    program_to_debug.as_deref(),
+                    failed_test.as_deref(),
+                )
+                .await
+            } else {
+                Err(anyhow::anyhow!(
+                    "no unambiguous test artifact in the original plan"
+                ))
+            };
+            match capture {
                 Ok(mut snap) if !snap.frames.is_empty() => {
                     // Attach concise static slice for the top workspace frame if available and budget allows
                     if snap.source_slice.is_empty()
@@ -224,6 +232,7 @@ pub(crate) async fn capture_failure_diagnostic(
         combined_raw,
         failed_test,
         fallback_reason,
+        executed_targets,
     )
     .await;
     compact_snapshot_to_budget(&mut fallback, MAX_SNAPSHOT_BYTES);
@@ -237,6 +246,7 @@ async fn resolve_debug_program(
     toolchain: &str,
     spec: &DapAdapterSpec,
     failed_test: Option<&str>,
+    executed_targets: &[String],
 ) -> Option<String> {
     if spec.args.iter().any(|a| a == "__mock-dap-adapter") {
         return Some(failed_test.unwrap_or("mock_test_bin").to_string());
@@ -244,27 +254,21 @@ async fn resolve_debug_program(
     if toolchain != "cargo" {
         return None;
     }
-    let mut build_cmd = crate::build_sandboxed_argv_command(
+    let failed_test = failed_test?;
+    let original = executed_targets.last()?;
+    let build_cmd = cargo_diagnostic_build_command(original)?;
+    let output = crate::execute_command_with_limits(
         sandbox_spec,
-        OsStr::new("cargo"),
-        &[
-            "test".to_string(),
-            "--no-run".to_string(),
-            "--message-format=json".to_string(),
-        ],
-    );
-    crate::apply_spec_env(&mut build_cmd, sandbox_spec, canon_target_dir);
-    build_cmd
-        .current_dir(snap_path)
-        .env("CARGO_TARGET_DIR", canon_target_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(3), build_cmd.output())
-        .await
-        .ok()?
-        .ok()?;
+        &build_cmd,
+        snap_path,
+        canon_target_dir,
+        BACKTRACE_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    if !output.passed {
+        return None;
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut executables = Vec::new();
     for line in stdout.lines() {
@@ -281,7 +285,155 @@ async fn resolve_debug_program(
             }
         }
     }
-    executables.into_iter().last()
+    select_debug_executable_for_test(
+        sandbox_spec,
+        snap_path,
+        canon_target_dir,
+        executables,
+        failed_test,
+    )
+    .await
+}
+
+async fn select_debug_executable_for_test(
+    sandbox_spec: &crate::SandboxSpec,
+    snap_path: &Path,
+    canon_target_dir: &Path,
+    mut executables: Vec<String>,
+    failed_test: &str,
+) -> Option<String> {
+    executables.sort();
+    executables.dedup();
+    if executables.len() <= 1 {
+        return executables.pop();
+    }
+    let expected_line = format!("{failed_test}: test");
+    for exe in executables.into_iter().take(DAP_PROBE_MAX_EXECUTABLES) {
+        let probe_cmd = format!(
+            "{} {} --exact --list --format=terse",
+            quote_shell_arg(&exe),
+            quote_shell_arg(failed_test),
+        );
+        if let Ok(out) = crate::execute_command_with_limits(
+            sandbox_spec,
+            &probe_cmd,
+            snap_path,
+            canon_target_dir,
+            DAP_PROBE_TIMEOUT,
+        )
+        .await
+            && out.passed
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if stdout.lines().any(|line| line.trim() == expected_line) {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn cargo_diagnostic_build_command(original: &str) -> Option<String> {
+    Some(format!(
+        "{} --no-run --message-format=json",
+        cargo_test_invocation(original)?
+    ))
+}
+
+// The failing test alone, in the package/targets/features of the command that failed.
+fn cargo_single_test_command(original: &str, failed_test: &str) -> Option<String> {
+    Some(format!(
+        "{} -- {} --exact --nocapture",
+        cargo_test_invocation(original)?,
+        quote_shell_arg(failed_test)
+    ))
+}
+
+fn cargo_flag_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-p" | "--package"
+            | "--exclude"
+            | "--bin"
+            | "--test"
+            | "--bench"
+            | "--example"
+            | "-F"
+            | "--features"
+            | "--profile"
+            | "--target"
+            | "--target-dir"
+            | "--manifest-path"
+            | "--color"
+            | "-j"
+            | "--jobs"
+            | "--config"
+            | "-Z"
+    )
+}
+
+fn cargo_test_invocation(original: &str) -> Option<String> {
+    if !original.starts_with("cargo test ") && original != "cargo test" {
+        return None;
+    }
+    let tree = olem_graph::parse_tree(GrammarId::Bash, original)?;
+    let root = tree.root_node();
+    if root.has_error() || root.named_child_count() != 1 {
+        return None;
+    }
+    let command = root.named_child(0)?;
+    if command.kind() != "command" {
+        return None;
+    }
+    let mut cursor = command.walk();
+    let mut tokens = Vec::new();
+    for child in command.children(&mut cursor) {
+        if matches!(
+            child.kind(),
+            "file_redirect" | "heredoc_redirect" | "herestring_redirect"
+        ) {
+            return None;
+        }
+        let text = &original[child.byte_range()];
+        if !text.is_empty() {
+            tokens.push(text);
+        }
+    }
+    if tokens.len() < 2 || tokens[0] != "cargo" || tokens[1] != "test" {
+        return None;
+    }
+
+    let mut kept = vec!["cargo", "test"];
+    let mut i = 2usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok == "--" {
+            break;
+        }
+        if matches!(tok, "--doc" | "--no-run")
+            || tok == "--message-format"
+            || tok.starts_with("--message-format=")
+        {
+            return None;
+        }
+        if cargo_flag_takes_value(tok) {
+            let value = *tokens.get(i + 1)?;
+            if value == "--" {
+                return None;
+            }
+            kept.push(tok);
+            kept.push(value);
+            i += 2;
+        } else if tok.starts_with('-') {
+            kept.push(tok);
+            i += 1;
+        } else {
+            // Strip positional `[TESTNAME]` filters before `--` so single-test reruns
+            // only pass `-- <failed_test> --exact --nocapture`.
+            i += 1;
+        }
+    }
+    Some(kept.join(" "))
 }
 
 async fn run_dap_subprocess(
@@ -304,6 +456,10 @@ async fn run_dap_subprocess(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn DAP adapter {}", spec.program.display()))?;
+    let tree_guard = crate::VerifyProcessGuard(olem_proto::ProcessTreeGuard::attach_tokio_child(
+        &child,
+        olem_proto::JobQuotaLimits::default(),
+    ));
     let stdin = child
         .stdin
         .take()
@@ -337,8 +493,9 @@ async fn run_dap_subprocess(
     )
     .await;
 
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    tree_guard.0.kill_tree();
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
 
     match res {
         Ok(inner) => inner,
@@ -832,6 +989,7 @@ pub(crate) fn quote_shell_arg(arg: &str) -> String {
 }
 
 /// Deterministic fallback: captures backtrace + static `backward_slice` when DAP is unavailable.
+#[allow(clippy::too_many_arguments)]
 async fn capture_via_backtrace_and_slice(
     sandbox_spec: &crate::SandboxSpec,
     snap_path: &Path,
@@ -840,17 +998,17 @@ async fn capture_via_backtrace_and_slice(
     combined_raw: &str,
     failed_test: Option<String>,
     fallback_reason: String,
+    executed_targets: &[String],
 ) -> FailureDiagnosticSnapshot {
     let mut diagnostic_text = combined_raw.to_string();
 
-    // If Rust test failed without backtrace lines, re-run the single failing test with RUST_BACKTRACE=1
-    if toolchain == "cargo" && !combined_raw.contains("stack backtrace:") {
-        let mut cmd_str = String::from("cargo test");
-        if let Some(ref test_name) = failed_test {
-            cmd_str.push(' ');
-            cmd_str.push_str(&quote_shell_arg(test_name));
-            cmd_str.push_str(" -- --exact --nocapture");
-        }
+    // Re-run only the failing test, retaining the failed command's package/targets/features.
+    if toolchain == "cargo"
+        && !combined_raw.contains("stack backtrace:")
+        && let Some(original) = executed_targets.last()
+        && let Some(test_name) = failed_test.as_deref()
+        && let Some(cmd_str) = cargo_single_test_command(original, test_name)
+    {
         let mut spec = sandbox_spec.clone();
         spec.client_env
             .insert("RUST_BACKTRACE".to_string(), "1".to_string());
@@ -1617,6 +1775,73 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
+    #[test]
+    fn diagnostic_build_preserves_package_targets_features_and_filter() {
+        let original = "cargo test -p api --test checkout --features 'strict tracing' --no-default-features billing -- --exact --nocapture";
+        assert_eq!(
+            cargo_diagnostic_build_command(original).unwrap(),
+            "cargo test -p api --test checkout --features 'strict tracing' --no-default-features --no-run --message-format=json"
+        );
+        let batched = "cargo test -p api --bin worker --test checkout";
+        assert_eq!(
+            cargo_diagnostic_build_command(batched).unwrap(),
+            format!("{batched} --no-run --message-format=json")
+        );
+    }
+
+    #[test]
+    fn diagnostic_build_refuses_doctests_and_ambiguous_shell_plans() {
+        for command in [
+            "cargo test -p api --doc",
+            "cargo check --all-targets",
+            "cargo test --lib && cargo test --workspace",
+            "cargo test --lib; cargo test --workspace",
+        ] {
+            assert!(
+                cargo_diagnostic_build_command(command).is_none(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn backtrace_rerun_runs_only_the_failed_test_within_the_failed_command() {
+        assert_eq!(
+            cargo_single_test_command(
+                "cargo test -p api --lib billing -- --test-threads=1",
+                "billing::tests::rounds_up"
+            )
+            .unwrap(),
+            format!(
+                "cargo test -p api --lib -- {} --exact --nocapture",
+                quote_shell_arg("billing::tests::rounds_up")
+            )
+        );
+        assert_eq!(
+            cargo_single_test_command(
+                "cargo test --package api --bin worker --test checkout --bench perf --example demo --features 'a b' --profile fast --target x86_64-unknown-linux-gnu --manifest-path api/Cargo.toml --bins --tests --all-targets --all-features --no-default-features stale_filter",
+                "checkout::tests::fails"
+            )
+            .unwrap(),
+            format!(
+                "cargo test --package api --bin worker --test checkout --bench perf --example demo --features 'a b' --profile fast --target x86_64-unknown-linux-gnu --manifest-path api/Cargo.toml --bins --tests --all-targets --all-features --no-default-features -- {} --exact --nocapture",
+                quote_shell_arg("checkout::tests::fails")
+            )
+        );
+        assert_eq!(
+            cargo_single_test_command(
+                "cargo test -p api --lib -- billing other",
+                "other::tests::edge"
+            )
+            .unwrap(),
+            format!(
+                "cargo test -p api --lib -- {} --exact --nocapture",
+                quote_shell_arg("other::tests::edge")
+            )
+        );
+        assert!(cargo_single_test_command("cargo test -p api --doc", "rounds_up").is_none());
+    }
+
     static DAP_ENV_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn max_var_depth(vars: &[DapVariable], current: usize) -> usize {
@@ -1841,6 +2066,117 @@ mod tests {
                 snap
             ),
             "tests/checkout.rs"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_debug_program_probes_multi_target_executables_for_failed_test() {
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\n[package]\nname = \"dap_multi_target\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "#[cfg(test)]\nmod lib_tests { #[test] fn lib_unit() { assert_eq!(1, 1); } }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/alpha.rs"),
+            "#[test]\nfn alpha_only() { assert_eq!(2, 2); }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/beta.rs"),
+            "#[test]\nfn beta_target_failure() { assert_eq!(3, 4); }\n",
+        )
+        .unwrap();
+
+        let target_dir = tempdir().unwrap();
+        let canon_target = fs::canonicalize(target_dir.path()).unwrap();
+        let warmed = std::process::Command::new("cargo")
+            .args(["test", "--all-targets", "--no-run"])
+            .env("CARGO_TARGET_DIR", &canon_target)
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(warmed.success(), "pre-warming multi-target test binaries failed");
+        let repo = olem_proto::discover_repo(&root);
+        let sandbox = crate::build_sandbox_spec(
+            &root,
+            &repo.common_dir,
+            &root,
+            &canon_target,
+            "test-multi",
+        );
+        let adapter = DapAdapterSpec {
+            program: PathBuf::from("lldb-dap"),
+            args: Vec::new(),
+            label: "lldb-dap".to_string(),
+        };
+        let executed = vec!["cargo test --all-targets".to_string()];
+
+        let resolved_beta = resolve_debug_program(
+            &sandbox,
+            &root,
+            &canon_target,
+            "cargo",
+            &adapter,
+            Some("beta_target_failure"),
+            &executed,
+        )
+        .await;
+        let beta_path = resolved_beta
+            .as_deref()
+            .expect("multi-target probe must select the executable containing beta_target_failure");
+        let beta_name = Path::new(beta_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        assert!(
+            beta_name.starts_with("beta"),
+            "expected beta test executable, got {beta_path}"
+        );
+
+        let resolved_lib = resolve_debug_program(
+            &sandbox,
+            &root,
+            &canon_target,
+            "cargo",
+            &adapter,
+            Some("lib_tests::lib_unit"),
+            &executed,
+        )
+        .await;
+        let lib_path = resolved_lib
+            .as_deref()
+            .expect("multi-target probe must select the lib test executable");
+        let lib_name = Path::new(lib_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        assert!(
+            lib_name.starts_with("dap_multi_target"),
+            "expected lib test executable, got {lib_path}"
+        );
+
+        let resolved_missing = resolve_debug_program(
+            &sandbox,
+            &root,
+            &canon_target,
+            "cargo",
+            &adapter,
+            Some("nonexistent_test_name"),
+            &executed,
+        )
+        .await;
+        assert!(
+            resolved_missing.is_none(),
+            "unknown test name must not match any executable"
         );
     }
 }
