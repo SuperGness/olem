@@ -468,6 +468,32 @@ fn replace_regex<'a>(
     }
 }
 
+fn replace_regex_lazy<'a>(
+    rx: &Regex,
+    cur: Cow<'a, str>,
+    mut f: impl FnMut(&Captures) -> Option<String>,
+) -> Cow<'a, str> {
+    let text: &str = &cur;
+    let mut out: Option<String> = None;
+    let mut last_end = 0usize;
+    for caps in rx.captures_iter(text) {
+        let m = caps.get(0).unwrap();
+        if let Some(rep) = f(&caps) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last_end..m.start()]);
+            buf.push_str(&rep);
+            last_end = m.end();
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last_end..]);
+            Cow::Owned(buf)
+        }
+        None => cur,
+    }
+}
+
 fn marker_with_lines(matched: &str, keep_lines: bool) -> String {
     if keep_lines {
         let n = matched.bytes().filter(|&b| b == b'\n').count();
@@ -477,48 +503,25 @@ fn marker_with_lines(matched: &str, keep_lines: bool) -> String {
     }
 }
 
-fn redact_yaml_blocks<'a>(input: Cow<'a, str>, count: &mut usize) -> Cow<'a, str> {
-    let pats = patterns();
-    let lines: Vec<&str> = input.split_inclusive('\n').collect();
-    let mut out: Option<Vec<String>> = None;
-    let diff_mode = lines
-        .iter()
-        .any(|l| l.starts_with("@@ -") && l[4..].contains(" +") && l.contains(" @@"));
-    fn split_prefix(diff_mode: bool, s: &str) -> (&str, &str) {
-        if diff_mode && s.starts_with(['+', '-', ' ']) {
-            s.split_at(1)
-        } else {
-            ("", s)
-        }
+fn split_diff_prefix(diff_mode: bool, s: &str) -> (&str, &str) {
+    if diff_mode && s.starts_with(['+', '-', ' ']) {
+        s.split_at(1)
+    } else {
+        ("", s)
     }
-    let mut i = 0usize;
-    while i < lines.len() {
-        let raw = lines[i];
-        let (_, content) = split_prefix(diff_mode, raw.trim_end_matches(['\r', '\n']));
-        let Some(caps) = pats.yaml_key_line.captures(content) else {
-            i += 1;
-            continue;
-        };
-        let key = &caps[2];
-        if !pats.secret_word.is_match(key) || is_non_secret_key_name(key) {
-            i += 1;
-            continue;
-        }
-        let key_indent = caps[1].chars().count();
-        let has_indicator = caps.get(3).is_some();
-        let mut j = i + 1;
-        while j < lines.len() {
-            let l = lines[j];
-            let full_body = l.trim_end_matches(['\r', '\n']);
-            let eol = &l[full_body.len()..];
-            let (diff_prefix, body) = split_prefix(diff_mode, full_body);
-            let trimmed = body.trim_start();
-            if trimmed.is_empty() {
-                if has_indicator {
-                    j += 1;
-                    continue;
-                }
-                break;
+}
+
+#[derive(Default, Clone, Copy)]
+struct YamlBlock {
+    key: Option<(usize, bool)>,
+}
+
+impl YamlBlock {
+    fn payload<'a>(&mut self, body: &'a str) -> Option<(&'a str, bool, &'a str)> {
+        let trimmed = body.trim_start();
+        if let Some((key_indent, has_indicator)) = self.key {
+            if trimmed.is_empty() && has_indicator {
+                return None;
             }
             let indent_str = &body[..body.len() - trimmed.len()];
             let indent = indent_str.chars().count();
@@ -528,39 +531,57 @@ fn redact_yaml_blocks<'a>(input: Cow<'a, str>, count: &mut usize) -> Cow<'a, str
             } else {
                 trimmed
             };
-            let in_block = if has_indicator {
-                indent > key_indent
-            } else {
-                indent > key_indent || (is_item && indent >= key_indent)
-            };
-            if !in_block {
-                break;
-            }
-            if !has_indicator
-                && (payload.contains(": ")
-                    || payload.ends_with(':')
-                    || payload.ends_with([',', ';', '(', '{']))
+            let in_block =
+                indent > key_indent || (!has_indicator && is_item && indent >= key_indent);
+            if !trimmed.is_empty()
+                && in_block
+                && (has_indicator
+                    || !(payload.contains(": ") || payload.ends_with([':', ',', ';', '(', '{'])))
             {
-                break;
+                return Some((indent_str, is_item, payload));
             }
-            if payload != REDACTED_MARKER {
-                let replacement = format!(
-                    "{diff_prefix}{indent_str}{}{REDACTED_MARKER}{eol}",
-                    if is_item { "- " } else { "" }
-                );
-                let lines_out =
-                    out.get_or_insert_with(|| lines.iter().map(|s| s.to_string()).collect());
-                lines_out[j] = replacement;
-                *count += 1;
-            }
-            j += 1;
+            self.key = None;
         }
-        i = j.max(i + 1);
+        let pats = patterns();
+        if let Some(caps) = pats.yaml_key_line.captures(body)
+            && pats.secret_word.is_match(&caps[2])
+            && !is_non_secret_key_name(&caps[2])
+        {
+            self.key = Some((caps[1].chars().count(), caps.get(3).is_some()));
+        }
+        None
     }
-    match out {
-        Some(v) => Cow::Owned(v.concat()),
-        None => input,
+}
+
+fn redact_yaml_blocks<'a>(input: Cow<'a, str>, count: &mut usize) -> Cow<'a, str> {
+    let diff_mode = input
+        .lines()
+        .any(|l| l.starts_with("@@ -") && l[4..].contains(" +") && l.contains(" @@"));
+    let mut block = YamlBlock::default();
+    let mut out: Option<String> = None;
+    let mut offset = 0;
+    for line in input.split_inclusive('\n') {
+        let full_body = line.trim_end_matches(['\r', '\n']);
+        let eol = &line[full_body.len()..];
+        let (diff_prefix, body) = split_diff_prefix(diff_mode, full_body);
+        if let Some((indent, is_item, payload)) = block.payload(body)
+            && payload != REDACTED_MARKER
+        {
+            let out = out.get_or_insert_with(|| input[..offset].to_string());
+            out.push_str(diff_prefix);
+            out.push_str(indent);
+            if is_item {
+                out.push_str("- ");
+            }
+            out.push_str(REDACTED_MARKER);
+            out.push_str(eol);
+            *count += 1;
+        } else if let Some(out) = &mut out {
+            out.push_str(line);
+        }
+        offset += line.len();
     }
+    out.map(Cow::Owned).unwrap_or(input)
 }
 
 fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
@@ -579,12 +600,12 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
         count += 1;
         marker_with_lines(&c[0], keep_lines)
     });
-    cur = replace_regex(&pats.url_credentials, cur, |caps| {
+    cur = replace_regex_lazy(&pats.url_credentials, cur, |caps| {
         if caps[2].contains(REDACTED_MARKER) {
-            caps[0].to_string()
+            None
         } else {
             count += 1;
-            format!("{}{}{}", &caps[1], REDACTED_MARKER, &caps[3])
+            Some(format!("{}{}{}", &caps[1], REDACTED_MARKER, &caps[3]))
         }
     });
     for rx in &pats.direct_tokens {
@@ -597,16 +618,16 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
         count += 1;
         format!("{}{}", &caps[1], REDACTED_MARKER)
     });
-    cur = replace_regex(&pats.auth_digest, cur, |caps| {
+    cur = replace_regex_lazy(&pats.auth_digest, cur, |caps| {
         if caps[2].contains(REDACTED_MARKER) {
-            caps[0].to_string()
+            None
         } else {
             count += 1;
-            format!("{}{}", &caps[1], REDACTED_MARKER)
+            Some(format!("{}{}", &caps[1], REDACTED_MARKER))
         }
     });
 
-    cur = replace_regex(&pats.xml_element, cur, |caps| {
+    cur = replace_regex_lazy(&pats.xml_element, cur, |caps| {
         let local = &caps[2];
         let value = caps[3].trim();
         let closing_ok = caps[4]
@@ -619,66 +640,73 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
             || value.contains(REDACTED_MARKER)
             || value.starts_with(['$', '%', '{'])
         {
-            return caps[0].to_string();
+            return None;
         }
         count += 1;
-        format!("{}{}{}", &caps[1], REDACTED_MARKER, &caps[4])
+        Some(format!("{}{}{}", &caps[1], REDACTED_MARKER, &caps[4]))
     });
-    cur = replace_regex(&pats.xml_attr, cur, |caps| {
+    cur = replace_regex_lazy(&pats.xml_attr, cur, |caps| {
         let value = caps[4].trim();
         if is_non_secret_key_name(&caps[2])
             || value.is_empty()
             || value.contains(REDACTED_MARKER)
             || value.starts_with(['$', '%', '{'])
         {
-            return caps[0].to_string();
+            return None;
         }
         count += 1;
-        format!(
+        Some(format!(
             "{}{}{}{}{}",
             &caps[1], &caps[2], &caps[3], REDACTED_MARKER, &caps[5]
-        )
+        ))
     });
 
-    cur = replace_regex(&pats.cli_flag, cur, |caps| {
+    cur = replace_regex_lazy(&pats.cli_flag, cur, |caps| {
         let val = &caps[2];
         let first = val.trim_start_matches(['"', '\'']);
         if first.starts_with(['-', '$', '<']) || val.contains(REDACTED_MARKER) {
-            return caps[0].to_string();
+            return None;
         }
         count += 1;
-        format!("{}{}", &caps[1], REDACTED_MARKER)
+        Some(format!("{}{}", &caps[1], REDACTED_MARKER))
     });
     for rx in [&pats.cli_mysql, &pats.cli_curl, &pats.cli_sshpass] {
-        cur = replace_regex(rx, cur, |caps| {
+        cur = replace_regex_lazy(rx, cur, |caps| {
             if caps[2].contains(REDACTED_MARKER) {
-                return caps[0].to_string();
+                return None;
             }
             count += 1;
-            format!("{}{}", &caps[1], REDACTED_MARKER)
+            Some(format!("{}{}", &caps[1], REDACTED_MARKER))
         });
     }
 
     let kv_result = {
         let text: &str = &cur;
         let mut kv_count = 0usize;
-        let replaced = pats.kv_secret.replace_all(text, |caps: &Captures| {
+        let mut out: Option<String> = None;
+        let mut last_end = 0usize;
+        for caps in pats.kv_secret.captures_iter(text) {
             let value = caps.get(6).unwrap_or_else(|| caps.get(5).unwrap());
             let rest_after = &text[value.end()..];
             let key = &caps[2];
             if kv_should_skip(pats, key, &caps[4], value.as_str(), rest_after) {
-                return caps[0].to_string();
+                continue;
             }
+            let m = caps.get(0).unwrap();
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last_end..m.start()]);
+            buf.push_str(&caps[1]);
+            buf.push_str(key);
+            buf.push_str(&caps[3]);
+            buf.push_str(&caps[4]);
+            buf.push_str(REDACTED_MARKER);
+            last_end = m.end();
             kv_count += 1;
-            format!(
-                "{}{}{}{}{}",
-                &caps[1], key, &caps[3], &caps[4], REDACTED_MARKER
-            )
-        });
-        match replaced {
-            Cow::Owned(s) => Some((s, kv_count)),
-            Cow::Borrowed(_) => None,
         }
+        out.map(|mut buf| {
+            buf.push_str(&text[last_end..]);
+            (buf, kv_count)
+        })
     };
     if let Some((s, n)) = kv_result {
         count += n;
@@ -687,6 +715,16 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
 
     cur = redact_yaml_blocks(cur, &mut count);
     (cur, count)
+}
+
+/// Borrow-preserving [`redact_secrets`] that avoids allocating a `String` when no secret matches.
+pub fn redact_secrets_cow(input: &str) -> (Cow<'_, str>, usize) {
+    redact_core(input, false)
+}
+
+/// Borrow-preserving [`redact_secrets_keep_lines`] that avoids allocating a `String` when no secret matches.
+pub fn redact_secrets_keep_lines_cow(input: &str) -> (Cow<'_, str>, usize) {
+    redact_core(input, true)
 }
 
 /// Redacts private keys, URL credentials, cloud AK/SK, API tokens, JWTs, and credential assignments.
@@ -705,12 +743,18 @@ pub fn redact_secrets_keep_lines(input: &str) -> (String, usize) {
 /// Redacts a sequence of independent text lines as one document (so multi-line secrets are
 /// caught), returning one output string per input line.
 pub fn redact_line_texts<S: AsRef<str>>(lines: &[S]) -> Vec<String> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
     let joined = lines
         .iter()
         .map(AsRef::as_ref)
         .collect::<Vec<_>>()
         .join("\n");
-    let (safe, _) = redact_secrets_keep_lines(&joined);
+    let (safe, count) = redact_secrets_keep_lines_cow(&joined);
+    if count == 0 {
+        return lines.iter().map(|l| l.as_ref().to_string()).collect();
+    }
     let safe_lines: Vec<&str> = safe.split('\n').collect();
     if safe_lines.len() == lines.len() {
         safe_lines.into_iter().map(str::to_string).collect()
@@ -722,15 +766,28 @@ pub fn redact_line_texts<S: AsRef<str>>(lines: &[S]) -> Vec<String> {
 /// Re-redacts a match line using up to `context` preceding file lines, so values that belong to
 /// a multi-line secret (YAML block scalars, list items) are caught. Returns the replacement text
 /// only when the context-aware pass changes the line.
-pub fn redact_line_in_context(lines: &[String], line_no: usize, context: usize) -> Option<String> {
+pub fn redact_line_in_context<S: AsRef<str>>(
+    lines: &[S],
+    line_no: usize,
+    context: usize,
+) -> Option<String> {
     if line_no == 0 || line_no > lines.len() {
         return None;
     }
     let start = line_no.saturating_sub(context + 1);
-    let window = lines[start..line_no].join("\n");
-    let (redacted, _) = redact_secrets_keep_lines(&window);
+    let mut window = String::new();
+    for (i, line) in lines[start..line_no].iter().enumerate() {
+        if i > 0 {
+            window.push('\n');
+        }
+        window.push_str(line.as_ref());
+    }
+    let (redacted, count) = redact_secrets_keep_lines_cow(&window);
+    if count == 0 {
+        return None;
+    }
     let last = redacted.rsplit('\n').next()?;
-    (last != lines[line_no - 1]).then(|| last.to_string())
+    (last != lines[line_no - 1].as_ref()).then(|| last.to_string())
 }
 
 /// Applies [`redact_secrets`] to every string leaf (never object keys), returning the redaction count.
@@ -1156,5 +1213,210 @@ mod tests {
             t_mixed.as_secs_f64() < t_ascii.as_secs_f64() * 4.0,
             "non-ascii variant too slow: ascii={t_ascii:?} mixed={t_mixed:?}"
         );
+    }
+
+    fn head_redact_yaml_blocks(input: &str, count: &mut usize) -> String {
+        let pats = patterns();
+        let lines: Vec<&str> = input.split_inclusive('\n').collect();
+        let mut out: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let diff_mode = lines
+            .iter()
+            .any(|l| l.starts_with("@@ -") && l[4..].contains(" +") && l.contains(" @@"));
+        fn split_prefix(diff_mode: bool, s: &str) -> (&str, &str) {
+            if diff_mode && s.starts_with(['+', '-', ' ']) {
+                s.split_at(1)
+            } else {
+                ("", s)
+            }
+        }
+        let mut i = 0usize;
+        while i < lines.len() {
+            let raw = lines[i];
+            let (_, content) = split_prefix(diff_mode, raw.trim_end_matches(['\r', '\n']));
+            let Some(caps) = pats.yaml_key_line.captures(content) else {
+                i += 1;
+                continue;
+            };
+            let key = &caps[2];
+            if !pats.secret_word.is_match(key) || is_non_secret_key_name(key) {
+                i += 1;
+                continue;
+            }
+            let key_indent = caps[1].chars().count();
+            let has_indicator = caps.get(3).is_some();
+            let mut j = i + 1;
+            while j < lines.len() {
+                let l = lines[j];
+                let full_body = l.trim_end_matches(['\r', '\n']);
+                let eol = &l[full_body.len()..];
+                let (diff_prefix, body) = split_prefix(diff_mode, full_body);
+                let trimmed = body.trim_start();
+                if trimmed.is_empty() {
+                    if has_indicator {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+                let indent_str = &body[..body.len() - trimmed.len()];
+                let indent = indent_str.chars().count();
+                let is_item = trimmed == "-" || trimmed.starts_with("- ");
+                let payload = if is_item {
+                    trimmed[1..].trim_start()
+                } else {
+                    trimmed
+                };
+                let in_block = if has_indicator {
+                    indent > key_indent
+                } else {
+                    indent > key_indent || (is_item && indent >= key_indent)
+                };
+                if !in_block {
+                    break;
+                }
+                if !has_indicator
+                    && (payload.contains(": ")
+                        || payload.ends_with(':')
+                        || payload.ends_with([',', ';', '(', '{']))
+                {
+                    break;
+                }
+                if payload != REDACTED_MARKER {
+                    out[j] = format!(
+                        "{diff_prefix}{indent_str}{}{REDACTED_MARKER}{eol}",
+                        if is_item { "- " } else { "" }
+                    );
+                    *count += 1;
+                }
+                j += 1;
+            }
+            i = j.max(i + 1);
+        }
+        out.concat()
+    }
+
+    fn assert_yaml_blocks_match_head(doc: &str) {
+        let (mut new_count, mut head_count) = (0, 0);
+        let new = redact_yaml_blocks(Cow::Borrowed(doc), &mut new_count);
+        let head = head_redact_yaml_blocks(doc, &mut head_count);
+        assert_eq!(new, head, "input: {doc:?}");
+        assert_eq!(new_count, head_count, "input: {doc:?}");
+    }
+
+    #[test]
+    fn yaml_block_redaction_matches_head_algorithm() {
+        let cases = [
+            "password: |\n  LEAK_a\n  LEAK_b\nport: 1\n",
+            "api_key: >-\n    LEAK_a\n\n    LEAK_b\n\nnext: 1\n",
+            "secret:\n  LEAK_a\n\n  not_in_block\n",
+            "db_passwords:\n- LEAK_a\n- \"LEAK_b\"\n-\n  - LEAK_c\nport: 1\n",
+            "password: |\n- not_an_item_under_indicator\n",
+            "outer:\n  token:\n    LEAK_a\n    nested: value\n    LEAK_not\n  secret: |+\n      LEAK_b\n   LEAK_c\n  LEAK_not\n",
+            "password:\napi_key: |\n  LEAK_a\n",
+            "password: |\n  api_key: |\n    LEAK_a\n",
+            "password:\n  api_key:\n    LEAK_a\n",
+            "password: |\n  LEAK_no_trailing_newline",
+            "password: |",
+            "password: |\n  <REDACTED_SECRET>\n  LEAK_a\n  - <REDACTED_SECRET>\n",
+            "tokens:\n  - <REDACTED_SECRET>\n  - LEAK_a\n",
+            "@@ -1,3 +1,4 @@\n svc:\n+  password: |\n+    LEAK_a\n-  api_key: >\n-    LEAK_b\n \n     LEAK_c\n   port: 1\n",
+            "+password: |\n+  LEAK_a\n@@ -1 +1 @@\n",
+            "password: |\n  LEAK_a\n@@ -1 +1 @@\n+  LEAK_b\n",
+            "password: | # comment\n\tLEAK_tab\n \tLEAK_mixed\n",
+            "- password: |\n    LEAK_a\n- name: x\n",
+            "\"client_secret\":\n  LEAK_a,\n  LEAK_b\n",
+            "secret:\n  call(\n  LEAK_a\n",
+            "\u{a0}password: |\n\u{a0}\u{a0}LEAK_a\n",
+            "",
+            "\n\n",
+        ];
+        for case in cases {
+            assert_yaml_blocks_match_head(case);
+            assert_yaml_blocks_match_head(&case.replace('\n', "\r\n"));
+            assert_yaml_blocks_match_head(case.trim_end_matches('\n'));
+        }
+
+        let alphabet = [
+            "password: |",
+            "  password: |",
+            "api_key: >-",
+            "    token:",
+            "secret:",
+            "  secrets:",
+            "- password:",
+            "  - token: |",
+            "name: x",
+            "port:",
+            "  LEAK_a",
+            "    LEAK_b",
+            "LEAK_c",
+            "  - LEAK_d",
+            "- LEAK_e",
+            "-",
+            "  -",
+            "",
+            "  ",
+            "  key: value",
+            "  call(",
+            "  trailing,",
+            "  <REDACTED_SECRET>",
+            "- <REDACTED_SECRET>",
+            "\tLEAK_f",
+            "      LEAK_g:",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut redacted = 0;
+        for _ in 0..4000 {
+            let diff = next(3) == 0;
+            let eol = if next(4) == 0 { "\r\n" } else { "\n" };
+            let mut doc = String::new();
+            let len = 1 + next(12);
+            for i in 0..len {
+                if diff {
+                    if next(8) == 0 {
+                        doc.push_str("@@ -1,2 +1,2 @@");
+                        doc.push_str(eol);
+                    }
+                    doc.push_str(["+", "-", " ", ""][next(4)]);
+                }
+                doc.push_str(alphabet[next(alphabet.len())]);
+                if i + 1 < len || next(3) != 0 {
+                    doc.push_str(eol);
+                }
+            }
+            assert_yaml_blocks_match_head(&doc);
+            redact_yaml_blocks(Cow::Borrowed(&doc), &mut redacted);
+        }
+        assert!(
+            redacted > 2000,
+            "generator produced too few redactions: {redacted}"
+        );
+    }
+
+    #[test]
+    fn clean_inputs_with_prefilter_words_borrow_without_allocating() {
+        for clean in [
+            "plain text without sensitive words\n",
+            "let token_count: usize = 42;\nlet password_field = \"enter password\";\n",
+            "<div>hello</div><secret_name>arn:aws:secrets:1</secret_name>\n",
+            "postgres://user:<REDACTED_SECRET>@localhost/db\n",
+            "curl -u user:<REDACTED_SECRET> https://example.com\n",
+        ] {
+            let (out, n) = redact_secrets_cow(clean);
+            assert_eq!(n, 0, "unexpected redaction in {clean:?}");
+            assert!(
+                matches!(out, Cow::Borrowed(_)),
+                "clean input should stay Cow::Borrowed: {clean:?}"
+            );
+            let (out_k, nk) = redact_secrets_keep_lines_cow(clean);
+            assert_eq!(nk, 0);
+            assert!(matches!(out_k, Cow::Borrowed(_)));
+        }
     }
 }

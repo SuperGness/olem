@@ -3,6 +3,8 @@ use olem_proto::{FIREWALL_SPILL_THRESHOLD_BYTES, FIREWALL_SUMMARY_TARGET_BYTES};
 use olem_store::StoreHandle;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 mod context;
@@ -10,7 +12,7 @@ mod redact;
 pub use context::ContextRedactor;
 pub use redact::{
     redact_json_strings, redact_line_in_context, redact_line_texts, redact_secrets,
-    redact_secrets_keep_lines,
+    redact_secrets_cow, redact_secrets_keep_lines, redact_secrets_keep_lines_cow,
 };
 
 pub const REDACTED_MARKER: &str = "<REDACTED_SECRET>";
@@ -20,9 +22,16 @@ pub const MAX_SINGLE_LINE_CHARS: usize = 360;
 /// preserving both the leading prefix and trailing context so minified JS/JSON blobs never
 /// consume disproportionate model context.
 pub fn clip_long_line(line: &str, max_chars: usize) -> String {
+    clip_line(line, max_chars).into_owned()
+}
+
+fn clip_line(line: &str, max_chars: usize) -> Cow<'_, str> {
+    if line.len() <= max_chars || max_chars < 64 {
+        return Cow::Borrowed(line);
+    }
     let char_count = line.chars().count();
-    if char_count <= max_chars || max_chars < 64 {
-        return line.to_string();
+    if char_count <= max_chars {
+        return Cow::Borrowed(line);
     }
     let head_chars = (max_chars * 55) / 100;
     let tail_chars = max_chars.saturating_sub(head_chars).saturating_sub(28);
@@ -32,14 +41,14 @@ pub fn clip_long_line(line: &str, max_chars: usize) -> String {
         .chars()
         .skip(char_count.saturating_sub(tail_chars))
         .collect();
-    format!("{head} ...[clipped {clipped} chars]... {tail}")
+    Cow::Owned(format!("{head} ...[clipped {clipped} chars]... {tail}"))
 }
 
 /// Applies `clip_long_line` across every line of a multi-line payload.
 pub fn clip_long_lines(input: &str, max_chars: usize) -> String {
     let mut changed = false;
     for l in input.lines() {
-        if l.chars().count() > max_chars {
+        if l.len() > max_chars && l.chars().count() > max_chars {
             changed = true;
             break;
         }
@@ -47,11 +56,14 @@ pub fn clip_long_lines(input: &str, max_chars: usize) -> String {
     if !changed {
         return input.to_string();
     }
-    input
-        .lines()
-        .map(|l| clip_long_line(l, max_chars))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::with_capacity(input.len());
+    for (idx, l) in input.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&clip_line(l, max_chars));
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,21 +110,24 @@ pub fn strip_ansi_codes(input: &str) -> String {
 /// Strips ANSI control sequences and folds repetitive build/passing-test chatter
 /// AFTER redacting secrets, recording raw vs folded byte counts.
 pub fn redact_and_fold_log(raw_input: &str) -> FoldedLog {
-    let (redacted, redaction_count) = redact_secrets(raw_input);
+    let (redacted, redaction_count) = redact_secrets_cow(raw_input);
     let raw_bytes = redacted.len();
 
-    let pats = patterns();
-    let cleaned = pats.ansi.replace_all(&redacted, "");
+    let cleaned = if redacted.as_bytes().contains(&0x1b) {
+        patterns().ansi.replace_all(&redacted, "")
+    } else {
+        Cow::Borrowed(redacted.as_ref())
+    };
 
-    let mut out_lines: Vec<String> = Vec::new();
+    let mut out_lines = LogLines::default();
     let mut folded_noise_lines = 0usize;
     let mut folded_pass_lines = 0usize;
     let mut pending_noise = 0usize;
     let mut pending_pass = 0usize;
-    let mut last_line: Option<String> = None;
+    let mut last_line: Option<Cow<'_, str>> = None;
     let mut duplicate_count = 0usize;
 
-    let flush_pending = |out: &mut Vec<String>,
+    let flush_pending = |out: &mut LogLines,
                          pending_noise: &mut usize,
                          pending_pass: &mut usize,
                          folded_noise_lines: &mut usize,
@@ -172,7 +187,7 @@ pub fn redact_and_fold_log(raw_input: &str) -> FoldedLog {
             &mut folded_pass_lines,
         );
 
-        let clipped_line = clip_long_line(line, MAX_SINGLE_LINE_CHARS);
+        let clipped_line = clip_line(line, MAX_SINGLE_LINE_CHARS);
 
         // Collapse consecutive identical stack frames or repetitive noise lines
         if let Some(prev) = &last_line {
@@ -184,8 +199,8 @@ pub fn redact_and_fold_log(raw_input: &str) -> FoldedLog {
                 duplicate_count = 0;
             }
         }
-        last_line = Some(clipped_line.clone());
-        out_lines.push(clipped_line);
+        out_lines.push(&clipped_line);
+        last_line = Some(clipped_line);
     }
 
     flush_pending(
@@ -199,7 +214,7 @@ pub fn redact_and_fold_log(raw_input: &str) -> FoldedLog {
         out_lines.push(format!("  [repeated {duplicate_count} more times]"));
     }
 
-    let text = out_lines.join("\n");
+    let text = out_lines.text;
     let folded_bytes = text.len();
 
     FoldedLog {
@@ -212,14 +227,61 @@ pub fn redact_and_fold_log(raw_input: &str) -> FoldedLog {
     }
 }
 
+#[derive(Default)]
+struct LogLines {
+    text: String,
+    started: bool,
+}
+
+impl LogLines {
+    fn push(&mut self, line: impl AsRef<str>) {
+        if self.started {
+            self.text.push('\n');
+        }
+        self.started = true;
+        self.text.push_str(line.as_ref());
+    }
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if h.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let limit = h.len() - needle_lower.len();
+    for i in 0..=limit {
+        if h[i].to_ascii_lowercase() == first
+            && h[i + 1..i + needle_lower.len()]
+                .iter()
+                .zip(&needle_lower[1..])
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn starts_with_ascii_ignore_case(haystack: &str, prefix_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    h.len() >= prefix_lower.len()
+        && h[..prefix_lower.len()]
+            .iter()
+            .zip(prefix_lower)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+}
+
 fn contains_diagnostic_signal(trimmed: &str) -> bool {
-    let lower = trimmed.to_ascii_lowercase();
-    lower.contains("fail")
-        || lower.contains("error")
-        || lower.contains("warn")
-        || lower.contains("panic")
-        || lower.contains("assert")
-        || lower.contains("traceback")
+    contains_ascii_ignore_case(trimmed, b"fail")
+        || contains_ascii_ignore_case(trimmed, b"error")
+        || contains_ascii_ignore_case(trimmed, b"warn")
+        || contains_ascii_ignore_case(trimmed, b"panic")
+        || contains_ascii_ignore_case(trimmed, b"assert")
+        || contains_ascii_ignore_case(trimmed, b"traceback")
 }
 
 fn is_build_noise_line(trimmed: &str) -> bool {
@@ -255,16 +317,15 @@ fn is_passing_test_line(trimmed: &str) -> bool {
 }
 
 fn is_error_marker_line(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
     line.contains("error[")
-        || lower.starts_with("error:")
+        || starts_with_ascii_ignore_case(line, b"error:")
         || line.contains(" ... FAILED")
-        || lower.contains("panicked at")
-        || lower.contains("assertion `")
-        || lower.contains("assertionerror")
-        || lower.starts_with("failures:")
-        || lower.starts_with("fail ")
-        || lower.contains("traceback (most recent call last)")
+        || contains_ascii_ignore_case(line, b"panicked at")
+        || contains_ascii_ignore_case(line, b"assertion `")
+        || contains_ascii_ignore_case(line, b"assertionerror")
+        || starts_with_ascii_ignore_case(line, b"failures:")
+        || starts_with_ascii_ignore_case(line, b"fail ")
+        || contains_ascii_ignore_case(line, b"traceback (most recent call last)")
 }
 
 /// Full firewall pipeline:
@@ -311,10 +372,9 @@ pub async fn process_output(
         });
     };
 
-    // Store ALREADY-REDACTED text into SQLite FTS5
-    let meta = store.spill_put(source, &folded.text).await?;
-
+    // Store ALREADY-REDACTED text into SQLite FTS5 without double-chunking.
     if compact_fits {
+        let meta = store.spill_put(source, &folded.text).await?;
         return Ok(ProcessedOutput {
             folded_bytes: compact.len(),
             text: compact,
@@ -325,11 +385,22 @@ pub async fn process_output(
         });
     }
 
+    // Chunk once and share across SQLite spill persistence and in-memory BM25 ranking.
+    let chunks: std::sync::Arc<[String]> = olem_store::chunk_spill_text(&folded.text).into();
+    let content_hash = olem_store::blake3_hex(folded.text.as_bytes());
+    let meta = store
+        .spill_put_prechunked(
+            source,
+            content_hash,
+            folded.text.len(),
+            std::sync::Arc::clone(&chunks),
+        )
+        .await?;
+
     // Retrieve top RRF chunks for the hint (or default error query)
     let rrf_query = query_hint
         .filter(|q| !q.trim().is_empty())
         .unwrap_or("error FAILED panicked assertion");
-    let chunks = olem_store::chunk_spill_text(&folded.text);
     let chunk_refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
     let top: Vec<olem_proto::SpillChunkView> =
         olem_store::score_spill_chunks(&chunk_refs, rrf_query)
@@ -382,7 +453,10 @@ fn template_patterns() -> &'static TemplatePatterns {
     })
 }
 
-fn similarity_key(line: &str) -> String {
+fn similarity_key(line: &str) -> Cow<'_, str> {
+    if !line.bytes().any(|b| b.is_ascii_digit()) {
+        return Cow::Borrowed(line);
+    }
     let pats = template_patterns();
     let step1 = pats.hex_prefixed.replace_all(line, "0x#");
     let step2 = pats
@@ -395,50 +469,61 @@ fn similarity_key(line: &str) -> String {
                 tok.to_string()
             }
         });
-    pats.digits.replace_all(&step2, "#").into_owned()
+    match pats.digits.replace_all(&step2, "#") {
+        Cow::Owned(s) => Cow::Owned(s),
+        Cow::Borrowed(_) => match step2 {
+            Cow::Owned(s) => Cow::Owned(s),
+            Cow::Borrowed(_) => step1,
+        },
+    }
 }
 
 /// Folds runs of >= 5 consecutive near-identical lines (equal after numeric/hex templating)
 /// into `first line`, `[folded N similar lines]`, `last line`. Error-marker lines never fold.
 /// Returns the folded text and the number of lines removed.
 pub fn fold_similar_runs(text: &str) -> (String, usize) {
-    let lines: Vec<&str> = text.lines().collect();
-    let keys: Vec<Option<String>> = lines
-        .iter()
-        .map(|l| {
-            if l.trim().is_empty() || is_error_marker_line(l) {
-                return None;
-            }
-            let key = similarity_key(l);
-            (key.len() >= MIN_SIMILAR_KEY_LEN).then_some(key)
+    let mut lines = text
+        .lines()
+        .map(|line| {
+            let key = if line.trim().is_empty() || is_error_marker_line(line) {
+                None
+            } else {
+                let key = similarity_key(line);
+                (key.len() >= MIN_SIMILAR_KEY_LEN).then_some(key)
+            };
+            (line, key)
         })
-        .collect();
-
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    let mut folded_total = 0usize;
-    let mut i = 0usize;
-    while i < lines.len() {
-        let Some(key) = &keys[i] else {
-            out.push(lines[i].to_string());
-            i += 1;
-            continue;
-        };
-        let mut j = i + 1;
-        while j < lines.len() && keys[j].as_ref() == Some(key) {
-            j += 1;
+        .peekable();
+    let mut out = LogLines::default();
+    let mut folded_total = 0;
+    while let Some((first, key)) = lines.next() {
+        let mut short_run = [first; MIN_SIMILAR_RUN_LINES - 1];
+        let mut last = first;
+        let mut run = 1;
+        if let Some(key) = key {
+            while lines
+                .peek()
+                .is_some_and(|(_, next)| next.as_ref() == Some(&key))
+            {
+                last = lines.next().unwrap().0;
+                if run < short_run.len() {
+                    short_run[run] = last;
+                }
+                run += 1;
+            }
         }
-        let run = j - i;
         if run >= MIN_SIMILAR_RUN_LINES {
-            out.push(lines[i].to_string());
+            out.push(first);
             out.push(format!("[folded {} similar lines]", run - 2));
-            out.push(lines[j - 1].to_string());
+            out.push(last);
             folded_total += run - 2;
         } else {
-            out.extend(lines[i..j].iter().map(|l| l.to_string()));
+            for line in &short_run[..run] {
+                out.push(line);
+            }
         }
-        i = j;
     }
-    (out.join("\n"), folded_total)
+    (out.text, folded_total)
 }
 
 /// Failure anchor priority: 1 = panic/assertion/traceback/compiler error, 2 = error/FAILED line,
@@ -480,8 +565,7 @@ impl FocusWindow {
     }
 }
 
-fn render_focus_windows(lines: &[&str], windows: &[FocusWindow]) -> String {
-    let n = lines.len();
+fn focus_ranges(n: usize, windows: &[FocusWindow]) -> Vec<(usize, usize)> {
     let mut ranges: Vec<(usize, usize)> = windows.iter().map(|w| w.range(n)).collect();
     ranges.push((0, 3.min(n)));
     ranges.push((n.saturating_sub(5), n));
@@ -493,20 +577,20 @@ fn render_focus_windows(lines: &[&str], windows: &[FocusWindow]) -> String {
             _ => merged.push((s, e)),
         }
     }
-    let mut out: Vec<String> = Vec::new();
-    let mut cursor = 0usize;
-    for (s, e) in merged {
+    merged
+}
+
+fn focus_size(prefix_bytes: &[usize], ranges: &[(usize, usize)]) -> usize {
+    let mut size = 0;
+    let mut cursor = 0;
+    for &(s, e) in ranges {
         if s > cursor {
-            out.push(format!("… [{} lines elided]", s - cursor));
+            size += format!("… [{} lines elided]", s - cursor).len() + 1;
         }
-        out.extend(
-            lines[s..e]
-                .iter()
-                .map(|l| clip_long_line(l, MAX_SINGLE_LINE_CHARS)),
-        );
+        size += prefix_bytes[e] - prefix_bytes[s];
         cursor = e;
     }
-    out.join("\n")
+    size.saturating_sub(1)
 }
 
 /// Keeps the head, windows around the most significant failure anchors (panic/assertion first)
@@ -544,22 +628,43 @@ pub fn focus_failure_windows(text: &str, max_bytes: usize) -> String {
         });
     }
 
-    let mut rendered = render_focus_windows(&lines, &windows);
-    while rendered.len() > max_bytes && windows.len() > 1 {
+    let clipped: Vec<_> = lines
+        .iter()
+        .map(|line| clip_line(line, MAX_SINGLE_LINE_CHARS))
+        .collect();
+    let mut prefix_bytes = Vec::with_capacity(clipped.len() + 1);
+    prefix_bytes.push(0);
+    for line in &clipped {
+        prefix_bytes.push(prefix_bytes.last().copied().unwrap() + line.len() + 1);
+    }
+    let mut ranges = focus_ranges(n, &windows);
+    while focus_size(&prefix_bytes, &ranges) > max_bytes && windows.len() > 1 {
         let drop = (1..windows.len())
             .max_by_key(|&i| (windows[i].prio, i))
             .unwrap_or(windows.len() - 1);
         windows.remove(drop);
-        rendered = render_focus_windows(&lines, &windows);
+        ranges = focus_ranges(n, &windows);
     }
-    while rendered.len() > max_bytes && windows.first().is_some_and(|w| w.after > 0) {
+    while focus_size(&prefix_bytes, &ranges) > max_bytes
+        && windows.first().is_some_and(|w| w.after > 0)
+    {
         windows[0].after -= 1;
-        rendered = render_focus_windows(&lines, &windows);
+        ranges = focus_ranges(n, &windows);
     }
-    if rendered.len() > max_bytes {
-        rendered = truncate_utf8(&rendered, max_bytes).to_string();
+    let mut out = LogLines::default();
+    let mut cursor = 0;
+    for (s, e) in ranges {
+        if s > cursor {
+            out.push(format!("… [{} lines elided]", s - cursor));
+        }
+        for line in &clipped[s..e] {
+            out.push(line);
+        }
+        cursor = e;
     }
-    rendered
+    let end = truncate_utf8(&out.text, max_bytes).len();
+    out.text.truncate(end);
+    out.text
 }
 
 fn extract_file_groups(folded_text: &str) -> Vec<(String, Vec<&str>)> {
@@ -673,11 +778,12 @@ fn build_bounded_summary(
         let end = (err_idx + 18).min(lines.len());
         let mut snippet = String::from("--- First Error Context ---\n");
         for (offset, l) in lines[start..end].iter().enumerate() {
-            snippet.push_str(&format!(
-                "L{}: {}\n",
+            let _ = writeln!(
+                snippet,
+                "L{}: {}",
                 start + offset + 1,
-                clip_long_line(l, MAX_SINGLE_LINE_CHARS)
-            ));
+                clip_line(l, MAX_SINGLE_LINE_CHARS)
+            );
         }
         top_sections.push(snippet.trim_end().to_string());
     } else if !file_groups.is_empty() {
@@ -780,17 +886,24 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 /// U-shaped attention ordering: places highest-priority items at the top,
 /// medium-priority context in the middle, and action/test checklist items at the bottom.
 pub fn order_u_shaped(top: Vec<String>, middle: Vec<String>, bottom: Vec<String>) -> String {
-    let mut parts = Vec::new();
-    if !top.is_empty() {
-        parts.push(top.join("\n"));
+    let mut out = String::new();
+    let mut started = false;
+    for group in [&top, &middle, &bottom] {
+        if group.is_empty() {
+            continue;
+        }
+        if started {
+            out.push_str("\n\n");
+        }
+        started = true;
+        for (i, section) in group.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(section);
+        }
     }
-    if !middle.is_empty() {
-        parts.push(middle.join("\n"));
-    }
-    if !bottom.is_empty() {
-        parts.push(bottom.join("\n"));
-    }
-    parts.join("\n\n")
+    out
 }
 
 #[cfg(test)]
@@ -1126,5 +1239,189 @@ mod tests {
             assert!(out.contains(needle), "missing {needle}:\n{out}");
         }
         assert_eq!(focus_failure_windows("short", 100), "short");
+    }
+
+    fn head_fold_similar_runs(text: &str) -> (String, usize) {
+        let lines: Vec<&str> = text.lines().collect();
+        let keys: Vec<Option<String>> = lines
+            .iter()
+            .map(|l| {
+                if l.trim().is_empty() || is_error_marker_line(l) {
+                    return None;
+                }
+                let key = similarity_key(l).into_owned();
+                (key.len() >= MIN_SIMILAR_KEY_LEN).then_some(key)
+            })
+            .collect();
+        let mut out: Vec<String> = Vec::with_capacity(lines.len());
+        let mut folded_total = 0usize;
+        let mut i = 0usize;
+        while i < lines.len() {
+            let Some(key) = &keys[i] else {
+                out.push(lines[i].to_string());
+                i += 1;
+                continue;
+            };
+            let mut j = i + 1;
+            while j < lines.len() && keys[j].as_ref() == Some(key) {
+                j += 1;
+            }
+            let run = j - i;
+            if run >= MIN_SIMILAR_RUN_LINES {
+                out.push(lines[i].to_string());
+                out.push(format!("[folded {} similar lines]", run - 2));
+                out.push(lines[j - 1].to_string());
+                folded_total += run - 2;
+            } else {
+                out.extend(lines[i..j].iter().map(|l| l.to_string()));
+            }
+            i = j;
+        }
+        (out.join("\n"), folded_total)
+    }
+
+    fn head_render_focus_windows(lines: &[&str], windows: &[FocusWindow]) -> String {
+        let mut out: Vec<String> = Vec::new();
+        let mut cursor = 0usize;
+        for (s, e) in focus_ranges(lines.len(), windows) {
+            if s > cursor {
+                out.push(format!("… [{} lines elided]", s - cursor));
+            }
+            out.extend(
+                lines[s..e]
+                    .iter()
+                    .map(|l| clip_long_line(l, MAX_SINGLE_LINE_CHARS)),
+            );
+            cursor = e;
+        }
+        out.join("\n")
+    }
+
+    fn head_focus_failure_windows(text: &str, max_bytes: usize) -> String {
+        if text.len() <= max_bytes {
+            return text.to_string();
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let n = lines.len();
+        let mut candidates: Vec<(u8, usize)> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| failure_anchor_priority(l).map(|p| (p, i)))
+            .collect();
+        candidates.sort_unstable();
+        let mut windows: Vec<FocusWindow> = Vec::new();
+        for (prio, idx) in candidates {
+            if windows.len() >= 3 {
+                break;
+            }
+            if windows.iter().any(|w| {
+                let (s, e) = w.range(n);
+                idx >= s && idx < e
+            }) {
+                continue;
+            }
+            let primary = windows.is_empty();
+            windows.push(FocusWindow {
+                anchor: idx,
+                prio,
+                before: if primary { 3 } else { 2 },
+                after: if primary { 14 } else { 8 },
+            });
+        }
+        let mut rendered = head_render_focus_windows(&lines, &windows);
+        while rendered.len() > max_bytes && windows.len() > 1 {
+            let drop = (1..windows.len())
+                .max_by_key(|&i| (windows[i].prio, i))
+                .unwrap_or(windows.len() - 1);
+            windows.remove(drop);
+            rendered = head_render_focus_windows(&lines, &windows);
+        }
+        while rendered.len() > max_bytes && windows.first().is_some_and(|w| w.after > 0) {
+            windows[0].after -= 1;
+            rendered = head_render_focus_windows(&lines, &windows);
+        }
+        if rendered.len() > max_bytes {
+            rendered = truncate_utf8(&rendered, max_bytes).to_string();
+        }
+        rendered
+    }
+
+    fn differential_log(seed: u64, lines: usize) -> String {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut log = String::new();
+        for i in 0..lines {
+            match next(24) {
+                0 => log.push_str("thread 'main' panicked at src/lib.rs:9:5:"),
+                1 => log.push_str("error[E0308]: mismatched types"),
+                2 => log.push_str("test alpha::beta ... FAILED"),
+                3 => {}
+                4 => log.push_str("   "),
+                5 => log.push_str(&"ü€x".repeat(40 + next(200) as usize)),
+                6 => log.push_str(&format!("short {i}")),
+                7 => log.push_str("assertion `left == right` failed"),
+                _ => log.push_str(&format!(
+                    "Compiling crate-{} v0.{}.0 (/work/space/crates/number-{i})",
+                    next(3),
+                    next(9)
+                )),
+            }
+            log.push_str(if next(9) == 0 { "\r\n" } else { "\n" });
+        }
+        if seed.is_multiple_of(3) {
+            log.push_str("unterminated ü tail");
+        }
+        log
+    }
+
+    #[test]
+    fn folding_and_focus_output_match_head_algorithms() {
+        for seed in 1..=60u64 {
+            let log = differential_log(seed, (seed as usize * 7) % 260);
+            assert_eq!(
+                fold_similar_runs(&log),
+                head_fold_similar_runs(&log),
+                "seed {seed}"
+            );
+            for max_bytes in [0, 1, 17, 200, 1_000, 3_001, 9_000, log.len(), log.len() + 1] {
+                assert_eq!(
+                    focus_failure_windows(&log, max_bytes),
+                    head_focus_failure_windows(&log, max_bytes),
+                    "seed {seed} max {max_bytes}"
+                );
+            }
+        }
+        for run in 0..8 {
+            let log = "Downloading package-name number 7 of many\n".repeat(run);
+            assert_eq!(
+                fold_similar_runs(&log),
+                head_fold_similar_runs(&log),
+                "run {run}"
+            );
+        }
+        for (top, middle, bottom) in [
+            (vec!["a", "b"], vec![], vec!["c"]),
+            (vec![], vec![""], vec!["x", "", "y"]),
+            (vec![], vec![], vec![]),
+            (vec!["only"], vec!["m1", "m2"], vec![]),
+        ] {
+            let groups: Vec<Vec<String>> = [top, middle, bottom]
+                .into_iter()
+                .map(|g| g.into_iter().map(String::from).collect())
+                .collect();
+            let head = groups
+                .iter()
+                .filter(|g| !g.is_empty())
+                .map(|g| g.join("\n"))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let [top, middle, bottom]: [Vec<String>; 3] = groups.try_into().unwrap();
+            assert_eq!(order_u_shaped(top, middle, bottom), head);
+        }
     }
 }
