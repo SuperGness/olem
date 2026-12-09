@@ -4894,3 +4894,63 @@ async fn verify_start_allocation_timeout_clears_preseeded_in_progress_and_retain
     DaemonClient::shutdown_if_running(&sock).await;
     let _ = server_handle.await;
 }
+
+#[tokio::test]
+async fn line_edit_uses_rev_from_slice_header_and_rejects_stale_rev() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let body: String = (1..=12).map(|i| format!("// line {i}\n")).collect();
+    fs::write(root.join("notes.rs"), &body).unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+
+    let read = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                read_files: vec!["notes.rs:3-8".into()],
+                ..Default::default()
+            },
+            Some("rev-sess"),
+        )
+        .await
+        .unwrap();
+    let rendered = olem_host::mcp::render_explore_mcp_text(&read);
+    let rev = rendered
+        .split("rev=")
+        .nth(1)
+        .and_then(|r| r.split(')').next())
+        .expect("rev in header")
+        .to_string();
+    assert_eq!(rev.len(), 6, "{rendered}");
+
+    let edit = |replacement: &str, rev: &str| ApplyRequest {
+        worktree_root: Some(root.to_path_buf()),
+        op_id: None,
+        edits: vec![FileEdit::ReplaceLines {
+            path: "notes.rs".into(),
+            start_line: 4,
+            end_line: 5,
+            replacement: replacement.into(),
+            rev: Some(rev.into()),
+        }],
+        verify: None,
+        best_effort: false,
+    };
+    let applied = engine.apply(edit("// replaced\n", &rev)).await.unwrap();
+    assert_eq!(applied.edit_status, EditStatus::Committed);
+    let after = fs::read_to_string(root.join("notes.rs")).unwrap();
+    assert!(
+        after.contains("// line 3\n// replaced\n// line 6\n"),
+        "{after}"
+    );
+
+    let stale = engine.apply(edit("// second\n", &rev)).await.unwrap();
+    assert_ne!(stale.edit_status, EditStatus::Committed);
+    assert!(
+        stale.error.as_deref().unwrap_or("").contains("stale rev"),
+        "{:?}",
+        stale.error
+    );
+    assert_eq!(fs::read_to_string(root.join("notes.rs")).unwrap(), after);
+    engine.shutdown().await;
+}

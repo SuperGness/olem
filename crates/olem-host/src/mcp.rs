@@ -382,6 +382,9 @@ fn normalize_mcp_aliases(tool_name: &str, args: &mut JsonObject) -> Vec<String> 
                     for a in ["hunks", "edits", "changes"] {
                         try_rename_obj_or_arr(eobj, a, "blocks", &prefix, &mut notes);
                     }
+                    for a in ["revision", "hash"] {
+                        try_rename_single_str(eobj, a, "rev", false, &prefix, &mut notes);
+                    }
                     if eobj.contains_key("content") {
                         let has_match_key = eobj.contains_key("target")
                             || eobj.contains_key("symbol")
@@ -611,6 +614,7 @@ fn validate_mcp_tool_fields(tool_name: &str, args: &JsonObject) -> Result<()> {
                         "create",
                         "overwrite",
                         "draft",
+                        "rev",
                     ],
                     &format!("edits[{idx}]"),
                     "edit",
@@ -700,9 +704,9 @@ pub fn tool_definitions_with_sidecar(mode: OlemMode, sidecar_active: bool) -> Ve
     }
 
     let edit_desc = if sidecar_active {
-        "{path,target,replacement}|{path,symbol,replacement}|{path,create|draft}"
+        "{path,target|start_line+end_line+rev,replacement}|{path,symbol,replacement}|{path,create|draft}"
     } else {
-        "{path,target,replacement}|{path,symbol,replacement}|{path,create}"
+        "{path,target|start_line+end_line+rev,replacement}|{path,symbol,replacement}|{path,create}"
     };
 
     let mut tools = vec![

@@ -97,6 +97,8 @@ Olem 是一个用 Rust 2024 编写的本地代码智能引擎，编译为**单�
 3. **事务落盘**：写入 `Prepared` 日志 → 临时文件 `fsync` → 复核磁盘版本 → 原子 `rename`。
 4. **崩溃恢复**：重启时按哈希核对，只回滚本事务写入的内容，不覆盖用户的并发修改。
 
+支持按行范围编辑 `{path,start_line,end_line,rev,replacement}`，无需重复旧文本；`rev` 取自切片表头，文件已变化时拒绝并提示重新读取。
+
 支持 `verify="affected" | "full"` 一步完成编辑与验证；可选接入本地推理侧车执行 `draft` 快速合并。
 
 ### `olem_verify` · 隔离验证

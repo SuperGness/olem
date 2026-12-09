@@ -357,6 +357,14 @@ pub enum FileEdit {
         path: String,
         blocks: Vec<TextBlock>,
     },
+    ReplaceLines {
+        path: String,
+        start_line: usize,
+        end_line: usize,
+        replacement: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev: Option<String>,
+    },
     CreateFile {
         path: String,
         create: String,
@@ -399,6 +407,8 @@ impl<'de> Deserialize<'de> for FileEdit {
             #[serde(default)]
             overwrite: bool,
             draft: Option<String>,
+            #[serde(default, alias = "revision", alias = "hash")]
+            rev: Option<String>,
         }
 
         let raw = RawFileEdit::deserialize(deserializer)?;
@@ -455,6 +465,18 @@ impl<'de> Deserialize<'de> for FileEdit {
                     Err(serde::de::Error::missing_field("blocks"))
                 }
             }
+            Some("replace_lines") => Ok(FileEdit::ReplaceLines {
+                path: raw.path,
+                start_line: raw
+                    .start_line
+                    .ok_or_else(|| serde::de::Error::missing_field("start_line"))?,
+                end_line: raw
+                    .end_line
+                    .ok_or_else(|| serde::de::Error::missing_field("end_line"))?,
+                replacement: replacement
+                    .ok_or_else(|| serde::de::Error::missing_field("replacement"))?,
+                rev: raw.rev,
+            }),
             Some("create_file" | "create") => Ok(FileEdit::CreateFile {
                 path: raw.path,
                 create: raw
@@ -471,7 +493,7 @@ impl<'de> Deserialize<'de> for FileEdit {
                     .ok_or_else(|| serde::de::Error::missing_field("draft"))?,
             }),
             Some(other) => Err(serde::de::Error::custom(format!(
-                "unknown FileEdit mode '{other}'; expected replace_symbol_body | insert_before_symbol | insert_after_symbol | replace_blocks | create_file | fast_apply_draft"
+                "unknown FileEdit mode '{other}'; expected replace_symbol_body | insert_before_symbol | insert_after_symbol | replace_blocks | replace_lines | create_file | fast_apply_draft"
             ))),
             None => {
                 // Ergonomic inference when LLM omits `mode` (supports flat `{path, target/old_string, replacement/new_string}`)
@@ -490,6 +512,17 @@ impl<'de> Deserialize<'de> for FileEdit {
                             end_line: raw.end_line,
                             replace_all: raw.replace_all,
                         }],
+                    })
+                } else if raw.symbol.is_none()
+                    && let (Some(start_line), Some(end_line), Some(rep)) =
+                        (raw.start_line, raw.end_line, replacement.clone())
+                {
+                    Ok(FileEdit::ReplaceLines {
+                        path: raw.path,
+                        start_line,
+                        end_line,
+                        replacement: rep,
+                        rev: raw.rev,
                     })
                 } else if let (Some(symbol), Some(insert)) = (raw.symbol.clone(), raw.insert_before)
                 {
@@ -524,7 +557,7 @@ impl<'de> Deserialize<'de> for FileEdit {
                     })
                 } else {
                     Err(serde::de::Error::custom(
-                        "FileEdit must specify (`target` + `replacement`), `blocks`, (`symbol` + `replacement`/`insert_before`/`insert_after`), `create`, or `draft`",
+                        "FileEdit must specify (`target` + `replacement`), `blocks`, (`symbol` + `replacement`/`insert_before`/`insert_after`), `create`, `draft`, or (`start_line` + `end_line` + `rev` + `replacement`)",
                     ))
                 }
             }
@@ -1307,4 +1340,31 @@ pub enum DaemonResponse {
     Error {
         message: String,
     },
+}
+
+#[cfg(test)]
+mod file_edit_inference_tests {
+    use super::*;
+
+    #[test]
+    fn flat_line_edit_infers_replace_lines_and_target_keeps_block_semantics() {
+        let e: FileEdit = serde_json::from_str(
+            r#"{"path":"a.rs","start_line":3,"end_line":9,"rev":"abc123","replacement":"x\n"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            e,
+            FileEdit::ReplaceLines { start_line: 3, end_line: 9, ref rev, .. } if rev.as_deref() == Some("abc123")
+        ));
+        let explicit: FileEdit = serde_json::from_str(
+            r#"{"mode":"replace_lines","path":"a.rs","start_line":1,"end_line":1,"replacement":""}"#,
+        )
+        .unwrap();
+        assert!(matches!(explicit, FileEdit::ReplaceLines { rev: None, .. }));
+        let hinted: FileEdit = serde_json::from_str(
+            r#"{"path":"a.rs","target":"old","replacement":"new","start_line":3,"end_line":9}"#,
+        )
+        .unwrap();
+        assert!(matches!(hinted, FileEdit::ReplaceBlocks { .. }));
+    }
 }

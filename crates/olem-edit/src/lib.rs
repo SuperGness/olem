@@ -259,6 +259,7 @@ pub fn apply_edits_with_tx_receipt_and_hooks(
             | FileEdit::InsertBeforeSymbol { path, .. }
             | FileEdit::InsertAfterSymbol { path, .. }
             | FileEdit::ReplaceBlocks { path, .. }
+            | FileEdit::ReplaceLines { path, .. }
             | FileEdit::CreateFile { path, .. }
             | FileEdit::FastApplyDraft { path, .. } => path.clone(),
         };
@@ -388,6 +389,19 @@ pub fn apply_edits_with_tx_receipt_and_hooks(
                 FileEdit::ReplaceBlocks { blocks, .. } => {
                     apply_block_replacements(&mut staged_file, blocks)
                 }
+                FileEdit::ReplaceLines {
+                    start_line,
+                    end_line,
+                    replacement,
+                    rev,
+                    ..
+                } => apply_line_replacement(
+                    &mut staged_file,
+                    *start_line,
+                    *end_line,
+                    replacement,
+                    rev.as_deref(),
+                ),
                 FileEdit::CreateFile {
                     create, overwrite, ..
                 } => {
@@ -1552,6 +1566,85 @@ fn apply_block_replacements(file: &mut StagedFile, blocks: &[TextBlock]) -> Resu
     Ok(())
 }
 
+fn short_rev(hash: &str) -> String {
+    hash.chars().take(6).collect()
+}
+
+fn map_old_end_to_new(edits: &[ByteEdit], old_end: usize) -> Option<usize> {
+    let mut cur = old_end;
+    for e in edits {
+        if cur <= e.pos {
+            continue;
+        } else if cur >= e.pos + e.deleted_len {
+            cur = cur - e.deleted_len + e.inserted_len;
+        } else {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
+/// Replaces whole lines `start_line..=end_line` (1-based, ORIGINAL file numbering) guarded by the
+/// short content revision shown in the `Slice` header.
+fn apply_line_replacement(
+    file: &mut StagedFile,
+    start_line: usize,
+    end_line: usize,
+    replacement: &str,
+    rev: Option<&str>,
+) -> Result<()> {
+    let path = file.rel_path.clone();
+    let Some(rev) = rev.map(str::trim).filter(|r| !r.is_empty()) else {
+        anyhow::bail!(
+            "line-range edit needs \"rev\" from the \"=== Slice … rev=xxxxxx ===\" header of the read that showed these lines; re-read \"{path}:{start_line}-{end_line}\" or use {{path,target,replacement}}"
+        );
+    };
+    let current = short_rev(&file.original_hash);
+    if !rev.eq_ignore_ascii_case(&current) {
+        anyhow::bail!(
+            "stale rev {rev} (file is now {current}): \"{path}\" changed since it was read; re-read \"{path}:{start_line}-{end_line}\""
+        );
+    }
+    let original = file.decoded.text.as_str();
+    let line_count = original.lines().count();
+    if start_line < 1 || start_line > end_line || end_line > line_count {
+        anyhow::bail!(
+            "line range L{start_line}-L{end_line} is out of range for '{path}' ({line_count} lines)"
+        );
+    }
+    let (old_start, old_end) =
+        line_bounds_to_byte_range(original, Some(start_line), Some(end_line));
+    let ended_with_newline = original[old_start..old_end].ends_with('\n');
+    let (Some(new_start), Some(new_end)) = (
+        map_old_offset_to_new(&file.edits_log, old_start),
+        map_old_end_to_new(&file.edits_log, old_end),
+    ) else {
+        anyhow::bail!(
+            "line range L{start_line}-L{end_line} overlaps an earlier edit in this request"
+        );
+    };
+    if new_start > new_end || new_end > file.current_text.len() {
+        anyhow::bail!(
+            "line range L{start_line}-L{end_line} overlaps an earlier edit in this request"
+        );
+    }
+    let mut rep = replacement.replace("\r\n", "\n");
+    if ended_with_newline && !rep.is_empty() && !rep.ends_with('\n') {
+        rep.push('\n');
+    }
+    file.edits_log.push(ByteEdit {
+        pos: new_start,
+        deleted_len: new_end - new_start,
+        inserted_len: rep.len(),
+    });
+    let mut updated = String::with_capacity(file.current_text.len() + rep.len());
+    updated.push_str(&file.current_text[..new_start]);
+    updated.push_str(&rep);
+    updated.push_str(&file.current_text[new_end..]);
+    file.current_text = updated;
+    Ok(())
+}
+
 fn line_bounds_to_byte_range(
     text: &str,
     start_line: Option<usize>,
@@ -1816,7 +1909,7 @@ fn numbered_context_snippet(text: &str, center_line: usize, radius: usize) -> St
     for (idx, line) in lines[start..end].iter().enumerate() {
         let lineno = start + idx + 1;
         let marker = if lineno == center_line { ">" } else { " " };
-        out.push_str(&format!("{marker} {lineno:>4} | {line}\n"));
+        out.push_str(&format!("{marker}{lineno}|{line}\n"));
     }
     out.trim_end().to_string()
 }
@@ -2947,5 +3040,195 @@ mod tests {
         assert_eq!(read_rec.op_id, "op-unified-committed");
         assert_eq!(read_rec.edits_fingerprint, "fp-unified-1");
         assert_eq!(list_committed_journals(&tx_dir).len(), 1);
+    }
+
+    fn file_rev(path: &Path) -> String {
+        blake3::hash(&fs::read(path).unwrap()).to_hex()[..6].to_string()
+    }
+
+    fn line_edit(path: &str, s: usize, e: usize, rep: &str, rev: Option<&str>) -> FileEdit {
+        FileEdit::ReplaceLines {
+            path: path.into(),
+            start_line: s,
+            end_line: e,
+            replacement: rep.into(),
+            rev: rev.map(String::from),
+        }
+    }
+
+    fn run_edits(root: &Path, edits: Vec<FileEdit>) -> ApplyResponse {
+        apply_edits(
+            root,
+            &ApplyRequest {
+                worktree_root: None,
+                op_id: None,
+                edits,
+                verify: None,
+                best_effort: false,
+            },
+        )
+        .unwrap()
+    }
+
+    fn numbered_rs(n: usize) -> String {
+        (1..=n).map(|i| format!("// line {i}\n")).collect()
+    }
+
+    #[test]
+    fn line_edits_replace_original_lines_in_any_order_and_with_block_edits() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let p = root.join("a.rs");
+        fs::write(&p, numbered_rs(10)).unwrap();
+        let rev = file_rev(&p);
+
+        let r = run_edits(
+            root,
+            vec![line_edit(
+                "a.rs",
+                3,
+                4,
+                "// new three\n// new four\n// extra",
+                Some(&rev),
+            )],
+        );
+        assert_eq!(r.edit_status, EditStatus::Committed, "{:?}", r.error);
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(text.contains("// line 2\n// new three\n// new four\n// extra\n// line 5\n"));
+
+        for descending in [true, false] {
+            fs::write(&p, numbered_rs(10)).unwrap();
+            let rev = file_rev(&p);
+            let mut edits = vec![
+                line_edit("a.rs", 2, 3, "// A\n", Some(&rev)),
+                line_edit("a.rs", 7, 9, "// B\n// B2\n", Some(&rev)),
+            ];
+            if descending {
+                edits.reverse();
+            }
+            let r = run_edits(root, edits);
+            assert_eq!(r.edit_status, EditStatus::Committed, "{:?}", r.error);
+            assert_eq!(
+                fs::read_to_string(&p).unwrap(),
+                "// line 1\n// A\n// line 4\n// line 5\n// line 6\n// B\n// B2\n// line 10\n"
+            );
+        }
+
+        fs::write(&p, numbered_rs(10)).unwrap();
+        let rev = file_rev(&p);
+        let r = run_edits(
+            root,
+            vec![
+                FileEdit::ReplaceBlocks {
+                    path: "a.rs".into(),
+                    blocks: vec![TextBlock {
+                        target: "// line 2".into(),
+                        replacement: "// block two\n// block two b".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: false,
+                    }],
+                },
+                line_edit("a.rs", 5, 5, "// five\n", Some(&rev)),
+            ],
+        );
+        assert_eq!(r.edit_status, EditStatus::Committed, "{:?}", r.error);
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(text.contains("// block two\n// block two b\n// line 3"));
+        assert!(text.contains("// line 4\n// five\n// line 6"));
+
+        fs::write(&p, numbered_rs(6)).unwrap();
+        let rev = file_rev(&p);
+        let r = run_edits(root, vec![line_edit("a.rs", 2, 3, "", Some(&rev))]);
+        assert_eq!(r.edit_status, EditStatus::Committed);
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            "// line 1\n// line 4\n// line 5\n// line 6\n"
+        );
+    }
+
+    #[test]
+    fn line_edit_keeps_crlf_and_reports_guard_failures_without_writes() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let p = root.join("c.rs");
+        fs::write(&p, "// one\r\n// two\r\n// three\r\n").unwrap();
+        let rev = file_rev(&p);
+        let r = run_edits(
+            root,
+            vec![line_edit("c.rs", 2, 2, "// TWO\n// TWO b", Some(&rev))],
+        );
+        assert_eq!(r.edit_status, EditStatus::Committed, "{:?}", r.error);
+        assert_eq!(
+            fs::read(&p).unwrap(),
+            b"// one\r\n// TWO\r\n// TWO b\r\n// three\r\n"
+        );
+
+        let orig = numbered_rs(8);
+        let q = root.join("g.rs");
+        fs::write(&q, &orig).unwrap();
+        let rev = file_rev(&q);
+
+        let r = run_edits(root, vec![line_edit("g.rs", 2, 3, "// x\n", None)]);
+        assert_ne!(r.edit_status, EditStatus::Committed);
+        assert!(
+            r.error.as_deref().unwrap_or("").contains("needs \"rev\""),
+            "{:?}",
+            r.error
+        );
+
+        let r = run_edits(
+            root,
+            vec![line_edit("g.rs", 2, 3, "// x\n", Some("000000"))],
+        );
+        assert_ne!(r.edit_status, EditStatus::Committed);
+        let msg = r.error.clone().unwrap_or_default();
+        assert!(
+            msg.contains("stale rev 000000") && msg.contains(&format!("file is now {rev}")),
+            "{msg}"
+        );
+
+        let r = run_edits(root, vec![line_edit("g.rs", 5, 9, "// x\n", Some(&rev))]);
+        assert!(
+            r.error.as_deref().unwrap_or("").contains("8 lines"),
+            "{:?}",
+            r.error
+        );
+
+        let r = run_edits(
+            root,
+            vec![
+                line_edit("g.rs", 2, 4, "// x\n", Some(&rev)),
+                line_edit("g.rs", 4, 5, "// y\n", Some(&rev)),
+            ],
+        );
+        assert!(
+            r.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("overlaps an earlier edit"),
+            "{:?}",
+            r.error
+        );
+
+        let r = run_edits(root, vec![line_edit("g.rs", 2, 3, "// x\n", Some(&rev))]);
+        assert_eq!(r.edit_status, EditStatus::Committed);
+        let r = run_edits(
+            root,
+            vec![line_edit("g.rs", 2, 3, "// again\n", Some(&rev))],
+        );
+        assert!(
+            r.error.as_deref().unwrap_or("").contains("stale rev"),
+            "{:?}",
+            r.error
+        );
+
+        let w = root.join("w.rs");
+        let wsrc = "pub fn a() -> i32 {\n    1\n}\n";
+        fs::write(&w, wsrc).unwrap();
+        let rev = file_rev(&w);
+        let r = run_edits(root, vec![line_edit("w.rs", 2, 2, "    1 +\n", Some(&rev))]);
+        assert_eq!(r.edit_status, EditStatus::AbortedAst);
+        assert_eq!(fs::read_to_string(&w).unwrap(), wsrc);
     }
 }
