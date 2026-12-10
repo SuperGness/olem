@@ -1,0 +1,13 @@
+{
+  "name": "olem-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "data": "node scripts/parse-report.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "4.169.1"
+  }
+}

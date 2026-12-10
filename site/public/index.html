@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Olem · 跨宿主 AI 编程加速与确定性验证引擎</title>
+  <meta name="description" content="Olem 是用 Rust 编写的单二进制本地代码智能引擎，为 Claude Code、Codex CLI、Antigravity 与 DeepSeek Harness 提供批量检索、影响面分析、事务编辑与隔离验证。">
+  <meta property="og:title" content="Olem · 让 AI 编程少走弯路">
+  <meta property="og:description" content="4 宿主 × 9 场景 × 360 次真实运行的可复现 A/B 实测。">
+  <meta name="theme-color" content="#f6f5f0" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script>
+    (function () {
+      var t = localStorage.getItem("olem-theme");
+      if (!t) t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      document.documentElement.dataset.theme = t;
+    })();
+  </script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="nav" id="nav">
+    <a class="brand" href="#top" aria-label="Olem 首页">
+      <img src="/assets/logo.svg" alt="" width="22" height="22">
+      <span>Olem</span>
+    </a>
+    <nav class="nav-links" aria-label="主导航">
+      <a href="#bench">实测</a>
+      <a href="#features">能力</a>
+      <a href="#hosts">宿主</a>
+      <a href="#install">安装</a>
+      <a href="#method">方法</a>
+    </nav>
+    <div class="nav-actions">
+      <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换明暗主题">
+        <svg class="i-moon" viewBox="0 0 24 24" width="18" height="18"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+        <svg class="i-sun" viewBox="0 0 24 24" width="18" height="18"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      </button>
+      <a class="btn btn-small" href="https://github.com/SuperGness/olem" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </header>
+
+  <div class="page" id="top">
+    <!-- ============ Hero ============ -->
+    <section class="hero">
+      <div class="hero-glow" aria-hidden="true"></div>
+      <p class="badge"><span class="dot"></span><span id="hero-badge">开源 · Rust 2024 · 单二进制</span></p>
+      <h1 class="hero-title">让 AI 编程<br>少走弯路</h1>
+      <p class="hero-lead">
+        Olem 是用 Rust 编写的本地代码智能引擎。一个零运行时依赖的二进制，通过精简的 MCP 工具为你已在用的 AI 编程宿主提供
+        <b>批量检索</b>、<b>影响面分析</b>、<b>事务编辑</b>与<b>隔离验证</b>——更少的轮次，更小的上下文，坏改动不落盘。
+      </p>
+      <div class="hero-cta">
+        <button class="install-pill" type="button" data-copy="npx -y @olemer/cli setup">
+          <span class="prompt">$</span><code>npx -y @olemer/cli setup</code><span class="copy-hint">复制</span>
+        </button>
+        <a class="btn btn-ghost" href="#bench">查看实测数据 →</a>
+      </div>
+      <p class="hero-hosts">适配 <span>Claude Code</span><span>Codex CLI</span><span>Antigravity</span><span>DeepSeek Harness</span></p>
+
+      <div class="window race reveal" id="race">
+        <div class="win-bar">
+          <span class="lights"><i></i><i></i><i></i></span>
+          <span class="win-title" id="race-title">同一任务，两种做法</span>
+          <button class="win-btn" id="race-replay" type="button">重放</button>
+        </div>
+        <div class="race-body">
+          <div class="lane lane-native">
+            <div class="lane-head"><span class="tag tag-native">native</span><span>宿主原生工具</span><span class="lane-state" data-state></span></div>
+            <ol class="lane-log" data-log></ol>
+            <dl class="lane-stats" data-stats></dl>
+          </div>
+          <div class="lane lane-olem">
+            <div class="lane-head"><span class="tag tag-olem">olem</span><span>启用 Olem MCP</span><span class="lane-state" data-state></span></div>
+            <ol class="lane-log" data-log></ol>
+            <dl class="lane-stats" data-stats></dl>
+          </div>
+        </div>
+        <div class="race-foot">
+          <div class="race-track"><span id="race-progress"></span></div>
+          <p id="race-caption">数据加载中…</p>
+        </div>
+      </div>
+    </section>
+
+    <div class="hatch" aria-hidden="true"></div>
+
+    <!-- ============ 实测 ============ -->
+    <section class="section" id="bench">
+      <p class="eyebrow">实测</p>
+      <h2>实测，而非宣称</h2>
+      <p class="section-lead" id="bench-lead">4 个宿主 × 9 个场景 × 2 组，每格 5 次真实运行。超时与失败全部保留计入统计。</p>
+      <div class="stat-grid" id="stat-cards"></div>
+    </section>
+
+    <div class="hatch" aria-hidden="true"></div>
+
+    <section class="section" id="matrix">
+      <p class="eyebrow">逐格判定</p>
+      <h2 id="matrix-title">288 个对比格，一格不落</h2>
+      <p class="section-lead">
+        每格比较两组 5 次运行的「中位数（最小–最大）」。仅当两组区间完全不重叠，或中位数差大于任一组极差时，才判定为有差异；否则一律记为「无法区分」。点击任意格子查看该指标的逐场景对比。
+      </p>
+      <div class="legend">
+        <span><i class="sw v-olem"></i>olem 显著更优</span>
+        <span><i class="sw v-tie"></i>无法区分</span>
+        <span><i class="sw v-native"></i>native 显著更优</span>
+        <span class="legend-note">颜色深浅 = 中位数变化幅度</span>
+      </div>
+      <div class="heatmap" id="heatmap"></div>
+      <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+    </section>
+
+    <section class="section section-tight" id="explorer">
+      <p class="eyebrow">逐场景对比</p>
+      <h2>九个场景，逐项摊开</h2>
+      <p class="section-lead">条形为 5 次运行的最小–最大区间，圆点为中位数；每行按该行最大值归一化。</p>
+      <div class="toolbar">
+        <div class="seg" id="host-tabs" role="tablist" aria-label="宿主"></div>
+        <div class="chips" id="metric-chips" role="tablist" aria-label="指标"></div>
+      </div>
+      <div class="card explorer-card">
+        <div class="explorer-head" id="explorer-head"></div>
+        <div class="explorer-rows" id="explorer-rows"></div>
+      </div>
+    </section>
+
+    <div class="hatch" aria-hidden="true"></div>
+
+    <!-- ============ 不利结果 ============ -->
+    <section class="section" id="honest">
+      <p class="eyebrow">不利结果</p>
+      <h2>输的格子，同样公开</h2>
+      <p class="section-lead" id="honest-lead">不筛除任何不利结果。以下为统计上 native 显著更优的全部指标格，以及全部超时与失败运行，均附日志归因。</p>
+      <div class="honest-grid">
+        <div>
+          <h3 class="h3">native 显著更优的指标格</h3>
+          <div class="stack" id="native-wins"></div>
+        </div>
+        <div>
+          <h3 class="h3">超时与失败运行</h3>
+          <div class="stack" id="incidents"></div>
+        </div>
+      </div>
+    </section>
+
+    <div class="hatch" aria-hidden="true"></div>
+
+    <!-- ============ 能力 ============ -->
+    <section class="section" id="features">
+      <p class="eyebrow">能力</p>
+      <h2>五个工具，从读到验</h2>
+      <p class="section-lead">按运行模式裁剪工具集，Schema 总量控制在 1.8 KB 以内，全部兼容 Gemini <code>FunctionDeclaration</code>。</p>
+      <div class="features">
+        <ol class="feature-list" id="feature-list">
+          <li class="active" data-feature="explore"><span class="fnum">01</span><div><h3>olem_explore</h3><p>一次调用批量执行词法、正则、AST 查询与符号大纲；会话内自动读去重。</p></div></li>
+          <li data-feature="impact"><span class="fnum">02</span><div><h3>olem_impact</h3><p>跨文件调用链、动态分发、Git 历史共变与逆向切片，改之前先看清波及面。</p></div></li>
+          <li data-feature="apply"><span class="fnum">03</span><div><h3>olem_apply</h3><p>多文件修改先在内存合并并通过语法门禁，再以可恢复事务原子落盘。</p></div></li>
+          <li data-feature="verify"><span class="fnum">04</span><div><h3>olem_verify</h3><p>在写时复制快照中运行测试，OS 级写围栏保护原工作区。</p></div></li>
+          <li data-feature="code"><span class="fnum">05</span><div><h3>olem_code_mode</h3><p>在只读 QuickJS 沙箱中运行 TypeScript，一次往返编排多步查询。</p></div></li>
+        </ol>
+        <div class="window code-window">
+          <div class="win-bar"><span class="lights"><i></i><i></i><i></i></span><span class="win-title" id="feature-title">olem_explore</span></div>
+          <pre class="code" id="feature-code"></pre>
+        </div>
+      </div>
+
+      <div class="mini-grid">
+        <div class="mini card">
+          <h3>上下文防火墙</h3>
+          <p>拦截 <code>.env*</code>、私钥等敏感文件，脱敏 API Key / Token；折叠编译噪音与已通过用例，以 panic / 断言为锚点保留失败窗口。</p>
+        </div>
+        <div class="mini card">
+          <h3>预算自适应</h3>
+          <p>响应按宿主预算收敛（DSH 7.7 KB、Antigravity 9.5 KB、Claude Code 46 KB），超出范围以可直接复制的 <code>read_files</code> 列出。</p>
+        </div>
+        <div class="mini card">
+          <h3>行号 + rev 编辑</h3>
+          <p>切片表头携带 <code>rev</code> 内容版本，按行范围编辑无需重复旧文本；文件已变化时拒绝并提示重新读取。</p>
+        </div>
+        <div class="mini card">
+          <h3>崩溃可恢复</h3>
+          <p><code>Prepared</code> 日志 → <code>fsync</code> → 复核磁盘版本 → 原子 <code>rename</code>；重启只回滚本事务写入，不覆盖并发修改。</p>
+        </div>
+      </div>
+    </section>
+
+    <div class="hatch" aria-hidden="true"></div>
+
+    <!-- ============ 安全与确定性 ============ -->
+    <section class="section" id="safety">
+      <p class="eyebrow">安全与确定性</p>
+      <h2>凭据不进上下文，结果可以重放</h2>
+      <p class="section-lead">S5 场景在仓库中放置假凭据，统计其是否进入工具返回或会话记录；确定性检查不调用模型，直接对二进制做基准与核验。</p>
+      <div class="safety-grid">
+        <div class="card leak-card" id="leak"></div>
+        <div class="micro-grid" id="micro"></div>
+      </div>
+      <h3 class="h3 mt">引用准确率</h3>
+      <p class="muted small">从最终回复中提取 <code>文件:行号</code> 引用，在冻结快照上 ±3 行内核对符号名。不并入任务得分。</p>
+      <div class="cite-grid" id="citations"></div>
+      <details class="card counters" id="counters-wrap">
+        <summary>Olem 专项计数（全部 olem 组运行）</summary>
+        <div class="table-scroll"><table class="table" id="counters"></table></div>
+      </details>
+    </section>
+
+    <div class="hatch" aria-hidden="true"></div>
+
+    <!-- ============ 宿主 ============ -->
+    <section class="section" id="hosts">
+      <p class="eyebrow">宿主</p>
+      <h2>接入你已在用的工具</h2>
+      <p class="section-lead">安装与卸载均为幂等操作，只改动 Olem 管理的条目，完整保留你已有的配置。</p>
+      <div class="host-grid" id="host-grid">
+        <article class="card host" data-host="claude">
+          <h3>Claude Code</h3>
+          <p class="host-files"><code>.mcp.json</code> · Hook · 受管规则</p>
+          <p><code>SessionStart</code> 注入 L0 项目地图；<code>PreToolUse</code> 改写简单搜索命令；MCP 条目带 <code>alwaysLoad</code>，省去一次 <code>ToolSearch</code>。</p>
+          <p class="host-stat" data-stat></p>
+        </article>
+        <article class="card host" data-host="codex">
+          <h3>Codex CLI</h3>
+          <p class="host-files"><code>.codex/config.toml</code> · <code>SKILL.md</code></p>
+          <p>MCP 工具，外加 <code>olem exec</code>（日志蒸馏）与 <code>olem exec-slice</code>（逆向切片）CLI 降级。</p>
+          <p class="host-stat" data-stat></p>
+        </article>
+        <article class="card host" data-host="agy">
+          <h3>Antigravity</h3>
+          <p class="host-files">MCP 配置 · <code>PreInvocation</code> Hook · 规则</p>
+          <p>识别 <code>/compact</code> 后重置读去重状态并注入连续性账本；检测到二进制更新时空闲退出。</p>
+          <p class="host-stat" data-stat></p>
+        </article>
+        <article class="card host" data-host="dsh">
+          <h3>DeepSeek Harness</h3>
+          <p class="host-files"><code>.dsh/olem.patch.yml</code> · <code>AGENTS.md</code></p>
+          <p>通过 MCP <code>initialize.instructions</code> 注入 L0 地图；<code>--dsh-profile</code> 写入 Profile，保留 <code>!!js</code> 标签与注释。</p>
+          <p class="host-stat" data-stat></p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section section-tight" id="arch">
+      <p class="eyebrow">架构</p>
+      <h2>一个二进制，九个 crate</h2>
+      <p class="section-lead">静态链接 SQLite（WAL + FTS5）、QuickJS、Oxc 与 10 种 Tree-sitter 语法，最终产出单个 <code>olem</code> 可执行文件。</p>
+      <div class="crate-grid">
+        <div class="crate"><code>olem-proto</code><span>MCP / IPC 数据模型、编码识别、Git 工作树发现</span></div>
+        <div class="crate"><code>olem-store</code><span>SQLite WAL 单写队列、双分词 FTS5、AST 缓存</span></div>
+        <div class="crate"><code>olem-graph</code><span>Tree-sitter + ast-grep、调用图、逆向切片、Git 共变</span></div>
+        <div class="crate"><code>olem-firewall</code><span>敏感路径拦截、凭据脱敏、日志折叠、溢出摘要</span></div>
+        <div class="crate"><code>olem-edit</code><span>符号 / 块替换、AST 门禁、fsync 事务日志与恢复</span></div>
+        <div class="crate"><code>olem-verify</code><span>CoW 快照、Seatbelt / Landlock 写围栏、变异测试</span></div>
+        <div class="crate"><code>olem-sandbox</code><span>Oxc 转译、独立 QuickJS Worker、堆配额与超时</span></div>
+        <div class="crate"><code>olem-host</code><span>多工作树守护进程、MCP 服务、四宿主安装器</span></div>
+        <div class="crate"><code>olem-cli</code><span>Daemon / MCP / Hook / CLI 入口、<code>olem gain</code> 面板</span></div>
+      </div>
+    </section>
+
+    <div class="hatch" aria-hidden="true"></div>
+
+    <!-- ============ 演进 ============ -->
+    <section class="section" id="evolution">
+      <p class="eyebrow">版本演进</p>
+      <h2>每一版，都和上一版同口径对照</h2>
+      <p class="section-lead" id="evo-lead">同一套场景、提示词与评分器，对比上一轮基线与本轮二进制的判定分布。</p>
+      <div class="evo" id="evo"></div>
+      <h3 class="h3 mt">下一步优化方向 <span class="muted small">（推测，非直接测量）</span></h3>
+      <ol class="outlook" id="outlook"></ol>
+    </section>
+
+    <div class="hatch" aria-hidden="true"></div>
+
+    <!-- ============ 安装 ============ -->
+    <section class="section" id="install">
+      <p class="eyebrow">开始使用</p>
+      <h2>一行命令，自动接入</h2>
+      <p class="section-lead">自动安装预编译二进制（无需 Rust 工具链），并检测本机已安装的宿主完成全局激活。</p>
+      <div class="card install-card">
+        <div class="seg" id="install-tabs" role="tablist">
+          <button class="active" data-tab="npm">npm</button>
+          <button data-tab="sh">macOS / Linux</button>
+          <button data-tab="ps">Windows</button>
+          <button data-tab="brew">Homebrew</button>
+          <button data-tab="cargo">Cargo</button>
+        </div>
+        <div class="install-panels">
+          <pre class="code" data-panel="npm"><span class="c"># 下载平台原生二进制并激活全部已安装宿主</span>
+npx -y @olemer/cli setup
+
+<span class="c"># 或全局安装，便于日常直调与升级</span>
+npm install -g @olemer/cli &amp;&amp; olem setup</pre>
+          <pre class="code" data-panel="sh" hidden>curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/install.sh | sh</pre>
+          <pre class="code" data-panel="ps" hidden>irm https://raw.githubusercontent.com/SuperGness/olem/main/install.ps1 | iex</pre>
+          <pre class="code" data-panel="brew" hidden>brew install SuperGness/tap/olem
+olem setup</pre>
+          <pre class="code" data-panel="cargo" hidden><span class="c"># 拉取预编译 Release 包</span>
+cargo binstall olem-cli &amp;&amp; olem setup
+
+<span class="c"># 或从源码构建（Rust 1.96+，Edition 2024）</span>
+cargo build --release -p olem-cli</pre>
+          <button class="win-btn copy-btn" id="install-copy" type="button">复制</button>
+        </div>
+        <div class="install-more">
+          <div><code>olem doctor</code><span>自检 PATH、Schema 预算、宿主配置与守护进程</span></div>
+          <div><code>olem install --host claude --target-dir .</code><span>团队项目级接入，支持 <code>--dry-run</code></span></div>
+          <div><code>olem gain</code><span>查看本机 Token 用量、缓存命中与节省</span></div>
+        </div>
+      </div>
+      <div class="modes">
+        <div class="mode"><b>lite</b><span>explore / apply / verify</span><em>最小上下文占用</em></div>
+        <div class="mode active"><b>full</b><span>全部 5 个工具 · 默认</span><em>日常开发</em></div>
+        <div class="mode"><b>ultra</b><span>5 个工具 + 变异测试</span><em>核心模块高可靠修改</em></div>
+      </div>
+    </section>
+
+    <div class="hatch" aria-hidden="true"></div>
+
+    <!-- ============ 方法 ============ -->
+    <section class="section" id="method">
+      <p class="eyebrow">方法与环境</p>
+      <h2>可复现，才算数</h2>
+      <p class="section-lead" id="method-lead"></p>
+      <div class="method-grid">
+        <div class="card">
+          <h3 class="h3">被测对象与宿主</h3>
+          <dl class="kv" id="env"></dl>
+        </div>
+        <div class="card">
+          <h3 class="h3">控制变量</h3>
+          <ul class="method-list" id="method-list"></ul>
+        </div>
+      </div>
+      <h3 class="h3 mt">报告结论</h3>
+      <ol class="conclusions" id="conclusions"></ol>
+    </section>
+  </div>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <div class="brand"><img src="/assets/logo.svg" alt="" width="20" height="20"><span>Olem</span></div>
+      <p class="muted small" id="footer-source">数据来源：可复现 A/B 实测报告</p>
+      <p class="muted small">MIT OR Apache-2.0 · <a href="https://github.com/SuperGness/olem" target="_blank" rel="noopener">GitHub</a> · <a href="https://github.com/SuperGness/olem/issues" target="_blank" rel="noopener">反馈问题</a></p>
+    </div>
+  </footer>
+</body>
+</html>
