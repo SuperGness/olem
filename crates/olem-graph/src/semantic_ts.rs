@@ -209,7 +209,12 @@ pub fn load_tsconfig_resolved(root: &Path) -> TsConfigResolved {
     }
 
     let mut visited = HashSet::new();
-    load_one(root, &root.join("tsconfig.json"), 0, &mut visited)
+    let ts_cfg = root.join("tsconfig.json");
+    if ts_cfg.is_file() {
+        load_one(root, &ts_cfg, 0, &mut visited)
+    } else {
+        load_one(root, &root.join("jsconfig.json"), 0, &mut visited)
+    }
 }
 
 fn is_ts_source_file(rel: &str) -> bool {
@@ -223,8 +228,8 @@ fn is_ts_source_file(rel: &str) -> bool {
         || rel.ends_with(".cjs")
 }
 
-/// Bump whenever TypeScript/NodeNext resolution rules change so stale SQLite snapshots invalidate.
-pub const TS_SEMANTIC_ANALYZER_VERSION: &str = "ts-sem-v4";
+/// Bump whenever TypeScript/NodeNext/CommonJS resolution rules change so stale SQLite snapshots invalidate.
+pub const TS_SEMANTIC_ANALYZER_VERSION: &str = "ts-sem-v5";
 
 /// Computes `(config_hash, tree_stamp)` for TypeScript/TSX sources and tsconfig/package.json.
 pub fn compute_ts_stamps(root: &Path) -> (String, String) {
@@ -931,6 +936,18 @@ fn parse_ts_file(rel: &str, grammar: GrammarId, source: &str) -> ParsedTsFile {
                     }
                 }
             }
+            "new_expression" => {
+                if let Some(ctor) = node.child_by_field_name("constructor") {
+                    let ctxt = source[ctor.start_byte()..ctor.end_byte()].trim();
+                    let root_ident = ctxt.split('.').next().unwrap_or(ctxt).trim().to_string();
+                    if !root_ident.is_empty() {
+                        usages.push((caller.clone(), line, ctxt.to_string(), EdgeKind::Calls));
+                        if root_ident != ctxt {
+                            usages.push((caller.clone(), line, root_ident, EdgeKind::Calls));
+                        }
+                    }
+                }
+            }
             "jsx_opening_element" | "jsx_self_closing_element" => {
                 if let Some(name_n) = node.child_by_field_name("name") {
                     let tag = source[name_n.start_byte()..name_n.end_byte()].trim();
@@ -1121,6 +1138,38 @@ fn extract_cjs_exports(rel: &str, stmt: Node<'_>, source: &str, exports: &mut Ve
                         signature: first_header(prop, source),
                     });
                 }
+            }
+        } else if lhs == "module.exports"
+            && matches!(
+                right.kind(),
+                "identifier"
+                    | "function_expression"
+                    | "function_declaration"
+                    | "arrow_function"
+                    | "class"
+                    | "class_declaration"
+            )
+        {
+            let local = if right.kind() == "identifier" {
+                source[right.start_byte()..right.end_byte()]
+                    .trim()
+                    .to_string()
+            } else {
+                right
+                    .child_by_field_name("name")
+                    .map(|n| source[n.start_byte()..n.end_byte()].trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "default".to_string())
+            };
+            if !local.is_empty() {
+                exports.push(TsExportDef {
+                    file: rel.to_string(),
+                    exported_name: "default".to_string(),
+                    local_name: local,
+                    kind: "cjs_default".to_string(),
+                    line,
+                    signature: first_header(ch, source),
+                });
             }
         }
     }
@@ -2166,6 +2215,24 @@ fn index_typescript_worktree_inner(
                         source: EdgeSource::SyntaxInferred,
                         detail: detail.clone(),
                     });
+                } else if let Some((ns_file, ns_via)) = namespace_bindings.get(ident) {
+                    // Direct call / instantiation on a CommonJS `const Foo = require("./foo")`
+                    // binding whose target exports via `module.exports = Foo`.
+                    if let TsExportResolution::Found((to_file, to_sym, to_line, chain)) =
+                        resolver.resolve(ns_file, "default")
+                    {
+                        push_edge(SemanticEdge {
+                            from_file: rel.clone(),
+                            from_symbol: from_sym.clone(),
+                            from_line: *line,
+                            to_file,
+                            to_symbol: to_sym,
+                            to_line,
+                            kind: *kind,
+                            source: EdgeSource::SyntaxInferred,
+                            detail: format!("{ns_via}|{chain}"),
+                        });
+                    }
                 } else if *kind == EdgeKind::Calls
                     && !imps.iter().any(|imp| imp.local_name == *ident)
                     && let Some((to_sym, to_line, detail)) =
@@ -3293,5 +3360,36 @@ export function CheckoutPage() {
         assert_eq!(cfg0, cfg2);
         assert_ne!(tree0, tree2);
         assert!(!Arc::ptr_eq(&prev_hashes, &hashes2));
+    }
+
+    #[test]
+    fn indexes_commonjs_default_export_and_jsconfig_aliases() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/lib")).unwrap();
+        fs::write(
+            root.join("jsconfig.json"),
+            r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@lib/*": ["src/lib/*"] } } }"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib/client.js"),
+            "class HttpClient { fetch() { return 1; } }\nmodule.exports = HttpClient;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/app.js"),
+            "const HttpClient = require('@lib/client');\nfunction main() { return new HttpClient(); }\n",
+        )
+        .unwrap();
+
+        let snap = index_typescript_worktree(root, "wt-cjs-jsconfig").unwrap();
+        assert!(snap.edges.iter().any(|e| {
+            e.from_file == "src/app.js"
+                && e.from_symbol == "main"
+                && e.to_file == "src/lib/client.js"
+                && e.to_symbol == "HttpClient"
+                && e.kind == EdgeKind::Calls
+        }), "{:#?}", snap.edges);
     }
 }
