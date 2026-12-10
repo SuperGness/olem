@@ -48,7 +48,7 @@ Olem 是一个用 Rust 2024 编写的本地代码智能引擎，编译为**单�
 | :--- | :--- | :--- |
 | `olem-proto` | 协议与公共基础 | MCP / IPC 数据模型、编码与换行识别、Git 工作树发现、许可证审计 |
 | `olem-store` | 持久化存储 | SQLite WAL 单写队列、Porter + Trigram 双分词 FTS5、AST 缓存、遥测账本 |
-| `olem-graph` | 检索与影响面 | Tree-sitter + `ast-grep`、Rust / TS / SCIP 调用图、逆向切片、Git 共变挖掘 |
+| `olem-graph` | 检索与影响面 | Tree-sitter + `ast-grep`、Rust / TS / JS / Go / Java / Python / C++ / SCIP 调用图、多语言逆向切片、Git 共变挖掘 |
 | `olem-firewall` | 上下文防火墙 | 敏感路径拦截、凭据脱敏、日志折叠、大输出溢出摘要、U 型注意力排序 |
 | `olem-edit` | 事务化编辑 | 符号 / 容错块替换、落盘前 AST 门禁、`fsync` 事务日志与重启恢复、推理侧车 |
 | `olem-verify` | 隔离验证 | CoW 快照、Seatbelt / Landlock 写围栏、DAP 失败快照、并行变异测试 |
@@ -84,7 +84,7 @@ Olem 是一个用 Rust 2024 编写的本地代码智能引擎，编译为**单�
 
 | 分析 | 说明 |
 | :--- | :--- |
-| 静态调用者 | 基于 Rust / TypeScript / SCIP 的二跳调用图，区分精确边与推断边 |
+| 静态调用者 | 基于 Rust / TypeScript / JavaScript / Go / Java / Python / C++ 与 SCIP 的二跳调用图，区分精确边与推断边 |
 | 动态分发 | Trait / Interface 实现候选 |
 | Git 共变 | 扫描最近 1,000 次提交（跳过改动超过 30 个文件的提交），支持度 ≥ 3 且条件概率 ≥ 0.75 时报告；前 3 组附带最近 2 次共变提交中共变文件的改动片段，无需再执行 `git show` |
 | 逆向切片 | 从报错行或目标变量沿控制依赖与定值-引用链回溯，保留原始行号 |
@@ -336,7 +336,7 @@ olem verify --root . --scope affected --changed crates/olem-edit/src/lib.rs
 
 ## 已知限制
 
-- **深层语义分析**：调用图与逆向切片目前主要覆盖 Rust 与 TypeScript / TSX；其他语言在没有 SCIP 索引时依赖语法级分析与 Git 共变。
+- **深层语义分析**：Rust / TypeScript / JavaScript / Go / Java / Python / C++ 均已提供原生跨文件调用图、接口/继承多态候选与函数内逆向切片；其中纯 Tree-sitter 推断边明确标注为 `inferred`，如需编译器级精确边可额外通过 `OLEM_SCIP_PATH` 叠加 SCIP 索引（如 `scip-go`、`scip-java`、`scip-python`、`scip-clang`）。
 - **验证耗时**：快照验证与 `ultra` 变异测试会增加单次工具调用的本地耗时，简单改动建议使用 `full` 模式。
 - **macOS DAP 附加**：需要执行 `DevToolsSecurity -enable`，否则自动退回静态诊断。
 - **推理侧车**：仅支持本地明文 HTTP/1.1，远程 HTTPS 服务需经本地反向代理。

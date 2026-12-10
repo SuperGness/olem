@@ -14,11 +14,13 @@ use olem_edit::{
 };
 use olem_firewall::{is_sensitive_path, redact_secrets, redact_secrets_keep_lines};
 use olem_graph::{
-    analyze_impact_shared, build_l0_map, build_warpgrep_prompt, compute_rust_stamps,
-    compute_ts_stamps, compute_worktree_l0_stamp, configure_repo_walker,
-    execute_explore_indexed_cancellable, extract_outline, index_rust_worktree,
-    index_typescript_worktree, invalidate_walk_cache_for_root, parse_warpgrep_kept_indices,
-    prune_matches_by_indices,
+    analyze_impact_shared, build_l0_map, build_warpgrep_prompt, compute_cpp_stamps,
+    compute_go_stamps, compute_java_stamps, compute_python_stamps, compute_rust_stamps,
+    compute_scip_stamps, compute_ts_stamps, compute_worktree_l0_stamp, configure_repo_walker,
+    execute_explore_indexed_cancellable, extract_outline, index_cpp_worktree,
+    index_external_scip_worktree, index_go_worktree, index_java_worktree, index_python_worktree,
+    index_rust_worktree, index_typescript_worktree, invalidate_walk_cache_for_root,
+    parse_warpgrep_kept_indices, prune_matches_by_indices,
 };
 use olem_proto::{
     ApplyRequest, ApplyResponse, CodeModeRequest, CodeModeResponse, DEFAULT_SLICE_INLINE_CAP_BYTES,

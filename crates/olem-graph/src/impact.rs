@@ -150,6 +150,30 @@ impl<'a> ScopedSymbolQueries<'a> {
 
 fn is_test_path(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
+    let basename = Path::new(rel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel);
+    let base_lower = basename.to_ascii_lowercase();
+    let is_java_test = lower.starts_with("src/test/")
+        || lower.contains("/src/test/")
+        || basename.ends_with("Test.java")
+        || basename.ends_with("Tests.java")
+        || basename.ends_with("IT.java")
+        || (basename.starts_with("Test") && basename.ends_with(".java"));
+    let is_py_test = lower.ends_with("_test.py")
+        || (base_lower.starts_with("test_") && base_lower.ends_with(".py"));
+    let is_cpp_test = lower.ends_with("_test.c")
+        || lower.ends_with("_test.cc")
+        || lower.ends_with("_test.cpp")
+        || lower.ends_with("_test.cxx")
+        || lower.ends_with("_unittest.cc")
+        || lower.ends_with("_unittest.cpp")
+        || (base_lower.starts_with("test_")
+            && (base_lower.ends_with(".c")
+                || base_lower.ends_with(".cc")
+                || base_lower.ends_with(".cpp")
+                || base_lower.ends_with(".cxx")));
     lower.starts_with("tests/")
         || lower.contains("/tests/")
         || lower.contains("/__tests__/")
@@ -163,6 +187,9 @@ fn is_test_path(rel: &str) -> bool {
         || lower.ends_with(".spec.js")
         || lower.ends_with("_test.go")
         || lower.starts_with("test_")
+        || is_java_test
+        || is_py_test
+        || is_cpp_test
 }
 
 fn is_schema_or_migration_path(rel: &str) -> bool {
@@ -202,7 +229,8 @@ fn discover_affected_tests(
     let mut needles: Vec<String> = touched_symbols
         .iter()
         .filter(|s| s.len() >= 3)
-        .map(|s| s.rsplit("::").next().unwrap_or(s).to_string())
+        .map(|s| symbol_tail_name(s).to_string())
+        .filter(|s| s.len() >= 3)
         .collect();
     for f in touched_files {
         if let Some(stem) = Path::new(f).file_stem().and_then(|s| s.to_str())
@@ -740,6 +768,25 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         .iter()
         .any(|f| f.ends_with(".ts") || f.ends_with(".tsx"))
         || worktree_root.join("tsconfig.json").is_file();
+    let has_go = all_touched_files.iter().any(|f| f.ends_with(".go"))
+        || worktree_root.join("go.mod").is_file();
+    let has_maven = worktree_root.join("pom.xml").is_file();
+    let has_gradle = worktree_root.join("build.gradle").is_file()
+        || worktree_root.join("build.gradle.kts").is_file();
+    let has_java = all_touched_files.iter().any(|f| f.ends_with(".java"))
+        || has_maven
+        || has_gradle;
+    let has_cmake = worktree_root.join("CMakeLists.txt").is_file();
+    let mvn_bin = if worktree_root.join("mvnw").is_file() {
+        "./mvnw"
+    } else {
+        "mvn"
+    };
+    let gradle_bin = if worktree_root.join("gradlew").is_file() {
+        "./gradlew"
+    } else {
+        "gradle"
+    };
 
     if has_rust {
         suggested_checks.push(SuggestedCheck {
@@ -769,6 +816,29 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             reason: "run TypeScript linter on impacted files".to_string(),
         });
     }
+    if has_go {
+        suggested_checks.push(SuggestedCheck {
+            kind: "lint".to_string(),
+            target: "go.mod".to_string(),
+            command: Some("go vet ./...".to_string()),
+            reason: "verify Go package types, signatures, and static vet checks".to_string(),
+        });
+    }
+    if has_java && has_maven {
+        suggested_checks.push(SuggestedCheck {
+            kind: "typecheck".to_string(),
+            target: "pom.xml".to_string(),
+            command: Some(format!("{mvn_bin} -B test-compile")),
+            reason: "compile Java main and test sources against modified classes".to_string(),
+        });
+    } else if has_java && has_gradle {
+        suggested_checks.push(SuggestedCheck {
+            kind: "typecheck".to_string(),
+            target: "build.gradle".to_string(),
+            command: Some(format!("{gradle_bin} --no-daemon testClasses")),
+            reason: "compile Java main and test classes via Gradle".to_string(),
+        });
+    }
     for test_target in &affected_tests {
         let cmd = if test_target.ends_with(".rs") {
             Path::new(test_target)
@@ -779,6 +849,37 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             Some("cargo test --lib".to_string())
         } else if test_target.ends_with(".ts") || test_target.ends_with(".tsx") {
             Some(format!("npx vitest run {test_target}"))
+        } else if test_target.ends_with("_test.go") {
+            let dir = Path::new(test_target)
+                .parent()
+                .and_then(|p| p.to_str())
+                .unwrap_or("");
+            if dir.is_empty() || dir == "." {
+                Some("go test .".to_string())
+            } else {
+                Some(format!("go test ./{dir}"))
+            }
+        } else if test_target.ends_with(".java") {
+            let stem = Path::new(test_target)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if !stem.is_empty() && has_maven {
+                Some(format!("{mvn_bin} -B test -Dtest={stem}"))
+            } else if !stem.is_empty() && has_gradle {
+                Some(format!("{gradle_bin} --no-daemon test --tests '*{stem}'"))
+            } else {
+                None
+            }
+        } else if test_target.ends_with(".py") {
+            Some(format!("pytest -q {test_target}"))
+        } else if has_cmake
+            && (test_target.ends_with(".c")
+                || test_target.ends_with(".cc")
+                || test_target.ends_with(".cpp")
+                || test_target.ends_with(".cxx"))
+        {
+            Some("ctest --test-dir build --output-on-failure".to_string())
         } else {
             None
         };
@@ -1448,6 +1549,59 @@ pub fn handle_http(raw: i64) -> i64 {
                 .any(|e| e.from_file == "pkg_b/caller.rs"),
             "pkg_b caller must be excluded by pkg_a/ scope: {:?}",
             resp.inferred_edges
+        );
+    }
+
+    #[test]
+    fn discovers_java_python_cpp_go_tests_and_suggested_checks() {
+        assert!(is_test_path("src/test/java/com/acme/OrderServiceTest.java"));
+        assert!(is_test_path("OrderServiceTests.java"));
+        assert!(is_test_path("pkg/test_billing.py"));
+        assert!(is_test_path("pkg/billing_test.py"));
+        assert!(is_test_path("src/engine_unittest.cpp"));
+        assert!(is_test_path("internal/order/service_test.go"));
+        assert!(!is_test_path("src/main/java/com/acme/OrderService.java"));
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("pom.xml"), "<project></project>\n").unwrap();
+        fs::create_dir_all(root.join("src/main/java/com/acme")).unwrap();
+        fs::create_dir_all(root.join("src/test/java/com/acme")).unwrap();
+        fs::write(
+            root.join("src/main/java/com/acme/OrderService.java"),
+            "package com.acme;\npublic class OrderService { public int calc(int x) { return x + 1; } }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/test/java/com/acme/OrderServiceTest.java"),
+            "package com.acme;\nclass OrderServiceTest { void ok() { new OrderService().calc(1); } }\n",
+        )
+        .unwrap();
+
+        let snap = crate::semantic_java::index_java_worktree(root, "wt-java-imp").unwrap();
+        let resp = analyze_impact(ImpactInput {
+            worktree_root: root,
+            snapshots: &[snap],
+            prev_exports: &[],
+            symbols: &["OrderService::calc".into()],
+            paths: &["src/main/java/com/acme/OrderService.java".into()],
+            line: None,
+            var: None,
+        })
+        .unwrap();
+        assert!(
+            resp.affected_tests
+                .iter()
+                .any(|t| t == "src/test/java/com/acme/OrderServiceTest.java"),
+            "missing Java test: {:?}",
+            resp.affected_tests
+        );
+        assert!(
+            resp.suggested_checks
+                .iter()
+                .any(|c| c.command.as_deref() == Some("mvn -B test -Dtest=OrderServiceTest")),
+            "missing Maven targeted check: {:?}",
+            resp.suggested_checks
         );
     }
 }

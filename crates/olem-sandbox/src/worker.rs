@@ -1,8 +1,9 @@
 use anyhow::{Context as AnyhowContext, Result};
 use olem_graph::{
     ImpactInput, analyze_impact, backward_slice, compute_cochanges,
-    execute_explore_indexed_cancellable, extract_outline, index_rust_worktree,
-    index_typescript_worktree, is_sensitive_path,
+    execute_explore_indexed_cancellable, extract_outline, index_cpp_worktree,
+    index_external_scip_worktree, index_go_worktree, index_java_worktree, index_python_worktree,
+    index_rust_worktree, index_typescript_worktree, is_sensitive_path,
 };
 use olem_proto::{
     CodeModeRequest, CodeModeResponse, CodeModeStatus, DaemonRequest, DaemonResponse, DecodedFile,
@@ -346,15 +347,24 @@ impl SdkBridge {
 
         let wt = discover_repo(&self.worktree_root);
         let mut snaps = Vec::new();
-        if let Ok(rs) = index_rust_worktree(&self.worktree_root, &wt.worktree_id)
-            && (!rs.edges.is_empty() || !rs.exports.is_empty())
-        {
-            snaps.push(rs);
+        for res in [
+            index_rust_worktree(&self.worktree_root, &wt.worktree_id),
+            index_typescript_worktree(&self.worktree_root, &wt.worktree_id),
+            index_go_worktree(&self.worktree_root, &wt.worktree_id),
+            index_java_worktree(&self.worktree_root, &wt.worktree_id),
+            index_python_worktree(&self.worktree_root, &wt.worktree_id),
+            index_cpp_worktree(&self.worktree_root, &wt.worktree_id),
+        ] {
+            if let Ok(snap) = res
+                && (!snap.edges.is_empty() || !snap.exports.is_empty())
+            {
+                snaps.push(snap);
+            }
         }
-        if let Ok(ts) = index_typescript_worktree(&self.worktree_root, &wt.worktree_id)
-            && (!ts.edges.is_empty() || !ts.exports.is_empty())
+        if let Ok(Some(scip)) = index_external_scip_worktree(&self.worktree_root, &wt.worktree_id)
+            && !scip.edges.is_empty()
         {
-            snaps.push(ts);
+            snaps.push(scip);
         }
         let resp = analyze_impact(ImpactInput {
             worktree_root: &self.worktree_root,

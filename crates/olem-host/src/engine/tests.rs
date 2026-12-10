@@ -2779,3 +2779,114 @@ async fn mcp_same_call_overlapping_slices_coalesce_without_fusing_huge_spans() {
     assert_eq!(s2.len(), 2, "expected 2 separate slices for >165L union");
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn engine_impact_supports_go_java_python_cpp_and_standalone_scip_overlay() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("pom.xml"), "<project></project>\n").unwrap();
+    fs::create_dir_all(root.join("src/main/java/com/demo")).unwrap();
+    fs::create_dir_all(root.join("src/test/java/com/demo")).unwrap();
+    fs::write(
+        root.join("src/main/java/com/demo/Repo.java"),
+        "package com.demo;\npublic interface Repo { int load(int id); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main/java/com/demo/SqlRepo.java"),
+        "package com.demo;\npublic class SqlRepo implements Repo {\n    public int load(int id) {\n        int v = id * 2;\n        return v;\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main/java/com/demo/App.java"),
+        "package com.demo;\npublic class App {\n    private final Repo repo;\n    public App(Repo repo) { this.repo = repo; }\n    public int run(int id) { return repo.load(id); }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/test/java/com/demo/SqlRepoTest.java"),
+        "package com.demo;\nclass SqlRepoTest { void ok() { new SqlRepo().load(1); } }\n",
+    )
+    .unwrap();
+
+    // Also include a standalone SCIP overlay `index.scip` on this pure Java repo (zero .rs/.ts files)
+    let scip_idx = olem_graph::scip_wire::ScipIndex {
+        documents: vec![
+            olem_graph::scip_wire::ScipDocument {
+                relative_path: "src/main/java/com/demo/Repo.java".into(),
+                language: "java".into(),
+                occurrences: vec![olem_graph::scip_wire::ScipOccurrence {
+                    range: vec![1, 26, 30],
+                    symbol: "scip-java maven demo 1.0 com/demo/Repo#load().".into(),
+                    symbol_roles: olem_graph::scip_wire::SCIP_ROLE_DEFINITION,
+                }],
+                symbols: vec![],
+            },
+            olem_graph::scip_wire::ScipDocument {
+                relative_path: "src/main/java/com/demo/App.java".into(),
+                language: "java".into(),
+                occurrences: vec![olem_graph::scip_wire::ScipOccurrence {
+                    range: vec![4, 38, 42],
+                    symbol: "scip-java maven demo 1.0 com/demo/Repo#load().".into(),
+                    symbol_roles: 0,
+                }],
+                symbols: vec![],
+            },
+        ],
+    };
+    fs::write(
+        root.join("index.scip"),
+        olem_graph::scip_wire::encode_scip_index(&scip_idx),
+    )
+    .unwrap();
+
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = engine
+        .impact(ImpactRequest {
+            worktree_root: Some(root.to_path_buf()),
+            symbols: vec!["Repo::load".into()],
+            paths: vec!["src/main/java/com/demo/SqlRepo.java".into()],
+            line: Some(5),
+            var: Some("v".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Native Java inferred edge + standalone SCIP exact edge + dynamic override + Java slice + test discovery
+    assert!(
+        resp.inferred_edges
+            .iter()
+            .any(|e| e.from_symbol == "App::run" && e.to_symbol == "Repo::load"),
+        "expected native Java inferred caller: {:?}",
+        resp.inferred_edges
+    );
+    assert!(
+        resp.exact_edges
+            .iter()
+            .any(|e| e.from_file == "src/main/java/com/demo/App.java"),
+        "expected standalone SCIP exact edge on pure Java repo: {:?}",
+        resp.exact_edges
+    );
+    assert!(
+        resp.dynamic_candidates
+            .iter()
+            .any(|e| e.from_symbol == "SqlRepo::load" && e.to_symbol == "Repo::load"),
+        "expected Java interface override candidate: {:?}",
+        resp.dynamic_candidates
+    );
+    assert!(
+        resp.affected_tests
+            .iter()
+            .any(|t| t == "src/test/java/com/demo/SqlRepoTest.java"),
+        "expected Java test discovery: {:?}",
+        resp.affected_tests
+    );
+    let sl = resp.slice.expect("expected Java backward slice");
+    assert!(
+        sl.lines.iter().any(|l| l.line == 4 && l.text.contains("int v = id * 2")),
+        "expected Java slice def line: {:?}",
+        sl.lines
+    );
+
+    engine.shutdown().await;
+}

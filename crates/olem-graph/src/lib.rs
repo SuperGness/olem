@@ -7,6 +7,11 @@ pub mod outline;
 pub mod rank;
 pub mod scip_wire;
 pub mod search;
+pub(crate) mod semantic_common;
+pub mod semantic_cpp;
+pub mod semantic_go;
+pub mod semantic_java;
+pub mod semantic_python;
 pub mod semantic_rust;
 pub mod semantic_ts;
 pub mod slice;
@@ -32,6 +37,11 @@ pub use search::{
     execute_explore, execute_explore_indexed, execute_explore_indexed_cancellable,
     invalidate_walk_cache_for_root, is_sensitive_path,
 };
+pub use scip_wire::{compute_scip_stamps, index_external_scip_worktree};
+pub use semantic_cpp::{compute_cpp_stamps, index_cpp_worktree};
+pub use semantic_go::{compute_go_stamps, index_go_worktree};
+pub use semantic_java::{compute_java_stamps, index_java_worktree};
+pub use semantic_python::{compute_python_stamps, index_python_worktree};
 pub use semantic_rust::{
     compute_rust_stamps, diff_exported_signatures, diff_exported_signatures_refs,
     index_rust_worktree, index_rust_worktree_with_ra_bin, rust_full_index_run_count,

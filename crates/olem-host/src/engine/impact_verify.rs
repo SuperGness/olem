@@ -728,6 +728,137 @@ impl OlemEngine {
         .await?
     }
 
+    /// Generic cached semantic index refresh for non-Rust languages and standalone SCIP overlays,
+    /// sharing the exact same in-memory cache, SQLite persistence, and mega-repo subgraph bounds.
+    #[allow(clippy::too_many_arguments)]
+    async fn refresh_generic_semantic_index<F>(
+        &self,
+        lang: &'static str,
+        canon_root: &Path,
+        wt_id: &str,
+        generation: u64,
+        cfg_hash: &str,
+        tree_stamp: &str,
+        empty_hash: &str,
+        symbols: &[String],
+        paths: &[String],
+        snapshots: &mut Vec<Arc<SemanticIndexSnapshot>>,
+        prev_exports: &mut Vec<ExportedSymbolSig>,
+        build_fn: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(PathBuf, String) -> Result<Option<SemanticIndexSnapshot>> + Send + 'static,
+    {
+        if tree_stamp == empty_hash {
+            return Ok(());
+        }
+        let mem_hit = {
+            self.semantic_mem_cache.lock().get(
+                &(wt_id.to_string(), lang.to_string()),
+                cfg_hash,
+                tree_stamp,
+            )
+        };
+        if let Some(cached) = mem_hit {
+            snapshots.push(cached);
+            return Ok(());
+        }
+
+        let header = self
+            .store
+            .semantic_snapshot_header(wt_id, lang)
+            .await
+            .ok()
+            .flatten();
+        let mut resolved = false;
+
+        if let Some((ref saved_cfg, ref saved_tree, total_items)) = header
+            && saved_cfg == cfg_hash
+            && saved_tree == tree_stamp
+        {
+            if total_items <= SEMANTIC_FULL_LOAD_MAX_ITEMS {
+                if let Some(cached) = self
+                    .store
+                    .load_semantic_index(wt_id, lang, cfg_hash, tree_stamp)
+                    .await?
+                {
+                    let arc = Arc::new(cached);
+                    self.semantic_mem_cache
+                        .lock()
+                        .insert(Arc::clone(&arc), generation);
+                    snapshots.push(arc);
+                    resolved = true;
+                }
+            } else if let Some(sub) = self
+                .store
+                .query_semantic_impact_subgraph(
+                    wt_id,
+                    lang,
+                    symbols.to_vec(),
+                    paths.to_vec(),
+                    Vec::new(),
+                )
+                .await?
+            {
+                snapshots.push(Arc::new(sub));
+                resolved = true;
+            }
+        }
+
+        if !resolved {
+            if header
+                .as_ref()
+                .is_some_and(|(_, _, total)| *total <= SEMANTIC_FULL_LOAD_MAX_ITEMS)
+            {
+                let prior = self
+                    .store
+                    .load_latest_semantic_exports(wt_id, lang)
+                    .await
+                    .unwrap_or_default();
+                prev_exports.extend(prior);
+            }
+            let r_root = canon_root.to_path_buf();
+            let wt_owned = wt_id.to_string();
+            let Some(fresh) =
+                tokio::task::spawn_blocking(move || build_fn(r_root, wt_owned)).await??
+            else {
+                return Ok(());
+            };
+            let arc = Arc::new(fresh);
+            let saved = self
+                .store
+                .save_semantic_index_shared(Arc::clone(&arc))
+                .await;
+            if arc.edges.len() + arc.exports.len() <= SEMANTIC_FULL_LOAD_MAX_ITEMS {
+                self.semantic_mem_cache
+                    .lock()
+                    .insert(Arc::clone(&arc), generation);
+                snapshots.push(arc);
+            } else {
+                saved?;
+                self.semantic_mem_cache
+                    .lock()
+                    .remove_with_generation(&(wt_id.to_string(), lang.to_string()), generation);
+                drop(arc);
+                olem_proto::release_process_freed_memory();
+                if let Some(sub) = self
+                    .store
+                    .query_semantic_impact_subgraph(
+                        wt_id,
+                        lang,
+                        symbols.to_vec(),
+                        paths.to_vec(),
+                        Vec::new(),
+                    )
+                    .await?
+                {
+                    snapshots.push(Arc::new(sub));
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn prepare_impact_semantic_inputs_locked(
         &self,
         wt: RepoIdentity,
@@ -742,10 +873,23 @@ impl OlemEngine {
         let mut prev_exports = Vec::new();
 
         let stamp_root = canon_root.clone();
-        let ((rs_cfg, rs_tree), (ts_cfg, ts_tree)) = tokio::task::spawn_blocking(move || {
+        let (
+            (rs_cfg, rs_tree),
+            (ts_cfg, ts_tree),
+            (go_cfg, go_tree),
+            (java_cfg, java_tree),
+            (py_cfg, py_tree),
+            (cpp_cfg, cpp_tree),
+            (scip_cfg, scip_tree),
+        ) = tokio::task::spawn_blocking(move || {
             (
                 compute_rust_stamps(&stamp_root),
                 compute_ts_stamps(&stamp_root),
+                compute_go_stamps(&stamp_root),
+                compute_java_stamps(&stamp_root),
+                compute_python_stamps(&stamp_root),
+                compute_cpp_stamps(&stamp_root),
+                compute_scip_stamps(&stamp_root),
             )
         })
         .await?;
@@ -766,111 +910,107 @@ impl OlemEngine {
         )
         .await?;
 
-        // 2. TypeScript/TSX semantic graph
-        if ts_tree != empty_hash {
-            let mem_hit = {
-                self.semantic_mem_cache.lock().get(
-                    &(wt_id.clone(), "typescript".to_string()),
-                    &ts_cfg,
-                    &ts_tree,
-                )
-            };
-            if let Some(cached) = mem_hit {
-                snapshots.push(cached);
-            } else {
-                let header = self
-                    .store
-                    .semantic_snapshot_header(&wt_id, "typescript")
-                    .await
-                    .ok()
-                    .flatten();
-                let mut resolved_ts = false;
+        // 2. TypeScript / JavaScript semantic graph
+        self.refresh_generic_semantic_index(
+            "typescript",
+            &canon_root,
+            &wt_id,
+            generation,
+            &ts_cfg,
+            &ts_tree,
+            &empty_hash,
+            symbols,
+            paths,
+            &mut snapshots,
+            &mut prev_exports,
+            |r, id| index_typescript_worktree(&r, &id).map(Some),
+        )
+        .await?;
 
-                if let Some((ref saved_cfg, ref saved_tree, total_items)) = header
-                    && *saved_cfg == ts_cfg
-                    && *saved_tree == ts_tree
-                {
-                    if total_items <= SEMANTIC_FULL_LOAD_MAX_ITEMS {
-                        if let Some(cached) = self
-                            .store
-                            .load_semantic_index(&wt_id, "typescript", &ts_cfg, &ts_tree)
-                            .await?
-                        {
-                            let arc = Arc::new(cached);
-                            self.semantic_mem_cache
-                                .lock()
-                                .insert(Arc::clone(&arc), generation);
-                            snapshots.push(arc);
-                            resolved_ts = true;
-                        }
-                    } else if let Some(sub) = self
-                        .store
-                        .query_semantic_impact_subgraph(
-                            &wt_id,
-                            "typescript",
-                            symbols.to_vec(),
-                            paths.to_vec(),
-                            Vec::new(),
-                        )
-                        .await?
-                    {
-                        snapshots.push(Arc::new(sub));
-                        resolved_ts = true;
-                    }
-                }
+        // 3. Go semantic graph
+        self.refresh_generic_semantic_index(
+            "go",
+            &canon_root,
+            &wt_id,
+            generation,
+            &go_cfg,
+            &go_tree,
+            &empty_hash,
+            symbols,
+            paths,
+            &mut snapshots,
+            &mut prev_exports,
+            |r, id| index_go_worktree(&r, &id).map(Some),
+        )
+        .await?;
 
-                if !resolved_ts {
-                    if header
-                        .as_ref()
-                        .is_some_and(|(_, _, total)| *total <= SEMANTIC_FULL_LOAD_MAX_ITEMS)
-                    {
-                        let prior = self
-                            .store
-                            .load_latest_semantic_exports(&wt_id, "typescript")
-                            .await
-                            .unwrap_or_default();
-                        prev_exports.extend(prior);
-                    }
-                    let t_root2 = canon_root.clone();
-                    let wt_id2 = wt_id.clone();
-                    let fresh = tokio::task::spawn_blocking(move || {
-                        index_typescript_worktree(&t_root2, &wt_id2)
-                    })
-                    .await??;
-                    let arc = Arc::new(fresh);
-                    let saved = self
-                        .store
-                        .save_semantic_index_shared(Arc::clone(&arc))
-                        .await;
-                    if arc.edges.len() + arc.exports.len() <= SEMANTIC_FULL_LOAD_MAX_ITEMS {
-                        self.semantic_mem_cache
-                            .lock()
-                            .insert(Arc::clone(&arc), generation);
-                        snapshots.push(arc);
-                    } else {
-                        saved?;
-                        self.semantic_mem_cache.lock().remove_with_generation(
-                            &(wt_id.clone(), "typescript".to_string()),
-                            generation,
-                        );
-                        drop(arc);
-                        if let Some(sub) = self
-                            .store
-                            .query_semantic_impact_subgraph(
-                                &wt_id,
-                                "typescript",
-                                symbols.to_vec(),
-                                paths.to_vec(),
-                                Vec::new(),
-                            )
-                            .await?
-                        {
-                            snapshots.push(Arc::new(sub));
-                        }
-                    }
-                }
-            }
-        }
+        // 4. Java semantic graph
+        self.refresh_generic_semantic_index(
+            "java",
+            &canon_root,
+            &wt_id,
+            generation,
+            &java_cfg,
+            &java_tree,
+            &empty_hash,
+            symbols,
+            paths,
+            &mut snapshots,
+            &mut prev_exports,
+            |r, id| index_java_worktree(&r, &id).map(Some),
+        )
+        .await?;
+
+        // 5. Python semantic graph
+        self.refresh_generic_semantic_index(
+            "python",
+            &canon_root,
+            &wt_id,
+            generation,
+            &py_cfg,
+            &py_tree,
+            &empty_hash,
+            symbols,
+            paths,
+            &mut snapshots,
+            &mut prev_exports,
+            |r, id| index_python_worktree(&r, &id).map(Some),
+        )
+        .await?;
+
+        // 6. C / C++ semantic graph
+        self.refresh_generic_semantic_index(
+            "cpp",
+            &canon_root,
+            &wt_id,
+            generation,
+            &cpp_cfg,
+            &cpp_tree,
+            &empty_hash,
+            symbols,
+            paths,
+            &mut snapshots,
+            &mut prev_exports,
+            |r, id| index_cpp_worktree(&r, &id).map(Some),
+        )
+        .await?;
+
+        // 7. Standalone multi-language SCIP overlay (`OLEM_SCIP_PATH` or `<root>/index.scip`)
+        self.refresh_generic_semantic_index(
+            "scip",
+            &canon_root,
+            &wt_id,
+            generation,
+            &scip_cfg,
+            &scip_tree,
+            &empty_hash,
+            symbols,
+            paths,
+            &mut snapshots,
+            &mut prev_exports,
+            |r, id| index_external_scip_worktree(&r, &id),
+        )
+        .await?;
 
         Ok((snapshots, prev_exports))
     }

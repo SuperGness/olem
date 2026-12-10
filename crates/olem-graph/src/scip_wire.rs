@@ -638,3 +638,70 @@ pub fn extract_edges_from_scip(
 
     Some(edges)
 }
+
+pub const SCIP_OVERLAY_VERSION: &str = "scip-overlay-v1";
+
+fn resolve_scip_index_path(root: &Path) -> Option<std::path::PathBuf> {
+    if let Ok(env_path) = std::env::var("OLEM_SCIP_PATH")
+        && !env_path.trim().is_empty()
+    {
+        let p = std::path::PathBuf::from(env_path);
+        return p.is_file().then_some(p);
+    }
+    let default_p = root.join("index.scip");
+    default_p.is_file().then_some(default_p)
+}
+
+/// Computes `(config_hash, tree_stamp)` for an external SCIP index (`OLEM_SCIP_PATH` or `<root>/index.scip`),
+/// returning `empty_hash` as `tree_stamp` when no SCIP file is present.
+pub fn compute_scip_stamps(root: &Path) -> (String, String) {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut cfg = blake3::Hasher::new();
+    cfg.update(SCIP_OVERLAY_VERSION.as_bytes());
+    let Some(scip_path) = resolve_scip_index_path(&canon_root) else {
+        return (
+            cfg.finalize().to_hex().to_string(),
+            crate::semantic_common::empty_tree_stamp(),
+        );
+    };
+    cfg.update(b"\0");
+    cfg.update(scip_path.to_string_lossy().as_bytes());
+    let stamp = crate::search::cached_file_blake3(&scip_path)
+        .map(|h| blake3::Hash::from_bytes(h).to_hex().to_string())
+        .unwrap_or_else(crate::semantic_common::empty_tree_stamp);
+    (cfg.finalize().to_hex().to_string(), stamp)
+}
+
+/// Loads `EdgeSource::Scip` exact edges from an external SCIP index across ALL languages in the worktree
+/// (Go, Java, Python, C/C++, Rust, TypeScript/JS).
+pub fn index_external_scip_worktree(
+    root: &Path,
+    worktree_id: &str,
+) -> anyhow::Result<Option<olem_proto::SemanticIndexSnapshot>> {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let (config_hash, tree_stamp) = compute_scip_stamps(&canon_root);
+    if tree_stamp == crate::semantic_common::empty_tree_stamp() {
+        return Ok(None);
+    }
+    let Some(scip_path) = resolve_scip_index_path(&canon_root) else {
+        return Ok(None);
+    };
+    let Ok(bytes) = std::fs::read(&scip_path) else {
+        return Ok(None);
+    };
+    let idx = decode_scip_index(&bytes);
+    let Some(edges) = extract_edges_from_scip(&canon_root, &idx, "all", EdgeSource::Scip) else {
+        return Ok(None);
+    };
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(olem_proto::SemanticIndexSnapshot {
+        worktree_id: worktree_id.to_string(),
+        lang: "scip".to_string(),
+        config_hash,
+        tree_stamp,
+        edges,
+        exports: Vec::new(),
+    }))
+}
