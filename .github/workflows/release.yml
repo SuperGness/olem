@@ -157,7 +157,7 @@ jobs:
       - name: Assemble release bundle & render Homebrew Formula
         run: |
           cat dist/releases/*.sha256 > dist/releases/SHA256SUMS
-          cp install.sh install.ps1 dist/releases/
+          cp install.sh install.ps1 uninstall.sh uninstall.ps1 dist/releases/
 
           node scripts/render-homebrew-formula.mjs \
             --version "${RELEASE_TAG#v}" \

@@ -139,6 +139,16 @@ fn dsh_has_olem_patch(dsh_dir: &Path) -> bool {
     let profiles_dir = dsh_dir.join("profiles");
     if let Ok(entries) = fs::read_dir(profiles_dir) {
         for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| !n.starts_with('.') && n != "node_modules")
+            {
+                continue;
+            }
             let patch = entry.path().join("cordis.patch.yml");
             if fs::read_to_string(&patch)
                 .ok()

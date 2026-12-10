@@ -5,11 +5,18 @@ Cross-host AI coding acceleration & deterministic verification engine for **Clau
 ## Quick Start
 
 ```bash
-# Zero-config global activation across all detected AI coding hosts:
+# Detect installed AI coding tools and interactively select which hosts to configure:
 npx -y @olemer/cli setup
+
+# Non-interactive / CI setup (auto-configure detected hosts or specify explicitly):
+npx -y @olemer/cli setup --yes
+npx -y @olemer/cli setup --host agy,claude
 
 # Verify host connections, MCP schema budget, and daemon health:
 npx -y @olemer/cli doctor
+
+# Interactively select configured hosts to remove Olem from (preserves user configs):
+npx -y @olemer/cli uninstall
 ```
 
 Or install globally:

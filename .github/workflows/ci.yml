@@ -61,3 +61,5 @@ jobs:
           fi
           HOME=/tmp/olem-ci-home sh ./install.sh --from-archive /tmp/olem-ci.tar.gz --install-dir /tmp/olem-ci-bin --mode full
           /tmp/olem-ci-bin/olem doctor --json
+          sh -n ./uninstall.sh
+          HOME=/tmp/olem-ci-home sh ./uninstall.sh --install-dir /tmp/olem-ci-bin --yes

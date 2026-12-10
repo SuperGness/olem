@@ -58,6 +58,21 @@ pub fn extract_managed_block_version(content: &str) -> Option<String> {
     }
 }
 
+/// Extracts the `mode=<lite|full|ultra>` stamp embedded inside an `OLEM_MANAGED` workflow heading, if present.
+pub fn extract_managed_block_mode(content: &str) -> Option<String> {
+    let start = content.find(CLAUDE_BLOCK_START)?;
+    let end = content[start..].find(CLAUDE_BLOCK_END)? + start;
+    let slice = &content[start..end];
+    let first_heading = slice.lines().find(|l| l.starts_with("## Olem "))?;
+    let mode_pos = first_heading.find("mode=")?;
+    let after = &first_heading[mode_pos + 5..];
+    let mode = after.split([',', ')']).next()?.trim();
+    match mode {
+        "lite" | "full" | "ultra" => Some(mode.to_string()),
+        _ => None,
+    }
+}
+
 const CLAUDE_ALL_OLEM_TOOLS: [&str; 5] = [
     "mcp__olem__olem_explore",
     "mcp__olem__olem_apply",
@@ -69,6 +84,8 @@ const CLAUDE_HOOK_MARKER_SESSION_START: &str = " hook session-start --host claud
 const CLAUDE_HOOK_MARKER_PRE_COMPACT: &str = " hook pre-compact --host claude";
 const CLAUDE_HOOK_MARKER_PRE_TOOL_USE: &str = " hook pre-tool-use --host claude";
 const CLAUDE_HOOK_MARKER_POST_TOOL_USE: &str = " hook post-tool-use --host claude";
+const CODEX_HOOK_MARKER_SESSION_START: &str = " hook session-start --host codex";
+const CODEX_HOOK_MARKER_PRE_COMPACT: &str = " hook pre-compact --host codex";
 
 fn active_tool_names(mode: OlemMode) -> &'static [&'static str] {
     match mode {
@@ -87,15 +104,16 @@ fn claude_managed_rules(mode: OlemMode) -> String {
     let extra = if mode == OlemMode::Lite {
         ""
     } else {
-        "\n- `olem_impact` before cross-file edits only (callers, `=== Git Co-Changes ===` — trust directly; skip `git log` — & backward slices); `olem_code_mode` for read-only TS batches."
+        "\n- **Signature / type / schema change**: call `olem_impact` first (skip on body-only bugfixes); trust attached caller & `Git Co-Changes` slices (skip re-reads/`git log`). `olem_code_mode` for TS batches."
     };
     format!(
         r#"{CLAUDE_BLOCK_START}
 ## Olem Workflow (mode={}, v{})
 
-1. **Turn-1 Batched Explore**: `mcp__olem__*` tools are preloaded — call them directly, never through `ToolSearch`. Trust `[olem L0 map]` (`other:` lists sibling modules, schemas, tests). Never fall back to `Bash` `rg`/`grep`/`find`/`cat` loops — batch all `queries`, `outline_paths`, and `read_files` (`path`, `path:s-e`, `path#Sym`) in ONE `olem_explore` call. `Matches` include definitions (full signature) + callers (`@ Scope`) — answer lookups directly.{extra}
-2. **Strict Scope + Inline Verify**: Edit ONLY task-requested files via `olem_apply` with minimal hunks — `{{path, target, replacement}}`, or for 6+ line blocks you already read `{{path, start_line, end_line, rev, replacement}}` (`rev` from the `Slice` header; no old text needed) (`best_effort: true` for >=3 files, `verify: "affected"` or `"full"`). Do not create unrequested files (`.gitignore`/docs) or run unrequested linters. Once `verify PASSED` appears, reply immediately without re-reading, `git diff`, or re-running tests. Run tests/builds only via `olem_verify` or `olem_apply` `verify` (failure logs return folded), never raw shell.
-3. **Partial Commit**: Fix only `failed_files` on `partially_committed`.
+Call preloaded `mcp__olem__*` directly (never through `ToolSearch`); trust `[olem L0 map]` and skip raw shell `rg`/`grep`/test loops:
+- **Tests / bugfix**: run `olem_verify` first (auto-detects tests; returns folded failures + suspect slices).
+- **Locate / trace**: use `olem_explore`. Known symbol -> `queries` only (no speculative `outline_paths`/whole-file reads; decisive defs auto-attach). Batch slices for unknown modules; cite `Ldef` directly.{extra}
+- **Edit**: minimal `olem_apply` (`{{path, target, replacement}}` or 15+ line `{{path, start_line, end_line, rev, replacement}}`; `verify:"affected"|"full"`, `best_effort:true` for >=3 files). Reply immediately on `verify PASSED`; fix only `failed_files` on `partially_committed`.
 {CLAUDE_BLOCK_END}"#,
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
@@ -114,22 +132,23 @@ fn agy_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
         .collect();
     let tool_list = eager_tools.join("`, `");
     let global_cwd_hint = if is_global {
-        " Pass `\"cwd\": \"<workspace_root>\"` in multi-root sessions."
+        " Pass `\"cwd\": \"<workspace_root>\"` in multi-root."
     } else {
         ""
     };
     let extra = if mode == OlemMode::Lite {
         ""
     } else {
-        "\n- `olem_impact` before cross-file edits only (callers, slices & `=== Git Co-Changes ===` — trust directly; skip `git log`). Call lazy `olem_code_mode` via `call_mcp_tool` (`olem_olem`/`olem_code_mode`) without reading schemas."
+        "\n- **Signature / type / schema change**: `olem_impact` first (skip on body-only bugfixes); trust attached caller/`Git Co-Changes` slices (skip `read_file`/`git log`). Lazy `olem_code_mode` via `call_mcp_tool`."
     };
     format!(
         r#"{CLAUDE_BLOCK_START}
 ## Olem Workflow (Antigravity, mode={}, v{})
 
-1. **Turn-1 Batched Explore**: Trust `[olem L0 map]` (`other:` lists sibling modules, schemas, tests). Batch `>=2` file reads, `path#Symbol` / `path:s-e` slices, `outline_paths`, and repo/git `queries` in ONE `olem_explore` (`mcp_olem_olem_olem_explore`, auto-fit <=9.5 KB; deferred ranges are listed for the next call) call on Turn 1 (`read_file` only for a single known file). Eager tools: `{tool_list}`; pass concise `toolSummary` and never read `mcp/olem/*.json`. `Matches` include definitions (full signature) + callers (`@ Scope`) — answer lookups directly.{global_cwd_hint}{extra}
-2. **Strict Scope + Immediate Finish**: Edit ONLY task-requested files via `olem_apply` with minimal hunks — `{{path, target, replacement}}`, or for 6+ line blocks you already read `{{path, start_line, end_line, rev, replacement}}` (`rev` from the `Slice` header; no old text needed) (`best_effort: true` for >=3 files, `verify: "affected"` or `"full"`). Keep reasoning direct; once `olem_apply` or `olem_verify` reports `verify PASSED`, reply immediately without `run_command`, `git diff`, `read_file`, or unrequested extras. Run tests/builds only via `olem_verify` or `olem_apply` `verify` (failure logs return folded), never raw shell.
-3. **Compaction**: `/compact` triggers `PreInvocation` to reset read dedup and inject Olem's continuity digest.
+Eager: `{tool_list}` (pass `toolSummary`; skip `mcp/olem/*.json`). Trust `[olem L0 map]`; avoid raw shell search/tests:{global_cwd_hint}
+- **Tests / bugfix**: `olem_verify` first (auto-detects tests; returns folded failures + suspect slices).
+- **Locate / trace**: `mcp_olem_olem_olem_explore` (<=9.5 KB; issue deferred ranges in parallel; `read_file` for 1 known file). Known symbol -> `queries` only (no speculative outlines/whole-file reads); cite `Ldef` directly.{extra}
+- **Edit**: minimal `olem_apply` (`target`/`replacement` or 15+ line `start_line`/`end_line`/`rev`; `verify:"affected"|"full"`, `best_effort:true` >=3 files). Stop on `verify PASSED`; `/compact` resets dedup.
 {CLAUDE_BLOCK_END}"#,
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
@@ -137,19 +156,19 @@ fn agy_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
 }
 
 fn codex_managed_rules(mode: OlemMode) -> String {
-    let tool_list = active_tool_names(mode).join("`, `");
     let extra = if mode == OlemMode::Lite {
         ""
     } else {
-        "\n- `olem_impact` before cross-file edits only (callers, `=== Git Co-Changes ===` — trust directly; skip `git log` — & backward slices); `olem_code_mode` for read-only TS batches."
+        "\n- **Signature / type / schema change**: `await tools.mcp__olem__olem_impact({symbols, paths})` first (skip on body-only bugfixes); trust attached caller/`Git Co-Changes` slices (skip `git log`)."
     };
     format!(
         r#"{CLAUDE_BLOCK_START}
 ## Olem Workflow (Codex, mode={}, v{})
 
-1. **Turn-1 Batched Explore**: Trust `[olem L0 map]` from MCP `olem` instructions (`other:` lists sibling modules, schemas, tests). Always use Olem MCP tools (`{tool_list}`) INSTEAD OF shell `rg`/`grep`/`find`/`cat`/`ls` — pack `queries`, `outline_paths`, and `read_files` (`path`, `path:s-e`, `path#Sym`) in ONE `olem_explore` call on Turn 1 (skip reading `SKILL.md` when Olem MCP tools are active). `Matches` include definitions (full signature) + callers (`@ Scope`) — answer lookups directly.{extra}
-2. **Strict Scope + Immediate Finish**: Edit ONLY task-requested files via `olem_apply` with minimal hunks — `{{path, target, replacement}}`, or for 6+ line blocks you already read `{{path, start_line, end_line, rev, replacement}}` (`rev` from the `Slice` header; no old text needed) (`best_effort: true` for >=3 files, `verify: "full"` or `"affected"`). Never create unrequested files (`.gitignore`/docs) or run unrequested `clippy`/linters. Once `verify PASSED` appears, reply immediately without post-verify shell commands or `git diff`. Run tests/builds only via `olem_verify` or `olem_apply` `verify` (failure logs return folded), never raw shell.
-3. **Fallback**: Fix only `failed_files` on `partially_committed`; without MCP use `olem exec --root . -- <cmd>` and `olem exec-slice`.
+Call pre-bound `tools.mcp__olem__*` directly on Turn 1 (skip `ALL_TOOLS.filter`/`SKILL.md` & raw shell `rg`/`grep`/test loops):
+- **Tests / bugfix**: `await tools.mcp__olem__olem_verify({{scope:"full"|"affected"}})` first (auto-detects tests + suspect slices).
+- **Locate / trace**: `await tools.mcp__olem__olem_explore({{queries:[{{kind:"lexical"|"regex"|"git", pattern, args, path, glob}}], read_files:["path","path:1-80","path#Sym"]}})` (`pattern` must be a short identifier/keyword or regex like `"(?i)(quota|timeout)"`, NEVER a multi-word sentence; known symbol -> `queries` only; cite `Ldef` directly).{extra}
+- **Edit**: `await tools.mcp__olem__olem_apply({{edits:[{{path, target, replacement}}], verify:"full"|"affected", best_effort:true}})` (or 15+ line `start_line`/`end_line`/`rev`). Once `verify PASSED`, answer every part of the prompt directly (including root causes & citations) without post-verify shell commands or `git diff`; fix only `failed_files` on `partially_committed`.
 {CLAUDE_BLOCK_END}"#,
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
@@ -157,23 +176,19 @@ fn codex_managed_rules(mode: OlemMode) -> String {
 }
 
 fn dsh_managed_rules(mode: OlemMode) -> String {
-    let tools = active_tool_names(mode)
-        .iter()
-        .map(|t| format!("`mcp__olem__{t}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
     let extra = if mode == OlemMode::Lite {
         ""
     } else {
-        "\n- `mcp__olem__olem_impact` before cross-file edits only (callers, `=== Git Co-Changes ===` — trust directly; skip `git log` — & slices); `mcp__olem__olem_code_mode` for read-only TS batches."
+        "\n- **Signature / type / schema change**: `mcp__olem__olem_impact` first (skip on body-only bugfixes; trust attached caller/`Git Co-Changes` slices, skip `git log`); `mcp__olem__olem_code_mode` for TS batches."
     };
     format!(
         r#"{CLAUDE_BLOCK_START}
 ## Olem Workflow (DeepSeek Harness, mode={}, v{})
 
-1. **Turn-1 Batched Explore**: Trust `[olem L0 map]` in `mcp:olem` (`other:` lists sibling modules, schemas, tests). Always use `mcp__olem__olem_explore` INSTEAD OF built-in `grep`/`glob`/`bash ls` or multi-file `read` (even for 1-step constant/symbol lookups) — pack `queries`, `outline_paths`, and `read_files` (`path`, `path:s-e`, `path#Sym`) in ONE Turn-1 call. Tools: {tools} (skip `skill` for `olem`). `Matches` include definitions (full signature) + callers (`@ Scope`) — answer lookups directly.{extra}
-2. **Strict Scope + Immediate Finish**: Edit ONLY task-requested files via `mcp__olem__olem_apply` with minimal hunks — `{{path, target, replacement}}`, or for 6+ line blocks you already read `{{path, start_line, end_line, rev, replacement}}` (`rev` from the `Slice` header; no old text needed) (`best_effort: true` for >=3 files, `verify: "full"` or `"affected"`). Never create unrequested files (`.gitignore`/docs) or run unrequested `clippy`/linters. Once `verify PASSED` appears, reply immediately — do NOT re-read edited files, run `git diff`, or re-run tests via `bash`. Run tests/builds only via `mcp__olem__olem_verify` or `mcp__olem__olem_apply` `verify` (failure logs return folded), never raw shell.
-3. **Fallback**: Fix only `failed_files` on `partially_committed`; without MCP use `olem exec` / `olem exec-slice`.
+ALWAYS call `mcp__olem__*` INSTEAD OF built-in `bash`/`read`/`grep`/`glob` (skip `skill` for `olem`) — NEVER use `bash` (`ls`/`grep`/`cat`/`git`/`cargo`) or `read` (even for 1-step lookups, `git status`/`ls-files`/`check-ignore`, or `.env` audits: `[olem L0 map]` `other:` lists files & `[Redacted sensitive paths]` lists safe `.env` keys):
+- **Tests / bugfix**: `mcp__olem__olem_verify` first (auto-detects tests + suspect slices); never run tests/builds via `bash`.
+- **Locate / trace**: `mcp__olem__olem_explore`. Known symbol -> `queries` only (no speculative outlines/whole-file reads; decisive defs auto-attach). Run deferred ranges in parallel; cite `Ldef`.{extra}
+- **Edit**: minimal `mcp__olem__olem_apply` (`target`/`replacement` or 15+ line `start_line`/`end_line`/`rev`; `verify:"full"|"affected"`, `best_effort:true` >=3 files). Once `verify PASSED`, reply immediately (no re-reads or `git diff`); fix only `failed_files` on `partially_committed`.
 {CLAUDE_BLOCK_END}"#,
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
@@ -193,6 +208,52 @@ fn dsh_managed_yaml_block(olem_cmd: &str, root_arg: &str, mode: OlemMode) -> Str
     )
 }
 
+fn is_yaml_blank_or_comment(line: &str) -> bool {
+    let t = line.trim();
+    t.is_empty() || t.starts_with('#')
+}
+
+fn is_yaml_empty_seq_line(line: &str) -> bool {
+    let without_comment = line.split('#').next().unwrap_or(line).trim();
+    without_comment
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .is_some_and(|inner| inner.trim().is_empty())
+}
+
+fn strip_empty_seq_placeholder_if_only_yaml(text: &str) -> String {
+    let mut saw_empty_seq = false;
+    for line in text.lines() {
+        if is_yaml_blank_or_comment(line) {
+            continue;
+        }
+        if is_yaml_empty_seq_line(line) {
+            saw_empty_seq = true;
+            continue;
+        }
+        // Real YAML content exists (e.g. `- id: ...`); preserve verbatim.
+        return text.to_string();
+    }
+    if !saw_empty_seq {
+        return text.to_string();
+    }
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| !is_yaml_empty_seq_line(line))
+        .collect();
+    let joined = kept.join("\n");
+    let trimmed_end = joined.trim_end_matches('\n');
+    if trimmed_end.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed_end}\n")
+    }
+}
+
+fn is_dsh_profile_dir_name(name: &str) -> bool {
+    !name.starts_with('.') && name != "node_modules"
+}
+
 fn upsert_yaml_managed_block(existing: &str, block: &str) -> String {
     if let (Some(start), Some(end_marker)) = (
         existing.find(DSH_YAML_BLOCK_START),
@@ -200,19 +261,22 @@ fn upsert_yaml_managed_block(existing: &str, block: &str) -> String {
     ) && end_marker >= start
     {
         let end = end_marker + DSH_YAML_BLOCK_END.len();
-        let mut out = String::with_capacity(existing.len() + block.len());
-        out.push_str(&existing[..start]);
+        let before_clean = strip_empty_seq_placeholder_if_only_yaml(&existing[..start]);
+        let after_clean = strip_empty_seq_placeholder_if_only_yaml(&existing[end..]);
+        let mut out = String::with_capacity(before_clean.len() + block.len() + after_clean.len());
+        out.push_str(&before_clean);
         out.push_str(block);
-        out.push_str(&existing[end..]);
+        out.push_str(&after_clean);
         return out;
     }
-    let trimmed = existing.trim();
-    if trimmed.is_empty() || trimmed == "[]" {
+    let cleaned = strip_empty_seq_placeholder_if_only_yaml(existing);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
         format!("{block}\n")
-    } else if existing.ends_with('\n') {
-        format!("{existing}\n{block}\n")
+    } else if cleaned.ends_with('\n') {
+        format!("{cleaned}\n{block}\n")
     } else {
-        format!("{existing}\n\n{block}\n")
+        format!("{cleaned}\n\n{block}\n")
     }
 }
 
@@ -229,11 +293,20 @@ fn remove_yaml_managed_block(existing: &str) -> String {
     let end = end_marker + DSH_YAML_BLOCK_END.len();
     let before = existing[..start].trim_end_matches('\n');
     let after = existing[end..].trim_start_matches('\n');
-    match (before.is_empty(), after.is_empty()) {
-        (true, true) => String::new(),
+    let remaining = match (before.is_empty(), after.is_empty()) {
+        (true, true) => return String::new(),
         (false, true) => format!("{before}\n"),
         (true, false) => format!("{after}\n"),
         (false, false) => format!("{before}\n\n{after}"),
+    };
+    let has_yaml_content = remaining
+        .lines()
+        .any(|line| !is_yaml_blank_or_comment(line));
+    if has_yaml_content {
+        remaining
+    } else {
+        // Only comments remain; emit `[]` so DSH's YAML array parser still receives a valid list.
+        format!("{remaining}[]\n")
     }
 }
 
@@ -462,8 +535,18 @@ pub fn find_olem_in_path() -> Option<PathBuf> {
     None
 }
 
+fn same_canonical_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
 fn resolve_install_command(opts: &InstallOptions) -> (String, Vec<String>) {
-    if find_olem_in_path().is_some() {
+    if let Some(path_bin) = find_olem_in_path() {
+        if opts.olem_binary.is_file() && !same_canonical_file(&opts.olem_binary, &path_bin) {
+            return (opts.olem_binary.to_string_lossy().into_owned(), Vec::new());
+        }
         return ("olem".to_string(), Vec::new());
     }
     if opts.olem_binary.is_file() {
@@ -790,13 +873,129 @@ pub fn uninstall_claude(target_dir: &Path, dry_run: bool) -> Result<InstallRepor
     })
 }
 
+fn upsert_codex_hooks_file(
+    hooks_path: &Path,
+    olem_cmd: &str,
+    dry_run: bool,
+) -> Result<FilePlanAction> {
+    let mut root_obj: Map<String, Value> = if hooks_path.exists() {
+        let raw = fs::read_to_string(hooks_path)
+            .with_context(|| format!("failed to read {}", hooks_path.display()))?;
+        let parsed: Value = serde_json::from_str(&raw)
+            .with_context(|| format!("invalid JSON in {}", hooks_path.display()))?;
+        parsed
+            .as_object()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("{} root must be a JSON object", hooks_path.display()))?
+    } else {
+        Map::new()
+    };
+
+    let hooks_val = root_obj
+        .entry("hooks".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let hooks_obj = hooks_val.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!("hooks in {} must be a JSON object", hooks_path.display())
+    })?;
+
+    upsert_claude_hook_event(
+        hooks_obj,
+        "SessionStart",
+        CODEX_HOOK_MARKER_SESSION_START,
+        json!({
+            "hooks": [{
+                "type": "command",
+                "command": format_shell_hook_cmd(olem_cmd, "hook session-start --host codex"),
+                "timeout": 5
+            }]
+        }),
+    )?;
+    upsert_claude_hook_event(
+        hooks_obj,
+        "PreCompact",
+        CODEX_HOOK_MARKER_PRE_COMPACT,
+        json!({
+            "hooks": [{
+                "type": "command",
+                "command": format_shell_hook_cmd(olem_cmd, "hook pre-compact --host codex"),
+                "timeout": 5
+            }]
+        }),
+    )?;
+
+    let rendered = format!("{}\n", serde_json::to_string_pretty(&Value::Object(root_obj))?);
+    if !dry_run {
+        write_config_atomic_with_backup(hooks_path, &rendered)?;
+    }
+    Ok(FilePlanAction {
+        path: hooks_path.to_path_buf(),
+        action: "upsert Codex hooks.json (SessionStart + PreCompact, preserving user hooks)"
+            .to_string(),
+        applied: !dry_run,
+    })
+}
+
+fn remove_codex_hooks_file(hooks_path: &Path, dry_run: bool) -> Result<Option<FilePlanAction>> {
+    if !hooks_path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(hooks_path)?;
+    let mut parsed: Value = serde_json::from_str(&raw)?;
+    let mut changed = false;
+    let mut remove_entire_file = false;
+    if let Some(root_obj) = parsed.as_object_mut() {
+        if let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(Value::as_object_mut) {
+            changed |= remove_claude_hook_event(
+                hooks_obj,
+                "SessionStart",
+                CODEX_HOOK_MARKER_SESSION_START,
+            );
+            changed |=
+                remove_claude_hook_event(hooks_obj, "PreCompact", CODEX_HOOK_MARKER_PRE_COMPACT);
+            if hooks_obj.is_empty() {
+                root_obj.remove("hooks");
+            }
+        }
+        if changed && root_obj.is_empty() {
+            remove_entire_file = true;
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    if !dry_run {
+        if remove_entire_file {
+            let _ = fs::remove_file(hooks_path);
+            if let Some(parent) = hooks_path.parent()
+                && let Some(fname) = hooks_path.file_name().and_then(|n| n.to_str())
+            {
+                let _ = fs::remove_file(parent.join(format!("{fname}.olem.bak")));
+            }
+        } else {
+            let rendered = format!("{}\n", serde_json::to_string_pretty(&parsed)?);
+            write_config_atomic_with_backup(hooks_path, &rendered)?;
+        }
+    }
+    Ok(Some(FilePlanAction {
+        path: hooks_path.to_path_buf(),
+        action: if remove_entire_file {
+            "remove empty Codex hooks.json after stripping Olem hooks".to_string()
+        } else {
+            "remove Olem hooks from Codex hooks.json (preserving user hooks)".to_string()
+        },
+        applied: !dry_run,
+    }))
+}
+
 /// Installs Olem for Codex:
 /// - Upserts `[mcp_servers.olem]` into `<target_dir>/.codex/config.toml` preserving user tables
+/// - Upserts `SessionStart` + `PreCompact` hooks into `<target_dir>/.codex/hooks.json` (unless `[hooks]` exists in `config.toml`)
 /// - Writes `<target_dir>/.agents/skills/olem/SKILL.md` (with `olem exec-slice` guidance)
 /// - Upserts managed block into `<target_dir>/AGENTS.md` preserving user custom rules.
 pub fn install_codex(opts: &InstallOptions) -> Result<InstallReport> {
     let mut actions = Vec::new();
     let cfg_path = opts.target_dir.join(".codex").join("config.toml");
+    let hooks_path = opts.target_dir.join(".codex").join("hooks.json");
     let skill_path = opts
         .target_dir
         .join(".agents")
@@ -844,6 +1043,7 @@ pub fn install_codex(opts: &InstallOptions) -> Result<InstallReport> {
     servers.insert("olem", toml_edit::Item::Table(olem_tbl));
 
     let rendered_toml = doc.to_string();
+    let has_toml_hooks = doc.contains_key("hooks");
     if !opts.dry_run {
         write_config_atomic_with_backup(&cfg_path, &rendered_toml)?;
     }
@@ -855,6 +1055,14 @@ pub fn install_codex(opts: &InstallOptions) -> Result<InstallReport> {
         ),
         applied: !opts.dry_run,
     });
+
+    if !has_toml_hooks {
+        actions.push(upsert_codex_hooks_file(
+            &hooks_path,
+            &olem_cmd,
+            opts.dry_run,
+        )?);
+    }
 
     let skill_content = codex_skill_md(opts.mode);
     if !opts.dry_run {
@@ -896,6 +1104,7 @@ pub fn install_codex(opts: &InstallOptions) -> Result<InstallReport> {
 pub fn uninstall_codex(target_dir: &Path, dry_run: bool) -> Result<InstallReport> {
     let mut actions = Vec::new();
     let cfg_path = target_dir.join(".codex").join("config.toml");
+    let hooks_path = target_dir.join(".codex").join("hooks.json");
     let skill_dir = target_dir.join(".agents").join("skills").join("olem");
     let agents_md_path = target_dir.join("AGENTS.md");
 
@@ -921,6 +1130,10 @@ pub fn uninstall_codex(target_dir: &Path, dry_run: bool) -> Result<InstallReport
                 applied: !dry_run,
             });
         }
+    }
+
+    if let Some(act) = remove_codex_hooks_file(&hooks_path, dry_run)? {
+        actions.push(act);
     }
 
     if skill_dir.exists() {
@@ -1551,29 +1764,397 @@ pub fn ensure_permanent_global_binary(
     Ok((PathBuf::from("olem"), None, warnings))
 }
 
+/// Detailed detection & global configuration status for a supported AI coding host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DetectedHostInfo {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub detected: bool,
+    pub configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_mode: Option<String>,
+    pub signals: Vec<String>,
+}
+
+fn format_signal_path(path: &Path, home: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(home) {
+        let rel_str = rel.to_string_lossy();
+        if rel_str.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rel_str.replace('\\', "/"))
+        }
+    } else {
+        path.display().to_string()
+    }
+}
+
+fn json_file_has_olem_mcp(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("mcpServers")?.get("olem").cloned())
+        .is_some()
+}
+
+fn toml_file_has_olem_mcp(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.parse::<toml::Table>().ok())
+        .and_then(|t| t.get("mcp_servers")?.as_table()?.get("olem").cloned())
+        .is_some()
+}
+
+fn dsh_profiles_have_olem_patch(dsh_dir: &Path) -> bool {
+    let profiles_dir = dsh_dir.join("profiles");
+    if let Ok(entries) = fs::read_dir(profiles_dir) {
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(is_dsh_profile_dir_name)
+            {
+                continue;
+            }
+            let patch = entry.path().join("cordis.patch.yml");
+            if fs::read_to_string(&patch)
+                .ok()
+                .is_some_and(|s| s.contains("mcp-olem"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn read_managed_version(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| extract_managed_block_version(&raw))
+}
+
+fn read_managed_mode(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| extract_managed_block_mode(&raw))
+}
+
+#[cfg(target_os = "macos")]
+fn should_probe_system_apps(home_dir: &Path) -> bool {
+    let is_real_macos_home =
+        home_dir.parent() == Some(Path::new("/Users")) && home_dir.file_name().is_some();
+    if !is_real_macos_home {
+        return false;
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .is_some_and(|env_home| env_home == home_dir)
+}
+
+/// Inspects all supported AI coding hosts, returning detection signals and global Olem setup status.
+pub fn detect_host_statuses(paths: &GlobalHostPaths) -> Vec<DetectedHostInfo> {
+    let mut out = Vec::with_capacity(4);
+
+    // 1. Google Antigravity
+    {
+        let mut signals = Vec::new();
+        let agy_root = paths
+            .agy_config_dir
+            .parent()
+            .unwrap_or(&paths.agy_config_dir);
+        if agy_root.exists() {
+            signals.push(format_signal_path(agy_root, &paths.home_dir));
+        }
+        if find_executable_in_path("agy").is_some() {
+            signals.push("agy".to_string());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let user_app = paths
+                .home_dir
+                .join("Applications")
+                .join("Antigravity.app");
+            if user_app.exists() {
+                signals.push("~/Applications/Antigravity.app".to_string());
+            } else if should_probe_system_apps(&paths.home_dir)
+                && Path::new("/Applications/Antigravity.app").exists()
+            {
+                signals.push("/Applications/Antigravity.app".to_string());
+            }
+        }
+        let plugin_dir = paths.agy_config_dir.join("plugins").join("olem");
+        let rules_path = plugin_dir.join("rules").join("AGENTS.md");
+        let configured = plugin_dir.join("plugin.json").is_file()
+            && json_file_has_olem_mcp(&plugin_dir.join("mcp_config.json"));
+        let configured_version = if configured {
+            read_managed_version(&rules_path)
+        } else {
+            None
+        };
+        let configured_mode = if configured {
+            read_managed_mode(&rules_path)
+        } else {
+            None
+        };
+        let detected = !signals.is_empty() || configured;
+        out.push(DetectedHostInfo {
+            id: "agy",
+            display_name: "Google Antigravity",
+            detected,
+            configured,
+            configured_version,
+            configured_mode,
+            signals,
+        });
+    }
+
+    // 2. Claude Code
+    {
+        let mut signals = Vec::new();
+        if paths.claude_dir.exists() {
+            signals.push(format_signal_path(&paths.claude_dir, &paths.home_dir));
+        }
+        if paths.claude_json_path.exists() {
+            signals.push(format_signal_path(&paths.claude_json_path, &paths.home_dir));
+        }
+        if find_executable_in_path("claude").is_some() {
+            signals.push("claude".to_string());
+        }
+        let configured = json_file_has_olem_mcp(&paths.claude_json_path);
+        let rules_path = paths.claude_dir.join("CLAUDE.md");
+        let configured_version = if configured {
+            read_managed_version(&rules_path)
+        } else {
+            None
+        };
+        let configured_mode = if configured {
+            read_managed_mode(&rules_path)
+        } else {
+            None
+        };
+        let detected = !signals.is_empty() || configured;
+        out.push(DetectedHostInfo {
+            id: "claude",
+            display_name: "Claude Code",
+            detected,
+            configured,
+            configured_version,
+            configured_mode,
+            signals,
+        });
+    }
+
+    // 3. Codex CLI
+    {
+        let mut signals = Vec::new();
+        if paths.codex_dir.exists() {
+            signals.push(format_signal_path(&paths.codex_dir, &paths.home_dir));
+        }
+        if find_executable_in_path("codex").is_some() {
+            signals.push("codex".to_string());
+        }
+        let configured = toml_file_has_olem_mcp(&paths.codex_dir.join("config.toml"));
+        let rules_path = paths.codex_dir.join("AGENTS.md");
+        let configured_version = if configured {
+            read_managed_version(&rules_path)
+        } else {
+            None
+        };
+        let configured_mode = if configured {
+            read_managed_mode(&rules_path)
+        } else {
+            None
+        };
+        let detected = !signals.is_empty() || configured;
+        out.push(DetectedHostInfo {
+            id: "codex",
+            display_name: "Codex CLI",
+            detected,
+            configured,
+            configured_version,
+            configured_mode,
+            signals,
+        });
+    }
+
+    // 4. DeepSeek Harness (dsh)
+    {
+        let mut signals = Vec::new();
+        if paths.dsh_dir.exists() {
+            signals.push(format_signal_path(&paths.dsh_dir, &paths.home_dir));
+        }
+        if find_executable_in_path("dsh").is_some() {
+            signals.push("dsh".to_string());
+        }
+        let configured = dsh_profiles_have_olem_patch(&paths.dsh_dir);
+        let rules_path = paths.dsh_dir.join("AGENTS.md");
+        let configured_version = if configured {
+            read_managed_version(&rules_path)
+        } else {
+            None
+        };
+        let configured_mode = if configured {
+            read_managed_mode(&rules_path)
+        } else {
+            None
+        };
+        let detected = !signals.is_empty() || configured;
+        out.push(DetectedHostInfo {
+            id: "dsh",
+            display_name: "DeepSeek Harness (dsh)",
+            detected,
+            configured,
+            configured_version,
+            configured_mode,
+            signals,
+        });
+    }
+
+    out
+}
+
 /// Auto-detects which supported AI coding hosts are installed on this machine.
 pub fn detect_installed_hosts(paths: &GlobalHostPaths) -> Vec<&'static str> {
-    let mut detected = Vec::new();
-    let agy_root = paths
-        .agy_config_dir
-        .parent()
-        .unwrap_or(&paths.agy_config_dir);
-    if agy_root.exists() || find_executable_in_path("agy").is_some() {
-        detected.push("agy");
-    }
-    if paths.claude_dir.exists()
-        || paths.claude_json_path.exists()
-        || find_executable_in_path("claude").is_some()
+    detect_host_statuses(paths)
+        .into_iter()
+        .filter(|h| h.detected)
+        .map(|h| h.id)
+        .collect()
+}
+
+/// Inspects a workspace directory for Olem host integrations (used by workspace-scoped uninstall).
+pub fn detect_workspace_host_statuses(ws: &Path) -> Vec<DetectedHostInfo> {
+    let mut out = Vec::with_capacity(4);
+
+    // 1. Google Antigravity
     {
-        detected.push("claude");
+        let plugin_dir = ws.join(".agents").join("plugins").join("olem");
+        let rules_path = plugin_dir.join("rules").join("AGENTS.md");
+        let configured = plugin_dir.join("plugin.json").is_file()
+            && json_file_has_olem_mcp(&plugin_dir.join("mcp_config.json"));
+        let configured_version = if configured {
+            read_managed_version(&rules_path)
+        } else {
+            None
+        };
+        let configured_mode = if configured {
+            read_managed_mode(&rules_path)
+        } else {
+            None
+        };
+        let signals = if configured {
+            vec![".agents/plugins/olem".to_string()]
+        } else {
+            Vec::new()
+        };
+        out.push(DetectedHostInfo {
+            id: "agy",
+            display_name: "Google Antigravity",
+            detected: configured || ws.join(".agents").exists(),
+            configured,
+            configured_version,
+            configured_mode,
+            signals,
+        });
     }
-    if paths.codex_dir.exists() || find_executable_in_path("codex").is_some() {
-        detected.push("codex");
+
+    // 2. Claude Code
+    {
+        let mcp = ws.join(".mcp.json");
+        let claude_md = ws.join("CLAUDE.md");
+        let configured = json_file_has_olem_mcp(&mcp)
+            || read_managed_version(&claude_md).is_some();
+        let configured_version = read_managed_version(&claude_md);
+        let configured_mode = read_managed_mode(&claude_md);
+        let mut signals = Vec::new();
+        if json_file_has_olem_mcp(&mcp) {
+            signals.push(".mcp.json".to_string());
+        }
+        if configured_version.is_some() {
+            signals.push("CLAUDE.md".to_string());
+        }
+        out.push(DetectedHostInfo {
+            id: "claude",
+            display_name: "Claude Code",
+            detected: configured || ws.join(".claude").exists(),
+            configured,
+            configured_version,
+            configured_mode,
+            signals,
+        });
     }
-    if paths.dsh_dir.exists() || find_executable_in_path("dsh").is_some() {
-        detected.push("dsh");
+
+    // 3. Codex CLI
+    {
+        let cfg = ws.join(".codex").join("config.toml");
+        let agents_md = ws.join("AGENTS.md");
+        let configured = toml_file_has_olem_mcp(&cfg)
+            || ws.join(".agents").join("skills").join("olem").exists();
+        let configured_version = if configured {
+            read_managed_version(&agents_md)
+        } else {
+            None
+        };
+        let configured_mode = if configured {
+            read_managed_mode(&agents_md)
+        } else {
+            None
+        };
+        let mut signals = Vec::new();
+        if toml_file_has_olem_mcp(&cfg) {
+            signals.push(".codex/config.toml".to_string());
+        }
+        out.push(DetectedHostInfo {
+            id: "codex",
+            display_name: "Codex CLI",
+            detected: configured || ws.join(".codex").exists(),
+            configured,
+            configured_version,
+            configured_mode,
+            signals,
+        });
     }
-    detected
+
+    // 4. DeepSeek Harness (dsh)
+    {
+        let patch = ws.join(".dsh").join("olem.patch.yml");
+        let agents_md = ws.join("AGENTS.md");
+        let configured = fs::read_to_string(&patch)
+            .ok()
+            .is_some_and(|s| s.contains("mcp-olem"))
+            || ws.join(".dsh").join("skills").join("olem").exists();
+        let configured_version = if configured {
+            read_managed_version(&agents_md)
+        } else {
+            None
+        };
+        let configured_mode = if configured {
+            read_managed_mode(&agents_md)
+        } else {
+            None
+        };
+        let mut signals = Vec::new();
+        if patch.is_file() {
+            signals.push(".dsh/olem.patch.yml".to_string());
+        }
+        out.push(DetectedHostInfo {
+            id: "dsh",
+            display_name: "DeepSeek Harness (dsh)",
+            detected: configured || ws.join(".dsh").exists(),
+            configured,
+            configured_version,
+            configured_mode,
+            signals,
+        });
+    }
+
+    out
 }
 
 fn dsh_global_managed_yaml_block(olem_cmd: &str, mode: OlemMode) -> String {
@@ -2011,6 +2592,7 @@ pub fn install_codex_global(
     let olem_cmd = resolved_bin.to_string_lossy().into_owned();
 
     let cfg_path = paths.codex_dir.join("config.toml");
+    let hooks_path = paths.codex_dir.join("hooks.json");
     let skill_path = paths.codex_dir.join("skills").join("olem").join("SKILL.md");
     let agents_md_path = paths.codex_dir.join("AGENTS.md");
 
@@ -2049,6 +2631,7 @@ pub fn install_codex_global(
     servers.insert("olem", toml_edit::Item::Table(olem_tbl));
 
     let rendered_toml = doc.to_string();
+    let has_toml_hooks = doc.contains_key("hooks");
     if !dry_run {
         write_config_atomic_with_backup(&cfg_path, &rendered_toml)?;
     }
@@ -2060,6 +2643,10 @@ pub fn install_codex_global(
         ),
         applied: !dry_run,
     });
+
+    if !has_toml_hooks {
+        actions.push(upsert_codex_hooks_file(&hooks_path, &olem_cmd, dry_run)?);
+    }
 
     let skill_content = codex_skill_md(mode);
     if !dry_run {
@@ -2098,6 +2685,7 @@ pub fn install_codex_global(
 pub fn uninstall_codex_global(paths: &GlobalHostPaths, dry_run: bool) -> Result<InstallReport> {
     let mut actions = Vec::new();
     let cfg_path = paths.codex_dir.join("config.toml");
+    let hooks_path = paths.codex_dir.join("hooks.json");
     let skill_dir = paths.codex_dir.join("skills").join("olem");
     let agents_md_path = paths.codex_dir.join("AGENTS.md");
 
@@ -2122,6 +2710,10 @@ pub fn uninstall_codex_global(paths: &GlobalHostPaths, dry_run: bool) -> Result<
                 applied: !dry_run,
             });
         }
+    }
+
+    if let Some(act) = remove_codex_hooks_file(&hooks_path, dry_run)? {
+        actions.push(act);
     }
 
     if skill_dir.exists() {
@@ -2185,7 +2777,7 @@ pub fn install_dsh_global(
             for entry in entries.flatten() {
                 if entry.path().is_dir()
                     && let Some(name) = entry.file_name().to_str()
-                    && !name.starts_with('.')
+                    && is_dsh_profile_dir_name(name)
                 {
                     target_profiles.push(name.to_string());
                 }
@@ -2271,6 +2863,7 @@ pub fn uninstall_dsh_global(
         for entry in entries.flatten() {
             if entry.path().is_dir()
                 && let Some(name) = entry.file_name().to_str()
+                && is_dsh_profile_dir_name(name)
             {
                 candidate_profiles.push(name.to_string());
             }
@@ -2281,6 +2874,31 @@ pub fn uninstall_dsh_global(
     for prof in &candidate_profiles {
         if let Some(act) = uninstall_dsh_profile(&paths.dsh_dir, prof, dry_run)? {
             actions.push(act);
+        }
+    }
+
+    if explicit_profile.is_none() {
+        let bogus_nm_patch = profiles_root.join("node_modules").join("cordis.patch.yml");
+        if bogus_nm_patch.is_file()
+            && let Ok(raw) = fs::read_to_string(&bogus_nm_patch)
+            && (raw.contains(DSH_YAML_BLOCK_START)
+                || strip_empty_seq_placeholder_if_only_yaml(&raw)
+                    .trim()
+                    .is_empty())
+        {
+            if !dry_run {
+                let _ = fs::remove_file(&bogus_nm_patch);
+                let _ = fs::remove_file(
+                    profiles_root
+                        .join("node_modules")
+                        .join("cordis.patch.yml.olem.bak"),
+                );
+            }
+            actions.push(FilePlanAction {
+                path: bogus_nm_patch,
+                action: "remove stray Olem-created node_modules/cordis.patch.yml".to_string(),
+                applied: !dry_run,
+            });
         }
     }
 
@@ -2547,7 +3165,14 @@ mod tests {
 
         let agents = fs::read_to_string(target.join("AGENTS.md")).unwrap();
         assert!(agents.contains("Always run migrations."));
+        assert!(agents.contains("tools.mcp__olem__olem_explore"));
         assert_eq!(agents.matches(CLAUDE_BLOCK_START).count(), 1);
+
+        let hooks_raw = fs::read_to_string(target.join(".codex/hooks.json")).unwrap();
+        let hooks_val: Value = serde_json::from_str(&hooks_raw).unwrap();
+        assert!(hooks_val["hooks"]["SessionStart"].is_array());
+        assert!(hooks_val["hooks"]["PreCompact"].is_array());
+        assert!(hooks_raw.contains("hook session-start --host codex"));
 
         uninstall_codex(target, false).unwrap();
         uninstall_codex(target, false).unwrap();
@@ -2563,6 +3188,7 @@ mod tests {
                 .is_none()
         );
         assert!(after_toml["mcp_servers"]["user_srv"].is_table());
+        assert!(!target.join(".codex/hooks.json").exists());
         assert!(!target.join(".agents/skills/olem").exists());
         assert_eq!(
             fs::read_to_string(target.join("AGENTS.md")).unwrap(),
@@ -2802,11 +3428,17 @@ mod tests {
             Some(env!("CARGO_PKG_VERSION"))
         );
 
+        let codex_hooks_raw = fs::read_to_string(gpaths.codex_dir.join("hooks.json")).unwrap();
+        assert!(codex_hooks_raw.contains("hook session-start --host codex"));
+        assert!(codex_hooks_raw.contains("hook pre-compact --host codex"));
+
         // Uninstall all 4 globally and confirm user settings remain intact
         uninstall_agy_global(&gpaths, false).unwrap();
         uninstall_claude_global(&gpaths, false).unwrap();
         uninstall_codex_global(&gpaths, false).unwrap();
         uninstall_dsh_global(&gpaths, None, false).unwrap();
+
+        assert!(!gpaths.codex_dir.join("hooks.json").exists());
 
         assert!(!gpaths.agy_config_dir.join("plugins/olem").exists());
         let claude_after: Value =
@@ -2823,5 +3455,141 @@ mod tests {
             fs::read_to_string(gpaths.dsh_dir.join("profiles/desktop/cordis.patch.yml")).unwrap();
         assert!(dsh_after.contains("root: !!js process.cwd()"));
         assert!(!dsh_after.contains("mcp-olem"));
+    }
+
+    #[test]
+    fn detect_host_statuses_reports_detection_signals_and_configured_versions() {
+        let dir = tempdir().unwrap();
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        let fake_bin = dir.path().join("olem");
+        fs::write(&fake_bin, b"#!/bin/sh\necho olem\n").unwrap();
+
+        let gpaths = GlobalHostPaths::under_home(&fake_home);
+        let before = detect_host_statuses(&gpaths);
+        assert_eq!(before.len(), 4);
+        let claude_before = before.iter().find(|h| h.id == "claude").unwrap();
+        assert!(claude_before.detected);
+        assert!(!claude_before.configured);
+        assert!(claude_before.signals.iter().any(|s| s == "~/.claude"));
+
+        install_claude_global(&gpaths, &fake_bin, OlemMode::Full, false).unwrap();
+
+        let after = detect_host_statuses(&gpaths);
+        let claude_after = after.iter().find(|h| h.id == "claude").unwrap();
+        assert!(claude_after.detected);
+        assert!(claude_after.configured);
+        assert_eq!(
+            claude_after.configured_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
+    fn dsh_yaml_upsert_replaces_commented_empty_array_and_skips_node_modules() {
+        let dir = tempdir().unwrap();
+        let fake_home = dir.path().join("home");
+        let headless = fake_home.join(".dsh/profiles/headless");
+        let node_modules = fake_home.join(".dsh/profiles/node_modules");
+        fs::create_dir_all(&headless).unwrap();
+        fs::create_dir_all(&node_modules).unwrap();
+
+        let default_headless = "# Your patch layer for this dsh profile:\n# a top-level YAML array.\n[]\n";
+        fs::write(headless.join("cordis.patch.yml"), default_headless).unwrap();
+
+        let fake_bin = dir.path().join("olem");
+        fs::write(&fake_bin, b"#!/bin/sh\necho olem\n").unwrap();
+        let gpaths = GlobalHostPaths::under_home(&fake_home);
+
+        install_dsh_global(&gpaths, &fake_bin, OlemMode::Full, None, false).unwrap();
+
+        // Must never pollute node_modules with a fake cordis.patch.yml
+        assert!(!node_modules.join("cordis.patch.yml").exists());
+
+        // Installed headless patch must preserve comments, strip `[]`, and contain valid YAML sequence
+        let installed = fs::read_to_string(headless.join("cordis.patch.yml")).unwrap();
+        assert!(installed.contains("# Your patch layer"));
+        assert!(!installed.lines().any(|l| l.trim() == "[]"));
+        assert!(installed.contains("- insert:"));
+        assert_eq!(installed.matches(DSH_YAML_BLOCK_START).count(), 1);
+
+        // Re-installing over a previously corrupted file (`[]` + managed block) repairs it
+        let corrupted = format!("{default_headless}\n{}", dsh_global_managed_yaml_block("/bin/olem", OlemMode::Full));
+        let repaired = upsert_yaml_managed_block(
+            &corrupted,
+            &dsh_global_managed_yaml_block("/bin/olem", OlemMode::Full),
+        );
+        assert!(repaired.contains("# Your patch layer"));
+        assert!(!repaired.lines().any(|l| l.trim() == "[]"));
+        assert_eq!(repaired.matches(DSH_YAML_BLOCK_START).count(), 1);
+
+        // Uninstalling restores a valid empty YAML array `[]` below the comments
+        uninstall_dsh_global(&gpaths, None, false).unwrap();
+        let uninstalled = fs::read_to_string(headless.join("cordis.patch.yml")).unwrap();
+        assert_eq!(uninstalled, default_headless);
+    }
+
+    #[test]
+    fn resolve_install_command_honors_explicit_binary_different_from_path() {
+        let dir = tempdir().unwrap();
+        let custom_bin = dir.path().join("custom-olem");
+        fs::write(&custom_bin, b"#!/bin/sh\necho custom\n").unwrap();
+        let opts = InstallOptions {
+            target_dir: dir.path().to_path_buf(),
+            olem_binary: custom_bin.clone(),
+            repo_root: dir.path().to_path_buf(),
+            mode: OlemMode::Full,
+            dry_run: true,
+        };
+        let (cmd, _warns) = resolve_install_command(&opts);
+        assert_eq!(cmd, custom_bin.to_string_lossy());
+    }
+
+    #[test]
+    fn compact_task_routed_host_rules_fit_budget_and_codex_omits_l0_map() {
+        for (name, rules, max_total, max_inner) in [
+            ("claude", claude_managed_rules(OlemMode::Full), 1_050, 1_000),
+            ("agy", agy_managed_rules(OlemMode::Full), 1_050, 1_000),
+            ("codex", codex_managed_rules(OlemMode::Full), 1_300, 1_250),
+            ("dsh", dsh_managed_rules(OlemMode::Full), 1_300, 1_250),
+        ] {
+            let inner = rules
+                .trim_start_matches(CLAUDE_BLOCK_START)
+                .trim_end_matches(CLAUDE_BLOCK_END)
+                .trim();
+            assert!(
+                rules.len() <= max_total && inner.len() <= max_inner,
+                "{name} rules exceeded budget: total={} B (cap {max_total}), inner={} B (cap {max_inner}):\n{rules}",
+                rules.len(),
+                inner.len()
+            );
+            assert_eq!(extract_managed_block_mode(&rules).as_deref(), Some("full"));
+            assert_eq!(
+                extract_managed_block_version(&rules).as_deref(),
+                Some(env!("CARGO_PKG_VERSION"))
+            );
+            assert!(
+                rules.contains("Signature / type / schema change"),
+                "{name} rules must narrow olem_impact trigger to signature/type/schema changes:\n{rules}"
+            );
+        }
+        let dsh = dsh_managed_rules(OlemMode::Full);
+        assert!(
+            dsh.contains("NEVER use `bash`"),
+            "DSH rules must explicitly forbid native bash/read fallback:\n{dsh}"
+        );
+        let codex = codex_managed_rules(OlemMode::Full);
+        assert!(
+            codex.contains("{kind:\"lexical\""),
+            "Codex rules must show explicit lexical/regex query object shape:\n{codex}"
+        );
+        assert!(
+            !codex.contains("L0 map"),
+            "Codex rules must not reference absent [olem L0 map]:\n{codex}"
+        );
+        assert!(
+            !codex.contains("Stop on `verify PASSED`"),
+            "Codex rules must not truncate post-verify explanations:\n{codex}"
+        );
     }
 }

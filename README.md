@@ -157,31 +157,45 @@ Antigravity 采用双层解析：L1 增量扫描 `transcript.jsonl`，剔除回�
 
 ## 快速开始
 
-### 1. 一键安装与全局激活（推荐）
+### 1. 一键安装与交互式宿主勾选（推荐）
 
-以下任一方式均会自动安装预编译单二进制（无需本机安装 Rust 工具链），并自动检测本机已安装的 **Claude Code**、**Google Antigravity**、**Codex CLI** 与 **DeepSeek Harness (`dsh`)** 完成全局激活：
+以下任一方式均会自动安装预编译单二进制（无需本机安装 Rust 工具链），并自动检测本机已安装的 **Google Antigravity**、**Claude Code**、**Codex CLI** 与 **DeepSeek Harness (`dsh`)**，进入交互式多选列表由你手动勾选需要接入的工具（`↑/↓` 移动、`Space` 勾选、`a` 全选、`d` 仅已检测、`Enter` 确认、`q`/`Esc` 取消）：
 
 #### 方式 A：通过 npm / `npx`（跨平台零配置）
 
 ```bash
-# 一次性下载平台原生二进制并自动激活全部已安装宿主
+# 下载平台原生二进制并打开交互式宿主勾选向导
 npx -y @olemer/cli setup
 
 # 或全局安装以便日常终端直调与升级
 npm install -g @olemer/cli
 olem setup
+
+# CI / 非交互式环境自动配置已检测到的宿主（或用 --host 指定）
+olem setup --yes
+olem setup --host agy,claude
 ```
 
 #### 方式 B：一键 Shell / PowerShell 脚本
 
 **macOS / Linux：**
 ```bash
+# 交互式检测已安装开发工具并手动勾选需要配置的宿主
 curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/install.sh | sh
+
+# 非交互式 / CI：自动配置已检测工具，或显式指定宿主
+curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/install.sh | sh -s -- --yes
+curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/install.sh | sh -s -- --host agy,claude
 ```
 
 **Windows (PowerShell)：**
 ```powershell
+# 交互式检测已安装开发工具并手动勾选需要配置的宿主
 irm https://raw.githubusercontent.com/SuperGness/olem/main/install.ps1 | iex
+
+# 非交互式 / CI：自动配置已检测工具，或显式指定宿主
+$env:OLEM_YES='1'; irm https://raw.githubusercontent.com/SuperGness/olem/main/install.ps1 | iex
+$env:OLEM_HOSTS='agy,claude'; irm https://raw.githubusercontent.com/SuperGness/olem/main/install.ps1 | iex
 ```
 
 #### 方式 C：Homebrew Tap（macOS / Linux）
@@ -211,12 +225,15 @@ cargo build --release -p olem-cli
 # 查看 PATH、5 工具 Schema 预算、各宿主配置状态与守护进程健康度
 olem doctor
 
-# 全局激活所有检测到的宿主（或通过 --host agy,claude 指定宿主）
+# 交互式检测并手动勾选需要配置的宿主（--yes 自动确认已检测宿主，--host 指定宿主，--all 配置全部）
 olem setup --mode full
+olem setup --host agy,claude --mode full
 
-# 仅针对单个宿主执行全局安装 / 卸载
+# 仅针对单个宿主执行全局安装 / 交互式卸载
 olem install --global --host agy --mode full
-olem uninstall --global --host agy
+olem uninstall                         # 交互式检测已配置宿主并手动勾选卸载
+olem uninstall --host agy,claude       # 指定宿主卸载（保留用户原有配置）
+olem uninstall --all --yes             # 非交互卸载全部已配置宿主
 
 # 团队项目级接入（写入目标仓库配置，支持 --dry-run 预览变更）
 olem install --host claude --target-dir /path/to/repo --mode full
@@ -227,6 +244,27 @@ dsh web --patch /path/to/repo/.dsh/olem.patch.yml
 
 # 单仓库卸载（仅移除 Olem 受管条目，完整保留用户原有配置）
 olem uninstall --host claude --target-dir /path/to/repo
+```
+
+#### 一键卸载脚本（交互式勾选宿主、二进制与缓存）
+
+**macOS / Linux：**
+```bash
+# 交互式勾选需要移除的宿主配置、olem 二进制与缓存（保留宿主内个人配置）
+curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/uninstall.sh | sh
+
+# 非交互卸载已配置宿主与二进制（加 --purge 同时清理缓存与 ~/.config/olem）
+curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/uninstall.sh | sh -s -- --yes
+curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/uninstall.sh | sh -s -- --host claude --keep-binary
+```
+
+**Windows (PowerShell)：**
+```powershell
+# 交互式勾选需要移除的宿主配置、olem.exe 与缓存（自动清理 User PATH）
+irm https://raw.githubusercontent.com/SuperGness/olem/main/uninstall.ps1 | iex
+
+# 非交互卸载（$env:OLEM_PURGE='1' 同时清理缓存与配置）
+$env:OLEM_YES='1'; irm https://raw.githubusercontent.com/SuperGness/olem/main/uninstall.ps1 | iex
 ```
 
 ### 运行模式
@@ -241,7 +279,7 @@ olem uninstall --host claude --target-dir /path/to/repo
 
 | 命令 | 用途 |
 | :--- | :--- |
-| `olem setup` | 自动检测本机宿主并完成一键全局激活（支持 `--host`、`--mode`、`--dry-run`） |
+| `olem setup` | 检测本机已安装宿主并提供交互式多选配置（支持 `--host`、`--all`、`--yes`、`--mode`、`--dry-run`） |
 | `olem doctor` | 自检二进制 `PATH`、MCP Schema 预算、四宿主配置状态与守护进程版本健康度 |
 | `olem mcp` | 启动 stdio MCP 服务（`--global` 启用跨仓库动态路由） |
 | `olem daemon` / `status` / `stop` | 管理仓库级守护进程 |
@@ -250,7 +288,7 @@ olem uninstall --host claude --target-dir /path/to/repo
 | `olem verify` | 快照隔离验证 |
 | `olem exec` | 经防火墙执行命令（脱敏、折叠噪音、保留失败详情） |
 | `olem exec-slice` | 计算函数内逆向切片 |
-| `olem install` / `uninstall` | 宿主接入管理（支持 `--global` 全局或 `--target-dir` 单仓库） |
+| `olem install` / `uninstall` | 宿主接入管理（支持交互式勾选、`--host` 多宿主、`--all`、`--yes`、`--global` 或 `--target-dir`） |
 | `olem gain` | 查看 Token 与缓存收益 |
 | `olem gc` | 清理验证构建缓存并压缩数据库 |
 | `olem audit-licenses` | 依赖许可证审计 |

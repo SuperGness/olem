@@ -1,5 +1,6 @@
 mod doctor;
 mod gain;
+mod setup_ui;
 
 #[global_allocator]
 static GLOBAL_ALLOC: olem_sandbox::ManagedTrackingAllocator =
@@ -10,11 +11,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 use olem_graph::{build_l0_map_fast, compute_worktree_l0_stamp};
 use olem_host::{
     DaemonClient, DaemonServer, GlobalHostPaths, InstallOptions, OlemEngine,
-    detect_installed_hosts, install_agy, install_agy_global, install_claude, install_claude_global,
-    install_codex, install_codex_global, install_dsh, install_dsh_global, install_dsh_profile,
-    run_stdio_mcp_global, run_stdio_mcp_with_options, uninstall_agy, uninstall_agy_global,
-    uninstall_claude, uninstall_claude_global, uninstall_codex, uninstall_codex_global,
-    uninstall_dsh, uninstall_dsh_global, uninstall_dsh_profile,
+    detect_host_statuses, detect_workspace_host_statuses, install_agy, install_agy_global,
+    install_claude, install_claude_global, install_codex, install_codex_global, install_dsh,
+    install_dsh_global, install_dsh_profile, run_stdio_mcp_global, run_stdio_mcp_with_options,
+    uninstall_agy, uninstall_agy_global, uninstall_claude, uninstall_claude_global,
+    uninstall_codex, uninstall_codex_global, uninstall_dsh, uninstall_dsh_global,
+    uninstall_dsh_profile,
 };
 use olem_proto::{
     ApplyRequest, DaemonRequest, DaemonResponse, DecodedFile, ExploreQuery, ExploreRequest,
@@ -208,11 +210,17 @@ enum Commands {
         #[arg(long)]
         var: Option<String>,
     },
-    /// Zero-config global onboarding: auto-detects installed AI hosts, stages binary, and activates Olem globally.
+    /// Global onboarding: detects installed AI coding tools and lets you interactively select which hosts to configure.
     Setup {
-        /// Specific hosts to configure globally (comma-separated: agy,claude,codex,dsh). Auto-detects when omitted.
+        /// Specific hosts to configure globally (comma-separated: agy,claude,codex,dsh). Skips interactive prompt.
         #[arg(long, value_enum, value_delimiter = ',')]
         host: Vec<CliHost>,
+        /// Configure all supported hosts (agy,claude,codex,dsh) without prompting.
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Non-interactive mode: auto-configure all detected hosts without prompting.
+        #[arg(short = 'y', long, default_value_t = false)]
+        yes: bool,
         #[arg(long, value_enum, default_value_t = CliMode::Full)]
         mode: CliMode,
         #[arg(long)]
@@ -258,14 +266,21 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
-    /// Uninstall Olem managed entries from a host directory or global user config (`--global`) while preserving user customizations.
+    /// Uninstall Olem managed entries from hosts (interactive selector when `--host` is omitted) while preserving user customizations.
     Uninstall {
-        #[arg(long, value_enum, default_value_t = CliHost::Claude)]
-        host: CliHost,
-        /// Target repository directory for workspace-scoped uninstall (defaults to `.` when `--global` is omitted).
+        /// Specific host(s) to uninstall (comma-separated: agy,claude,codex,dsh). Opens interactive selector when omitted in a terminal.
+        #[arg(long, value_enum, value_delimiter = ',')]
+        host: Vec<CliHost>,
+        /// Uninstall from all supported hosts without prompting.
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Non-interactive mode: uninstall from all configured hosts without prompting.
+        #[arg(short = 'y', long, default_value_t = false)]
+        yes: bool,
+        /// Target repository directory for workspace-scoped uninstall.
         #[arg(long)]
         target_dir: Option<PathBuf>,
-        /// Remove global user-level Olem configuration for the selected host.
+        /// Remove global user-level Olem configuration (default when `--target-dir` is omitted).
         #[arg(long, default_value_t = false)]
         global: bool,
         /// Optional DeepSeek Harness profile name to clean in `$DSH_HOME/profiles/<name>/cordis.patch.yml`.
@@ -276,6 +291,8 @@ enum Commands {
         dsh_home: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Audit locked Cargo dependencies against Olem's SPDX + Cargo '/' license policy.
     AuditLicenses {
@@ -449,6 +466,8 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
         }
         Commands::Setup {
             host,
+            all,
+            yes,
             mode,
             binary,
             dsh_profile,
@@ -464,27 +483,78 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
             if let Some(dh) = dsh_home {
                 gpaths.dsh_dir = dh;
             }
-            let selected_hosts: Vec<CliHost> = if !host.is_empty() {
-                host
-            } else {
-                let detected = detect_installed_hosts(&gpaths);
-                if detected.is_empty() {
-                    vec![CliHost::Agy, CliHost::Claude, CliHost::Codex]
-                } else {
-                    detected
-                        .into_iter()
-                        .filter_map(|name| match name {
-                            "agy" => Some(CliHost::Agy),
-                            "claude" => Some(CliHost::Claude),
-                            "codex" => Some(CliHost::Codex),
-                            "dsh" => Some(CliHost::Dsh),
-                            _ => None,
-                        })
-                        .collect()
-                }
+            let olem_mode: OlemMode = mode.into();
+            let host_statuses = detect_host_statuses(&gpaths);
+
+            let map_host_id = |name: &str| match name {
+                "agy" => Some(CliHost::Agy),
+                "claude" => Some(CliHost::Claude),
+                "codex" => Some(CliHost::Codex),
+                "dsh" => Some(CliHost::Dsh),
+                _ => None,
             };
 
-            let olem_mode: OlemMode = mode.into();
+            let selected_hosts: Vec<CliHost> = if !host.is_empty() {
+                let mut dedup = Vec::with_capacity(host.len());
+                for h in host {
+                    if !dedup.contains(&h) {
+                        dedup.push(h);
+                    }
+                }
+                dedup
+            } else if all {
+                vec![CliHost::Agy, CliHost::Claude, CliHost::Codex, CliHost::Dsh]
+            } else if !yes && !as_json && setup_ui::is_interactive_setup_terminal() {
+                match setup_ui::prompt_host_selection(
+                    &host_statuses,
+                    env!("CARGO_PKG_VERSION"),
+                    olem_mode.as_str(),
+                )? {
+                    setup_ui::PromptOutcome::Cancelled => return Ok(None),
+                    setup_ui::PromptOutcome::Confirmed(ids) => {
+                        if ids.is_empty() {
+                            println!(
+                                "Run `olem setup` anytime to configure AI coding hosts."
+                            );
+                            return Ok(None);
+                        }
+                        ids.into_iter().filter_map(map_host_id).collect()
+                    }
+                }
+            } else {
+                let detected: Vec<CliHost> = host_statuses
+                    .iter()
+                    .filter(|h| h.detected)
+                    .filter_map(|h| map_host_id(h.id))
+                    .collect();
+                if detected.is_empty() {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "version": env!("CARGO_PKG_VERSION"),
+                                "scope": "global",
+                                "mode": olem_mode,
+                                "dry_run": dry_run,
+                                "detected_hosts": [],
+                                "reports": [],
+                                "skipped": true,
+                                "message": "No supported AI coding hosts detected. Pass --host agy,claude,codex,dsh or --all to configure explicitly.",
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "No supported AI coding tools were detected on this machine (checked: agy, claude, codex, dsh)."
+                        );
+                        println!(
+                            "Run `olem setup` in an interactive terminal to select tools, or pass `--host agy,claude,codex,dsh` / `--all`."
+                        );
+                    }
+                    return Ok(None);
+                }
+                detected
+            };
+
             let mut reports = Vec::new();
             for h in selected_hosts {
                 let rep = match h {
@@ -616,43 +686,159 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
         }
         Commands::Uninstall {
             host,
+            all,
+            yes,
             target_dir,
             global,
             dsh_profile,
             dsh_home,
             dry_run,
+            json: as_json,
         } => {
-            if global {
+            let is_global = global || target_dir.is_none();
+            let map_host_id = |name: &str| match name {
+                "agy" => Some(CliHost::Agy),
+                "claude" => Some(CliHost::Claude),
+                "codex" => Some(CliHost::Codex),
+                "dsh" => Some(CliHost::Dsh),
+                _ => None,
+            };
+
+            let (gpaths_opt, ws_opt, host_statuses, scope_label) = if is_global {
                 let mut gpaths = GlobalHostPaths::from_env()?;
-                if let Some(dh) = dsh_home {
+                if let Some(dh) = dsh_home.clone() {
                     gpaths.dsh_dir = dh;
                 }
-                let report = match host {
-                    CliHost::Claude => uninstall_claude_global(&gpaths, dry_run)?,
-                    CliHost::Codex => uninstall_codex_global(&gpaths, dry_run)?,
-                    CliHost::Agy => uninstall_agy_global(&gpaths, dry_run)?,
-                    CliHost::Dsh => uninstall_dsh_global(&gpaths, dsh_profile.as_deref(), dry_run)?,
-                };
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                let statuses = detect_host_statuses(&gpaths);
+                (Some(gpaths), None, statuses, "scope=global")
             } else {
-                let resolved_target = target_dir.unwrap_or_else(|| PathBuf::from("."));
-                let report = match host {
-                    CliHost::Claude => uninstall_claude(&resolved_target, dry_run)?,
-                    CliHost::Codex => uninstall_codex(&resolved_target, dry_run)?,
-                    CliHost::Agy => uninstall_agy(&resolved_target, dry_run)?,
-                    CliHost::Dsh => {
-                        let mut rep = uninstall_dsh(&resolved_target, dry_run)?;
-                        if let Some(ref prof) = dsh_profile {
-                            let resolved_home = resolve_dsh_home_path(dsh_home)?;
-                            if let Some(act) = uninstall_dsh_profile(&resolved_home, prof, dry_run)?
-                            {
-                                rep.actions.push(act);
-                            }
-                        }
-                        rep
+                let ws = target_dir.unwrap_or_else(|| PathBuf::from("."));
+                let statuses = detect_workspace_host_statuses(&ws);
+                (None, Some(ws), statuses, "scope=workspace")
+            };
+
+            let selected_hosts: Vec<CliHost> = if !host.is_empty() {
+                let mut dedup = Vec::with_capacity(host.len());
+                for h in host {
+                    if !dedup.contains(&h) {
+                        dedup.push(h);
                     }
-                };
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                dedup
+            } else if all {
+                vec![CliHost::Agy, CliHost::Claude, CliHost::Codex, CliHost::Dsh]
+            } else if !yes && !as_json && setup_ui::is_interactive_setup_terminal() {
+                match setup_ui::prompt_uninstall_selection(
+                    &host_statuses,
+                    env!("CARGO_PKG_VERSION"),
+                    scope_label,
+                )? {
+                    setup_ui::PromptOutcome::Cancelled => return Ok(None),
+                    setup_ui::PromptOutcome::Confirmed(ids) => {
+                        if ids.is_empty() {
+                            return Ok(None);
+                        }
+                        ids.into_iter().filter_map(map_host_id).collect()
+                    }
+                }
+            } else {
+                let configured: Vec<CliHost> = host_statuses
+                    .iter()
+                    .filter(|h| h.configured)
+                    .filter_map(|h| map_host_id(h.id))
+                    .collect();
+                if configured.is_empty() {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "version": env!("CARGO_PKG_VERSION"),
+                                "scope": if is_global { "global" } else { "workspace" },
+                                "dry_run": dry_run,
+                                "reports": [],
+                                "skipped": true,
+                                "message": "No hosts have Olem configured.",
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "No hosts have Olem configured ({}). Nothing to uninstall.",
+                            if is_global { "global" } else { "workspace" }
+                        );
+                    }
+                    return Ok(None);
+                }
+                configured
+            };
+
+            let mut reports = Vec::new();
+            if let Some(ref gpaths) = gpaths_opt {
+                for h in selected_hosts {
+                    let rep = match h {
+                        CliHost::Claude => uninstall_claude_global(gpaths, dry_run)?,
+                        CliHost::Codex => uninstall_codex_global(gpaths, dry_run)?,
+                        CliHost::Agy => uninstall_agy_global(gpaths, dry_run)?,
+                        CliHost::Dsh => {
+                            uninstall_dsh_global(gpaths, dsh_profile.as_deref(), dry_run)?
+                        }
+                    };
+                    reports.push(rep);
+                }
+            } else if let Some(ref resolved_target) = ws_opt {
+                for h in selected_hosts {
+                    let rep = match h {
+                        CliHost::Claude => uninstall_claude(resolved_target, dry_run)?,
+                        CliHost::Codex => uninstall_codex(resolved_target, dry_run)?,
+                        CliHost::Agy => uninstall_agy(resolved_target, dry_run)?,
+                        CliHost::Dsh => {
+                            let mut rep = uninstall_dsh(resolved_target, dry_run)?;
+                            if let Some(ref prof) = dsh_profile {
+                                let resolved_home = resolve_dsh_home_path(dsh_home.clone())?;
+                                if let Some(act) =
+                                    uninstall_dsh_profile(&resolved_home, prof, dry_run)?
+                                {
+                                    rep.actions.push(act);
+                                }
+                            }
+                            rep
+                        }
+                    };
+                    reports.push(rep);
+                }
+            }
+
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "scope": if is_global { "global" } else { "workspace" },
+                        "dry_run": dry_run,
+                        "reports": reports,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Olem v{} {} uninstall complete (dry_run={}):",
+                    env!("CARGO_PKG_VERSION"),
+                    if is_global { "global" } else { "workspace" },
+                    dry_run
+                );
+                for rep in &reports {
+                    if rep.actions.is_empty() {
+                        println!("  [--] {} (no Olem entries found)", rep.host);
+                    } else {
+                        println!("  [OK] {} ({} cleanup action(s))", rep.host, rep.actions.len());
+                        for act in &rep.actions {
+                            println!("       - {} ({})", act.path.display(), act.action);
+                        }
+                    }
+                }
+                if is_global {
+                    println!(
+                        "\nUser configurations in each host were preserved. To also remove the `olem` binary & cache, run `uninstall.sh` / `uninstall.ps1`."
+                    );
+                }
             }
             Ok(None)
         }
@@ -2013,6 +2199,7 @@ fn resolve_effective_hook_host(host: &str, payload: Option<&Value>) -> &'static 
     match host {
         "agy" | "antigravity" => "agy",
         "claude" => "claude",
+        "codex" => "codex",
         _ => {
             if payload.is_some_and(|p| {
                 p.get("workspacePaths").is_some()
@@ -2025,6 +2212,18 @@ fn resolve_effective_hook_host(host: &str, payload: Option<&Value>) -> &'static 
             }
         }
     }
+}
+
+fn is_user_home_dir(path: &Path) -> bool {
+    let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    else {
+        return false;
+    };
+    let canon_home = std::fs::canonicalize(&home).unwrap_or(home);
+    let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canon_path == canon_home
 }
 
 fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Result<()> {
@@ -2165,6 +2364,14 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
     if !event.eq_ignore_ascii_case("session-start") && !event.eq_ignore_ascii_case("SessionStart") {
         println!("{{}}");
         return Ok(());
+    }
+
+    if explicit_root.is_none() {
+        let probe = discover_repo_fast(&target_root);
+        if !probe.is_git_repo && is_user_home_dir(&probe.worktree_root) {
+            println!("{{}}");
+            return Ok(());
+        }
     }
 
     // Fast warm-cache path: if pre-computed L0 cache exists for this worktree, read in ~1-2 ms!
@@ -2604,6 +2811,8 @@ mod tests {
             },
             Commands::Setup {
                 host: vec![],
+                all: false,
+                yes: false,
                 mode: CliMode::Full,
                 binary: None,
                 dsh_profile: None,
@@ -2623,12 +2832,15 @@ mod tests {
                 dry_run: true,
             },
             Commands::Uninstall {
-                host: CliHost::Claude,
+                host: vec![CliHost::Claude],
+                all: false,
+                yes: false,
                 target_dir: None,
                 global: false,
                 dsh_profile: None,
                 dsh_home: None,
                 dry_run: true,
+                json: true,
             },
             Commands::AuditLicenses {
                 workspace_root: PathBuf::from("."),
