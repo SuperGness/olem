@@ -1035,7 +1035,9 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
             continue;
         }
 
-        if let Some(diag) = check_ast_regression(&mut staged_file) {
+        if let Some(diag) = check_ast_regression(&mut staged_file)
+            && !try_heal_off_by_one_line_end(&mut staged_file, &file_edits)
+        {
             let likely_partial_symbol = file_edits.iter().any(|ed| match ed {
                 FileEdit::ReplaceSymbolBody {
                     symbol,
@@ -1046,8 +1048,13 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
                 }
                 _ => false,
             });
+            let has_line_edit = file_edits
+                .iter()
+                .any(|ed| matches!(ed, FileEdit::ReplaceLines { .. }));
             let hint = if likely_partial_symbol {
                 "\nHint: 'symbol' replacement replaces the entire declaration including its signature (e.g. 'pub fn ... { ... }'). For a partial snippet edit inside a function, use {\"path\": \"...\", \"target\": \"<old lines>\", \"replacement\": \"<new lines>\"} instead."
+            } else if has_line_edit {
+                "\nHint: verify inclusive start_line..=end_line bounds against surrounding closing braces in the snippet above, or use {\"path\": \"...\", \"target\": \"<old lines>\", \"replacement\": \"<new lines>\"}."
             } else {
                 ""
             };
@@ -2558,6 +2565,201 @@ fn error_touches_edited_range(err: &SyntaxErrorSite, edited_ranges: &[(usize, us
             err.start_byte < ee && err.end_byte > es
         }
     })
+}
+
+fn is_closing_delimiter_only(trimmed: &str) -> bool {
+    matches!(
+        trimmed,
+        "}" | "};" | "}," | ")" | ");" | ")," | "]" | "];" | "],"
+    )
+}
+
+fn trim_line_end_ws(line: &str) -> &str {
+    line.trim_end_matches(&['\r', ' ', '\t'][..])
+}
+
+fn try_apply_adjusted_lines(file: &mut StagedFile, adjusted: &[FileEdit]) -> bool {
+    let saved_text = file.current_text.clone();
+    let saved_offsets = file.line_offsets.clone();
+    let saved_log = file.edits_log.clone();
+
+    file.current_text = file.decoded.text.clone();
+    file.line_offsets = file.original_line_offsets.clone();
+    file.edits_log.clear();
+
+    let refs: Vec<&FileEdit> = adjusted.iter().collect();
+    let healed = apply_line_replacements_batch(file, &refs).is_ok()
+        && check_ast_regression(file).is_none();
+    if healed {
+        true
+    } else {
+        file.current_text = saved_text;
+        file.line_offsets = saved_offsets;
+        file.edits_log = saved_log;
+        file.syntax.refresh(&file.current_text);
+        false
+    }
+}
+
+/// Invoked ONLY after `check_ast_regression` already failed on a file whose edits are exclusively
+/// `ReplaceLines` (with valid `rev`). Handles 1..=3 duplicated trailing boundary lines (preserving
+/// indentation so nested `    }\n}` vs outer `}` heals cleanly) and symmetric 1..=2 duplicated
+/// leading boundary lines, accepting a healed candidate ONLY if Tree-sitter AST regression passes
+/// with zero newly introduced syntax errors.
+fn try_heal_off_by_one_line_end(file: &mut StagedFile, file_edits: &[&FileEdit]) -> bool {
+    if file_edits.is_empty()
+        || !file_edits
+            .iter()
+            .all(|e| matches!(e, FileEdit::ReplaceLines { .. }))
+    {
+        return false;
+    }
+    let orig_lines: Vec<&str> = file.decoded.text.lines().collect();
+
+    // Compute per-edit candidate `(start_delta_back, end_delta_fwd)` pairs in order of
+    // smallest adjustment first (indentation-exact matches before closing-delimiter trim fallback).
+    let mut per_edit_candidates: Vec<Vec<(usize, usize)>> = Vec::with_capacity(file_edits.len());
+    for ed in file_edits {
+        let FileEdit::ReplaceLines {
+            start_line,
+            end_line,
+            replacement,
+            ..
+        } = ed
+        else {
+            return false;
+        };
+        let rep_norm = replacement.trim_end_matches(&['\r', '\n'][..]);
+        let rep_lines: Vec<&str> = rep_norm.lines().collect();
+        let mut cands: Vec<(usize, usize)> = Vec::new();
+        let mut push_cand = |sd: usize, ed_f: usize| {
+            if !cands.contains(&(sd, ed_f)) {
+                cands.push((sd, ed_f));
+            }
+        };
+
+        if !rep_lines.is_empty() && *start_line >= 1 && *end_line >= *start_line {
+            // 1. Trailing overlap k = 1..=3 with exact indentation (`trim_end`).
+            let mut end_hits: Vec<usize> = Vec::new();
+            for k in 1..=3usize {
+                if rep_lines.len() >= k && *end_line + k <= orig_lines.len() {
+                    let tail = &rep_lines[rep_lines.len() - k..];
+                    let after = &orig_lines[*end_line..*end_line + k];
+                    if tail
+                        .iter()
+                        .zip(after.iter())
+                        .all(|(a, b)| trim_line_end_ws(a) == trim_line_end_ws(b))
+                    {
+                        end_hits.push(k);
+                        push_cand(0, k);
+                    }
+                }
+            }
+            // Fallback k = 1: single closing delimiter line matching ignoring leading indent.
+            if *end_line < orig_lines.len() {
+                let rep_last_trim = rep_lines.last().copied().unwrap_or("").trim();
+                let after_trim = orig_lines[*end_line].trim();
+                if is_closing_delimiter_only(rep_last_trim) && rep_last_trim == after_trim {
+                    if !end_hits.contains(&1) {
+                        end_hits.push(1);
+                    }
+                    push_cand(0, 1);
+                }
+            }
+            // 2. Leading overlap j = 1..=2 with exact indentation (`trim_end`).
+            let mut start_hits: Vec<usize> = Vec::new();
+            for j in 1..=2usize {
+                if rep_lines.len() >= j && *start_line > j {
+                    let head = &rep_lines[..j];
+                    let before = &orig_lines[*start_line - 1 - j..*start_line - 1];
+                    if head
+                        .iter()
+                        .zip(before.iter())
+                        .all(|(a, b)| trim_line_end_ws(a) == trim_line_end_ws(b))
+                    {
+                        start_hits.push(j);
+                        push_cand(j, 0);
+                    }
+                }
+            }
+            // 3. Combined (start_delta, end_delta) when both boundaries overlapped.
+            for &j in &start_hits {
+                for &k in &end_hits {
+                    push_cand(j, k);
+                }
+            }
+        }
+        push_cand(0, 0);
+        per_edit_candidates.push(cands);
+    }
+
+    if per_edit_candidates.iter().all(|c| c.len() == 1) {
+        return false;
+    }
+
+    // Build bounded combinations (prefer adjusting all matching edits together, then per-edit steps).
+    let mut combos: Vec<Vec<(usize, usize)>> = Vec::new();
+    // Strategy A: apply the first non-(0,0) candidate for every edit that has one.
+    let first_all: Vec<(usize, usize)> = per_edit_candidates
+        .iter()
+        .map(|c| c.first().copied().unwrap_or((0, 0)))
+        .collect();
+    if first_all.iter().any(|&(s, e)| s > 0 || e > 0) {
+        combos.push(first_all);
+    }
+    // Strategy B: try each individual candidate on a single edit (handles multi-hunk files cleanly).
+    for (idx, cands) in per_edit_candidates.iter().enumerate() {
+        for &(sd, ed_f) in cands {
+            if sd == 0 && ed_f == 0 {
+                continue;
+            }
+            let mut combo = vec![(0, 0); file_edits.len()];
+            combo[idx] = (sd, ed_f);
+            if !combos.contains(&combo) {
+                combos.push(combo);
+            }
+        }
+    }
+    // Strategy C: for single-edit files, also ensure every secondary candidate is tried.
+    if file_edits.len() == 1 {
+        for &(sd, ed_f) in &per_edit_candidates[0] {
+            if sd == 0 && ed_f == 0 {
+                continue;
+            }
+            let combo = vec![(sd, ed_f)];
+            if !combos.contains(&combo) {
+                combos.push(combo);
+            }
+        }
+    }
+
+    for combo in combos.into_iter().take(12) {
+        let mut adjusted: Vec<FileEdit> = Vec::with_capacity(file_edits.len());
+        for (ed, &(sd, ed_f)) in file_edits.iter().zip(combo.iter()) {
+            let FileEdit::ReplaceLines {
+                path,
+                start_line,
+                end_line,
+                replacement,
+                rev,
+            } = ed
+            else {
+                return false;
+            };
+            adjusted.push(FileEdit::ReplaceLines {
+                path: path.clone(),
+                start_line: start_line.saturating_sub(sd).max(1),
+                end_line: end_line + ed_f,
+                replacement: replacement.clone(),
+                rev: rev.clone(),
+            });
+        }
+        if try_apply_adjusted_lines(file, &adjusted) {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn check_ast_regression(file: &mut StagedFile) -> Option<AstDiagnostic> {
@@ -4560,5 +4762,173 @@ mod tests {
             fs::read_to_string(&f4).unwrap(),
             "fn a() { x_bar_z(); }\nfn b() { bar_z(); }\n"
         );
+    }
+
+    #[test]
+    fn replace_lines_heals_off_by_one_duplicate_closing_brace_when_ast_verifies() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = r#"/// Parses duration.
+/// Examples.
+pub fn parse_duration_ms(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if let Some(num) = s.strip_suffix('s') {
+        return num
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| format!("bad s {raw}: {e}"));
+    }
+    if let Some(num) = s.strip_suffix("ms") {
+        return num
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| format!("bad ms {raw}: {e}"));
+    }
+    if let Some(num) = s.strip_suffix('m') {
+        return num
+            .trim()
+            .parse::<u64>()
+            .map(|m| m * 60_000)
+            .map_err(|e| format!("bad m {raw}: {e}"));
+    }
+    Err(format!("unsupported '{raw}'"))
+}
+"#;
+        let f = root.join("parser.rs");
+        fs::write(&f, src).unwrap();
+        let rev = short_rev(&blake3::hash(src.as_bytes()).to_hex());
+
+        // 1. Off-by-one `end_line=22` (line 23 is `    }`, replacement ends with `    }`) heals cleanly!
+        let replacement = r#"    if let Some(num) = s.strip_suffix("ms") {
+        return num.trim().parse::<u64>().map_err(|e| format!("bad ms {raw}: {e}"));
+    }
+    if let Some(num) = s.strip_suffix('s') {
+        return num.trim().parse::<u64>().map(|v| v * 1_000).map_err(|e| format!("bad s {raw}: {e}"));
+    }
+    if let Some(num) = s.strip_suffix('m') {
+        return num.trim().parse::<u64>().map(|v| v * 60_000).map_err(|e| format!("bad m {raw}: {e}"));
+    }"#;
+        let resp = run_edits(
+            root,
+            vec![FileEdit::ReplaceLines {
+                path: "parser.rs".into(),
+                start_line: 5,
+                end_line: 22,
+                replacement: replacement.into(),
+                rev: Some(rev),
+            }],
+        );
+        assert_eq!(resp.edit_status, EditStatus::Committed, "{resp:?}");
+        let after = fs::read_to_string(&f).unwrap();
+        assert!(after.contains("map(|v| v * 1_000)"), "{after}");
+        assert!(
+            !after.contains("    }\n    }\n    Err("),
+            "duplicate closing brace must be healed: {after}"
+        );
+        assert!(after.ends_with("    Err(format!(\"unsupported '{raw}'\"))\n}\n"));
+    }
+
+    #[test]
+    fn replace_lines_never_touches_adjacent_outer_brace_when_as_written_ast_is_valid() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = "pub fn outer(x: i32) -> i32 {\n    if x > 0 {\n        return x;\n    }\n    0\n}\n";
+        let f = root.join("outer.rs");
+        fs::write(&f, src).unwrap();
+        let rev = short_rev(&blake3::hash(src.as_bytes()).to_hex());
+
+        // Replace lines 2..=5 (`if` block + `0`) with a valid `if`/`else` block ending in `    }`
+        // directly before outer `}` on line 6: AST is valid as-written, so line 6 MUST stay untouched!
+        let resp = run_edits(
+            root,
+            vec![FileEdit::ReplaceLines {
+                path: "outer.rs".into(),
+                start_line: 2,
+                end_line: 5,
+                replacement: "    if x > 0 {\n        x\n    } else {\n        0\n    }".into(),
+                rev: Some(rev),
+            }],
+        );
+        assert_eq!(resp.edit_status, EditStatus::Committed, "{resp:?}");
+        let after = fs::read_to_string(&f).unwrap();
+        assert_eq!(
+            after,
+            "pub fn outer(x: i32) -> i32 {\n    if x > 0 {\n        x\n    } else {\n        0\n    }\n}\n"
+        );
+    }
+
+    #[test]
+    fn replace_lines_still_rejects_genuine_syntax_error_with_ast_gate() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = "pub fn demo(x: i32) -> i32 {\n    let y = x + 1;\n    y\n}\n";
+        let f = root.join("broken.rs");
+        fs::write(&f, src).unwrap();
+        let rev = short_rev(&blake3::hash(src.as_bytes()).to_hex());
+
+        let resp = run_edits(
+            root,
+            vec![FileEdit::ReplaceLines {
+                path: "broken.rs".into(),
+                start_line: 2,
+                end_line: 3,
+                replacement: "    let y = (x + 1;\n    }".into(),
+                rev: Some(rev),
+            }],
+        );
+        assert_eq!(resp.edit_status, EditStatus::AbortedAst, "{resp:?}");
+        assert_eq!(fs::read_to_string(&f).unwrap(), src);
+        let err = resp
+            .failed_files
+            .first()
+            .map(|ff| ff.error.as_str())
+            .unwrap_or("");
+        assert!(err.contains("Hint: verify inclusive start_line..=end_line"), "{err}");
+    }
+
+    #[test]
+    fn replace_lines_heals_nested_closing_braces_with_different_indentation_and_leading_overlap() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        // Exact B2 reproducer from S7 settlement.rs:
+        // line 7 is `    }` (4-space indent) and line 8 is `}` (0-space indent).
+        let src = "pub fn compute(x: i64) -> i64 {\n    x + 1\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() {\n        assert_eq!(compute(1), 2);\n    }\n}\n";
+        let f = root.join("settlement.rs");
+        fs::write(&f, src).unwrap();
+        let rev = short_rev(&blake3::hash(src.as_bytes()).to_hex());
+
+        // end_line=9 (`    }`), line 10 is `}`, replacement includes BOTH `    }` and `}`!
+        let replacement = "pub fn compute(x: i64) -> Result<i64, String> {\n    if x <= 0 { return Err(\"bad\".into()); }\n    Ok(x + 1)\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() {\n        assert_eq!(compute(1).unwrap(), 2);\n    }\n    #[test]\n    fn rejects() {\n        assert!(compute(0).is_err());\n    }\n}";
+        let resp = run_edits(
+            root,
+            vec![FileEdit::ReplaceLines {
+                path: "settlement.rs".into(),
+                start_line: 1,
+                end_line: 9,
+                replacement: replacement.into(),
+                rev: Some(rev),
+            }],
+        );
+        assert_eq!(resp.edit_status, EditStatus::Committed, "{resp:?}");
+        let after = fs::read_to_string(&f).unwrap();
+        assert!(!after.ends_with("\n}\n}\n"), "duplicate outer brace must be healed: {after}");
+        assert!(after.contains("fn rejects()"), "{after}");
+
+        // Leading overlap: start_line=2 (`    if x <= 0...`) while replacement repeats line 1 (`pub fn compute...`).
+        let rev2 = short_rev(&blake3::hash(after.as_bytes()).to_hex());
+        let resp2 = run_edits(
+            root,
+            vec![FileEdit::ReplaceLines {
+                path: "settlement.rs".into(),
+                start_line: 2,
+                end_line: 4,
+                replacement: "pub fn compute(x: i64) -> Result<i64, String> {\n    if x <= 0 { return Err(\"non-positive\".into()); }\n    Ok(x + 2)\n}".into(),
+                rev: Some(rev2),
+            }],
+        );
+        assert_eq!(resp2.edit_status, EditStatus::Committed, "{resp2:?}");
+        let after2 = fs::read_to_string(&f).unwrap();
+        assert_eq!(after2.matches("pub fn compute").count(), 1, "{after2}");
+        assert!(after2.contains("non-positive"), "{after2}");
     }
 }
