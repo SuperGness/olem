@@ -500,6 +500,7 @@ struct PendingSliceCommit {
     updated_entries: HashMap<(PathBuf, String), Vec<ReadSpanRecord>>,
     loaded_spans: Vec<((PathBuf, String), usize, usize)>,
     whole_file_shortcuts: HashMap<usize, WholeFileShortcut>,
+    unranged_whole_file_indices: std::collections::HashSet<usize>,
 }
 
 fn explore_compute_concurrency() -> usize {
@@ -1031,16 +1032,44 @@ fn append_continuity_entry(repo: &RepoIdentity, line: &str) {
     let _ = fs::write(&path, format!("{joined}\n"));
 }
 
+fn strip_copied_range_affixes(token: &str) -> &str {
+    let mut cur = token;
+    for prefix in ["start-", "lines-", "line-", "s-"] {
+        if cur.len() > prefix.len()
+            && cur[..prefix.len()].eq_ignore_ascii_case(prefix)
+            && cur[prefix.len()..].contains('-')
+        {
+            cur = &cur[prefix.len()..];
+            break;
+        }
+    }
+    for suffix in ["-end", "-e"] {
+        if cur.len() > suffix.len()
+            && cur[cur.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+            && cur[..cur.len() - suffix.len()].contains('-')
+        {
+            cur = &cur[..cur.len() - suffix.len()];
+            break;
+        }
+    }
+    cur
+}
+
 fn parse_range_side(side: &str, placeholders: &[&str], default: usize) -> Option<usize> {
     let lower = side.to_ascii_lowercase();
     if lower.is_empty() || placeholders.contains(&lower.as_str()) {
         return Some(default);
     }
-    side.strip_prefix('L').unwrap_or(side).parse::<usize>().ok()
+    let digits = side
+        .strip_prefix('L')
+        .or_else(|| side.strip_prefix('l'))
+        .unwrap_or(side);
+    digits.parse::<usize>().ok()
 }
 
 fn parse_line_range_token(token: &str) -> Option<(usize, usize)> {
-    if let Some((s, e)) = token.split_once('-') {
+    let normalized = strip_copied_range_affixes(token);
+    if let Some((s, e)) = normalized.split_once('-') {
         if s.is_empty() && e.is_empty() {
             return None;
         }
@@ -1048,8 +1077,8 @@ fn parse_line_range_token(token: &str) -> Option<(usize, usize)> {
         let end = parse_range_side(e, &["e", "end", "$"], usize::MAX)?;
         return Some((start, end));
     }
-    token
-        .trim_start_matches('L')
+    normalized
+        .trim_start_matches(['L', 'l'])
         .parse::<usize>()
         .ok()
         .map(|single| (single, single))

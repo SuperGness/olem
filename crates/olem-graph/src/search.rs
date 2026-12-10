@@ -2381,6 +2381,16 @@ const GIT_LS_TREE_FLAGS: &[&str] = &[
 ];
 const GIT_LS_TREE_EQ: GitEqTable = &[("--abbrev=", GitEqValue::Digits)];
 
+const GIT_CHECK_IGNORE_FLAGS: &[&str] = &[
+    "-v",
+    "--verbose",
+    "-n",
+    "--non-matching",
+    "--no-index",
+    "-q",
+    "--quiet",
+];
+
 fn git_opt_spec(sub: &str) -> Option<GitOptSpec> {
     match sub {
         "diff" => Some(GitOptSpec {
@@ -2434,6 +2444,14 @@ fn git_opt_spec(sub: &str) -> Option<GitOptSpec> {
         "ls-tree" => Some(GitOptSpec {
             flags: &[GIT_LS_TREE_FLAGS],
             eq: &[GIT_LS_TREE_EQ],
+            attached: &[],
+            bare_number: false,
+            next: &[],
+            line_range: false,
+        }),
+        "check-ignore" => Some(GitOptSpec {
+            flags: &[GIT_CHECK_IGNORE_FLAGS],
+            eq: &[],
             attached: &[],
             bare_number: false,
             next: &[],
@@ -2617,7 +2635,8 @@ fn execute_readonly_git(
     }
     let sub = parsed[0].as_str();
     let allowed = match sub {
-        "status" | "diff" | "log" | "show" | "blame" | "rev-parse" | "ls-files" | "ls-tree" => true,
+        "status" | "diff" | "log" | "show" | "blame" | "rev-parse" | "ls-files" | "ls-tree"
+        | "check-ignore" => true,
         "branch" => {
             parsed.len() >= 2
                 && parsed[1..].iter().all(|a| {
@@ -2639,7 +2658,7 @@ fn execute_readonly_git(
     };
     if !allowed {
         return Err(format!(
-            "disallowed git subcommand '{sub}'; only read-only status/diff/log/show/blame/rev-parse/ls-files/ls-tree/branch --show-current are permitted"
+            "disallowed git subcommand '{sub}'; only read-only status/diff/log/show/blame/rev-parse/ls-files/ls-tree/check-ignore/branch --show-current are permitted"
         ));
     }
 
@@ -2696,13 +2715,13 @@ fn execute_readonly_git(
                 "disallowed out-of-workspace path '{tok}' in read-only git query"
             ));
         }
-        if is_sensitive_git_rel_path(tok) {
+        if sub != "check-ignore" && is_sensitive_git_rel_path(tok) {
             record_redacted_git_path(redacted_paths, tok);
             return Err(format!(
                 "git query blocked by sensitivity policy: sensitive path '{tok}'"
             ));
         }
-        if after_dashdash {
+        if after_dashdash || sub == "check-ignore" {
             let cand = canon_root.join(tok);
             if cand.exists() && resolve_safe_path_with_canon(canon_root, tok).is_none() {
                 return Err(format!("path '{tok}' resolves outside workspace root"));
@@ -2770,7 +2789,9 @@ fn execute_readonly_git(
         }
         combined.push_str(&stderr);
     }
-    if !out.success {
+    let ok_status = out.success
+        || (sub == "check-ignore" && out.exit_code == 1 && stderr.trim().is_empty());
+    if !ok_status {
         return Err(sanitize_git_error_text(
             &format!(
                 "git {} exited with {}: {}",
@@ -2781,7 +2802,14 @@ fn execute_readonly_git(
             redacted_paths,
         ));
     }
-    combined = scrub_git_output_sensitive_files(&combined, redacted_paths);
+    if sub == "check-ignore" {
+        combined = strip_ansi_sequences(&combined).into_owned();
+        if combined.trim().is_empty() {
+            combined = "(no paths ignored)".to_string();
+        }
+    } else {
+        combined = scrub_git_output_sensitive_files(&combined, redacted_paths);
+    }
     if matches!(sub, "ls-files" | "status" | "ls-tree") {
         let mut filtered = String::with_capacity(combined.len());
         for line in combined.lines() {
@@ -5335,5 +5363,37 @@ export function renderBadge(p: Props) {
             &mixed,
             |_| true,
         ));
+    }
+
+    #[test]
+    fn git_check_ignore_handles_ignored_and_unignored_dotenv_without_leaking_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        let fake_secret = "sk_live_CheckIgnoreFakeSecret99887766554433";
+        std::fs::write(root.join(".env"), format!("STRIPE_SECRET_KEY={fake_secret}\n")).unwrap();
+        let redacted = Mutex::new(Vec::new());
+
+        // 1. Unignored `.env` -> exit 1 treated as normal `(no paths ignored)` result, not error
+        let unignored = execute_readonly_git(&root, "check-ignore -v .env", &redacted).unwrap();
+        assert_eq!(unignored, "(no paths ignored)");
+        assert!(!unignored.contains(fake_secret));
+
+        // 2. Ignored `.env` -> preserves `.gitignore:1:.env\t.env` without dropping tab line or leaking values
+        std::fs::write(root.join(".gitignore"), ".env\n").unwrap();
+        let ignored = execute_readonly_git(&root, "check-ignore -v .env", &redacted).unwrap();
+        assert!(
+            ignored.contains(".gitignore:1:.env\t.env"),
+            "expected gitignore rule match: {ignored}"
+        );
+        assert!(!ignored.contains(fake_secret));
+
+        // 3. Disallowed flags and path escapes still blocked
+        assert!(execute_readonly_git(&root, "check-ignore --stdin", &redacted).is_err());
+        assert!(execute_readonly_git(&root, "check-ignore ../outside", &redacted).is_err());
     }
 }

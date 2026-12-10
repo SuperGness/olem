@@ -214,6 +214,10 @@ pub struct ExploreRequest {
     /// Host-internal reads that must not arm or trigger the session dedup insist logic.
     #[serde(default, skip_serializing_if = "is_false")]
     pub internal_peek: bool,
+    /// Enables MCP soft economic caps on speculative co-requested outlines and unranged whole-file
+    /// reads without restricting explicit line ranges or raw CLI/library calls.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub economic_budget: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

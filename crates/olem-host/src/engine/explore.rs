@@ -455,6 +455,67 @@ pub(super) fn format_and_redact_head_prefix(
     }
 }
 
+fn coalesce_same_call_slices(slices: Vec<SliceRequest>) -> Vec<SliceRequest> {
+    const COALESCE_MAX_GAP_LINES: usize = 5;
+    const COALESCE_MAX_MERGED_SPAN_LINES: usize = 165;
+
+    let mut whole_keys: HashSet<(String, bool)> = HashSet::new();
+    for sr in &slices {
+        if sr.symbol.is_none() && sr.start_line.is_none() && sr.end_line.is_none() {
+            whole_keys.insert((sr.path.clone(), sr.fresh));
+        }
+    }
+
+    let mut out: Vec<SliceRequest> = Vec::with_capacity(slices.len());
+    let mut seen_whole: HashSet<(String, bool)> = HashSet::new();
+    for mut sr in slices {
+        let key = (sr.path.clone(), sr.fresh);
+        if sr.symbol.is_none() && sr.start_line.is_none() && sr.end_line.is_none() {
+            if seen_whole.insert(key) {
+                out.push(sr);
+            }
+            continue;
+        }
+        if sr.symbol.is_none() && whole_keys.contains(&key) {
+            continue;
+        }
+        if sr.symbol.is_none()
+            && let (Some(s), Some(e)) = (sr.start_line, sr.end_line)
+        {
+            let lo = s.min(e);
+            let hi = s.max(e);
+            sr.start_line = Some(lo);
+            sr.end_line = Some(hi);
+            let mut merged_idx = None;
+            for (idx, prev) in out.iter_mut().enumerate() {
+                if prev.path == sr.path
+                    && prev.fresh == sr.fresh
+                    && prev.symbol.is_none()
+                    && let (Some(p_lo), Some(p_hi)) = (prev.start_line, prev.end_line)
+                {
+                    let touches = lo <= p_hi.saturating_add(COALESCE_MAX_GAP_LINES)
+                        && p_lo <= hi.saturating_add(COALESCE_MAX_GAP_LINES);
+                    let contained = (lo >= p_lo && hi <= p_hi) || (p_lo >= lo && p_hi <= hi);
+                    let new_lo = p_lo.min(lo);
+                    let new_hi = p_hi.max(hi);
+                    let span_ok = new_hi.saturating_sub(new_lo) + 1 <= COALESCE_MAX_MERGED_SPAN_LINES;
+                    if touches && (contained || span_ok) {
+                        prev.start_line = Some(new_lo);
+                        prev.end_line = Some(new_hi);
+                        merged_idx = Some(idx);
+                        break;
+                    }
+                }
+            }
+            if merged_idx.is_some() {
+                continue;
+            }
+        }
+        out.push(sr);
+    }
+    out
+}
+
 fn is_base64_key_body_text(text: &str) -> bool {
     let t = text.trim();
     t.len() >= 40
@@ -898,6 +959,39 @@ impl OlemEngine {
             DeadlineWatchdog::arm(documents.deadline, cancel.clone(), effective_cancel);
         documents.check_cancelled()?;
 
+        // B4-2: Redirect bare directory entries in `read_files` / `read_slices` to `outline_paths`
+        // so models never get `Is a directory (os error 21)`.
+        let mut dir_redirect_notes: Vec<String> = Vec::new();
+        let mut filtered_slices = Vec::with_capacity(all_slices.len());
+        for sr in all_slices {
+            if sr.start_line.is_none() && sr.end_line.is_none() && sr.symbol.is_none() {
+                let cand = if Path::new(&sr.path).is_absolute() {
+                    PathBuf::from(&sr.path)
+                } else {
+                    documents.root.join(&sr.path)
+                };
+                if fs::canonicalize(&cand)
+                    .ok()
+                    .is_some_and(|c| c.is_dir() && c.starts_with(&documents.root))
+                {
+                    if !all_outline_paths.contains(&sr.path)
+                        && all_outline_paths.len() < MAX_EXPLORE_OUTLINES
+                    {
+                        all_outline_paths.push(sr.path.clone());
+                    }
+                    dir_redirect_notes.push(format!("[{}: directory — outlines shown]", sr.path));
+                    continue;
+                }
+            }
+            filtered_slices.push(sr);
+        }
+        let all_slices = if req.economic_budget {
+            coalesce_same_call_slices(filtered_slices)
+        } else {
+            filtered_slices
+        };
+        let had_explicit_slices = !all_slices.is_empty();
+
         let total_cap = req
             .max_inline_bytes
             .unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
@@ -1042,6 +1136,11 @@ impl OlemEngine {
                 .resolve_cached_outlines(&root, &expanded, &documents)
                 .await?;
             resp.results.push(ExploreResultItem::Outlines { outlines });
+            resp.results.extend(
+                dir_redirect_notes
+                    .into_iter()
+                    .map(|text| ExploreResultItem::Note { text }),
+            );
             resp.results.extend(
                 dir_notes
                     .into_iter()
@@ -1198,7 +1297,80 @@ impl OlemEngine {
         self.annotate_match_scopes(&root, &mut resp.results, &documents)
             .await;
         documents.check_cancelled()?;
-        self.annotate_slice_scopes(&root, &mut resp.results, &documents)
+
+        // A1-b: Auto-expand decisive symbol hits (7..=60L definitions + ±2L callsites) for MCP
+        // `olem_explore` calls (`economic_budget`) when the caller did not request explicit slices,
+        // keeping programmatic `code_mode` SDK `results.length` deterministic.
+        if req.economic_budget && !had_explicit_slices && !req.internal_peek {
+            let decisive_specs = super::explore_hints::collect_decisive_match_slice_specs(&resp.results);
+            if !decisive_specs.is_empty() {
+                let base_bytes = crate::mcp::render_explore_mcp_text(&resp).len();
+                let auto_cap = if total_cap <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES {
+                    1_700usize
+                } else {
+                    2_400usize
+                };
+                let avail_auto = total_cap
+                    .saturating_sub(base_bytes + 256)
+                    .min(auto_cap);
+                if avail_auto >= 300 {
+                    let sid_owned = session_id.unwrap_or(DEFAULT_SESSION_ID).to_string();
+                    let lock = self.session_read_lock_for(&sid_owned);
+                    session_slice_guard = Some(lock.lock_owned().await);
+                    documents.check_cancelled()?;
+                    let root_for_slices = root.clone();
+                    let eng_clone = self.clone();
+                    let slice_documents = Arc::clone(&documents);
+                    let slice_fb = Arc::clone(&fallback_budget);
+                    if let Ok(Ok((raw_slices, mut slice_redacted, mut pending))) = self
+                        .run_explore_blocking(&documents, move || {
+                            eng_clone.read_slices_dedup_unlocked(
+                                &root_for_slices,
+                                &sid_owned,
+                                &decisive_specs,
+                                false,
+                                avail_auto,
+                                &slice_documents,
+                                &slice_fb,
+                            )
+                        })
+                        .await
+                    {
+                        let mut kept_slices: Vec<FileSliceResult> = Vec::new();
+                        let mut used = 0usize;
+                        for s in raw_slices {
+                            if s.content.starts_with("[Error]")
+                                || s.content.starts_with("[Redirect]")
+                            {
+                                continue;
+                            }
+                            let slen = crate::mcp::slice_section_len(&s) + 2;
+                            if used + slen <= avail_auto {
+                                used += slen;
+                                kept_slices.push(s);
+                            } else {
+                                if let Ok(canon) = documents.canonicalize(Path::new(&s.path)) {
+                                    pending.loaded_spans.retain(|((cp, _), sl, el)| {
+                                        !(cp == &canon && *sl == s.start_line && *el == s.end_line)
+                                    });
+                                }
+                            }
+                        }
+                        if !kept_slices.is_empty() {
+                            resp.results.push(ExploreResultItem::Slices {
+                                slices: kept_slices,
+                            });
+                            resp.redacted_paths.append(&mut slice_redacted);
+                            resp.redacted_paths.sort();
+                            resp.redacted_paths.dedup();
+                            pending_dedup = Some(pending);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.annotate_slice_scopes(&root, &mut resp.results, &documents, req.economic_budget)
             .await;
         documents.check_cancelled()?;
 
@@ -1214,7 +1386,14 @@ impl OlemEngine {
         let mut budget_report = None;
         if !is_pure_spill {
             budget_report = self
-                .apply_explore_budget(&root, &mut resp, &mut pending_dedup, total_cap, &documents)
+                .apply_explore_budget(
+                    &root,
+                    &mut resp,
+                    &mut pending_dedup,
+                    total_cap,
+                    req.economic_budget,
+                    &documents,
+                )
                 .await?;
         }
 
@@ -1667,6 +1846,7 @@ impl OlemEngine {
                             end_l,
                         } => {
                             let key = (canon_file, hash);
+                            let rev: String = key.1.chars().take(6).collect();
                             let mut served_hit = false;
                             if !fresh
                                 && let Some(b_spans) = intra_batch_spans.get(&key)
@@ -1679,7 +1859,7 @@ impl OlemEngine {
                                 let saved = raw_slice_bytes.saturating_sub(notice.len());
                                 saved_bytes_added += saved;
                                 decisions.push(SliceDecision::Emit(FileSliceResult {
-                                    rev: None,
+                                    rev: Some(rev.clone()),
                                     scope: None,
                                     path: req_path.clone(),
                                     start_line: start_l,
@@ -1691,7 +1871,6 @@ impl OlemEngine {
                                 }));
                                 served_hit = true;
                             }
-                            let rev: String = key.1.chars().take(6).collect();
                             let segments = if served_hit || fresh {
                                 None
                             } else {
@@ -1724,7 +1903,7 @@ impl OlemEngine {
                                                 saved_bytes_added += saved;
                                                 decisions.push(SliceDecision::Emit(
                                                     FileSliceResult {
-                                                        rev: None,
+                                                        rev: Some(rev.clone()),
                                                         scope: None,
                                                         path: req_path.clone(),
                                                         start_line: start,
@@ -1850,6 +2029,8 @@ impl OlemEngine {
         let effective_cap = total_inline_cap.max(explore_budget::MIN_TOTAL_BUDGET_BYTES);
         let mut out = Vec::with_capacity(decisions.len());
         let mut whole_file_shortcuts: HashMap<usize, WholeFileShortcut> = HashMap::new();
+        let mut unranged_whole_file_indices: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
         for dec in decisions {
             documents.check_cancelled()?;
             match dec {
@@ -1864,6 +2045,7 @@ impl OlemEngine {
                     end_l,
                 } => {
                     if is_unranged_whole_file && start_l == 1 && end_l == total_lines {
+                        unranged_whole_file_indices.insert(out.len());
                         let placeholder = FileSliceResult {
                             path: req_path.clone(),
                             start_line: start_l,
@@ -1916,6 +2098,7 @@ impl OlemEngine {
             updated_entries: working_entries,
             loaded_spans,
             whole_file_shortcuts,
+            unranged_whole_file_indices,
         };
         Ok((out, redacted_paths, pending))
     }
@@ -2256,6 +2439,78 @@ mod tests {
             engine.total_dedup_saved_bytes(),
             0,
             "deferred intra-batch cache hits must not be credited to total_dedup_saved_bytes"
+        );
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn explicit_full_line_range_trims_head_instead_of_converting_to_outline() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut big = String::new();
+        for i in 1..=300 {
+            big.push_str(&format!(
+                "pub fn case_{i:03}() -> usize {{ let v = {i}; v + 1 }}\n"
+            ));
+        }
+        fs::write(root.join("suite.rs"), &big).unwrap();
+        let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+
+        // 1. Unranged whole-file read exceeding budget still converts to Outline.
+        let unranged = engine
+            .explore_with_session(
+                ExploreRequest {
+                    worktree_root: Some(root.to_path_buf()),
+                    read_files: vec!["suite.rs".into()],
+                    max_inline_bytes: Some(2500),
+                    ..Default::default()
+                },
+                Some("explicit-range-sess"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            unranged
+                .results
+                .iter()
+                .any(|i| matches!(i, ExploreResultItem::Outlines { outlines } if !outlines.is_empty())),
+            "unranged oversized file should convert to outline: {:?}",
+            unranged.results
+        );
+
+        // 2. Explicit `suite.rs:1-300` must NOT re-convert to Outline; it must return head-trimmed raw lines!
+        let ranged = engine
+            .explore_with_session(
+                ExploreRequest {
+                    worktree_root: Some(root.to_path_buf()),
+                    read_files: vec!["suite.rs:1-300".into()],
+                    max_inline_bytes: Some(2500),
+                    ..Default::default()
+                },
+                Some("explicit-range-sess"),
+            )
+            .await
+            .unwrap();
+        let rendered = crate::mcp::render_explore_mcp_text(&ranged);
+        assert!(
+            rendered.len() <= 2500,
+            "explicit full-span range must still fit within budget: {} B\n{rendered}",
+            rendered.len()
+        );
+        assert!(
+            !ranged
+                .results
+                .iter()
+                .any(|i| matches!(i, ExploreResultItem::Outlines { .. })),
+            "explicit `suite.rs:1-300` must not downgrade to outline: {rendered}"
+        );
+        assert!(
+            rendered.contains("=== Slice suite.rs:L1-L") && rendered.contains("1|pub fn case_001()"),
+            "expected head-trimmed raw slice lines: {rendered}"
+        );
+        assert!(
+            rendered.contains("continue with read_files=[\"suite.rs:"),
+            "expected copy-ready continuation range: {rendered}"
         );
         engine.shutdown().await;
     }

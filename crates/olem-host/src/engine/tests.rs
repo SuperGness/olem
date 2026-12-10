@@ -1712,7 +1712,7 @@ async fn matches_carry_enclosing_scope_only_for_small_result_sets() {
     let rendered = crate::mcp::render_explore_mcp_text(&resp);
     assert_eq!(rendered.matches("@ alpha L1-4").count(), 1, "{rendered}");
     assert!(
-        rendered.contains("6: pub fn needle_fn() { [→L9]"),
+        rendered.contains("6: pub fn needle_fn() { let x = 1; let y = 2; } [→L9]"),
         "{rendered}"
     );
     engine.shutdown().await;
@@ -1921,7 +1921,7 @@ async fn definition_match_line_shows_full_multiline_signature() {
         .unwrap();
     let rendered = crate::mcp::render_explore_mcp_text(&resp);
     assert!(
-        rendered.contains("async fn dispatch_apply(&self, root: PathBuf, mut req: ApplyRequest) -> Result<ApplyResponse> [→L9]"),
+        rendered.contains("async fn dispatch_apply(&self, root: PathBuf, mut req: ApplyRequest) -> Result<ApplyResponse> [in S →L9]"),
         "{rendered}"
     );
     engine.shutdown().await;
@@ -2348,5 +2348,434 @@ async fn internal_peek_reads_neither_arm_nor_trigger_insist_logic() {
     assert!(!slices[0].cache_hit && slices[0].content.contains("line_050"));
     let follow = explore_reads(&engine, root, "peek", &["f.rs:50-60"], None).await;
     assert!(slices_of(&follow)[0].cache_hit);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn b1_dsh_budget_with_six_slices_and_two_queries_achieves_high_fill_rate() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let long_dir = root.join("crates/olem-deep-workspace/src/very_long_subsystem_name");
+    fs::create_dir_all(&long_dir).unwrap();
+    let mut specs = Vec::new();
+    for i in 0..6 {
+        let rel = format!("crates/olem-deep-workspace/src/very_long_subsystem_name/module_alpha_{i}.rs");
+        numbered_fixture(root, &rel, 90, 48);
+        specs.push(format!("{rel}:1-90"));
+    }
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                queries: vec![
+                    ExploreQuery::Lexical {
+                        pattern: "line_005".into(),
+                        path: None,
+                        glob: None,
+                        case_sensitive: Some(true),
+                        word: None,
+                        output_mode: None,
+                        max_results: Some(10),
+                    },
+                    ExploreQuery::Lexical {
+                        pattern: "line_010".into(),
+                        path: None,
+                        glob: None,
+                        case_sensitive: Some(true),
+                        word: None,
+                        output_mode: None,
+                        max_results: Some(10),
+                    },
+                ],
+                read_files: specs,
+                max_inline_bytes: Some(7_700),
+                ..Default::default()
+            },
+            Some("b1-dsh"),
+        )
+        .await
+        .unwrap();
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert!(
+        rendered.len() <= 7_700,
+        "must respect DSH 7700 B hard cap, got {} B",
+        rendered.len()
+    );
+    assert!(
+        rendered.contains("deferred (budget)"),
+        "expected overflow to defer remaining slices:\n{rendered}"
+    );
+    assert!(
+        rendered.len() >= 6_545,
+        "B1 regression: expected >=85% fill (>=6545 B) when deferring, got {} B:\n{rendered}",
+        rendered.len()
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn b4_same_file_outline_dropped_when_whole_file_delivered_and_dir_read_redirects_to_outline() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("pkg")).unwrap();
+    fs::write(
+        root.join("pkg/a.rs"),
+        "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    fs::write(root.join("pkg/b.rs"), "pub fn gamma() -> i32 { 3 }\n").unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+
+    // 1. Same file in both outline_paths and whole-file read_files -> redundant outline dropped
+    let r1 = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                outline_paths: vec!["pkg/a.rs".into()],
+                read_files: vec!["pkg/a.rs".into()],
+                ..Default::default()
+            },
+            Some("b4-dup"),
+        )
+        .await
+        .unwrap();
+    let t1 = crate::mcp::render_explore_mcp_text(&r1);
+    assert!(t1.contains("pub fn alpha()"), "{t1}");
+    assert!(
+        !t1.contains("=== Outline pkg/a.rs"),
+        "redundant outline for whole-file read must be dropped:\n{t1}"
+    );
+
+    // 2. Directory passed to read_files -> redirected to directory outlines without os error 21
+    let r2 = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                read_files: vec!["pkg".into()],
+                ..Default::default()
+            },
+            Some("b4-dir"),
+        )
+        .await
+        .unwrap();
+    let t2 = crate::mcp::render_explore_mcp_text(&r2);
+    assert!(
+        !t2.contains("Is a directory") && !t2.contains("os error 21"),
+        "directory read_files must not fail with EISDIR:\n{t2}"
+    );
+    assert!(t2.contains("pkg/a.rs") && t2.contains("pkg/b.rs"), "{t2}");
+    engine.shutdown().await;
+}
+
+#[test]
+fn b4_parse_read_file_spec_strips_copied_placeholder_affixes() {
+    let r = parse_read_file_spec("tests/suite.rs:s-1-60");
+    assert_eq!(r.path, "tests/suite.rs");
+    assert_eq!((r.start_line, r.end_line), (Some(1), Some(60)));
+    let r2 = parse_read_file_spec("tests/suite.rs:10-40-e");
+    assert_eq!((r2.start_line, r2.end_line), (Some(10), Some(40)));
+}
+
+#[tokio::test]
+async fn a1_inline_small_def_and_auto_expand_decisive_symbol_with_dedup() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/journal.rs"),
+        "pub fn prepared_journal_path_for_op(op: &str) -> String {\n    format!(\"{op}.journal\")\n}\n\n\
+pub fn dispatch_apply_demo(flag: bool) -> i32 {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    let f = 6;\n    if flag { a + b + c } else { d + e + f }\n}\n\n\
+pub fn call_demo() -> i32 {\n    dispatch_apply_demo(true)\n}\n",
+    )
+    .unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+
+    // A1-a: <=6-line helper body is inlined directly in Matches
+    let r_small = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                queries: vec![ExploreQuery::Lexical {
+                    pattern: "prepared_journal_path_for_op".into(),
+                    path: None,
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: None,
+                    output_mode: None,
+                    max_results: None,
+                }],
+                ..Default::default()
+            },
+            Some("a1-small"),
+        )
+        .await
+        .unwrap();
+    let t_small = crate::mcp::render_explore_mcp_text(&r_small);
+    assert!(
+        t_small.contains(".journal"),
+        "A1-a must inline <=6-line definition body in Matches:\n{t_small}"
+    );
+
+    // A1-b: decisive 7..=60-line symbol auto-attaches slice AND registers in session dedup
+    let r_decisive = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                queries: vec![ExploreQuery::Lexical {
+                    pattern: "dispatch_apply_demo".into(),
+                    path: None,
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: None,
+                    output_mode: None,
+                    max_results: None,
+                }],
+                economic_budget: true,
+                ..Default::default()
+            },
+            Some("a1-decisive"),
+        )
+        .await
+        .unwrap();
+    let t_decisive = crate::mcp::render_explore_mcp_text(&r_decisive);
+    assert!(
+        t_decisive.contains("let f = 6;"),
+        "A1-b must auto-attach decisive symbol definition body:\n{t_decisive}"
+    );
+    let r_reread = explore_reads(&engine, root, "a1-decisive", &["src/journal.rs:5-13"], None).await;
+    assert!(
+        slices_of(&r_reread)[0].cache_hit,
+        "A1-b auto-attached slice must register in session read dedup"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a2_economic_budget_caps_mixed_batch_whole_file_and_outline_but_keeps_solo_read_whole() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let mut big_rs = String::from("pub const SPECIAL_TOKEN_LIMIT: usize = 999;\n");
+    for i in 1..=220 {
+        big_rs.push_str(&format!(
+            "pub fn helper_func_{i:03}(val: usize) -> usize {{ val + {i} }} // padding commentary text\n"
+        ));
+    }
+    fs::write(root.join("src/allocator.rs"), &big_rs).unwrap();
+    assert!(big_rs.len() > 12_000 && big_rs.len() < 24_000);
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+
+    // 1. Solo 1-file unranged read (<24 KB) stays whole (preserves micro_bench M2 dedup semantics)
+    let r_solo = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                read_files: vec!["src/allocator.rs".into()],
+                economic_budget: true,
+                ..Default::default()
+            },
+            Some("a2-solo"),
+        )
+        .await
+        .unwrap();
+    let t_solo = crate::mcp::render_explore_mcp_text(&r_solo);
+    assert!(
+        t_solo.contains("helper_func_220"),
+        "solo <24 KB file must stay whole under economic_budget:\n{}",
+        &t_solo[..t_solo.len().min(600)]
+    );
+
+    // 2. Mixed batch (query + unranged whole-file read >8 KB) converts whole file to outline + hit window
+    let r_mixed = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                queries: vec![ExploreQuery::Lexical {
+                    pattern: "SPECIAL_TOKEN_LIMIT".into(),
+                    path: None,
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: None,
+                    output_mode: None,
+                    max_results: None,
+                }],
+                read_files: vec!["src/allocator.rs".into()],
+                economic_budget: true,
+                ..Default::default()
+            },
+            Some("a2-mixed"),
+        )
+        .await
+        .unwrap();
+    let t_mixed = crate::mcp::render_explore_mcp_text(&r_mixed);
+    assert!(
+        t_mixed.contains("SPECIAL_TOKEN_LIMIT"),
+        "mixed batch must keep query match:\n{t_mixed}"
+    );
+    assert!(
+        t_mixed.len() < big_rs.len() / 2,
+        "A2 economic_budget must shrink mixed-batch >8KB unranged read (got {} B vs {} B raw)",
+        t_mixed.len(),
+        big_rs.len()
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn multiword_natural_language_lexical_query_relaxes_to_keyword_pairs() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("crates/olem-sandbox/src")).unwrap();
+    fs::write(
+        root.join("crates/olem-sandbox/src/allocator.rs"),
+        "pub const DEFAULT_JS_QUOTA_BYTES: usize = 64 * 1024 * 1024;\npub const DEFAULT_MANAGED_QUOTA_BYTES: usize = 128 * 1024 * 1024;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/olem-sandbox/src/worker.rs"),
+        "/// Cooperative interrupt timeout in ms.\npub const DEFAULT_COOP_TIMEOUT_MS: u64 = 500;\npub const DEFAULT_KILL_TIMEOUT_MS: u64 = 650;\n",
+    )
+    .unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let (_, rendered) = lexical_explore(
+        &engine,
+        root,
+        "olem-sandbox default JS heap quota total managed memory cooperative interrupt timeout",
+        None,
+    )
+    .await;
+    assert!(
+        rendered.contains("showing lines matching >=2 keywords from:"),
+        "expected multi-word phrase relaxation note:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("DEFAULT_JS_QUOTA_BYTES") && rendered.contains("DEFAULT_MANAGED_QUOTA_BYTES"),
+        "expected sandbox quota constants from relaxed phrase query:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Cooperative interrupt timeout"),
+        "expected worker timeout comment/line from relaxed phrase query:\n{rendered}"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn partial_mcp_slice_appends_referenced_same_file_micro_defs() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let mut code = String::from(
+        "fn prepared_journal_path_for_op(dir: &str, op: &str) -> String {\n    format!(\"{dir}/prepared-{op}.journal\")\n}\n",
+    );
+    for i in 4..=19 {
+        code.push_str(&format!("// spacer line {i}\n"));
+    }
+    code.push_str(
+        "pub fn stage_tx(dir: &str, op: &str) -> String {\n    let jpath = prepared_journal_path_for_op(dir, op);\n    jpath\n}\n",
+    );
+    fs::write(root.join("src/tx.rs"), &code).unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                read_files: vec!["src/tx.rs:20-23".into()],
+                economic_budget: true,
+                ..Default::default()
+            },
+            Some("micro-def-test"),
+        )
+        .await
+        .unwrap();
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert!(
+        rendered.contains("[same-file defs referenced above]"),
+        "partial MCP slice must append referenced same-file micro-defs:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("prepared-{op}.journal"),
+        "expected inlined helper body in slice footer:\n{rendered}"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn partial_mcp_slice_appends_line_pointers_for_larger_same_file_callees() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let mut code = String::from(
+        "pub fn run_pipeline(x: i32) -> i32 {\n    check_ast_regression(x)\n}\n",
+    );
+    for i in 4..=39 {
+        code.push_str(&format!("// spacer {i}\n"));
+    }
+    code.push_str("fn check_ast_regression(x: i32) -> i32 {\n");
+    for i in 1..=18 {
+        code.push_str(&format!("    let v_{i} = x + {i};\n"));
+    }
+    code.push_str("    v_18\n}\n");
+    fs::write(root.join("src/edit.rs"), &code).unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                read_files: vec!["src/edit.rs:1-3".into()],
+                economic_budget: true,
+                ..Default::default()
+            },
+            Some("larger-ptr-test"),
+        )
+        .await
+        .unwrap();
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    assert!(
+        rendered.contains("[same-file symbols referenced above: check_ast_regression L40-60]"),
+        "expected line-range pointer for >6L same-file callee:\n{rendered}"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_same_call_overlapping_slices_coalesce_without_fusing_huge_spans() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    numbered_fixture(root, "f.rs", 260, 12);
+    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+
+    // Overlapping & nearby ranges within <=165 lines coalesce into a single 10-90 slice
+    let r1 = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                read_files: vec!["f.rs:10-60".into(), "f.rs:30-55".into(), "f.rs:62-90".into()],
+                economic_budget: true,
+                ..Default::default()
+            },
+            Some("coalesce-1"),
+        )
+        .await
+        .unwrap();
+    let s1 = slices_of(&r1);
+    assert_eq!(s1.len(), 1, "expected 1 coalesced slice, got {:?}", s1);
+    assert_eq!((s1[0].start_line, s1[0].end_line), (10, 90));
+
+    // Adjacent huge spans whose union exceeds 165 lines stay separate to preserve tight host budgets
+    let r2 = engine
+        .explore_with_session(
+            ExploreRequest {
+                worktree_root: Some(root.to_path_buf()),
+                read_files: vec!["f.rs:10-120".into(), "f.rs:121-240".into()],
+                economic_budget: true,
+                ..Default::default()
+            },
+            Some("coalesce-2"),
+        )
+        .await
+        .unwrap();
+    let s2 = slices_of(&r2);
+    assert_eq!(s2.len(), 2, "expected 2 separate slices for >165L union");
     engine.shutdown().await;
 }

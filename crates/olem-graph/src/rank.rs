@@ -101,6 +101,76 @@ pub fn match_line_rank(text: &str) -> u8 {
     1
 }
 
+fn is_doc_or_prose_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    if norm.starts_with("docs/") || norm.starts_with("doc/") || norm.starts_with("site/") {
+        return true;
+    }
+    let fname = norm.rsplit('/').next().unwrap_or(&norm).to_ascii_lowercase();
+    matches!(
+        fname.as_str(),
+        "readme" | "changelog" | "license" | "contributing"
+    ) || fname.starts_with("readme.")
+        || fname.starts_with("changelog.")
+        || fname.starts_with("license.")
+        || fname.ends_with(".md")
+        || fname.ends_with(".mdx")
+        || fname.ends_with(".rst")
+        || fname.ends_with(".txt")
+        || fname.ends_with(".adoc")
+}
+
+fn is_test_scope_name(name: &str) -> bool {
+    name.split("::")
+        .any(|seg| matches!(seg, "tests" | "test"))
+}
+
+fn is_test_or_bench_match(m: &SearchMatch) -> bool {
+    if m.scope
+        .as_ref()
+        .is_some_and(|sc| is_test_scope_name(&sc.name))
+    {
+        return true;
+    }
+    let norm = m.path.replace('\\', "/");
+    if norm.starts_with("tests/")
+        || norm.starts_with("test/")
+        || norm.starts_with("benches/")
+        || norm.starts_with("examples/")
+        || norm.contains("/tests/")
+        || norm.contains("/__tests__/")
+        || norm.contains("/benches/")
+        || norm.contains("/examples/")
+    {
+        return true;
+    }
+    let fname = norm.rsplit('/').next().unwrap_or(&norm);
+    matches!(fname, "tests.rs" | "test.rs")
+        || fname.starts_with("test_")
+        || fname.ends_with("_test.rs")
+        || fname.ends_with("_tests.rs")
+        || fname.ends_with("_test.go")
+        || fname.ends_with("_test.py")
+        || fname.ends_with(".test.ts")
+        || fname.ends_with(".test.tsx")
+        || fname.ends_with(".test.js")
+        || fname.ends_with(".spec.ts")
+        || fname.ends_with(".spec.tsx")
+        || fname.ends_with(".spec.js")
+}
+
+/// Locality band for match prioritization:
+/// 0 = production code, 1 = test/bench/example code or test scope, 2 = docs/prose/archive.
+pub fn match_locality_band(m: &SearchMatch) -> u8 {
+    if crate::map::is_aux_or_archive_rel(&m.path) || is_doc_or_prose_path(&m.path) {
+        2
+    } else if is_test_or_bench_match(m) {
+        1
+    } else {
+        0
+    }
+}
+
 pub fn ranked_match_indices(pool: &[SearchMatch]) -> Vec<usize> {
     ranked_match_prefix(pool, pool.len())
 }
@@ -117,9 +187,12 @@ fn ranked_match_prefix(pool: &[SearchMatch], limit: usize) -> Vec<usize> {
             })
             .push(i);
     }
-    let ranks: Vec<u8> = pool.iter().map(|m| match_line_rank(&m.text)).collect();
+    let tiers: Vec<u8> = pool
+        .iter()
+        .map(|m| match_locality_band(m) * 4 + match_line_rank(&m.text))
+        .collect();
     let mut order = Vec::with_capacity(limit.min(pool.len()));
-    'tiers: for tier in 0..=3u8 {
+    'tiers: for tier in 0..=11u8 {
         let mut cursors = vec![0usize; file_order.len()];
         loop {
             let mut progressed = false;
@@ -128,7 +201,7 @@ fn ranked_match_prefix(pool: &[SearchMatch], limit: usize) -> Vec<usize> {
                     break 'tiers;
                 }
                 let idxs = &by_file[path];
-                while cursors[fi] < idxs.len() && ranks[idxs[cursors[fi]]] != tier {
+                while cursors[fi] < idxs.len() && tiers[idxs[cursors[fi]]] != tier {
                     cursors[fi] += 1;
                 }
                 if cursors[fi] < idxs.len() {
@@ -270,5 +343,57 @@ mod tests {
         let (kept, not_shown) = select_ranked_matches(pool, 5);
         assert_eq!(kept.len(), 2);
         assert!(not_shown.is_empty());
+    }
+
+    #[test]
+    fn production_definitions_and_code_outrank_tests_and_readme_under_cap() {
+        let mut pool = Vec::new();
+        for i in 1..=6 {
+            pool.push(sm("README.md", i, "read_slices_dedup_unlocked docs"));
+        }
+        for i in 1..=6 {
+            pool.push(sm(
+                "crates/olem-host/src/engine/tests.rs",
+                i,
+                "fn test_read_slices_dedup_unlocked() {}",
+            ));
+        }
+        let mut in_mod_test = sm(
+            "crates/olem-host/src/engine/explore.rs",
+            900,
+            "fn unit_test_dedup() {}",
+        );
+        in_mod_test.scope = Some(olem_proto::MatchScope {
+            name: "tests::unit_test_dedup".into(),
+            start_line: 900,
+            end_line: 910,
+        });
+        pool.push(in_mod_test);
+        pool.push(sm(
+            "crates/olem-host/src/engine/explore.rs",
+            522,
+            "pub(super) fn read_slices_dedup_unlocked(&self) {",
+        ));
+        pool.push(sm(
+            "crates/olem-host/src/engine/explore.rs",
+            710,
+            "let hit = s.start_line <= start_l;",
+        ));
+
+        let (kept, not_shown) = select_ranked_matches(pool, 3);
+        assert_eq!(kept.len(), 3);
+        assert!(
+            kept.iter().any(|m| m.path.ends_with("explore.rs") && m.line == 522),
+            "production definition must survive cap: {kept:?}"
+        );
+        assert!(
+            kept.iter().any(|m| m.path.ends_with("explore.rs") && m.line == 710),
+            "production body code must survive cap ahead of tests/README: {kept:?}"
+        );
+        assert!(
+            !kept.iter().any(|m| m.path == "README.md"),
+            "README.md must not crowd out production or test code: {kept:?}"
+        );
+        assert!(not_shown.iter().any(|(p, _)| p == "README.md"));
     }
 }
