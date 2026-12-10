@@ -1595,12 +1595,16 @@ fn apply_linux_landlock_write_fence(
     Ok(())
 }
 
+fn wrap_unix_shell_pipefail(shell_cmd: &str) -> String {
+    format!("(set -o pipefail) 2>/dev/null && set -o pipefail\n{shell_cmd}")
+}
+
 fn build_sandboxed_command(spec: &SandboxSpec, shell_cmd: &str) -> tokio::process::Command {
     if spec.seatbelt_profile.is_some() {
         build_sandboxed_argv_command(
             spec,
             OsStr::new("/bin/sh"),
-            &["-c".to_string(), shell_cmd.to_string()],
+            &["-c".to_string(), wrap_unix_shell_pipefail(shell_cmd)],
         )
     } else if cfg!(windows) {
         build_sandboxed_argv_command(
@@ -1617,7 +1621,7 @@ fn build_sandboxed_command(spec: &SandboxSpec, shell_cmd: &str) -> tokio::proces
         build_sandboxed_argv_command(
             spec,
             OsStr::new("sh"),
-            &["-c".to_string(), shell_cmd.to_string()],
+            &["-c".to_string(), wrap_unix_shell_pipefail(shell_cmd)],
         )
     }
 }
@@ -2154,6 +2158,7 @@ struct CargoPkgMeta {
     has_lib: bool,
     lib_src_rel: Option<String>,
     has_doctests: bool,
+    has_other_targets: bool,
     bins: Vec<(String, String)>,
     integration_tests: Vec<(String, PathBuf)>,
     deps: BTreeSet<String>,
@@ -2295,11 +2300,211 @@ fn build_cargo_metadata_sandbox_and_cmd(
     Ok((spec, effective_snap, effective_target, cmd_str))
 }
 
+#[derive(Debug, Clone)]
+struct CachedCargoPkgSpec {
+    name: String,
+    rel_dir: String,
+    has_lib: bool,
+    lib_src_rel: Option<String>,
+    lib_supports_doctest: bool,
+    has_other_targets: bool,
+    bins: Vec<(String, String)>,
+    integration_tests_rel: Vec<(String, String)>,
+    deps: BTreeSet<String>,
+}
+
+type CargoMetadataCacheMap = HashMap<PathBuf, (blake3::Hash, Vec<CachedCargoPkgSpec>)>;
+
+const MAX_CARGO_METADATA_CACHE_ENTRIES: usize = 32;
+
+fn cargo_metadata_cache() -> &'static std::sync::Mutex<CargoMetadataCacheMap> {
+    static CACHE: OnceLock<std::sync::Mutex<CargoMetadataCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn hash_optional_file_bytes(hasher: &mut blake3::Hasher, label: &str, path: &Path) {
+    hasher.update(label.as_bytes());
+    hasher.update(b"\0");
+    match fs::read(path) {
+        Ok(bytes) => {
+            hasher.update(&[1]);
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+        }
+        Err(_) => {
+            hasher.update(&[0]);
+        }
+    }
+}
+
+fn hash_dir_entries_shallow(
+    hasher: &mut blake3::Hasher,
+    label: &str,
+    dir: &Path,
+    depth: usize,
+) {
+    hasher.update(label.as_bytes());
+    hasher.update(b"\0");
+    let Ok(rd) = fs::read_dir(dir) else {
+        hasher.update(&[0]);
+        return;
+    };
+    hasher.update(&[1]);
+    let mut entries: Vec<(String, bool, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        entries.push((name, is_dir, entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, is_dir, path) in entries {
+        if is_dir && depth > 1 {
+            hasher.update(b"D:");
+            hasher.update(name.as_bytes());
+            hasher.update(b"\0");
+            hash_dir_entries_shallow(hasher, &name, &path, depth - 1);
+        } else if !is_dir && name.ends_with(".rs") {
+            hasher.update(b"F:");
+            hasher.update(name.as_bytes());
+            hasher.update(b"\0");
+        } else if is_dir {
+            hasher.update(b"d:");
+            hasher.update(name.as_bytes());
+            hasher.update(b"\0");
+        }
+    }
+}
+
+fn collect_cargo_manifest_rel_dirs(
+    root: &Path,
+    dir: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    if dir.join("Cargo.toml").is_file() {
+        out.push(rel_prefix.to_string());
+    }
+    if depth == 0 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(name.as_str(), ".git" | "target" | "node_modules") || name.starts_with(".olem")
+        {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            subdirs.push((name, entry.path()));
+        }
+    }
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, sub_path) in subdirs {
+        let next_rel = if rel_prefix.is_empty() {
+            name
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        collect_cargo_manifest_rel_dirs(root, &sub_path, &next_rel, depth - 1, out);
+    }
+}
+
+fn compute_cargo_structure_fingerprint(snap_path: &Path) -> Option<blake3::Hash> {
+    if !snap_path.join("Cargo.toml").is_file() {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hash_optional_file_bytes(&mut hasher, "Cargo.lock", &snap_path.join("Cargo.lock"));
+    hash_optional_file_bytes(
+        &mut hasher,
+        ".cargo/config.toml",
+        &snap_path.join(".cargo/config.toml"),
+    );
+    hash_optional_file_bytes(
+        &mut hasher,
+        ".cargo/config",
+        &snap_path.join(".cargo/config"),
+    );
+
+    let mut manifest_dirs = Vec::new();
+    collect_cargo_manifest_rel_dirs(snap_path, snap_path, "", 3, &mut manifest_dirs);
+    manifest_dirs.sort();
+    manifest_dirs.dedup();
+    for rel_dir in &manifest_dirs {
+        let pkg_dir = if rel_dir.is_empty() {
+            snap_path.to_path_buf()
+        } else {
+            snap_path.join(rel_dir)
+        };
+        hasher.update(b"PKG:");
+        hasher.update(rel_dir.as_bytes());
+        hasher.update(b"\0");
+        hash_optional_file_bytes(&mut hasher, "Cargo.toml", &pkg_dir.join("Cargo.toml"));
+        hasher.update(&[u8::from(pkg_dir.join("build.rs").is_file())]);
+        hash_dir_entries_shallow(&mut hasher, "src", &pkg_dir.join("src"), 1);
+        hash_dir_entries_shallow(&mut hasher, "src/bin", &pkg_dir.join("src/bin"), 2);
+        hash_dir_entries_shallow(&mut hasher, "tests", &pkg_dir.join("tests"), 2);
+        hash_dir_entries_shallow(&mut hasher, "examples", &pkg_dir.join("examples"), 2);
+        hash_dir_entries_shallow(&mut hasher, "benches", &pkg_dir.join("benches"), 2);
+    }
+    Some(hasher.finalize())
+}
+
+fn materialize_cached_cargo_pkgs(
+    canon_snap_prefix: &Path,
+    specs: &[CachedCargoPkgSpec],
+) -> Vec<CargoPkgMeta> {
+    specs
+        .iter()
+        .map(|s| {
+            let pkg_dir = if s.rel_dir.is_empty() {
+                canon_snap_prefix.to_path_buf()
+            } else {
+                canon_snap_prefix.join(&s.rel_dir)
+            };
+            let has_doctests = s.lib_supports_doctest
+                && pkg_has_any_doctest_source(&pkg_dir, s.lib_src_rel.as_deref());
+            let integration_tests = s
+                .integration_tests_rel
+                .iter()
+                .map(|(t_name, rel_src)| (t_name.clone(), pkg_dir.join(rel_src)))
+                .collect();
+            CargoPkgMeta {
+                name: s.name.clone(),
+                pkg_dir,
+                rel_dir: s.rel_dir.clone(),
+                has_lib: s.has_lib,
+                lib_src_rel: s.lib_src_rel.clone(),
+                has_doctests,
+                has_other_targets: s.has_other_targets,
+                bins: s.bins.clone(),
+                integration_tests,
+                deps: s.deps.clone(),
+            }
+        })
+        .collect()
+}
+
 fn discover_cargo_workspace_packages(
     orig_root: &Path,
     snap_path: &Path,
     request: &VerifyRequest,
 ) -> Vec<CargoPkgMeta> {
+    let canon_orig = fs::canonicalize(orig_root).unwrap_or_else(|_| orig_root.to_path_buf());
+    let canon_snap_prefix = fs::canonicalize(snap_path).unwrap_or_else(|_| snap_path.to_path_buf());
+    let structure_fp = compute_cargo_structure_fingerprint(&canon_snap_prefix);
+    if let Some(fp) = structure_fp
+        && let Ok(guard) = cargo_metadata_cache().lock()
+        && let Some((cached_fp, specs)) = guard.get(&canon_orig)
+        && *cached_fp == fp
+    {
+        return materialize_cached_cargo_pkgs(&canon_snap_prefix, specs);
+    }
+
     // Also used by the synchronous fingerprint API. An isolated runtime avoids nested
     // block_on, while using the same deadline, process-tree and output limits as tests.
     let meta_out = std::thread::scope(|scope| {
@@ -2345,8 +2550,9 @@ fn discover_cargo_workspace_packages(
         return fallback_single_pkg_meta(snap_path);
     };
 
-    let canon_snap_prefix = fs::canonicalize(snap_path).unwrap_or_else(|_| snap_path.to_path_buf());
     let mut result = Vec::new();
+    let mut cached_specs = Vec::new();
+    let mut cacheable = structure_fp.is_some();
     for p in pkgs {
         let Some(name) = p.get("name").and_then(Value::as_str) else {
             continue;
@@ -2359,17 +2565,28 @@ fn discover_cargo_workspace_packages(
             continue;
         };
         let pkg_dir = fs::canonicalize(raw_pkg_dir).unwrap_or_else(|_| raw_pkg_dir.to_path_buf());
-        let rel_dir = pkg_dir
+        let rel_dir = match pkg_dir
             .strip_prefix(&canon_snap_prefix)
             .or_else(|_| pkg_dir.strip_prefix(snap_path))
-            .map(|r| r.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
+        {
+            Ok(r) => r.to_string_lossy().replace('\\', "/"),
+            Err(_) => {
+                cacheable = false;
+                String::new()
+            }
+        };
+        if !rel_dir.is_empty() && rel_dir.split('/').count() > 3 {
+            cacheable = false;
+        }
 
         let mut has_lib = false;
         let mut lib_src_rel: Option<String> = None;
+        let mut lib_supports_doctest = false;
         let mut has_doctests = false;
+        let mut has_other_targets = false;
         let mut bins = Vec::new();
         let mut integration_tests = Vec::new();
+        let mut integration_tests_rel = Vec::new();
 
         if let Some(targets) = p.get("targets").and_then(Value::as_array) {
             for t in targets {
@@ -2401,11 +2618,11 @@ fn discover_cargo_workspace_packages(
                         .iter()
                         .any(|k| matches!(*k, "lib" | "rlib" | "proc-macro"));
                     let doctest_enabled = t.get("doctest").and_then(Value::as_bool).unwrap_or(true);
-                    if supports_doc
-                        && doctest_enabled
-                        && pkg_has_any_doctest_source(&pkg_dir, lib_src_rel.as_deref())
-                    {
-                        has_doctests = true;
+                    if supports_doc && doctest_enabled {
+                        lib_supports_doctest = true;
+                        if pkg_has_any_doctest_source(&pkg_dir, lib_src_rel.as_deref()) {
+                            has_doctests = true;
+                        }
                     }
                 }
                 if kinds.contains(&"bin") {
@@ -2416,7 +2633,18 @@ fn discover_cargo_workspace_packages(
                     bins.push((t_name.to_string(), rel_src));
                 }
                 if kinds.contains(&"test") {
+                    if let Ok(rel_test) = canon_src.strip_prefix(&pkg_dir) {
+                        integration_tests_rel.push((
+                            t_name.to_string(),
+                            rel_test.to_string_lossy().replace('\\', "/"),
+                        ));
+                    } else {
+                        cacheable = false;
+                    }
                     integration_tests.push((t_name.to_string(), canon_src));
+                }
+                if kinds.iter().any(|k| matches!(*k, "example" | "bench")) {
+                    has_other_targets = true;
                 }
             }
         }
@@ -2430,6 +2658,17 @@ fn discover_cargo_workspace_packages(
             }
         }
 
+        cached_specs.push(CachedCargoPkgSpec {
+            name: name.to_string(),
+            rel_dir: rel_dir.clone(),
+            has_lib,
+            lib_src_rel: lib_src_rel.clone(),
+            lib_supports_doctest,
+            has_other_targets,
+            bins: bins.clone(),
+            integration_tests_rel,
+            deps: deps.clone(),
+        });
         result.push(CargoPkgMeta {
             name: name.to_string(),
             pkg_dir,
@@ -2437,6 +2676,7 @@ fn discover_cargo_workspace_packages(
             has_lib,
             lib_src_rel,
             has_doctests,
+            has_other_targets,
             bins,
             integration_tests,
             deps,
@@ -2446,6 +2686,15 @@ fn discover_cargo_workspace_packages(
     if result.is_empty() {
         fallback_single_pkg_meta(snap_path)
     } else {
+        if cacheable
+            && let Some(fp) = structure_fp
+            && let Ok(mut guard) = cargo_metadata_cache().lock()
+        {
+            if guard.len() >= MAX_CARGO_METADATA_CACHE_ENTRIES && !guard.contains_key(&canon_orig) {
+                guard.clear();
+            }
+            guard.insert(canon_orig, (fp, cached_specs));
+        }
         result
     }
 }
@@ -2496,6 +2745,7 @@ fn fallback_single_pkg_meta(snap_path: &Path) -> Vec<CargoPkgMeta> {
         has_lib,
         lib_src_rel: has_lib.then_some(lib_candidate),
         has_doctests: has_lib,
+        has_other_targets: snap_path.join("examples").is_dir() || snap_path.join("benches").is_dir(),
         bins: if snap_path.join("src/main.rs").exists() {
             vec![("main".to_string(), "src/main.rs".to_string())]
         } else {
@@ -2981,8 +3231,14 @@ fn plan_cargo_verify(orig_root: &Path, snap_path: &Path, req: &VerifyRequest) ->
             ));
             continue;
         }
-        commands.push(format!("cargo check{pkg_flag} --all-targets"));
+        let all_targets_covered = !pkg.has_other_targets
+            && (!pkg.has_lib || !selection.lib_filters.is_empty())
+            && selection.bins.len() == pkg.bins.len()
+            && selection.tests.len() == pkg.integration_tests.len();
         commands.extend(selection.commands(&pkg_flag));
+        if !all_targets_covered {
+            commands.push(format!("cargo check{pkg_flag} --all-targets"));
+        }
 
         fallback_commands.push(format!("cargo test{pkg_flag} --all-targets --no-fail-fast"));
         if pkg.has_doctests {
@@ -7109,6 +7365,179 @@ test("uses isolated node_modules copy", () => {
         assert!(
             !root.join("node_modules/tiny-calc/ephemeral.txt").exists(),
             "writes to snap_path/node_modules must NEVER leak into host node_modules"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn piped_failing_command_propagates_nonzero_exit_in_verify() {
+        let ws = tempdir().unwrap();
+        let root = fs::canonicalize(ws.path()).unwrap();
+        let resp = run_verify(
+            &root,
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                commands: vec!["sh -c 'echo fail_marker; exit 101' 2>&1 | tail -n 5".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !resp.passed,
+            "piped failing command must NEVER report verify PASSED: {}",
+            resp.output
+        );
+        assert_eq!(resp.exit_code, 101, "expected upstream exit code 101");
+    }
+
+    #[tokio::test]
+    async fn affected_skips_redundant_cargo_check_when_all_targets_covered_and_checks_unselected_targets() {
+        // Case A: lib-only package (no bins/integration tests/examples/benches) -> skips redundant `cargo check --all-targets`.
+        let ws_a = tempdir().unwrap();
+        let root_a = fs::canonicalize(ws_a.path()).unwrap();
+        fs::create_dir_all(root_a.join("src")).unwrap();
+        fs::write(
+            root_a.join("Cargo.toml"),
+            "[workspace]\n[package]\nname = \"lib_only_fast\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(root_a.join("src/lib.rs"), "pub mod calc;\n").unwrap();
+        fs::write(
+            root_a.join("src/calc.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod tests { #[test] fn ok() { assert_eq!(super::add(1, 2), 3); } }\n",
+        )
+        .unwrap();
+
+        let resp_a = run_verify(
+            &root_a,
+            &VerifyRequest {
+                scope: VerifyScope::Affected,
+                changed_files: vec!["src/calc.rs".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(resp_a.passed, "lib-only verify must pass: {}", resp_a.output);
+        assert_eq!(
+            resp_a.executed_targets.len(),
+            1,
+            "expected single cargo test without redundant cargo check: {:?}",
+            resp_a.executed_targets
+        );
+        assert!(
+            resp_a.executed_targets[0].contains("cargo test")
+                && !resp_a
+                    .executed_targets
+                    .iter()
+                    .any(|cmd| cmd.starts_with("cargo check")),
+            "redundant cargo check should be skipped when all targets are covered: {:?}",
+            resp_a.executed_targets
+        );
+
+        // Case B: unselected binary `src/main.rs` breaks after signature change while `calc` unit test passes -> trailing `cargo check --all-targets` MUST catch it!
+        fs::write(
+            root_a.join("src/main.rs"),
+            "fn main() { let _ = lib_only_fast::calc::add(1); }\n",
+        )
+        .unwrap();
+        let resp_b = run_verify(
+            &root_a,
+            &VerifyRequest {
+                scope: VerifyScope::Affected,
+                changed_files: vec!["src/calc.rs".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !resp_b.passed,
+            "unselected broken binary must be caught by trailing cargo check: {}",
+            resp_b.output
+        );
+        assert_eq!(
+            resp_b.executed_targets.len(),
+            2,
+            "expected cargo test followed by cargo check --all-targets: {:?}",
+            resp_b.executed_targets
+        );
+        assert!(
+            resp_b.executed_targets[0].contains("cargo test"),
+            "affected test should execute first for fast-fail: {:?}",
+            resp_b.executed_targets
+        );
+        assert!(
+            resp_b.executed_targets[1].contains("cargo check")
+                && resp_b.executed_targets[1].contains("--all-targets"),
+            "trailing cargo check --all-targets must cover unselected bin: {:?}",
+            resp_b.executed_targets
+        );
+    }
+
+    #[test]
+    fn cargo_metadata_structure_cache_hits_on_source_edit_and_invalidates_on_new_target_or_manifest()
+    {
+        let ws = tempdir().unwrap();
+        let root = fs::canonicalize(ws.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\n[package]\nname = \"meta_cache_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+        let req = VerifyRequest {
+            scope: VerifyScope::Full,
+            ..Default::default()
+        };
+        let fp1 = compute_cargo_structure_fingerprint(&root).unwrap();
+        let pkgs1 = discover_cargo_workspace_packages(&root, &root, &req);
+        assert_eq!(pkgs1.len(), 1);
+        assert!(!pkgs1[0].has_doctests);
+        assert!(pkgs1[0].integration_tests.is_empty());
+
+        // Source-only edit adding a doctest keeps structural fingerprint identical, yet
+        // materialize_cached_cargo_pkgs dynamically detects the new doctest!
+        fs::write(
+            root.join("src/lib.rs"),
+            "/// ```\n/// assert_eq!(meta_cache_demo::v(), 2);\n/// ```\npub fn v() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let fp2 = compute_cargo_structure_fingerprint(&root).unwrap();
+        assert_eq!(fp1, fp2, "source body edit must hit structural metadata cache");
+        let pkgs2 = discover_cargo_workspace_packages(&root, &root, &req);
+        assert_eq!(pkgs2.len(), 1);
+        assert!(
+            pkgs2[0].has_doctests,
+            "cached metadata materialization must dynamically re-detect added doctests"
+        );
+
+        // Adding a new integration test file invalidates structural fingerprint and discovers it.
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("tests/new_int.rs"),
+            "#[test] fn it() { assert_eq!(meta_cache_demo::v(), 2); }\n",
+        )
+        .unwrap();
+        let fp3 = compute_cargo_structure_fingerprint(&root).unwrap();
+        assert_ne!(
+            fp2, fp3,
+            "adding tests/new_int.rs must invalidate cargo structure cache"
+        );
+        let pkgs3 = discover_cargo_workspace_packages(&root, &root, &req);
+        assert!(
+            pkgs3[0]
+                .integration_tests
+                .iter()
+                .any(|(name, _)| name == "new_int"),
+            "new integration test must be discovered after cache invalidation: {:?}",
+            pkgs3[0].integration_tests
         );
     }
 }

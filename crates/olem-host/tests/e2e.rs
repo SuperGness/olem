@@ -1684,7 +1684,7 @@ async fn apply_retry_after_snapshot_change_skips_worktree_metadata_probe() {
     )
     .unwrap();
     fs::write(&trace, "").unwrap();
-    let changed = DaemonClient::apply_two_phase(&sock, &root, req)
+    let changed = DaemonClient::apply_two_phase(&sock, &root, req.clone())
         .await
         .unwrap();
     assert_eq!(changed.verify_status, VerifyStatus::Passed);
@@ -1699,8 +1699,46 @@ async fn apply_retry_after_snapshot_change_skips_worktree_metadata_probe() {
         "snapshot-changed retry must NOT run cargo metadata on worktree, got: {calls:?}"
     );
     assert!(
-        calls.iter().any(|c| c == "metadata:snapshot"),
-        "expected exactly one cargo metadata call inside snapshot, got: {calls:?}"
+        !calls.iter().any(|c| c == "metadata:snapshot"),
+        "source-only retry should reuse cached cargo metadata structure without respawning cargo metadata, got: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c == "test"),
+        "snapshot-changed retry must still re-run cargo test, got: {calls:?}"
+    );
+
+    // Touch Cargo.toml -> invalidates structural metadata cache -> MUST run cargo metadata
+    // inside snapshot (and STILL never on live worktree!).
+    let manifest_path = root.join("Cargo.toml");
+    let mut manifest = fs::read_to_string(&manifest_path).unwrap();
+    manifest.push_str("\n# manifest comment\n");
+    fs::write(&manifest_path, manifest).unwrap();
+    fs::write(&trace, "").unwrap();
+    let manifest_changed = DaemonClient::apply_two_phase(&sock, &root, req)
+        .await
+        .unwrap();
+    assert_eq!(manifest_changed.verify_status, VerifyStatus::Passed);
+    assert_eq!(manifest_changed.op_id, first.op_id);
+    let manifest_calls: Vec<String> = fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(
+        !manifest_calls.iter().any(|c| c == "metadata:worktree"),
+        "manifest-changed retry must NOT run cargo metadata on worktree, got: {manifest_calls:?}"
+    );
+    assert_eq!(
+        manifest_calls
+            .iter()
+            .filter(|c| c.as_str() == "metadata:snapshot")
+            .count(),
+        1,
+        "expected exactly one cargo metadata call inside snapshot after Cargo.toml change, got: {manifest_calls:?}"
+    );
+    assert!(
+        manifest_calls.iter().any(|c| c == "test"),
+        "manifest-changed retry must still run cargo test, got: {manifest_calls:?}"
     );
 
     let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
