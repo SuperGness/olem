@@ -1,6 +1,7 @@
 mod doctor;
 mod gain;
 mod setup_ui;
+mod update;
 
 #[global_allocator]
 static GLOBAL_ALLOC: olem_sandbox::ManagedTrackingAllocator =
@@ -294,6 +295,43 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Check for updates or self-update the `olem` binary and refresh already-configured hosts.
+    #[command(visible_alias = "upgrade")]
+    Update {
+        /// Target release version (e.g. `v0.1.6` or `latest`).
+        #[arg(long, default_value = "latest")]
+        version: String,
+        /// GitHub repository slug (default: SuperGness/olem).
+        #[arg(long, default_value = update::DEFAULT_REPO)]
+        repo: String,
+        /// Check for updates without downloading or modifying any files.
+        #[arg(long, default_value_t = false)]
+        check: bool,
+        /// Force reinstall even if already on the same or a newer version.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Update binary only; skip refreshing managed rules in configured hosts.
+        #[arg(long, default_value_t = false)]
+        no_refresh: bool,
+        /// Optional mode override when refreshing configured hosts (defaults to each host's current mode).
+        #[arg(long, value_enum)]
+        mode: Option<CliMode>,
+        /// Explicit target binary path to replace (defaults to current executable).
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// Install update from a local `.tar.gz` or `.zip` release archive (offline / CI).
+        #[arg(long)]
+        from_archive: Option<PathBuf>,
+        /// Optional `.sha256` checksum file paired with `--from-archive`.
+        #[arg(long)]
+        sha256_file: Option<PathBuf>,
+        /// Preview the update plan without modifying any files.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Output machine-readable JSON status report.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Audit locked Cargo dependencies against Olem's SPDX + Cargo '/' license policy.
     AuditLicenses {
         #[arg(long, default_value = ".")]
@@ -424,6 +462,7 @@ fn is_sync_command(command: &Commands) -> bool {
             | Commands::Setup { .. }
             | Commands::Install { .. }
             | Commands::Uninstall { .. }
+            | Commands::Update { .. }
             | Commands::AuditLicenses { .. }
     )
 }
@@ -437,6 +476,7 @@ fn uses_current_thread_runtime(command: &Commands) -> bool {
             | Commands::Setup { .. }
             | Commands::Install { .. }
             | Commands::Uninstall { .. }
+            | Commands::Update { .. }
             | Commands::AuditLicenses { .. }
             | Commands::ExecSlice { .. }
     )
@@ -839,6 +879,43 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                         "\nUser configurations in each host were preserved. To also remove the `olem` binary & cache, run `uninstall.sh` / `uninstall.ps1`."
                     );
                 }
+            }
+            Ok(None)
+        }
+        Commands::Update {
+            version,
+            repo,
+            check,
+            force,
+            no_refresh,
+            mode,
+            binary,
+            from_archive,
+            sha256_file,
+            dry_run,
+            json: as_json,
+        } => {
+            let opts = update::UpdateOptions {
+                repo,
+                version,
+                binary,
+                from_archive,
+                sha256_file,
+                check_only: check,
+                force,
+                no_refresh,
+                mode_override: mode.map(|m| OlemMode::from(m).as_str().to_string()),
+                dry_run,
+                json: as_json,
+            };
+            let report = update::run_update(&opts)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", update::render_update_terminal(&report));
+            }
+            if report.status == "managed_externally" && !check && !as_json {
+                std::process::exit(1);
             }
             Ok(None)
         }
@@ -1651,6 +1728,7 @@ async fn async_main(command: Commands) -> Result<()> {
         | Commands::Setup { .. }
         | Commands::Install { .. }
         | Commands::Uninstall { .. }
+        | Commands::Update { .. }
         | Commands::AuditLicenses { .. } => {
             unreachable!("purely synchronous commands execute before Tokio runtime startup")
         }
@@ -2839,6 +2917,19 @@ mod tests {
                 global: false,
                 dsh_profile: None,
                 dsh_home: None,
+                dry_run: true,
+                json: true,
+            },
+            Commands::Update {
+                version: "latest".to_string(),
+                repo: update::DEFAULT_REPO.to_string(),
+                check: true,
+                force: false,
+                no_refresh: false,
+                mode: None,
+                binary: None,
+                from_archive: None,
+                sha256_file: None,
                 dry_run: true,
                 json: true,
             },

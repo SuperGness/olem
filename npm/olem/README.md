@@ -15,6 +15,9 @@ npx -y @olemer/cli setup --host agy,claude
 # Verify host connections, MCP schema budget, and daemon health:
 npx -y @olemer/cli doctor
 
+# Check whether a newer Olem release is available:
+olem update --check
+
 # Interactively select configured hosts to remove Olem from (preserves user configs):
 npx -y @olemer/cli uninstall
 ```

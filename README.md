@@ -244,6 +244,9 @@ dsh web --patch /path/to/repo/.dsh/olem.patch.yml
 
 # 单仓库卸载（仅移除 Olem 受管条目，完整保留用户原有配置）
 olem uninstall --host claude --target-dir /path/to/repo
+# 检查更新 / 自升级并自动刷新已配置宿主的受管规则（保留各宿主原有模式）
+olem update --check
+olem update
 ```
 
 #### 一键卸载脚本（交互式勾选宿主、二进制与缓存）
@@ -280,6 +283,7 @@ $env:OLEM_YES='1'; irm https://raw.githubusercontent.com/SuperGness/olem/main/un
 | 命令 | 用途 |
 | :--- | :--- |
 | `olem setup` | 检测本机已安装宿主并提供交互式多选配置（支持 `--host`、`--all`、`--yes`、`--mode`、`--dry-run`） |
+| `olem update` | 检查并自升级 `olem` 二进制（SHA-256 校验 + 原子替换 + 仅刷新已配置宿主，别名 `upgrade`，支持 `--check`、`--version`、`--force`、`--no-refresh`、`--dry-run`、`--json`） |
 | `olem doctor` | 自检二进制 `PATH`、MCP Schema 预算、四宿主配置状态与守护进程版本健康度 |
 | `olem mcp` | 启动 stdio MCP 服务（`--global` 启用跨仓库动态路由） |
 | `olem daemon` / `status` / `stop` | 管理仓库级守护进程 |
