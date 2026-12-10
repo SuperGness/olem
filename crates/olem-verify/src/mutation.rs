@@ -920,7 +920,10 @@ fn collect_mutation_target_files(
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
             if name_s.starts_with('.')
-                || matches!(name_s.as_ref(), "target" | "node_modules" | "tests")
+                || matches!(
+                    name_s.as_ref(),
+                    "target" | "node_modules" | "tests" | "build" | "dist" | "__pycache__"
+                )
             {
                 continue;
             }
@@ -955,9 +958,27 @@ fn collect_mutation_target_files(
 
 fn is_test_source_path(norm: &str) -> bool {
     let low = norm.to_ascii_lowercase();
+    let basename = Path::new(norm)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(norm);
     low.starts_with("tests/")
         || low.contains("/tests/")
+        || low.starts_with("src/test/")
+        || low.contains("/src/test/")
         || low.ends_with("_test.rs")
+        || low.ends_with("_test.go")
+        || low.ends_with("_test.py")
+        || low.ends_with("_test.c")
+        || low.ends_with("_test.cc")
+        || low.ends_with("_test.cpp")
+        || low.ends_with("_test.cxx")
+        || low.ends_with("_unittest.cc")
+        || low.ends_with("_unittest.cpp")
+        || basename.ends_with("Test.java")
+        || basename.ends_with("Tests.java")
+        || basename.ends_with("IT.java")
+        || (basename.starts_with("Test") && basename.ends_with(".java"))
         || low.ends_with(".test.ts")
         || low.ends_with(".spec.ts")
         || low.ends_with(".test.mts")
@@ -980,6 +1001,10 @@ fn supports_mutation_grammar(g: GrammarId) -> bool {
             | GrammarId::Tsx
             | GrammarId::JavaScript
             | GrammarId::Python
+            | GrammarId::Go
+            | GrammarId::Java
+            | GrammarId::C
+            | GrammarId::Cpp
     )
 }
 

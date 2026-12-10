@@ -1151,6 +1151,53 @@ fn extract_failed_test_name(toolchain: &str, output: &str) -> Option<String> {
                 return Some(truncate_str(rest.trim(), 80));
             }
         }
+    } else if toolchain == "go" {
+        for line in output.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("--- FAIL: ") {
+                let name = rest.split_whitespace().next().unwrap_or("").trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    } else if toolchain == "maven" || toolchain == "gradle" {
+        for line in output.lines() {
+            let t = line.trim();
+            // Gradle: `com.acme.OrderTest > testCalc() FAILED`
+            if let Some(before) = t.strip_suffix(" FAILED")
+                && before.contains(" > ")
+            {
+                return Some(truncate_str(before.trim(), 80));
+            }
+            // Surefire: `[ERROR]   OrderTest.testCalc:42 ...`
+            if let Some(rest) = t.strip_prefix("[ERROR]") {
+                let tok = rest.split_whitespace().next().unwrap_or("");
+                if tok.contains('.') && tok.contains(':') {
+                    let test_sym = tok.split(':').next().unwrap_or(tok);
+                    if !test_sym.is_empty() {
+                        return Some(test_sym.to_string());
+                    }
+                }
+            }
+        }
+    } else if toolchain == "ctest" {
+        let mut after_header = false;
+        for line in output.lines() {
+            let t = line.trim();
+            if t.contains("The following tests FAILED:") {
+                after_header = true;
+                continue;
+            }
+            if after_header
+                && let Some((_, rest)) = t.split_once(" - ")
+            {
+                let name = rest.split_whitespace().next().unwrap_or("").trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
     }
     None
 }
@@ -1263,21 +1310,149 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
         }
     }
 
-    // 3. Compiler/Node/Python `--> src/foo.rs:12:5` or `File "x.py", line 12`
+    // 3. Multi-language compiler / runtime / test stack frames
     if workspace_frames.is_empty() {
-        for line in output.lines() {
+        let lines: Vec<&str> = output.lines().collect();
+        let mut push_frame = |func: String, raw_path: &str, ln: usize| {
+            let norm = normalize_frame_path(raw_path, snap_path);
+            let resolved = if is_workspace_source(&norm, snap_path) {
+                Some(norm)
+            } else {
+                resolve_workspace_suffix_path(snap_path, &norm)
+            };
+            if let Some(path) = resolved
+                && seen.insert((path.clone(), ln))
+            {
+                workspace_frames.push(DapFrameView {
+                    function: truncate_str(&func, 72),
+                    file: Some(path),
+                    line: Some(ln),
+                    locals: Vec::new(),
+                });
+            }
+        };
+
+        for i in 0..lines.len() {
+            let line = lines[i];
             let trimmed = line.trim();
+
+            // 3a. Rust compiler `--> src/foo.rs:12:5`
             if let Some(rest) = trimmed.strip_prefix("--> ")
                 && let Some((p, ln)) = parse_file_line(rest)
             {
-                let norm = normalize_frame_path(&p, snap_path);
-                if seen.insert((norm.clone(), ln)) {
-                    workspace_frames.push(DapFrameView {
-                        function: "diagnostic_site".to_string(),
-                        file: Some(norm),
-                        line: Some(ln),
-                        locals: Vec::new(),
-                    });
+                push_frame("diagnostic_site".to_string(), &p, ln);
+                continue;
+            }
+
+            // 3b. Python traceback: `File "src/app.py", line 42, in compute`
+            if let Some(rest) = trimmed.strip_prefix("File \"")
+                && let Some((path, after_q)) = rest.split_once("\", line ")
+            {
+                let ln_str = after_q
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap_or("");
+                if let Ok(ln) = ln_str.parse::<usize>() {
+                    let fn_name = after_q
+                        .split_once(", in ")
+                        .map(|(_, f)| f.trim())
+                        .filter(|f| !f.is_empty())
+                        .unwrap_or("python_frame");
+                    push_frame(fn_name.to_string(), path, ln);
+                    continue;
+                }
+            }
+
+            // 3c. Java stack frame: `at com.acme.OrderService.calc(OrderService.java:42)`
+            if let Some(rest) = trimmed.strip_prefix("at ")
+                && let Some(open) = rest.rfind('(')
+                && let Some(close) = rest[open + 1..].find(')')
+            {
+                let inside = &rest[open + 1..open + 1 + close];
+                let fn_part = rest[..open].trim();
+                if let Some((file_part, ln)) = parse_file_line(inside) {
+                    if file_part.ends_with(".java") && fn_part.contains('.') {
+                        // Derive relative package path `com/acme/OrderService.java`
+                        let mut segs: Vec<&str> = fn_part.split('.').collect();
+                        if segs.len() >= 2 {
+                            segs.pop(); // method name
+                            segs.pop(); // class name (file_part has outer class filename)
+                        }
+                        let pkg_rel = if segs.is_empty() {
+                            file_part.clone()
+                        } else {
+                            format!("{}/{file_part}", segs.join("/"))
+                        };
+                        push_frame(fn_part.to_string(), &pkg_rel, ln);
+                        continue;
+                    } else if matches!(
+                        Path::new(&file_part).extension().and_then(|e| e.to_str()),
+                        Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
+                    ) {
+                        // 3d. Node / V8 / Vitest / Jest: `at fnName (src/foo.ts:42:13)`
+                        let clean_p = file_part.strip_prefix("file://").unwrap_or(&file_part);
+                        push_frame(fn_part.to_string(), clean_p, ln);
+                        continue;
+                    }
+                }
+            }
+
+            // 3d-alt. Bare Node/V8 frame: `at src/foo.js:42:5`
+            if let Some(rest) = trimmed.strip_prefix("at ")
+                && !rest.contains('(')
+                && let Some((p, ln)) = parse_file_line(rest)
+            {
+                let clean_p = p.strip_prefix("file://").unwrap_or(&p);
+                push_frame("js_frame".to_string(), clean_p, ln);
+                continue;
+            }
+
+            // 3e. Go panic frame: `\t/abs/or/rel/file.go:42 +0x3c` or Go testing: `foo_test.go:42: msg`
+            if trimmed.contains(".go:") {
+                let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+                let clean_tok = first_tok.trim_end_matches(':');
+                if let Some((p, ln)) = parse_file_line(clean_tok)
+                    && p.ends_with(".go")
+                {
+                    let fn_name = i
+                        .checked_sub(1)
+                        .and_then(|pi| lines.get(pi))
+                        .map(|prev| prev.trim())
+                        .filter(|prev| {
+                            !prev.is_empty()
+                                && !prev.starts_with("---")
+                                && !prev.contains(".go:")
+                                && prev.contains('(')
+                        })
+                        .map(|prev| prev.split('(').next().unwrap_or(prev).trim())
+                        .unwrap_or("go_frame");
+                    push_frame(fn_name.to_string(), &p, ln);
+                    continue;
+                }
+            }
+
+            // 3f. C / C++ GDB/ASan (`#0 0x... in fn at src/a.cpp:42`) or GCC/Clang/GTest (`src/a.cpp:42:10: error:` / `src/a.cpp:42: Failure`)
+            if let Some(at_idx) = trimmed.find(" at ")
+                && trimmed.starts_with('#')
+                && let Some((p, ln)) = parse_file_line(&trimmed[at_idx + 4..])
+            {
+                let fn_name = trimmed
+                    .split_once(" in ")
+                    .and_then(|(_, r)| r.split_once(" at "))
+                    .map(|(f, _)| f.trim())
+                    .unwrap_or("cpp_frame");
+                push_frame(fn_name.to_string(), &p, ln);
+                continue;
+            }
+            if let Some(first_tok) = trimmed.split_whitespace().next() {
+                let clean_tok = first_tok.trim_end_matches(':');
+                if let Some((p, ln)) = parse_file_line(clean_tok)
+                    && matches!(
+                        Path::new(&p).extension().and_then(|e| e.to_str()),
+                        Some("c" | "cc" | "cpp" | "cxx" | "h" | "hpp")
+                    )
+                {
+                    push_frame("cpp_diagnostic".to_string(), &p, ln);
                 }
             }
         }
@@ -1286,6 +1461,50 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
     workspace_frames.extend(other_frames);
     workspace_frames.truncate(MAX_DAP_FRAMES);
     workspace_frames
+}
+
+/// Resolves a package-relative or filename-only frame path (e.g. `com/acme/Order.java` or `pay_test.go`)
+/// against files inside `snap_path`.
+fn resolve_workspace_suffix_path(snap_path: &Path, candidate: &str) -> Option<String> {
+    let cand = candidate.trim().replace('\\', "/").trim_start_matches("./").to_string();
+    if cand.is_empty() || Path::new(&cand).is_absolute() {
+        return None;
+    }
+    if snap_path.join(&cand).is_file() {
+        return Some(cand);
+    }
+    // Common Java Maven/Gradle roots first
+    for prefix in ["src/main/java/", "src/test/java/"] {
+        let rel = format!("{prefix}{cand}");
+        if snap_path.join(&rel).is_file() {
+            return Some(rel);
+        }
+    }
+    let suffix = format!("/{cand}");
+    let mut matched: Option<String> = None;
+    for entry in ignore::WalkBuilder::new(snap_path)
+        .hidden(true)
+        .git_ignore(true)
+        .max_depth(Some(12))
+        .build()
+        .flatten()
+    {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(rel) = p.strip_prefix(snap_path) else {
+            continue;
+        };
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        if norm == cand || norm.ends_with(&suffix) {
+            if matched.is_some() {
+                return None; // ambiguous filename
+            }
+            matched = Some(norm);
+        }
+    }
+    matched
 }
 
 fn parse_file_line(s: &str) -> Option<(String, usize)> {
@@ -2178,5 +2397,85 @@ mod tests {
             resolved_missing.is_none(),
             "unknown test name must not match any executable"
         );
+    }
+
+    #[test]
+    fn parses_multilang_failed_tests_stack_frames_and_source_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = dir.path();
+
+        // Java
+        fs::create_dir_all(snap.join("src/main/java/com/acme")).unwrap();
+        fs::write(
+            snap.join("src/main/java/com/acme/Order.java"),
+            "package com.acme;\nclass Order {\n    int calc(int x) {\n        int y = x + 1;\n        return y;\n    }\n}\n",
+        )
+        .unwrap();
+        let java_log = "java.lang.IllegalStateException: boom\n\tat com.acme.Order.calc(Order.java:5)\n[ERROR]   OrderTest.testCalc:12 expected 2\n";
+        assert_eq!(
+            extract_failed_test_name("maven", java_log).as_deref(),
+            Some("OrderTest.testCalc")
+        );
+        let j_frames = parse_backtrace_frames(java_log, snap);
+        assert_eq!(j_frames.len(), 1, "{j_frames:?}");
+        assert_eq!(
+            j_frames[0].file.as_deref(),
+            Some("src/main/java/com/acme/Order.java")
+        );
+        assert_eq!(j_frames[0].line, Some(5));
+        let (j_slice, _) = extract_redacted_source_slice(snap, "src/main/java/com/acme/Order.java", 5);
+        assert!(j_slice.iter().any(|l| l.contains("int y = x + 1")), "{j_slice:?}");
+
+        // Go
+        fs::create_dir_all(snap.join("pkg/pay")).unwrap();
+        fs::write(
+            snap.join("pkg/pay/pay.go"),
+            "package pay\nfunc Calc(x int) int {\n    y := x * 2\n    return y\n}\n",
+        )
+        .unwrap();
+        let go_log = format!(
+            "--- FAIL: TestCalc (0.00s)\npanic: bad\nexample.com/pay.Calc(0x1)\n\t{}/pkg/pay/pay.go:4 +0x12\n",
+            snap.display()
+        );
+        assert_eq!(
+            extract_failed_test_name("go", &go_log).as_deref(),
+            Some("TestCalc")
+        );
+        let g_frames = parse_backtrace_frames(&go_log, snap);
+        assert_eq!(g_frames.len(), 1, "{g_frames:?}");
+        assert_eq!(g_frames[0].file.as_deref(), Some("pkg/pay/pay.go"));
+        assert_eq!(g_frames[0].line, Some(4));
+
+        // Python
+        fs::write(
+            snap.join("app.py"),
+            "def run(x):\n    y = x + 3\n    return y\n",
+        )
+        .unwrap();
+        let py_log = "Traceback (most recent call last):\n  File \"app.py\", line 3, in run\nAssertionError\n";
+        let p_frames = parse_backtrace_frames(py_log, snap);
+        assert_eq!(p_frames.len(), 1, "{p_frames:?}");
+        assert_eq!(p_frames[0].file.as_deref(), Some("app.py"));
+        assert_eq!(p_frames[0].function, "run");
+
+        // Node / TS
+        fs::write(snap.join("calc.ts"), "export function f(x: number) {\n  return x + 1;\n}\n").unwrap();
+        let js_log = "Error: fail\n    at f (calc.ts:2:3)\n";
+        let n_frames = parse_backtrace_frames(js_log, snap);
+        assert_eq!(n_frames.len(), 1, "{n_frames:?}");
+        assert_eq!(n_frames[0].file.as_deref(), Some("calc.ts"));
+        assert_eq!(n_frames[0].line, Some(2));
+
+        // C++ / CTest
+        fs::write(snap.join("eng.cpp"), "int f(int x) {\n    return x + 1;\n}\n").unwrap();
+        let cpp_log = "eng.cpp:2:5: Failure\nThe following tests FAILED:\n\t  1 - engine_test (Failed)\n";
+        assert_eq!(
+            extract_failed_test_name("ctest", cpp_log).as_deref(),
+            Some("engine_test")
+        );
+        let c_frames = parse_backtrace_frames(cpp_log, snap);
+        assert_eq!(c_frames.len(), 1, "{c_frames:?}");
+        assert_eq!(c_frames[0].file.as_deref(), Some("eng.cpp"));
+        assert_eq!(c_frames[0].line, Some(2));
     }
 }

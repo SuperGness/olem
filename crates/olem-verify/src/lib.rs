@@ -276,7 +276,12 @@ pub async fn run_verify_with_hook(
         let snap_for_plan = snap_path.clone();
         let req_for_plan = request.clone();
         tokio::task::spawn_blocking(move || {
-            let plan = resolve_verify_plan(&root_for_plan, &snap_for_plan, &req_for_plan);
+            let plan = resolve_verify_plan_with_net(
+                &root_for_plan,
+                &snap_for_plan,
+                &req_for_plan,
+                effective_allow_network,
+            );
             (frozen, _verify_permit, plan)
         })
         .await
@@ -292,7 +297,7 @@ pub async fn run_verify_with_hook(
             executed_test_count: None,
             zero_tests_executed: false,
             selection_rationale:
-                "no supported toolchain manifest (Cargo.toml / package.json / pyproject.toml / go.mod) found"
+                "no supported toolchain manifest (Cargo.toml / package.json / pyproject.toml / go.mod / pom.xml / build.gradle / CMakeLists.txt) found"
                     .to_string(),
             uncovered_scope: vec!["entire repository".to_string()],
             shell_checks,
@@ -605,6 +610,15 @@ fn resolve_verify_plan(
     work_root: &Path,
     request: &VerifyRequest,
 ) -> Option<VerifyPlan> {
+    resolve_verify_plan_with_net(orig_root, work_root, request, false)
+}
+
+fn resolve_verify_plan_with_net(
+    orig_root: &Path,
+    work_root: &Path,
+    request: &VerifyRequest,
+    allow_network: bool,
+) -> Option<VerifyPlan> {
     if !request.commands.is_empty() {
         Some(VerifyPlan {
             toolchain: "custom-shell".to_string(),
@@ -618,18 +632,269 @@ fn resolve_verify_plan(
     } else if work_root.join("package.json").exists() {
         Some(plan_node_verify(work_root, request))
     } else if work_root.join("pyproject.toml").exists() || work_root.join("pytest.ini").exists() {
-        Some(VerifyPlan {
-            toolchain: "pytest".to_string(),
-            commands: vec!["pytest -q".to_string()],
-            fallback_commands: vec![],
-            selection_rationale: "detected Python test project; running pytest".to_string(),
-            uncovered_scope: vec![],
-        })
+        Some(plan_pytest_verify(work_root, request))
     } else if work_root.join("go.mod").exists() {
         Some(plan_go_verify(request))
+    } else if work_root.join("pom.xml").exists() {
+        Some(plan_maven_verify(work_root, request, allow_network))
+    } else if work_root.join("build.gradle").exists() || work_root.join("build.gradle.kts").exists()
+    {
+        Some(plan_gradle_verify(work_root, request, allow_network))
     } else {
-        None
+        plan_cpp_verify(work_root)
     }
+}
+
+fn plan_pytest_verify(work_root: &Path, request: &VerifyRequest) -> VerifyPlan {
+    if request.scope == VerifyScope::Affected && !request.changed_files.is_empty() {
+        let mut targets: BTreeSet<String> = BTreeSet::new();
+        for f in &request.changed_files {
+            let norm = f.replace('\\', "/").trim_start_matches("./").to_string();
+            if !norm.ends_with(".py") {
+                continue;
+            }
+            let base = Path::new(&norm)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if (base.starts_with("test_") || base.ends_with("_test.py"))
+                && work_root.join(&norm).is_file()
+            {
+                targets.insert(norm);
+                continue;
+            }
+            let stem = Path::new(&norm)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if stem.is_empty() || stem == "__init__" {
+                continue;
+            }
+            let parent = Path::new(&norm)
+                .parent()
+                .and_then(|p| p.to_str())
+                .unwrap_or("");
+            let stripped_parent = parent.strip_prefix("src/").unwrap_or(parent);
+            let mut candidates = vec![
+                format!("tests/test_{stem}.py"),
+                format!("tests/{stem}_test.py"),
+            ];
+            if !parent.is_empty() {
+                candidates.push(format!("{parent}/test_{stem}.py"));
+                candidates.push(format!("{parent}/{stem}_test.py"));
+            }
+            if !stripped_parent.is_empty() {
+                candidates.push(format!("tests/{stripped_parent}/test_{stem}.py"));
+                candidates.push(format!("tests/{stripped_parent}/{stem}_test.py"));
+            }
+            for cand in candidates {
+                if work_root.join(&cand).is_file() {
+                    targets.insert(cand);
+                }
+            }
+        }
+        if !targets.is_empty() {
+            let args: Vec<String> = targets.iter().map(|t| dap::quote_shell_arg(t)).collect();
+            return VerifyPlan {
+                toolchain: "pytest".to_string(),
+                commands: vec![format!("pytest -q {}", args.join(" "))],
+                fallback_commands: vec!["pytest -q".to_string()],
+                selection_rationale: format!(
+                    "detected Python project; running pytest for {} affected test file(s)",
+                    targets.len()
+                ),
+                uncovered_scope: vec![],
+            };
+        }
+    }
+    VerifyPlan {
+        toolchain: "pytest".to_string(),
+        commands: vec!["pytest -q".to_string()],
+        fallback_commands: vec![],
+        selection_rationale: "detected Python test project; running pytest".to_string(),
+        uncovered_scope: vec![],
+    }
+}
+
+fn find_matching_java_test_stems(work_root: &Path, changed_files: &[String]) -> Vec<String> {
+    let mut wanted: BTreeSet<String> = BTreeSet::new();
+    for f in changed_files {
+        let norm = f.replace('\\', "/");
+        if !norm.ends_with(".java") {
+            continue;
+        }
+        let Some(stem) = Path::new(&norm).file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.is_empty() {
+            continue;
+        }
+        if stem.ends_with("Test") || stem.ends_with("Tests") || stem.ends_with("IT") {
+            wanted.insert(stem.to_string());
+        } else {
+            wanted.insert(format!("{stem}Test"));
+            wanted.insert(format!("{stem}Tests"));
+            if let Some(base) = stem.strip_suffix("Impl")
+                && !base.is_empty()
+            {
+                wanted.insert(format!("{base}Test"));
+                wanted.insert(format!("{base}Tests"));
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    for entry in WalkBuilder::new(work_root)
+        .hidden(true)
+        .git_ignore(true)
+        .max_depth(Some(12))
+        .build()
+        .flatten()
+    {
+        let p = entry.path();
+        if !p.is_file() || p.extension().and_then(OsStr::to_str) != Some("java") {
+            continue;
+        }
+        if let Some(stem) = p.file_stem().and_then(OsStr::to_str)
+            && wanted.contains(stem)
+        {
+            found.insert(stem.to_string());
+        }
+    }
+    found.into_iter().collect()
+}
+
+fn plan_maven_verify(work_root: &Path, request: &VerifyRequest, allow_network: bool) -> VerifyPlan {
+    let runner = if work_root.join("mvnw").is_file() {
+        "./mvnw"
+    } else {
+        "mvn"
+    };
+    let net_flag = if allow_network { "" } else { " -o" };
+    let full_cmd = format!("{runner} -B{net_flag} test");
+
+    if request.scope == VerifyScope::Affected && !request.changed_files.is_empty() {
+        let matched = find_matching_java_test_stems(work_root, &request.changed_files);
+        if !matched.is_empty() {
+            let csv = matched.join(",");
+            let targeted = format!(
+                "{runner} -B{net_flag} test {} -Dsurefire.failIfNoSpecifiedTests=false",
+                dap::quote_shell_arg(&format!("-Dtest={csv}"))
+            );
+            return VerifyPlan {
+                toolchain: "maven".to_string(),
+                commands: vec![targeted],
+                fallback_commands: vec![full_cmd],
+                selection_rationale: format!(
+                    "detected Maven project; running targeted Surefire test(s) for {} matched class(es)",
+                    matched.len()
+                ),
+                uncovered_scope: vec![],
+            };
+        }
+    }
+    VerifyPlan {
+        toolchain: "maven".to_string(),
+        commands: vec![full_cmd],
+        fallback_commands: vec![],
+        selection_rationale: "detected Maven project (pom.xml); running mvn test".to_string(),
+        uncovered_scope: vec![],
+    }
+}
+
+fn plan_gradle_verify(work_root: &Path, request: &VerifyRequest, allow_network: bool) -> VerifyPlan {
+    let runner = if work_root.join("gradlew").is_file() {
+        "./gradlew"
+    } else {
+        "gradle"
+    };
+    let root_hash = blake3::hash(work_root.to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string();
+    let proj_cache = std::env::temp_dir().join(format!("olem-gradle-proj-{}", &root_hash[..12]));
+    let net_flag = if allow_network { "" } else { " --offline" };
+    let base_flags = format!(
+        "--no-daemon --console=plain{net_flag} --project-cache-dir {}",
+        dap::quote_shell_arg(&proj_cache.to_string_lossy())
+    );
+    let full_cmd = format!("{runner} {base_flags} test");
+
+    if request.scope == VerifyScope::Affected && !request.changed_files.is_empty() {
+        let matched = find_matching_java_test_stems(work_root, &request.changed_files);
+        if !matched.is_empty() {
+            let filters: Vec<String> = matched
+                .iter()
+                .map(|m| format!("--tests {}", dap::quote_shell_arg(&format!("*{m}"))))
+                .collect();
+            let targeted = format!("{runner} {base_flags} test {}", filters.join(" "));
+            return VerifyPlan {
+                toolchain: "gradle".to_string(),
+                commands: vec![targeted],
+                fallback_commands: vec![full_cmd],
+                selection_rationale: format!(
+                    "detected Gradle project; running targeted tests for {} matched class(es)",
+                    matched.len()
+                ),
+                uncovered_scope: vec![],
+            };
+        }
+    }
+    VerifyPlan {
+        toolchain: "gradle".to_string(),
+        commands: vec![full_cmd],
+        fallback_commands: vec![],
+        selection_rationale: "detected Gradle project; running gradle test (--no-daemon)"
+            .to_string(),
+        uncovered_scope: vec![],
+    }
+}
+
+fn plan_cpp_verify(work_root: &Path) -> Option<VerifyPlan> {
+    if work_root.join("build/CTestTestfile.cmake").is_file() {
+        return Some(VerifyPlan {
+            toolchain: "ctest".to_string(),
+            commands: vec!["ctest --test-dir build --output-on-failure".to_string()],
+            fallback_commands: vec![],
+            selection_rationale: "detected CMake/CTest build directory; running ctest".to_string(),
+            uncovered_scope: vec![],
+        });
+    }
+    if work_root.join("CTestTestfile.cmake").is_file() {
+        return Some(VerifyPlan {
+            toolchain: "ctest".to_string(),
+            commands: vec!["ctest --output-on-failure".to_string()],
+            fallback_commands: vec![],
+            selection_rationale: "detected CTestTestfile.cmake; running ctest".to_string(),
+            uncovered_scope: vec![],
+        });
+    }
+    if work_root.join("CMakeLists.txt").is_file() && work_root.join("build").is_dir() {
+        return Some(VerifyPlan {
+            toolchain: "ctest".to_string(),
+            commands: vec!["cmake --build build && ctest --test-dir build --output-on-failure".to_string()],
+            fallback_commands: vec![],
+            selection_rationale: "detected CMakeLists.txt with build/; building and running ctest"
+                .to_string(),
+            uncovered_scope: vec![],
+        });
+    }
+    let makefile = work_root.join("Makefile");
+    if makefile.is_file()
+        && let Ok(text) = fs::read_to_string(&makefile)
+        && (text.starts_with("test:") || text.contains("\ntest:"))
+    {
+        return Some(VerifyPlan {
+            toolchain: "make".to_string(),
+            commands: vec!["make test".to_string()],
+            fallback_commands: vec![],
+            selection_rationale: "detected Makefile `test:` target; running make test".to_string(),
+            uncovered_scope: vec![],
+        });
+    }
+    None
 }
 
 fn plan_go_verify(request: &VerifyRequest) -> VerifyPlan {
@@ -956,6 +1221,17 @@ fn append_macos_home_allowlist_rules(
         "go/pkg",
         "hostedtoolcache",
         "Library/Developer",
+        "Library/Java/JavaVirtualMachines",
+        "Library/Caches/go-build",
+        ".m2/repository",
+        ".m2/wrapper",
+        ".gradle/caches",
+        ".gradle/wrapper",
+        ".gradle/jdks",
+        ".gradle/native",
+        ".jdks",
+        ".ccache",
+        ".cache/ccache",
         ".npm/_cacache",
         ".cache/pip",
         ".cache/uv",
@@ -978,6 +1254,11 @@ fn append_macos_home_allowlist_rules(
         ".cargo/.package-cache",
         ".cargo/.package-cache-mutate",
         ".cache/go-build",
+        "Library/Caches/go-build",
+        ".gradle/caches",
+        ".gradle/native",
+        ".ccache",
+        ".cache/ccache",
     ];
     let mut hard_deny_files = vec![
         ".cargo/credentials",
@@ -989,9 +1270,12 @@ fn append_macos_home_allowlist_rules(
         ".gem/credentials",
         ".composer/auth.json",
         ".vault-token",
+        ".m2/settings-security.xml",
     ];
     if !allow_network {
         hard_deny_files.push(".npmrc");
+        hard_deny_files.push(".m2/settings.xml");
+        hard_deny_files.push(".gradle/gradle.properties");
     }
 
     let cur_exe = std::env::current_exe().ok();
@@ -1086,6 +1370,7 @@ fn append_macos_toolchain_write_allows(
         "NPM_CONFIG_CACHE",
         "XDG_CACHE_HOME",
         "PYTHONPYCACHEPREFIX",
+        "CCACHE_DIR",
     ] {
         if let Ok(val) = std::env::var(env_key)
             && !val.trim().is_empty()
@@ -1156,6 +1441,11 @@ fn collect_linux_toolchain_writable_dirs(orig_root: &Path, common_dir: &Path) ->
     {
         candidates.push(PathBuf::from(xdg));
     }
+    if let Ok(cc) = std::env::var("CCACHE_DIR")
+        && !cc.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(cc));
+    }
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
@@ -1165,6 +1455,9 @@ fn collect_linux_toolchain_writable_dirs(orig_root: &Path, common_dir: &Path) ->
             ".cargo/git",
             ".cargo/.package-cache",
             ".cargo/.package-cache-mutate",
+            ".gradle/caches",
+            ".gradle/native",
+            ".ccache",
         ] {
             candidates.push(hp.join(sub));
         }
@@ -1547,6 +1840,15 @@ fn apply_linux_landlock_write_fence(
                 ".local/share/mise",
                 "go/pkg",
                 "hostedtoolcache",
+                ".m2/repository",
+                ".m2/wrapper",
+                ".gradle/caches",
+                ".gradle/wrapper",
+                ".gradle/jdks",
+                ".gradle/native",
+                ".jdks",
+                ".ccache",
+                ".cache/ccache",
                 ".npm/_cacache",
                 ".cache/pip",
                 ".cache/uv",
@@ -2098,8 +2400,90 @@ fn parse_executed_test_count(toolchain: &str, raw_output: &str) -> Option<usize>
         "node" => parse_node_test_count(raw_output),
         "pytest" => parse_pytest_test_count(raw_output),
         "go" => parse_go_test_count(raw_output),
+        "maven" => parse_maven_test_count(raw_output),
+        "gradle" => parse_gradle_test_count(raw_output),
+        "ctest" => parse_ctest_test_count(raw_output),
         _ => None,
     }
+}
+
+fn parse_maven_test_count(raw_output: &str) -> Option<usize> {
+    let mut saw = false;
+    let mut total = 0usize;
+    for line in raw_output.lines() {
+        // Surefire prints: `[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 1`
+        // Ignore the per-class line when `Time elapsed:` is on it? Wait: Surefire also emits a final `Results:` block;
+        // prefer counting lines under `Results:` if present, else sum all `Tests run:` lines without `Time elapsed:`.
+        if line.contains("Tests run:") && !line.contains("Time elapsed:")
+            && let Some(idx) = line.find("Tests run:")
+        {
+            let rest = line[idx + "Tests run:".len()..].trim();
+            let num_s = rest.split([',', ' ']).next().unwrap_or("").trim();
+            if let Ok(n) = num_s.parse::<usize>() {
+                saw = true;
+                total += n;
+            }
+        }
+    }
+    if !saw {
+        for line in raw_output.lines() {
+            if let Some(idx) = line.find("Tests run:") {
+                let rest = line[idx + "Tests run:".len()..].trim();
+                let num_s = rest.split([',', ' ']).next().unwrap_or("").trim();
+                if let Ok(n) = num_s.parse::<usize>() {
+                    saw = true;
+                    total += n;
+                }
+            }
+        }
+    }
+    saw.then_some(total)
+}
+
+fn parse_gradle_test_count(raw_output: &str) -> Option<usize> {
+    let mut saw_no_source = false;
+    for line in raw_output.lines() {
+        let t = line.trim();
+        if t.contains(":test NO-SOURCE") || t.contains("No tests found for given includes") {
+            saw_no_source = true;
+        }
+        // e.g. `12 tests completed, 1 failed` or `1 test completed`
+        let toks: Vec<&str> = t.split_whitespace().collect();
+        for win in toks.windows(3) {
+            if (win[1] == "tests" || win[1] == "test")
+                && win[2].starts_with("completed")
+                && let Ok(n) = win[0].parse::<usize>()
+            {
+                return Some(n);
+            }
+        }
+    }
+    if saw_no_source {
+        Some(0)
+    } else {
+        // Quiet passing Gradle plain console does not always print numeric counts;
+        // return None so passing builds are never falsely flagged as `zero_tests_executed`.
+        None
+    }
+}
+
+fn parse_ctest_test_count(raw_output: &str) -> Option<usize> {
+    for line in raw_output.lines() {
+        let t = line.trim();
+        if t.contains("No tests were found") {
+            return Some(0);
+        }
+        if t.contains("% tests passed")
+            && let Some(idx) = t.find("out of ")
+        {
+            let rest = t[idx + "out of ".len()..].trim();
+            let num_s = rest.split_whitespace().next().unwrap_or("");
+            if let Ok(n) = num_s.parse::<usize>() {
+                return Some(n);
+            }
+        }
+    }
+    None
 }
 
 fn plan_node_verify(snap_path: &Path, req: &VerifyRequest) -> VerifyPlan {
@@ -2376,7 +2760,7 @@ fn hash_dir_entries_shallow(
 }
 
 fn collect_cargo_manifest_rel_dirs(
-    root: &Path,
+    _root: &Path,
     dir: &Path,
     rel_prefix: &str,
     depth: usize,
@@ -2409,7 +2793,7 @@ fn collect_cargo_manifest_rel_dirs(
         } else {
             format!("{rel_prefix}/{name}")
         };
-        collect_cargo_manifest_rel_dirs(root, &sub_path, &next_rel, depth - 1, out);
+        collect_cargo_manifest_rel_dirs(_root, &sub_path, &next_rel, depth - 1, out);
     }
 }
 
@@ -7538,6 +7922,154 @@ test("uses isolated node_modules copy", () => {
                 .any(|(name, _)| name == "new_int"),
             "new integration test must be discovered after cache invalidation: {:?}",
             pkgs3[0].integration_tests
+        );
+    }
+
+    #[test]
+    fn plans_maven_gradle_pytest_and_ctest_and_parses_counts() {
+        // 1. Maven targeted affected test & offline flag
+        let mdir = tempdir().unwrap();
+        let mroot = mdir.path();
+        fs::write(mroot.join("pom.xml"), "<project></project>\n").unwrap();
+        fs::create_dir_all(mroot.join("src/test/java/com/acme")).unwrap();
+        fs::write(
+            mroot.join("src/test/java/com/acme/OrderServiceTest.java"),
+            "package com.acme; class OrderServiceTest {}\n",
+        )
+        .unwrap();
+        let mreq = VerifyRequest {
+            scope: VerifyScope::Affected,
+            changed_files: vec!["src/main/java/com/acme/OrderServiceImpl.java".into()],
+            ..Default::default()
+        };
+        let mplan = resolve_verify_plan_with_net(mroot, mroot, &mreq, false).unwrap();
+        assert_eq!(mplan.toolchain, "maven");
+        assert!(mplan.commands[0].contains("mvn -B -o test"), "{:?}", mplan.commands);
+        assert!(mplan.commands[0].contains("OrderServiceTest"), "{:?}", mplan.commands);
+        assert!(check_shell_syntax(&mplan.commands[0]).valid, "{:?}", mplan.commands);
+
+        // 2. Gradle targeted affected test with `--no-daemon --offline`
+        let gdir = tempdir().unwrap();
+        let groot = gdir.path();
+        fs::write(groot.join("build.gradle.kts"), "plugins {}\n").unwrap();
+        fs::write(groot.join("gradlew"), "#!/bin/sh\n").unwrap();
+        fs::create_dir_all(groot.join("src/test/java/com/acme")).unwrap();
+        fs::write(
+            groot.join("src/test/java/com/acme/BillingTest.java"),
+            "package com.acme; class BillingTest {}\n",
+        )
+        .unwrap();
+        let greq = VerifyRequest {
+            scope: VerifyScope::Affected,
+            changed_files: vec!["src/main/java/com/acme/Billing.java".into()],
+            ..Default::default()
+        };
+        let gplan = resolve_verify_plan_with_net(groot, groot, &greq, false).unwrap();
+        assert_eq!(gplan.toolchain, "gradle");
+        assert!(gplan.commands[0].starts_with("./gradlew --no-daemon --console=plain --offline"), "{:?}", gplan.commands);
+        assert!(gplan.commands[0].contains("--tests '*BillingTest'"), "{:?}", gplan.commands);
+        assert!(check_shell_syntax(&gplan.commands[0]).valid, "{:?}", gplan.commands);
+
+        // 3. Python affected pytest targeting
+        let pdir = tempdir().unwrap();
+        let proot = pdir.path();
+        fs::write(proot.join("pyproject.toml"), "[project]\nname='demo'\n").unwrap();
+        fs::create_dir_all(proot.join("tests")).unwrap();
+        fs::write(proot.join("tests/test_billing.py"), "def test_ok(): assert True\n").unwrap();
+        let preq = VerifyRequest {
+            scope: VerifyScope::Affected,
+            changed_files: vec!["src/billing.py".into()],
+            ..Default::default()
+        };
+        let pplan = resolve_verify_plan_with_net(proot, proot, &preq, false).unwrap();
+        assert_eq!(pplan.toolchain, "pytest");
+        assert!(pplan.commands[0].contains("tests/test_billing.py"), "{:?}", pplan.commands);
+        assert!(check_shell_syntax(&pplan.commands[0]).valid, "{:?}", pplan.commands);
+
+        // 4. CTest detection
+        let cdir = tempdir().unwrap();
+        let croot = cdir.path();
+        fs::create_dir_all(croot.join("build")).unwrap();
+        fs::write(croot.join("build/CTestTestfile.cmake"), "# ctest\n").unwrap();
+        let cplan = resolve_verify_plan(croot, croot, &VerifyRequest::default()).unwrap();
+        assert_eq!(cplan.toolchain, "ctest");
+        assert_eq!(cplan.commands, vec!["ctest --test-dir build --output-on-failure"]);
+        assert!(check_shell_syntax(&cplan.commands[0]).valid);
+
+        // 5. Test count parsers
+        assert_eq!(
+            parse_executed_test_count(
+                "maven",
+                "[INFO] Results:\n[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0\n"
+            ),
+            Some(7)
+        );
+        assert_eq!(
+            parse_executed_test_count("gradle", "5 tests completed, 1 failed\n"),
+            Some(5)
+        );
+        assert_eq!(
+            parse_executed_test_count("gradle", "> Task :test\nBUILD SUCCESSFUL in 1s\n"),
+            None
+        );
+        assert_eq!(
+            parse_executed_test_count("gradle", "> Task :test NO-SOURCE\n"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_executed_test_count("ctest", "100% tests passed, 0 tests failed out of 4\n"),
+            Some(4)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_seatbelt_allows_maven_gradle_caches_while_blocking_credentials() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let fake_home = root.join("fake_home");
+        fs::create_dir_all(&fake_home).unwrap();
+        let snap = root.join("snap");
+        let target = root.join("target");
+        fs::create_dir_all(&snap).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        let spec = build_sandbox_spec_with_network(
+            root,
+            root,
+            &snap,
+            &target,
+            "apfs",
+            false,
+            Some(fake_home.to_str().unwrap()),
+        );
+        let profile = spec
+            .seatbelt_profile
+            .expect("macOS seatbelt profile expected");
+        assert!(
+            profile.contains("/.m2/repository\")"),
+            "expected .m2/repository allowlist in Seatbelt profile: {profile}"
+        );
+        assert!(
+            profile.contains("/.gradle/caches\")"),
+            "expected .gradle/caches allowlist in Seatbelt profile: {profile}"
+        );
+        assert!(
+            profile.contains("/Library/Caches/go-build\")"),
+            "expected macOS go-build cache allowlist in Seatbelt profile: {profile}"
+        );
+        assert!(
+            profile.contains("(deny file-read* (literal \"")
+                && profile.contains("/.m2/settings.xml\"))"),
+            "expected .m2/settings.xml hard deny in Seatbelt profile: {profile}"
+        );
+        assert!(
+            profile.contains("/.m2/settings-security.xml\"))"),
+            "expected .m2/settings-security.xml hard deny in Seatbelt profile: {profile}"
+        );
+        assert!(
+            profile.contains("/.gradle/gradle.properties\"))"),
+            "expected .gradle/gradle.properties hard deny in Seatbelt profile: {profile}"
         );
     }
 }

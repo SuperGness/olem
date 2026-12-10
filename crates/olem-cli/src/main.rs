@@ -2245,6 +2245,11 @@ pub(crate) fn rewrite_bash_for_olem(
         "npx vitest",
         "npx jest",
         "go test",
+        "mvn test",
+        "./mvnw test",
+        "gradle test",
+        "./gradlew test",
+        "ctest",
     ];
 
     let matches_allowed = ALLOWED_PREFIXES.iter().any(|prefix| {
@@ -3132,6 +3137,27 @@ mod tests {
                     .starts_with("\"/usr/local/bin/olem\" exec --root \"/tmp/repo\" -- cargo test")
                     && !rewritten_cmd.contains('|'),
                 "unexpected rewrite for '{piped}': {rewritten_cmd}"
+            );
+        }
+
+        // Maven / Gradle / CTest commands must also rewrite cleanly to `olem exec`
+        for extra_cmd in [
+            "mvn test -Dtest=OrderServiceTest",
+            "./mvnw test -B",
+            "gradle test --tests '*OrderTest'",
+            "./gradlew test --no-daemon",
+            "ctest --test-dir build --output-on-failure",
+        ] {
+            let mut m = serde_json::Map::new();
+            m.insert("command".into(), Value::String(extra_cmd.into()));
+            let out = rewrite_bash_for_olem(exe, root, &m)
+                .unwrap_or_else(|| panic!("should rewrite '{extra_cmd}'"));
+            let rewritten_cmd = out["hookSpecificOutput"]["updatedInput"]["command"]
+                .as_str()
+                .unwrap();
+            assert_eq!(
+                rewritten_cmd,
+                format!("\"/usr/local/bin/olem\" exec --root \"/tmp/repo\" -- {extra_cmd}")
             );
         }
 
