@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::outline::extract_outline;
 use crate::search::is_sensitive_path;
 
-pub const DEFAULT_L0_MAX_BYTES: usize = 1500;
+pub const DEFAULT_L0_MAX_BYTES: usize = 1050;
 pub const DEFAULT_L0_BUDGET_MS: u64 = 200;
 const MAX_L0_RANKED_OUTLINES: usize = 40;
 const MAX_L0_FAST_OUTLINES: usize = 30;
@@ -428,7 +428,19 @@ fn format_l0_other_line_bounded(
 }
 
 fn is_test_or_meta_rel(rel: &str) -> bool {
+    let fname = rel.rsplit('/').next().unwrap_or(rel);
     rel.starts_with("tests/")
+        || rel.starts_with("test/")
+        || rel.contains("/tests/")
+        || rel.contains("/test/")
+        || rel.contains("/__tests__/")
+        || fname.ends_with("_test.rs")
+        || fname.ends_with("_tests.rs")
+        || fname.ends_with(".test.ts")
+        || fname.ends_with(".test.tsx")
+        || fname.ends_with(".test.js")
+        || fname.ends_with(".spec.ts")
+        || fname.ends_with(".spec.js")
         || rel.ends_with(".md")
         || rel.ends_with(".toml")
         || rel.ends_with(".json")
@@ -1134,10 +1146,15 @@ fn scan_top_symbols_fast(
             let Some(rest) = t.strip_prefix(prefix) else {
                 continue;
             };
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
             let tier = if at_column_zero {
                 if prefix.starts_with("pub ")
                     || prefix.starts_with("export ")
                     || matches!(*prefix, "def " | "class " | "func ")
+                    || name == "main"
                 {
                     0
                 } else {
@@ -1148,10 +1165,6 @@ fn scan_top_symbols_fast(
             } else {
                 break;
             };
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
             if !name.is_empty() && !is_generic_symbol_name(&name) {
                 retain_smallest(
                     &mut candidates,
@@ -1958,5 +1971,63 @@ mod tests {
                 fast.rendered
             );
         }
+    }
+
+    #[test]
+    fn d1_l0_map_demotes_nested_tests_promotes_main_and_fits_1050_bytes() {
+        assert_eq!(DEFAULT_L0_MAX_BYTES, 1050);
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/foo\"]\n").unwrap();
+        fs::create_dir_all(root.join("crates/foo/src")).unwrap();
+        fs::create_dir_all(root.join("crates/foo/tests")).unwrap();
+        fs::write(
+            root.join("crates/foo/src/main.rs"),
+            "fn helper_internal() {}\nfn another_private() {}\nfn third_private() {}\nfn main() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/foo/src/lib.rs"),
+            "pub struct Engine {}\npub fn run_engine() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/foo/tests/integration.rs"),
+            "pub fn test_harness_helper() {}\n#[test]\nfn it_works() {}\n",
+        )
+        .unwrap();
+
+        for (label, map) in [
+            (
+                "build_l0_map",
+                build_l0_map(root, DEFAULT_L0_MAX_BYTES, DEFAULT_L0_BUDGET_MS),
+            ),
+            (
+                "build_l0_map_fast",
+                build_l0_map_fast(root, DEFAULT_L0_MAX_BYTES, DEFAULT_L0_BUDGET_MS),
+            ),
+        ] {
+            assert!(
+                map.rendered.len() <= DEFAULT_L0_MAX_BYTES,
+                "{label} exceeded 1050 B: {}",
+                map.rendered.len()
+            );
+            assert!(
+                !map.rendered.contains("test_harness_helper"),
+                "{label} should move nested crates/foo/tests/integration.rs out of outlined symbols:\n{}",
+                map.rendered
+            );
+            assert!(
+                map.rendered.contains("crates/foo/src/lib.rs"),
+                "{label} missing lib.rs:\n{}",
+                map.rendered
+            );
+        }
+        let fast = build_l0_map_fast(root, DEFAULT_L0_MAX_BYTES, DEFAULT_L0_BUDGET_MS);
+        assert!(
+            fast.rendered.contains("main(fn L4)"),
+            "fast L0 must promote fn main() to tier 0 ahead of private helpers:\n{}",
+            fast.rendered
+        );
     }
 }
