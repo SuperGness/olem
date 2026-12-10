@@ -90,13 +90,18 @@ const NATIVE_STEPS = [
   ["edit", "web/settlement.ts"], ["bash", "sed -n 120,220p src/batch.rs"], ["bash", "cargo test --all"],
   ["bash", "cargo clippy --all-targets"],
 ];
+const NATIVE_READ_STEPS = [
+  ["bash", 'rg -n "settle_batch" src'], ["read", "src/batch.rs"], ["bash", 'rg -n "fn route" -g "*.rs"'],
+  ["read", "src/handlers.rs"], ["bash", "sed -n 120,220p src/batch.rs"], ["bash", "git log --oneline -5"],
+  ["read", "src/lib.rs"], ["bash", 'rg -n "SettlementRow" src'], ["read", "tests/suite.rs"],
+];
 const OLEM_STEPS = [
   ["olem_explore", "3 queries · 2 outlines · 4 slices"],
   ["olem_impact", "settle_batch → 2 callers · co-change 6/6"],
   ["olem_explore", "read_files src/handlers.rs#route"],
   ["olem_explore", "read_files web/settlement.ts:40-88"],
-  ["olem_apply", "4 files · AST gate ✓ · verify=affected"],
 ];
+const OLEM_EDIT = ["olem_apply", "4 files · AST gate ✓ · verify=affected"];
 
 function pickRaceCell(data) {
   let best = null;
@@ -123,10 +128,14 @@ function initRace(data) {
     `回放 ${esc(h.title)} 在 <b>${esc(s.id)} ${esc(s.name)}</b> 场景下 5 次运行的中位数：两组得分均为 ${fmt(s.olem.score?.med)}。` +
     `计数与耗时为实测值，日志行为示意。`;
 
+  const readOnly = data.citations.some((c) => c.scenario.split(" ")[0] === s.id);
+  const olemTools = Math.max(1, Math.round(s.olem.tools.med));
+  const olemSteps = Array.from({ length: olemTools }, (_, i) =>
+    !readOnly && i === olemTools - 1 ? OLEM_EDIT : OLEM_STEPS[i % OLEM_STEPS.length]);
   const D = 11000;
   const plan = {
-    native: { m: s.native, dur: D, steps: NATIVE_STEPS },
-    olem: { m: s.olem, dur: (D * s.olem.time.med) / s.native.time.med, steps: OLEM_STEPS },
+    native: { m: s.native, dur: D, steps: readOnly ? NATIVE_READ_STEPS : NATIVE_STEPS },
+    olem: { m: s.olem, dur: (D * s.olem.time.med) / s.native.time.med, steps: olemSteps },
   };
   let raf = 0, t0 = 0, emitted = {};
 
@@ -147,13 +156,13 @@ function initRace(data) {
       const tools = p.m.tools.med, turns = p.m.turns.med;
       for (const k of ["time", "turns", "tools", "input"]) {
         const v = p.m[k].med * f;
-        $(`[data-k="${k}"]`, lane).textContent = k === "time" ? v.toFixed(1) : k === "input" ? compact(v) : Math.round(v);
+        $(`[data-k="${k}"]`, lane).textContent = k === "time" ? v.toFixed(1) : k === "input" ? compact(v) : f >= 1 ? p.m[k].med : Math.floor(v);
       }
       const due = Math.floor(f * tools);
       while (emitted[g] < due) {
         const i = emitted[g]++;
-        const step = g === "olem" && i === tools - 1 ? OLEM_STEPS.at(-1) : p.steps[i % (g === "olem" ? p.steps.length - 1 : p.steps.length)];
-        const turn = Math.max(1, Math.ceil(((i + 1) / tools) * turns));
+        const step = p.steps[i % p.steps.length];
+        const turn = Math.max(1, Math.ceil(((i + 1) / tools) * Math.max(1, turns - 1)));
         line(lane, "T" + String(turn).padStart(2, "0"), step[0], step[1]);
       }
       const st = $("[data-state]", lane);
@@ -161,7 +170,7 @@ function initRace(data) {
         if (!st.classList.contains("done")) {
           st.classList.add("done");
           st.textContent = `✓ 完成 · ${fmt(p.m.time.med, "time")}s`;
-          line(lane, "✓", "done", g === "olem" ? "verify PASSED · 任务完成" : "cargo test ok · 任务完成", true);
+          line(lane, "✓", "done", readOnly ? "回答完成，引用 文件:行号" : g === "olem" ? "verify PASSED · 任务完成" : "cargo test ok · 任务完成", true);
         }
       } else {
         st.textContent = "运行中…";
@@ -252,7 +261,7 @@ function renderStats(data) {
     const calls = counterRow(data, /工具调用总数/);
     const olemCalls = calls ? firstNum(calls.total, /\/\s*([\d,]+)/) : null;
     const trunc = counterRow(data, /宿主截断/);
-    const ownTrunc = trunc ? firstNum(trunc.total, /截断为\s*(\d+)/) : null;
+    const ownTrunc = trunc ? firstNum(trunc.total, /截断为\s*(\d+)/) ?? firstNum(trunc.total, /^(\d+)/) : null;
     cards.push(`
       <article class="card stat reveal">
         <span class="stat-kicker">04 · 测试与构建</span>
@@ -403,15 +412,38 @@ function summarize(t, max = 56) {
 }
 function renderHonest(data) {
   const nCells = data.summary.native;
-  $("#honest-lead").textContent =
-    `不筛除任何不利结果。以下为统计上 native 显著更优的全部 ${nCells} 个指标格，以及全部 ${data.incidents.length} 次超时与失败运行，均附日志归因。`;
+  const dips = data.scoreDips || [], lags = data.medianLags || [];
+  if (!nCells) $("#honest-title").textContent = "不利结果，同样公开";
+  $("#honest-lead").textContent = nCells
+    ? `不筛除任何不利结果。以下为统计上 native 显著更优的全部 ${nCells} 个指标格，以及全部 ${data.incidents.length} 次超时与失败运行，均附日志归因。`
+    : `不筛除任何不利结果。本轮 ${data.summary.cells} 个对比格中没有 native 显著更优的格子；单次失分、超时失败与中位数账面偏高的格子同样逐条列出，均附日志归因。`;
   $("#native-wins").innerHTML = data.nativeWins.map((w) => `
     <article class="card issue reveal">
       <div class="issue-top"><span class="pill bad">native 更优</span><span>${esc(w.host)} · ${esc(w.scenario)}</span><span>· ${esc(w.metric)}</span></div>
       <h4>${esc(w.title.replace(/^原因明确[（(]?|[）)]$/g, "") || w.metric)}</h4>
       <div class="cmp cols"><div><em>native</em>${esc(w.native)}</div><div><em>olem</em>${esc(w.olem)}</div></div>
       <details><summary>日志归因</summary><p>${esc(w.text)}</p></details>
-    </article>`).join("") || `<p class="muted">本轮无 native 显著更优的指标格。</p>`;
+    </article>`).join("") || `
+    <article class="card issue zero-card reveal">
+      <div class="stat-num">0<small>/ ${data.summary.cells} 格</small></div>
+      <p class="stat-cap">没有任何一格 native 显著更优。</p>
+      <div class="zero-hosts">${data.hosts.map((h) => `<span class="pill">${esc(h.short)} · ${data.summary.byHost[h.id]?.native ?? 0} 格</span>`).join("")}</div>
+    </article>`;
+
+  $("#score-dips-wrap").hidden = !dips.length;
+  $("#score-dips").innerHTML = dips.map((d) => {
+    const m = d.title.match(/^(.+?)[（(](.+)[）)]$/);
+    const head = m ? m[1] : d.title, meta = m ? m[2] : "";
+    const note = /^附注/.test(d.title);
+    const body = [d.text, ...d.sub].filter(Boolean);
+    return `<article class="card issue${note ? " note" : ""} reveal">
+      <div class="issue-top"><span class="pill${note ? "" : " bad"}">${note ? "附注" : "单次失分"}</span>${meta && !note ? `<span>${esc(meta)}</span>` : ""}</div>
+      <h4>${esc(note ? meta || head : head)}</h4>
+      ${note && d.text ? `<p class="muted small" style="margin:6px 0 0">${esc(summarize(d.text, 70))}</p>` : ""}
+      ${body.length ? `<details><summary>日志归因</summary>${body.length > 1 ? `<ul>${body.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>` : `<p>${esc(body[0])}</p>`}</details>` : ""}
+    </article>`;
+  }).join("");
+
   $("#incidents").innerHTML = data.incidents.map((i) => `
     <article class="card issue reveal">
       <div class="issue-top"><span class="pill ${/超时/.test(i.kind) ? "" : "bad"}">${esc(i.kind)}</span><span>${esc(i.host)} · ${esc(i.scenario)}</span><span class="pill ${i.group === "olem" ? "good" : ""}">${esc(i.group)}</span><span>${esc(i.rep)}</span></div>
@@ -419,6 +451,15 @@ function renderHonest(data) {
       <h4>${esc(i.title || summarize(i.text))}</h4>
       <details><summary>日志归因</summary><p>${esc(i.text)}</p></details>
     </article>`).join("") || `<p class="muted">本轮无超时或失败运行。</p>`;
+
+  $("#median-lags-wrap").hidden = !lags.length;
+  $("#median-lags").innerHTML = lags.map((l) => `
+    <article class="card issue reveal">
+      <div class="issue-top"><span class="pill">无法区分</span><span>${esc(l.host)} · ${esc(l.scenario)}</span></div>
+      <h4>${esc(l.metrics)}</h4>
+      <div class="cmp"><span>native vs olem：${esc(l.values)}</span></div>
+      <details><summary>日志归因</summary><p>${esc(l.text)}</p></details>
+    </article>`).join("");
 }
 
 /* ---------------- Safety & determinism ---------------- */
@@ -477,7 +518,17 @@ function renderHosts(data) {
 
 function renderEvolution(data) {
   const rows = data.evolution.filter((e) => e.v3 && e.v4);
-  if (!rows.length) return $("#evolution").remove();
+  const outlook = data.outlook || [];
+  $("#outlook").innerHTML = outlook.map((o) => `<li class="reveal"><h4>${esc(o.title.replace(/[（(]推测[）)]$/, ""))}</h4><p>${esc(o.text)}</p></li>`).join("");
+  if (!rows.length) {
+    if (!outlook.length) return $("#evolution").remove();
+    $("#evo-eyebrow").textContent = "后续优化";
+    $("#evo-title").textContent = "还能更好的地方";
+    $("#evo-lead").textContent = "以下为报告基于日志给出的推测与改进方向，不属于直接测量结论。";
+    $("#evo").remove();
+    $("#outlook-title").remove();
+    return;
+  }
   const tag = data.reportTag || "本轮";
   const prev = tag.replace(/\d+/, (n) => n - 1);
   $("#evo-lead").textContent = `同一套场景、提示词与评分器，对比上一轮基线（${prev}）与本轮二进制（${tag}）的判定分布。`;
@@ -491,7 +542,6 @@ function renderEvolution(data) {
       <div class="evo-bars">${bar(prev, e.v3, "v3")}${bar(tag, e.v4, "v4")}</div>
       ${e.note ? `<details><summary>变化说明</summary><p>${esc(e.note)}</p></details>` : ""}
     </div>`).join("");
-  $("#outlook").innerHTML = data.outlook.map((o) => `<li class="reveal"><h4>${esc(o.title.replace(/[（(]推测[）)]$/, ""))}</h4><p>${esc(o.text)}</p></li>`).join("");
 }
 
 function renderMethod(data) {
@@ -501,8 +551,9 @@ function renderMethod(data) {
   $("#conclusions").innerHTML = data.conclusions.map((c) => `<li class="reveal"><h4>${esc(c.title)}</h4><p>${esc([c.text, ...c.sub].filter(Boolean).join(" "))}</p></li>`).join("");
   const ver = data.meta["Olem 版本与文件大小"]?.match(/olem\s*([\d.]+)/)?.[1];
   $("#method-lead").textContent = `本页全部数据来自 ${data.title || data.source}。被测二进制 ${ver ? "olem " + ver : ""}，每格报告「中位数（最小–最大）」，判定规则见上文。`;
-  $("#footer-source").textContent = `数据：${data.title || data.source}（${data.reportTag || ""}）`;
-  if (ver) $("#hero-badge").textContent = `开源 · Rust 2024 · 实测 olem ${ver}（${data.reportTag}）`;
+  const label = data.reportLabel || data.reportTag;
+  $("#footer-source").textContent = `数据：${data.title || data.source}`;
+  if (ver) $("#hero-badge").textContent = `开源 · Rust 2024 · 实测 olem ${ver}${label ? `（${label}）` : ""}`;
 }
 
 /* ---------------- Static interactions ---------------- */

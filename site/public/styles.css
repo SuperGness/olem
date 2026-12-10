@@ -84,6 +84,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .muted { color: var(--muted); }
 .small { font-size: 13.5px; }
 .mt { margin-top: 56px; }
+.mt-s { margin-top: 36px; }
 
 /* ---------- Page frame (Winc-style hatched rails) ---------- */
 .page {
@@ -408,6 +409,16 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .issue details[open] summary::after { content: " ↑"; }
 .issue details p { margin: 8px 0 0; font-size: 13.5px; color: var(--ink-2); line-height: 1.75; word-break: break-word; }
 
+.zero-card { padding: 22px 24px; }
+.zero-card .stat-num { margin-top: 0; }
+.zero-hosts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
+.issue ul { margin: 8px 0 0; padding-left: 18px; font-size: 13.5px; color: var(--ink-2); line-height: 1.75; }
+.issue ul li { word-break: break-word; }
+.issue.note { background: transparent; box-shadow: none; border-style: dashed; }
+.lag-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin-top: 16px; }
+.lag-grid .issue h4 { font-size: 15.5px; }
+.lag-grid .issue .cmp { white-space: normal; }
+
 /* ---------- Features ---------- */
 .features { display: grid; grid-template-columns: 400px 1fr; gap: 32px; align-items: start; }
 .feature-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
@@ -551,7 +562,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
   .lane-log { height: 150px; }
   .stat-grid { grid-template-columns: 1fr; }
   .stat, .stat.wide, .stat.full { grid-column: auto; }
-  .heatmap, .honest-grid, .method-grid, .micro-grid, .install-more, .modes { grid-template-columns: 1fr; }
+  .heatmap, .honest-grid, .lag-grid, .method-grid, .micro-grid, .install-more, .modes { grid-template-columns: 1fr; }
   .crate-grid { grid-template-columns: 1fr 1fr; }
   .explorer-head { display: none; }
   .xrow { grid-template-columns: 1fr; gap: 8px; padding: 14px 18px; }

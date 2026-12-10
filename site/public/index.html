@@ -132,17 +132,26 @@
     <!-- ============ 不利结果 ============ -->
     <section class="section" id="honest">
       <p class="eyebrow">不利结果</p>
-      <h2>输的格子，同样公开</h2>
+      <h2 id="honest-title">输的格子，同样公开</h2>
       <p class="section-lead" id="honest-lead">不筛除任何不利结果。以下为统计上 native 显著更优的全部指标格，以及全部超时与失败运行，均附日志归因。</p>
       <div class="honest-grid">
         <div>
           <h3 class="h3">native 显著更优的指标格</h3>
           <div class="stack" id="native-wins"></div>
+          <div id="score-dips-wrap">
+            <h3 class="h3 mt-s">单次得分低于 native 的场景</h3>
+            <div class="stack" id="score-dips"></div>
+          </div>
         </div>
         <div>
           <h3 class="h3">超时与失败运行</h3>
           <div class="stack" id="incidents"></div>
         </div>
+      </div>
+      <div id="median-lags-wrap">
+        <h3 class="h3 mt">中位数账面偏高，但统计上无法区分</h3>
+        <p class="muted small">两组区间重叠，不构成统计劣势；为透明起见逐一列出差值与日志线索。</p>
+        <div class="lag-grid" id="median-lags"></div>
       </div>
     </section>
 
@@ -263,11 +272,11 @@
 
     <!-- ============ 演进 ============ -->
     <section class="section" id="evolution">
-      <p class="eyebrow">版本演进</p>
-      <h2>每一版，都和上一版同口径对照</h2>
+      <p class="eyebrow" id="evo-eyebrow">版本演进</p>
+      <h2 id="evo-title">每一版，都和上一版同口径对照</h2>
       <p class="section-lead" id="evo-lead">同一套场景、提示词与评分器，对比上一轮基线与本轮二进制的判定分布。</p>
       <div class="evo" id="evo"></div>
-      <h3 class="h3 mt">下一步优化方向 <span class="muted small">（推测，非直接测量）</span></h3>
+      <h3 class="h3 mt" id="outlook-title">下一步优化方向 <span class="muted small">（推测，非直接测量）</span></h3>
       <ol class="outlook" id="outlook"></ol>
     </section>
 

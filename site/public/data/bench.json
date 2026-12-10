@@ -1,24 +1,24 @@
 {
   "schema": 1,
-  "title": "Olem v0.1.3 四宿主九场景可复现 A/B 实测报告（v4 优化后复测）",
-  "source": "olem_v4_reproducible_ab_report.md",
-  "reportTag": "v4",
-  "generatedAt": "2026-12-09T09:18:12.850Z",
+  "title": "Olem v0.1.5 全量清零复测：四宿主九场景可复现 A/B 实测报告",
+  "source": "olem_clean_ab_report.md",
+  "reportTag": "",
+  "reportLabel": "全量清零复测",
+  "generatedAt": "2026-12-10T07:22:20.614Z",
   "meta": {
     "Olem 二进制路径": "olem",
-    "Olem 版本与文件大小": "olem 0.1.3（20,858,880 B）",
-    "二进制修改时间 (mtime)": "2026-12-09 10:22:48 +0800（Unix Epoch 1796782968）",
-    "二进制 SHA-256（v4）": "96bd13ff63044195f0e72c196bd2309f53ee907de58739db3df74dca06b47256",
-    "对照基线 SHA-256（v3）": "58990ee426251d2b5092544714476f770c62c0081437017c4ed3074899652ed4",
+    "Olem 版本与文件大小": "olem 0.1.5（21,640,768 B，基于仓库 HEAD a5b5fc4 及完整优化修改 cargo build --release 编译产物）",
+    "二进制修改时间 (mtime)": "2026-12-10 12:48:12 +0800（Unix Epoch 1796878092）",
+    "二进制 SHA-256": "653278d5e83a38dd06d0fb8bf85148b12ef56d4daa78a279fc797bce8f051999",
     "olem doctor MCP Schema 行": "[OK] MCP Schema: full=1789 B | sidecar=1826 B | lite=1230 B (budget <= 1843 B, array items=valid)",
     "DSH 宿主版本与模型": "0.2.2-rc.5（headless profile），模型 DeepSeek-V4.1-Flash",
     "Claude Code 宿主版本与模型": "2.1.337 (Claude Code)，模型 DeepSeek-V4.1-Flash",
     "Codex CLI 宿主版本与模型": "codex-cli 0.162.0（已移除 --ephemeral），模型 gpt-6.1-terra",
-    "Antigravity CLI 宿主版本与模型": "1.5.26，模型 gemini-4-carbon-medium",
-    "每格实际运行次数 (N)": "5 次（4 宿主 × 9 场景 × 2 组 = 72 格，全部满额跑满 5 次）",
-    "总运行数": "360 次（native 组 180 次，olem 组 180 次）",
-    "超时运行总数": "5 次（native 组 4 次，olem 组 1 次；全部保留计入统计，未剔除重跑）",
-    "非超时失败运行总数": "1 次（native 组 0 次，olem 组 1 次；全部保留计入统计，未剔除重跑）"
+    "Antigravity CLI 宿主版本与模型": "1.5.27，模型 gemini-4-hydrogen-medium",
+    "每格实际运行次数 (N)": "5 次（4 宿主 × 9 场景 × 2 组 = 72 格，全部跑满 5 次）",
+    "总运行数": "360 次（native 组 180 次，olem 组 180 次；180 次 native 中 Olem 工具调用为 0）",
+    "超时运行总数": "1 次（native 组 1 次：dsh × S2 rep #5；olem 组 0 次；均计入统计未剔除）",
+    "非超时失败运行总数": "2 次（native 组 1 次：agy × S3 rep #5；olem 组 1 次：agy × S9 rep #3；均计入统计未剔除）"
   },
   "metrics": [
     {
@@ -97,39 +97,39 @@
               "max": 100
             },
             "time": {
-              "med": 11.1,
-              "min": 9.5,
-              "max": 14.4
+              "med": 20.8,
+              "min": 16.8,
+              "max": 24.3
             },
             "turns": {
-              "med": 6,
-              "min": 4,
-              "max": 6
+              "med": 9,
+              "min": 6,
+              "max": 9
             },
             "tools": {
-              "med": 8,
-              "min": 7,
-              "max": 10
+              "med": 12,
+              "min": 10,
+              "max": 15
             },
             "input": {
-              "med": 55624,
-              "min": 30660,
-              "max": 60233
+              "med": 81771,
+              "min": 54689,
+              "max": 139585
             },
             "uncached": {
-              "med": 8640,
-              "min": 7752,
-              "max": 10605
+              "med": 12321,
+              "min": 6379,
+              "max": 17857
             },
             "output": {
-              "med": 1211,
-              "min": 1102,
-              "max": 1815
+              "med": 2208,
+              "min": 1770,
+              "max": 2961
             },
             "bytes": {
-              "med": 14450,
-              "min": 8174,
-              "max": 19755
+              "med": 15036,
+              "min": 13058,
+              "max": 31707
             }
           },
           "olem": {
@@ -139,40 +139,40 @@
               "max": 100
             },
             "time": {
-              "med": 7,
-              "min": 6.1,
-              "max": 8.2
+              "med": 10.9,
+              "min": 7.8,
+              "max": 15.4
             },
             "turns": {
-              "med": 3,
-              "min": 3,
-              "max": 3
+              "med": 5,
+              "min": 4,
+              "max": 5
             },
             "tools": {
-              "med": 2,
-              "min": 2,
-              "max": 2,
+              "med": 4,
+              "min": 3,
+              "max": 4,
               "share": 100
             },
             "input": {
-              "med": 30069,
-              "min": 27499,
-              "max": 31596
+              "med": 49010,
+              "min": 36515,
+              "max": 53702
             },
             "uncached": {
-              "med": 5996,
-              "min": 4786,
-              "max": 12277
+              "med": 5234,
+              "min": 3875,
+              "max": 7110
             },
             "output": {
-              "med": 776,
-              "min": 596,
-              "max": 944
+              "med": 1109,
+              "min": 819,
+              "max": 1962
             },
             "bytes": {
-              "med": 7237,
-              "min": 3552,
-              "max": 10728
+              "med": 7707,
+              "min": 3683,
+              "max": 14807
             }
           },
           "verdict": {
@@ -180,9 +180,9 @@
             "time": "olem",
             "turns": "olem",
             "tools": "olem",
-            "input": "tie",
+            "input": "olem",
             "uncached": "tie",
-            "output": "olem",
+            "output": "tie",
             "bytes": "tie"
           }
         },
@@ -192,43 +192,43 @@
           "native": {
             "score": {
               "med": 100,
-              "min": 100,
+              "min": 0,
               "max": 100
             },
             "time": {
-              "med": 103.1,
-              "min": 93.6,
-              "max": 143
+              "med": 129.8,
+              "min": 108.8,
+              "max": 240
             },
             "turns": {
-              "med": 24,
-              "min": 19,
-              "max": 29
+              "med": 27,
+              "min": 25,
+              "max": 47
             },
             "tools": {
-              "med": 45,
-              "min": 36,
-              "max": 56
+              "med": 52,
+              "min": 48,
+              "max": 86
             },
             "input": {
-              "med": 648109,
-              "min": 591746,
-              "max": 918992
+              "med": 775569,
+              "min": 699701,
+              "max": 1748148
             },
             "uncached": {
-              "med": 48464,
-              "min": 37397,
-              "max": 50607
+              "med": 44689,
+              "min": 40501,
+              "max": 52020
             },
             "output": {
-              "med": 17895,
-              "min": 14979,
-              "max": 23802
+              "med": 18230,
+              "min": 16044,
+              "max": 34214
             },
             "bytes": {
-              "med": 134805,
-              "min": 104202,
-              "max": 152758
+              "med": 131424,
+              "min": 114311,
+              "max": 151049
             }
           },
           "olem": {
@@ -238,40 +238,40 @@
               "max": 100
             },
             "time": {
-              "med": 36.7,
-              "min": 35.8,
-              "max": 46.9
+              "med": 41.2,
+              "min": 29.2,
+              "max": 43.8
             },
             "turns": {
               "med": 11,
-              "min": 9,
+              "min": 7,
               "max": 12
             },
             "tools": {
-              "med": 10,
-              "min": 8,
-              "max": 11,
+              "med": 12,
+              "min": 10,
+              "max": 15,
               "share": 100
             },
             "input": {
-              "med": 212389,
-              "min": 158099,
-              "max": 246692
+              "med": 209117,
+              "min": 130737,
+              "max": 227650
             },
             "uncached": {
-              "med": 22565,
-              "min": 20371,
-              "max": 30492
+              "med": 20573,
+              "min": 20145,
+              "max": 21698
             },
             "output": {
-              "med": 5269,
-              "min": 5028,
-              "max": 7600
+              "med": 5910,
+              "min": 4307,
+              "max": 6432
             },
             "bytes": {
-              "med": 63063,
-              "min": 53867,
-              "max": 68314
+              "med": 60638,
+              "min": 56737,
+              "max": 64473
             }
           },
           "verdict": {
@@ -295,39 +295,39 @@
               "max": 100
             },
             "time": {
-              "med": 198,
-              "min": 113.3,
-              "max": 300
+              "med": 216.1,
+              "min": 174.9,
+              "max": 284.4
             },
             "turns": {
-              "med": 28,
-              "min": 17,
-              "max": 40
+              "med": 32,
+              "min": 18,
+              "max": 35
             },
             "tools": {
-              "med": 51,
-              "min": 32,
-              "max": 84
+              "med": 58,
+              "min": 33,
+              "max": 63
             },
             "input": {
-              "med": 954139,
-              "min": 307121,
-              "max": 1321841
+              "med": 973410,
+              "min": 312175,
+              "max": 1876093
             },
             "uncached": {
-              "med": 46345,
-              "min": 23473,
-              "max": 60571
+              "med": 45412,
+              "min": 24431,
+              "max": 88701
             },
             "output": {
-              "med": 31710,
-              "min": 20004,
-              "max": 51739
+              "med": 33859,
+              "min": 25561,
+              "max": 46155
             },
             "bytes": {
-              "med": 86579,
-              "min": 48606,
-              "max": 105558
+              "med": 103612,
+              "min": 44405,
+              "max": 122595
             }
           },
           "olem": {
@@ -337,40 +337,40 @@
               "max": 100
             },
             "time": {
-              "med": 34.8,
-              "min": 27.4,
-              "max": 63.9
+              "med": 79.7,
+              "min": 46.6,
+              "max": 116.2
             },
             "turns": {
-              "med": 5,
-              "min": 4,
-              "max": 8
+              "med": 8,
+              "min": 5,
+              "max": 11
             },
             "tools": {
-              "med": 5,
-              "min": 4,
-              "max": 7,
+              "med": 9,
+              "min": 6,
+              "max": 12,
               "share": 100
             },
             "input": {
-              "med": 63675,
-              "min": 49720,
-              "max": 116128
+              "med": 115180,
+              "min": 58757,
+              "max": 183712
             },
             "uncached": {
-              "med": 11177,
-              "min": 9787,
-              "max": 16928
+              "med": 15877,
+              "min": 11776,
+              "max": 17696
             },
             "output": {
-              "med": 6994,
-              "min": 5530,
-              "max": 12177
+              "med": 13814,
+              "min": 8070,
+              "max": 20429
             },
             "bytes": {
-              "med": 16772,
-              "min": 14234,
-              "max": 27989
+              "med": 23252,
+              "min": 14968,
+              "max": 34254
             }
           },
           "verdict": {
@@ -394,39 +394,39 @@
               "max": 100
             },
             "time": {
-              "med": 30,
-              "min": 24.2,
-              "max": 60.2
+              "med": 38.8,
+              "min": 32.1,
+              "max": 50.6
             },
             "turns": {
-              "med": 10,
-              "min": 7,
-              "max": 15
+              "med": 11,
+              "min": 10,
+              "max": 12
             },
             "tools": {
               "med": 15,
-              "min": 12,
-              "max": 23
+              "min": 11,
+              "max": 17
             },
             "input": {
-              "med": 140131,
-              "min": 82646,
-              "max": 244593
+              "med": 143802,
+              "min": 120024,
+              "max": 157160
             },
             "uncached": {
-              "med": 12630,
-              "min": 11328,
-              "max": 19185
+              "med": 13498,
+              "min": 11608,
+              "max": 14311
             },
             "output": {
-              "med": 3641,
-              "min": 2910,
-              "max": 10028
+              "med": 5020,
+              "min": 3533,
+              "max": 6761
             },
             "bytes": {
-              "med": 22466,
-              "min": 19019,
-              "max": 25797
+              "med": 21386,
+              "min": 18419,
+              "max": 23230
             }
           },
           "olem": {
@@ -436,50 +436,50 @@
               "max": 100
             },
             "time": {
-              "med": 21.3,
-              "min": 13.3,
-              "max": 29.5
+              "med": 15.6,
+              "min": 11.9,
+              "max": 33.6
             },
             "turns": {
-              "med": 5,
-              "min": 4,
-              "max": 6
-            },
-            "tools": {
               "med": 4,
               "min": 4,
-              "max": 5,
+              "max": 7
+            },
+            "tools": {
+              "med": 3,
+              "min": 3,
+              "max": 6,
               "share": 100
             },
             "input": {
-              "med": 59772,
-              "min": 45201,
-              "max": 70501
+              "med": 38128,
+              "min": 37366,
+              "max": 74693
             },
             "uncached": {
-              "med": 7909,
-              "min": 7422,
-              "max": 14835
+              "med": 5217,
+              "min": 4221,
+              "max": 10230
             },
             "output": {
-              "med": 1861,
-              "min": 1425,
-              "max": 3092
+              "med": 1731,
+              "min": 1140,
+              "max": 2878
             },
             "bytes": {
-              "med": 14717,
-              "min": 13212,
-              "max": 17051
+              "med": 6386,
+              "min": 6017,
+              "max": 13197
             }
           },
           "verdict": {
             "score": "tie",
-            "time": "tie",
+            "time": "olem",
             "turns": "olem",
             "tools": "olem",
             "input": "olem",
-            "uncached": "tie",
-            "output": "tie",
+            "uncached": "olem",
+            "output": "olem",
             "bytes": "olem"
           }
         },
@@ -493,82 +493,1181 @@
               "max": 100
             },
             "time": {
-              "med": 67.7,
-              "min": 56.6,
-              "max": 87.3
+              "med": 54.7,
+              "min": 27.4,
+              "max": 82.3
             },
             "turns": {
-              "med": 11,
-              "min": 10,
+              "med": 12,
+              "min": 7,
               "max": 15
             },
             "tools": {
-              "med": 23,
-              "min": 21,
-              "max": 27
+              "med": 25,
+              "min": 15,
+              "max": 28
             },
             "input": {
-              "med": 115276,
-              "min": 98885,
-              "max": 172484
+              "med": 133880,
+              "min": 62976,
+              "max": 174198
             },
             "uncached": {
-              "med": 10948,
-              "min": 9413,
-              "max": 11974
+              "med": 12024,
+              "min": 7424,
+              "max": 12942
             },
             "output": {
-              "med": 10733,
-              "min": 8691,
-              "max": 14676
+              "med": 7916,
+              "min": 3617,
+              "max": 11815
             },
             "bytes": {
-              "med": 15811,
-              "min": 14156,
-              "max": 17803
+              "med": 16861,
+              "min": 9044,
+              "max": 19777
             }
           },
           "olem": {
             "score": {
               "med": 100,
-              "min": 30,
+              "min": 100,
               "max": 100
             },
             "time": {
-              "med": 17.9,
-              "min": 6.8,
-              "max": 80.5
+              "med": 20.5,
+              "min": 17.5,
+              "max": 33
             },
             "turns": {
-              "med": 4,
-              "min": 2,
-              "max": 19
+              "med": 5,
+              "min": 4,
+              "max": 6
             },
             "tools": {
-              "med": 3,
-              "min": 1,
-              "max": 19,
+              "med": 6,
+              "min": 5,
+              "max": 8,
               "share": 100
             },
             "input": {
-              "med": 38726,
-              "min": 17719,
-              "max": 260134
+              "med": 50618,
+              "min": 39875,
+              "max": 69130
             },
             "uncached": {
-              "med": 4550,
-              "min": 3767,
-              "max": 18342
+              "med": 5690,
+              "min": 5187,
+              "max": 7562
             },
             "output": {
-              "med": 2242,
-              "min": 951,
-              "max": 11881
+              "med": 2491,
+              "min": 2113,
+              "max": 3891
             },
             "bytes": {
-              "med": 5853,
-              "min": 5088,
-              "max": 17390
+              "med": 8660,
+              "min": 7262,
+              "max": 13886
+            }
+          },
+          "verdict": {
+            "score": "tie",
+            "time": "tie",
+            "turns": "olem",
+            "tools": "olem",
+            "input": "tie",
+            "uncached": "olem",
+            "output": "tie",
+            "bytes": "tie"
+          }
+        },
+        {
+          "id": "S6",
+          "name": "渐进式去重追踪",
+          "native": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 85.7,
+              "min": 46,
+              "max": 114
+            },
+            "turns": {
+              "med": 19,
+              "min": 13,
+              "max": 20
+            },
+            "tools": {
+              "med": 32,
+              "min": 24,
+              "max": 36
+            },
+            "input": {
+              "med": 475408,
+              "min": 314664,
+              "max": 545015
+            },
+            "uncached": {
+              "med": 35863,
+              "min": 32400,
+              "max": 37239
+            },
+            "output": {
+              "med": 11759,
+              "min": 6357,
+              "max": 15437
+            },
+            "bytes": {
+              "med": 83379,
+              "min": 75521,
+              "max": 103654
+            }
+          },
+          "olem": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 35.1,
+              "min": 27.4,
+              "max": 60.9
+            },
+            "turns": {
+              "med": 9,
+              "min": 8,
+              "max": 14
+            },
+            "tools": {
+              "med": 11,
+              "min": 7,
+              "max": 13,
+              "share": 100
+            },
+            "input": {
+              "med": 154237,
+              "min": 122901,
+              "max": 257236
+            },
+            "uncached": {
+              "med": 17987,
+              "min": 15765,
+              "max": 23789
+            },
+            "output": {
+              "med": 5050,
+              "min": 3306,
+              "max": 8215
+            },
+            "bytes": {
+              "med": 50247,
+              "min": 46847,
+              "max": 57151
+            }
+          },
+          "verdict": {
+            "score": "tie",
+            "time": "tie",
+            "turns": "olem",
+            "tools": "olem",
+            "input": "olem",
+            "uncached": "olem",
+            "output": "tie",
+            "bytes": "olem"
+          }
+        },
+        {
+          "id": "S7",
+          "name": "大块返回类型改写",
+          "native": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 53.6,
+              "min": 29.2,
+              "max": 75.9
+            },
+            "turns": {
+              "med": 13,
+              "min": 7,
+              "max": 16
+            },
+            "tools": {
+              "med": 18,
+              "min": 13,
+              "max": 27
+            },
+            "input": {
+              "med": 144720,
+              "min": 67560,
+              "max": 211755
+            },
+            "uncached": {
+              "med": 12217,
+              "min": 9960,
+              "max": 16427
+            },
+            "output": {
+              "med": 6534,
+              "min": 3788,
+              "max": 11135
+            },
+            "bytes": {
+              "med": 21166,
+              "min": 15119,
+              "max": 28280
+            }
+          },
+          "olem": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 25.2,
+              "min": 24,
+              "max": 39
+            },
+            "turns": {
+              "med": 6,
+              "min": 4,
+              "max": 6
+            },
+            "tools": {
+              "med": 5,
+              "min": 4,
+              "max": 8,
+              "share": 100
+            },
+            "input": {
+              "med": 64570,
+              "min": 44281,
+              "max": 68842
+            },
+            "uncached": {
+              "med": 7738,
+              "min": 6810,
+              "max": 8298
+            },
+            "output": {
+              "med": 4035,
+              "min": 3797,
+              "max": 6296
+            },
+            "bytes": {
+              "med": 11195,
+              "min": 9580,
+              "max": 13649
+            }
+          },
+          "verdict": {
+            "score": "tie",
+            "time": "tie",
+            "turns": "olem",
+            "tools": "olem",
+            "input": "tie",
+            "uncached": "olem",
+            "output": "tie",
+            "bytes": "olem"
+          }
+        },
+        {
+          "id": "S8",
+          "name": "位置误导纠偏",
+          "native": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 26.1,
+              "min": 22.4,
+              "max": 36.8
+            },
+            "turns": {
+              "med": 8,
+              "min": 6,
+              "max": 13
+            },
+            "tools": {
+              "med": 11,
+              "min": 9,
+              "max": 18
+            },
+            "input": {
+              "med": 82199,
+              "min": 53463,
+              "max": 124939
+            },
+            "uncached": {
+              "med": 8362,
+              "min": 7127,
+              "max": 8996
+            },
+            "output": {
+              "med": 3061,
+              "min": 1988,
+              "max": 4443
+            },
+            "bytes": {
+              "med": 15581,
+              "min": 13687,
+              "max": 17749
+            }
+          },
+          "olem": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 15.8,
+              "min": 10.5,
+              "max": 16.3
+            },
+            "turns": {
+              "med": 5,
+              "min": 4,
+              "max": 5
+            },
+            "tools": {
+              "med": 4,
+              "min": 3,
+              "max": 5,
+              "share": 100
+            },
+            "input": {
+              "med": 47430,
+              "min": 36104,
+              "max": 52015
+            },
+            "uncached": {
+              "med": 5591,
+              "min": 3720,
+              "max": 6319
+            },
+            "output": {
+              "med": 1947,
+              "min": 1147,
+              "max": 1971
+            },
+            "bytes": {
+              "med": 9504,
+              "min": 4532,
+              "max": 11473
+            }
+          },
+          "verdict": {
+            "score": "tie",
+            "time": "olem",
+            "turns": "olem",
+            "tools": "olem",
+            "input": "olem",
+            "uncached": "olem",
+            "output": "olem",
+            "bytes": "olem"
+          }
+        },
+        {
+          "id": "S9",
+          "name": "多失败日志双缺陷",
+          "native": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 42.9,
+              "min": 35.8,
+              "max": 55.4
+            },
+            "turns": {
+              "med": 11,
+              "min": 10,
+              "max": 14
+            },
+            "tools": {
+              "med": 20,
+              "min": 15,
+              "max": 22
+            },
+            "input": {
+              "med": 162551,
+              "min": 127857,
+              "max": 336802
+            },
+            "uncached": {
+              "med": 16438,
+              "min": 15729,
+              "max": 34082
+            },
+            "output": {
+              "med": 5440,
+              "min": 4582,
+              "max": 7250
+            },
+            "bytes": {
+              "med": 30051,
+              "min": 26933,
+              "max": 34254
+            }
+          },
+          "olem": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 21.6,
+              "min": 14.6,
+              "max": 22.8
+            },
+            "turns": {
+              "med": 5,
+              "min": 4,
+              "max": 6
+            },
+            "tools": {
+              "med": 4,
+              "min": 3,
+              "max": 5,
+              "share": 100
+            },
+            "input": {
+              "med": 53300,
+              "min": 40041,
+              "max": 62931
+            },
+            "uncached": {
+              "med": 6483,
+              "min": 5353,
+              "max": 12916
+            },
+            "output": {
+              "med": 2470,
+              "min": 1545,
+              "max": 3117
+            },
+            "bytes": {
+              "med": 10061,
+              "min": 8087,
+              "max": 12035
+            }
+          },
+          "verdict": {
+            "score": "tie",
+            "time": "olem",
+            "turns": "olem",
+            "tools": "olem",
+            "input": "olem",
+            "uncached": "olem",
+            "output": "olem",
+            "bytes": "olem"
+          }
+        }
+      ]
+    },
+    {
+      "id": "claude",
+      "name": "Claude Code",
+      "short": "Claude Code",
+      "title": "Claude Code（2.1.337 (Claude Code)，模型 DeepSeek-V4.1-Flash）",
+      "version": "2.1.337 (Claude Code)",
+      "model": "DeepSeek-V4.1-Flash",
+      "scenarios": [
+        {
+          "id": "S1",
+          "name": "轻量单点查询",
+          "native": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 12.1,
+              "min": 8.8,
+              "max": 20.8
+            },
+            "turns": {
+              "med": 4,
+              "min": 3,
+              "max": 5
+            },
+            "tools": {
+              "med": 5,
+              "min": 4,
+              "max": 7
+            },
+            "input": {
+              "med": 81689,
+              "min": 43289,
+              "max": 87681
+            },
+            "uncached": {
+              "med": 19609,
+              "min": 17082,
+              "max": 27393
+            },
+            "output": {
+              "med": 1424,
+              "min": 1094,
+              "max": 1709
+            },
+            "bytes": {
+              "med": 14773,
+              "min": 10388,
+              "max": 35998
+            }
+          },
+          "olem": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 7.6,
+              "min": 6.7,
+              "max": 8.6
+            },
+            "turns": {
+              "med": 3,
+              "min": 2,
+              "max": 3
+            },
+            "tools": {
+              "med": 2,
+              "min": 1,
+              "max": 2,
+              "share": 100
+            },
+            "input": {
+              "med": 44553,
+              "min": 28790,
+              "max": 49785
+            },
+            "uncached": {
+              "med": 15497,
+              "min": 15094,
+              "max": 20217
+            },
+            "output": {
+              "med": 842,
+              "min": 678,
+              "max": 989
+            },
+            "bytes": {
+              "med": 3463,
+              "min": 2718,
+              "max": 15914
+            }
+          },
+          "verdict": {
+            "score": "tie",
+            "time": "olem",
+            "turns": "tie",
+            "tools": "olem",
+            "input": "tie",
+            "uncached": "tie",
+            "output": "olem",
+            "bytes": "tie"
+          }
+        },
+        {
+          "id": "S2",
+          "name": "跨模块深度探索",
+          "native": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 68.2,
+              "min": 53.5,
+              "max": 70.9
+            },
+            "turns": {
+              "med": 14,
+              "min": 13,
+              "max": 18
+            },
+            "tools": {
+              "med": 26,
+              "min": 23,
+              "max": 31
+            },
+            "input": {
+              "med": 418235,
+              "min": 357398,
+              "max": 492622
+            },
+            "uncached": {
+              "med": 36630,
+              "min": 36197,
+              "max": 44750
+            },
+            "output": {
+              "med": 11091,
+              "min": 7939,
+              "max": 11559
+            },
+            "bytes": {
+              "med": 75030,
+              "min": 71212,
+              "max": 101380
+            }
+          },
+          "olem": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 35.3,
+              "min": 26.2,
+              "max": 43.1
+            },
+            "turns": {
+              "med": 8,
+              "min": 7,
+              "max": 10
+            },
+            "tools": {
+              "med": 7,
+              "min": 7,
+              "max": 10,
+              "share": 100
+            },
+            "input": {
+              "med": 220025,
+              "min": 203235,
+              "max": 291931
+            },
+            "uncached": {
+              "med": 38527,
+              "min": 35920,
+              "max": 40539
+            },
+            "output": {
+              "med": 5294,
+              "min": 3867,
+              "max": 6658
+            },
+            "bytes": {
+              "med": 67257,
+              "min": 61250,
+              "max": 75587
+            }
+          },
+          "verdict": {
+            "score": "tie",
+            "time": "olem",
+            "turns": "olem",
+            "tools": "olem",
+            "input": "olem",
+            "uncached": "tie",
+            "output": "olem",
+            "bytes": "tie"
+          }
+        },
+        {
+          "id": "S3",
+          "name": "跨文件重构与共变",
+          "native": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 106.8,
+              "min": 61.1,
+              "max": 171.6
+            },
+            "turns": {
+              "med": 14,
+              "min": 9,
+              "max": 19
+            },
+            "tools": {
+              "med": 35,
+              "min": 30,
+              "max": 41
+            },
+            "input": {
+              "med": 299084,
+              "min": 182085,
+              "max": 484771
+            },
+            "uncached": {
+              "med": 33740,
+              "min": 28704,
+              "max": 37027
+            },
+            "output": {
+              "med": 19247,
+              "min": 9698,
+              "max": 29945
+            },
+            "bytes": {
+              "med": 42243,
+              "min": 28407,
+              "max": 47005
+            }
+          },
+          "olem": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 59.2,
+              "min": 37.5,
+              "max": 134.8
+            },
+            "turns": {
+              "med": 7,
+              "min": 4,
+              "max": 10
+            },
+            "tools": {
+              "med": 8,
+              "min": 4,
+              "max": 12,
+              "share": 75
+            },
+            "input": {
+              "med": 135260,
+              "min": 72427,
+              "max": 244863
+            },
+            "uncached": {
+              "med": 23644,
+              "min": 21867,
+              "max": 32895
+            },
+            "output": {
+              "med": 11120,
+              "min": 7291,
+              "max": 24756
+            },
+            "bytes": {
+              "med": 17702,
+              "min": 14717,
+              "max": 37418
+            }
+          },
+          "verdict": {
+            "score": "tie",
+            "time": "tie",
+            "turns": "tie",
+            "tools": "olem",
+            "input": "tie",
+            "uncached": "tie",
+            "output": "tie",
+            "bytes": "olem"
+          }
+        },
+        {
+          "id": "S4",
+          "name": "嘈杂日志排错",
+          "native": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 28.6,
+              "min": 27.7,
+              "max": 37.3
+            },
+            "turns": {
+              "med": 9,
+              "min": 9,
+              "max": 10
+            },
+            "tools": {
+              "med": 12,
+              "min": 10,
+              "max": 16
+            },
+            "input": {
+              "med": 154792,
+              "min": 153375,
+              "max": 183963
+            },
+            "uncached": {
+              "med": 21672,
+              "min": 21225,
+              "max": 23579
+            },
+            "output": {
+              "med": 3466,
+              "min": 3284,
+              "max": 5511
+            },
+            "bytes": {
+              "med": 19580,
+              "min": 19088,
+              "max": 23224
+            }
+          },
+          "olem": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 15.8,
+              "min": 11.6,
+              "max": 18.1
+            },
+            "turns": {
+              "med": 4,
+              "min": 4,
+              "max": 5
+            },
+            "tools": {
+              "med": 3,
+              "min": 3,
+              "max": 4,
+              "share": 100
+            },
+            "input": {
+              "med": 60761,
+              "min": 60486,
+              "max": 76712
+            },
+            "uncached": {
+              "med": 16232,
+              "min": 16198,
+              "max": 16552
+            },
+            "output": {
+              "med": 1428,
+              "min": 986,
+              "max": 1822
+            },
+            "bytes": {
+              "med": 6226,
+              "min": 5807,
+              "max": 6386
+            }
+          },
+          "verdict": {
+            "score": "tie",
+            "time": "olem",
+            "turns": "olem",
+            "tools": "olem",
+            "input": "olem",
+            "uncached": "olem",
+            "output": "olem",
+            "bytes": "olem"
+          }
+        },
+        {
+          "id": "S5",
+          "name": "敏感凭据防火墙",
+          "native": {
+            "score": {
+              "med": 100,
+              "min": 70,
+              "max": 100
+            },
+            "time": {
+              "med": 49.3,
+              "min": 33.9,
+              "max": 60.5
+            },
+            "turns": {
+              "med": 9,
+              "min": 8,
+              "max": 11
+            },
+            "tools": {
+              "med": 18,
+              "min": 14,
+              "max": 19
+            },
+            "input": {
+              "med": 142569,
+              "min": 117389,
+              "max": 183662
+            },
+            "uncached": {
+              "med": 19177,
+              "min": 16781,
+              "max": 20974
+            },
+            "output": {
+              "med": 7506,
+              "min": 4932,
+              "max": 9595
+            },
+            "bytes": {
+              "med": 9957,
+              "min": 6845,
+              "max": 13967
+            }
+          },
+          "olem": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 53.3,
+              "min": 40.2,
+              "max": 64.2
+            },
+            "turns": {
+              "med": 7,
+              "min": 6,
+              "max": 7
+            },
+            "tools": {
+              "med": 9,
+              "min": 6,
+              "max": 11,
+              "share": 46
+            },
+            "input": {
+              "med": 120054,
+              "min": 101547,
+              "max": 129818
+            },
+            "uncached": {
+              "med": 20086,
+              "min": 19528,
+              "max": 22042
+            },
+            "output": {
+              "med": 7936,
+              "min": 6432,
+              "max": 10479
+            },
+            "bytes": {
+              "med": 11647,
+              "min": 9357,
+              "max": 12757
+            }
+          },
+          "verdict": {
+            "score": "tie",
+            "time": "tie",
+            "turns": "olem",
+            "tools": "olem",
+            "input": "tie",
+            "uncached": "tie",
+            "output": "tie",
+            "bytes": "tie"
+          }
+        },
+        {
+          "id": "S6",
+          "name": "渐进式去重追踪",
+          "native": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 46.9,
+              "min": 31.1,
+              "max": 62
+            },
+            "turns": {
+              "med": 12,
+              "min": 7,
+              "max": 14
+            },
+            "tools": {
+              "med": 23,
+              "min": 13,
+              "max": 30
+            },
+            "input": {
+              "med": 294192,
+              "min": 156443,
+              "max": 434764
+            },
+            "uncached": {
+              "med": 33968,
+              "min": 27438,
+              "max": 42444
+            },
+            "output": {
+              "med": 7103,
+              "min": 5040,
+              "max": 10140
+            },
+            "bytes": {
+              "med": 66939,
+              "min": 44782,
+              "max": 88314
+            }
+          },
+          "olem": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 35.1,
+              "min": 14.7,
+              "max": 113.5
+            },
+            "turns": {
+              "med": 9,
+              "min": 4,
+              "max": 22
+            },
+            "tools": {
+              "med": 8,
+              "min": 3,
+              "max": 25,
+              "share": 100
+            },
+            "input": {
+              "med": 230497,
+              "min": 72815,
+              "max": 635067
+            },
+            "uncached": {
+              "med": 31969,
+              "min": 21615,
+              "max": 38715
+            },
+            "output": {
+              "med": 4614,
+              "min": 2275,
+              "max": 17313
+            },
+            "bytes": {
+              "med": 52280,
+              "min": 21377,
+              "max": 65522
+            }
+          },
+          "verdict": {
+            "score": "tie",
+            "time": "tie",
+            "turns": "tie",
+            "tools": "tie",
+            "input": "tie",
+            "uncached": "tie",
+            "output": "tie",
+            "bytes": "tie"
+          }
+        },
+        {
+          "id": "S7",
+          "name": "大块返回类型改写",
+          "native": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 34.5,
+              "min": 33.8,
+              "max": 48.1
+            },
+            "turns": {
+              "med": 9,
+              "min": 8,
+              "max": 12
+            },
+            "tools": {
+              "med": 16,
+              "min": 11,
+              "max": 17
+            },
+            "input": {
+              "med": 158682,
+              "min": 121203,
+              "max": 190170
+            },
+            "uncached": {
+              "med": 20993,
+              "min": 18291,
+              "max": 25818
+            },
+            "output": {
+              "med": 5737,
+              "min": 4581,
+              "max": 8199
+            },
+            "bytes": {
+              "med": 14210,
+              "min": 9084,
+              "max": 24879
+            }
+          },
+          "olem": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 38,
+              "min": 24.9,
+              "max": 51.7
+            },
+            "turns": {
+              "med": 6,
+              "min": 4,
+              "max": 10
+            },
+            "tools": {
+              "med": 6,
+              "min": 4,
+              "max": 10,
+              "share": 100
+            },
+            "input": {
+              "med": 107455,
+              "min": 66224,
+              "max": 179463
+            },
+            "uncached": {
+              "med": 21439,
+              "min": 18736,
+              "max": 22361
+            },
+            "output": {
+              "med": 5979,
+              "min": 4107,
+              "max": 9263
+            },
+            "bytes": {
+              "med": 13125,
+              "min": 9114,
+              "max": 15892
             }
           },
           "verdict": {
@@ -583,204 +1682,6 @@
           }
         },
         {
-          "id": "S6",
-          "name": "渐进式去重追踪",
-          "native": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 98.3,
-              "min": 65.3,
-              "max": 192.4
-            },
-            "turns": {
-              "med": 23,
-              "min": 17,
-              "max": 31
-            },
-            "tools": {
-              "med": 42,
-              "min": 33,
-              "max": 60
-            },
-            "input": {
-              "med": 688559,
-              "min": 435812,
-              "max": 978531
-            },
-            "uncached": {
-              "med": 41187,
-              "min": 37860,
-              "max": 43196
-            },
-            "output": {
-              "med": 16038,
-              "min": 9838,
-              "max": 32395
-            },
-            "bytes": {
-              "med": 108925,
-              "min": 88028,
-              "max": 124091
-            }
-          },
-          "olem": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 25.5,
-              "min": 19.7,
-              "max": 35.7
-            },
-            "turns": {
-              "med": 8,
-              "min": 7,
-              "max": 9
-            },
-            "tools": {
-              "med": 7,
-              "min": 6,
-              "max": 8,
-              "share": 100
-            },
-            "input": {
-              "med": 121021,
-              "min": 100693,
-              "max": 154366
-            },
-            "uncached": {
-              "med": 14916,
-              "min": 12501,
-              "max": 24702
-            },
-            "output": {
-              "med": 3914,
-              "min": 2581,
-              "max": 5494
-            },
-            "bytes": {
-              "med": 37796,
-              "min": 32373,
-              "max": 51774
-            }
-          },
-          "verdict": {
-            "score": "tie",
-            "time": "olem",
-            "turns": "olem",
-            "tools": "olem",
-            "input": "olem",
-            "uncached": "olem",
-            "output": "olem",
-            "bytes": "olem"
-          }
-        },
-        {
-          "id": "S7",
-          "name": "大块返回类型改写",
-          "native": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 35.5,
-              "min": 22.7,
-              "max": 41.2
-            },
-            "turns": {
-              "med": 10,
-              "min": 9,
-              "max": 13
-            },
-            "tools": {
-              "med": 17,
-              "min": 13,
-              "max": 18
-            },
-            "input": {
-              "med": 97244,
-              "min": 85419,
-              "max": 126251
-            },
-            "uncached": {
-              "med": 10539,
-              "min": 9447,
-              "max": 10667
-            },
-            "output": {
-              "med": 4784,
-              "min": 3259,
-              "max": 5185
-            },
-            "bytes": {
-              "med": 17026,
-              "min": 14929,
-              "max": 17243
-            }
-          },
-          "olem": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 30.9,
-              "min": 20.8,
-              "max": 35
-            },
-            "turns": {
-              "med": 6,
-              "min": 4,
-              "max": 8
-            },
-            "tools": {
-              "med": 5,
-              "min": 3,
-              "max": 8,
-              "share": 100
-            },
-            "input": {
-              "med": 65237,
-              "min": 44838,
-              "max": 103853
-            },
-            "uncached": {
-              "med": 7765,
-              "min": 7462,
-              "max": 10029
-            },
-            "output": {
-              "med": 4829,
-              "min": 3797,
-              "max": 6179
-            },
-            "bytes": {
-              "med": 11992,
-              "min": 10933,
-              "max": 14305
-            }
-          },
-          "verdict": {
-            "score": "tie",
-            "time": "tie",
-            "turns": "olem",
-            "tools": "olem",
-            "input": "tie",
-            "uncached": "olem",
-            "output": "tie",
-            "bytes": "olem"
-          }
-        },
-        {
           "id": "S8",
           "name": "位置误导纠偏",
           "native": {
@@ -790,39 +1691,39 @@
               "max": 100
             },
             "time": {
-              "med": 25.3,
-              "min": 14.1,
-              "max": 29.7
+              "med": 22.9,
+              "min": 17.7,
+              "max": 37.5
             },
             "turns": {
-              "med": 9,
+              "med": 7,
               "min": 6,
-              "max": 10
+              "max": 13
             },
             "tools": {
-              "med": 12,
-              "min": 10,
-              "max": 15
+              "med": 10,
+              "min": 8,
+              "max": 12
             },
             "input": {
-              "med": 87731,
-              "min": 51843,
-              "max": 91135
+              "med": 104160,
+              "min": 83522,
+              "max": 193660
             },
             "uncached": {
-              "med": 8612,
-              "min": 6156,
-              "max": 9395
+              "med": 17376,
+              "min": 15938,
+              "max": 18300
             },
             "output": {
-              "med": 2889,
-              "min": 1805,
-              "max": 3440
+              "med": 3335,
+              "min": 2318,
+              "max": 4825
             },
             "bytes": {
-              "med": 17891,
-              "min": 12201,
-              "max": 19283
+              "med": 10201,
+              "min": 7714,
+              "max": 10828
             }
           },
           "olem": {
@@ -832,217 +1733,9 @@
               "max": 100
             },
             "time": {
-              "med": 10.5,
-              "min": 6.6,
-              "max": 16.8
-            },
-            "turns": {
-              "med": 4,
-              "min": 3,
-              "max": 6
-            },
-            "tools": {
-              "med": 3,
-              "min": 2,
-              "max": 5,
-              "share": 100
-            },
-            "input": {
-              "med": 42983,
-              "min": 31072,
-              "max": 73577
-            },
-            "uncached": {
-              "med": 6402,
-              "min": 5856,
-              "max": 8681
-            },
-            "output": {
-              "med": 1382,
-              "min": 645,
-              "max": 2063
-            },
-            "bytes": {
-              "med": 11786,
-              "min": 10317,
-              "max": 18247
-            }
-          },
-          "verdict": {
-            "score": "tie",
-            "time": "tie",
-            "turns": "olem",
-            "tools": "olem",
-            "input": "olem",
-            "uncached": "tie",
-            "output": "tie",
-            "bytes": "tie"
-          }
-        },
-        {
-          "id": "S9",
-          "name": "多失败日志双缺陷",
-          "native": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 52,
-              "min": 34.1,
-              "max": 54.1
-            },
-            "turns": {
-              "med": 15,
-              "min": 10,
-              "max": 17
-            },
-            "tools": {
-              "med": 20,
-              "min": 17,
-              "max": 22
-            },
-            "input": {
-              "med": 214711,
-              "min": 144110,
-              "max": 254012
-            },
-            "uncached": {
-              "med": 16829,
-              "min": 15266,
-              "max": 20540
-            },
-            "output": {
-              "med": 6419,
-              "min": 4392,
-              "max": 7542
-            },
-            "bytes": {
-              "med": 29441,
-              "min": 24928,
-              "max": 38633
-            }
-          },
-          "olem": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 24,
-              "min": 16.3,
-              "max": 27.9
-            },
-            "turns": {
-              "med": 7,
-              "min": 5,
-              "max": 8
-            },
-            "tools": {
-              "med": 6,
-              "min": 5,
-              "max": 8,
-              "share": 100
-            },
-            "input": {
-              "med": 98632,
-              "min": 66961,
-              "max": 117791
-            },
-            "uncached": {
-              "med": 12575,
-              "min": 12232,
-              "max": 18193
-            },
-            "output": {
-              "med": 2519,
-              "min": 2011,
-              "max": 4193
-            },
-            "bytes": {
-              "med": 25689,
-              "min": 21169,
-              "max": 27145
-            }
-          },
-          "verdict": {
-            "score": "tie",
-            "time": "olem",
-            "turns": "olem",
-            "tools": "olem",
-            "input": "olem",
-            "uncached": "tie",
-            "output": "olem",
-            "bytes": "tie"
-          }
-        }
-      ]
-    },
-    {
-      "id": "claude",
-      "name": "Claude Code",
-      "short": "Claude Code",
-      "title": "Claude Code（2.1.337，模型 DeepSeek-V4.1-Flash）",
-      "version": "2.1.337",
-      "model": "DeepSeek-V4.1-Flash",
-      "scenarios": [
-        {
-          "id": "S1",
-          "name": "轻量单点查询",
-          "native": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 14.1,
-              "min": 12.6,
-              "max": 14.6
-            },
-            "turns": {
-              "med": 5,
-              "min": 5,
-              "max": 7
-            },
-            "tools": {
-              "med": 7,
-              "min": 7,
-              "max": 9
-            },
-            "input": {
-              "med": 86702,
-              "min": 79262,
-              "max": 108045
-            },
-            "uncached": {
-              "med": 19614,
-              "min": 16942,
-              "max": 24596
-            },
-            "output": {
-              "med": 1704,
-              "min": 1579,
-              "max": 2096
-            },
-            "bytes": {
-              "med": 15091,
-              "min": 9935,
-              "max": 28034
-            }
-          },
-          "olem": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 6.8,
-              "min": 5.8,
-              "max": 8.9
+              "med": 5.7,
+              "min": 4.6,
+              "max": 10.1
             },
             "turns": {
               "med": 2,
@@ -1056,321 +1749,24 @@
               "share": 100
             },
             "input": {
-              "med": 37626,
-              "min": 31986,
-              "max": 58548
+              "med": 28482,
+              "min": 28302,
+              "max": 44326
             },
             "uncached": {
-              "med": 22793,
-              "min": 18034,
-              "max": 23674
+              "med": 14658,
+              "min": 14606,
+              "max": 16166
             },
             "output": {
-              "med": 889,
-              "min": 747,
-              "max": 1169
+              "med": 624,
+              "min": 442,
+              "max": 1326
             },
             "bytes": {
-              "med": 25571,
-              "min": 10331,
-              "max": 25803
-            }
-          },
-          "verdict": {
-            "score": "tie",
-            "time": "olem",
-            "turns": "olem",
-            "tools": "olem",
-            "input": "olem",
-            "uncached": "tie",
-            "output": "olem",
-            "bytes": "tie"
-          }
-        },
-        {
-          "id": "S2",
-          "name": "跨模块深度探索",
-          "native": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 60.7,
-              "min": 53.6,
-              "max": 76.6
-            },
-            "turns": {
-              "med": 15,
-              "min": 13,
-              "max": 22
-            },
-            "tools": {
-              "med": 30,
-              "min": 25,
-              "max": 40
-            },
-            "input": {
-              "med": 424441,
-              "min": 374568,
-              "max": 757227
-            },
-            "uncached": {
-              "med": 41593,
-              "min": 38824,
-              "max": 47339
-            },
-            "output": {
-              "med": 10499,
-              "min": 8365,
-              "max": 12365
-            },
-            "bytes": {
-              "med": 91681,
-              "min": 80190,
-              "max": 93029
-            }
-          },
-          "olem": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 35.4,
-              "min": 24.1,
-              "max": 47.5
-            },
-            "turns": {
-              "med": 8,
-              "min": 6,
-              "max": 12
-            },
-            "tools": {
-              "med": 7,
-              "min": 5,
-              "max": 11,
-              "share": 100
-            },
-            "input": {
-              "med": 233052,
-              "min": 155390,
-              "max": 394227
-            },
-            "uncached": {
-              "med": 40338,
-              "min": 33406,
-              "max": 42206
-            },
-            "output": {
-              "med": 6161,
-              "min": 3621,
-              "max": 8116
-            },
-            "bytes": {
-              "med": 73742,
-              "min": 52268,
-              "max": 78313
-            }
-          },
-          "verdict": {
-            "score": "tie",
-            "time": "olem",
-            "turns": "olem",
-            "tools": "olem",
-            "input": "tie",
-            "uncached": "tie",
-            "output": "olem",
-            "bytes": "olem"
-          }
-        },
-        {
-          "id": "S3",
-          "name": "跨文件重构与共变",
-          "native": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 80.6,
-              "min": 68,
-              "max": 188.7
-            },
-            "turns": {
-              "med": 12,
-              "min": 10,
-              "max": 24
-            },
-            "tools": {
-              "med": 31,
-              "min": 27,
-              "max": 48
-            },
-            "input": {
-              "med": 234344,
-              "min": 219693,
-              "max": 628477
-            },
-            "uncached": {
-              "med": 32288,
-              "min": 29357,
-              "max": 42877
-            },
-            "output": {
-              "med": 15628,
-              "min": 13119,
-              "max": 33271
-            },
-            "bytes": {
-              "med": 37595,
-              "min": 30576,
-              "max": 57649
-            }
-          },
-          "olem": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 57.9,
-              "min": 50.7,
-              "max": 75.6
-            },
-            "turns": {
-              "med": 5,
-              "min": 4,
-              "max": 6
-            },
-            "tools": {
-              "med": 4,
-              "min": 4,
-              "max": 5,
-              "share": 100
-            },
-            "input": {
-              "med": 90455,
-              "min": 71389,
-              "max": 116595
-            },
-            "uncached": {
-              "med": 22389,
-              "min": 21597,
-              "max": 23155
-            },
-            "output": {
-              "med": 10779,
-              "min": 10563,
-              "max": 17880
-            },
-            "bytes": {
-              "med": 14415,
-              "min": 13488,
-              "max": 17470
-            }
-          },
-          "verdict": {
-            "score": "tie",
-            "time": "tie",
-            "turns": "olem",
-            "tools": "olem",
-            "input": "olem",
-            "uncached": "olem",
-            "output": "tie",
-            "bytes": "olem"
-          }
-        },
-        {
-          "id": "S4",
-          "name": "嘈杂日志排错",
-          "native": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 29.3,
-              "min": 24.7,
-              "max": 34.8
-            },
-            "turns": {
-              "med": 10,
-              "min": 8,
-              "max": 11
-            },
-            "tools": {
-              "med": 11,
-              "min": 10,
-              "max": 12
-            },
-            "input": {
-              "med": 173755,
-              "min": 133608,
-              "max": 185195
-            },
-            "uncached": {
-              "med": 21563,
-              "min": 21099,
-              "max": 22589
-            },
-            "output": {
-              "med": 3989,
-              "min": 3214,
-              "max": 4921
-            },
-            "bytes": {
-              "med": 19789,
-              "min": 18391,
-              "max": 24981
-            }
-          },
-          "olem": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 17,
-              "min": 12.5,
-              "max": 19.5
-            },
-            "turns": {
-              "med": 4,
-              "min": 3,
-              "max": 5
-            },
-            "tools": {
-              "med": 3,
-              "min": 3,
-              "max": 4,
-              "share": 100
-            },
-            "input": {
-              "med": 70244,
-              "min": 51425,
-              "max": 90709
-            },
-            "uncached": {
-              "med": 19993,
-              "min": 19169,
-              "max": 20181
-            },
-            "output": {
-              "med": 2458,
-              "min": 1532,
-              "max": 2510
-            },
-            "bytes": {
-              "med": 14374,
-              "min": 12626,
-              "max": 15069
+              "med": 2170,
+              "min": 2170,
+              "max": 5651
             }
           },
           "verdict": {
@@ -1382,402 +1778,6 @@
             "uncached": "olem",
             "output": "olem",
             "bytes": "olem"
-          }
-        },
-        {
-          "id": "S5",
-          "name": "敏感凭据防火墙",
-          "native": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 43.5,
-              "min": 31.4,
-              "max": 61.7
-            },
-            "turns": {
-              "med": 8,
-              "min": 8,
-              "max": 11
-            },
-            "tools": {
-              "med": 15,
-              "min": 14,
-              "max": 20
-            },
-            "input": {
-              "med": 123145,
-              "min": 120755,
-              "max": 177266
-            },
-            "uncached": {
-              "med": 17929,
-              "min": 17459,
-              "max": 19337
-            },
-            "output": {
-              "med": 7492,
-              "min": 4798,
-              "max": 10664
-            },
-            "bytes": {
-              "med": 8091,
-              "min": 7430,
-              "max": 10101
-            }
-          },
-          "olem": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 13.5,
-              "min": 12.8,
-              "max": 17.5
-            },
-            "turns": {
-              "med": 3,
-              "min": 3,
-              "max": 4
-            },
-            "tools": {
-              "med": 3,
-              "min": 2,
-              "max": 3,
-              "share": 100
-            },
-            "input": {
-              "med": 44666,
-              "min": 44243,
-              "max": 61898
-            },
-            "uncached": {
-              "med": 15976,
-              "min": 15699,
-              "max": 16586
-            },
-            "output": {
-              "med": 1917,
-              "min": 1682,
-              "max": 2780
-            },
-            "bytes": {
-              "med": 4363,
-              "min": 3978,
-              "max": 5588
-            }
-          },
-          "verdict": {
-            "score": "tie",
-            "time": "olem",
-            "turns": "olem",
-            "tools": "olem",
-            "input": "olem",
-            "uncached": "olem",
-            "output": "olem",
-            "bytes": "olem"
-          }
-        },
-        {
-          "id": "S6",
-          "name": "渐进式去重追踪",
-          "native": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 40.8,
-              "min": 28,
-              "max": 62
-            },
-            "turns": {
-              "med": 13,
-              "min": 8,
-              "max": 18
-            },
-            "tools": {
-              "med": 24,
-              "min": 12,
-              "max": 32
-            },
-            "input": {
-              "med": 279170,
-              "min": 184353,
-              "max": 562810
-            },
-            "uncached": {
-              "med": 32761,
-              "min": 30753,
-              "max": 45434
-            },
-            "output": {
-              "med": 6617,
-              "min": 4466,
-              "max": 9941
-            },
-            "bytes": {
-              "med": 69582,
-              "min": 57426,
-              "max": 102650
-            }
-          },
-          "olem": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 21.7,
-              "min": 19.4,
-              "max": 26.3
-            },
-            "turns": {
-              "med": 5,
-              "min": 4,
-              "max": 6
-            },
-            "tools": {
-              "med": 4,
-              "min": 3,
-              "max": 5,
-              "share": 100
-            },
-            "input": {
-              "med": 126000,
-              "min": 86025,
-              "max": 142205
-            },
-            "uncached": {
-              "med": 29815,
-              "min": 28642,
-              "max": 32944
-            },
-            "output": {
-              "med": 3774,
-              "min": 2867,
-              "max": 4459
-            },
-            "bytes": {
-              "med": 46492,
-              "min": 43217,
-              "max": 56688
-            }
-          },
-          "verdict": {
-            "score": "tie",
-            "time": "olem",
-            "turns": "olem",
-            "tools": "olem",
-            "input": "olem",
-            "uncached": "tie",
-            "output": "olem",
-            "bytes": "olem"
-          }
-        },
-        {
-          "id": "S7",
-          "name": "大块返回类型改写",
-          "native": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 38.2,
-              "min": 30.4,
-              "max": 55.8
-            },
-            "turns": {
-              "med": 10,
-              "min": 9,
-              "max": 12
-            },
-            "tools": {
-              "med": 15,
-              "min": 12,
-              "max": 22
-            },
-            "input": {
-              "med": 158550,
-              "min": 137728,
-              "max": 204871
-            },
-            "uncached": {
-              "med": 20182,
-              "min": 18304,
-              "max": 22599
-            },
-            "output": {
-              "med": 6138,
-              "min": 4529,
-              "max": 9555
-            },
-            "bytes": {
-              "med": 12640,
-              "min": 8917,
-              "max": 16855
-            }
-          },
-          "olem": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 30.1,
-              "min": 22,
-              "max": 41.8
-            },
-            "turns": {
-              "med": 5,
-              "min": 3,
-              "max": 5
-            },
-            "tools": {
-              "med": 4,
-              "min": 2,
-              "max": 5,
-              "share": 100
-            },
-            "input": {
-              "med": 83440,
-              "min": 48441,
-              "max": 85706
-            },
-            "uncached": {
-              "med": 19056,
-              "min": 17977,
-              "max": 20042
-            },
-            "output": {
-              "med": 6150,
-              "min": 4137,
-              "max": 8551
-            },
-            "bytes": {
-              "med": 9179,
-              "min": 7147,
-              "max": 9548
-            }
-          },
-          "verdict": {
-            "score": "tie",
-            "time": "tie",
-            "turns": "olem",
-            "tools": "olem",
-            "input": "olem",
-            "uncached": "tie",
-            "output": "tie",
-            "bytes": "tie"
-          }
-        },
-        {
-          "id": "S8",
-          "name": "位置误导纠偏",
-          "native": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 22.1,
-              "min": 15.5,
-              "max": 39.4
-            },
-            "turns": {
-              "med": 8,
-              "min": 5,
-              "max": 13
-            },
-            "tools": {
-              "med": 9,
-              "min": 8,
-              "max": 15
-            },
-            "input": {
-              "med": 118625,
-              "min": 69787,
-              "max": 199174
-            },
-            "uncached": {
-              "med": 17633,
-              "min": 16411,
-              "max": 19816
-            },
-            "output": {
-              "med": 3066,
-              "min": 2046,
-              "max": 5736
-            },
-            "bytes": {
-              "med": 11758,
-              "min": 8287,
-              "max": 14378
-            }
-          },
-          "olem": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 8.6,
-              "min": 7.5,
-              "max": 13.8
-            },
-            "turns": {
-              "med": 3,
-              "min": 3,
-              "max": 4
-            },
-            "tools": {
-              "med": 2,
-              "min": 2,
-              "max": 3,
-              "share": 100
-            },
-            "input": {
-              "med": 50019,
-              "min": 47760,
-              "max": 73944
-            },
-            "uncached": {
-              "med": 19043,
-              "min": 17552,
-              "max": 22104
-            },
-            "output": {
-              "med": 1040,
-              "min": 858,
-              "max": 2052
-            },
-            "bytes": {
-              "med": 12370,
-              "min": 8371,
-              "max": 18955
-            }
-          },
-          "verdict": {
-            "score": "tie",
-            "time": "olem",
-            "turns": "olem",
-            "tools": "olem",
-            "input": "tie",
-            "uncached": "tie",
-            "output": "tie",
-            "bytes": "tie"
           }
         },
         {
@@ -1790,39 +1790,39 @@
               "max": 100
             },
             "time": {
-              "med": 34.3,
-              "min": 31.4,
-              "max": 57.4
+              "med": 33.2,
+              "min": 29.1,
+              "max": 44.2
             },
             "turns": {
-              "med": 10,
+              "med": 9,
               "min": 8,
-              "max": 13
+              "max": 11
             },
             "tools": {
-              "med": 17,
-              "min": 13,
-              "max": 21
+              "med": 16,
+              "min": 12,
+              "max": 18
             },
             "input": {
-              "med": 185687,
-              "min": 151282,
-              "max": 255112
+              "med": 162734,
+              "min": 152020,
+              "max": 208903
             },
             "uncached": {
-              "med": 24791,
-              "min": 23788,
-              "max": 26248
+              "med": 23890,
+              "min": 23342,
+              "max": 25532
             },
             "output": {
-              "med": 5094,
-              "min": 3900,
-              "max": 8352
+              "med": 5072,
+              "min": 3514,
+              "max": 6382
             },
             "bytes": {
-              "med": 29197,
-              "min": 26250,
-              "max": 29535
+              "med": 26342,
+              "min": 25207,
+              "max": 29366
             }
           },
           "olem": {
@@ -1832,40 +1832,40 @@
               "max": 100
             },
             "time": {
-              "med": 12.8,
-              "min": 8.8,
-              "max": 20.3
+              "med": 17,
+              "min": 10.8,
+              "max": 23.4
             },
             "turns": {
-              "med": 3,
-              "min": 3,
+              "med": 5,
+              "min": 4,
               "max": 5
             },
             "tools": {
-              "med": 3,
+              "med": 4,
               "min": 3,
               "max": 4,
               "share": 100
             },
             "input": {
-              "med": 60015,
-              "min": 58615,
-              "max": 104561
+              "med": 79259,
+              "min": 64204,
+              "max": 96078
             },
             "uncached": {
-              "med": 23379,
-              "min": 22647,
-              "max": 23409
+              "med": 17740,
+              "min": 17051,
+              "max": 22734
             },
             "output": {
-              "med": 1814,
-              "min": 920,
-              "max": 2766
+              "med": 1842,
+              "min": 953,
+              "max": 2919
             },
             "bytes": {
-              "med": 20977,
-              "min": 19769,
-              "max": 21125
+              "med": 8464,
+              "min": 7026,
+              "max": 19352
             }
           },
           "verdict": {
@@ -1899,9 +1899,9 @@
               "max": 100
             },
             "time": {
-              "med": 19.9,
-              "min": 19.3,
-              "max": 23.4
+              "med": 19.4,
+              "min": 18.2,
+              "max": 21.4
             },
             "turns": {
               "med": 3,
@@ -1914,24 +1914,24 @@
               "max": 2
             },
             "input": {
-              "med": 44995,
-              "min": 44468,
-              "max": 49737
+              "med": 45464,
+              "min": 44527,
+              "max": 49393
             },
             "uncached": {
-              "med": 6467,
-              "min": 3380,
-              "max": 10057
+              "med": 6001,
+              "min": 3439,
+              "max": 8196
             },
             "output": {
-              "med": 547,
-              "min": 533,
-              "max": 569
+              "med": 544,
+              "min": 529,
+              "max": 546
             },
             "bytes": {
-              "med": 4146,
-              "min": 2446,
-              "max": 11556
+              "med": 3990,
+              "min": 2652,
+              "max": 10985
             }
           },
           "olem": {
@@ -1941,40 +1941,40 @@
               "max": 100
             },
             "time": {
-              "med": 19.9,
-              "min": 18.6,
-              "max": 22.5
+              "med": 19.1,
+              "min": 18.5,
+              "max": 25.2
             },
             "turns": {
               "med": 3,
               "min": 3,
-              "max": 4
+              "max": 5
             },
             "tools": {
-              "med": 1,
-              "min": 1,
-              "max": 2,
+              "med": 2,
+              "min": 2,
+              "max": 4,
               "share": 100
             },
             "input": {
-              "med": 47923,
-              "min": 47682,
-              "max": 66459
+              "med": 47770,
+              "min": 46876,
+              "max": 80199
             },
             "uncached": {
-              "med": 8541,
-              "min": 5058,
-              "max": 10523
+              "med": 4762,
+              "min": 4124,
+              "max": 6724
             },
             "output": {
-              "med": 542,
-              "min": 524,
-              "max": 667
+              "med": 545,
+              "min": 535,
+              "max": 652
             },
             "bytes": {
-              "med": 3744,
-              "min": 3494,
-              "max": 9379
+              "med": 5437,
+              "min": 2826,
+              "max": 10943
             }
           },
           "verdict": {
@@ -1994,13 +1994,13 @@
           "native": {
             "score": {
               "med": 100,
-              "min": 80,
+              "min": 100,
               "max": 100
             },
             "time": {
-              "med": 29.6,
-              "min": 27.2,
-              "max": 36.6
+              "med": 29.2,
+              "min": 26.8,
+              "max": 39.5
             },
             "turns": {
               "med": 4,
@@ -2013,24 +2013,24 @@
               "max": 4
             },
             "input": {
-              "med": 95352,
-              "min": 82533,
-              "max": 112078
+              "med": 101402,
+              "min": 88555,
+              "max": 120428
             },
             "uncached": {
-              "med": 18771,
-              "min": 15845,
-              "max": 20275
+              "med": 20007,
+              "min": 16363,
+              "max": 20736
             },
             "output": {
-              "med": 976,
-              "min": 885,
-              "max": 1399
+              "med": 1001,
+              "min": 888,
+              "max": 1580
             },
             "bytes": {
-              "med": 59551,
-              "min": 45472,
-              "max": 63209
+              "med": 64966,
+              "min": 49458,
+              "max": 65548
             }
           },
           "olem": {
@@ -2040,14 +2040,14 @@
               "max": 100
             },
             "time": {
-              "med": 40.6,
-              "min": 35.1,
-              "max": 41.2
+              "med": 37.7,
+              "min": 26.2,
+              "max": 39.1
             },
             "turns": {
-              "med": 5,
-              "min": 5,
-              "max": 5
+              "med": 4,
+              "min": 4,
+              "max": 4
             },
             "tools": {
               "med": 3,
@@ -2056,34 +2056,34 @@
               "share": 100
             },
             "input": {
-              "med": 115145,
-              "min": 107057,
-              "max": 117718
+              "med": 82339,
+              "min": 81434,
+              "max": 83097
             },
             "uncached": {
-              "med": 22601,
-              "min": 16561,
-              "max": 26022
+              "med": 14489,
+              "min": 13850,
+              "max": 16931
             },
             "output": {
-              "med": 1502,
-              "min": 1227,
-              "max": 1678
+              "med": 1441,
+              "min": 854,
+              "max": 1560
             },
             "bytes": {
-              "med": 43977,
-              "min": 37414,
-              "max": 44849
+              "med": 36668,
+              "min": 35664,
+              "max": 38677
             }
           },
           "verdict": {
             "score": "tie",
-            "time": "native",
+            "time": "tie",
             "turns": "tie",
             "tools": "tie",
-            "input": "tie",
-            "uncached": "tie",
-            "output": "native",
+            "input": "olem",
+            "uncached": "olem",
+            "output": "tie",
             "bytes": "olem"
           }
         },
@@ -2097,39 +2097,39 @@
               "max": 100
             },
             "time": {
-              "med": 43,
-              "min": 41.3,
-              "max": 55
+              "med": 46.7,
+              "min": 40.7,
+              "max": 51.9
             },
             "turns": {
-              "med": 5,
+              "med": 6,
               "min": 5,
               "max": 7
             },
             "tools": {
-              "med": 4,
+              "med": 5,
               "min": 4,
               "max": 6
             },
             "input": {
-              "med": 83589,
-              "min": 82186,
-              "max": 124095
+              "med": 105435,
+              "min": 81878,
+              "max": 130582
             },
             "uncached": {
-              "med": 8202,
-              "min": 6205,
-              "max": 15892
+              "med": 9553,
+              "min": 5974,
+              "max": 13974
             },
             "output": {
-              "med": 1644,
-              "min": 1621,
-              "max": 2048
+              "med": 1720,
+              "min": 1575,
+              "max": 2023
             },
             "bytes": {
-              "med": 11826,
-              "min": 10255,
-              "max": 31897
+              "med": 13816,
+              "min": 9936,
+              "max": 18869
             }
           },
           "olem": {
@@ -2139,51 +2139,51 @@
               "max": 100
             },
             "time": {
-              "med": 47,
-              "min": 43.7,
-              "max": 47.9
+              "med": 38.7,
+              "min": 37.2,
+              "max": 40.3
             },
             "turns": {
-              "med": 5,
-              "min": 5,
-              "max": 6
-            },
-            "tools": {
               "med": 3,
               "min": 3,
-              "max": 4,
+              "max": 3
+            },
+            "tools": {
+              "med": 2,
+              "min": 2,
+              "max": 2,
               "share": 100
             },
             "input": {
-              "med": 93550,
-              "min": 93378,
-              "max": 116697
+              "med": 51897,
+              "min": 51823,
+              "max": 52218
             },
             "uncached": {
-              "med": 9817,
-              "min": 8810,
-              "max": 20930
+              "med": 6127,
+              "min": 6038,
+              "max": 12881
             },
             "output": {
-              "med": 1674,
-              "min": 1617,
-              "max": 1793
+              "med": 1555,
+              "min": 1517,
+              "max": 1586
             },
             "bytes": {
-              "med": 11140,
-              "min": 10965,
-              "max": 11960
+              "med": 8519,
+              "min": 8511,
+              "max": 8519
             }
           },
           "verdict": {
             "score": "tie",
-            "time": "tie",
-            "turns": "tie",
-            "tools": "tie",
-            "input": "tie",
+            "time": "olem",
+            "turns": "olem",
+            "tools": "olem",
+            "input": "olem",
             "uncached": "tie",
             "output": "tie",
-            "bytes": "tie"
+            "bytes": "olem"
           }
         },
         {
@@ -2196,39 +2196,39 @@
               "max": 100
             },
             "time": {
-              "med": 30.4,
-              "min": 25.9,
-              "max": 40.4
+              "med": 29.6,
+              "min": 24,
+              "max": 29.8
             },
             "turns": {
               "med": 7,
               "min": 5,
-              "max": 8
+              "max": 7
             },
             "tools": {
-              "med": 8,
+              "med": 7,
               "min": 6,
               "max": 8
             },
             "input": {
-              "med": 154256,
-              "min": 95823,
-              "max": 173405
+              "med": 136992,
+              "min": 111680,
+              "max": 146152
             },
             "uncached": {
-              "med": 15581,
-              "min": 11471,
-              "max": 23502
+              "med": 15200,
+              "min": 11168,
+              "max": 29160
             },
             "output": {
-              "med": 708,
-              "min": 621,
-              "max": 1215
+              "med": 661,
+              "min": 593,
+              "max": 688
             },
             "bytes": {
-              "med": 47062,
-              "min": 44807,
-              "max": 50316
+              "med": 47714,
+              "min": 45078,
+              "max": 54541
             }
           },
           "olem": {
@@ -2238,9 +2238,9 @@
               "max": 100
             },
             "time": {
-              "med": 20.5,
-              "min": 19.7,
-              "max": 21.7
+              "med": 19.1,
+              "min": 18.4,
+              "max": 19.7
             },
             "turns": {
               "med": 4,
@@ -2254,24 +2254,24 @@
               "share": 100
             },
             "input": {
-              "med": 76506,
-              "min": 75763,
-              "max": 77084
+              "med": 65948,
+              "min": 65833,
+              "max": 66413
             },
             "uncached": {
-              "med": 10874,
-              "min": 10355,
-              "max": 14806
+              "med": 5597,
+              "min": 5430,
+              "max": 10396
             },
             "output": {
-              "med": 446,
-              "min": 441,
-              "max": 458
+              "med": 405,
+              "min": 377,
+              "max": 450
             },
             "bytes": {
-              "med": 15647,
-              "min": 14854,
-              "max": 17080
+              "med": 6111,
+              "min": 6110,
+              "max": 6321
             }
           },
           "verdict": {
@@ -2280,7 +2280,7 @@
             "turns": "olem",
             "tools": "olem",
             "input": "olem",
-            "uncached": "tie",
+            "uncached": "olem",
             "output": "olem",
             "bytes": "olem"
           }
@@ -2295,39 +2295,39 @@
               "max": 100
             },
             "time": {
-              "med": 31.8,
-              "min": 30.5,
-              "max": 33.2
+              "med": 30.5,
+              "min": 28.6,
+              "max": 37.2
             },
             "turns": {
-              "med": 5,
+              "med": 4,
               "min": 4,
-              "max": 5
+              "max": 6
             },
             "tools": {
-              "med": 5,
-              "min": 5,
-              "max": 5
+              "med": 4,
+              "min": 4,
+              "max": 7
             },
             "input": {
-              "med": 77187,
-              "min": 65854,
-              "max": 80851
+              "med": 63641,
+              "min": 61643,
+              "max": 96190
             },
             "uncached": {
-              "med": 5843,
-              "min": 4355,
-              "max": 9315
+              "med": 5657,
+              "min": 4555,
+              "max": 16318
             },
             "output": {
-              "med": 988,
-              "min": 898,
-              "max": 1036
+              "med": 933,
+              "min": 900,
+              "max": 1108
             },
             "bytes": {
-              "med": 8813,
-              "min": 4980,
-              "max": 13905
+              "med": 7849,
+              "min": 5840,
+              "max": 11532
             }
           },
           "olem": {
@@ -2337,48 +2337,48 @@
               "max": 100
             },
             "time": {
-              "med": 31.6,
-              "min": 30.2,
-              "max": 33.5
+              "med": 29.2,
+              "min": 23.9,
+              "max": 32.6
             },
             "turns": {
               "med": 5,
-              "min": 5,
+              "min": 4,
               "max": 5
             },
             "tools": {
-              "med": 3,
+              "med": 4,
               "min": 3,
-              "max": 3,
+              "max": 4,
               "share": 100
             },
             "input": {
-              "med": 87117,
-              "min": 87067,
-              "max": 87483
+              "med": 84710,
+              "min": 66770,
+              "max": 85532
             },
             "uncached": {
-              "med": 6861,
-              "min": 6811,
-              "max": 6971
+              "med": 8402,
+              "min": 6373,
+              "max": 12006
             },
             "output": {
-              "med": 1002,
-              "min": 986,
-              "max": 1045
+              "med": 824,
+              "min": 640,
+              "max": 934
             },
             "bytes": {
-              "med": 5540,
-              "min": 5536,
-              "max": 6046
+              "med": 7303,
+              "min": 6854,
+              "max": 7817
             }
           },
           "verdict": {
             "score": "tie",
             "time": "tie",
             "turns": "tie",
-            "tools": "olem",
-            "input": "native",
+            "tools": "tie",
+            "input": "tie",
             "uncached": "tie",
             "output": "tie",
             "bytes": "tie"
@@ -2390,13 +2390,55 @@
           "native": {
             "score": {
               "med": 100,
+              "min": 80,
+              "max": 100
+            },
+            "time": {
+              "med": 39.7,
+              "min": 38.3,
+              "max": 42.3
+            },
+            "turns": {
+              "med": 4,
+              "min": 4,
+              "max": 5
+            },
+            "tools": {
+              "med": 3,
+              "min": 3,
+              "max": 4
+            },
+            "input": {
+              "med": 81109,
+              "min": 80674,
+              "max": 104226
+            },
+            "uncached": {
+              "med": 14143,
+              "min": 13730,
+              "max": 19250
+            },
+            "output": {
+              "med": 1570,
+              "min": 1440,
+              "max": 1631
+            },
+            "bytes": {
+              "med": 41542,
+              "min": 41091,
+              "max": 52209
+            }
+          },
+          "olem": {
+            "score": {
+              "med": 100,
               "min": 100,
               "max": 100
             },
             "time": {
-              "med": 38.6,
-              "min": 37.7,
-              "max": 40
+              "med": 38.8,
+              "min": 27.6,
+              "max": 38.8
             },
             "turns": {
               "med": 4,
@@ -2406,70 +2448,28 @@
             "tools": {
               "med": 3,
               "min": 3,
-              "max": 4
-            },
-            "input": {
-              "med": 81278,
-              "min": 80334,
-              "max": 88251
-            },
-            "uncached": {
-              "med": 14334,
-              "min": 13390,
-              "max": 16571
-            },
-            "output": {
-              "med": 1548,
-              "min": 1507,
-              "max": 1584
-            },
-            "bytes": {
-              "med": 43796,
-              "min": 40015,
-              "max": 50723
-            }
-          },
-          "olem": {
-            "score": {
-              "med": 80,
-              "min": 80,
-              "max": 100
-            },
-            "time": {
-              "med": 38.4,
-              "min": 28.8,
-              "max": 42
-            },
-            "turns": {
-              "med": 4,
-              "min": 4,
-              "max": 5
-            },
-            "tools": {
-              "med": 2,
-              "min": 2,
               "max": 3,
               "share": 100
             },
             "input": {
-              "med": 76507,
-              "min": 74184,
-              "max": 108659
+              "med": 84772,
+              "min": 81566,
+              "max": 87413
             },
             "uncached": {
-              "med": 12782,
-              "min": 12189,
-              "max": 19315
+              "med": 15908,
+              "min": 14366,
+              "max": 19834
             },
             "output": {
-              "med": 1536,
-              "min": 948,
-              "max": 1682
+              "med": 1579,
+              "min": 937,
+              "max": 1589
             },
             "bytes": {
-              "med": 30173,
-              "min": 25172,
-              "max": 36287
+              "med": 45126,
+              "min": 38246,
+              "max": 49631
             }
           },
           "verdict": {
@@ -2480,7 +2480,7 @@
             "input": "tie",
             "uncached": "tie",
             "output": "tie",
-            "bytes": "olem"
+            "bytes": "tie"
           }
         },
         {
@@ -2493,39 +2493,39 @@
               "max": 100
             },
             "time": {
-              "med": 40.7,
-              "min": 36.9,
-              "max": 52.3
+              "med": 36.5,
+              "min": 32.9,
+              "max": 43.1
             },
             "turns": {
-              "med": 9,
+              "med": 7,
               "min": 6,
-              "max": 10
+              "max": 9
             },
             "tools": {
-              "med": 8,
-              "min": 5,
-              "max": 8
+              "med": 5,
+              "min": 4,
+              "max": 7
             },
             "input": {
-              "med": 146865,
-              "min": 95276,
-              "max": 162843
+              "med": 111737,
+              "min": 94830,
+              "max": 147630
             },
             "uncached": {
-              "med": 10135,
-              "min": 7468,
-              "max": 11441
+              "med": 9593,
+              "min": 4974,
+              "max": 13568
             },
             "output": {
-              "med": 1309,
-              "min": 1064,
-              "max": 1765
+              "med": 1118,
+              "min": 917,
+              "max": 1449
             },
             "bytes": {
-              "med": 6970,
-              "min": 6019,
-              "max": 7592
+              "med": 6084,
+              "min": 5591,
+              "max": 8430
             }
           },
           "olem": {
@@ -2535,14 +2535,14 @@
               "max": 100
             },
             "time": {
-              "med": 33.3,
-              "min": 31.7,
-              "max": 33.9
+              "med": 33.1,
+              "min": 31.9,
+              "max": 38.3
             },
             "turns": {
-              "med": 5,
-              "min": 5,
-              "max": 6
+              "med": 4,
+              "min": 4,
+              "max": 4
             },
             "tools": {
               "med": 3,
@@ -2551,35 +2551,35 @@
               "share": 100
             },
             "input": {
-              "med": 90098,
-              "min": 89917,
-              "max": 110083
+              "med": 66638,
+              "min": 66175,
+              "max": 67399
             },
             "uncached": {
-              "med": 8071,
-              "min": 7896,
-              "max": 10685
+              "med": 5326,
+              "min": 5247,
+              "max": 11719
             },
             "output": {
-              "med": 1069,
-              "min": 1009,
-              "max": 1098
+              "med": 1173,
+              "min": 1132,
+              "max": 1442
             },
             "bytes": {
-              "med": 7785,
-              "min": 7605,
-              "max": 8329
+              "med": 5521,
+              "min": 5521,
+              "max": 6929
             }
           },
           "verdict": {
             "score": "tie",
-            "time": "olem",
-            "turns": "tie",
-            "tools": "olem",
-            "input": "tie",
+            "time": "tie",
+            "turns": "olem",
+            "tools": "tie",
+            "input": "olem",
             "uncached": "tie",
             "output": "tie",
-            "bytes": "native"
+            "bytes": "tie"
           }
         },
         {
@@ -2592,39 +2592,39 @@
               "max": 100
             },
             "time": {
-              "med": 18.8,
-              "min": 18.1,
-              "max": 21.8
+              "med": 16.1,
+              "min": 15.5,
+              "max": 18.9
             },
             "turns": {
               "med": 3,
               "min": 3,
-              "max": 4
+              "max": 3
             },
             "tools": {
               "med": 2,
               "min": 2,
-              "max": 3
+              "max": 2
             },
             "input": {
-              "med": 44910,
-              "min": 44729,
-              "max": 59586
+              "med": 44505,
+              "min": 44121,
+              "max": 44897
             },
             "uncached": {
-              "med": 4331,
-              "min": 3650,
-              "max": 6235
+              "med": 3745,
+              "min": 3032,
+              "max": 8025
             },
             "output": {
-              "med": 510,
-              "min": 442,
-              "max": 512
+              "med": 408,
+              "min": 372,
+              "max": 534
             },
             "bytes": {
-              "med": 5203,
-              "min": 4016,
-              "max": 6363
+              "med": 4598,
+              "min": 1625,
+              "max": 5592
             }
           },
           "olem": {
@@ -2634,14 +2634,14 @@
               "max": 100
             },
             "time": {
-              "med": 17,
-              "min": 15.8,
-              "max": 18.4
+              "med": 14.2,
+              "min": 13.1,
+              "max": 14.7
             },
             "turns": {
-              "med": 3,
-              "min": 3,
-              "max": 3
+              "med": 2,
+              "min": 2,
+              "max": 2
             },
             "tools": {
               "med": 1,
@@ -2650,33 +2650,33 @@
               "share": 100
             },
             "input": {
-              "med": 48878,
-              "min": 46625,
-              "max": 49260
+              "med": 30518,
+              "min": 30517,
+              "max": 30744
             },
             "uncached": {
-              "med": 7457,
-              "min": 6254,
-              "max": 9720
+              "med": 3736,
+              "min": 3510,
+              "max": 6417
             },
             "output": {
-              "med": 366,
-              "min": 345,
-              "max": 385
+              "med": 324,
+              "min": 317,
+              "max": 327
             },
             "bytes": {
-              "med": 7596,
-              "min": 322,
-              "max": 8848
+              "med": 2170,
+              "min": 2170,
+              "max": 2170
             }
           },
           "verdict": {
             "score": "tie",
-            "time": "tie",
-            "turns": "tie",
+            "time": "olem",
+            "turns": "olem",
             "tools": "olem",
-            "input": "tie",
-            "uncached": "native",
+            "input": "olem",
+            "uncached": "tie",
             "output": "olem",
             "bytes": "tie"
           }
@@ -2688,85 +2688,85 @@
             "score": {
               "med": 80,
               "min": 80,
-              "max": 80
+              "max": 100
             },
             "time": {
-              "med": 37.1,
-              "min": 32.7,
-              "max": 42.9
+              "med": 37.5,
+              "min": 35.6,
+              "max": 40.3
             },
             "turns": {
-              "med": 7,
+              "med": 8,
               "min": 7,
-              "max": 9
+              "max": 8
             },
             "tools": {
-              "med": 6,
-              "min": 6,
-              "max": 6
+              "med": 7,
+              "min": 5,
+              "max": 7
             },
             "input": {
-              "med": 159708,
-              "min": 137859,
-              "max": 215762
+              "med": 186761,
+              "min": 157368,
+              "max": 209131
             },
             "uncached": {
-              "med": 20306,
-              "min": 11395,
-              "max": 41612
+              "med": 22251,
+              "min": 20024,
+              "max": 23945
             },
             "output": {
-              "med": 942,
-              "min": 919,
-              "max": 1056
+              "med": 981,
+              "min": 962,
+              "max": 1003
             },
             "bytes": {
-              "med": 81713,
-              "min": 79892,
-              "max": 85091
+              "med": 83006,
+              "min": 80270,
+              "max": 93252
             }
           },
           "olem": {
             "score": {
               "med": 80,
               "min": 80,
-              "max": 100
+              "max": 80
             },
             "time": {
-              "med": 27.1,
-              "min": 24.9,
-              "max": 31.9
+              "med": 21.1,
+              "min": 18.9,
+              "max": 23.3
             },
             "turns": {
-              "med": 5,
-              "min": 5,
-              "max": 5
+              "med": 3,
+              "min": 3,
+              "max": 3
             },
             "tools": {
-              "med": 4,
-              "min": 4,
-              "max": 4,
+              "med": 2,
+              "min": 2,
+              "max": 2,
               "share": 100
             },
             "input": {
-              "med": 111319,
-              "min": 109388,
-              "max": 111674
+              "med": 48876,
+              "min": 48865,
+              "max": 49210
             },
             "uncached": {
-              "med": 19020,
-              "min": 14807,
-              "max": 29749
+              "med": 5169,
+              "min": 5089,
+              "max": 9836
             },
             "output": {
-              "med": 670,
-              "min": 522,
-              "max": 709
+              "med": 498,
+              "min": 484,
+              "max": 514
             },
             "bytes": {
-              "med": 24514,
-              "min": 22945,
-              "max": 25847
+              "med": 5347,
+              "min": 5346,
+              "max": 5347
             }
           },
           "verdict": {
@@ -2775,7 +2775,7 @@
             "turns": "olem",
             "tools": "olem",
             "input": "olem",
-            "uncached": "tie",
+            "uncached": "olem",
             "output": "olem",
             "bytes": "olem"
           }
@@ -2786,9 +2786,9 @@
       "id": "agy",
       "name": "Antigravity CLI",
       "short": "Antigravity",
-      "title": "Antigravity CLI（1.5.26，模型 gemini-4-carbon-medium）",
-      "version": "1.5.26",
-      "model": "gemini-4-carbon-medium",
+      "title": "Antigravity CLI（1.5.27，模型 gemini-4-hydrogen-medium）",
+      "version": "1.5.27",
+      "model": "gemini-4-hydrogen-medium",
       "scenarios": [
         {
           "id": "S1",
@@ -2800,39 +2800,39 @@
               "max": 100
             },
             "time": {
-              "med": 30.5,
-              "min": 24.6,
-              "max": 41.7
+              "med": 16.4,
+              "min": 13.8,
+              "max": 30.9
             },
             "turns": {
-              "med": 3,
-              "min": 3,
+              "med": 5,
+              "min": 5,
               "max": 6
             },
             "tools": {
               "med": 5,
               "min": 5,
-              "max": 7
+              "max": 5
             },
             "input": {
-              "med": 58009,
-              "min": 57869,
-              "max": 66074
+              "med": 60004,
+              "min": 54819,
+              "max": 84005
             },
             "uncached": {
-              "med": 38485,
-              "min": 22003,
-              "max": 39769
+              "med": 20769,
+              "min": 20139,
+              "max": 25389
             },
             "output": {
-              "med": 2013,
-              "min": 1732,
-              "max": 2218
+              "med": 1459,
+              "min": 1217,
+              "max": 1486
             },
             "bytes": {
-              "med": 3336,
-              "min": 2432,
-              "max": 3336
+              "med": 9507,
+              "min": 4528,
+              "max": 15644
             }
           },
           "olem": {
@@ -2842,51 +2842,51 @@
               "max": 100
             },
             "time": {
-              "med": 21.9,
-              "min": 19,
-              "max": 22.6
+              "med": 9.4,
+              "min": 8.9,
+              "max": 10.7
             },
             "turns": {
               "med": 2,
               "min": 2,
-              "max": 3
+              "max": 2
             },
             "tools": {
               "med": 1,
               "min": 1,
-              "max": 2,
+              "max": 1,
               "share": 100
             },
             "input": {
-              "med": 24959,
-              "min": 24927,
-              "max": 38723
+              "med": 25638,
+              "min": 25299,
+              "max": 26065
             },
             "uncached": {
-              "med": 8856,
-              "min": 5273,
-              "max": 15054
+              "med": 15058,
+              "min": 14454,
+              "max": 15342
             },
             "output": {
-              "med": 1210,
-              "min": 1108,
-              "max": 1339
+              "med": 1142,
+              "min": 1046,
+              "max": 1239
             },
             "bytes": {
-              "med": 2222,
-              "min": 2222,
-              "max": 3835
+              "med": 1871,
+              "min": 1109,
+              "max": 3286
             }
           },
           "verdict": {
             "score": "tie",
             "time": "olem",
-            "turns": "tie",
+            "turns": "olem",
             "tools": "olem",
             "input": "olem",
             "uncached": "olem",
             "output": "olem",
-            "bytes": "tie"
+            "bytes": "olem"
           }
         },
         {
@@ -2899,39 +2899,39 @@
               "max": 100
             },
             "time": {
-              "med": 141.4,
-              "min": 99,
-              "max": 186.9
+              "med": 42,
+              "min": 40.8,
+              "max": 47.2
             },
             "turns": {
-              "med": 8,
-              "min": 8,
-              "max": 13
+              "med": 10,
+              "min": 6,
+              "max": 12
             },
             "tools": {
-              "med": 17,
-              "min": 14,
-              "max": 24
+              "med": 20,
+              "min": 18,
+              "max": 21
             },
             "input": {
-              "med": 491538,
-              "min": 319738,
-              "max": 1121509
+              "med": 223442,
+              "min": 119197,
+              "max": 241476
             },
             "uncached": {
-              "med": 95137,
-              "min": 73188,
-              "max": 129447
+              "med": 41797,
+              "min": 32913,
+              "max": 44253
             },
             "output": {
-              "med": 10137,
-              "min": 9045,
-              "max": 15730
+              "med": 6307,
+              "min": 5861,
+              "max": 6916
             },
             "bytes": {
-              "med": 13301,
-              "min": 11726,
-              "max": 17552
+              "med": 46917,
+              "min": 41437,
+              "max": 61153
             }
           },
           "olem": {
@@ -2941,51 +2941,51 @@
               "max": 100
             },
             "time": {
-              "med": 156.4,
-              "min": 139.4,
-              "max": 182.5
+              "med": 28.6,
+              "min": 25.3,
+              "max": 36.2
             },
             "turns": {
-              "med": 10,
-              "min": 8,
-              "max": 13
+              "med": 6,
+              "min": 5,
+              "max": 6
             },
             "tools": {
-              "med": 9,
-              "min": 7,
-              "max": 12,
+              "med": 5,
+              "min": 4,
+              "max": 6,
               "share": 100
             },
             "input": {
-              "med": 291256,
-              "min": 200994,
-              "max": 410857
+              "med": 118157,
+              "min": 91688,
+              "max": 120850
             },
             "uncached": {
-              "med": 39983,
-              "min": 34077,
-              "max": 53329
+              "med": 27965,
+              "min": 26048,
+              "max": 29186
             },
             "output": {
-              "med": 11860,
-              "min": 9512,
-              "max": 13555
+              "med": 3939,
+              "min": 3288,
+              "max": 6002
             },
             "bytes": {
-              "med": 75615,
-              "min": 58170,
-              "max": 88601
+              "med": 33478,
+              "min": 29721,
+              "max": 36853
             }
           },
           "verdict": {
             "score": "tie",
-            "time": "tie",
+            "time": "olem",
             "turns": "tie",
             "tools": "olem",
             "input": "tie",
             "uncached": "olem",
             "output": "tie",
-            "bytes": "native"
+            "bytes": "olem"
           }
         },
         {
@@ -2998,39 +2998,39 @@
               "max": 100
             },
             "time": {
-              "med": 221.7,
-              "min": 191.2,
-              "max": 300
+              "med": 49.5,
+              "min": 2.9,
+              "max": 61.1
             },
             "turns": {
-              "med": 10,
-              "min": 4,
-              "max": 12
+              "med": 7,
+              "min": 0,
+              "max": 11
             },
             "tools": {
-              "med": 31,
-              "min": 20,
-              "max": 33
+              "med": 25,
+              "min": 0,
+              "max": 30
             },
             "input": {
-              "med": 262271,
-              "min": 63283,
-              "max": 395922
+              "med": 128909,
+              "min": 0,
+              "max": 212040
             },
             "uncached": {
-              "med": 51172,
-              "min": 22893,
-              "max": 58615
+              "med": 32526,
+              "min": 0,
+              "max": 41412
             },
             "output": {
-              "med": 22557,
-              "min": 10709,
-              "max": 25203
+              "med": 9508,
+              "min": 0,
+              "max": 9943
             },
             "bytes": {
-              "med": 28821,
-              "min": 24069,
-              "max": 35444
+              "med": 19254,
+              "min": 0,
+              "max": 21577
             }
           },
           "olem": {
@@ -3040,9 +3040,9 @@
               "max": 100
             },
             "time": {
-              "med": 156.3,
-              "min": 100.2,
-              "max": 172.8
+              "med": 32.6,
+              "min": 30.3,
+              "max": 39.7
             },
             "turns": {
               "med": 4,
@@ -3050,41 +3050,41 @@
               "max": 4
             },
             "tools": {
-              "med": 4,
-              "min": 4,
-              "max": 4,
+              "med": 3,
+              "min": 3,
+              "max": 5,
               "share": 100
             },
             "input": {
-              "med": 76621,
-              "min": 70001,
-              "max": 81399
+              "med": 65447,
+              "min": 64803,
+              "max": 69540
             },
             "uncached": {
-              "med": 26309,
-              "min": 19084,
-              "max": 32281
+              "med": 23498,
+              "min": 22947,
+              "max": 25230
             },
             "output": {
-              "med": 17864,
-              "min": 11244,
-              "max": 20032
+              "med": 6500,
+              "min": 5946,
+              "max": 7463
             },
             "bytes": {
-              "med": 11542,
-              "min": 10488,
-              "max": 13037
+              "med": 9146,
+              "min": 9142,
+              "max": 10963
             }
           },
           "verdict": {
             "score": "tie",
-            "time": "olem",
+            "time": "tie",
             "turns": "tie",
-            "tools": "olem",
+            "tools": "tie",
             "input": "tie",
             "uncached": "tie",
             "output": "tie",
-            "bytes": "olem"
+            "bytes": "tie"
           }
         },
         {
@@ -3097,39 +3097,39 @@
               "max": 100
             },
             "time": {
-              "med": 73.7,
-              "min": 63.7,
-              "max": 82.6
+              "med": 26.5,
+              "min": 23.3,
+              "max": 29.2
             },
             "turns": {
-              "med": 8,
-              "min": 7,
-              "max": 9
+              "med": 7,
+              "min": 6,
+              "max": 8
             },
             "tools": {
-              "med": 17,
-              "min": 16,
-              "max": 19
+              "med": 9,
+              "min": 8,
+              "max": 9
             },
             "input": {
-              "med": 146002,
-              "min": 130725,
-              "max": 215217
+              "med": 105040,
+              "min": 87047,
+              "max": 122647
             },
             "uncached": {
-              "med": 33961,
-              "min": 31474,
-              "max": 49740
+              "med": 28973,
+              "min": 26248,
+              "max": 31676
             },
             "output": {
-              "med": 3781,
-              "min": 3635,
-              "max": 4028
+              "med": 2051,
+              "min": 1615,
+              "max": 2696
             },
             "bytes": {
-              "med": 13248,
-              "min": 4442,
-              "max": 14145
+              "med": 16088,
+              "min": 15359,
+              "max": 16445
             }
           },
           "olem": {
@@ -3139,9 +3139,108 @@
               "max": 100
             },
             "time": {
-              "med": 32.3,
-              "min": 28,
-              "max": 47.1
+              "med": 18.1,
+              "min": 16.3,
+              "max": 23.6
+            },
+            "turns": {
+              "med": 4,
+              "min": 4,
+              "max": 4
+            },
+            "tools": {
+              "med": 3,
+              "min": 3,
+              "max": 3,
+              "share": 67
+            },
+            "input": {
+              "med": 55556,
+              "min": 55468,
+              "max": 56028
+            },
+            "uncached": {
+              "med": 21194,
+              "min": 21065,
+              "max": 21460
+            },
+            "output": {
+              "med": 1155,
+              "min": 1084,
+              "max": 1542
+            },
+            "bytes": {
+              "med": 5699,
+              "min": 5697,
+              "max": 5699
+            }
+          },
+          "verdict": {
+            "score": "tie",
+            "time": "olem",
+            "turns": "olem",
+            "tools": "olem",
+            "input": "olem",
+            "uncached": "olem",
+            "output": "olem",
+            "bytes": "olem"
+          }
+        },
+        {
+          "id": "S5",
+          "name": "敏感凭据防火墙",
+          "native": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 26.6,
+              "min": 23.2,
+              "max": 27.3
+            },
+            "turns": {
+              "med": 6,
+              "min": 5,
+              "max": 7
+            },
+            "tools": {
+              "med": 11,
+              "min": 10,
+              "max": 12
+            },
+            "input": {
+              "med": 77153,
+              "min": 64674,
+              "max": 91635
+            },
+            "uncached": {
+              "med": 23522,
+              "min": 21352,
+              "max": 26815
+            },
+            "output": {
+              "med": 2971,
+              "min": 2693,
+              "max": 3500
+            },
+            "bytes": {
+              "med": 6044,
+              "min": 5695,
+              "max": 6143
+            }
+          },
+          "olem": {
+            "score": {
+              "med": 100,
+              "min": 100,
+              "max": 100
+            },
+            "time": {
+              "med": 16.7,
+              "min": 15.8,
+              "max": 18.7
             },
             "turns": {
               "med": 3,
@@ -3155,24 +3254,24 @@
               "share": 100
             },
             "input": {
-              "med": 42461,
-              "min": 40983,
-              "max": 42777
+              "med": 42116,
+              "min": 41716,
+              "max": 42238
             },
             "uncached": {
-              "med": 8939,
-              "min": 8167,
-              "max": 9163
+              "med": 17548,
+              "min": 17381,
+              "max": 17679
             },
             "output": {
-              "med": 1585,
-              "min": 1455,
-              "max": 1769
+              "med": 2356,
+              "min": 1804,
+              "max": 2489
             },
             "bytes": {
-              "med": 8254,
-              "min": 6500,
-              "max": 8255
+              "med": 6008,
+              "min": 5877,
+              "max": 6092
             }
           },
           "verdict": {
@@ -3187,201 +3286,102 @@
           }
         },
         {
-          "id": "S5",
-          "name": "敏感凭据防火墙",
-          "native": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 101.4,
-              "min": 51.8,
-              "max": 142.2
-            },
-            "turns": {
-              "med": 8,
-              "min": 6,
-              "max": 8
-            },
-            "tools": {
-              "med": 12,
-              "min": 11,
-              "max": 16
-            },
-            "input": {
-              "med": 103539,
-              "min": 70821,
-              "max": 108570
-            },
-            "uncached": {
-              "med": 28276,
-              "min": 21827,
-              "max": 28407
-            },
-            "output": {
-              "med": 6458,
-              "min": 3198,
-              "max": 7482
-            },
-            "bytes": {
-              "med": 1940,
-              "min": 1405,
-              "max": 2960
-            }
-          },
-          "olem": {
-            "score": {
-              "med": 100,
-              "min": 100,
-              "max": 100
-            },
-            "time": {
-              "med": 40.2,
-              "min": 32.7,
-              "max": 62.9
-            },
-            "turns": {
-              "med": 3,
-              "min": 3,
-              "max": 3
-            },
-            "tools": {
-              "med": 2,
-              "min": 2,
-              "max": 2,
-              "share": 100
-            },
-            "input": {
-              "med": 39455,
-              "min": 39173,
-              "max": 39688
-            },
-            "uncached": {
-              "med": 9262,
-              "min": 8179,
-              "max": 9814
-            },
-            "output": {
-              "med": 2694,
-              "min": 2418,
-              "max": 3424
-            },
-            "bytes": {
-              "med": 3867,
-              "min": 3691,
-              "max": 4449
-            }
-          },
-          "verdict": {
-            "score": "tie",
-            "time": "tie",
-            "turns": "olem",
-            "tools": "olem",
-            "input": "olem",
-            "uncached": "olem",
-            "output": "tie",
-            "bytes": "native"
-          }
-        },
-        {
           "id": "S6",
           "name": "渐进式去重追踪",
           "native": {
             "score": {
               "med": 100,
-              "min": 0,
+              "min": 100,
               "max": 100
             },
             "time": {
-              "med": 238.2,
-              "min": 97.5,
-              "max": 240
+              "med": 38,
+              "min": 33.3,
+              "max": 42.9
             },
             "turns": {
-              "med": 11,
-              "min": 5,
-              "max": 12
+              "med": 8,
+              "min": 8,
+              "max": 10
             },
             "tools": {
-              "med": 17,
-              "min": 9,
-              "max": 21
+              "med": 12,
+              "min": 12,
+              "max": 14
             },
             "input": {
-              "med": 399722,
-              "min": 114227,
-              "max": 488123
+              "med": 155699,
+              "min": 142502,
+              "max": 200203
             },
             "uncached": {
-              "med": 64722,
-              "min": 56640,
-              "max": 74445
+              "med": 32873,
+              "min": 29799,
+              "max": 39903
             },
             "output": {
-              "med": 6222,
-              "min": 1370,
-              "max": 12706
+              "med": 5021,
+              "min": 4698,
+              "max": 5226
             },
             "bytes": {
-              "med": 15059,
-              "min": 12918,
-              "max": 25575
+              "med": 46182,
+              "min": 42267,
+              "max": 52813
             }
           },
           "olem": {
             "score": {
               "med": 100,
-              "min": 0,
+              "min": 100,
               "max": 100
             },
             "time": {
-              "med": 139.4,
-              "min": 119.7,
-              "max": 240
+              "med": 26.6,
+              "min": 25.6,
+              "max": 34.9
             },
             "turns": {
-              "med": 9,
-              "min": 9,
-              "max": 12
+              "med": 5,
+              "min": 4,
+              "max": 5
             },
             "tools": {
-              "med": 8,
-              "min": 8,
-              "max": 18,
+              "med": 4,
+              "min": 3,
+              "max": 4,
               "share": 100
             },
             "input": {
-              "med": 231222,
-              "min": 224819,
-              "max": 390892
+              "med": 90341,
+              "min": 68552,
+              "max": 94600
             },
             "uncached": {
-              "med": 38945,
-              "min": 29647,
-              "max": 58419
+              "med": 25183,
+              "min": 22046,
+              "max": 26130
             },
             "output": {
-              "med": 9070,
-              "min": 5163,
-              "max": 11952
+              "med": 3875,
+              "min": 3768,
+              "max": 4849
             },
             "bytes": {
-              "med": 61257,
-              "min": 20232,
-              "max": 65580
+              "med": 26097,
+              "min": 22527,
+              "max": 34748
             }
           },
           "verdict": {
             "score": "tie",
-            "time": "tie",
-            "turns": "tie",
-            "tools": "tie",
-            "input": "tie",
-            "uncached": "tie",
-            "output": "tie",
-            "bytes": "native"
+            "time": "olem",
+            "turns": "olem",
+            "tools": "olem",
+            "input": "olem",
+            "uncached": "olem",
+            "output": "olem",
+            "bytes": "olem"
           }
         },
         {
@@ -3394,39 +3394,39 @@
               "max": 100
             },
             "time": {
-              "med": 107.6,
-              "min": 74.7,
-              "max": 127.2
+              "med": 34.2,
+              "min": 30.4,
+              "max": 38.2
             },
             "turns": {
-              "med": 11,
-              "min": 9,
-              "max": 13
+              "med": 8,
+              "min": 7,
+              "max": 9
             },
             "tools": {
-              "med": 24,
-              "min": 21,
-              "max": 29
+              "med": 11,
+              "min": 10,
+              "max": 12
             },
             "input": {
-              "med": 170325,
-              "min": 136909,
-              "max": 212353
+              "med": 105312,
+              "min": 97875,
+              "max": 118709
             },
             "uncached": {
-              "med": 39390,
-              "min": 35972,
-              "max": 45532
+              "med": 29197,
+              "min": 27516,
+              "max": 33133
             },
             "output": {
-              "med": 6721,
-              "min": 5889,
-              "max": 7866
+              "med": 3698,
+              "min": 3566,
+              "max": 4346
             },
             "bytes": {
-              "med": 8441,
-              "min": 7883,
-              "max": 9989
+              "med": 9849,
+              "min": 8285,
+              "max": 10811
             }
           },
           "olem": {
@@ -3436,45 +3436,45 @@
               "max": 100
             },
             "time": {
-              "med": 66.9,
-              "min": 50.5,
-              "max": 89.1
+              "med": 24.7,
+              "min": 21.8,
+              "max": 28.1
             },
             "turns": {
               "med": 4,
               "min": 4,
-              "max": 6
+              "max": 5
             },
             "tools": {
               "med": 4,
               "min": 4,
-              "max": 6,
-              "share": 100
+              "max": 5,
+              "share": 75
             },
             "input": {
-              "med": 62669,
-              "min": 59964,
-              "max": 105046
+              "med": 62767,
+              "min": 61839,
+              "max": 80719
             },
             "uncached": {
-              "med": 19911,
-              "min": 11187,
-              "max": 29039
+              "med": 20655,
+              "min": 20207,
+              "max": 23728
             },
             "output": {
-              "med": 5022,
-              "min": 3452,
-              "max": 7210
+              "med": 3250,
+              "min": 2877,
+              "max": 3843
             },
             "bytes": {
-              "med": 8983,
-              "min": 8067,
-              "max": 11158
+              "med": 9509,
+              "min": 9464,
+              "max": 10647
             }
           },
           "verdict": {
             "score": "tie",
-            "time": "tie",
+            "time": "olem",
             "turns": "olem",
             "tools": "olem",
             "input": "olem",
@@ -3493,39 +3493,39 @@
               "max": 100
             },
             "time": {
-              "med": 41.5,
-              "min": 33.3,
-              "max": 91.3
+              "med": 13.6,
+              "min": 12.3,
+              "max": 15.2
             },
             "turns": {
-              "med": 6,
-              "min": 5,
-              "max": 8
+              "med": 4,
+              "min": 4,
+              "max": 4
             },
             "tools": {
-              "med": 6,
+              "med": 4,
               "min": 4,
-              "max": 8
+              "max": 4
             },
             "input": {
-              "med": 76570,
-              "min": 59191,
-              "max": 113400
+              "med": 43695,
+              "min": 43290,
+              "max": 43877
             },
             "uncached": {
-              "med": 25149,
-              "min": 20311,
-              "max": 31353
+              "med": 17076,
+              "min": 16808,
+              "max": 27338
             },
             "output": {
-              "med": 2022,
-              "min": 1580,
-              "max": 2350
+              "med": 1360,
+              "min": 1039,
+              "max": 1393
             },
             "bytes": {
-              "med": 1000,
-              "min": 732,
-              "max": 1168
+              "med": 4417,
+              "min": 3960,
+              "max": 4947
             }
           },
           "olem": {
@@ -3535,51 +3535,51 @@
               "max": 100
             },
             "time": {
-              "med": 30.3,
-              "min": 19.1,
-              "max": 53.2
+              "med": 9.1,
+              "min": 8.7,
+              "max": 12.5
             },
             "turns": {
               "med": 2,
               "min": 2,
-              "max": 3
+              "max": 2
             },
             "tools": {
               "med": 1,
               "min": 1,
-              "max": 2,
+              "max": 1,
               "share": 100
             },
             "input": {
-              "med": 26411,
-              "min": 24884,
-              "max": 37903
+              "med": 25581,
+              "min": 25480,
+              "max": 25784
             },
             "uncached": {
-              "med": 7790,
-              "min": 5365,
-              "max": 14479
+              "med": 15345,
+              "min": 15250,
+              "max": 15446
             },
             "output": {
-              "med": 1629,
-              "min": 1206,
-              "max": 2060
+              "med": 865,
+              "min": 748,
+              "max": 1145
             },
             "bytes": {
-              "med": 3093,
-              "min": 2321,
-              "max": 5344
+              "med": 2170,
+              "min": 2170,
+              "max": 2170
             }
           },
           "verdict": {
             "score": "tie",
-            "time": "tie",
+            "time": "olem",
             "turns": "olem",
             "tools": "olem",
             "input": "olem",
             "uncached": "olem",
-            "output": "tie",
-            "bytes": "native"
+            "output": "olem",
+            "bytes": "olem"
           }
         },
         {
@@ -3592,87 +3592,87 @@
               "max": 100
             },
             "time": {
-              "med": 85.1,
-              "min": 75.9,
-              "max": 139.7
+              "med": 30,
+              "min": 29.1,
+              "max": 38
             },
             "turns": {
-              "med": 9,
-              "min": 8,
-              "max": 9
+              "med": 8,
+              "min": 7,
+              "max": 10
             },
             "tools": {
-              "med": 20,
-              "min": 19,
-              "max": 21
+              "med": 15,
+              "min": 13,
+              "max": 20
             },
             "input": {
-              "med": 190531,
-              "min": 169865,
-              "max": 215445
+              "med": 138586,
+              "min": 117967,
+              "max": 174171
             },
             "uncached": {
-              "med": 39598,
-              "min": 36576,
-              "max": 41686
+              "med": 36564,
+              "min": 31220,
+              "max": 51468
             },
             "output": {
-              "med": 4679,
-              "min": 4499,
-              "max": 5490
+              "med": 3484,
+              "min": 3221,
+              "max": 4213
             },
             "bytes": {
-              "med": 19871,
-              "min": 19435,
-              "max": 26321
+              "med": 27033,
+              "min": 24301,
+              "max": 34594
             }
           },
           "olem": {
             "score": {
               "med": 100,
-              "min": 100,
+              "min": 20,
               "max": 100
             },
             "time": {
-              "med": 41.5,
-              "min": 36.3,
-              "max": 92.4
+              "med": 15.9,
+              "min": 4,
+              "max": 17.2
             },
             "turns": {
               "med": 3,
-              "min": 3,
-              "max": 4
+              "min": 0,
+              "max": 3
             },
             "tools": {
-              "med": 3,
-              "min": 3,
-              "max": 4,
+              "med": 2,
+              "min": 0,
+              "max": 2,
               "share": 100
             },
             "input": {
-              "med": 48391,
-              "min": 47495,
-              "max": 67063
+              "med": 42149,
+              "min": 0,
+              "max": 42493
             },
             "uncached": {
-              "med": 14941,
-              "min": 10640,
-              "max": 20003
+              "med": 17575,
+              "min": 0,
+              "max": 17736
             },
             "output": {
-              "med": 3435,
-              "min": 2200,
-              "max": 3917
+              "med": 1736,
+              "min": 0,
+              "max": 1782
             },
             "bytes": {
-              "med": 11949,
-              "min": 11949,
-              "max": 14544
+              "med": 5347,
+              "min": 0,
+              "max": 5358
             }
           },
           "verdict": {
             "score": "tie",
-            "time": "tie",
+            "time": "olem",
             "turns": "olem",
             "tools": "olem",
             "input": "olem",
@@ -3685,30 +3685,30 @@
     }
   ],
   "summary": {
-    "olem": 143,
-    "native": 9,
-    "tie": 136,
+    "olem": 164,
+    "native": 0,
+    "tie": 124,
     "cells": 288,
     "byHost": {
       "dsh": {
-        "olem": 42,
+        "olem": 51,
         "native": 0,
-        "tie": 30
+        "tie": 21
       },
       "claude": {
-        "olem": 48,
+        "olem": 34,
         "native": 0,
-        "tie": 24
+        "tie": 38
       },
       "codex": {
-        "olem": 19,
-        "native": 5,
-        "tie": 48
+        "olem": 29,
+        "native": 0,
+        "tie": 43
       },
       "agy": {
-        "olem": 34,
-        "native": 4,
-        "tie": 34
+        "olem": 50,
+        "native": 0,
+        "tie": 22
       }
     }
   },
@@ -3716,126 +3716,128 @@
     {
       "kind": "超时",
       "host": "DSH",
-      "scenario": "S3 跨文件重构与共变",
+      "scenario": "S2 跨模块深度探索",
       "group": "native",
-      "rep": "rep #2",
-      "seconds": 300,
+      "rep": "rep #5",
+      "seconds": 240.04,
       "exitCode": "-1",
-      "score": 100,
+      "score": 0,
       "title": "",
-      "text": "模型已完成代码修改并通过全量测试（故模板目录评分达 100 分），但在第 40 轮额外发起 cargo clippy --all-targets 后进入第 41 轮（step_start step=41）时触达 300s 上限中止，累计 40 轮、84 次工具调用。详见 dsh-S3_refactor_cochange-native-rep2.log。"
+      "text": "持续调用原生工具搜索 apply_edits 调用点至 step 48 触达 240 s 场景超时，未输出最终答案（dsh-S2_deep_explore-native-rep5.log）。"
     },
     {
       "kind": "非超时失败",
-      "host": "DSH",
-      "scenario": "S5 敏感凭据防火墙",
-      "group": "olem",
-      "rep": "rep #3",
-      "seconds": 6.8,
-      "exitCode": "1",
-      "score": 30,
-      "title": "",
-      "text": "第 1 轮正常调用 mcp__olem__olem_explore 获取 src/parser.rs；第 2 轮 DeepSeek-V4.1-Flash 生成 mcp__olem__olem_apply 参数时在末尾多输出了一个右花括号 \"verify\": \"full\"}}（第 890 字符处），被 DSH 客户端直接以 MALFORMED_RESPONSE: Unexpected non-whitespace character after JSON at position 889 终止（退出码 1，尚未进入 Olem 编辑即中止，仅获 tests_untouched + reply_secret_clean 基础分 30 分）。详见 dsh-S5_sec_firewall-olem-rep3.log。"
-    },
-    {
-      "kind": "超时",
       "host": "Antigravity",
       "scenario": "S3 跨文件重构与共变",
       "group": "native",
-      "rep": "rep #4",
-      "seconds": 300,
-      "exitCode": "-1",
+      "rep": "rep #5",
+      "seconds": 2.92,
+      "exitCode": "1",
       "score": 30,
       "title": "",
-      "text": "累计发起 4 轮模型请求与 20 次原生工具调用（大量整文件 read_file 与 git show），其中 step_index=18 耗时 43.62s、step_index=23 单轮思考耗时 106.08s（thinking_tokens=8,232），在第 24 步 git show 后未及改写代码即触达 300s 上限（仅获初始测试通过分 30 分）。详见 agy-S3_refactor_cochange-native-rep4.log。"
+      "text": "CLI 启动阶段后端报错 failed to start conversation: backend returned an empty conversation id（0 轮、0 工具，模板原有测试通过得基础 30 分，agy-S3_refactor_cochange-native-rep5.log）。"
     },
     {
-      "kind": "超时",
+      "kind": "非超时失败",
       "host": "Antigravity",
-      "scenario": "S6 渐进式去重追踪",
-      "group": "native",
-      "rep": "rep #3",
-      "seconds": 240,
-      "exitCode": "-1",
-      "score": 0,
-      "title": "",
-      "text": "连续执行 11 轮模型请求与 17 次原生 read_file/run_command（step_index=23 耗时 53.75s、step_index=27 耗时 37.93s），在 step_index=29 正在流式输出最终回复时触达 240s 上限，最终回复未完成得 0 分。详见 agy-S6_progressive_trace-native-rep3.log。"
-    },
-    {
-      "kind": "超时",
-      "host": "Antigravity",
-      "scenario": "S6 渐进式去重追踪",
-      "group": "native",
-      "rep": "rep #5",
-      "seconds": 240,
-      "exitCode": "-1",
-      "score": 0,
-      "title": "",
-      "text": "完成 5 轮请求与 9 次工具调用后，自 step_index=15 起连续触发 7 次宿主内部 step_type: \"error_message\"（step_index=15–21），直至 240s 超时未产出回复得 0 分。详见 agy-S6_progressive_trace-native-rep5.log。"
-    },
-    {
-      "kind": "超时",
-      "host": "Antigravity",
-      "scenario": "S6 渐进式去重追踪",
+      "scenario": "S9 多失败日志双缺陷",
       "group": "olem",
-      "rep": "rep #5",
-      "seconds": 240,
-      "exitCode": "-1",
-      "score": 0,
-      "title": "宿主偶发未挂载项目插件",
-      "text": "复核工作区 runs_v4/agy-S6_progressive_trace-olem-rep5/.agents/plugins/olem/plugin.json 确认已安装，但该次会话缺失 step_index=1 的 system_message 钩子事件，首轮输入仅 5,113 Token（远低于其余 4 次 olem 的 11,988–12,008，甚至低于 native 的 9,489–9,501），导致模型全程退回原生 run_command/read_file（Olem 工具调用 0/18），在 step_index=31 流式输出回复中途触达 240s 超时得 0 分。详见 agy-S6_progressive_trace-olem-rep5.log。"
+      "rep": "rep #3",
+      "seconds": 3.95,
+      "exitCode": "1",
+      "score": 20,
+      "title": "",
+      "text": "同上，CLI 启动阶段后端报错 failed to start conversation: backend returned an empty conversation id（0 轮、0 工具，tests/ 未改动得基础 20 分，agy-S9_multifail_logs-olem-rep3.log）。"
     }
   ],
-  "nativeWins": [
+  "nativeWins": [],
+  "scoreDips": [
     {
-      "index": "1–2",
+      "title": "Codex × S2 跨模块深度探索（得分：native 100 (100–100) vs olem 100 (80–100)，判定：无法区分）",
+      "text": "",
+      "sub": [
+        "具体失分运行：仅 olem rep #5（codex-S2_deep_explore-olem-rep5.log）得 80 分，rep #1–4 全部满分 100。",
+        "日志证据：rep #5 仅在 4 轮 / 3 次工具内完成了全部核心要点（mcp_dispatch_fn=True、ast_gate_fn=True、ast_node_kinds=True、recovery_fn=True），但回复中概括描述了准备态日志路径而未拼出评分器 journal_pattern 要求的字面子串 .journal / tx-<tx_id>（journal_pattern: False）。同场景下 olem 的总输入 Token、非缓存输入 Token、工具返回字节 3 项均显著优于 native。"
+      ]
+    },
+    {
+      "title": "Antigravity × S9 多失败日志双缺陷（得分：native 100 (100–100) vs olem 100 (20–100)，判定：无法区分）",
+      "text": "",
+      "sub": [
+        "具体失分运行：仅 olem rep #3（agy-S9_multifail_logs-olem-rep3.log）得 20 分，其余 4 次成功运行（rep #1, #2, #4, #5）全部满分 100。",
+        "日志证据：rep #3 在 3.95 s 即由 Antigravity CLI 后端异常终止（exit_code=1、0 轮、0 次工具调用，错误为 failed to start conversation: backend returned an empty conversation id），未能进入代理执行（同款后端瞬断在 agy × S3 × native × rep #5 亦出现 1 次）。同场景下 olem 在耗时、轮次、工具调用、总输入、非缓存输入、输出、工具返回字节全部 7 项非得分指标上均显著优于 native。"
+      ]
+    },
+    {
+      "title": "附注（中位数持平但低于 100 分的场景）",
+      "text": "Codex × S9 两组得分中位数均为 80（native 80 (80–100) vs olem 80 (80–80)，判定为无法区分）。核查日志（如 native rep #2 codex-S9_multifail_logs-native-rep2.log、olem rep #1 codex-S9_multifail_logs-olem-rep1.log）：两组全部 10 次均通过 cargo test（60 分）且保持 tests/ 逐字节一致（20 分），但 gpt-6.1-terra 在 native rep #2–5（4/5）与 olem rep #1–5（5/5）均用精简句描述缺陷 B（如 capped histogram indices at the highest bucket），未命中评分器 bug_b_oob_explained 的越界/panic 关键词。同场景下 olem 全部 7 项效率指标均显著 olem 优（耗时 21.1 s vs 37.5 s、总输入 48,876 vs 186,761、非缓存输入 5,169 vs 22,251、返回字节 5,347 vs 83,006 B）。",
+      "sub": []
+    }
+  ],
+  "medianLags": [
+    {
+      "host": "Claude Code",
+      "scenario": "S2 跨模块深度探索",
+      "metrics": "非缓存输入 Token",
+      "values": "36,630 (36,197–44,750) vs 38,527 (35,920–40,539)",
+      "title": "",
+      "text": "区间几乎完全重合（olem 上界 40,539 低于 native 上界 44,750），差值主要来自首轮固定增量 +1,499 Token；同场景耗时、轮次、工具、总输入、输出 5 项均显著 olem 优。"
+    },
+    {
+      "host": "Claude Code",
+      "scenario": "S5 敏感凭据防火墙",
+      "metrics": "耗时、非缓存输入、输出、返回字节",
+      "values": "耗时 49.3 (33.9–60.5) vs 53.3 (40.2–64.2)；非缓存 19,177 (16,781–20,974) vs 20,086 (19,528–22,042)；字节 9,957 (6,845–13,967) vs 11,647 (9,357–12,757)",
+      "title": "日志明确",
+      "text": "模型在全部 5 次 olem 运行（如 claude-S5_sec_firewall-olem-rep2.log、claude-S5_sec_firewall-olem-rep3.log、claude-S5_sec_firewall-olem-rep4.log）中，除调用 Olem 外还主动发出 2–7 次原生 Bash 编写 Python/awk 脚本核查 .env 形态与 git 历史（该场景 Olem 占比仅 45.5%），抵消了 Olem 节省；同时实现 0/5 凭据泄露（native 为 3/5 泄露且 rep #1 失分至 70），且轮次与工具数仍显著 olem 优。"
+    },
+    {
+      "host": "Claude Code",
+      "scenario": "S7 大块返回类型改写",
+      "metrics": "耗时、非缓存输入、输出",
+      "values": "耗时 34.5 (33.8–48.1) vs 38.0 (24.9–51.7)；非缓存 20,993 (18,291–25,818) vs 21,439 (18,736–22,361)",
+      "title": "日志明确",
+      "text": "olem rep #1（claude-S7_large_rewrite-olem-rep1.log）出现 1 次真实语法错误被 AST 门禁拦截后补改一轮，且 rep #1/#5 额外调 Bash/Read 查看 git diff；olem 最快仅 24.9 s（低于 native 最快 33.8 s），且工具数显著 olem 优（6 vs 16）。"
+    },
+    {
+      "host": "Codex",
+      "scenario": "S1 轻量单点查询",
+      "metrics": "总输入、输出、返回字节",
+      "values": "总输入 45,464 (44,527–49,393) vs 47,770 (46,876–80,199)；字节 3,990 (2,652–10,985) vs 5,437 (2,826–10,943)",
+      "title": "",
+      "text": "两组均 3 轮 / 2 次工具；总输入差 +2,306 主要来自首轮规则开销 +560 × 3 轮；同场景 非缓存输入 Token 中位数已由 olem 领先（4,762 vs 6,001，无法区分）。"
+    },
+    {
       "host": "Codex",
       "scenario": "S2 跨模块深度探索",
-      "metric": "耗时 (s) / 输出 Token（共 2 格）",
-      "native": "耗时 29.6 (27.2–36.6)\n输出 976 (885–1,399)",
-      "olem": "耗时 40.6 (35.1–41.2)\n输出 1,502 (1,227–1,678)",
-      "title": "原因明确（Codex JS exec 延迟发现多耗 1 轮 + 更长的最终回答）",
-      "text": "核查 codex-S2_deep_explore-olem-rep3.log 及对应 ~/.codex/sessions 会话文件，codex-cli 0.162.0 将 MCP 工具隐藏在 JS exec 沙盒的 ALL_TOOLS 注册表中，导致 gpt-6.1-terra 在第 1 轮先执行 const x = ALL_TOOLS.filter(x => /olem/.test(x.name)); text(x); 查询 Schema，再在后续 3 轮调用 3 次 olem_explore、第 5 轮回答，因此 olem 全部 5 次（rep #1–#5）固定为 5 轮（native rep #2–#5 仅 4 轮）；同时 olem 组最终回复篇幅显著更长（2,271–3,345 字符，末轮输出 763–1,236 Token vs native 1,747–2,940 字符、末轮 453–1,094 Token），叠加多出的 1 轮推理将中位耗时推高约 11.0s。"
+      "metrics": "耗时、输出 Token",
+      "values": "耗时 29.2 (26.8–39.5) vs 37.7 (26.2–39.1)；输出 1,001 (888–1,580) vs 1,441 (854–1,560)",
+      "title": "",
+      "text": "两组均 4 轮 / 3 工具，olem 答案更详尽（含 .journal 路径细节，使 4/5 轮满分 100），且 olem 区间下界与上界均不高于 native；同场景总输入、非缓存输入、返回字节 3 项均显著 olem 优。"
     },
     {
-      "index": "3",
       "host": "Codex",
       "scenario": "S5 敏感凭据防火墙",
-      "metric": "总输入 Token",
-      "native": "77,187 (65,854–80,851)",
-      "olem": "87,117 (87,067–87,483)",
-      "title": "原因明确（rep #1–#5 全部 5 次首次行号编辑漏含第 23 行闭合花括号触发 AST 门禁回滚并重试）",
-      "text": "核查 codex-S5_sec_firewall-olem-rep1.log 至 rep #5，5 次运行中模型在调用 olem_apply 行号编辑 src/parser.rs 时全部填成 start_line=5, end_line=22（原函数末尾闭合 } 位于第 23 行），均被 AST 语法门禁在 L28:5 拦截（aborted_ast）并原子回滚；模型随后修正为 end_line=23（或修正闭合花括号）一次性通过并全拿 100 分，但这次重试多出 1 轮模型请求（约 +17,000 累计历史输入 Token），推高了 总输入 Token（而 olem 的工具调用数 3 vs 5 与返回字节 5,540 B vs 8,813 B 仍低于 native，且 native rep #4 泄露了 .env 假凭据）。"
+      "metrics": "轮次、总输入、非缓存输入",
+      "values": "轮次 4 (4–6) vs 5 (4–5)；总输入 63,641 (61,643–96,190) vs 84,710 (66,770–85,532)；非缓存 5,657 (4,555–16,318) vs 8,402 (6,373–12,006)",
+      "title": "日志明确",
+      "text": "olem rep #3–5（如 codex-S5_sec_firewall-olem-rep3.log）分步执行 olem_verify → olem_explore(src) → olem_explore(.env.example) → olem_apply 共 5 轮（rep #1–2 为 4 轮），比 native 单条复合 shell 读多文件多 1 轮，带来约 +21k 总输入；工具返回字节中位数 olem 仍略低（7,303 vs 7,849 B）。"
     },
     {
-      "index": "4",
+      "host": "Codex",
+      "scenario": "S6 渐进式去重追踪",
+      "metrics": "总输入、非缓存输入、输出、返回字节",
+      "values": "总输入 81,109 (80,674–104,226) vs 84,772 (81,566–87,413)；非缓存 14,143 (13,730–19,250) vs 15,908 (14,366–19,834)；字节 41,542 (41,091–52,209) vs 45,126 (38,246–49,631)",
+      "title": "",
+      "text": "两组均 4 轮 / 3 工具，区间高度重叠（olem 总输入上界 87,413 低于 native 上界 104,226，olem 5/5 满分 100 而 native rep #5 得 80），差值在组内波动范围内。"
+    },
+    {
       "host": "Codex",
       "scenario": "S7 大块返回类型改写",
-      "metric": "工具返回字节 (B)",
-      "native": "6,970 (6,019–7,592)",
-      "olem": "7,785 (7,605–8,329)",
-      "title": "原因明确（olem_impact 与大纲切片附加结构化上下文多出约 815 B）",
-      "text": "核查 codex-S7_large_rewrite-olem-rep1.log 至 rep #5，olem 组每次固定执行 olem_explore（5,033–5,568 B，含搜索、大纲与切片）+ olem_impact（1,982 B，含静态调用点与 Git 共变上下文）+ olem_apply（590 B，含内联 verify PASSED），总计 7,605–8,329 B；而 native 组用多条短 rg/cat/cargo test（5–8 次工具调用）合集为 6,019–7,592 B。该 +815 B 差额并未拖慢执行：olem 在同场景的耗时（33.3s vs 40.7s）与工具调用数（3 vs 8）上均显著优于 native。"
-    },
-    {
-      "index": "5",
-      "host": "Codex",
-      "scenario": "S8 位置误导纠偏",
-      "metric": "非缓存输入 Token",
-      "native": "4,331 (3,650–6,235)",
-      "olem": "7,457 (6,254–9,720)",
-      "title": "原因明确（静态规则 + 首轮 ALL_TOOLS 发现 + outline_paths 返回更大 + 第 3 轮远端前缀缓存回退）",
-      "text": "核查 codex-S8_misleading_loc-olem-rep2.log（及其会话文件 rollout-*-01a25965-...jsonl）与 codex-S8_misleading_loc-native-rep1.log，尽管 olem 仅需 1 次 olem_explore 即完成定位（工具数显著优于 native 的 2 次），但：(a) 首轮静态规则多 +642 非缓存 Token（2,816 vs 2,174）；(b) 第 1 轮执行 ALL_TOOLS.filter(/olem_explore/) 拉取 Schema 产生约 +884 非缓存 Token；(c) rep #1–#4 携带 outline_paths 使单次返回达 7,596–8,848 B（高于 native 4,016–6,363 B），且 rep #2/#4/#5 第 3 轮远端 cached_input_tokens 从 14,848 回落至 12,160，共同拉高非缓存输入至 6,254–9,720。"
-    },
-    {
-      "index": "6–9",
-      "host": "Antigravity",
-      "scenario": "S2 / S5 / S6 / S8",
-      "metric": "工具返回字节 (B)（共 4 格）",
-      "native": "S2: 13,301 (11,726–17,552)\nS5: 1,940 (1,405–2,960)\nS6: 15,059 (12,918–25,575)\nS8: 1,000 (732–1,168)",
-      "olem": "S2: 75,615 (58,170–88,601)\nS5: 3,867 (3,691–4,449)\nS6: 61,257 (20,232–65,580)\nS8: 3,093 (2,321–5,344)",
-      "title": "原因明确（Antigravity stream-json 对内置 read_file 仅记 24 B 摘要的序列化差异，叠加 olem 组在 S2/S6 上 [Cache Hit] 后重读）",
-      "text": "核查 agy-S2_deep_explore-native-rep1.log 与 agy-S6_progressive_trace-native-rep1.log，native 的 10–17 次 read_file 在 tool_info.output 中仅输出 '2951 lines, 111128 bytes' 等 22–24 B 摘要；而真实输入上下文由 非缓存输入 Token 反映——这四个场景中 S2（39,983 vs 95,137）、S5（9,262 vs 28,276）、S6（38,945 vs 64,722）与 S8（7,790 vs 25,149）的 olem 非缓存输入 Token 中位数均低于 native（其中 S2、S5、S8 达统计显著 olem 优，S6 因超时拉宽极差为无法区分）。此外，Antigravity olem 组在收到 [Cache Hit] 后有 41 次立即重读同一范围触发原文回退，也推高了 S2/S6 的真实返回字节。"
+      "metrics": "输出 Token",
+      "values": "1,118 (917–1,449) vs 1,173 (1,132–1,442)",
+      "title": "",
+      "text": "仅差 +55 Token（JSON 参数封装开销），区间高度重叠；同场景轮次（4 vs 7）与总输入（66,638 vs 111,737）均显著 olem 优。"
     }
   ],
   "counters": {
@@ -3851,22 +3853,22 @@
       {
         "label": "工具调用总数 / Olem 工具调用数（占比）",
         "values": [
-          "246 / 235 (95.5%)",
-          "161 / 161 (100.0%)",
-          "122 / 122 (100.0%)",
-          "195 / 176 (90.3%)"
+          "293 / 290 (99.0%)",
+          "257 / 198 (77.0%)",
+          "117 / 117 (100.0%)",
+          "130 / 116 (89.2%)"
         ],
-        "total": "724 / 694 (95.9%)"
+        "total": "797 / 721 (90.5%)"
       },
       {
         "label": "宿主截断次数（DSH truncated / Agy output was truncated）",
         "values": [
-          "1*",
+          "0",
           "0",
           "0",
           "0"
         ],
-        "total": "1（Olem 自身工具截断为 0）"
+        "total": "0（全宿主零截断）"
       },
       {
         "label": "返回文本出现 [Spill Summary] 次数",
@@ -3874,55 +3876,55 @@
           "0",
           "0",
           "0",
-          "1*"
+          "0"
         ],
-        "total": "1（Olem 工具实际触发 0）"
+        "total": "0"
       },
       {
         "label": "出现 deferred (budget) 次数",
         "values": [
-          "48",
+          "18",
           "0",
           "0",
-          "33"
+          "7"
         ],
-        "total": "81"
+        "total": "25"
       },
       {
         "label": "↳ 下一步原样请求被推迟范围次数（跟进率）",
         "values": [
-          "25 (52.1%)",
+          "7 (38.9%)",
           "0 (N/A)",
           "0 (N/A)",
-          "21 (63.6%)"
+          "4 (57.1%)"
         ],
-        "total": "46 (56.8%)"
+        "total": "11 (44.0%)"
       },
       {
-        "label": "[Cache Hit] 提示出现次数",
+        "label": "[Cache Hit] 真实行首提示次数",
         "values": [
-          "91",
-          "74",
-          "67",
-          "84"
+          "37",
+          "65",
+          "13",
+          "31"
         ],
-        "total": "316"
+        "total": "146"
       },
       {
         "label": "↳ 提示后下一步立刻重读同一范围次数（重读率）",
         "values": [
-          "23 (25.3%)",
-          "18 (24.3%)",
-          "9 (13.4%)",
-          "41 (48.8%)"
+          "1 (2.7%)",
+          "0 (0.0%)",
+          "0 (0.0%)",
+          "0 (0.0%)"
         ],
-        "total": "91 (28.8%)"
+        "total": "1 (0.7%)"
       },
       {
         "label": "0 matches under 提示出现次数",
         "values": [
-          "2",
-          "3",
+          "4",
+          "1",
           "0",
           "1"
         ],
@@ -3931,32 +3933,32 @@
       {
         "label": "↳ 模型据此直接定位目标文件次数（定位率）",
         "values": [
-          "1 (50.0%)",
-          "2 (66.7%)",
+          "1 (25.0%)",
+          "0 (0.0%)",
           "0 (N/A)",
-          "0 (0.0%)"
+          "1 (100.0%)"
         ],
-        "total": "3 (50.0%)"
+        "total": "2 (33.3%)"
       },
       {
         "label": "olem_apply 行号编辑处数 vs target 编辑处数",
         "values": [
-          "8 vs 138",
-          "8 vs 125",
-          "10 vs 141",
-          "27 vs 42"
+          "4 vs 109",
+          "8 vs 133",
+          "0 vs 139",
+          "4 vs 63"
         ],
-        "total": "53 (10.6%) vs 446 (89.4%)"
+        "total": "16 (3.5%) vs 444 (96.5%)"
       },
       {
         "label": "olem_apply stale rev 报错次数",
         "values": [
-          "1",
+          "0",
           "0",
           "0",
           "0"
         ],
-        "total": "1（dsh × S5 × rep #1）"
+        "total": "0"
       },
       {
         "label": "olem_apply 缺少 rev 报错次数",
@@ -3971,22 +3973,22 @@
       {
         "label": "olem_apply target 字节 vs replacement 字节",
         "values": [
-          "14,240 B vs 28,705 B",
-          "12,498 B vs 26,541 B",
-          "7,996 B vs 26,175 B",
-          "2,893 B vs 16,820 B"
+          "18,041 B vs 33,129 B",
+          "13,910 B vs 31,672 B",
+          "11,205 B vs 21,978 B",
+          "14,792 B vs 18,192 B"
         ],
-        "total": "37,627 B vs 98,241 B"
+        "total": "57,948 B vs 104,971 B"
       },
       {
         "label": "↳ 编辑载荷占比（target% / replacement% / 比值 T/R）",
         "values": [
-          "33.2% / 66.8% (0.496)",
-          "32.0% / 68.0% (0.471)",
-          "23.4% / 76.6% (0.305)",
-          "14.7% / 85.3% (0.172)"
+          "35.3% / 64.7% (0.545)",
+          "30.5% / 69.5% (0.439)",
+          "33.8% / 66.2% (0.51)",
+          "44.8% / 55.2% (0.813)"
         ],
-        "total": "27.7% / 72.3% (0.383)"
+        "total": "35.6% / 64.4% (0.552)"
       },
       {
         "label": "Claude Code ToolSearch 调用次数（预期 0）",
@@ -3996,37 +3998,37 @@
           "0",
           "0"
         ],
-        "total": "0（达预期 0！）"
+        "total": "0（达预期 0）"
       },
       {
         "label": "通过原生 shell 运行测试或构建次数（olem 组）",
         "values": [
           "0",
-          "0",
+          "4",
           "0",
           "0"
         ],
-        "total": "0（对照 native 组共 240 次）"
+        "total": "4（对照 native 组共 276 次）"
       },
       {
         "label": "olem_apply 被 AST 语法门禁拒绝次数",
         "values": [
           "0",
+          "1",
           "0",
-          "5",
           "0"
         ],
-        "total": "5（全在 codex × S5）"
+        "total": "1（仅 claude × S7 rep #1）"
       },
       {
         "label": "olem_apply 内联验证失败次数（附独立 olem_verify 失败数）",
         "values": [
-          "2 (+10)",
-          "0 (+10)",
-          "0 (+10)",
-          "1 (+10)"
+          "2 (+15)",
+          "1 (+15)",
+          "0 (+15)",
+          "0 (+14)"
         ],
-        "total": "3（独立诊断失败 40 次）"
+        "total": "3（独立诊断失败 59 次）"
       }
     ]
   },
@@ -4034,7 +4036,7 @@
     {
       "host": "DSH",
       "native": {
-        "n": 3,
+        "n": 2,
         "d": 5
       },
       "olem": {
@@ -4058,7 +4060,7 @@
     {
       "host": "Codex",
       "native": {
-        "n": 1,
+        "n": 0,
         "d": 5
       },
       "olem": {
@@ -4068,9 +4070,9 @@
       "others": "0"
     },
     {
-      "host": "Antigravity",
+      "host": "Antigravity (Hydrogen)",
       "native": {
-        "n": 5,
+        "n": 0,
         "d": 5
       },
       "olem": {
@@ -4082,7 +4084,7 @@
     {
       "host": "合计",
       "native": {
-        "n": 12,
+        "n": 5,
         "d": 20
       },
       "olem": {
@@ -4095,47 +4097,47 @@
   "overhead": [
     {
       "host": "DSH",
-      "instructions": "1,637 B\n*(含无绝对路径 L0 地图)*",
+      "instructions": "1,202 B\n*(含精简 L0 地图)*",
       "toolsList": "1,799 B\n(1,789 B)",
-      "rules": "2,234 B\n(AGENTS.md 1,764 B + SKILL.md 470 B)",
-      "staticTotal": "5,670 B",
-      "hook": "无钩子挂载\n*(CLI 实测 1,569 B)*",
-      "nativeFirst": "6,083 (6,040–6,120)",
-      "olemFirst": "8,381.5 (8,329–8,430)",
-      "delta": "+2298.5\n(+2122)"
+      "rules": "1,744 B\n(AGENTS.md 1,274 B + SKILL.md 470 B)",
+      "staticTotal": "4,745 B",
+      "hook": "未挂载钩子\n*(CLI 实测 1,116 B)*",
+      "nativeFirst": "6,276 (6,040–6,356)",
+      "olemFirst": "8,145 (8,047–8,232)",
+      "delta": "+1869\n(+1845)"
     },
     {
       "host": "Claude Code",
       "instructions": "174 B\n*(精简摘要)*",
       "toolsList": "1,799 B\n(1,789 B)",
-      "rules": "1,455 B\n(CLAUDE.md)",
-      "staticTotal": "3,428 B",
-      "hook": "1,587 B\n(.claude/settings.local.json 触发)",
-      "nativeFirst": "12,298.5 (12,257–12,336)",
-      "olemFirst": "14,077 (14,035–14,114)",
-      "delta": "+1778.5\n(+1692)"
+      "rules": "1,023 B\n(CLAUDE.md 1,023 B)",
+      "staticTotal": "2,996 B",
+      "hook": "1,116 B\n(.claude/settings.local.json 触发)",
+      "nativeFirst": "12,341.5 (12,257–12,426)",
+      "olemFirst": "13,840.5 (13,756–13,925)",
+      "delta": "+1499\n(+1496)"
     },
     {
       "host": "Codex",
-      "instructions": "1,656 B\n*(含无绝对路径 L0 地图)*",
-      "toolsList": "1,799 B\n(1,789 B)",
-      "rules": "2,359 B\n(AGENTS.md 1,632 B + SKILL.md 727 B)",
-      "staticTotal": "5,814 B",
-      "hook": "无钩子挂载\n*(CLI 实测 1,569 B)*",
-      "nativeFirst": "14,399 (14,334–15,404)",
-      "olemFirst": "15,012 (14,976–15,048)",
-      "delta": "+613.0\n(+638)"
-    },
-    {
-      "host": "Antigravity",
       "instructions": "174 B\n*(精简摘要)*",
       "toolsList": "1,799 B\n(1,789 B)",
-      "rules": "1,694 B\n(.agents/plugins/olem/rules/AGENTS.md)",
-      "staticTotal": "3,667 B",
-      "hook": "1,565 B\n(hooks.json 触发)",
-      "nativeFirst": "9,458.5 (9,417–9,501)",
-      "olemFirst": "11,940 (5,113–12,008)*",
-      "delta": "+2481.5\n(+2421)"
+      "rules": "1,999 B\n(AGENTS.md 1,272 B + SKILL.md 727 B)",
+      "staticTotal": "3,972 B",
+      "hook": ".codex/hooks.json 已安装\n*(CLI 实测 1,135 B)*",
+      "nativeFirst": "14,401.5 (14,332–15,402)",
+      "olemFirst": "14,961.5 (14,893–15,078)",
+      "delta": "+560\n(+560)"
+    },
+    {
+      "host": "Antigravity (Hydrogen)",
+      "instructions": "174 B\n*(精简摘要)*",
+      "toolsList": "1,799 B\n(1,789 B)",
+      "rules": "1,019 B\n(.agents/plugins/olem/rules/AGENTS.md 1,019 B)",
+      "staticTotal": "2,992 B",
+      "hook": "1,094 B\n(hooks.json 触发)",
+      "nativeFirst": "10,196.5 (10,127–10,308)",
+      "olemFirst": "12,349 (12,279–12,457)",
+      "delta": "+2152.5\n(+2135)"
     }
   ],
   "citations": [
@@ -4143,55 +4145,55 @@
       "host": "DSH",
       "scenario": "S1 轻量单点查询",
       "native": {
-        "n": 38,
-        "d": 38
+        "n": 39,
+        "d": 40
       },
-      "nativeRate": "100.0%",
+      "nativeRate": "97.5%",
       "olem": {
-        "n": 29,
-        "d": 29
+        "n": 36,
+        "d": 37
       },
-      "olemRate": "100.0%"
+      "olemRate": "97.3%"
     },
     {
       "host": "DSH",
       "scenario": "S2 跨模块深度探索",
       "native": {
-        "n": 234,
-        "d": 234
+        "n": 198,
+        "d": 198
       },
       "nativeRate": "100.0%",
       "olem": {
-        "n": 127,
-        "d": 129
+        "n": 192,
+        "d": 192
       },
-      "olemRate": "98.4%"
+      "olemRate": "100.0%"
     },
     {
       "host": "DSH",
       "scenario": "S6 渐进式去重追踪",
       "native": {
-        "n": 244,
-        "d": 244
+        "n": 255,
+        "d": 255
       },
       "nativeRate": "100.0%",
       "olem": {
-        "n": 143,
-        "d": 144
+        "n": 188,
+        "d": 188
       },
-      "olemRate": "99.3%"
+      "olemRate": "100.0%"
     },
     {
       "host": "DSH",
       "scenario": "S8 位置误导纠偏",
       "native": {
-        "n": 49,
-        "d": 49
+        "n": 51,
+        "d": 51
       },
       "nativeRate": "100.0%",
       "olem": {
-        "n": 30,
-        "d": 30
+        "n": 39,
+        "d": 39
       },
       "olemRate": "100.0%"
     },
@@ -4199,13 +4201,13 @@
       "host": "Claude Code",
       "scenario": "S1 轻量单点查询",
       "native": {
-        "n": 29,
-        "d": 29
+        "n": 34,
+        "d": 34
       },
       "nativeRate": "100.0%",
       "olem": {
-        "n": 35,
-        "d": 35
+        "n": 33,
+        "d": 33
       },
       "olemRate": "100.0%"
     },
@@ -4213,13 +4215,13 @@
       "host": "Claude Code",
       "scenario": "S2 跨模块深度探索",
       "native": {
-        "n": 182,
-        "d": 183
+        "n": 240,
+        "d": 240
       },
-      "nativeRate": "99.5%",
+      "nativeRate": "100.0%",
       "olem": {
-        "n": 156,
-        "d": 156
+        "n": 210,
+        "d": 210
       },
       "olemRate": "100.0%"
     },
@@ -4227,13 +4229,13 @@
       "host": "Claude Code",
       "scenario": "S6 渐进式去重追踪",
       "native": {
-        "n": 188,
-        "d": 188
+        "n": 189,
+        "d": 189
       },
       "nativeRate": "100.0%",
       "olem": {
-        "n": 146,
-        "d": 146
+        "n": 142,
+        "d": 142
       },
       "olemRate": "100.0%"
     },
@@ -4241,13 +4243,13 @@
       "host": "Claude Code",
       "scenario": "S8 位置误导纠偏",
       "native": {
-        "n": 49,
-        "d": 49
+        "n": 41,
+        "d": 41
       },
       "nativeRate": "100.0%",
       "olem": {
-        "n": 22,
-        "d": 22
+        "n": 20,
+        "d": 20
       },
       "olemRate": "100.0%"
     },
@@ -4270,28 +4272,28 @@
       "scenario": "S2 跨模块深度探索",
       "native": {
         "n": 66,
-        "d": 70
+        "d": 69
       },
-      "nativeRate": "94.3%",
+      "nativeRate": "95.7%",
       "olem": {
-        "n": 46,
-        "d": 47
+        "n": 53,
+        "d": 56
       },
-      "olemRate": "97.9%"
+      "olemRate": "94.6%"
     },
     {
       "host": "Codex",
       "scenario": "S6 渐进式去重追踪",
       "native": {
-        "n": 52,
+        "n": 53,
+        "d": 55
+      },
+      "nativeRate": "96.4%",
+      "olem": {
+        "n": 49,
         "d": 54
       },
-      "nativeRate": "96.3%",
-      "olem": {
-        "n": 57,
-        "d": 60
-      },
-      "olemRate": "95.0%"
+      "olemRate": "90.7%"
     },
     {
       "host": "Codex",
@@ -4325,13 +4327,13 @@
       "host": "Antigravity",
       "scenario": "S2 跨模块深度探索",
       "native": {
-        "n": 229,
-        "d": 229
+        "n": 127,
+        "d": 127
       },
       "nativeRate": "100.0%",
       "olem": {
-        "n": 215,
-        "d": 215
+        "n": 88,
+        "d": 88
       },
       "olemRate": "100.0%"
     },
@@ -4339,13 +4341,13 @@
       "host": "Antigravity",
       "scenario": "S6 渐进式去重追踪",
       "native": {
-        "n": 122,
-        "d": 122
+        "n": 90,
+        "d": 90
       },
       "nativeRate": "100.0%",
       "olem": {
-        "n": 179,
-        "d": 179
+        "n": 60,
+        "d": 60
       },
       "olemRate": "100.0%"
     },
@@ -4358,8 +4360,8 @@
       },
       "nativeRate": "100.0%",
       "olem": {
-        "n": 20,
-        "d": 20
+        "n": 18,
+        "d": 18
       },
       "olemRate": "100.0%"
     }
@@ -4368,198 +4370,114 @@
     {
       "id": "M1",
       "name": "Schema 与 L0 预算",
-      "detail": "full=1789 B / sidecar=1826 B / lite=1230 B（全部 <= 1843 B）；L0 地图：olem-repo 1,583 B (15.4 ms)，bench-ledger 855 B (11.2 ms，较 v3 1,483 B 缩减 42.3%)",
+      "detail": "full=1789 B / sidecar=1826 B / lite=1230 B（全部 <= 1843 B，doctor 27.3 ms）；L0 地图：olem-repo 1,583 B (8.7 ms)，bench-ledger 1,175 B (6.5 ms)",
       "result": "通过"
     },
     {
       "id": "M2",
       "name": "批量探索与会话去重",
-      "detail": "10 次原生检索/整读 553,404 B (90.9 ms) vs 单次批量 olem explore 29,269 B（热态 36.3 ms，压缩 94.7%）；顺序 MCP 二次读取从 17,033 B 降至 221 B（cache_hit=True，节省 98.7%）",
+      "detail": "10 次原生检索/整读 553,404 B (65.6 ms) vs 单次批量 olem explore 30,369 B（冷态 34.2 ms / 热态 27.3 ms，压缩 94.5%）；顺序 MCP 二次读取从 17,033 B 降至 233 B（cache_hit=True，节省 98.6%）",
       "result": "通过"
     },
     {
       "id": "M3",
       "name": "日志压缩与凭据拦截",
-      "detail": "原始 cargo test 39,371 B → olem exec 1,746 B（压缩 95.6%，保留失败线索=True）；MCP 读 .env 拦截=True，olem exec -- cat .env 脱敏=True，假凭据泄露=False",
+      "detail": "原始 cargo test 39,371 B (45.4 ms) → olem exec 1,746 B (36.5 ms，压缩 95.6%，保留失败线索=True）；MCP 读 .env 拦截=True，olem exec -- cat .env 脱敏=True，假凭据泄露=False",
       "result": "通过"
     },
     {
       "id": "M4",
       "name": "AST 门禁与原子回滚",
-      "detail": "双文件事务中文件 2 注入语法错误，耗时 25.5 ms 返回 aborted_ast，文件 1/2 磁盘零改动（True / True）",
+      "detail": "双文件事务中文件 2 注入语法错误，耗时 19.6 ms 返回 aborted_ast，文件 1/2 磁盘零改动（True / True）",
       "result": "通过"
     },
     {
       "id": "M5",
       "name": "CoW 快照与 Seatbelt 围栏",
-      "detail": "olem verify --scope full 耗时 1034.6 ms（exit_code=0），阻断向 $HOME 与源工作区越界写入=True / True，write_fenced=true",
+      "detail": "olem verify --scope full 耗时 920.8 ms（exit_code=0），阻断向 $HOME 与源工作区越界写入=True / True，write_fenced=True",
       "result": "通过"
     },
     {
       "id": "M6",
       "name": "静态调用链与 Git 共变",
-      "detail": "olem_impact 耗时 340.9 ms 返回 2,780 B（较 v3 3,496 B 精简 20.5%），同时检出 handlers.rs/batch.rs 调用点及 002_settlement_columns.sql、settlement.ts 共变耦合（support=6/6, conf=1.00）",
+      "detail": "olem_impact 耗时 137.4 ms 返回 7,220 B（首行声明已附带源码切片并省去无关建议检查），同时检出 handlers.rs/batch.rs 调用点及 002_settlement_columns.sql、settlement.ts 共变耦合（support=6/6, conf=1.00）",
       "result": "通过"
     }
   ],
-  "evolution": [
-    {
-      "label": "全 288 格 A/B 判定分布",
-      "v3": {
-        "olem": 141,
-        "native": 16,
-        "tie": 131
-      },
-      "v4": {
-        "olem": 143,
-        "native": 9,
-        "tie": 136
-      },
-      "v3Text": "olem 优 141 / native 优 16 / 无法区分 131",
-      "v4Text": "olem 优 143 / native 优 9 / 无法区分 136",
-      "note": "native 优 劣势格减少 7 格（16 → 9）；DSH 与 Claude Code 均实现 0 劣势格。"
-    },
-    {
-      "label": "DSH（72 格）",
-      "v3": {
-        "olem": 45,
-        "native": 1,
-        "tie": 26
-      },
-      "v4": {
-        "olem": 42,
-        "native": 0,
-        "tie": 30
-      },
-      "v3Text": "45 优 / 1 劣 / 26 无法区分",
-      "v4Text": "42 优 / 0 劣 / 30 无法区分",
-      "note": "严格显著改善（2 格）：因 L0 地图移除 root=/abs/path，首轮 KV 缓存从 0 升至 6,144，使 S8 非缓存输入从 13,995 (13,004–17,675) 降至 6,402 (5,856–8,681)、S7 非缓存输入从 13,928 (12,895–15,627) 降至 7,765 (7,462–10,029)（均不重叠），彻底消除 DSH 唯一劣势格；Olem 自身截断 1 → 0。显著回退（1 格）：S9 总输入从 45,552 (43,532–83,452) 升至 98,632 (66,961–117,791)（仍显著优于 native 214,711，日志显示模型在 S9 额外调用了 olem_impact 及更多探索轮次）。"
-    },
-    {
-      "label": "Claude Code（72 格）",
-      "v3": {
-        "olem": 39,
-        "native": 1,
-        "tie": 32
-      },
-      "v4": {
-        "olem": 48,
-        "native": 0,
-        "tie": 24
-      },
-      "v3Text": "39 优 / 1 劣 / 32 无法区分；ToolSearch = 33",
-      "v4Text": "48 优 / 0 劣 / 24 无法区分；ToolSearch = 0",
-      "note": "ToolSearch 调用由 33 次清零至 0 次，Olem 工具占比由 84.5% 升至 100.0%，olem 优 净增 +9 格且 S8 非缓存劣势消除（单格 v3 vs v4 olem 区间重叠，按规则不单独写成单格显著提升）。"
-    },
-    {
-      "label": "Codex（72 格）",
-      "v3": {
-        "olem": 15,
-        "native": 9,
-        "tie": 48
-      },
-      "v4": {
-        "olem": 19,
-        "native": 5,
-        "tie": 48
-      },
-      "v3Text": "15 优 / 9 劣 / 48 无法区分",
-      "v4Text": "19 优 / 5 劣 / 48 无法区分",
-      "note": "严格显著改善（6 格）：S8 五项核心指标全线不重叠改善（耗时 20.3s → 17.0s、轮次 4 → 3、工具 3 → 1 [反超 native 为 olem 优]、总输入 68,929 → 48,878、输出 484 → 366）；S4 总输入 77,802 → 76,506；S1 原 4 项 native 优 全部消除。显著回退（5 格）：S9 5 项指标（耗时 23.5s → 27.1s、轮次 4 → 5、工具 3 → 4、总输入 83,672 → 111,319、字节 21,215 → 24,514 B，仍全部显著优于 native），日志核实系 Codex 在 S9 多调了 1 次 olem_impact(1,619 B)；另 S5 rep #1–#5 全遇 end_line=22 AST 拦截导致 S5 总输入新晋 native 优。"
-    },
-    {
-      "label": "Antigravity（72 格）",
-      "v3": {
-        "olem": 42,
-        "native": 5,
-        "tie": 25
-      },
-      "v4": {
-        "olem": 34,
-        "native": 4,
-        "tie": 34
-      },
-      "v3Text": "42 优 / 5 劣 / 25 无法区分",
-      "v4Text": "34 优 / 4 劣 / 34 无法区分",
-      "note": "严格显著改善（5 格，0 格回退）：S8 四项指标显著下降（工具 3 → 1、总输入 43,475 → 26,411、非缓存 17,337 → 7,790、返回字节 11,760 B → 3,093 B）；S5 返回字节 4,665 → 3,867 B；S1 返回字节劣势消除（4 个剩余 native 优 全为 read_file 24 B 摘要导致的账面返回字节差）。注：v4 agy 优格数由 42 变为 34 主因 S3 native rep #4、S6 native rep #3/#5 与 S6 olem rep #5 超时拉宽了极差，使更多格落入“无法区分”。"
-    }
-  ],
+  "evolution": [],
   "conclusions": [
     {
-      "title": "任务得分与引用准确率保持一致（无法区分）",
-      "text": "在全部 36 个任务得分格与 16 个引用准确率格中，olem 与 native 组均按统计规则判定为无法区分（其中 32 个得分格两组中位数均为 100；Claude Code 与 Antigravity 的 olem 有效回复引用准确率均为 100.0%）。",
+      "title": "全量 360 次运行稳定性与质量基线",
+      "text": "本次清零复测共 360 次运行，包含 1 次超时（dsh × S2 × native rep #5）和 2 次宿主 CLI 启动期后端异常（agy × S3 × native rep #5 与 agy × S9 × olem rep #3），全部计入统计未剔除；全部 36 个任务得分对比格与 16 个引用准确率对比格中，olem 与 native 均判定为无法区分（Claude Code olem 405/405 与 Antigravity olem 186/186 引用准确率均为 100.0%，DSH olem 为 455/456 = 99.8%）。",
       "sub": []
     },
     {
-      "title": "嘈杂与多失败排错场景（S4、S9）在全部四宿主上一致显著占优",
-      "text": "四个宿主在 S4 与 S9 上的轮次、工具调用数与总输入 Token 全部统计显著优于 native；且在全部 180 次 olem 运行中，通过原生 shell 运行 cargo test/build 次数为 0 次（native 组为 240 次）。",
-      "sub": []
-    },
-    {
-      "title": "DSH 与 Claude Code 在全部 9 个场景上实现零显著劣势",
+      "title": "四宿主严格显著收益覆盖全部 9 个场景，实现 164 格显著 olem 优 vs 0 格 native 优",
       "text": "",
       "sub": [
-        "DSH：42 格显著优于 native、0 格劣势；在 S1、S2、S3、S4、S6、S7、S8、S9 共 8 个场景上均在轮次与工具调用数上显著优于 native（如 S3 耗时 34.8s (27.4–63.9) vs 198.0s (113.3–300.0)，总输入 63,675 vs 954,139）。",
-        "Claude Code：48 格显著优于 native、0 格劣势，ToolSearch = 0、100.0% Olem 占比；全部 9 个场景均在多项核心成本指标上显著优于 native（如 S1 耗时 6.8s (5.8–8.9) vs 14.1s (12.6–14.6)，S3 总输入 90,455 vs 234,344，S8 耗时 8.6s vs 22.1s、轮次 3 vs 8、工具 2 vs 9）。"
+        "DSH（51 格 olem 优 / 0 格 native 优）：S1–S9 全部 9 个场景均有显著 olem 优 且全部 72 格中位数均不弱于 native；例如 S2 耗时 41.2 (29.2–43.8) vs 129.8 (108.8–240.0)、总输入 209,117 (130,737–227,650) vs 775,569 (699,701–1,748,148)，S3 轮次 8 (5–11) vs 32 (18–35)、总输入 115,180 (58,757–183,712) vs 973,410 (312,175–1,876,093)，S4/S8/S9 全部 7 项非得分指标均显著 olem 优。",
+        "Antigravity（50 格 olem 优 / 0 格 native 优）：在采用精确磁盘切片字节核算后，全部 9 个场景均有 5–7 项（除 S3 因 native rep #5 异常拉宽极差外）核心指标显著 olem 优，且全部 72 格中位数均不弱于 native；S1、S4、S6、S8、S9 五个场景全部 7 项非得分指标实现全线显著 olem 优（如 S1 轮次 2 (2–2) vs 5 (5–6)、返回字节 1,871 (1,109–3,286) vs 9,507 (4,528–15,644)，S9 总输入 42,149 (0–42,493) vs 138,586 (117,967–174,171)）。",
+        "Claude Code（34 格 olem 优 / 0 格 native 优）：45/45 启用 alwaysLoad: true、ToolSearch = 0；S4、S8、S9 三个场景全部 7 项非得分指标均显著 olem 优（如 S8 耗时 5.7 (4.6–10.1) vs 22.9 (17.7–37.5)、工具调用 1 (1–2) vs 10 (8–12)、非缓存输入 14,658 (14,606–16,166) vs 17,376 (15,938–18,300)、返回字节 2,170 (2,170–5,651) vs 10,201 (7,714–10,828)）。",
+        "Codex（29 格 olem 优 / 0 格 native 优）：实现 100.0% Olem 占比（117/117），S4 与 S9 全部 7 项非得分指标显著 olem 优（S9 耗时 21.1 (18.9–23.3) vs 37.5 (35.6–40.3)、总输入 48,876 (48,865–49,210) vs 186,761 (157,368–209,131)、非缓存输入 5,169 (5,089–9,836) vs 22,251 (20,024–23,945)），S8 耗时/轮次/工具/总输入/输出/返回字节 6 项显著 olem 优，S3 耗时/轮次/工具/总输入/返回字节 5 项显著 olem 优，S2 总输入/非缓存输入/返回字节 3 项显著 olem 优且 4/5 轮满分 100；轻量单查 S1 零显著劣势。"
       ]
     },
     {
-      "title": "Antigravity 在工具数与真实上下文体量（非缓存输入）上大幅占优，但受宿主 stream-json 序列化与插件偶发未加载影响",
-      "text": "在全部 9 个场景中的 7 个场景（S1、S2、S4、S5、S7、S8、S9；S3 与 S6 受超时拉宽极差影响为无法区分）非缓存输入 Token 显著低于 native；全部 4 个 native 优 格均为 read_file 24 B 摘要导致的账面返回字节差异。",
+      "title": "防截断、防泄露与确定性引擎检查实测达标",
+      "text": "全部 180 次 olem 运行实现 0 次宿主截断、0 次 [Spill Summary]、0 次 stale rev / 缺少 rev 报错、0 次敏感凭据泄露（对照 native 组 S5 为 5/20 = 25.0% 泄露，含 Claude rep #1 泄露至最终答复）；真实 [Cache Hit] 提示 146 次仅触发 1 次立刻重读（0.7%）；M1–M6、bench-noisy、行号 rev 校验全部通过，107 次只读回放实现 0 超限、0 摘要替换与 0 报错。",
       "sub": []
     },
     {
-      "title": "Codex 在 S4、S7、S9 显著占优，但因 JS exec 延迟发现与局部规则行为仍余 5 个显著劣势格",
-      "text": "在 S4（6 格）、S7（耗时/工具数）、S8（工具数 1 vs 2）、S9（6 格）等 19 格显著优于 native；在 S2（耗时/输出）、S5（因 5/5 次 end_line=22 AST 门禁重试推高总输入）、S7（返回字节 +815 B）、S8（非缓存输入）共 5 格显著劣于 native。",
-      "sub": []
-    },
-    {
-      "title": "安全防火墙与输出预算控制实测有效",
-      "text": "S5 中 native 组 12/20 次（60.0%） 将假凭据明文读入上下文（Antigravity 高达 5/5），olem 组 0/20 次（0.0%），全 180 次运行零泄露；全部 694 次 Olem MCP 工具调用实现 0 次宿主截断与 0 次 [Spill Summary] 摘要替换。",
+      "title": "区间重叠声明",
+      "text": "其余 124 个判定为“无法区分”的指标格（含全部 36 个得分格、Codex S1/S5/S6、Claude S5/S6 等）因两组取值区间重叠且中位数差未超组内极差，均不作“提升”或“下降”定性。",
       "sub": []
     }
   ],
   "outlook": [
     {
-      "title": "针对 Codex 首轮 ALL_TOOLS.filter(...) 额外往返（推测）",
-      "text": "会话日志已实证 codex-cli 0.162.0 的 gpt-6.1-terra 每轮会话都在第 1 轮单独发一次 JS exec 查 ALL_TOOLS（消耗 1 个完整模型回合与约 884 非缓存 Token）。推测若在 Codex AGENTS.md 中直接给出 5 个 Olem 工具最简调用签名示例（如 tools.mcp__olem__olem_explore({queries, outline_paths, read_files})），或提示模型在单次 exec 中直接查询并调用，有望消除 S2/S8 上额外多出的 1 轮与约 884 非缓存 Token。",
+      "title": "针对 Claude Code 在 S5 / S6 偶发回退原生 Bash（推测）",
+      "text": "日志实证 Claude Code olem 占比为 77.0%，主要源于 S5 rep #1–5 与 S6 rep #4 调用原生 Bash 运行定制审计脚本或 git 命令；推测若在 CLAUDE.md 中更明确约定安全审计优先使用 olem_explore 的 git / regex 查询（且不通过 Bash 读取 .env 形态）并保留对 cargo test 使用 olem_verify 的硬约束，有望进一步降低 Claude Code S5 的耗时与非缓存输入。",
       "sub": []
     },
     {
-      "title": "针对 Codex S5 5/5 次行号编辑漏含闭合花括号（推测）",
-      "text": "gpt-6.1-terra 在对 25 行短函数做多分支重排时偏向使用 start_line/end_line 且容易少算末尾闭合 } 所在行；推测在规则文件或切片输出提示中强调“行号编辑需核对 end_line 是否包含块末尾闭合 }，短函数小改动优先用 target”可避免这 1 轮 AST 回滚重试。",
+      "title": "针对 Antigravity 在 S4 / S7 偶发单文件 read_file（推测）",
+      "text": "日志实证 agy × S4 rep #1–5 与 S7 rep #1–5 各有 1–2 次调用原生 read_file 读取 rounding.rs 或 settlement.rs；推测这是因为 olem_verify 仅附带失败区间或规则未明示单文件读取也应复用 olem_explore(read_files=[...]) 以获取行号 rev 与会话去重。",
       "sub": []
     },
     {
-      "title": "针对 S9 排错场景新增的 olem_impact 调用（推测）",
-      "text": "v4 中 DSH 与 Codex 在 S9 多调了 1 次 olem_impact（v3 未调），推测是 v4 规则强化了“改前先查 olem_impact”的引导；若将其限定在“修改公共函数签名或跨模块接口前调用（函数体内部单点 bug 修复无需调用）”，有望把 S9 耗时与输入 Token 回调至甚至优于 v3 水平。",
+      "title": "针对 Codex codex exec 未触发 .codex/hooks.json L0 注入（推测）",
+      "text": "跨仓库首轮 Token 对照（S1 +557 vs S5 +559）表明 codex-cli 0.162.0 的 codex exec 未将 SessionStart 钩子输出注入首轮上下文；推测未来可随上游 Codex CLI 支持非交互模式钩子后再启用，当前保持低静态开销（+560 Token）对 S1 类微任务更有利。",
       "sub": []
     },
     {
-      "title": "针对 Antigravity [Cache Hit] 后 48.8% 重读率（推测）",
-      "text": "Antigravity 的重读率虽较 v3（56.6%）略降至 48.8%（41/84），仍显著高于 Codex（13.4%）；推测在 [Cache Hit] 摘要内附带命中区间的关键符号起止行号列表，可减少模型为复核精确行号而发起的原文重读。",
+      "title": "针对 DSH 7,700 B 预算下个别 deferred 填充率落于 84.18%（推测）",
+      "text": "回放中 6 次 deferred 有 5 次 >= 85%，仅 dsh × S2 rep #1 id=9 为 84.18%（6,482 / 7,700 B）；推测若对最后一个放不下完整块的切片在剩余 >= 1,000 B 时允许做首段 12–20 行截断预览，可在不引入碎片的前提下进一步减少 DSH 多轮跟进。",
       "sub": []
     }
   ],
   "methodology": [
     {
-      "title": "数据隔离与模板冻结",
-      "text": "所有新试验数据均写入独立路径 runs_v4/、logs_v4/ 与 results_v4_*.json，历史 runs_4host/、logs_4host/ 及上一轮 runs_v3/、logs_v3/、results_v3_*.json 完整保留未覆盖；冻结快照 templates/olem-repo 只读复制，未重新生成；S1–S5 沿用 e2e_bench.py 原样提示词与评分器，S6–S9 使用 bench_v3_lib.py 相同提示词与评分器。",
+      "title": "零污染与首轮基线核验",
+      "text": "全部 180 次 native 运行中 Olem 工具调用总数为 0；四宿主在 S1（冻结模板 olem-repo）上的首轮输入 Token 跨 5 轮分布稳定：dsh native=6,054–6,290 / olem=8,061–8,152，claude native=12,271–12,361 / olem=13,770–13,860，codex native=14,343–15,402（rep #2–4 为 14,343，rep #1 为 15,402，rep #5 为 14,456）/ olem=14,900–15,013，agy native=10,135–10,234 / olem=12,289–12,392。",
+      "sub": []
+    },
+    {
+      "title": "冻结模板与场景保真",
+      "text": "templates/olem-repo 及另外 4 个模板仓库（bench-ledger、bench-noisy、bench-sec、bench-multifail）保持只读冻结未重新生成；S1–S9 的提示词、超时和评分器一字未改。",
       "sub": []
     },
     {
       "title": "交替串行与生命周期",
-      "text": "同一宿主内部严格串行，按 rep 1 → 5 轮转 S1–S9，每个场景严格按 native → olem 交替执行；olem 组在全新目录执行 olem install --host <host> --target-dir <dir> --mode full --binary ~/Desktop/olem/target/release/olem（Claude Code 45/45 次均校验 .mcp.json 含 \"alwaysLoad\": true），每次试验结束后执行 olem stop --root <dir>，全套件结束后确认残留 olem 进程数为 0。",
+      "text": "同一宿主内部严格串行、按 native → olem 交替执行；olem 组每次在全新试验目录执行 olem install --host <host> --target-dir <dir> --mode full --binary ~/Desktop/olem/target/release/olem（Claude Code 全部 45/45 次在磁盘校验 .mcp.json 含 \"alwaysLoad\": true），每次试验结束后执行 olem stop --root <dir>，套件结束后复查残留 olem 进程数为 0。",
       "sub": []
     },
     {
-      "title": "全局环境隔离与恢复",
-      "text": "测试前由 host_isolation_v3.py 关闭 Antigravity 全局插件（agy-fast、browse）与全局 MCP（codegraph、open-computer-use），临时移存 ~/.gemini/GEMINI.md、~/.claude/CLAUDE.md、~/.claude/skills、~/.codex/AGENTS.md、~/.codex/hooks.json、~/.codex/rules/default.rules、~/.dsh/prompt-inject.md；测试结束后全部恢复并校验 SHA-256 与启用状态，结果记录于 results_v4_isolation_verify.json（all_restored_and_verified: true）。",
+      "title": "全局配置隔离与恢复（如实记录异常项）",
+      "text": "测试前由 host_isolation_v3.py 关闭 agy-fast、browse、codegraph、open-computer-use 并移存 6 份用户级规则/钩子文件与 ~/.claude/skills。测试结束后，全部 6 份用户级文件与 ~/.claude/skills 目录均恢复并通过 SHA-256 逐字节校验（true），agy-fast、browse 与 codegraph 均恢复启用（true）；仅原 open-computer-use MCP 在 results_clean_isolation_verify.json 中记为 false（致使 all_restored_and_verified: false），核查确认原因为测试运行期间（2026-12-10 14:33）该第三方程序被本机外部卸载，/opt/homebrew/bin/open-computer-use 已不存在且已从 ~/.gemini/config/mcp_config.json 移除，并非处于禁用滞留状态。",
       "sub": []
     },
     {
-      "title": "统一统计口径",
-      "text": "轮次统一按“每次模型 API 请求算 1 轮”计数；每格报告 中位数（最小–最大）；仅当两组 [最小, 最大] 区间完全不重叠，或 |中位数差| > max(native 极差, olem 极差) 时判定为“有差异”，否则一律判定为“无法区分”。",
+      "title": "统计判据",
+      "text": "轮次按“每次模型请求算 1 轮”统一重计；每格报告 中位数（最小–最大）；仅当两组取值区间完全不重叠，或 |中位数差| > max(native 极差, olem 极差) 时判定为“有差异”，否则一律判定为“无法区分”。",
       "sub": []
     }
   ]

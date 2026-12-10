@@ -154,10 +154,22 @@ const hosts = benchTables.map((t) => {
 
 // ---------- 其他表格 ----------
 const rowsOf = (t) => (t ? t.rows : []);
-const incidents = rowsOf(findTable((h) => /失败原因/.test(h))).map((r) => ({
-  kind: clean(r[0]), host: clean(r[1]), scenario: clean(r[2]), group: clean(r[3]), rep: clean(r[4]),
-  seconds: num(clean(r[5])), exitCode: clean(r[6]), score: num(clean(r[7])), ...splitTitle(r[8] || ""),
-}));
+const colIndex = (t, re) => (t ? t.header.findIndex((h) => re.test(h)) : -1);
+const incTable = findTable((h) => /失败原因/.test(h));
+const incidents = rowsOf(incTable).map((r) => {
+  const col = (re) => {
+    const i = colIndex(incTable, re);
+    return i < 0 ? "" : r[i] || "";
+  };
+  const timeCell = clean(col(/耗时/));
+  const exitCell = clean(col(/退出码/)) || timeCell;
+  return {
+    kind: clean(col(/类别|类型/)), host: clean(col(/宿主/)), scenario: clean(col(/场景/)), group: clean(col(/组别/)),
+    rep: clean(col(/轮次/)), seconds: num(timeCell.match(/-?[\d.]+/)?.[0]),
+    exitCode: exitCell.match(/(?:rc=)?(-?\d+)\s*$/)?.[1] ?? exitCell,
+    score: num(clean(col(/得分/))), ...splitTitle(col(/原因/)),
+  };
+});
 
 const nativeWins = rowsOf(findTable((h) => /劣势指标/.test(h))).map((r) => {
   const reason = splitTitle(r[6] || "");
@@ -211,7 +223,13 @@ const evolution = rowsOf(evoTable).map((r) => ({
   label: clean(r[0]), v3: parseCounts(r[1]), v4: parseCounts(r[2]), v3Text: clean(r[1]), v4Text: clean(r[2]), note: clean(r[3]),
 }));
 
-const listUnder = (re) => (blocks.find((b) => re.test(b.h3))?.items || []).map((it) => ({ ...splitTitle(it.raw), sub: it.sub.map(clean) }));
+const listUnder = (re) =>
+  blocks.filter((b) => re.test(b.h3)).flatMap((b) => b.items).map((it) => ({ ...splitTitle(it.raw), sub: it.sub.map(clean) }));
+const scoreDips = listUnder(/得分低于/);
+const medianLags = rowsOf(findTable((h) => /中位数偏高/.test(h))).map((r) => {
+  const reason = splitTitle(r[4] || "");
+  return { host: clean(r[0]), scenario: clean(r[1]), metrics: clean(r[2]), values: clean(r[3]), title: reason.title, text: reason.text };
+});
 const conclusions = listUnder(/实测得到的结论/);
 const outlook = listUnder(/推测|后续优化/);
 const methodology = listUnder(/控制变量|隔离校验/);
@@ -224,11 +242,13 @@ for (const h of hosts) {
 }
 
 const versionM = h1.match(/v(\d+)(?![\d.])/i);
+const labelM = h1.match(/v\d+(?:\.\d+)+\s*([^：:（(]+)/);
 const data = {
   schema: 1,
   title: h1,
   source: basename(input),
   reportTag: versionM ? `v${versionM[1]}` : "",
+  reportLabel: versionM ? `v${versionM[1]}` : labelM ? labelM[1].trim() : "",
   generatedAt: new Date().toISOString(),
   meta,
   metrics: metricCols,
@@ -236,6 +256,8 @@ const data = {
   summary,
   incidents,
   nativeWins,
+  scoreDips,
+  medianLags,
   counters,
   leakage,
   overhead,
@@ -253,5 +275,6 @@ writeFileSync(output, json + "\n");
 console.log(
   `wrote ${output}\n  hosts=${hosts.length} scenarios=${hosts.map((h) => h.scenarios.length).join("/")} ` +
     `cells=${summary.cells} olem=${summary.olem} native=${summary.native} tie=${summary.tie}\n` +
-    `  incidents=${incidents.length} nativeWins=${nativeWins.length} micro=${micro.length} citations=${citations.length} evolution=${evolution.length}`,
+    `  incidents=${incidents.length} nativeWins=${nativeWins.length} scoreDips=${scoreDips.length} medianLags=${medianLags.length} ` +
+    `micro=${micro.length} citations=${citations.length} evolution=${evolution.length} conclusions=${conclusions.length} outlook=${outlook.length}`,
 );
