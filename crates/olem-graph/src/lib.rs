@@ -25,8 +25,8 @@ pub use map::{
     configure_repo_walker,
 };
 pub use outline::{
-    SymbolSpan, extract_outline, find_import_block_span, find_symbol_spans,
-    leading_attributed_start_byte,
+    SymbolSpan, extract_go_receiver_type, extract_outline, find_import_block_span,
+    find_symbol_spans, find_symbol_spans_in, leading_attributed_start_byte,
 };
 pub use search::{
     execute_explore, execute_explore_indexed, execute_explore_indexed_cancellable,

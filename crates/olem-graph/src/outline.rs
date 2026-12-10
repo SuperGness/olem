@@ -1,4 +1,5 @@
 use olem_proto::{FileOutline, GrammarId, SymbolEntry};
+use std::borrow::Cow;
 use tree_sitter::Node;
 pub use tree_sitter::Tree;
 
@@ -77,18 +78,90 @@ pub fn collect_symbol_spans_with_tree(
     out
 }
 
-/// Filters pre-collected `SymbolSpan`s for `symbol` (exact qualified name first, then simple name).
+fn normalize_qualified_sep(sym: &str) -> Cow<'_, str> {
+    if sym.contains('.') {
+        Cow::Owned(sym.replace('.', "::"))
+    } else {
+        Cow::Borrowed(sym)
+    }
+}
+
+/// Extracts the base receiver type name from a Go `method_declaration` node
+/// (e.g. `func (s *Server) Close()` -> `"Server"`, `func (c *Cache[K, V]) Get()` -> `"Cache"`).
+pub fn extract_go_receiver_type(node: Node<'_>, source: &str) -> Option<String> {
+    fn unwrap_type_name(n: Node<'_>, source: &str) -> Option<String> {
+        match n.kind() {
+            "type_identifier" => {
+                let s = node_text(n, source).trim();
+                (!s.is_empty()).then(|| s.to_string())
+            }
+            "qualified_type" => n
+                .child_by_field_name("name")
+                .map(|c| node_text(c, source).trim().to_string())
+                .filter(|s| !s.is_empty()),
+            "generic_type" => n
+                .child_by_field_name("type")
+                .and_then(|c| unwrap_type_name(c, source))
+                .or_else(|| {
+                    let mut c = n.walk();
+                    n.named_children(&mut c)
+                        .find_map(|ch| unwrap_type_name(ch, source))
+                }),
+            "pointer_type" | "parenthesized_type" => {
+                let mut c = n.walk();
+                n.named_children(&mut c)
+                    .find_map(|ch| unwrap_type_name(ch, source))
+            }
+            _ => {
+                let mut c = n.walk();
+                n.named_children(&mut c)
+                    .find_map(|ch| unwrap_type_name(ch, source))
+            }
+        }
+    }
+
+    let recv = node.child_by_field_name("receiver")?;
+    let mut c = recv.walk();
+    for param in recv.named_children(&mut c) {
+        if param.kind() == "parameter_declaration"
+            && let Some(ty) = param.child_by_field_name("type")
+            && let Some(name) = unwrap_type_name(ty, source)
+        {
+            return Some(name);
+        }
+    }
+    unwrap_type_name(recv, source)
+}
+
+/// Filters pre-collected `SymbolSpan`s for `symbol` (exact qualified name first, normalized `.` <-> `::`, then simple name when unqualified).
 pub fn find_symbol_spans_in(spans: &[SymbolSpan], symbol: &str) -> Vec<SymbolSpan> {
     let target = symbol.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let has_qualifier = target.contains("::") || target.contains('.');
+    let norm_target = normalize_qualified_sep(target);
 
-    // First try exact qualified name match; fall back to simple name match.
+    // First try exact qualified name match (normalizing `.` and `::`).
     let qualified: Vec<SymbolSpan> = spans
         .iter()
-        .filter(|s| s.qualified_name == target)
+        .filter(|s| normalize_qualified_sep(&s.qualified_name) == norm_target)
         .cloned()
         .collect();
     if !qualified.is_empty() {
         return qualified;
+    }
+
+    // When the caller explicitly passed a qualifier (`Parent.method` or `Parent::method`),
+    // allow nested suffix match (`Inner::run` matching `Outer::Inner::run`) but NEVER fall back
+    // to matching an unrelated bare method name (`B::method`).
+    if has_qualifier {
+        let suffix = format!("::{norm_target}");
+        return spans
+            .iter()
+            .filter(|s| normalize_qualified_sep(&s.qualified_name).ends_with(&suffix))
+            .cloned()
+            .collect();
     }
 
     spans
@@ -484,13 +557,17 @@ fn classify_symbol(
                 let name = child_by_field_text(node, "name", source)?;
                 Some((name.clone(), "class".into(), Some(name)))
             }
-            "interface_declaration" => {
+            "interface_declaration" | "annotation_type_declaration" => {
                 let name = child_by_field_text(node, "name", source)?;
                 Some((name.clone(), "interface".into(), Some(name)))
             }
             "enum_declaration" => {
                 let name = child_by_field_text(node, "name", source)?;
                 Some((name.clone(), "enum".into(), Some(name)))
+            }
+            "record_declaration" => {
+                let name = child_by_field_text(node, "name", source)?;
+                Some((name.clone(), "record".into(), Some(name)))
             }
             "method_declaration" | "constructor_declaration" => {
                 let name = child_by_field_text(node, "name", source)?;
@@ -537,7 +614,13 @@ fn walk_node(
 ) {
     let mut next_scope_owned: Option<String> = None;
     if let Some((name, kind, child_scope)) = classify_symbol(node, grammar, source) {
-        let qualified_name = match scope {
+        let explicit_parent = if grammar == GrammarId::Go && node.kind() == "method_declaration" {
+            extract_go_receiver_type(node, source)
+        } else {
+            None
+        };
+        let parent_scope = explicit_parent.as_deref().or(scope);
+        let qualified_name = match parent_scope {
             Some(parent) if kind != "impl" => format!("{parent}::{name}"),
             _ => name.clone(),
         };
@@ -624,5 +707,63 @@ mod tests {
             leading_attributed_start_byte_with_offsets(src, &line_offsets, boxed[0].start_byte)
         );
         assert_eq!(leading_attributed_start_byte_with_offsets("", &[], 0), (0, 1));
+    }
+
+    #[test]
+    fn go_receiver_qualified_methods_and_java_record_dot_lookup() {
+        let go_src = r#"package net
+
+type Server struct{}
+type Client struct{}
+type Cache[K comparable, V any] struct{}
+
+func (s *Server) Close() error { return nil }
+func (c Client) Close() error { return nil }
+func (c *Cache[K, V]) Get(k K) V { var zero V; return zero }
+"#;
+        let outline = extract_outline("net.go", GrammarId::Go, go_src);
+        let names: Vec<&str> = outline.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"Server::Close"), "{names:?}");
+        assert!(names.contains(&"Client::Close"), "{names:?}");
+        assert!(names.contains(&"Cache::Get"), "{names:?}");
+
+        // Both `::` and `.` qualified lookup work, and bare `Close` still finds both methods.
+        let s_dot = find_symbol_spans(GrammarId::Go, go_src, "Server.Close");
+        assert_eq!(s_dot.len(), 1);
+        assert_eq!(s_dot[0].name, "Close");
+        assert_eq!(s_dot[0].qualified_name, "Server::Close");
+
+        let s_colon = find_symbol_spans(GrammarId::Go, go_src, "Client::Close");
+        assert_eq!(s_colon.len(), 1);
+        assert_eq!(s_colon[0].qualified_name, "Client::Close");
+
+        let bare = find_symbol_spans(GrammarId::Go, go_src, "Close");
+        assert_eq!(bare.len(), 2);
+
+        // Non-existent qualified lookup must NEVER fall back to bare `Close`.
+        let missing = find_symbol_spans(GrammarId::Go, go_src, "Other.Close");
+        assert!(missing.is_empty(), "qualified miss must not fall back: {missing:?}");
+
+        let java_src = r#"package demo;
+
+public @interface Audited {}
+
+public record Order(String id) {
+    public String label() { return id; }
+}
+"#;
+        let j_outline = extract_outline("Order.java", GrammarId::Java, java_src);
+        let j_names: Vec<(&str, &str)> = j_outline
+            .symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind.as_str()))
+            .collect();
+        assert!(j_names.contains(&("Audited", "interface")), "{j_names:?}");
+        assert!(j_names.contains(&("Order", "record")), "{j_names:?}");
+        assert!(j_names.contains(&("Order::label", "method")), "{j_names:?}");
+
+        let label = find_symbol_spans(GrammarId::Java, java_src, "Order.label");
+        assert_eq!(label.len(), 1);
+        assert_eq!(label[0].qualified_name, "Order::label");
     }
 }

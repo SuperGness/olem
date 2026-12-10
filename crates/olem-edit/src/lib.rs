@@ -1,7 +1,10 @@
 pub mod sidecar;
 
 use anyhow::{Context, Result};
-use olem_graph::{SymbolSpan, is_sensitive_path, leading_attributed_start_byte, ts_language};
+use olem_graph::{
+    SymbolSpan, extract_go_receiver_type, find_symbol_spans_in, is_sensitive_path,
+    leading_attributed_start_byte, ts_language,
+};
 #[cfg(test)]
 use olem_graph::{extract_outline, find_symbol_spans, parse_tree};
 use olem_proto::{
@@ -208,17 +211,8 @@ impl StagedFile {
     }
 
     fn find_symbols(&mut self, symbol: &str) -> Vec<SymbolSpan> {
-        let target = symbol.trim();
         let spans = self.symbols();
-        let qualified: Vec<_> = spans
-            .iter()
-            .filter(|s| s.qualified_name == target)
-            .cloned()
-            .collect();
-        if !qualified.is_empty() {
-            return qualified;
-        }
-        spans.iter().filter(|s| s.name == target).cloned().collect()
+        find_symbol_spans_in(spans, symbol)
     }
 
     fn import_span(&mut self) -> Option<SymbolSpan> {
@@ -446,8 +440,9 @@ fn staged_symbol_kind(
         },
         GrammarId::Java => match node_kind {
             "class_declaration" => ("class", true),
-            "interface_declaration" => ("interface", true),
+            "interface_declaration" | "annotation_type_declaration" => ("interface", true),
             "enum_declaration" => ("enum", true),
+            "record_declaration" => ("record", true),
             "method_declaration" | "constructor_declaration" => ("method", false),
             _ => return None,
         },
@@ -515,7 +510,13 @@ fn collect_staged_symbols(
 ) {
     let mut child_scope = None;
     if let Some((name, kind, nested_scope)) = staged_symbol_kind(node, grammar, source) {
-        let qualified_name = match scope {
+        let explicit_parent = if grammar == GrammarId::Go && node.kind() == "method_declaration" {
+            extract_go_receiver_type(node, source)
+        } else {
+            None
+        };
+        let parent_scope = explicit_parent.as_deref().or(scope);
+        let qualified_name = match parent_scope {
             Some(parent) if kind != "impl" => format!("{parent}::{name}"),
             _ => name.clone(),
         };
@@ -1036,7 +1037,7 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
         }
 
         if let Some(diag) = check_ast_regression(&mut staged_file)
-            && !try_heal_off_by_one_line_end(&mut staged_file, &file_edits)
+            && !try_heal_off_by_one_line_end(&mut staged_file, file_edits)
         {
             let likely_partial_symbol = file_edits.iter().any(|ed| match ed {
                 FileEdit::ReplaceSymbolBody {
@@ -2138,8 +2139,9 @@ fn pending_edits_could_create_match(
     let tlen = target.len();
     let t_lines = target.lines().count().max(1);
 
+    type LocalEditWindow<'a> = (usize, usize, Vec<(usize, usize, &'a str)>);
     // Build merged local windows around every pending edit (already sorted by `start`).
-    let mut windows: Vec<(usize, usize, Vec<(usize, usize, &str)>)> = Vec::new();
+    let mut windows: Vec<LocalEditWindow<'_>> = Vec::new();
     let mut est_bytes = 0usize;
     for (&start, (end, rep)) in pending {
         let start_line = file.byte_offset_to_line(start);
@@ -4930,5 +4932,61 @@ pub fn parse_duration_ms(raw: &str) -> Result<u64, String> {
         let after2 = fs::read_to_string(&f).unwrap();
         assert_eq!(after2.matches("pub fn compute").count(), 1, "{after2}");
         assert!(after2.contains("non-positive"), "{after2}");
+    }
+
+    #[test]
+    fn symbol_edit_supports_go_receiver_java_record_and_dot_qualified_lookup() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        let go_file = root.join("srv.go");
+        fs::write(
+            &go_file,
+            "package srv\n\ntype Server struct{}\ntype Client struct{}\n\nfunc (s *Server) Close() error {\n\treturn nil\n}\n\nfunc (c *Client) Close() error {\n\treturn nil\n}\n",
+        )
+        .unwrap();
+
+        // Dot-qualified edit targets only Server::Close, leaving Client::Close untouched.
+        let resp = run_edits(
+            root,
+            vec![FileEdit::ReplaceSymbolBody {
+                path: "srv.go".into(),
+                symbol: "Server.Close".into(),
+                replacement: "func (s *Server) Close() error {\n\tprintln(\"closed\")\n\treturn nil\n}".into(),
+            }],
+        );
+        assert_eq!(resp.edit_status, EditStatus::Committed, "{resp:?}");
+        let go_after = fs::read_to_string(&go_file).unwrap();
+        assert!(go_after.contains("println(\"closed\")"), "{go_after}");
+        assert_eq!(go_after.matches("Close() error").count(), 2, "{go_after}");
+
+        // Non-existent qualified symbol must fail rather than mutating unrelated `Close`.
+        let miss = run_edits(
+            root,
+            vec![FileEdit::ReplaceSymbolBody {
+                path: "srv.go".into(),
+                symbol: "Unknown.Close".into(),
+                replacement: "func (u *Unknown) Close() error { return nil }".into(),
+            }],
+        );
+        assert_ne!(miss.edit_status, EditStatus::Committed, "{miss:?}");
+
+        let java_file = root.join("Order.java");
+        fs::write(
+            &java_file,
+            "package demo;\n\npublic record Order(String id) {\n    public String label() {\n        return id;\n    }\n}\n",
+        )
+        .unwrap();
+        let jresp = run_edits(
+            root,
+            vec![FileEdit::ReplaceSymbolBody {
+                path: "Order.java".into(),
+                symbol: "Order.label".into(),
+                replacement: "public String label() {\n        return \"order:\" + id;\n    }".into(),
+            }],
+        );
+        assert_eq!(jresp.edit_status, EditStatus::Committed, "{jresp:?}");
+        let java_after = fs::read_to_string(&java_file).unwrap();
+        assert!(java_after.contains("\"order:\" + id"), "{java_after}");
     }
 }
