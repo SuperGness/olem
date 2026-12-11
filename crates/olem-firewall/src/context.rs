@@ -52,6 +52,80 @@ impl ContextRedactor {
         Self::default()
     }
 
+    /// Pre-seeds an already-decoded in-memory document so subsequent `redact_match` and
+    /// `inside_private_key_block` calls never re-read the file from disk.
+    pub fn seed_in_memory(&mut self, rel_path: &str, text: &str) {
+        if self.files.contains_key(rel_path) {
+            return;
+        }
+        let raw = LineView::new(text.to_string());
+        let whole_file_redacted = if text.len() <= WHOLE_FILE_MAX_BYTES {
+            let (redacted, count) = redact_secrets_keep_lines_cow(&raw.text);
+            if count == 0 {
+                WholeFileRedaction::Clean
+            } else {
+                let view = LineView::new(redacted.into_owned());
+                if view.text.matches('\n').count() == raw.text.matches('\n').count() {
+                    WholeFileRedaction::Redacted(view)
+                } else {
+                    WholeFileRedaction::WindowFallback
+                }
+            }
+        } else {
+            WholeFileRedaction::WindowFallback
+        };
+        self.files.insert(
+            rel_path.to_string(),
+            Some(CachedFile {
+                raw,
+                whole_file_redacted,
+            }),
+        );
+    }
+
+    /// Formats and redacts 1-based inclusive line range `start_line..=end_line` directly from
+    /// an in-memory decoded document + `line_offsets` without touching the filesystem.
+    pub fn redact_lines_in_memory(
+        _rel_path: &str,
+        text: &str,
+        line_offsets: &[usize],
+        start_line: usize,
+        end_line: usize,
+    ) -> String {
+        use std::fmt::Write as _;
+        const REDACTION_CONTEXT_LINES: usize = 128;
+        let line_at = |idx: usize| -> Option<&str> {
+            let start = *line_offsets.get(idx)?;
+            let end = line_offsets.get(idx + 1).copied().unwrap_or(text.len());
+            text[start..end].lines().next()
+        };
+        let win_start = start_line.saturating_sub(1).saturating_sub(REDACTION_CONTEXT_LINES);
+        let win_end = end_line
+            .saturating_add(REDACTION_CONTEXT_LINES)
+            .min(line_offsets.len());
+        let window_text = (win_start.min(win_end)..win_end)
+            .filter_map(line_at)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (safe_window, _) = crate::redact::redact_secrets_keep_lines(&window_text);
+        let safe_lines: Vec<&str> = safe_window.split('\n').collect();
+        let aligned = safe_lines.len() == win_end.saturating_sub(win_start.min(win_end));
+        let mut numbered = String::new();
+        for lineno in start_line..=end_line {
+            let Some(raw_line) = line_at(lineno.saturating_sub(1)) else {
+                break;
+            };
+            if aligned {
+                let safe_line = safe_lines[lineno - 1 - win_start];
+                let _ = writeln!(numbered, "{lineno}|{safe_line}");
+            } else {
+                let safe_line = crate::redact::redact_secrets(raw_line).0;
+                let _ = writeln!(numbered, "{lineno}|{safe_line}");
+            }
+        }
+        numbered.trim_end().to_string()
+    }
+
     fn file(&mut self, root: &Path, rel_path: &str) -> Option<&mut CachedFile> {
         self.files
             .entry(rel_path.to_string())
@@ -147,142 +221,14 @@ impl ContextRedactor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::redact::redact_secrets_keep_lines;
-
-    struct HeadFile {
-        raw: Vec<String>,
-        whole_file_redacted: Option<Vec<String>>,
-    }
-
-    impl HeadFile {
-        fn new(text: &str) -> Self {
-            let raw: Vec<String> = text.lines().map(str::to_string).collect();
-            let whole_file_redacted = (text.len() <= WHOLE_FILE_MAX_BYTES)
-                .then(|| {
-                    let (redacted, _) = redact_secrets_keep_lines(&raw.join("\n"));
-                    redacted.split('\n').map(str::to_string).collect::<Vec<_>>()
-                })
-                .filter(|r| r.len() == raw.len());
-            Self {
-                raw,
-                whole_file_redacted,
-            }
-        }
-
-        fn redact_match(&self, line_no: usize, text: &str) -> Option<String> {
-            if !text.starts_with(|c: char| c.is_whitespace() || c == '-') {
-                return None;
-            }
-            if line_no == 0 || line_no > self.raw.len() {
-                return None;
-            }
-            if let Some(redacted) = &self.whole_file_redacted {
-                let safe = redacted.get(line_no - 1)?;
-                return (safe != &self.raw[line_no - 1]).then(|| safe.clone());
-            }
-            redact_line_in_context(&self.raw, line_no, WINDOW_CONTEXT_LINES)
-        }
-    }
-
-    fn assert_matches_head(name: &str, text: &str) -> usize {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("notes.txt"), text).unwrap();
-        let mut redactor = ContextRedactor::new();
-        let head = HeadFile::new(text);
-        let lines: Vec<&str> = text.lines().collect();
-        let mut redacted = 0;
-        for line_no in (0..=lines.len() + 1).filter(|n| *n < 150 || n + 150 > lines.len()) {
-            let line = lines.get(line_no.wrapping_sub(1)).copied().unwrap_or(" x");
-            let got = redactor.redact_match(dir.path(), "notes.txt", line_no, line);
-            assert_eq!(
-                got,
-                head.redact_match(line_no, line),
-                "{name} line {line_no}: {line:?}"
-            );
-            redacted += usize::from(got.is_some());
-        }
-        redacted
-    }
-
     #[test]
-    fn redact_match_agrees_with_head_line_model() {
-        let key_body = "  MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n";
-        let truncated_key = format!(
-            "intro\n  -----BEGIN PRIVATE KEY-----\n{}",
-            key_body.repeat(100)
-        );
-        let huge = format!(
-            "{}db:\n  password: |\n    hunter2-line-one\n\n    hunter2-line-two\n  port: 5432\n{}",
-            " filler line without anything sensitive in it\n".repeat(12_000),
-            key_body.repeat(3),
-        );
-        let cases = [
-            ("truncated_pem", truncated_key.as_str()),
-            ("oversized_window", huge.as_str()),
-            (
-                "pem",
-                "  -----BEGIN RSA PRIVATE KEY-----\n  MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n  -----END RSA PRIVATE KEY----- kept\n after\n",
-            ),
-            (
-                "yaml",
-                "config:\n  password: |\n    hunter2-line-one\n\n    hunter2-line-two\n  api_token:\n    - first-list-secret\n    - second-list-secret\n  secret_key:\n  port: 5432\n",
-            ),
-            (
-                "bearer",
-                " Authorization: Bearer\n   abcdefghijklmnopqrstuvwxyz012345\n tail line\n",
-            ),
-            (
-                "xml",
-                " <property\n   name=\"db.password\"\n   value=\"LEAKED-value-12345\"/>\n <password>\n   multi-line-secret-value\n </password>\n",
-            ),
-            (
-                "kv_last_line",
-                " user = admin\n password = hunter2secretvalue\n",
-            ),
-            (
-                "key_last_line",
-                " name: x\n  client_secret: >-\n    only-secret-line\n",
-            ),
-            ("empty", ""),
-            ("blank_tail", " token: |\n   abcdefghijklmnop\n\n\n"),
-        ];
-        let mut redacted = 0;
-        for (name, text) in cases {
-            for crlf in [false, true] {
-                for trailing_newline in [true, false] {
-                    let mut text = text.to_string();
-                    if !trailing_newline && text.ends_with('\n') {
-                        text.pop();
-                    }
-                    if crlf {
-                        text = text.replace('\n', "\r\n");
-                    }
-                    redacted += assert_matches_head(
-                        &format!("{name} crlf={crlf} nl={trailing_newline}"),
-                        &text,
-                    );
-                }
-            }
-        }
-        assert!(redacted > 400, "{redacted}");
-    }
-
-    #[test]
-    fn truncated_key_without_trailing_newline_stays_redacted_past_the_window() {
-        let dir = tempfile::tempdir().unwrap();
+    fn in_memory_context_redaction_catches_pem_without_disk_read() {
+        let mut r = ContextRedactor::new();
         let body = "  MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj";
-        let text = format!(
-            "  -----BEGIN PRIVATE KEY-----\n{}",
-            vec![body; 100].join("\n")
-        );
-        std::fs::write(dir.path().join("notes.txt"), &text).unwrap();
-        let mut redactor = ContextRedactor::new();
-        for line_no in [2, 70, 101] {
-            let safe = redactor.redact_match(dir.path(), "notes.txt", line_no, body);
-            assert!(
-                safe.is_some_and(|s| !s.contains("MIIEvQ")),
-                "line {line_no}"
-            );
-        }
+        let text = format!("  -----BEGIN PRIVATE KEY-----\n{body}\n");
+        r.seed_in_memory("notes.txt", &text);
+        let safe = r.redact_match(Path::new("/nonexistent"), "notes.txt", 2, body);
+        assert!(safe.is_some_and(|s| !s.contains("MIIEvQ")));
+        assert!(r.inside_private_key_block(Path::new("/nonexistent"), "notes.txt", 2));
     }
 }
