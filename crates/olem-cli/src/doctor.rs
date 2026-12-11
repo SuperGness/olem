@@ -1,8 +1,8 @@
 use anyhow::Result;
 use olem_host::{
-    DaemonClient, GlobalHostPaths, detect_installed_hosts, extract_managed_block_version,
-    find_olem_in_path, tool_definitions_for_mode, tool_definitions_with_options,
-    tool_definitions_with_sidecar,
+    ConflictSeverity, DaemonClient, DetectedConflict, GlobalHostPaths, detect_installed_hosts,
+    extract_managed_block_version, find_olem_in_path, scan_host_conflicts,
+    tool_definitions_for_mode, tool_definitions_with_options, tool_definitions_with_sidecar,
 };
 use olem_proto::{DAEMON_PROTOCOL_VERSION, DaemonRequest, DaemonResponse, OlemMode, discover_repo};
 use serde::Serialize;
@@ -29,6 +29,8 @@ pub struct HostHealth {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_version: Option<String>,
     pub rules_up_to_date: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<DetectedConflict>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub advisories: Vec<String>,
 }
@@ -178,6 +180,29 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
     let detected_set = detect_installed_hosts(&gp);
     let repo = discover_repo(root);
     let ws = &repo.worktree_root;
+    let all_conflicts = scan_host_conflicts(&gp, ws);
+    let collect_host_conflicts = |host_id: &str, advisories: &mut Vec<String>| -> Vec<DetectedConflict> {
+        let host_conflicts: Vec<DetectedConflict> = all_conflicts
+            .iter()
+            .filter(|c| c.host == host_id)
+            .cloned()
+            .collect();
+        for c in &host_conflicts {
+            let sev = match c.severity {
+                ConflictSeverity::HardConflict => "conflict",
+                ConflictSeverity::SoftOverlap => "overlap",
+            };
+            advisories.push(format!(
+                "[{sev}] '{}' ({}, {}) in '{}': {}",
+                c.plugin_id,
+                c.scope,
+                c.kind,
+                c.config_path.display(),
+                c.summary
+            ));
+        }
+        host_conflicts
+    };
 
     let mut hosts = Vec::new();
     let mut recommendations = Vec::new();
@@ -210,26 +235,20 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
                 cur_ver
             ));
         }
-        if (global_cfg || ws_cfg)
-            && gp
-                .agy_config_dir
-                .join("plugins")
-                .join("agy-fast")
-                .join("plugin.json")
-                .is_file()
-        {
-            advisories.push(
-                "Detected global 'agy-fast' alongside Olem: disabling overlapping batch plugins in Antigravity Customizations saves ~4.1k Turn-1 prompt tokens."
-                    .to_string(),
-            );
-        }
+        let is_detected = detected_set.contains(&"agy") || global_cfg || ws_cfg;
+        let conflicts = if is_detected {
+            collect_host_conflicts("agy", &mut advisories)
+        } else {
+            Vec::new()
+        };
         hosts.push(HostHealth {
             host: "agy".to_string(),
-            detected: detected_set.contains(&"agy") || global_cfg || ws_cfg,
+            detected: is_detected,
             global_configured: global_cfg,
             workspace_configured: ws_cfg,
             rules_version: rver,
             rules_up_to_date: up_to_date,
+            conflicts,
             advisories,
         });
     }
@@ -248,13 +267,20 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
                 cur_ver
             ));
         }
+        let is_detected = detected_set.contains(&"claude") || global_cfg || ws_cfg;
+        let conflicts = if is_detected {
+            collect_host_conflicts("claude", &mut advisories)
+        } else {
+            Vec::new()
+        };
         hosts.push(HostHealth {
             host: "claude".to_string(),
-            detected: detected_set.contains(&"claude") || global_cfg || ws_cfg,
+            detected: is_detected,
             global_configured: global_cfg,
             workspace_configured: ws_cfg,
             rules_version: rver,
             rules_up_to_date: up_to_date,
+            conflicts,
             advisories,
         });
     }
@@ -273,13 +299,20 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
                 cur_ver
             ));
         }
+        let is_detected = detected_set.contains(&"codex") || global_cfg || ws_cfg;
+        let conflicts = if is_detected {
+            collect_host_conflicts("codex", &mut advisories)
+        } else {
+            Vec::new()
+        };
         hosts.push(HostHealth {
             host: "codex".to_string(),
-            detected: detected_set.contains(&"codex") || global_cfg || ws_cfg,
+            detected: is_detected,
             global_configured: global_cfg,
             workspace_configured: ws_cfg,
             rules_version: rver,
             rules_up_to_date: up_to_date,
+            conflicts,
             advisories,
         });
     }
@@ -300,15 +333,34 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
                 cur_ver
             ));
         }
+        let is_detected = detected_set.contains(&"dsh") || global_cfg || ws_cfg;
+        let conflicts = if is_detected {
+            collect_host_conflicts("dsh", &mut advisories)
+        } else {
+            Vec::new()
+        };
         hosts.push(HostHealth {
             host: "dsh".to_string(),
-            detected: detected_set.contains(&"dsh") || global_cfg || ws_cfg,
+            detected: is_detected,
             global_configured: global_cfg,
             workspace_configured: ws_cfg,
             rules_version: rver,
             rules_up_to_date: up_to_date,
+            conflicts,
             advisories,
         });
+    }
+
+    let hard_conflict_tokens: usize = hosts
+        .iter()
+        .flat_map(|h| h.conflicts.iter())
+        .filter(|c| c.severity == ConflictSeverity::HardConflict)
+        .map(|c| c.estimated_turn1_tokens)
+        .sum();
+    if hard_conflict_tokens > 0 {
+        recommendations.push(format!(
+            "Detected overlapping hard-conflict plugins/rules across configured hosts (~{hard_conflict_tokens} Turn-1 tokens). Run `olem setup` (or `olem setup --disable-conflicts`) to back up and disable them safely."
+        ));
     }
 
     let any_configured = hosts

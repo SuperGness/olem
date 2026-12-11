@@ -7,13 +7,13 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use olem_graph::{build_l0_map_fast, compute_worktree_l0_stamp};
 use olem_host::{
-    DaemonClient, DaemonServer, GlobalHostPaths, InstallOptions, OlemEngine,
-    detect_host_statuses, detect_workspace_host_statuses, install_agy, install_agy_global,
-    install_claude, install_claude_global, install_codex, install_codex_global, install_dsh,
-    install_dsh_global, install_dsh_profile, run_stdio_mcp_global_with_options, run_stdio_mcp_with_options,
-    uninstall_agy, uninstall_agy_global, uninstall_claude, uninstall_claude_global,
-    uninstall_codex, uninstall_codex_global, uninstall_dsh, uninstall_dsh_global,
-    uninstall_dsh_profile,
+    ConflictSeverity, DaemonClient, DaemonServer, GlobalHostPaths, InstallOptions, OlemEngine,
+    detect_host_statuses, detect_workspace_host_statuses, disable_hard_conflicts, install_agy,
+    install_agy_global, install_claude, install_claude_global, install_codex, install_codex_global,
+    install_dsh, install_dsh_global, install_dsh_profile, run_stdio_mcp_global_with_options,
+    run_stdio_mcp_with_options, scan_host_conflicts, uninstall_agy, uninstall_agy_global,
+    uninstall_claude, uninstall_claude_global, uninstall_codex, uninstall_codex_global,
+    uninstall_dsh, uninstall_dsh_global, uninstall_dsh_profile,
 };
 use olem_proto::{
     ApplyRequest, DaemonRequest, DaemonResponse, DecodedFile, ExploreQuery, ExploreRequest,
@@ -229,6 +229,9 @@ enum Commands {
         dsh_profile: Option<String>,
         #[arg(long)]
         dsh_home: Option<PathBuf>,
+        /// Back up and disable detected hard-conflict plugins/rules on configured hosts without prompting.
+        #[arg(long, default_value_t = false)]
+        disable_conflicts: bool,
         #[arg(long, default_value_t = false)]
         dry_run: bool,
         #[arg(long, default_value_t = false)]
@@ -500,6 +503,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
             binary,
             dsh_profile,
             dsh_home,
+            disable_conflicts,
             dry_run,
             json: as_json,
         } => {
@@ -584,7 +588,14 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
             };
 
             let mut reports = Vec::new();
+            let mut selected_host_ids: Vec<&'static str> = Vec::new();
             for h in selected_hosts {
+                selected_host_ids.push(match h {
+                    CliHost::Agy => "agy",
+                    CliHost::Claude => "claude",
+                    CliHost::Codex => "codex",
+                    CliHost::Dsh => "dsh",
+                });
                 let rep = match h {
                     CliHost::Agy => install_agy_global(&gpaths, &bin, olem_mode, dry_run)?,
                     CliHost::Claude => install_claude_global(&gpaths, &bin, olem_mode, dry_run)?,
@@ -600,6 +611,23 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                 reports.push(rep);
             }
 
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let detected_hard_conflicts: Vec<_> = scan_host_conflicts(&gpaths, &cwd)
+                .into_iter()
+                .filter(|c| {
+                    c.severity == ConflictSeverity::HardConflict
+                        && selected_host_ids.contains(&c.host)
+                })
+                .collect();
+            let conflict_actions = if disable_conflicts {
+                disable_hard_conflicts(&detected_hard_conflicts, dry_run)?
+            } else if !yes && !as_json && !detected_hard_conflicts.is_empty() && setup_ui::is_interactive_setup_terminal() {
+                let chosen = setup_ui::prompt_conflict_selection(&detected_hard_conflicts)?;
+                disable_hard_conflicts(&chosen, dry_run)?
+            } else {
+                Vec::new()
+            };
+
             if as_json {
                 println!(
                     "{}",
@@ -609,6 +637,8 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                         "mode": olem_mode,
                         "dry_run": dry_run,
                         "reports": reports,
+                        "detected_hard_conflicts": detected_hard_conflicts,
+                        "conflict_actions": conflict_actions,
                     }))?
                 );
             } else {
@@ -629,6 +659,18 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                             eprintln!("  [note] {w}");
                         }
                     }
+                }
+                if !conflict_actions.is_empty() {
+                    println!("\nDisabled overlapping hard-conflict entries (backups saved as .olem.bak):");
+                    for act in &conflict_actions {
+                        println!("  [OK] {}/{}: {} ({})", act.host, act.plugin_id, act.action, act.config_path.display());
+                    }
+                } else if !detected_hard_conflicts.is_empty() {
+                    let tokens: usize = detected_hard_conflicts.iter().map(|c| c.estimated_turn1_tokens).sum();
+                    println!(
+                        "\n[note] Detected {} overlapping hard-conflict plugin/rule entry(ies) (~{tokens} Turn-1 tokens). Run `olem doctor` to inspect or `olem setup --disable-conflicts` to back up and disable them.",
+                        detected_hard_conflicts.len()
+                    );
                 }
                 println!(
                     "\nRun `olem doctor` anytime to verify host connections and daemon health."
@@ -2976,6 +3018,7 @@ mod tests {
                 binary: None,
                 dsh_profile: None,
                 dsh_home: None,
+                disable_conflicts: false,
                 dry_run: true,
                 json: true,
             },

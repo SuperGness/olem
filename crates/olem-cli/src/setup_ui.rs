@@ -1,6 +1,85 @@
 use anyhow::Result;
-use olem_host::DetectedHostInfo;
+use olem_host::{DetectedConflict, DetectedHostInfo};
 use std::io::{self, BufRead, IsTerminal, Write};
+
+#[derive(Debug, Clone)]
+pub struct ConflictCheckboxState {
+    pub conflicts: Vec<DetectedConflict>,
+    pub checked: Vec<bool>,
+}
+
+impl ConflictCheckboxState {
+    pub fn new(conflicts: Vec<DetectedConflict>) -> Self {
+        let len = conflicts.len();
+        Self {
+            conflicts,
+            checked: vec![false; len],
+        }
+    }
+
+    pub fn selected(&self) -> Vec<DetectedConflict> {
+        self.conflicts
+            .iter()
+            .zip(self.checked.iter())
+            .filter_map(|(c, &on)| on.then(|| c.clone()))
+            .collect()
+    }
+}
+
+/// Interactive fallback prompt allowing the user to opt in to backing up and disabling detected hard conflicts.
+pub fn prompt_conflict_selection(conflicts: &[DetectedConflict]) -> Result<Vec<DetectedConflict>> {
+    if conflicts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut state = ConflictCheckboxState::new(conflicts.to_vec());
+    let mut stdout = io::stdout();
+    let total_tokens: usize = conflicts.iter().map(|c| c.estimated_turn1_tokens).sum();
+    writeln!(
+        stdout,
+        "\nDetected {} overlapping hard-conflict plugin/rule entry(ies) (~{total_tokens} Turn-1 tokens):",
+        conflicts.len()
+    )?;
+    for (i, c) in state.conflicts.iter().enumerate() {
+        writeln!(
+            stdout,
+            "  [{}] ({}/{}) '{}' in {} — {}",
+            i + 1,
+            c.host,
+            c.kind,
+            c.plugin_id,
+            c.config_path.display(),
+            c.summary
+        )?;
+    }
+    write!(
+        stdout,
+        "Back up (.olem.bak) and disable? Enter numbers (e.g. `1 2`), `a` for all, or Enter to keep all: "
+    )?;
+    stdout.flush()?;
+
+    let mut line = String::new();
+    let stdin = io::stdin();
+    let _ = stdin.lock().read_line(&mut line)?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() || matches!(trimmed.to_ascii_lowercase().as_str(), "n" | "no" | "q" | "skip") {
+        return Ok(Vec::new());
+    }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "a" | "all" | "y" | "yes") {
+        for c in &mut state.checked {
+            *c = true;
+        }
+        return Ok(state.selected());
+    }
+    for tok in trimmed.split([',', ' ', '\t']).filter(|s| !s.is_empty()) {
+        if let Ok(num) = tok.parse::<usize>()
+            && num >= 1
+            && num <= state.conflicts.len()
+        {
+            state.checked[num - 1] = true;
+        }
+    }
+    Ok(state.selected())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptOutcome {

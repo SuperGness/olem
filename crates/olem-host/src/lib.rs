@@ -1,9 +1,15 @@
+pub mod conflicts;
 pub mod daemon;
 pub mod engine;
 mod followup;
 pub mod installer;
 pub mod jsonrpc;
 pub mod mcp;
+
+pub use conflicts::{
+    ConflictDisableAction, ConflictSeverity, DetectedConflict, disable_hard_conflicts,
+    scan_host_conflicts,
+};
 
 pub use daemon::{DaemonClient, DaemonServer, DaemonSessionClient};
 pub use engine::{CommitFaultBoundary, OlemEngine, VerifyStartOutcome};
