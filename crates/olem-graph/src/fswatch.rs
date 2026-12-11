@@ -796,6 +796,23 @@ pub(crate) fn ensure_root_watcher(
     Some(cur_seq)
 }
 
+/// Ensures a native OS watcher is attached to `canon_root` and returns the current sequence number
+/// for `olem-verify` freeze-window taint fast-path checking.
+pub fn ensure_verify_watch_seq(canon_root: &Path) -> Option<u64> {
+    ensure_root_watcher(canon_root, None)
+}
+
+/// Synchronously flushes pending OS filesystem events for `canon_root` and reports whether zero
+/// filesystem mutations occurred since `since_seq` (`Some(true)` = provably clean window,
+/// `Some(false)` = events or overflow observed, `None` = native watcher unavailable).
+pub fn verify_watch_window_clean(canon_root: &Path, since_seq: u64) -> Option<bool> {
+    match query_watch_delta(canon_root, since_seq) {
+        WatchDelta::Events { events, .. } => Some(events.is_empty()),
+        WatchDelta::Overflow(_) => Some(false),
+        WatchDelta::Unsupported => None,
+    }
+}
+
 /// `(accepted, dropped, overflows)` event counters for the root watcher (test observability).
 #[doc(hidden)]
 pub fn watch_event_counters(canon_root: &Path) -> Option<(u64, u64, u64)> {

@@ -24,7 +24,7 @@ pub use cochange::{
     COCHANGE_MAX_COMMITS, COCHANGE_MAX_FILES_PER_COMMIT, COCHANGE_MIN_CONFIDENCE,
     COCHANGE_MIN_SUPPORT, compute_cochanges,
 };
-pub use fswatch::watch_event_counters;
+pub use fswatch::{ensure_verify_watch_seq, verify_watch_window_clean, watch_event_counters};
 pub use grammars::{AstLang, dynamic_grammar_dir, parse_tree, ts_language};
 pub use impact::{ImpactInput, analyze_impact, analyze_impact_shared};
 pub use map::{

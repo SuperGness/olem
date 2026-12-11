@@ -28,6 +28,14 @@ const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 120;
 const MAX_CONCURRENT_SNAPSHOTS: usize = 4;
 const MAX_STREAM_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 
+static VERIFY_FSWATCH_FASTPATH_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Returns how many `olem_verify` runs skipped redundant pre/post full-tree walks via `fswatch`.
+pub fn verify_fswatch_fastpath_hits() -> u64 {
+    VERIFY_FSWATCH_FASTPATH_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn snapshot_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_SNAPSHOTS)))
@@ -120,7 +128,7 @@ pub async fn run_verify_with_hook(
     freeze_hook: FreezeWindowHook<'_>,
 ) -> Result<VerifyResponse> {
     let started = Instant::now();
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_root = olem_proto::normalize_canon_path(root);
     let repo = discover_repo(&canon_root);
 
     let mut shell_checks = Vec::new();
@@ -141,10 +149,24 @@ pub async fn run_verify_with_hook(
     }
 
     let expected_keys: Vec<String> = request.expected_post_apply_hashes.keys().cloned().collect();
-    let (pre_stamps, pre_node_dep_key) = {
+    let watch_seq_before = freeze_hook
+        .is_none()
+        .then(|| olem_graph::ensure_verify_watch_seq(&canon_root))
+        .flatten();
+    let (pre_stamps, pre_node_dep_key) = if watch_seq_before.is_some() {
+        let r = canon_root.clone();
+        let dep = tokio::task::spawn_blocking(move || compute_node_dep_key(&r))
+            .await
+            .context("pre-freeze node_dep worker panicked")?;
+        (None, dep)
+    } else {
         let (r, k) = (canon_root.clone(), expected_keys.clone());
-        tokio::task::spawn_blocking(move || (collect_worktree_stamps(&r, &k), compute_node_dep_key(&r)))
-            .await.context("pre-freeze stamp worker panicked")?
+        let (st, dep) = tokio::task::spawn_blocking(move || {
+            (collect_worktree_stamps(&r, &k), compute_node_dep_key(&r))
+        })
+        .await
+        .context("pre-freeze stamp worker panicked")?;
+        (Some(st), dep)
     };
     if let Some(hook) = freeze_hook { hook(&canon_root); }
 
@@ -157,12 +179,20 @@ pub async fn run_verify_with_hook(
         let (r, rp, k) = (canon_root.clone(), repo.clone(), expected_keys.clone());
         tokio::task::spawn_blocking(move || -> Result<_> {
             let snap = create_frozen_snapshot_for_repo(&r, &rp, &k, true)?;
-            let post = collect_worktree_stamps(&r, &k);
             let post_dep = compute_node_dep_key(&r);
+            let fast_clean = watch_seq_before
+                .and_then(|seq| olem_graph::verify_watch_window_clean(&r, seq))
+                .unwrap_or(false);
+            let post = if fast_clean {
+                VERIFY_FSWATCH_FASTPATH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            } else {
+                Some(collect_worktree_stamps(&r, &k))
+            };
             Ok((snap, post, post_dep))
         }).await.context("snapshot worker task panicked")??
     };
-    let snap_path = fs::canonicalize(frozen.temp_dir.path()).unwrap_or_else(|_| frozen.temp_dir.path().to_path_buf());
+    let snap_path = olem_proto::normalize_canon_path(frozen.temp_dir.path());
 
     let mut taint_msg: Option<(String, &'static str)> = None;
     for (rel_path, expected_hash) in &request.expected_post_apply_hashes {
@@ -180,7 +210,11 @@ pub async fn run_verify_with_hook(
             break;
         }
     }
-    if taint_msg.is_none() && let Some(drift_path) = first_worktree_stamp_drift(&pre_stamps, &post_stamps) {
+    if taint_msg.is_none()
+        && let Some(ref post) = post_stamps
+        && let Some(drift_path) =
+            first_worktree_stamp_drift(pre_stamps.as_ref().unwrap_or(&frozen.file_stamps), post)
+    {
         taint_msg = Some((
             format!(
                 "[Verify Aborted: tainted_by_concurrent_edit] Concurrent external edit modified '{}' during verification snapshot '{}' freeze window. Re-run olem_verify to verify current workspace.",
@@ -395,6 +429,7 @@ struct FrozenSnapshot {
     temp_dir: SnapshotTempDir,
     input_snapshot_id: String,
     file_hashes: BTreeMap<String, String>,
+    file_stamps: HashMap<String, FileStamp>,
     cow_backend: String,
 }
 
@@ -2637,8 +2672,9 @@ fn try_acquire_persistent_snapshot_slot(repo: &olem_proto::RepoIdentity, cache_r
     Some((slot_root, work_dir, lock))
 }
 
-fn sync_one_snapshot_file(src: &Path, dst: &Path, now_secs: i64, prev_entry: Option<&ManifestFileEntry>) -> Result<(bool, bool, ManifestFileEntry)> {
+fn sync_one_snapshot_file(src: &Path, dst: &Path, now_secs: i64, prev_entry: Option<&ManifestFileEntry>) -> Result<(bool, bool, ManifestFileEntry, FileStamp)> {
     let src_meta = fs::symlink_metadata(src)?;
+    let src_stamp = file_stamp_from_meta(&src_meta);
     let mode = file_mode_from_meta(&src_meta);
     let (src_secs, src_nanos, src_len) = metadata_mtime_tuple(&src_meta).unwrap_or((0, 0, src_meta.len()));
     if let Some(prev) = prev_entry
@@ -2648,14 +2684,14 @@ fn sync_one_snapshot_file(src: &Path, dst: &Path, now_secs: i64, prev_entry: Opt
         && ds == prev.dst_mtime_secs && dn == prev.dst_mtime_nanos && dl == src_len
     {
         if src_secs > 0 && now_secs.saturating_sub(2) > src_secs && prev.src_mtime_secs == src_secs && prev.src_mtime_nanos == src_nanos {
-            return Ok((prev.was_cow, true, prev.clone()));
+            return Ok((prev.was_cow, true, prev.clone(), src_stamp));
         }
         let fresh_hash = hash_file_streaming(src)?;
         if fresh_hash == prev.blake3_hash {
             return Ok((prev.was_cow, true, ManifestFileEntry {
                 src_mtime_secs: src_secs, src_mtime_nanos: src_nanos, dst_mtime_secs: ds, dst_mtime_nanos: dn,
                 len: src_len, mode, blake3_hash: fresh_hash, was_cow: prev.was_cow,
-            }));
+            }, src_stamp));
         }
     }
     if let Some(parent) = dst.parent() { fs::create_dir_all(parent)?; }
@@ -2677,7 +2713,7 @@ fn sync_one_snapshot_file(src: &Path, dst: &Path, now_secs: i64, prev_entry: Opt
     Ok((is_cow, false, ManifestFileEntry {
         src_mtime_secs: src_secs, src_mtime_nanos: src_nanos, dst_mtime_secs: dst_secs, dst_mtime_nanos: dst_nanos,
         len: src_len, mode, blake3_hash: hash, was_cow: is_cow,
-    }))
+    }, src_stamp))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2717,7 +2753,7 @@ fn create_frozen_snapshot_for_repo_in_cache(
     };
     let snap_root = match &backing { SnapshotBacking::Ephemeral(t) => t.path().to_path_buf(), SnapshotBacking::Persistent { work_dir, .. } => work_dir.clone() };
     let now_secs = current_epoch_secs() as i64;
-    let (mut file_hashes, mut file_modes, mut dir_modes, mut symlink_targets) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut file_hashes, mut file_stamps, mut file_modes, mut dir_modes, mut symlink_targets) = (BTreeMap::new(), HashMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     let (mut next_manifest_files, mut cow_count, mut regular_count) = (HashMap::new(), 0usize, 0usize);
     enum SnapItem { File { src: PathBuf, dst: PathBuf, rel_norm: String }, DirError(anyhow::Error) }
     let mut items = Vec::new();
@@ -2779,10 +2815,11 @@ fn create_frozen_snapshot_for_repo_in_cache(
         match (item, result) {
             (SnapItem::DirError(err), _) => return Err(err),
             (SnapItem::File { dst, rel_norm, .. }, Some(res)) => match res {
-                Ok((is_cow, _, em)) => {
+                Ok((is_cow, _, em, stamp)) => {
                     if is_cow { cow_count += 1; } else { regular_count += 1; }
                     file_modes.insert(rel_norm.clone(), em.mode);
                     file_hashes.insert(rel_norm.clone(), em.blake3_hash.clone());
+                    file_stamps.insert(rel_norm.clone(), stamp);
                     next_manifest_files.insert(rel_norm, em);
                 }
                 Err(e) if is_permission_denied_err(&e) && !is_critical_verify_path(&rel_norm, explicit_expected_paths) => remove_path_any(&dst),
@@ -2795,11 +2832,12 @@ fn create_frozen_snapshot_for_repo_in_cache(
         let norm = rel_str.replace('\\', "/");
         if file_hashes.contains_key(&norm) { continue; }
         if let Ok(c) = fs::canonicalize(canon_root.join(&norm)) && c.starts_with(&canon_root) && c.is_file() && !is_sensitive_path(&c) {
-            let (is_cow, _, em) = sync_one_snapshot_file(&c, &snap_root.join(&norm), now_secs, prev_manifest.files.get(&norm))?;
+            let (is_cow, _, em, stamp) = sync_one_snapshot_file(&c, &snap_root.join(&norm), now_secs, prev_manifest.files.get(&norm))?;
             if is_cow { cow_count += 1; } else { regular_count += 1; }
             record_ancestor_dir_modes(&canon_root, &norm, &mut dir_modes);
             file_modes.insert(norm.clone(), em.mode);
             file_hashes.insert(norm.clone(), em.blake3_hash.clone());
+            file_stamps.insert(norm.clone(), stamp);
             next_manifest_files.insert(norm, em);
         }
     }
@@ -2854,7 +2892,7 @@ fn create_frozen_snapshot_for_repo_in_cache(
     Ok(FrozenSnapshot {
         temp_dir: SnapshotTempDir { backing, restricted_dirs },
         input_snapshot_id: compute_manifest_snapshot_id(&file_hashes, &file_modes, &dir_modes, &symlink_targets),
-        file_hashes, cow_backend,
+        file_hashes, file_stamps, cow_backend,
     })
 }
 
