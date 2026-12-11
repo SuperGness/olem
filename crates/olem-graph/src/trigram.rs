@@ -23,8 +23,97 @@ const TRIGRAM_CACHE_MAX_ROOTS: usize = 4;
 const TRIGRAM_CACHE_MAX_TOTAL_BYTES: usize = 96 * 1024 * 1024;
 // Builder maps cost up to ~9x the finished index, so they get a wider ceiling than the cache budget.
 const TRIGRAM_BUILD_TRANSIENT_FACTOR: usize = 16;
-const FINISHED_DICT_ENTRY_BYTES: usize = std::mem::size_of::<(u32, (u32, u32))>();
+const FINISHED_DICT_ENTRY_BYTES: usize = std::mem::size_of::<(u32, u32, u32)>();
 const UNIVERSAL_STOP_OFFSET: u32 = u32::MAX;
+
+/// Dense sorted trigram dictionary (`12 B/entry`, zero `HashMap` bucket overhead) accelerated
+/// by a 256-entry high-byte prefix table so every lookup binary-searches ~1/256th of entries.
+struct FlatTrigramDict {
+    entries: Box<[(u32, u32, u32)]>,
+    buckets: [u32; 257],
+}
+
+impl FlatTrigramDict {
+    fn from_unsorted(mut entries: Vec<(u32, u32, u32)>) -> Self {
+        entries.sort_unstable_by_key(|&(tri, _, _)| tri);
+        Self::from_sorted(entries)
+    }
+
+    fn from_sorted(entries: Vec<(u32, u32, u32)>) -> Self {
+        let mut counts = [0u32; 256];
+        for &(tri, _, _) in &entries {
+            counts[((tri >> 16) & 0xFF) as usize] += 1;
+        }
+        let mut buckets = [0u32; 257];
+        let mut acc = 0u32;
+        for i in 0..256 {
+            buckets[i] = acc;
+            acc = acc.saturating_add(counts[i]);
+        }
+        buckets[256] = acc;
+        Self {
+            entries: entries.into_boxed_slice(),
+            buckets,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn get(&self, tri: u32) -> Option<(u32, u32)> {
+        let b = ((tri >> 16) & 0xFF) as usize;
+        let lo = self.buckets[b] as usize;
+        let hi = self.buckets[b + 1] as usize;
+        let slice = &self.entries[lo..hi];
+        slice
+            .binary_search_by_key(&tri, |&(t, _, _)| t)
+            .ok()
+            .map(|idx| (slice[idx].1, slice[idx].2))
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = &(u32, u32, u32)> {
+        self.entries.iter()
+    }
+}
+
+enum TrigramArenaBacking {
+    Owned(Vec<u8>),
+    Mapped {
+        mmap: Arc<olem_proto::ReadOnlyMmap>,
+        offset: usize,
+        len: usize,
+    },
+}
+
+impl TrigramArenaBacking {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Mapped { mmap, offset, len } => &mmap.as_slice()[*offset..*offset + *len],
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.len(),
+            Self::Mapped { len, .. } => *len,
+        }
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.capacity(),
+            Self::Mapped { len, .. } => *len,
+        }
+    }
+}
 
 #[inline]
 pub fn pack_trigram_lower(b0: u8, b1: u8, b2: u8) -> u32 {
@@ -171,9 +260,9 @@ struct TrigramSyncState {
 pub struct RootTrigramIndex {
     base_files: Arc<Vec<WalkedFileEntry>>,
     oversize_base_fids: Vec<u32>,
-    /// `tri -> (byte_offset, byte_len)` into `arena`, or `(UNIVERSAL_STOP_OFFSET, df)` for stop-trigrams.
-    dict: HashMap<u32, (u32, u32)>,
-    arena: Vec<u8>,
+    /// Compact sorted `tri -> (byte_offset, byte_len)` into `arena`, or `(UNIVERSAL_STOP_OFFSET, df)` for stop-trigrams.
+    dict: FlatTrigramDict,
+    arena: TrigramArenaBacking,
     approx_bytes: usize,
     build_generation: u64,
     last_access: AtomicU64,
@@ -407,24 +496,27 @@ impl RootTrigramIndex {
             return Err(TrigramBuildError::OverBudget);
         }
 
-        let mut dict = HashMap::with_capacity(total_dict_entries);
+        let mut dict_entries_vec = Vec::with_capacity(total_dict_entries);
         let mut arena = Vec::with_capacity(total_arena_bytes);
         for map in shard_maps {
             for (tri, builder) in map {
                 if builder.dropped {
-                    dict.insert(tri, (UNIVERSAL_STOP_OFFSET, builder.df));
+                    dict_entries_vec.push((tri, UNIVERSAL_STOP_OFFSET, builder.df));
                 } else {
                     let off = arena.len() as u32;
                     let len = builder.buf.len() as u32;
                     arena.extend_from_slice(&builder.buf);
-                    dict.insert(tri, (off, len));
+                    dict_entries_vec.push((tri, off, len));
                 }
             }
         }
         arena.shrink_to_fit();
+        let dict = FlatTrigramDict::from_unsorted(dict_entries_vec);
+        let arena = TrigramArenaBacking::Owned(arena);
 
-        let approx_bytes = arena.capacity()
-            + dict.capacity() * FINISHED_DICT_ENTRY_BYTES
+        let approx_bytes = arena.heap_bytes()
+            + dict.len() * FINISHED_DICT_ENTRY_BYTES
+            + std::mem::size_of::<[u32; 257]>()
             + stamps.capacity() * std::mem::size_of::<Option<FileStamp>>()
             + oversize_fids.capacity() * std::mem::size_of::<u32>();
         if approx_bytes > budget {
@@ -1011,13 +1103,14 @@ fn encode_persisted_index(
         put_u32(&mut body, f);
     }
     put_u32(&mut body, idx.dict.len() as u32);
-    for (&tri, &(off, len)) in &idx.dict {
+    for &(tri, off, len) in idx.dict.iter() {
         put_u32(&mut body, tri);
         put_u32(&mut body, off);
         put_u32(&mut body, len);
     }
-    body.extend_from_slice(&(idx.arena.len() as u64).to_le_bytes());
-    body.extend_from_slice(&idx.arena);
+    let arena_bytes = idx.arena.as_slice();
+    body.extend_from_slice(&(arena_bytes.len() as u64).to_le_bytes());
+    body.extend_from_slice(arena_bytes);
 
     let mut out = Vec::with_capacity(PERSIST_HEADER_LEN + body.len());
     out.extend_from_slice(PERSIST_MAGIC);
@@ -1057,7 +1150,11 @@ impl<'a> ByteReader<'a> {
     }
 }
 
-fn decode_persisted_index(canon_root: &Path, raw: &[u8]) -> Option<Arc<RootTrigramIndex>> {
+fn decode_persisted_index(
+    canon_root: &Path,
+    raw: &[u8],
+    mmap_backing: Option<Arc<olem_proto::ReadOnlyMmap>>,
+) -> Option<Arc<RootTrigramIndex>> {
     if raw.len() < PERSIST_HEADER_LEN || &raw[..8] != PERSIST_MAGIC {
         return None;
     }
@@ -1123,27 +1220,50 @@ fn decode_persisted_index(canon_root: &Path, raw: &[u8]) -> Option<Arc<RootTrigr
     if n_dict > body.len() / 12 + 1 {
         return None;
     }
-    let mut dict: HashMap<u32, (u32, u32)> = HashMap::with_capacity(n_dict);
-    for _ in 0..n_dict {
+    let mut dict_vec: Vec<(u32, u32, u32)> = Vec::with_capacity(n_dict);
+    let mut is_sorted = true;
+    let mut prev_tri = 0u32;
+    for i in 0..n_dict {
         let tri = r.u32()?;
         let off = r.u32()?;
         let len = r.u32()?;
-        dict.insert(tri, (off, len));
+        if i > 0 && tri < prev_tri {
+            is_sorted = false;
+        }
+        prev_tri = tri;
+        dict_vec.push((tri, off, len));
     }
     let arena_len = r.u64()? as usize;
-    let arena = r.take(arena_len)?.to_vec();
+    let arena_offset = raw.len().checked_sub(r.0.len())?;
+    let arena_slice = r.take(arena_len)?;
     if !r.0.is_empty() {
         return None;
     }
-    for &(off, len) in dict.values() {
-        if off != UNIVERSAL_STOP_OFFSET && (off as usize).checked_add(len as usize)? > arena.len() {
+    for &(_, off, len) in &dict_vec {
+        if off != UNIVERSAL_STOP_OFFSET && (off as usize).checked_add(len as usize)? > arena_len {
             return None;
         }
     }
+    let dict = if is_sorted {
+        FlatTrigramDict::from_sorted(dict_vec)
+    } else {
+        FlatTrigramDict::from_unsorted(dict_vec)
+    };
+    let arena = match mmap_backing {
+        Some(mmap) if arena_offset.checked_add(arena_len)? <= mmap.len() => {
+            TrigramArenaBacking::Mapped {
+                mmap,
+                offset: arena_offset,
+                len: arena_len,
+            }
+        }
+        _ => TrigramArenaBacking::Owned(arena_slice.to_vec()),
+    };
 
     let files = Arc::new(files);
-    let approx_bytes = arena.capacity()
-        + dict.capacity() * std::mem::size_of::<(u32, (u32, u32))>()
+    let approx_bytes = arena.heap_bytes()
+        + dict.len() * FINISHED_DICT_ENTRY_BYTES
+        + std::mem::size_of::<[u32; 257]>()
         + stamps.capacity() * std::mem::size_of::<Option<FileStamp>>()
         + oversize_fids.capacity() * std::mem::size_of::<u32>();
     let mut dirty_map = HashMap::with_capacity(oversize_fids.len());
@@ -1173,20 +1293,17 @@ fn decode_persisted_index(canon_root: &Path, raw: &[u8]) -> Option<Arc<RootTrigr
 
 fn load_persisted_index(canon_root: &Path) -> Option<Arc<RootTrigramIndex>> {
     let path = persist_path(canon_root);
-    use std::io::Read;
-    let file = std::fs::File::open(&path).ok()?;
-    if file.metadata().ok()?.len() > TRIGRAM_CACHE_MAX_TOTAL_BYTES as u64 {
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() > TRIGRAM_CACHE_MAX_TOTAL_BYTES as u64 {
         return None;
     }
-    let mut raw = Vec::new();
-    file.take(TRIGRAM_CACHE_MAX_TOTAL_BYTES as u64 + 1)
-        .read_to_end(&mut raw)
-        .ok()?;
-    if raw.len() > TRIGRAM_CACHE_MAX_TOTAL_BYTES {
+    let mmap = Arc::new(olem_proto::ReadOnlyMmap::open(&path).ok()?);
+    if mmap.len() > TRIGRAM_CACHE_MAX_TOTAL_BYTES {
         return None;
     }
-    let decoded = decode_persisted_index(canon_root, &raw);
+    let decoded = decode_persisted_index(canon_root, mmap.as_slice(), Some(Arc::clone(&mmap)));
     if decoded.is_none() {
+        drop(mmap);
         let _ = std::fs::remove_file(&path);
     }
     decoded
@@ -1293,15 +1410,15 @@ pub(crate) fn query_candidate_files(
         let mut zero_hit = false;
 
         for &tri in q_tris {
-            match idx.dict.get(&tri) {
+            match idx.dict.get(tri) {
                 None => {
                     zero_hit = true;
                     break;
                 }
-                Some(&(UNIVERSAL_STOP_OFFSET, _)) => {
+                Some((UNIVERSAL_STOP_OFFSET, _)) => {
                     // Universal stop-trigram (>50% of repo files); skip unless no selective term exists.
                 }
-                Some(&(off, len)) => {
+                Some((off, len)) => {
                     selective_slices.push((off, len));
                 }
             }
@@ -1320,15 +1437,16 @@ pub(crate) fn query_candidate_files(
         selective_slices.sort_unstable_by_key(|&(_, len)| len);
         selective_slices.truncate(TRIGRAM_MAX_INTERSECT_TERMS);
 
+        let arena_bytes = idx.arena.as_slice();
         let (first_off, first_len) = selective_slices[0];
-        let first_bytes = &idx.arena[first_off as usize..(first_off as usize + first_len as usize)];
+        let first_bytes = &arena_bytes[first_off as usize..(first_off as usize + first_len as usize)];
         decode_posting_list(first_bytes, &mut acc_postings);
 
         for &(off, len) in &selective_slices[1..] {
             if acc_postings.is_empty() {
                 break;
             }
-            let slice = &idx.arena[off as usize..(off as usize + len as usize)];
+            let slice = &arena_bytes[off as usize..(off as usize + len as usize)];
             intersect_varint_stream_in_place(&mut acc_postings, slice);
         }
 

@@ -641,6 +641,278 @@ impl CsrSemanticGraph {
 
         Ok(Self::build_indices(arena, edges, exports))
     }
+
+    /// Atomically persists the encoded `OCSR` graph to `path` via temp-file + rename.
+    pub fn save_to_file(&self, path: &std::path::Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let encoded = self.encode();
+        let tmp = path.with_extension(format!("ocsr.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, &encoded)?;
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    /// Loads an `OCSR` graph file using a read-only OS memory mapping (`MAP_PRIVATE`) on Unix,
+    /// validating the BLAKE3 checksum before decoding.
+    pub fn load_from_file(path: &std::path::Path) -> Result<Self> {
+        let mapped = ReadOnlyMmap::open(path)?;
+        Self::decode(mapped.as_slice())
+    }
+}
+
+/// Safe RAII read-only memory mapping (`MAP_PRIVATE` on Unix, heap buffer fallback elsewhere).
+pub struct ReadOnlyMmap {
+    #[cfg(unix)]
+    ptr: *mut libc::c_void,
+    #[cfg(unix)]
+    len: usize,
+    #[cfg(not(unix))]
+    bytes: Vec<u8>,
+}
+
+// SAFETY: Mapping is immutable (`PROT_READ | MAP_PRIVATE`) and never aliased mutably.
+unsafe impl Send for ReadOnlyMmap {}
+unsafe impl Sync for ReadOnlyMmap {}
+
+impl ReadOnlyMmap {
+    pub fn open(path: &std::path::Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let file = std::fs::File::open(path)
+                .with_context(|| format!("failed to open '{}' for mmap", path.display()))?;
+            let len = usize::try_from(file.metadata()?.len())
+                .context("file size exceeds address space")?;
+            if len == 0 {
+                return Ok(Self {
+                    ptr: std::ptr::null_mut(),
+                    len: 0,
+                });
+            }
+            // SAFETY: Valid open read-only fd, non-zero length, PROT_READ | MAP_PRIVATE.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("mmap failed for '{}'", path.display()));
+            }
+            Ok(Self { ptr, len })
+        }
+        #[cfg(not(unix))]
+        {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("failed to read '{}'", path.display()))?;
+            Ok(Self { bytes })
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        #[cfg(unix)]
+        {
+            if self.len == 0 || self.ptr.is_null() {
+                &[]
+            } else {
+                // SAFETY: `ptr` points to `len` readable bytes valid until `Drop::munmap`.
+                unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            &self.bytes
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnlyMmap {
+    fn drop(&mut self) {
+        if self.len > 0 && !self.ptr.is_null() {
+            // SAFETY: Matches successful `libc::mmap` in `ReadOnlyMmap::open`.
+            unsafe {
+                let _ = libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+}
+
+/// Zero-copy borrowed read view over a validated `OCSR` binary buffer (e.g. from `ReadOnlyMmap`).
+pub struct CsrGraphView<'a> {
+    body: &'a [u8],
+    arena_bytes: &'a [u8],
+    files_off: usize,
+    files_len: usize,
+    tails_off: usize,
+    tails_len: usize,
+    syms_off: usize,
+    syms_len: usize,
+    edges_off: usize,
+    edges_len: usize,
+    exports_len: usize,
+}
+
+impl<'a> CsrGraphView<'a> {
+    #[inline]
+    fn read_u32_at(buf: &[u8], off: usize) -> Option<u32> {
+        let s = buf.get(off..off.checked_add(4)?)?;
+        Some(u32::from_le_bytes(s.try_into().unwrap()))
+    }
+
+    #[inline]
+    fn read_u16_at(buf: &[u8], off: usize) -> Option<u16> {
+        let s = buf.get(off..off.checked_add(2)?)?;
+        Some(u16::from_le_bytes(s.try_into().unwrap()))
+    }
+
+    pub fn from_bytes(raw: &'a [u8]) -> Result<Self> {
+        anyhow::ensure!(raw.len() >= 40, "CSR view blob too short");
+        let (body, checksum) = raw.split_at(raw.len() - 32);
+        anyhow::ensure!(
+            blake3::hash(body).as_bytes() == checksum,
+            "CSR view blake3 checksum mismatch"
+        );
+        anyhow::ensure!(body.get(0..4) == Some(&CSR_MAGIC[..]), "bad CSR magic");
+        let ver = Self::read_u32_at(body, 4).context("CSR truncated version")?;
+        anyhow::ensure!(ver == CSR_VERSION, "unsupported CSR version {ver}");
+
+        let mut pos = 8usize;
+        let take_u32 = |pos: &mut usize| -> Result<usize> {
+            let v = Self::read_u32_at(body, *pos).context("CSR truncated count")? as usize;
+            *pos += 4;
+            Ok(v)
+        };
+        let bytes_len = take_u32(&mut pos)?;
+        let arena_bytes = body.get(pos..pos.checked_add(bytes_len).context("CSR overflow")?)
+            .context("CSR truncated arena bytes")?;
+        pos += bytes_len;
+
+        let files_len = take_u32(&mut pos)?;
+        let files_off = pos;
+        pos = pos.checked_add(files_len.checked_mul(8).context("CSR overflow")?).context("CSR overflow")?;
+        anyhow::ensure!(pos <= body.len(), "CSR truncated files");
+
+        let tails_len = take_u32(&mut pos)?;
+        let tails_off = pos;
+        pos = pos.checked_add(tails_len.checked_mul(8).context("CSR overflow")?).context("CSR overflow")?;
+        anyhow::ensure!(pos <= body.len(), "CSR truncated tails");
+
+        let details_len = take_u32(&mut pos)?;
+        pos = pos.checked_add(details_len.checked_mul(8).context("CSR overflow")?).context("CSR overflow")?;
+        anyhow::ensure!(pos <= body.len(), "CSR truncated details");
+
+        let kinds_len = take_u32(&mut pos)?;
+        pos = pos.checked_add(kinds_len.checked_mul(8).context("CSR overflow")?).context("CSR overflow")?;
+        anyhow::ensure!(pos <= body.len(), "CSR truncated kinds");
+
+        let syms_len = take_u32(&mut pos)?;
+        let syms_off = pos;
+        pos = pos.checked_add(syms_len.checked_mul(12).context("CSR overflow")?).context("CSR overflow")?;
+        anyhow::ensure!(pos <= body.len(), "CSR truncated syms");
+
+        let edges_len = take_u32(&mut pos)?;
+        let edges_off = pos;
+        pos = pos.checked_add(edges_len.checked_mul(30).context("CSR overflow")?).context("CSR overflow")?;
+        anyhow::ensure!(pos <= body.len(), "CSR truncated edges");
+
+        let exports_len = take_u32(&mut pos)?;
+        pos = pos.checked_add(exports_len.checked_mul(32).context("CSR overflow")?).context("CSR overflow")?;
+        anyhow::ensure!(pos <= body.len(), "CSR truncated exports");
+
+        Ok(Self {
+            body,
+            arena_bytes,
+            files_off,
+            files_len,
+            tails_off,
+            tails_len,
+            syms_off,
+            syms_len,
+            edges_off,
+            edges_len,
+            exports_len,
+        })
+    }
+
+    pub fn edge_count(&self) -> usize {
+        self.edges_len
+    }
+
+    pub fn export_count(&self) -> usize {
+        self.exports_len
+    }
+
+    pub fn file_str(&self, id: u32) -> Option<&'a str> {
+        let idx = id as usize;
+        if idx >= self.files_len {
+            return None;
+        }
+        let base = self.files_off + idx * 8;
+        let off = Self::read_u32_at(self.body, base)? as usize;
+        let len = Self::read_u32_at(self.body, base + 4)? as usize;
+        std::str::from_utf8(self.arena_bytes.get(off..off.checked_add(len)?)?).ok()
+    }
+
+    pub fn tail_str(&self, id: u32) -> Option<&'a str> {
+        let idx = id as usize;
+        if idx >= self.tails_len {
+            return None;
+        }
+        let base = self.tails_off + idx * 8;
+        let off = Self::read_u32_at(self.body, base)? as usize;
+        let len = Self::read_u32_at(self.body, base + 4)? as usize;
+        std::str::from_utf8(self.arena_bytes.get(off..off.checked_add(len)?)?).ok()
+    }
+
+    pub fn sym_str(&self, id: u32) -> Option<&'a str> {
+        let idx = id as usize;
+        if idx >= self.syms_len {
+            return None;
+        }
+        let base = self.syms_off + idx * 12;
+        let off = Self::read_u32_at(self.body, base)? as usize;
+        let len = Self::read_u32_at(self.body, base + 4)? as usize;
+        std::str::from_utf8(self.arena_bytes.get(off..off.checked_add(len)?)?).ok()
+    }
+
+    pub fn get_edge(&self, idx: usize) -> Option<CompactEdge> {
+        if idx >= self.edges_len {
+            return None;
+        }
+        let base = self.edges_off + idx * 30;
+        Some(CompactEdge {
+            from_file: Self::read_u32_at(self.body, base)?,
+            from_sym: Self::read_u32_at(self.body, base + 4)?,
+            to_file: Self::read_u32_at(self.body, base + 8)?,
+            to_sym: Self::read_u32_at(self.body, base + 12)?,
+            from_line: Self::read_u32_at(self.body, base + 16)?,
+            to_line: Self::read_u32_at(self.body, base + 20)?,
+            kind_src: Self::read_u16_at(self.body, base + 24)?,
+            detail_id: Self::read_u32_at(self.body, base + 26)?,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -723,5 +995,56 @@ mod tests {
         for i in [0, boundary - 1, boundary, boundary + 1] {
             assert_eq!(decoded.materialize_edge(i), snapshot.edges[i]);
         }
+    }
+
+    #[test]
+    fn csr_mmap_file_roundtrip_zero_copy_view_and_corruption_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.ocsr");
+        let snap = SemanticIndexSnapshot {
+            worktree_id: "wt".into(),
+            lang: "rust".into(),
+            config_hash: "cfg".into(),
+            tree_stamp: "t1".into(),
+            edges: vec![SemanticEdge {
+                from_file: "src/app.rs".into(),
+                from_symbol: "main".into(),
+                from_line: 9,
+                to_file: "src/lib.rs".into(),
+                to_symbol: "crate::calc::run".into(),
+                to_line: 3,
+                kind: EdgeKind::Calls,
+                source: EdgeSource::SyntaxInferred,
+                detail: "direct".into(),
+            }],
+            exports: vec![ExportedSymbolSig {
+                file: "src/lib.rs".into(),
+                symbol: "run".into(),
+                kind: "fn".into(),
+                signature: "pub fn run()".into(),
+                sig_hash: "h1".into(),
+                line: 3,
+            }],
+        };
+        let csr = CsrSemanticGraph::from_snapshots([&snap]);
+        csr.save_to_file(&file).unwrap();
+
+        let loaded = CsrSemanticGraph::load_from_file(&file).unwrap();
+        assert_eq!(loaded.edges.len(), 1);
+        assert_eq!(loaded.materialize_edge(0), snap.edges[0]);
+
+        let mmap = ReadOnlyMmap::open(&file).unwrap();
+        let view = CsrGraphView::from_bytes(mmap.as_slice()).unwrap();
+        assert_eq!(view.edge_count(), 1);
+        assert_eq!(view.export_count(), 1);
+        let e = view.get_edge(0).unwrap();
+        assert_eq!(view.file_str(e.from_file), Some("src/app.rs"));
+        assert_eq!(view.sym_str(e.to_sym), Some("crate::calc::run"));
+
+        // Corrupt a byte -> must fail checksum cleanly
+        let mut bad = std::fs::read(&file).unwrap();
+        bad[10] ^= 0xFF;
+        std::fs::write(&file, bad).unwrap();
+        assert!(CsrSemanticGraph::load_from_file(&file).is_err());
     }
 }
