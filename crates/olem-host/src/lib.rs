@@ -1,5 +1,6 @@
 pub mod daemon;
 pub mod engine;
+mod followup;
 pub mod installer;
 pub mod jsonrpc;
 pub mod mcp;

@@ -935,6 +935,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         co_changes,
         signature_changes,
         slice,
+        caller_slices: vec![],
         affected_tests,
         suggested_checks,
         historical_hints: vec![],

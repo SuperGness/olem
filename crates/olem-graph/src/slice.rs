@@ -1618,6 +1618,8 @@ pub fn backward_slice(
                 text: all_lines[target_row].to_string(),
             }],
             uncertainties: vec![],
+            rev: None,
+            total_lines: Some(all_lines.len()),
             duration_us: t0.elapsed().as_micros() as u64,
         });
     };
@@ -1833,6 +1835,8 @@ pub fn backward_slice(
         criterion_vars,
         lines,
         uncertainties,
+        rev: None,
+        total_lines: Some(all_lines.len()),
         duration_us: t0.elapsed().as_micros() as u64,
     })
 }

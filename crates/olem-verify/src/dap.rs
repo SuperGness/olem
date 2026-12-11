@@ -227,9 +227,16 @@ async fn capture_failure_diagnostic_with_probe(
                             .first()
                             .and_then(|fr| fr.file.as_deref().zip(fr.line))
                     {
-                        let (slice_lines, extra_redactions) =
+                        let (slice_lines, extra_redactions, meta) =
                             extract_redacted_source_slice(snap_path, f, l);
                         snap.source_slice = slice_lines;
+                        if let Some(m) = meta {
+                            snap.source_file = Some(m.file);
+                            snap.source_start_line = Some(m.start_line);
+                            snap.source_end_line = Some(m.end_line);
+                            snap.source_total_lines = Some(m.total_lines);
+                            snap.source_rev = Some(m.rev);
+                        }
                         snap.redacted_fields += extra_redactions;
                     }
                     compact_snapshot_to_budget(&mut snap, MAX_SNAPSHOT_BYTES);
@@ -300,13 +307,13 @@ async fn capture_via_backtrace_and_slice(
     }
     frames.truncate(MAX_DAP_FRAMES);
 
-    let source_slice = match frames.iter().find_map(|fr| fr.file.as_deref().zip(fr.line)) {
+    let (source_slice, source_meta) = match frames.iter().find_map(|fr| fr.file.as_deref().zip(fr.line)) {
         Some((file, line)) => {
-            let (lines, n) = extract_redacted_source_slice(snap_path, file, line);
+            let (lines, n, meta) = extract_redacted_source_slice(snap_path, file, line);
             redacted_fields += n;
-            lines
+            (lines, meta)
         }
-        None => Vec::new(),
+        None => (Vec::new(), None),
     };
     let failed_test = failed_test.map(|t| {
         let (ct, n) = redact_secrets(&t);
@@ -327,6 +334,11 @@ async fn capture_via_backtrace_and_slice(
         reason,
         frames,
         source_slice,
+        source_file: source_meta.as_ref().map(|m| m.file.clone()),
+        source_start_line: source_meta.as_ref().map(|m| m.start_line),
+        source_end_line: source_meta.as_ref().map(|m| m.end_line),
+        source_total_lines: source_meta.as_ref().map(|m| m.total_lines),
+        source_rev: source_meta.map(|m| m.rev),
         redacted_fields,
         serialized_bytes: 0,
         truncated: false,
@@ -569,6 +581,11 @@ where
         reason: clean_reason,
         frames,
         source_slice: Vec::new(),
+        source_file: None,
+        source_start_line: None,
+        source_end_line: None,
+        source_total_lines: None,
+        source_rev: None,
         redacted_fields,
         serialized_bytes: 0,
         truncated: false,
@@ -785,34 +802,74 @@ fn cargo_test_invocation(original: &str) -> Option<String> {
     Some(kept.join(" "))
 }
 
-fn extract_redacted_source_slice(snap_path: &Path, rel_or_abs: &str, line: usize) -> (Vec<String>, usize) {
-    let candidate = if Path::new(rel_or_abs).is_absolute() { PathBuf::from(rel_or_abs) } else { snap_path.join(rel_or_abs) };
-    let Ok(source) = std::fs::read_to_string(&candidate) else { return (Vec::new(), 0) };
-    let mut redactions = 0usize;
-    let grammar = GrammarId::from_path(&candidate);
-    if grammar != GrammarId::PlainText
-        && let Ok(slice) = backward_slice(rel_or_abs, grammar, &source, line, None)
-        && !slice.lines.is_empty()
-    {
-        let out = slice.lines.into_iter().take(8).map(|sl| {
-            let (clean, n) = redact_secrets(sl.text.trim_end());
-            redactions += n;
-            format!("L{}: {}", sl.line, truncate_str(&clean, 88))
-        }).collect();
-        return (out, redactions);
-    }
+struct SourceSliceMeta {
+    file: String,
+    start_line: usize,
+    end_line: usize,
+    total_lines: usize,
+    rev: String,
+}
+
+fn extract_redacted_source_slice(
+    snap_path: &Path,
+    rel_or_abs: &str,
+    line: usize,
+) -> (Vec<String>, usize, Option<SourceSliceMeta>) {
+    let candidate = if Path::new(rel_or_abs).is_absolute() {
+        PathBuf::from(rel_or_abs)
+    } else {
+        snap_path.join(rel_or_abs)
+    };
+    let Ok(raw_bytes) = std::fs::read(&candidate) else {
+        return (Vec::new(), 0, None);
+    };
+    let Ok(source) = std::str::from_utf8(&raw_bytes) else {
+        return (Vec::new(), 0, None);
+    };
     let all: Vec<&str> = source.lines().collect();
     if all.is_empty() || line == 0 {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, None);
     }
-    let out = (line.saturating_sub(3).max(1)..=(line + 2).min(all.len()))
+    let rev = olem_store::blake3_hex(&raw_bytes)[..6].to_string();
+    let canon_snap = std::fs::canonicalize(snap_path).unwrap_or_else(|_| snap_path.to_path_buf());
+    let canon_cand = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+    let rel_file = canon_cand
+        .strip_prefix(&canon_snap)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| rel_or_abs.replace('\\', "/"));
+
+    let mut start_line = line.saturating_sub(4).max(1);
+    let mut end_line = (line + 4).min(all.len());
+    let grammar = GrammarId::from_path(&candidate);
+    if grammar != GrammarId::PlainText
+        && let Ok(slice) = backward_slice(&rel_file, grammar, source, line, None)
+        && !slice.lines.is_empty()
+    {
+        let min_l = slice.lines.iter().map(|l| l.line).min().unwrap_or(start_line);
+        let max_l = slice.lines.iter().map(|l| l.line).max().unwrap_or(end_line);
+        if max_l.saturating_sub(min_l) + 1 <= 12 {
+            start_line = min_l.clamp(1, all.len());
+            end_line = max_l.clamp(start_line, all.len());
+        }
+    }
+
+    let mut redactions = 0usize;
+    let out = (start_line..=end_line)
         .map(|ln| {
             let (clean, n) = redact_secrets(all[ln - 1].trim_end());
             redactions += n;
-            format!("L{ln}: {}", truncate_str(&clean, 88))
+            format!("{ln}|{}", truncate_str(&clean, 100))
         })
         .collect();
-    (out, redactions)
+    let meta = SourceSliceMeta {
+        file: rel_file,
+        start_line,
+        end_line,
+        total_lines: all.len(),
+        rev,
+    };
+    (out, redactions, Some(meta))
 }
 
 fn extract_failed_test_name(toolchain: &str, output: &str) -> Option<String> {
@@ -1100,6 +1157,12 @@ pub fn compact_snapshot_to_budget(snap: &mut FailureDiagnosticSnapshot, max_byte
     if measure(snap) <= max_bytes { return; }
     for keep in [5usize, 2, 0] {
         snap.source_slice.truncate(keep);
+        if keep == 0 {
+            snap.source_start_line = None;
+            snap.source_end_line = None;
+        } else if let Some(s) = snap.source_start_line {
+            snap.source_end_line = Some(s + keep - 1);
+        }
         if measure(snap) <= max_bytes { return; }
     }
     while snap.frames.len() > 1 && measure(snap) > max_bytes {
@@ -1162,6 +1225,11 @@ mod tests {
             reason: "x".repeat(2000),
             frames: (0..8).map(|i| DapFrameView { function: format!("f_{i}"), file: Some("src/calc.rs".into()), line: Some(i + 1), locals: vec![] }).collect(),
             source_slice: (0..10).map(|i| format!("L{i}: {}", "y".repeat(200))).collect(),
+            source_file: Some("src/calc.rs".into()),
+            source_start_line: Some(1),
+            source_end_line: Some(10),
+            source_total_lines: Some(20),
+            source_rev: Some("abcdef".into()),
             redacted_fields: 0,
             serialized_bytes: 0,
             truncated: false,

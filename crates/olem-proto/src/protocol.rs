@@ -784,6 +784,16 @@ pub struct FailureDiagnosticSnapshot {
     pub frames: Vec<DapFrameView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_slice: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_start_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_end_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_total_lines: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_rev: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub redacted_fields: usize,
     pub serialized_bytes: usize,
@@ -1128,6 +1138,10 @@ pub struct ProgramSlice {
     pub lines: Vec<SlicedLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncertainties: Vec<UncertaintyNote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
     pub duration_us: u64,
 }
 
@@ -1197,6 +1211,8 @@ pub struct ImpactResponse {
     pub signature_changes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice: Option<ProgramSlice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caller_slices: Vec<FileSliceResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub affected_tests: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

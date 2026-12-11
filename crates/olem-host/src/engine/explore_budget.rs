@@ -14,7 +14,7 @@ pub(super) const MIN_TOTAL_BUDGET_BYTES: usize = 2048;
 const OUTLINE_CONVERSION_BUDGET_BYTES: usize = 2_500;
 const OUTLINE_CONVERSION_SOLO_BUDGET_BYTES: usize = 4_500;
 const OUTLINE_CONVERSION_MIN_REMAINING_BYTES: usize = 300;
-const PARTIAL_TRIM_MIN_REMAINING_BYTES: usize = 1_200;
+const PARTIAL_TRIM_MIN_REMAINING_BYTES: usize = 950;
 const SMALL_SLICE_FAST_ADMIT_BYTES: usize = 1_600;
 const OVERFLOW_SHRINK_MIN_LINES: usize = 8;
 const SOFT_CO_OUTLINE_PER_FILE_BYTES: usize = 1_500;
@@ -1336,7 +1336,11 @@ impl OlemEngine {
                         .await?;
                     materialized = true;
                 }
-                if let Some((content, new_end)) = trim_slice_head(&plan.states[i].slice, plan.states[i].orig_end, remaining, 1) {
+                let span_lines = plan.states[i].orig_end.saturating_sub(plan.states[i].slice.start_line) + 1;
+                let min_preview_lines = if span_lines >= 16 && remaining >= 1_000 { 8 } else { 1 };
+                if let Some((content, new_end)) = trim_slice_head(&plan.states[i].slice, plan.states[i].orig_end, remaining, min_preview_lines)
+                    .or_else(|| trim_slice_head(&plan.states[i].slice, plan.states[i].orig_end, remaining, 1))
+                {
                     let st = &mut plan.states[i];
                     st.slice.content = content;
                     st.slice.end_line = new_end;

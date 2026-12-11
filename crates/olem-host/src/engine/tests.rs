@@ -316,3 +316,45 @@ async fn p0_explore_files_and_multiword_token_fallback_work() {
     assert!(saw_fuzzy_file && saw_glob_file && saw_fallback);
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn p0_impact_attaches_rev_and_editable_caller_slices() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub mod calc;\npub fn entry(v: i32) -> i32 {\n    calc::compute(v)\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/calc.rs"),
+        "pub fn compute(v: i32) -> i32 {\n    let doubled = v * 2;\n    doubled + 1\n}\n",
+    )
+    .unwrap();
+
+    let engine = OlemEngine::open(root).unwrap();
+    let resp = engine
+        .impact(ImpactRequest {
+            worktree_root: None,
+            symbols: vec!["compute".into()],
+            paths: vec!["src/calc.rs".into()],
+            line: Some(3),
+            var: Some("doubled".into()),
+            error_hint: None,
+            run_checks: false,
+        })
+        .await
+        .unwrap();
+
+    let sl = resp.slice.as_ref().expect("backward slice");
+    assert!(sl.rev.as_deref().is_some_and(|r| r.len() == 6));
+    let rendered = crate::mcp::render_impact_u_shaped(&resp);
+    assert!(rendered.contains("rev="), "expected rev in rendered impact:\n{rendered}");
+    engine.shutdown().await;
+}

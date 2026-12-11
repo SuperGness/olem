@@ -5,7 +5,7 @@ use olem_firewall::{
 use olem_proto::{
     ApplyRequest, ApplyResponse, CodeModeRequest, CodeModeStatus,
     DEFAULT_TOTAL_INLINE_CAP_BYTES, DaemonRequest, DaemonResponse, EditStatus, ExploreRequest,
-    ExploreResponse, ExploreResultItem, HostKind, ImpactRequest, ImpactResponse, Lock, OlemMode,
+    ExploreResponse, ExploreResultItem, FileSliceResult, HostKind, ImpactRequest, ImpactResponse, Lock, OlemMode,
     VerifyRequest, VerifyResponse, VerifyStatus,
 };
 use serde_json::{Map, Value, json};
@@ -19,6 +19,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::daemon::{DaemonClient, DaemonSessionClient};
 use crate::engine::OlemEngine;
+use crate::followup::{
+    AUTO_ATTACH_SLICE_BUDGET_CAP_BYTES, apply_failure_read_specs, attachable_slices, impact_followup_read_specs,
+    verify_failure_read_specs,
+};
 use crate::jsonrpc::{McpCallOutcome, McpToolDef, serve_stdio_jsonrpc};
 
 type JsonObject = Map<String, Value>;
@@ -544,7 +548,22 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
                 .find(|s| !s.is_empty())
                 .is_some_and(|first| cleaned.contains(first));
             if !diag.source_slice.is_empty() && !shown {
-                lines.push(format!("  slice:\n    {}", diag.source_slice.join("\n    ")));
+                if let (Some(f), Some(s), Some(e), Some(rev)) = (
+                    diag.source_file.as_deref(),
+                    diag.source_start_line,
+                    diag.source_end_line,
+                    diag.source_rev.as_deref(),
+                ) {
+                    let total_part = diag
+                        .source_total_lines
+                        .map_or_else(String::new, |t| format!("{t}L, "));
+                    lines.push(format!(
+                        "=== Slice {f}:L{s}-L{e} ({total_part}rev={rev}) ===\n{}",
+                        diag.source_slice.join("\n")
+                    ));
+                } else {
+                    lines.push(format!("  slice:\n    {}", diag.source_slice.join("\n    ")));
+                }
             }
         }
         if let Some(ref sid) = v.spill_id {
@@ -859,7 +878,16 @@ fn write_explore_item_text<W: fmt::Write + ?Sized>(out: &mut W, item: &ExploreRe
     Ok(true)
 }
 
-#[allow(dead_code)]
+fn append_slices_within_cap(text: &mut String, slices: &[FileSliceResult], cap: usize) {
+    for s in slices {
+        let extra = redact_secrets_keep_lines(&render_slice_section(s)).0;
+        if text.len() + 2 + extra.len() <= cap {
+            text.push_str("\n\n");
+            text.push_str(&extra);
+        }
+    }
+}
+
 pub(crate) fn render_slice_section(s: &olem_proto::FileSliceResult) -> String {
     let mut out = String::new();
     let _ = write_slice_section(&mut out, s);
@@ -1179,13 +1207,28 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
     }
     if let Some(ref sl) = resp.slice {
         let sl_lines: Vec<String> = sl.lines.iter().map(|l| format!("  L{} [{:?}]: {}", l.line, l.reason, l.text)).collect();
+        let rev_suffix = sl.rev.as_deref().map_or_else(String::new, |r| format!(", rev={r}"));
         top.push(format!(
-            "=== Backward Slice {}:L{} ({}) ===\n{}",
+            "=== Backward Slice {}:L{} ({}{rev_suffix}) ===\n{}",
             sl.path,
             sl.target_line,
             sl.enclosing_symbol.as_deref().unwrap_or("<top>"),
             sl_lines.join("\n")
         ));
+    }
+    if !resp.caller_slices.is_empty() {
+        let mut rendered_slices = Vec::with_capacity(resp.caller_slices.len());
+        for s in &resp.caller_slices {
+            rendered_slices.push(render_slice_section(s));
+        }
+        middle.push(rendered_slices.join("\n\n"));
+        let mut paths: Vec<&str> = Vec::new();
+        for s in &resp.caller_slices {
+            if !paths.contains(&s.path.as_str()) {
+                paths.push(&s.path);
+            }
+        }
+        top.insert(0, format!("[Source slices attached below with rev for: {} — edit directly via olem_apply; do not re-read]", paths.join(", ")));
     }
     if !resp.inferred_edges.is_empty() {
         let lines = format_grouped_semantic_edges(
@@ -1226,7 +1269,8 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
     if rendered.trim().is_empty() { "[No callers, co-changes, or affected tests found]".into() } else { rendered }
 }
 
-const IMPACT_SACRIFICE_ORDER: [&str; 6] = [
+const IMPACT_SACRIFICE_ORDER: [&str; 7] = [
+    "=== Slice ",
     "=== Inferred Edges",
     "=== Dynamic Candidates",
     "=== Exact Callers",
@@ -2404,6 +2448,47 @@ impl OlemMcpServer {
         }
     }
 
+    async fn explore_session(&self, root: PathBuf, req: ExploreRequest) -> Result<ExploreResponse> {
+        let sid = self.session_id.clone();
+        self.rpc_or_direct(
+            root,
+            {
+                let (req_d, sid_d) = (req.clone(), sid.clone());
+                move |e| async move { e.explore_with_session(req_d, Some(&sid_d)).await }
+            },
+            move || DaemonRequest::ExploreSession { session_id: sid, request: req },
+            |r| match r { DaemonResponse::Explore(v) => Ok(v), o => anyhow::bail!("unexpected daemon response: {o:?}") },
+        )
+        .await
+    }
+
+    /// Session-aware slice reads for auto-attachment (registers dedup, returns `rev` headers).
+    async fn read_followup_slices(&self, root: &Path, mut specs: Vec<String>, budget: usize) -> Vec<FileSliceResult> {
+        if specs.is_empty() || budget < 600 {
+            return Vec::new();
+        }
+        let rest = specs.split_off(1);
+        let mut left = budget.min(AUTO_ATTACH_SLICE_BUDGET_CAP_BYTES);
+        let mut out = Vec::new();
+        for batch in [specs, rest] {
+            if batch.is_empty() || left < 600 {
+                continue;
+            }
+            let req = ExploreRequest {
+                read_files: batch,
+                max_inline_bytes: Some(left),
+                worktree_root: Some(root.to_path_buf()),
+                ..Default::default()
+            };
+            let slices = self.explore_session(root.to_path_buf(), req).await.map(attachable_slices).unwrap_or_default();
+            for s in &slices {
+                left = left.saturating_sub(render_slice_section(s).len() + 2);
+            }
+            out.extend(slices);
+        }
+        out
+    }
+
     async fn dispatch_apply(&self, effective_root: PathBuf, mut req: ApplyRequest) -> Result<ApplyResponse> {
         req.worktree_root = Some(effective_root.clone());
         if self.uses_direct() {
@@ -2444,26 +2529,24 @@ impl OlemMcpServer {
                 }
                 req.worktree_root = Some(effective_root.clone());
                 req.max_inline_bytes = effective_explore_budget(req.max_inline_bytes, self.host);
-                let sid = self.session_id.clone();
-                let resp = self
-                    .rpc_or_direct(
-                        effective_root.clone(),
-                        {
-                            let (req_d, sid_d) = (req.clone(), sid.clone());
-                            move |e| async move { e.explore_with_session(req_d, Some(&sid_d)).await }
-                        },
-                        move || DaemonRequest::ExploreSession { session_id: sid, request: req },
-                        |r| match r { DaemonResponse::Explore(v) => Ok(v), o => anyhow::bail!("unexpected daemon response: {o:?}") },
-                    )
-                    .await?;
+                let resp = self.explore_session(effective_root.clone(), req).await?;
                 let is_err = !resp.results.is_empty() && resp.results.iter().all(|it| matches!(it, ExploreResultItem::Error { .. }));
                 Ok((redact_secrets_keep_lines(&render_explore_mcp_text_for_root(&resp, Some(&effective_root))).0, is_err))
             }
             "olem_apply" => {
                 let req: ApplyRequest = serde_json::from_value(args_val)
                     .map_err(|e| anyhow::anyhow!("[E_INVALID_ARGS] invalid olem_apply arguments: {e}"))?;
-                let resp = self.dispatch_apply(effective_root, req).await?;
-                Ok((redact_secrets_keep_lines(&render_apply_mcp_text(&resp)).0, resp.edit_status != EditStatus::Committed))
+                let req_f = req.clone();
+                let resp = self.dispatch_apply(effective_root.clone(), req).await?;
+                let mut text = redact_secrets_keep_lines(&render_apply_mcp_text(&resp)).0;
+                let specs = apply_failure_read_specs(&effective_root, &req_f, &resp);
+                if !specs.is_empty() {
+                    let cap = host_cap.unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
+                    let rem = cap.saturating_sub(text.len() + 4);
+                    let slices = self.read_followup_slices(&effective_root, specs, rem).await;
+                    append_slices_within_cap(&mut text, &slices, cap);
+                }
+                Ok((text, resp.edit_status != EditStatus::Committed))
             }
             "olem_verify" => {
                 let mut req: VerifyRequest = serde_json::from_value(args_val)
@@ -2475,30 +2558,58 @@ impl OlemMcpServer {
                     req.client_env = olem_proto::capture_client_toolchain_env();
                 }
                 let req_d = req.clone();
-                let resp = self
+                let mut resp = self
                     .rpc_or_direct(
-                        effective_root,
+                        effective_root.clone(),
                         move |e| async move { e.verify(req_d).await },
                         move || DaemonRequest::Verify(req),
                         |r| match r { DaemonResponse::Verify(v) => Ok(v), o => anyhow::bail!("unexpected daemon response: {o:?}") },
                     )
                     .await?;
-                Ok((redact_secrets_keep_lines(&render_verify_mcp_text(&resp)).0, !resp.passed))
+                let mut text = redact_secrets_keep_lines(&render_verify_mcp_text(&resp)).0;
+                if !resp.passed {
+                    let cap = host_cap.unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
+                    let rem = cap.saturating_sub(text.len() + 4);
+                    let slices = self.read_followup_slices(&effective_root, verify_failure_read_specs(&effective_root, &resp), rem).await;
+                    let covered = resp.diagnostic_snapshot.as_ref().is_some_and(|d| {
+                        matches!(
+                            (d.source_file.as_deref(), d.source_start_line, d.source_end_line),
+                            (Some(f), Some(s), Some(e)) if slices.iter().any(|sl| sl.path == f && sl.start_line <= s && sl.end_line >= e)
+                        )
+                    });
+                    if covered && let Some(d) = resp.diagnostic_snapshot.as_mut() {
+                        d.source_slice.clear();
+                        text = redact_secrets_keep_lines(&render_verify_mcp_text(&resp)).0;
+                    }
+                    append_slices_within_cap(&mut text, &slices, cap);
+                }
+                Ok((text, !resp.passed))
             }
             "olem_impact" => {
                 let mut req: ImpactRequest = serde_json::from_value(args_val)
                     .map_err(|e| anyhow::anyhow!("[E_INVALID_ARGS] invalid olem_impact arguments: {e}"))?;
                 req.worktree_root = Some(effective_root.clone());
-                let req_d = req.clone();
-                let resp = self
+                let (req_d, req_f) = (req.clone(), req.clone());
+                let mut resp = self
                     .rpc_or_direct(
-                        effective_root,
+                        effective_root.clone(),
                         move |e| async move { e.impact(req_d).await },
                         move || DaemonRequest::Impact(req),
                         |r| match r { DaemonResponse::Impact(v) => Ok(v), o => anyhow::bail!("unexpected daemon response: {o:?}") },
                     )
                     .await?;
                 let cap = host_cap.unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
+                let base_len = render_impact_u_shaped_capped(&resp, cap).len();
+                let rem = cap.saturating_sub(base_len + 480);
+                let specs = impact_followup_read_specs(&effective_root, &req_f, &resp);
+                let mut used = 0usize;
+                for sl in self.read_followup_slices(&effective_root, specs, rem).await {
+                    used += render_slice_section(&sl).len() + 2;
+                    if used > rem {
+                        break;
+                    }
+                    resp.caller_slices.push(sl);
+                }
                 Ok((redact_secrets_keep_lines(&render_impact_u_shaped_capped(&resp, cap)).0, false))
             }
             "olem_code_mode" => {
@@ -2846,9 +2957,96 @@ mod tests {
         assert!(err.contains("E_EDIT_WITHOUT_CONTENT") && err.contains("\"create\""), "{err}");
     }
 
+    fn write_calc_fixture(root: &Path) {
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub mod calc;\npub fn entry(v: i32) -> i32 {\n    calc::compute(v)\n}\n").unwrap();
+        std::fs::write(root.join("src/calc.rs"), "pub fn compute(v: i32) -> i32 {\n    let doubled = v * 2;\n    doubled + 1\n}\n").unwrap();
+    }
+
     fn call_args(v: Value) -> JsonObject {
         let Value::Object(m) = v else { unreachable!() };
         m
+    }
+
+    #[tokio::test]
+    async fn impact_attaches_session_registered_slices_with_rev() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_calc_fixture(root);
+        let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
+        let McpCallOutcome::Ok(txt) = srv
+            .handle_tool_call("olem_impact", call_args(json!({ "symbols": ["compute"], "paths": ["src/calc.rs"] })))
+            .await
+        else {
+            panic!("expected Ok impact");
+        };
+        assert!(txt.contains("=== Slice src/calc.rs:") && txt.contains("rev=") && txt.contains("[Source slices attached below"), "{txt}");
+        let McpCallOutcome::Ok(again) = srv.handle_tool_call("olem_explore", call_args(json!({ "read_files": ["src/calc.rs"] }))).await else {
+            panic!("expected Ok explore");
+        };
+        assert!(again.contains("[Cache Hit]"), "{again}");
+    }
+
+    #[tokio::test]
+    async fn impact_followup_keeps_edit_target_under_tight_dsh_cap() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub mod calc;\npub mod a;\npub mod b;\npub mod c;\n").unwrap();
+        let mut calc = String::from("pub fn compute(v: i32) -> i32 {\n    let doubled = v * 2;\n    doubled + 1\n}\n");
+        for i in 0..14 {
+            calc.push_str(&format!("\npub fn filler_{i}(v: i32) -> i32 {{\n    // filler number {i} scales the input before wrapping the sum\n    let scaled = v * {i} + 1000;\n    scaled.wrapping_add(v)\n}}\n"));
+        }
+        std::fs::write(root.join("src/calc.rs"), &calc).unwrap();
+        for m in ["a", "b", "c"] {
+            let mut body = format!("use crate::calc;\npub fn run_{m}(v: i32) -> i32 {{\n    calc::compute(v)\n}}\n");
+            for i in 0..9 {
+                body.push_str(&format!("\npub fn helper_{m}_{i}(v: i32) -> i32 {{\n    // helper {m}{i} adds fixed offsets to the input\n    v + {i} + 1000 + 2000\n}}\n"));
+            }
+            std::fs::write(root.join(format!("src/{m}.rs")), body).unwrap();
+        }
+        let srv = OlemMcpServer::direct_with_options(OlemEngine::open(root).unwrap(), OlemMode::Full, HostKind::Dsh);
+        let McpCallOutcome::Ok(txt) = srv
+            .handle_tool_call("olem_impact", call_args(json!({ "symbols": ["compute"], "paths": ["src/calc.rs"] })))
+            .await
+        else {
+            panic!("expected Ok impact");
+        };
+        assert!(txt.contains("=== Slice src/calc.rs:"), "{txt}");
+        assert!(txt.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES, "{}", txt.len());
+        assert!(!txt.contains("more lines (budget)"), "{txt}");
+    }
+
+    #[tokio::test]
+    async fn failed_verify_attaches_failing_site_slice() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn a() {}\npub fn b() {}\npub fn c() {}\npub fn d() {}\npub fn e() {}\npub fn f() {}\n").unwrap();
+        let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
+        let out = srv
+            .handle_tool_call(
+                "olem_verify",
+                call_args(json!({ "commands": ["printf \"thread 't' panicked at src/lib.rs:2:5:\\n\"; exit 1"] })),
+            )
+            .await;
+        let McpCallOutcome::ToolError(txt) = out else { panic!("expected ToolError, got {out:?}") };
+        assert!(txt.contains("=== Slice src/lib.rs:") && txt.contains("rev="), "{txt}");
+    }
+
+    #[tokio::test]
+    async fn failed_apply_attaches_fresh_slice_of_failed_file() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.rs"), "pub fn check(a: bool, b: bool) -> bool { a || b }\n").unwrap();
+        let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
+        let out = srv
+            .handle_tool_call("olem_apply", call_args(json!({ "edits": [{ "path": "a.rs", "target": "NO_SUCH_TEXT", "replacement": "x" }] })))
+            .await;
+        let McpCallOutcome::ToolError(txt) = out else { panic!("expected ToolError, got {out:?}") };
+        assert!(txt.contains("=== Slice a.rs:") && txt.contains("rev="), "{txt}");
     }
 
     fn l0_fixture() -> tempfile::TempDir {
