@@ -327,8 +327,8 @@ async fn all_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
     let tools = tool_definitions_for_mode(OlemMode::Full);
     let schema_bytes = serde_json::to_string(&tools).unwrap().len();
     assert!(
-        schema_bytes <= 4096,
-        "5-tool schema must be <= 4096 bytes, got {schema_bytes}"
+        schema_bytes <= 2700,
+        "5-tool schema must be <= 2700 bytes, got {schema_bytes}"
     );
 
     let olem_bin = resolve_olem_bin();

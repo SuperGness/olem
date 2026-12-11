@@ -4,31 +4,161 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Canonicalizes `path` when possible and strips Windows verbatim UNC `\\?\` prefixes so
-/// external toolchains (`cmd.exe`, `git`, `cargo`, `node`) and prefix checks behave uniformly.
-pub fn normalize_canon_path(path: &Path) -> PathBuf {
-    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    strip_windows_verbatim_prefix(canon)
-}
-
-#[cfg(windows)]
-fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(unc_rest) = s.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{unc_rest}"));
+/// Strips Windows Win32 verbatim prefixes (`\\?\C:\...` and `\\?\UNC\server\share`) from a path string.
+pub fn strip_windows_verbatim_prefix_str(s: &str) -> Option<String> {
+    if s.len() >= 8 && s[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        return Some(format!(r"\\{}", &s[8..]));
     }
     if let Some(rest) = s.strip_prefix(r"\\?\") {
         let bytes = rest.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            return PathBuf::from(rest);
+            return Some(rest.to_string());
         }
     }
-    path
+    None
+}
+
+/// Fallibly canonicalizes `path` and strips Windows verbatim UNC `\\?\` prefixes so
+/// external toolchains (`cmd.exe`, `git`, `cargo`, `node`) and equality/prefix checks behave uniformly.
+pub fn try_normalize_canon_path(path: &Path) -> std::io::Result<PathBuf> {
+    fs::canonicalize(path).map(strip_windows_verbatim_prefix)
+}
+
+/// Canonicalizes `path` when possible and strips Windows verbatim UNC `\\?\` prefixes so
+/// external toolchains (`cmd.exe`, `git`, `cargo`, `node`) and prefix checks behave uniformly.
+pub fn normalize_canon_path(path: &Path) -> PathBuf {
+    try_normalize_canon_path(path)
+        .unwrap_or_else(|_| strip_windows_verbatim_prefix(path.to_path_buf()))
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    strip_windows_verbatim_prefix_str(&path.to_string_lossy())
+        .map(PathBuf::from)
+        .unwrap_or(path)
 }
 
 #[cfg(not(windows))]
 fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
+}
+
+/// Returns `true` when `path` resolves to the supplied `home` directory after canonical normalization.
+pub fn is_user_home_dir_with_home(path: &Path, home: Option<&Path>) -> bool {
+    let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) else {
+        return false;
+    };
+    normalize_canon_path(path) == normalize_canon_path(home)
+}
+
+/// Returns `true` when `path` resolves to the current user's `$HOME` / `%USERPROFILE%` directory.
+pub fn is_user_home_dir(path: &Path) -> bool {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from);
+    is_user_home_dir_with_home(path, home.as_deref())
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn is_windows_drive_prefix(bytes: &[u8]) -> bool {
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'/' | b'\\'))
+}
+
+fn format_windows_drive_path(raw: &str, windows_platform: bool) -> String {
+    let with_sep = if raw.len() == 2 {
+        format!("{raw}/")
+    } else {
+        raw.to_string()
+    };
+    if windows_platform {
+        with_sep.replace('/', r"\")
+    } else {
+        with_sep
+    }
+}
+
+fn decode_file_uri_path_part(path_part: &str, windows_platform: bool) -> Option<String> {
+    let decoded = percent_decode_utf8(path_part)?;
+    let bytes = decoded.as_bytes();
+    if bytes.first() == Some(&b'/') && is_windows_drive_prefix(&bytes[1..]) {
+        return Some(format_windows_drive_path(&decoded[1..], windows_platform));
+    }
+    if windows_platform && decoded.starts_with("//") && !decoded.starts_with("///") {
+        return Some(decoded.replace('/', r"\"));
+    }
+    Some(decoded)
+}
+
+/// Parses a `file://` URI (including Windows drive letters, percent-encoding, and WSL/SMB UNC hosts)
+/// or plain filesystem path into a platform-appropriate path string. Rejects non-`file://` URI schemes.
+pub fn parse_file_uri_str_for_platform(raw: &str, windows_platform: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let rest = trimmed[7..].split(['?', '#']).next().unwrap_or("");
+        if rest.starts_with('/') {
+            return decode_file_uri_path_part(rest, windows_platform);
+        }
+        if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
+            return decode_file_uri_path_part(&rest[9..], windows_platform);
+        }
+        let decoded = percent_decode_utf8(rest)?;
+        if decoded.is_empty() {
+            return None;
+        }
+        if is_windows_drive_prefix(decoded.as_bytes()) {
+            return Some(format_windows_drive_path(&decoded, windows_platform));
+        }
+        return Some(if windows_platform {
+            format!(r"\\{}", decoded.replace('/', r"\"))
+        } else {
+            format!("//{decoded}")
+        });
+    }
+    if trimmed.len() >= 6
+        && trimmed[..5].eq_ignore_ascii_case("file:")
+        && trimmed.as_bytes()[5] == b'/'
+    {
+        let rest = trimmed[5..].split(['?', '#']).next().unwrap_or("");
+        return decode_file_uri_path_part(rest, windows_platform);
+    }
+    if let Some((scheme, _)) = trimmed.split_once("://")
+        && scheme.len() >= 2
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Parses a `file://` URI or plain filesystem path into a `PathBuf` for the current platform.
+pub fn parse_file_uri_or_path(raw: &str) -> Option<PathBuf> {
+    parse_file_uri_str_for_platform(raw, cfg!(windows)).map(PathBuf::from)
 }
 
 /// Service discovery metadata written atomically to `<common_dir>/olem/daemon.json` by the
@@ -832,4 +962,85 @@ pub fn discover_gix_repo(start: &Path) -> Option<gix::Repository> {
 /// correctly resolving `common_dir` for both main repos and linked Git worktrees.
 pub fn discover_repo(start: &Path) -> RepoIdentity {
     discover_repo_fast(start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\E:\wd").as_deref(),
+            Some(r"E:\wd")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\c:\Users\HappyBoy").as_deref(),
+            Some(r"c:\Users\HappyBoy")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\UNC\wsl.localhost\Ubuntu\home\dev\repo")
+                .as_deref(),
+            Some(r"\\wsl.localhost\Ubuntu\home\dev\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\unc\server\share\proj").as_deref(),
+            Some(r"\\server\share\proj")
+        );
+        assert_eq!(strip_windows_verbatim_prefix_str(r"E:\wd"), None);
+        assert_eq!(strip_windows_verbatim_prefix_str("/Users/kim/repo"), None);
+    }
+
+    #[test]
+    fn parse_file_uri_handles_unix_windows_unc_and_rejects_other_schemes() {
+        assert_eq!(
+            parse_file_uri_str_for_platform("file:///Users/kim/my%20repo", false).as_deref(),
+            Some("/Users/kim/my repo")
+        );
+        assert_eq!(
+            parse_file_uri_str_for_platform("file://localhost/Users/kim/repo", false).as_deref(),
+            Some("/Users/kim/repo")
+        );
+        assert_eq!(
+            parse_file_uri_str_for_platform("file:/Users/kim/repo", false).as_deref(),
+            Some("/Users/kim/repo")
+        );
+        assert_eq!(
+            parse_file_uri_str_for_platform("file:///E:/wd", true).as_deref(),
+            Some(r"E:\wd")
+        );
+        assert_eq!(
+            parse_file_uri_str_for_platform("file:///e%3A/wd/wd_web", true).as_deref(),
+            Some(r"e:\wd\wd_web")
+        );
+        assert_eq!(
+            parse_file_uri_str_for_platform("file://E:/wd", true).as_deref(),
+            Some(r"E:\wd")
+        );
+        assert_eq!(
+            parse_file_uri_str_for_platform("file://localhost/C:/Users/HappyBoy", true).as_deref(),
+            Some(r"C:\Users\HappyBoy")
+        );
+        assert_eq!(
+            parse_file_uri_str_for_platform("file://wsl.localhost/Ubuntu/home/u/repo", true)
+                .as_deref(),
+            Some(r"\\wsl.localhost\Ubuntu\home\u\repo")
+        );
+        assert_eq!(
+            parse_file_uri_str_for_platform("file:////server/share/dir", true).as_deref(),
+            Some(r"\\server\share\dir")
+        );
+        assert_eq!(
+            parse_file_uri_str_for_platform(r"E:\wd", true).as_deref(),
+            Some(r"E:\wd")
+        );
+        assert_eq!(
+            parse_file_uri_str_for_platform("https://example.com/repo", false),
+            None
+        );
+        assert_eq!(
+            parse_file_uri_str_for_platform("http://localhost:8080/x", true),
+            None
+        );
+    }
 }

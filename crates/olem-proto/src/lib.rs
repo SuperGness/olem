@@ -24,8 +24,10 @@ pub use flight_log::{
 pub use git::{
     DaemonDiscoveryRecord, LeaderLock, ProcessIdentity, RepoIdentity, TxLock,
     capture_process_identity, current_parent_pid, discover_gix_repo, discover_gix_repo_isolated,
-    discover_repo, discover_repo_fast, is_pid_alive, is_same_process_alive, normalize_canon_path,
-    terminate_pid_gracefully,
+    discover_repo, discover_repo_fast, is_pid_alive, is_same_process_alive, is_user_home_dir,
+    is_user_home_dir_with_home, normalize_canon_path, parse_file_uri_or_path,
+    parse_file_uri_str_for_platform, strip_windows_verbatim_prefix_str, terminate_pid_gracefully,
+    try_normalize_canon_path,
 };
 pub use grammar::GrammarId;
 pub use ipc::{

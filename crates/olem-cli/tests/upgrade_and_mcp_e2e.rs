@@ -284,3 +284,75 @@ async fn olem_stop_retires_running_legacy_v2_daemon() {
     v2_task.await.unwrap();
     assert!(!LeaderLock::is_locked(repo.lock_path()));
 }
+
+#[tokio::test]
+async fn global_mcp_honors_explicit_root_flag_over_process_cwd() {
+    let dir = tempdir().unwrap();
+    let other_cwd = dir.path().join("unrelated-cwd");
+    let target_repo = dir.path().join("target-repo");
+    std::fs::create_dir_all(&other_cwd).unwrap();
+    std::fs::create_dir_all(target_repo.join("src")).unwrap();
+    std::fs::write(
+        target_repo.join("src/lib.rs"),
+        "pub fn explicit_global_root_marker() -> u32 { 99 }\n",
+    )
+    .unwrap();
+
+    let mut child = Command::new(olem_bin())
+        .args([
+            "mcp",
+            "--global",
+            "--direct",
+            "--root",
+            target_repo.to_str().unwrap(),
+            "--host",
+            "agy",
+        ])
+        .current_dir(&other_cwd)
+        .env_remove("ANTIGRAVITY_WORKSPACE_ROOT")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove("CODEX_WORKSPACE_ROOT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    stdin
+        .write_all(
+            concat!(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1.0\"}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"olem_explore\",\"arguments\":{\"queries\":[{\"kind\":\"lexical\",\"pattern\":\"explicit_global_root_marker\"}]}}}\n",
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+
+    let mut line = String::new();
+    stdout.read_line(&mut line).await.unwrap();
+    let init_resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(init_resp["id"], 1);
+
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(15), stdout.read_line(&mut line))
+        .await
+        .expect("olem_explore over --global --root must not time out")
+        .unwrap();
+    let call_resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(call_resp["id"], 2);
+    assert_eq!(call_resp["result"]["isError"], json!(false), "{call_resp}");
+    let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("explicit_global_root_marker"),
+        "expected match from explicit --root repo: {text}"
+    );
+
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+}

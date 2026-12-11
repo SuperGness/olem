@@ -2,10 +2,12 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 
 use crate::mcp::OlemMcpServer;
 
@@ -242,8 +244,69 @@ where
 
     let active_tasks: Arc<AsyncMutex<HashMap<String, tokio::task::AbortHandle>>> =
         Arc::new(AsyncMutex::new(HashMap::new()));
+    let pending_client_reqs: Arc<olem_proto::Lock<HashMap<String, oneshot::Sender<Value>>>> =
+        Arc::new(olem_proto::Lock::new(HashMap::new()));
+    let client_supports_roots = Arc::new(AtomicBool::new(false));
+    let needs_initial_roots_fetch = Arc::new(AtomicBool::new(false));
+    let srv_req_seq = Arc::new(AtomicU64::new(1));
+
+    let trigger_roots_refresh = |framing: Framing| {
+        if !server.is_dynamic() || !client_supports_roots.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(generation) = server.begin_roots_refresh() else {
+            return;
+        };
+        let req_id = format!("olem-roots-{}", srv_req_seq.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = oneshot::channel::<Value>();
+        pending_client_reqs.lock().insert(req_id.clone(), tx);
+        let out_tx_c = out_tx.clone();
+        let pending_c = Arc::clone(&pending_client_reqs);
+        let srv_c = Arc::clone(&server);
+        tokio::spawn(async move {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "roots/list"
+            });
+            let sent = out_tx_c.send((req, framing)).await.is_ok();
+            drop(out_tx_c);
+            if !sent {
+                pending_c.lock().remove(&req_id);
+                srv_c.complete_roots_refresh(generation, None);
+                return;
+            }
+            match tokio::time::timeout(Duration::from_millis(400), rx).await {
+                Ok(Ok(msg)) => {
+                    let roots_opt = msg
+                        .get("result")
+                        .and_then(|r| r.get("roots"))
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            let mut parsed: Vec<PathBuf> = Vec::new();
+                            for item in arr {
+                                if let Some(uri) = item.get("uri").and_then(Value::as_str)
+                                    && let Some(p) = olem_proto::parse_file_uri_or_path(uri)
+                                    && p.exists()
+                                    && !parsed.contains(&p)
+                                {
+                                    parsed.push(p);
+                                }
+                            }
+                            parsed
+                        });
+                    srv_c.complete_roots_refresh(generation, roots_opt);
+                }
+                _ => {
+                    pending_c.lock().remove(&req_id);
+                    srv_c.complete_roots_refresh(generation, None);
+                }
+            }
+        });
+    };
 
     let mut writer_exit = None;
+    let mut clean_eof = false;
     let read_result = loop {
         if shutdown_flag.load(Ordering::Acquire) {
             break Ok(());
@@ -259,7 +322,12 @@ where
         };
         let (raw, framing) = match next_msg {
             Ok(Some(v)) => v,
-            Ok(None) => break Ok(()),
+            Ok(None) => {
+                clean_eof = true;
+                pending_client_reqs.lock().clear();
+                server.abort_pending_roots_refresh();
+                break Ok(());
+            }
             Err(err) => break Err(err).context("read MCP stdio request"),
         };
         let parsed: Value = match serde_json::from_str(&raw) {
@@ -283,6 +351,21 @@ where
                 .await;
             continue;
         };
+        if obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+            && !obj.contains_key("method")
+            && (obj.contains_key("result") || obj.contains_key("error"))
+        {
+            if let Some(id_val) = obj.get("id") {
+                let key = id_val
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| id_val.to_string());
+                if let Some(tx) = pending_client_reqs.lock().remove(&key) {
+                    let _ = tx.send(parsed);
+                }
+            }
+            continue;
+        }
         let method = obj.get("method").and_then(Value::as_str).unwrap_or("");
         let id_opt = obj.get("id").cloned();
 
@@ -305,6 +388,13 @@ where
                 if let Some(handle) = active_tasks.lock().await.remove(&key) {
                     handle.abort();
                 }
+            } else if method == "notifications/initialized" {
+                if needs_initial_roots_fetch.swap(false, Ordering::AcqRel) {
+                    trigger_roots_refresh(framing);
+                }
+            } else if method == "notifications/roots/list_changed" {
+                needs_initial_roots_fetch.store(false, Ordering::Release);
+                trigger_roots_refresh(framing);
             }
             continue;
         };
@@ -323,6 +413,13 @@ where
             "initialize" => {
                 let requested_ver = params.get("protocolVersion").and_then(Value::as_str);
                 let negotiated_ver = negotiate_protocol_version(requested_ver);
+                let supports_roots = params
+                    .get("capabilities")
+                    .and_then(|c| c.get("roots"))
+                    .is_some_and(Value::is_object);
+                client_supports_roots.store(supports_roots, Ordering::Release);
+                needs_initial_roots_fetch
+                    .store(supports_roots && server.is_dynamic(), Ordering::Release);
                 let srv_clone = Arc::clone(&server);
                 let instructions =
                     tokio::task::spawn_blocking(move || srv_clone.build_instructions())
@@ -385,6 +482,9 @@ where
                         continue;
                     }
                 };
+                if needs_initial_roots_fetch.swap(false, Ordering::AcqRel) {
+                    trigger_roots_refresh(framing);
+                }
                 let srv = Arc::clone(&server);
                 let tx = out_tx.clone();
                 let tasks_ref = Arc::clone(&active_tasks);
@@ -435,7 +535,17 @@ where
         }
     };
 
+    pending_client_reqs.lock().clear();
+    server.abort_pending_roots_refresh();
     drop(out_tx);
+    if clean_eof && writer_exit.is_none() {
+        const EOF_DRAIN_GRACE: Duration = Duration::from_secs(30);
+        tokio::select! {
+            res = &mut writer_task => writer_exit = Some(res),
+            _ = tokio::time::sleep(EOF_DRAIN_GRACE) => {}
+            _ = shutdown_notify.notified() => {}
+        }
+    }
     for (_, handle) in active_tasks.lock().await.drain() {
         handle.abort();
     }
@@ -556,6 +666,244 @@ mod tests {
         reader.read_line(&mut line).await.unwrap();
         let unknown_resp: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(unknown_resp["result"]["protocolVersion"], "2025-11-25");
+
+        drop(writer);
+        srv_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stdin_eof_drains_in_flight_tool_calls() {
+        let dir = tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn mcp_probe_marker() -> u32 { 42 }\n").unwrap();
+
+        let server = Arc::new(OlemMcpServer::direct(OlemEngine::open(&root).unwrap()));
+        let (client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+        let (server_tx, client_rx) = tokio::io::duplex(64 * 1024);
+        let srv_task = tokio::spawn(serve_io_jsonrpc(
+            Arc::clone(&server),
+            server_rx,
+            server_tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+        ));
+
+        let mut writer = client_tx;
+        writer
+            .write_all(
+                concat!(
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n",
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"olem_explore\",\"arguments\":{\"queries\":[{\"kind\":\"lexical\",\"pattern\":\"mcp_probe_marker\"}]}}}\n",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        writer.shutdown().await.unwrap();
+        drop(writer);
+
+        let mut out = String::new();
+        BufReader::new(client_rx).read_to_string(&mut out).await.unwrap();
+        srv_task.await.unwrap().unwrap();
+
+        let call_resp = out
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v["id"] == 2)
+            .unwrap_or_else(|| panic!("missing tools/call response in: {out}"));
+        assert!(call_resp.to_string().contains("mcp_probe_marker"), "{call_resp}");
+    }
+
+    fn path_to_file_uri(path: &std::path::Path) -> String {
+        let s = path.to_string_lossy().replace('\\', "/");
+        if s.starts_with('/') {
+            format!("file://{s}")
+        } else {
+            format!("file:///{s}")
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_mcp_discovers_and_refreshes_client_roots_over_jsonrpc() {
+        let sandbox = tempdir().unwrap();
+        let fake_home = sandbox.path().join("home");
+        let repo_a = sandbox.path().join("repo-a");
+        let repo_b = sandbox.path().join("repo-b");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(repo_a.join("src")).unwrap();
+        std::fs::create_dir_all(repo_b.join("src")).unwrap();
+        std::fs::write(repo_a.join("src/a.rs"), "pub fn only_in_repo_a() -> u32 { 1 }\n").unwrap();
+        std::fs::write(repo_b.join("src/b.rs"), "pub fn only_in_repo_b() -> u32 { 2 }\n").unwrap();
+
+        let server = Arc::new(
+            OlemMcpServer::via_dynamic_daemon(
+                fake_home.clone(),
+                None,
+                "mcp-roots-test".into(),
+                None,
+                None,
+                None,
+                olem_proto::OlemMode::Full,
+                olem_proto::HostKind::Agy,
+            )
+            .with_home_dir_override(fake_home.clone()),
+        );
+
+        let (client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+        let (server_tx, client_rx) = tokio::io::duplex(64 * 1024);
+        let srv_task = tokio::spawn(serve_io_jsonrpc(
+            Arc::clone(&server),
+            server_rx,
+            server_tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+        ));
+
+        let mut writer = client_tx;
+        let mut reader = BufReader::new(client_rx);
+        let mut line = String::new();
+
+        // 1. initialize advertising `capabilities.roots`
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"roots\":{\"listChanged\":true}},\"clientInfo\":{\"name\":\"orca-agy\",\"version\":\"1.0\"}}}\n",
+            )
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let init_resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(init_resp["id"], 1);
+
+        // 2. notifications/initialized triggers server -> client `roots/list`
+        writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+            .await
+            .expect("expected roots/list request after notifications/initialized")
+            .unwrap();
+        let roots_req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(roots_req["method"], "roots/list");
+        let roots_req_id = roots_req["id"].clone();
+
+        // Reply with single root repo_a
+        let roots_resp = json!({
+            "jsonrpc": "2.0",
+            "id": roots_req_id,
+            "result": { "roots": [{ "uri": path_to_file_uri(&repo_a), "name": "repo-a" }] }
+        });
+        writer
+            .write_all(format!("{}\n", serde_json::to_string(&roots_resp).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        // 3. tools/call WITHOUT `cwd` routes automatically to repo_a!
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"olem_explore\",\"arguments\":{\"queries\":[{\"kind\":\"lexical\",\"pattern\":\"only_in_repo_a\"}]}}}\n",
+            )
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let call_a: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(call_a["id"], 2);
+        assert_eq!(call_a["result"]["isError"], false, "{call_a}");
+        assert!(call_a["result"]["content"][0]["text"].as_str().unwrap().contains("only_in_repo_a"));
+
+        // 4. Client notifies roots changed -> server requests fresh roots/list -> client returns 2 roots
+        writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}\n")
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+            .await
+            .expect("expected second roots/list request after list_changed")
+            .unwrap();
+        let roots_req2: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(roots_req2["method"], "roots/list");
+        let roots_resp2 = json!({
+            "jsonrpc": "2.0",
+            "id": roots_req2["id"],
+            "result": {
+                "roots": [
+                    { "uri": path_to_file_uri(&repo_a), "name": "repo-a" },
+                    { "uri": path_to_file_uri(&repo_b), "name": "repo-b" }
+                ]
+            }
+        });
+        writer
+            .write_all(format!("{}\n", serde_json::to_string(&roots_resp2).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        // 5. Ambiguous query across 2 roots without `cwd` fails fast with `[E_WORKSPACE_ROOT_REQUIRED]`
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"olem_explore\",\"arguments\":{\"queries\":[{\"kind\":\"lexical\",\"pattern\":\"only_in_repo_b\"}]}}}\n",
+            )
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let ambig: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ambig["id"], 3);
+        assert_eq!(ambig["result"]["isError"], true);
+        let ambig_txt = ambig["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(ambig_txt.contains("[E_WORKSPACE_ROOT_REQUIRED]"), "{ambig_txt}");
+
+        // 6. Explicit `"cwd": repo_b` resolves cleanly to repo_b!
+        let call_b_req = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "olem_explore",
+                "arguments": {
+                    "cwd": repo_b.to_string_lossy(),
+                    "queries": [{ "kind": "lexical", "pattern": "only_in_repo_b" }]
+                }
+            }
+        });
+        writer
+            .write_all(format!("{}\n", serde_json::to_string(&call_b_req).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let call_b: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(call_b["id"], 4);
+        assert_eq!(call_b["result"]["isError"], false, "{call_b}");
+        assert!(call_b["result"]["content"][0]["text"].as_str().unwrap().contains("only_in_repo_b"));
+
+        // 7. Relative path uniquely present in repo_b also disambiguates without `cwd`
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"olem_explore\",\"arguments\":{\"read_files\":[\"src/b.rs\"]}}}\n",
+            )
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let rel_b: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(rel_b["id"], 5);
+        assert_eq!(rel_b["result"]["isError"], false, "{rel_b}");
+        assert!(rel_b["result"]["content"][0]["text"].as_str().unwrap().contains("only_in_repo_b"));
 
         drop(writer);
         srv_task.await.unwrap().unwrap();

@@ -345,7 +345,7 @@ fn find_tx_committed_record_by_fingerprint(
 ) -> Result<Option<PersistedOpRecord>> {
     let mut best: Option<PersistedOpRecord> = None;
     for (_, rec) in list_tx_committed_records(tx_dir)? {
-        let rec_canon = fs::canonicalize(&rec.worktree_root).unwrap_or_else(|_| rec.worktree_root.clone());
+        let rec_canon = olem_proto::normalize_canon_path(&rec.worktree_root);
         if rec_canon == canon_root
             && rec.edits_fingerprint == edits_fingerprint
             && now.saturating_sub(rec.updated_at_secs) <= IDEMPOTENT_RETRY_WINDOW_SECS
@@ -660,15 +660,13 @@ impl OlemEngine {
     }
 
     pub fn validate_worktree_root(&self, candidate: &Path) -> Result<PathBuf> {
-        let canon = fs::canonicalize(candidate).map_err(|_| {
+        let canon = olem_proto::try_normalize_canon_path(candidate).map_err(|_| {
             anyhow::anyhow!("worktree_root '{}' does not exist or cannot be resolved", candidate.display())
         })?;
         if self.repo.is_git_repo {
             let target = discover_repo(&canon);
-            let self_common = fs::canonicalize(&self.repo.common_dir)
-                .unwrap_or_else(|_| self.repo.common_dir.clone());
-            let target_common =
-                fs::canonicalize(&target.common_dir).unwrap_or_else(|_| target.common_dir.clone());
+            let self_common = olem_proto::normalize_canon_path(&self.repo.common_dir);
+            let target_common = olem_proto::normalize_canon_path(&target.common_dir);
             anyhow::ensure!(
                 target.is_git_repo && target_common == self_common,
                 "worktree_root '{}' is outside repository '{}'",
@@ -677,8 +675,7 @@ impl OlemEngine {
             );
             Ok(target.worktree_root)
         } else {
-            let self_root = fs::canonicalize(&self.repo.worktree_root)
-                .unwrap_or_else(|_| self.repo.worktree_root.clone());
+            let self_root = olem_proto::normalize_canon_path(&self.repo.worktree_root);
             anyhow::ensure!(
                 canon == self_root,
                 "worktree_root '{}' does not match workspace '{}'",

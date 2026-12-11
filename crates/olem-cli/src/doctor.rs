@@ -1,7 +1,8 @@
 use anyhow::Result;
 use olem_host::{
     DaemonClient, GlobalHostPaths, detect_installed_hosts, extract_managed_block_version,
-    find_olem_in_path, tool_definitions_for_mode, tool_definitions_with_sidecar,
+    find_olem_in_path, tool_definitions_for_mode, tool_definitions_with_options,
+    tool_definitions_with_sidecar,
 };
 use olem_proto::{DAEMON_PROTOCOL_VERSION, DaemonRequest, DaemonResponse, OlemMode, discover_repo};
 use serde::Serialize;
@@ -82,20 +83,26 @@ fn inspect_schema_health() -> SchemaHealth {
     let lite = tool_definitions_for_mode(OlemMode::Lite);
     let full = tool_definitions_for_mode(OlemMode::Full);
     let full_sc = tool_definitions_with_sidecar(OlemMode::Full, true);
+    let global_full_sc = tool_definitions_with_options(OlemMode::Full, true, true);
 
     let lite_bytes = serde_json::to_string(&lite).map(|s| s.len()).unwrap_or(0);
     let full_bytes = serde_json::to_string(&full).map(|s| s.len()).unwrap_or(0);
     let full_sidecar_bytes = serde_json::to_string(&full_sc)
         .map(|s| s.len())
         .unwrap_or(0);
+    let global_full_sidecar_bytes = serde_json::to_string(&global_full_sc)
+        .map(|s| s.len())
+        .unwrap_or(0);
     let array_items_valid = full
         .iter()
         .chain(full_sc.iter())
+        .chain(global_full_sc.iter())
         .all(|t| check_arrays_have_items(&t.schema_as_json_value()));
-    let max_budget_bytes = 4096;
+    let max_budget_bytes = 2700;
     let passed = full_bytes > 0
         && full_bytes <= max_budget_bytes
         && full_sidecar_bytes <= max_budget_bytes
+        && global_full_sidecar_bytes <= max_budget_bytes
         && array_items_valid;
 
     SchemaHealth {

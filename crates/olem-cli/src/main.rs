@@ -10,7 +10,7 @@ use olem_host::{
     DaemonClient, DaemonServer, GlobalHostPaths, InstallOptions, OlemEngine,
     detect_host_statuses, detect_workspace_host_statuses, install_agy, install_agy_global,
     install_claude, install_claude_global, install_codex, install_codex_global, install_dsh,
-    install_dsh_global, install_dsh_profile, run_stdio_mcp_global, run_stdio_mcp_with_options,
+    install_dsh_global, install_dsh_profile, run_stdio_mcp_global_with_options, run_stdio_mcp_with_options,
     uninstall_agy, uninstall_agy_global, uninstall_claude, uninstall_claude_global,
     uninstall_codex, uninstall_codex_global, uninstall_dsh, uninstall_dsh_global,
     uninstall_dsh_profile,
@@ -108,8 +108,8 @@ enum Commands {
     },
     /// Run the stdio MCP server (3 tools in lite mode, 5 tools in full/ultra mode).
     Mcp {
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
+        #[arg(long)]
+        root: Option<PathBuf>,
         /// Run in multi-repository global router mode (`olem mcp --global`) for user-wide installs.
         #[arg(long, default_value_t = false)]
         global: bool,
@@ -1623,9 +1623,16 @@ async fn async_main(command: Commands) -> Result<()> {
         } => {
             let exe = std::env::current_exe().ok();
             if global {
-                let default_dir = std::env::current_dir().unwrap_or(root);
-                run_stdio_mcp_global(
+                let (default_dir, explicit_default_root) = match root {
+                    Some(explicit_root) => (explicit_root, true),
+                    None => (
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                        false,
+                    ),
+                };
+                run_stdio_mcp_global_with_options(
                     &default_dir,
+                    explicit_default_root,
                     direct,
                     exe.as_deref(),
                     mode.into(),
@@ -1633,6 +1640,7 @@ async fn async_main(command: Commands) -> Result<()> {
                 )
                 .await?;
             } else {
+                let root = root.unwrap_or_else(|| PathBuf::from("."));
                 run_stdio_mcp_with_options(&root, direct, exe.as_deref(), mode.into(), host.into())
                     .await?;
             }
@@ -2321,16 +2329,47 @@ fn resolve_effective_hook_host(host: &str, payload: Option<&Value>) -> &'static 
     }
 }
 
-fn is_user_home_dir(path: &Path) -> bool {
-    let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-    else {
-        return false;
-    };
-    let canon_home = std::fs::canonicalize(&home).unwrap_or(home);
-    let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    canon_path == canon_home
+fn env_workspace_root_hint() -> Option<PathBuf> {
+    for key in [
+        "ANTIGRAVITY_WORKSPACE_ROOT",
+        "CLAUDE_PROJECT_DIR",
+        "CODEX_WORKSPACE_ROOT",
+    ] {
+        if let Ok(val) = std::env::var(key)
+            && let Some(p) = olem_proto::parse_file_uri_or_path(&val)
+            && p.exists()
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn extract_hook_payload_root(p: &Value) -> Option<PathBuf> {
+    for arr_key in ["workspacePaths", "workspaceUris", "workspace_uris"] {
+        if let Some(raw) = p
+            .get(arr_key)
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            && let Some(path) = olem_proto::parse_file_uri_or_path(raw)
+        {
+            return Some(path);
+        }
+    }
+    if let Some(raw_cwd) = p.get("cwd").and_then(Value::as_str)
+        && let Some(cwd_path) = olem_proto::parse_file_uri_or_path(raw_cwd)
+    {
+        let probe = discover_repo_fast(&cwd_path);
+        if !probe.is_git_repo
+            && olem_proto::is_user_home_dir(&probe.worktree_root)
+            && let Some(env_root) = env_workspace_root_hint()
+        {
+            return Some(env_root);
+        }
+        return Some(cwd_path);
+    }
+    None
 }
 
 fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Result<()> {
@@ -2345,19 +2384,11 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
     let target_root = if let Some(r) = explicit_root {
         r.to_path_buf()
     } else if let Some(ref p) = payload {
-        p.get("workspacePaths")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(Value::as_str)
-            .or_else(|| p.get("cwd").and_then(Value::as_str))
-            .map(PathBuf::from)
-            .or_else(|| std::env::var("CLAUDE_PROJECT_DIR").ok().map(PathBuf::from))
+        extract_hook_payload_root(p)
+            .or_else(env_workspace_root_hint)
             .unwrap_or_else(|| PathBuf::from("."))
     } else {
-        std::env::var("CLAUDE_PROJECT_DIR")
-            .ok()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
+        env_workspace_root_hint().unwrap_or_else(|| PathBuf::from("."))
     };
 
     // Handle PreToolUse: intercept noisy standalone Bash test/check invocations (< 2 ms)
@@ -2475,7 +2506,7 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
 
     if explicit_root.is_none() {
         let probe = discover_repo_fast(&target_root);
-        if !probe.is_git_repo && is_user_home_dir(&probe.worktree_root) {
+        if !probe.is_git_repo && olem_proto::is_user_home_dir(&probe.worktree_root) {
             println!("{{}}");
             return Ok(());
         }
@@ -2485,6 +2516,13 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
     // Otherwise run < 6 ms fast scan, flush JSON to stdout, and spawn detached `olem prewarm`.
     let (mut rendered, repo_fast, pending_prewarm) =
         read_or_build_l0_with_deferred_prewarm(&target_root);
+    if let Ok(now_secs) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        let _ = std::fs::create_dir_all(repo_fast.olem_data_dir());
+        let _ = std::fs::write(
+            repo_fast.olem_data_dir().join("last_session_start_ts"),
+            now_secs.as_secs().to_string(),
+        );
+    }
     let compact_flag = repo_fast.compact_flag_path();
     let is_post_compact = compact_flag.exists()
         || payload

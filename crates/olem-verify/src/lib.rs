@@ -242,7 +242,7 @@ pub async fn run_verify_with_hook(
     }
 
     let target_cache = prepare_verify_target_cache_dir(&repo)?;
-    let canon_target_dir = fs::canonicalize(target_cache.path()).unwrap_or_else(|_| target_cache.path().to_path_buf());
+    let canon_target_dir = olem_proto::normalize_canon_path(target_cache.path());
     let effective_allow_network = request.allow_network || resolve_user_verify_allow_network();
     let mut sandbox_spec = build_sandbox_spec_with_network(
         &canon_root, &repo.common_dir, &snap_path, &canon_target_dir, &frozen.cow_backend,
@@ -1519,8 +1519,8 @@ fn pkg_has_any_doctest_source(pkg_dir: &Path, lib_src_rel: Option<&str>) -> bool
 fn build_cargo_metadata_sandbox_and_cmd(
     orig_root: &Path, snap_path: &Path, scratch_path: &Path, request: &VerifyRequest,
 ) -> Result<(SandboxSpec, PathBuf, PathBuf, String)> {
-    let canon_orig = fs::canonicalize(orig_root).unwrap_or_else(|_| orig_root.to_path_buf());
-    let canon_snap = fs::canonicalize(snap_path).unwrap_or_else(|_| snap_path.to_path_buf());
+    let canon_orig = olem_proto::normalize_canon_path(orig_root);
+    let canon_snap = olem_proto::normalize_canon_path(snap_path);
     let same_root = canon_orig == canon_snap;
     let (effective_snap, effective_target, cmd_str) = if same_root {
         let (ms, mt) = (scratch_path.join("snap"), scratch_path.join("target"));
@@ -1618,8 +1618,8 @@ fn materialize_cargo_pkgs(canon_snap_prefix: &Path, cached: &[CachedCargoPkgMeta
 }
 
 fn discover_cargo_workspace_packages(orig_root: &Path, snap_path: &Path, request: &VerifyRequest) -> Vec<CargoPkgMeta> {
-    let canon_orig = fs::canonicalize(orig_root).unwrap_or_else(|_| orig_root.to_path_buf());
-    let canon_snap_prefix = fs::canonicalize(snap_path).unwrap_or_else(|_| snap_path.to_path_buf());
+    let canon_orig = olem_proto::normalize_canon_path(orig_root);
+    let canon_snap_prefix = olem_proto::normalize_canon_path(snap_path);
     let cache_key = (canon_orig, cargo_structure_fingerprint(&canon_snap_prefix));
     if let Some(hit) = cargo_meta_cache().lock().get(&cache_key).cloned() {
         return materialize_cargo_pkgs(&canon_snap_prefix, &hit);
@@ -1627,7 +1627,7 @@ fn discover_cargo_workspace_packages(orig_root: &Path, snap_path: &Path, request
     let meta_out = std::thread::scope(|s| {
         s.spawn(|| -> Option<CommandRunResult> {
             let scratch = TempDirGuard::new("olem-cargo-meta").ok()?;
-            let scratch_path = fs::canonicalize(scratch.path()).ok()?;
+            let scratch_path = olem_proto::try_normalize_canon_path(scratch.path()).ok()?;
             let (spec, es, et, cmd) = build_cargo_metadata_sandbox_and_cmd(orig_root, snap_path, &scratch_path, request).ok()?;
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
             rt.block_on(execute_command_unqueued(&spec, &cmd, &es, &et, Duration::from_secs(10))).ok().filter(|o| o.passed)
@@ -1639,7 +1639,7 @@ fn discover_cargo_workspace_packages(orig_root: &Path, snap_path: &Path, request
     for p in &pkgs {
         let Some(name) = p.get("name").and_then(Value::as_str) else { continue };
         let Some(raw_pkg_dir) = p.get("manifest_path").and_then(Value::as_str).and_then(|s| Path::new(s).parent()) else { continue };
-        let pkg_dir = fs::canonicalize(raw_pkg_dir).unwrap_or_else(|_| raw_pkg_dir.to_path_buf());
+        let pkg_dir = olem_proto::normalize_canon_path(raw_pkg_dir);
         let rel_dir = pkg_dir.strip_prefix(&canon_snap_prefix).or_else(|_| pkg_dir.strip_prefix(snap_path))
             .map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
         let (mut has_lib, mut doctest_enabled, mut has_other_targets) = (false, false, false);
@@ -1647,7 +1647,7 @@ fn discover_cargo_workspace_packages(orig_root: &Path, snap_path: &Path, request
         for t in p.get("targets").and_then(Value::as_array).into_iter().flatten() {
             let t_name = t.get("name").and_then(Value::as_str).unwrap_or("");
             let src_path = t.get("src_path").and_then(Value::as_str).map(PathBuf::from).unwrap_or_default();
-            let canon_src = fs::canonicalize(&src_path).unwrap_or(src_path);
+            let canon_src = olem_proto::normalize_canon_path(&src_path);
             let kinds: Vec<&str> = t.get("kind").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
             if kinds.iter().any(|k| matches!(*k, "lib" | "rlib" | "proc-macro" | "cdylib" | "dylib")) {
                 has_lib = true;

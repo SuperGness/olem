@@ -284,8 +284,7 @@ impl OlemEngine {
                 && other_oid != rec.op_id
                 && let Some(other) = self.read_sqlite_op_record(&other_oid).await?
             {
-                let canon_rec = fs::canonicalize(&rec.worktree_root)
-                    .unwrap_or_else(|_| rec.worktree_root.clone());
+                let canon_rec = olem_proto::normalize_canon_path(&rec.worktree_root);
                 let rec_matches =
                     disk_matches_post_apply_hashes(&canon_rec, &rec.post_apply_hashes);
                 let other_matches =
@@ -456,7 +455,7 @@ impl OlemEngine {
         check_apply_not_cancelled(cancel_state.as_deref())?;
 
         let root = self.resolve_root(req.worktree_root.as_ref())?;
-        let canon_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let canon_root = olem_proto::normalize_canon_path(&root);
         let wt_repo = if canon_root == self.repo.worktree_root {
             self.repo.clone()
         } else {
@@ -493,8 +492,7 @@ impl OlemEngine {
             if let Some(ref req_oid) = explicit_op_id
                 && let Some(mut rec) = self.load_latest_op_locked(req_oid).await?
             {
-                let rec_canon = fs::canonicalize(&rec.worktree_root)
-                    .unwrap_or_else(|_| rec.worktree_root.clone());
+                let rec_canon = olem_proto::normalize_canon_path(&rec.worktree_root);
                 let (same_wt, same_edits) =
                     (rec_canon == canon_root, rec.edits_fingerprint == edits_fingerprint);
                 if !same_wt || !same_edits {
@@ -539,8 +537,7 @@ impl OlemEngine {
             // 2. Implicit fingerprint idempotency lookup across memory, scoped/legacy SQLite fp, and tx_dir
             if explicit_op_id.is_none() && !edits_fingerprint.is_empty() {
                 let candidate_valid = |rec: &PersistedOpRecord| -> bool {
-                    let rec_canon = fs::canonicalize(&rec.worktree_root)
-                        .unwrap_or_else(|_| rec.worktree_root.clone());
+                    let rec_canon = olem_proto::normalize_canon_path(&rec.worktree_root);
                     rec_canon == canon_root
                         && rec.edits_fingerprint == edits_fingerprint
                         && now.saturating_sub(rec.updated_at_secs) <= IDEMPOTENT_RETRY_WINDOW_SECS
