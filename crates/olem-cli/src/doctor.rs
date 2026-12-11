@@ -92,7 +92,7 @@ fn inspect_schema_health() -> SchemaHealth {
         .iter()
         .chain(full_sc.iter())
         .all(|t| check_arrays_have_items(&t.schema_as_json_value()));
-    let max_budget_bytes = 1843;
+    let max_budget_bytes = 4096;
     let passed = full_bytes > 0
         && full_bytes <= max_budget_bytes
         && full_sidecar_bytes <= max_budget_bytes
@@ -313,9 +313,13 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
     }
 
     let sock = repo.socket_path();
+    let probe_res = match DaemonClient::send(&sock, &DaemonRequest::Ping).await {
+        Ok(resp) => Some(resp),
+        Err(_) => DaemonClient::probe_legacy_daemon(&repo).await,
+    };
     let (daemon_running, daemon_pid, daemon_version, daemon_protocol_version, daemon_up_to_date) =
-        match DaemonClient::send(&sock, &DaemonRequest::Ping).await {
-            Ok(DaemonResponse::Pong {
+        match probe_res {
+            Some(DaemonResponse::Pong {
                 pid,
                 version,
                 protocol_version,

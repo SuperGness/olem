@@ -34,22 +34,16 @@ grep-searcher = "0.1"
 ignore = "0.4"
 libc = "0.2"
 oxc = { version = "0.152", default-features = false, features = ["transformer", "semantic", "codegen"] }
-parking_lot = "0.12"
 rayon = "1.10"
 regex = "1.11"
 regex-syntax = "0.8"
-rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io"] }
 rquickjs = { version = "0.15", default-features = false, features = ["std", "allocator", "rust-alloc"] }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 tempfile = "3.19"
-thiserror = "2.0"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "process", "sync", "time", "signal"] }
-toml = "0.8"
-toml_edit = "0.22"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 tree-sitter = "0.27"
 tree-sitter-bash = "0.25"
 tree-sitter-c = "0.24"
@@ -60,7 +54,6 @@ tree-sitter-javascript = "0.25"
 tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
-uuid = { version = "1.16", features = ["v4"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -130,12 +123,6 @@ opt-level = "z"
 [profile.release.package.oxc_ast_visit]
 opt-level = "z"
 
-[profile.release.package.toml_edit]
-opt-level = "z"
-
-[profile.release.package.winnow]
-opt-level = "z"
-
 [profile.release.package.gix]
 opt-level = "z"
 
@@ -157,11 +144,14 @@ opt-level = "z"
 [profile.release.package.gix-object]
 opt-level = "z"
 
-[profile.release.package.rmcp]
-opt-level = "z"
-
-[profile.release.package.jiff]
-opt-level = "z"
-
 [profile.release.package.textwrap]
+opt-level = "z"
+
+[profile.release.package.toml_edit]
+opt-level = "z"
+
+[profile.release.package.toml_parser]
+opt-level = "z"
+
+[profile.release.package.winnow]
 opt-level = "z"

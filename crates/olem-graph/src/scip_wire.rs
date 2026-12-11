@@ -402,6 +402,7 @@ fn write_varint_field(out: &mut Vec<u8>, field: u64, val: u64) {
 }
 
 /// Encodes a `ScipIndex` into canonical SCIP protobuf wire bytes (used for tests & fixtures).
+#[doc(hidden)]
 pub fn encode_scip_index(index: &ScipIndex) -> Vec<u8> {
     let mut out = Vec::new();
     for doc in &index.documents {
@@ -514,11 +515,12 @@ pub fn extract_edges_from_scip(
         if let Ok(src) = std::fs::read_to_string(worktree_root.join(&rel)) {
             let grammar = GrammarId::from_path(Path::new(&rel));
             let outline = extract_outline(&rel, grammar, &src);
-            let spans: Vec<(usize, usize, String)> = outline
+            let mut spans: Vec<(usize, usize, String)> = outline
                 .symbols
                 .into_iter()
                 .map(|s| (s.start_line, s.end_line, s.name))
                 .collect();
+            spans.sort_by_key(|(s, e, _)| (*s, std::cmp::Reverse(*e)));
             file_enclosing.insert(rel.clone(), spans);
         }
 
@@ -533,9 +535,11 @@ pub fn extract_edges_from_scip(
 
     let find_enclosing = |rel: &str, line: usize| -> String {
         if let Some(spans) = file_enclosing.get(rel) {
+            // Spans are sorted by `start_line` ascending; binary-search upper bound where `start <= line`.
+            let upper = spans.partition_point(|(s, _, _)| *s <= line);
             let mut best: Option<(usize, &str)> = None;
-            for (s, e, name) in spans {
-                if *s <= line && line <= *e {
+            for (s, e, name) in spans[..upper].iter().rev() {
+                if *e >= line {
                     let width = e.saturating_sub(*s);
                     if best.is_none_or(|(bw, _)| width <= bw) {
                         best = Some((width, name.as_str()));

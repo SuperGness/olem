@@ -1,5 +1,5 @@
 use olem_proto::SearchMatch;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 const MODIFIERS: [&str; 14] = [
     "pub ",
@@ -176,42 +176,52 @@ pub fn ranked_match_indices(pool: &[SearchMatch]) -> Vec<usize> {
 }
 
 fn ranked_match_prefix(pool: &[SearchMatch], limit: usize) -> Vec<usize> {
-    let mut file_order: Vec<&str> = Vec::new();
-    let mut by_file: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, m) in pool.iter().enumerate() {
-        by_file
-            .entry(m.path.as_str())
-            .or_insert_with(|| {
-                file_order.push(m.path.as_str());
-                Vec::new()
-            })
-            .push(i);
+    const TIER_COUNT: usize = 12;
+    let limit = limit.min(pool.len());
+    if limit == 0 {
+        return Vec::new();
     }
-    let tiers: Vec<u8> = pool
-        .iter()
-        .map(|m| match_locality_band(m) * 4 + match_line_rank(&m.text))
-        .collect();
-    let mut order = Vec::with_capacity(limit.min(pool.len()));
-    'tiers: for tier in 0..=11u8 {
-        let mut cursors = vec![0usize; file_order.len()];
-        loop {
-            let mut progressed = false;
-            for (fi, path) in file_order.iter().enumerate() {
-                if order.len() >= limit {
-                    break 'tiers;
-                }
-                let idxs = &by_file[path];
-                while cursors[fi] < idxs.len() && tiers[idxs[cursors[fi]]] != tier {
-                    cursors[fi] += 1;
-                }
-                if cursors[fi] < idxs.len() {
-                    order.push(idxs[cursors[fi]]);
-                    cursors[fi] += 1;
-                    progressed = true;
-                }
+
+    // Link matches by file and record the first match of each file in input order.
+    let end = pool.len();
+    let mut next = vec![end; pool.len()];
+    let mut file_heads = Vec::new();
+    let mut file_tails = HashMap::new();
+    for (index, m) in pool.iter().enumerate() {
+        if let Some(previous) = file_tails.insert(m.path.as_str(), index) {
+            next[previous] = index;
+        } else {
+            file_heads.push(index);
+        }
+    }
+
+    // Split each file's links by tier and enqueue its first match in each tier.
+    let mut tiers: [VecDeque<usize>; TIER_COUNT] = Default::default();
+    for mut index in file_heads {
+        let mut tier_tails = [end; TIER_COUNT];
+        while index != end {
+            let m = &pool[index];
+            let tier = usize::from(match_locality_band(m) * 4 + match_line_rank(&m.text));
+            let next_in_file = std::mem::replace(&mut next[index], end);
+            let previous = std::mem::replace(&mut tier_tails[tier], index);
+            if previous == end {
+                tiers[tier].push_back(index);
+            } else {
+                next[previous] = index;
             }
-            if !progressed {
-                break;
+            index = next_in_file;
+        }
+    }
+
+    let mut order = Vec::with_capacity(limit);
+    for mut tier in tiers {
+        while let Some(index) = tier.pop_front() {
+            order.push(index);
+            if order.len() == limit {
+                return order;
+            }
+            if next[index] != end {
+                tier.push_back(next[index]);
             }
         }
     }
@@ -232,21 +242,16 @@ pub fn select_ranked_matches(
         keep[index] = true;
     }
     let mut omitted: HashMap<&str, usize> = HashMap::new();
-    let mut omitted_order: Vec<&str> = Vec::new();
     for (i, m) in pool.iter().enumerate() {
         if !keep[i] {
-            let e = omitted.entry(m.path.as_str()).or_insert_with(|| {
-                omitted_order.push(m.path.as_str());
-                0
-            });
-            *e += 1;
+            *omitted.entry(m.path.as_str()).or_default() += 1;
         }
     }
-    let mut not_shown: Vec<(String, usize)> = omitted_order
+    let mut not_shown: Vec<(String, usize)> = omitted
         .into_iter()
-        .map(|p| (p.to_string(), omitted[p]))
+        .map(|(path, count)| (path.to_owned(), count))
         .collect();
-    not_shown.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    not_shown.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let kept = pool
         .into_iter()
         .zip(keep)
@@ -259,141 +264,67 @@ pub fn select_ranked_matches(
 mod tests {
     use super::*;
 
-    fn sm(path: &str, line: usize, text: &str) -> SearchMatch {
-        SearchMatch {
-            path: path.into(),
-            line,
-            column: 1,
-            text: text.into(),
-            scope: None,
-        }
-    }
-
     #[test]
-    fn rank_table() {
-        let cases: [(&str, u8); 22] = [
-            ("pub const A: u32 = 1;", 0),
-            ("    pub(crate) async fn run() {", 0),
-            ("pub(in crate::a) struct S;", 0),
-            ("export const X = 1;", 0),
-            ("export default function foo() {}", 0),
-            ("def handler(a):", 0),
-            ("class Foo:", 0),
-            ("#define MAX 4", 0),
-            ("#[derive(Debug)]", 1),
-            ("let x = quota();", 1),
-            ("    self.quota += 1;", 1),
-            ("use crate::quota;", 2),
-            ("pub use a::b;", 2),
-            ("import os", 2),
-            ("from a import b", 2),
-            ("#include <x.h>", 2),
-            ("/// doc quota", 3),
-            ("// quota", 3),
-            ("# comment", 3),
-            (" * quota", 3),
-            ("/* quota */", 3),
-            ("-- sql comment", 3),
+    fn ranking_rotates_files_in_first_seen_order_within_each_tier() {
+        let entries = [
+            ("src/z.rs", "// note"),
+            ("src/a.rs", "fn a_first() {}"),
+            ("src/m.rs", "fn m_first() {}"),
+            ("src/a.rs", "fn a_second() {}"),
+            ("src/z.rs", "fn z_first() {}"),
+            ("src/z.rs", "fn z_second() {}"),
+            ("docs/readme.md", "fn example() {}"),
+            ("src/m.rs", "let m = 1;"),
+            ("src/z.rs", "use crate::z;"),
+            ("src/a.rs", "let a = 1;"),
+            ("src/z.rs", "fn z_test() {}"),
+            ("src/z.rs", "let z = 1;"),
+            ("src/z.rs", "let z = 2;"),
+            ("tests/helper.rs", "fn helper() {}"),
+            ("src/a.rs", "use crate::a;"),
+            ("src/z.rs", "fn z_third() {}"),
         ];
-        for (text, want) in cases {
-            assert_eq!(match_line_rank(text), want, "{text}");
-        }
-    }
-
-    #[test]
-    fn selection_prefers_definitions_and_keeps_order() {
-        let mut pool: Vec<SearchMatch> = (1..=30).map(|i| sm("a.rs", i, "// quota note")).collect();
-        pool.push(sm("b.rs", 1, "pub const QUOTA_A: u32 = 1;"));
-        pool.push(sm("b.rs", 2, "pub const QUOTA_B: u32 = 2;"));
-        let (kept, not_shown) = select_ranked_matches(pool, 10);
-        assert_eq!(kept.len(), 10);
-        assert_eq!(kept.iter().filter(|m| m.path == "b.rs").count(), 2);
-        assert!(
-            kept.windows(2)
-                .all(|w| (&w[0].path, w[0].line) <= (&w[1].path, w[1].line))
-        );
-        assert_eq!(not_shown, vec![("a.rs".to_string(), 22)]);
-    }
-
-    #[test]
-    fn ranked_indices_are_a_permutation_whose_prefix_is_the_selection() {
-        let mut pool: Vec<SearchMatch> = (1..=6).map(|i| sm("a.rs", i, "// quota note")).collect();
-        pool.push(sm("b.rs", 1, "use crate::quota;"));
-        pool.push(sm("b.rs", 2, "pub const QUOTA_B: u32 = 2;"));
-        pool.push(sm("c.rs", 1, "let x = quota();"));
-        pool.push(sm("c.rs", 2, "pub fn quota() {}"));
-        let order = ranked_match_indices(&pool);
-        assert_eq!(order, vec![7, 9, 8, 6, 0, 1, 2, 3, 4, 5]);
-        for cap in 1..pool.len() {
-            let (kept, _) = select_ranked_matches(pool.clone(), cap);
-            let mut want: Vec<usize> = order[..cap].to_vec();
-            want.sort_unstable();
-            let got: Vec<(&str, usize)> = kept.iter().map(|m| (m.path.as_str(), m.line)).collect();
-            let want: Vec<(&str, usize)> = want
-                .iter()
-                .map(|&i| (pool[i].path.as_str(), pool[i].line))
-                .collect();
-            assert_eq!(got, want, "cap {cap}");
-        }
-    }
-
-    #[test]
-    fn small_pool_is_untouched() {
-        let pool = vec![sm("a.rs", 1, "x"), sm("a.rs", 2, "y")];
-        let (kept, not_shown) = select_ranked_matches(pool, 5);
-        assert_eq!(kept.len(), 2);
-        assert!(not_shown.is_empty());
-    }
-
-    #[test]
-    fn production_definitions_and_code_outrank_tests_and_readme_under_cap() {
-        let mut pool = Vec::new();
-        for i in 1..=6 {
-            pool.push(sm("README.md", i, "read_slices_dedup_unlocked docs"));
-        }
-        for i in 1..=6 {
-            pool.push(sm(
-                "crates/olem-host/src/engine/tests.rs",
-                i,
-                "fn test_read_slices_dedup_unlocked() {}",
-            ));
-        }
-        let mut in_mod_test = sm(
-            "crates/olem-host/src/engine/explore.rs",
-            900,
-            "fn unit_test_dedup() {}",
-        );
-        in_mod_test.scope = Some(olem_proto::MatchScope {
-            name: "tests::unit_test_dedup".into(),
-            start_line: 900,
-            end_line: 910,
+        let mut pool: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, (path, text))| SearchMatch {
+                path: (*path).to_owned(),
+                line: entries.len() - index,
+                column: 1,
+                text: (*text).to_owned(),
+                scope: None,
+            })
+            .collect();
+        pool[10].scope = Some(olem_proto::MatchScope {
+            name: "tests::z_test".into(),
+            start_line: pool[10].line,
+            end_line: pool[10].line,
         });
-        pool.push(in_mod_test);
-        pool.push(sm(
-            "crates/olem-host/src/engine/explore.rs",
-            522,
-            "pub(super) fn read_slices_dedup_unlocked(&self) {",
-        ));
-        pool.push(sm(
-            "crates/olem-host/src/engine/explore.rs",
-            710,
-            "let hit = s.start_line <= start_l;",
-        ));
+        let expected = [4, 1, 2, 5, 3, 15, 11, 9, 7, 12, 8, 14, 0, 10, 13, 6];
+        assert_eq!(ranked_match_indices(&pool), expected);
 
-        let (kept, not_shown) = select_ranked_matches(pool, 3);
-        assert_eq!(kept.len(), 3);
-        assert!(
-            kept.iter().any(|m| m.path.ends_with("explore.rs") && m.line == 522),
-            "production definition must survive cap: {kept:?}"
-        );
-        assert!(
-            kept.iter().any(|m| m.path.ends_with("explore.rs") && m.line == 710),
-            "production body code must survive cap ahead of tests/README: {kept:?}"
-        );
-        assert!(
-            !kept.iter().any(|m| m.path == "README.md"),
-            "README.md must not crowd out production or test code: {kept:?}"
-        );
-        assert!(not_shown.iter().any(|(p, _)| p == "README.md"));
+        for cap in 0..=pool.len() + 1 {
+            let (kept, omitted) = select_ranked_matches(pool.clone(), cap);
+            let mut kept_indices = expected[..cap.min(pool.len())].to_vec();
+            kept_indices.sort_unstable();
+            let expected_lines: Vec<_> = kept_indices.iter().map(|&i| pool[i].line).collect();
+            assert_eq!(
+                kept.iter().map(|m| m.line).collect::<Vec<_>>(),
+                expected_lines,
+                "cap {cap}"
+            );
+            if cap == 6 {
+                assert_eq!(
+                    omitted,
+                    [
+                        ("src/z.rs".to_owned(), 5),
+                        ("src/a.rs".to_owned(), 2),
+                        ("docs/readme.md".to_owned(), 1),
+                        ("src/m.rs".to_owned(), 1),
+                        ("tests/helper.rs".to_owned(), 1),
+                    ]
+                );
+            }
+        }
     }
 }

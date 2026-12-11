@@ -14,14 +14,11 @@ grep-regex.workspace = true
 grep-searcher.workspace = true
 ignore.workspace = true
 olem-proto.workspace = true
-parking_lot.workspace = true
 rayon.workspace = true
 regex.workspace = true
 regex-syntax.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
-toml.workspace = true
 tree-sitter.workspace = true
 tree-sitter-bash.workspace = true
 tree-sitter-c.workspace = true
@@ -38,4 +35,5 @@ libc.workspace = true
 
 [dev-dependencies]
 olem-store.workspace = true
+tempfile.workspace = true
 tokio.workspace = true

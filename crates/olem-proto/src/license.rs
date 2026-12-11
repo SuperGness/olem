@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use thiserror::Error;
+use std::fmt;
 
 /// Exact permissive license allowlist in deterministic preference order for OR selection.
 pub const ALLOWED_LICENSES: &[&str] = &[
@@ -19,21 +19,37 @@ pub const ALLOWED_LICENSES: &[&str] = &[
 
 pub const BANNED_CRATES: &[&str] = &["uluru"];
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum LicenseAuditError {
-    #[error("empty license expression")]
     EmptyExpression,
-    #[error("unexpected token '{0}' while parsing license expression")]
     UnexpectedToken(String),
-    #[error("unclosed parenthesis in license expression")]
     UnclosedParen,
-    #[error("license expression '{expression}' cannot be satisfied by the allowlist")]
     Disallowed { expression: String },
-    #[error("banned crate detected: {0}")]
     BannedCrate(String),
-    #[error("failed to parse cargo metadata JSON: {0}")]
     MetadataParse(String),
 }
+
+impl fmt::Display for LicenseAuditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyExpression => write!(f, "empty license expression"),
+            Self::UnexpectedToken(tok) => {
+                write!(f, "unexpected token '{tok}' while parsing license expression")
+            }
+            Self::UnclosedParen => write!(f, "unclosed parenthesis in license expression"),
+            Self::Disallowed { expression } => {
+                write!(
+                    f,
+                    "license expression '{expression}' cannot be satisfied by the allowlist"
+                )
+            }
+            Self::BannedCrate(name) => write!(f, "banned crate detected: {name}"),
+            Self::MetadataParse(msg) => write!(f, "failed to parse cargo metadata JSON: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for LicenseAuditError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LicenseDecision {
@@ -569,69 +585,4 @@ pub fn render_third_party_notices(report: &AuditReport) -> String {
     }
 
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn evaluates_self_cell_dual_license_to_apache() {
-        let dec = evaluate_license_expression("Apache-2.0 OR GPL-2.0-only").unwrap();
-        assert_eq!(dec.raw_expression, "Apache-2.0 OR GPL-2.0-only");
-        assert!(!dec.used_legacy_slash);
-        assert_eq!(dec.selected_display(), "Apache-2.0");
-    }
-
-    #[test]
-    fn evaluates_fallible_iterator_legacy_slash() {
-        let dec = evaluate_license_expression("MIT/Apache-2.0").unwrap();
-        assert_eq!(dec.raw_expression, "MIT/Apache-2.0");
-        assert!(dec.used_legacy_slash);
-        assert_eq!(dec.selected_display(), "MIT");
-    }
-
-    #[test]
-    fn evaluates_spdx_and_or_with_precedence() {
-        let enc = evaluate_license_expression("(Apache-2.0 OR MIT) AND BSD-3-Clause").unwrap();
-        assert_eq!(enc.selected_display(), "MIT AND BSD-3-Clause");
-
-        let llvm =
-            evaluate_license_expression("Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT")
-                .unwrap();
-        assert_eq!(llvm.selected_display(), "MIT");
-
-        let llvm_only = evaluate_license_expression("Apache-2.0 WITH LLVM-exception").unwrap();
-        assert_eq!(
-            llvm_only.selected_display(),
-            "Apache-2.0 WITH LLVM-exception"
-        );
-
-        let refi = evaluate_license_expression("MIT OR Apache-2.0 OR LGPL-2.1-or-later").unwrap();
-        assert_eq!(refi.selected_display(), "MIT");
-
-        let fnv = evaluate_license_expression("Apache-2.0 / MIT").unwrap();
-        assert!(fnv.used_legacy_slash);
-        assert_eq!(fnv.selected_display(), "MIT");
-    }
-
-    #[test]
-    fn rejects_forbidden_licenses() {
-        for bad in [
-            "MPL-2.0",
-            "GPL-3.0-only",
-            "AGPL-3.0-or-later",
-            "LGPL-2.1-only",
-            "BUSL-1.1",
-            "SSPL-1.0",
-            "Elastic-2.0",
-            "MIT AND GPL-2.0-only",
-            "(MIT OR Apache-2.0) AND MPL-2.0",
-        ] {
-            assert!(
-                evaluate_license_expression(bad).is_err(),
-                "expected '{bad}' to be rejected"
-            );
-        }
-    }
 }

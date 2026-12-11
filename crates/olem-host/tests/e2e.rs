@@ -87,6 +87,7 @@ mod tests {
 
 #[tokio::test]
 async fn dual_mcp_sessions_isolate_reads_and_mixed_explore_preserves_query_indices() {
+    let _env_read_guard = timeout_env_rwlock().read().await;
     let dir = tempdir().unwrap();
     let root = dir.path().join("ws");
     fs::create_dir_all(root.join("src")).unwrap();
@@ -539,6 +540,7 @@ mod tests {
             .contains("42")
     );
 
+    let _env_read_guard = timeout_env_rwlock().read().await;
     // Querying `GetOperation` returns the committed record
     let DaemonResponse::Operation {
         found, response, ..
@@ -677,6 +679,7 @@ mod tests {
 
 #[tokio::test]
 async fn apply_scope_upgrade_from_affected_to_full_reruns_full_verification() {
+    let _env_read_guard = timeout_env_rwlock().read().await;
     let dir = tempdir().unwrap();
     let root = dir.path().join("scope-upgrade-repo");
     fs::create_dir_all(root.join("crates/a/src")).unwrap();
@@ -743,7 +746,6 @@ async fn apply_scope_upgrade_from_affected_to_full_reruns_full_verification() {
         best_effort: false,
     };
 
-    let _env_read_guard = timeout_env_rwlock().read().await;
     let first = DaemonClient::apply_two_phase(&sock, &root, req_affected.clone())
         .await
         .unwrap();
@@ -778,6 +780,7 @@ async fn apply_scope_upgrade_from_affected_to_full_reruns_full_verification() {
 
 #[tokio::test]
 async fn post_edit_cross_session_first_read_returns_body_not_false_cache_hit() {
+    let _env_read_guard = timeout_env_rwlock().read().await;
     let dir = tempdir().unwrap();
     let root = dir.path().join("cross-session-read-repo");
     fs::create_dir_all(root.join("src")).unwrap();
@@ -876,6 +879,7 @@ async fn post_edit_cross_session_first_read_returns_body_not_false_cache_hit() {
 
 #[tokio::test]
 async fn two_phase_timeout_persists_completed_verify_status_when_background_finishes() {
+    let _env_read_guard = timeout_env_rwlock().read().await;
     let dir = tempdir().unwrap();
     let root = dir.path().join("timeout-bg-repo");
     fs::create_dir_all(root.join("src")).unwrap();
@@ -997,6 +1001,7 @@ async fn two_phase_timeout_persists_completed_verify_status_when_background_fini
 
 #[tokio::test]
 async fn apply_re_verifies_when_integration_test_changes_while_reusing_committed_edit() {
+    let _env_read_guard = timeout_env_rwlock().read().await;
     let dir = tempdir().unwrap();
     let root = dir.path().join("verify-freshness-repo");
     fs::create_dir_all(root.join("src")).unwrap();
@@ -1049,7 +1054,6 @@ async fn apply_re_verifies_when_integration_test_changes_while_reusing_committed
         best_effort: false,
     };
 
-    let _env_read_guard = timeout_env_rwlock().read().await;
     let first = DaemonClient::apply_two_phase(&sock, &root, req.clone())
         .await
         .unwrap();
@@ -1855,6 +1859,7 @@ async fn re_verify_timeout_marks_operation_in_progress_and_invalidates_stale_pas
     let (before_prog, before_resp) = engine_b
         .get_operation(&op_id)
         .await
+        .unwrap()
         .expect("persisted op before retry");
     assert!(!before_prog);
     assert_eq!(before_resp.verify_status, VerifyStatus::Passed);
@@ -2537,6 +2542,126 @@ async fn sqlite_kv_write_fault_rolls_back_both_keys_and_reports_receipt_error_on
 }
 
 #[tokio::test]
+async fn sqlite_receipt_and_fingerprint_read_failures_reject_retries_and_report_status_error() {
+    let _env_read_guard = timeout_env_rwlock().read().await;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("values.txt");
+    fs::write(&path, "value = 1\n").unwrap();
+    let req = ApplyRequest {
+        edits: vec![FileEdit::ReplaceBlocks {
+            path: "values.txt".into(),
+            blocks: vec![olem_proto::TextBlock {
+                target: "value = 1".into(),
+                replacement: "value = 1\nadded = 2".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+        }],
+        ..Default::default()
+    };
+
+    let first_engine = OlemEngine::open(root).unwrap();
+    let (op_id, response, _, _) = first_engine.apply_commit_only(req.clone()).await.unwrap();
+    assert_eq!(response.edit_status, EditStatus::Committed);
+    let receipt_key = format!("op:{op_id}");
+    let fingerprint = blake3::hash(&serde_json::to_vec(&req.edits).unwrap());
+    let fp_key = format!(
+        "op_fp:{}:{}",
+        first_engine.repo.worktree_id,
+        fingerprint.to_hex()
+    );
+    let receipt = first_engine
+        .store
+        .kv_get(&receipt_key)
+        .await
+        .unwrap()
+        .unwrap();
+    let db_path = first_engine.store.db_path().to_path_buf();
+    first_engine.shutdown().await;
+
+    let injected = Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
+             cur = c.execute('UPDATE kv_store SET value = CAST(value AS BLOB) WHERE key IN (?, ?)', sys.argv[2:]); \
+             assert cur.rowcount == 2; c.commit(); c.close()",
+        ])
+        .arg(&db_path)
+        .arg(&receipt_key)
+        .arg(&fp_key)
+        .status()
+        .unwrap();
+    assert!(injected.success());
+
+    let engine = OlemEngine::open(root).unwrap();
+    let sock = root.join("receipt-read.sock");
+    let server = DaemonServer::new(engine.clone(), sock.clone());
+    let server_task = tokio::spawn(async move { server.serve().await });
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let status = DaemonClient::send(
+        &sock,
+        &DaemonRequest::GetOperation { op_id: op_id.clone() },
+    )
+    .await
+    .unwrap();
+    let receipt_error = "failed to read SQLite operation receipt";
+    assert!(
+        matches!(status, DaemonResponse::Error { ref message }
+            if message.contains(receipt_error) && message.contains(&op_id)),
+        "{status:?}"
+    );
+
+    let explicit_req = ApplyRequest {
+        op_id: Some(op_id.clone()),
+        ..req.clone()
+    };
+    for (retry, stage, key) in [
+        (explicit_req, receipt_error, &op_id),
+        (
+            req.clone(),
+            "failed to read SQLite edit fingerprint index",
+            &fp_key,
+        ),
+    ] {
+        let reply = DaemonClient::send(&sock, &DaemonRequest::ApplyCommit(retry))
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "value = 1\nadded = 2\n");
+        assert!(
+            matches!(reply, DaemonResponse::Error { ref message }
+                if message.contains(stage) && message.contains(key)),
+            "{reply:?}"
+        );
+    }
+
+    engine.store.kv_put(receipt_key, receipt).await.unwrap();
+    engine.store.kv_put(fp_key, &op_id).await.unwrap();
+    let replay = DaemonClient::send(&sock, &DaemonRequest::ApplyCommit(req))
+        .await
+        .unwrap();
+    assert!(
+        matches!(replay, DaemonResponse::ApplyCommitted { op_id: ref id, ref response, .. }
+            if id == &op_id && response.edit_status == EditStatus::Committed),
+        "{replay:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "value = 1\nadded = 2\n");
+
+    DaemonClient::send(&sock, &DaemonRequest::Shutdown)
+        .await
+        .unwrap();
+    server_task.await.unwrap().unwrap();
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn concurrent_same_op_id_requests_waiting_on_tx_lock_apply_edit_once() {
     let _env_read_guard = timeout_env_rwlock().read().await;
 
@@ -2965,13 +3090,13 @@ test('value after release', async () => {{\n\
         .kv_put(format!("op:{ext_op}"), ext_rec.to_string())
         .await
         .unwrap();
-    let ext_live = daemon_engine.get_operation(ext_op).await.unwrap();
+    let ext_live = daemon_engine.get_operation(ext_op).await.unwrap().unwrap();
     assert!(ext_live.0, "live external PID must remain in_progress=true");
     assert_eq!(ext_live.1.verify_status, VerifyStatus::NotRequested);
 
     let _ = sleeper.kill();
     let _ = sleeper.wait();
-    let ext_dead = daemon_engine.get_operation(ext_op).await.unwrap();
+    let ext_dead = daemon_engine.get_operation(ext_op).await.unwrap().unwrap();
     assert!(
         !ext_dead.0,
         "dead external PID must transition to in_progress=false"
@@ -3123,7 +3248,7 @@ test('value equals two', () => assert.equal(value(), 2));\n",
     assert!(drop_st.success());
 
     let engine_b = OlemEngine::open(&root).unwrap();
-    let (after_prog, after_resp) = engine_b.get_operation(&op_id).await.unwrap();
+    let (after_prog, after_resp) = engine_b.get_operation(&op_id).await.unwrap().unwrap();
     assert!(!after_prog);
     assert_eq!(after_resp.verify_status, VerifyStatus::InfraError);
     engine_b.shutdown().await;
@@ -3443,7 +3568,7 @@ async fn cross_process_concurrent_verifications_under_sqlite_write_lock_preserve
     );
 
     for (label, eng) in [("eng_a", &eng_a), ("eng_b", &eng_b)] {
-        let (in_prog, resp) = eng.get_operation(&op_id).await.expect("op exists");
+        let (in_prog, resp) = eng.get_operation(&op_id).await.unwrap().expect("op exists");
         assert!(!in_prog, "{label}");
         assert_eq!(
             resp.verify_status,
@@ -3946,7 +4071,7 @@ async fn verify_start_sqlite_write_fault_returns_caller_outcome_without_overwrit
         ("eng_b", &eng_b),
         ("restarted", &eng_restarted),
     ] {
-        let (in_prog, resp) = eng.get_operation(&op_id).await.expect("op exists");
+        let (in_prog, resp) = eng.get_operation(&op_id).await.unwrap().expect("op exists");
         assert!(!in_prog, "{label}");
         assert_eq!(resp.verify_status, VerifyStatus::Failed, "{label}");
         assert_eq!(
@@ -4030,7 +4155,7 @@ async fn three_boundary_commit_interruption_recovery_matrix() {
             0,
             "Boundary 1 must roll back uncommitted edit"
         );
-        assert!(eng2.get_operation("op-b1").await.is_none());
+        assert!(eng2.get_operation("op-b1").await.unwrap().is_none());
         let retry = eng2.apply(make_req(&root, Some("op-b1"))).await.unwrap();
         assert_eq!(retry.edit_status, EditStatus::Committed);
         assert_eq!(
@@ -4076,6 +4201,7 @@ async fn three_boundary_commit_interruption_recovery_matrix() {
         let (in_prog_pre, resp_pre) = eng1
             .get_operation("op-b2")
             .await
+            .unwrap()
             .expect("visible via committed journal");
         assert!(!in_prog_pre);
         assert_eq!(resp_pre.edit_status, EditStatus::Committed);
@@ -4303,7 +4429,9 @@ async fn commit_returns_op_id_quickly_under_sqlite_write_lock_and_backfills_afte
         1
     );
     assert!(
-        olem_edit::read_committed_journal(&tx_dir, &op_id).is_some(),
+        olem_edit::read_committed_journal(&tx_dir, &op_id)
+            .expect("committed journal must be readable while SQLite is locked")
+            .is_some(),
         "committed journal must remain on disk while SQLite is locked"
     );
 
@@ -4337,7 +4465,9 @@ async fn commit_returns_op_id_quickly_under_sqlite_write_lock_and_backfills_afte
         1
     );
     assert!(
-        olem_edit::read_committed_journal(&tx_dir, &op_id).is_none(),
+        olem_edit::read_committed_journal(&tx_dir, &op_id)
+            .expect("committed journal lookup must succeed after SQLite backfill")
+            .is_none(),
         "committed journal must be cleaned up after SQLite backfill"
     );
 
@@ -4529,7 +4659,7 @@ async fn concurrent_edit_and_verify_under_sqlite_lock_succeeds_without_snapshot_
 
     let mut verified_ok = false;
     for _ in 0..200 {
-        if let Some((in_progress, op_resp)) = engine.get_operation(&first_op).await
+        if let Some((in_progress, op_resp)) = engine.get_operation(&first_op).await.unwrap()
             && !in_progress
         {
             assert_eq!(
@@ -4704,7 +4834,9 @@ async fn timed_out_disconnected_edit_request_is_cancelled_before_writing_to_disk
         "disconnected timed-out edit request must not mutate files after lock release"
     );
     assert!(
-        olem_edit::list_committed_journals(&tx_dir).is_empty(),
+        olem_edit::list_committed_journals(&tx_dir)
+            .expect("committed journal directory must be readable after disconnect")
+            .is_empty(),
         "disconnected timed-out edit must not leave committed journals"
     );
 
@@ -4918,7 +5050,7 @@ async fn verify_start_allocation_timeout_clears_preseeded_in_progress_and_retain
 
     // Calling `clear_unallocated_verify_in_progress` after `verify_attempt >= 1` MUST be a no-op!
     engine.clear_unallocated_verify_in_progress(&op_id).await;
-    let (in_prog_after, resp_after) = engine.get_operation(&op_id).await.unwrap();
+    let (in_prog_after, resp_after) = engine.get_operation(&op_id).await.unwrap().unwrap();
     assert!(!in_prog_after);
     assert_eq!(resp_after.verify_status, VerifyStatus::Passed);
     assert_eq!(

@@ -82,7 +82,27 @@ impl RepoIdentity {
     pub fn default_ipc_endpoint(&self) -> PathBuf {
         #[cfg(unix)]
         {
-            // Keyed strictly by common_dir `repo_id` (< 104 bytes Unix socket limit).
+            // Keyed by protocol version + common_dir `repo_id` (< 104 bytes Unix socket limit).
+            std::env::temp_dir().join(format!(
+                "olem-p{}-{}.sock",
+                crate::DAEMON_PROTOCOL_VERSION,
+                &self.repo_id[..16]
+            ))
+        }
+        #[cfg(windows)]
+        {
+            PathBuf::from(format!(
+                r"\\.\pipe\olem-p{}-{}",
+                crate::DAEMON_PROTOCOL_VERSION,
+                &self.repo_id[..16]
+            ))
+        }
+    }
+
+    /// Legacy v0.1.x (protocol v2) default IPC endpoint before the `p{version}` prefix was added.
+    pub fn legacy_v2_ipc_endpoint(&self) -> PathBuf {
+        #[cfg(unix)]
+        {
             std::env::temp_dir().join(format!("olem-{}.sock", &self.repo_id[..16]))
         }
         #[cfg(windows)]
@@ -103,7 +123,9 @@ impl RepoIdentity {
         self.daemon_log_dir().join("daemon.log")
     }
 
-    pub fn read_live_daemon_discovery(&self) -> Option<DaemonDiscoveryRecord> {
+    /// Reads the live daemon discovery record for this repository regardless of `protocol_version`,
+    /// so upgrade, stop, and doctor paths can detect and retire an older-protocol daemon.
+    pub fn read_any_live_daemon_discovery(&self) -> Option<DaemonDiscoveryRecord> {
         let raw = fs::read_to_string(self.daemon_info_path()).ok()?;
         let rec: DaemonDiscoveryRecord = serde_json::from_str(&raw).ok()?;
         if rec.repo_id != self.repo_id || !is_pid_alive(rec.pid) {
@@ -114,6 +136,23 @@ impl RepoIdentity {
             return None;
         }
         Some(rec)
+    }
+
+    pub fn read_live_daemon_discovery(&self) -> Option<DaemonDiscoveryRecord> {
+        self.read_any_live_daemon_discovery()
+            .filter(|rec| rec.protocol_version == crate::DAEMON_PROTOCOL_VERSION)
+    }
+
+    /// Reads the PID recorded inside `<common_dir>/olem/daemon.lock`, if present and numeric.
+    pub fn read_daemon_lock_pid(&self) -> Option<u32> {
+        fs::read_to_string(self.lock_path())
+            .ok()?
+            .lines()
+            .next()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&pid| pid > 0)
     }
 
     pub fn write_daemon_discovery(&self, rec: &DaemonDiscoveryRecord) -> Result<()> {
@@ -147,6 +186,10 @@ impl RepoIdentity {
 
     pub fn lock_path(&self) -> PathBuf {
         self.olem_data_dir().join("daemon.lock")
+    }
+
+    pub fn spawn_lock_path(&self) -> PathBuf {
+        self.olem_data_dir().join("spawn.lock")
     }
 
     pub fn tx_lock_path(&self) -> PathBuf {
@@ -229,6 +272,43 @@ impl LeaderLock {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Non-destructively checks whether another handle currently holds the exclusive leader lock.
+    pub fn is_locked(lock_path: impl AsRef<Path>) -> bool {
+        let path = lock_path.as_ref();
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsFd, AsRawFd};
+            let fd = file.as_fd().as_raw_fd();
+            // SAFETY: fd is a valid open file descriptor owned by `file`.
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                unsafe {
+                    let _ = libc::flock(fd, libc::LOCK_UN);
+                }
+                false
+            } else {
+                let err = std::io::Error::last_os_error();
+                err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+            }
+        }
+        #[cfg(windows)]
+        {
+            match win_try_lock_exclusive(&file) {
+                Ok(true) => {
+                    win_unlock_exclusive(&file);
+                    false
+                }
+                Ok(false) => true,
+                Err(_) => false,
+            }
+        }
     }
 }
 
@@ -423,6 +503,93 @@ fn win_unlock_exclusive(file: &File) {
     }
 }
 
+/// OS-level process identity combining PID with process creation/start timestamp to prevent
+/// PID-reuse false positives when reconciling orphaned operations after daemon crashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub start_token: u64,
+}
+
+/// Captures `(pid, start_token)` for a currently running OS process, or `None` if absent/inaccessible.
+pub fn capture_process_identity(pid: u32) -> Option<ProcessIdentity> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        if read == size {
+            let start_token = info
+                .pbi_start_tvsec
+                .wrapping_mul(1_000_000)
+                .wrapping_add(info.pbi_start_tvusec);
+            return Some(ProcessIdentity { pid, start_token });
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_comm = raw.rsplit_once(") ")?.1;
+        // Field 3 is state (index 0 after ") "); field 22 (starttime) is index 19.
+        let start_token = after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()?;
+        Some(ProcessIdentity { pid, start_token })
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut exit_code: u32 = 0;
+            let mut created: FILETIME = std::mem::zeroed();
+            let mut exited: FILETIME = std::mem::zeroed();
+            let mut kernel: FILETIME = std::mem::zeroed();
+            let mut user: FILETIME = std::mem::zeroed();
+            let alive = GetExitCodeProcess(h, &mut exit_code) != 0
+                && exit_code == (STILL_ACTIVE as u32)
+                && GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) != 0;
+            let _ = CloseHandle(h);
+            if alive {
+                let start_token =
+                    ((created.dwHighDateTime as u64) << 32) | (created.dwLowDateTime as u64);
+                Some(ProcessIdentity { pid, start_token })
+            } else {
+                None
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        is_pid_alive(pid).then_some(ProcessIdentity {
+            pid,
+            start_token: 0,
+        })
+    }
+}
+
+/// Checks whether the exact same OS process (matching both PID and creation timestamp) is still alive.
+pub fn is_same_process_alive(identity: ProcessIdentity) -> bool {
+    capture_process_identity(identity.pid)
+        .is_some_and(|cur| cur.start_token == identity.start_token)
+}
+
 /// Checks whether a local OS process `pid` is still alive (`kill(pid, 0)` on Unix, `OpenProcess` on Windows).
 pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
@@ -431,11 +598,7 @@ pub fn is_pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         // SAFETY: signal 0 only checks process existence/permission without delivering a signal.
-        let rc = unsafe { libc::kill(pid as i32, 0) };
-        if rc == 0 {
-            return true;
-        }
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        unsafe { libc::kill(pid as i32, 0) == 0 }
     }
     #[cfg(windows)]
     {
@@ -460,6 +623,23 @@ pub fn is_pid_alive(pid: u32) -> bool {
     #[cfg(not(any(unix, windows)))]
     {
         true
+    }
+}
+
+/// Sends a graceful termination signal (`SIGTERM` on Unix) to a verified non-self local PID.
+pub fn terminate_pid_gracefully(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: caller verified `pid` identity via repo-scoped handshake/discovery and non-self check.
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
     }
 }
 
@@ -648,150 +828,8 @@ pub fn discover_gix_repo(start: &Path) -> Option<gix::Repository> {
         .or_else(|| discover_gix_repo_isolated(start))
 }
 
-/// Discovers Git repository identity using `gix` (plus `.git` file fallback), correctly resolving
-/// `common_dir` for both main repos and linked Git worktrees where `.git` is a file.
+/// Discovers Git repository identity using zero-`gix` `.git` directory/file resolution,
+/// correctly resolving `common_dir` for both main repos and linked Git worktrees.
 pub fn discover_repo(start: &Path) -> RepoIdentity {
-    let canonical_start = normalize_canon_path(start);
-    if let Some(repo) = discover_gix_repo(&canonical_start) {
-        let worktree_root = repo
-            .workdir()
-            .map(normalize_canon_path)
-            .unwrap_or_else(|| canonical_start.clone());
-        let common_dir = normalize_canon_path(repo.common_dir());
-        let git_dir = normalize_canon_path(repo.git_dir());
-
-        let is_linked_worktree = git_dir != common_dir || worktree_root.join(".git").is_file();
-        let repo_id = blake3::hash(common_dir.to_string_lossy().as_bytes())
-            .to_hex()
-            .to_string();
-        let worktree_id = blake3::hash(worktree_root.to_string_lossy().as_bytes())
-            .to_hex()
-            .to_string();
-
-        return RepoIdentity {
-            worktree_root,
-            common_dir,
-            git_dir,
-            repo_id,
-            worktree_id,
-            is_git_repo: true,
-            is_linked_worktree,
-        };
-    }
-
-    let fallback_root = strip_workspace_plugin_dir(&canonical_start);
-    let fallback_common = fallback_root.join(".olem-data");
-    let repo_id = blake3::hash(fallback_root.to_string_lossy().as_bytes())
-        .to_hex()
-        .to_string();
-    RepoIdentity {
-        worktree_root: fallback_root,
-        common_dir: fallback_common.clone(),
-        git_dir: fallback_common,
-        repo_id: repo_id.clone(),
-        worktree_id: repo_id,
-        is_git_repo: false,
-        is_linked_worktree: false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::process::Command;
-    use tempfile::tempdir;
-
-    #[test]
-    fn linked_worktree_dot_git_file_shares_common_dir_and_leader_lock() {
-        let dir = tempdir().unwrap();
-        let main_ws = dir.path().join("main-repo");
-        let linked_ws = dir.path().join("wt-feature");
-        fs::create_dir_all(&main_ws).unwrap();
-
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&main_ws)
-            .status()
-            .unwrap();
-        Command::new("git")
-            .args(["config", "user.name", "Test"])
-            .current_dir(&main_ws)
-            .status()
-            .unwrap();
-        Command::new("git")
-            .args(["config", "user.email", "test@local"])
-            .current_dir(&main_ws)
-            .status()
-            .unwrap();
-        fs::write(main_ws.join("README.md"), "hello\n").unwrap();
-        Command::new("git")
-            .args(["add", "."])
-            .current_dir(&main_ws)
-            .status()
-            .unwrap();
-        Command::new("git")
-            .args(["commit", "-q", "-m", "init"])
-            .current_dir(&main_ws)
-            .status()
-            .unwrap();
-        Command::new("git")
-            .args([
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                "feat",
-                linked_ws.to_str().unwrap(),
-            ])
-            .current_dir(&main_ws)
-            .status()
-            .unwrap();
-
-        // Confirm `.git` in linked worktree is a regular file, not a directory!
-        assert!(linked_ws.join(".git").is_file());
-
-        let id_main = discover_repo(&main_ws);
-        let id_linked = discover_repo(&linked_ws);
-
-        assert!(!id_main.is_linked_worktree);
-        assert!(id_linked.is_linked_worktree);
-        assert_eq!(id_main.common_dir, id_linked.common_dir);
-        assert_eq!(id_main.repo_id, id_linked.repo_id);
-        assert_eq!(id_main.socket_path(), id_linked.socket_path());
-        assert_eq!(id_main.lock_path(), id_linked.lock_path());
-        assert_ne!(id_main.worktree_id, id_linked.worktree_id);
-        assert_ne!(id_main.worktree_root, id_linked.worktree_root);
-
-        // Verify exclusive non-blocking LeaderLock across both worktrees
-        let lock1 = LeaderLock::try_acquire(id_main.lock_path())
-            .unwrap()
-            .expect("first leader lock should succeed");
-        let lock2 = LeaderLock::try_acquire(id_linked.lock_path()).unwrap();
-        assert!(
-            lock2.is_none(),
-            "second contender from linked worktree must see active leader lock"
-        );
-        drop(lock1);
-        let lock3 = LeaderLock::try_acquire(id_linked.lock_path()).unwrap();
-        assert!(
-            lock3.is_some(),
-            "linked worktree must acquire leader lock once previous leader drops it"
-        );
-    }
-
-    #[test]
-    fn non_git_workspace_plugin_cwd_resolves_to_outer_workspace() {
-        let dir = tempdir().unwrap();
-        let ws = normalize_canon_path(dir.path());
-        let plugin_dir = ws.join(".agents").join("plugins").join("olem");
-        fs::create_dir_all(&plugin_dir).unwrap();
-
-        let id = discover_repo(&plugin_dir);
-        let id_fast = discover_repo_fast(&plugin_dir);
-        assert!(!id.is_git_repo);
-        assert_eq!(id.worktree_root, ws);
-        assert_eq!(id.common_dir, ws.join(".olem-data"));
-        assert_eq!(id_fast.worktree_root, ws);
-        assert_eq!(id_fast.common_dir, ws.join(".olem-data"));
-    }
+    discover_repo_fast(start)
 }

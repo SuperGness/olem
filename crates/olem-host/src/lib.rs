@@ -1,6 +1,7 @@
 pub mod daemon;
 pub mod engine;
 pub mod installer;
+pub mod jsonrpc;
 pub mod mcp;
 
 pub use daemon::{DaemonClient, DaemonServer, DaemonSessionClient};
@@ -16,6 +17,7 @@ pub use installer::{
     uninstall_codex, uninstall_codex_global, uninstall_dsh, uninstall_dsh_global,
     uninstall_dsh_profile,
 };
+pub use jsonrpc::McpToolDef;
 pub use mcp::{
     BinarySignature, DynamicDaemonRouter, OlemMcpServer, has_binary_changed,
     render_impact_u_shaped, render_impact_u_shaped_capped, run_stdio_mcp, run_stdio_mcp_global,

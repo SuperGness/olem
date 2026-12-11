@@ -3,10 +3,6 @@ mod gain;
 mod setup_ui;
 mod update;
 
-#[global_allocator]
-static GLOBAL_ALLOC: olem_sandbox::ManagedTrackingAllocator =
-    olem_sandbox::ManagedTrackingAllocator;
-
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use olem_graph::{build_l0_map_fast, compute_worktree_l0_stamp};
@@ -133,6 +129,9 @@ enum Commands {
         socket: Option<PathBuf>,
         #[arg(long)]
         op: Option<String>,
+        /// Print 3-AM P0 diagnostic snapshot (semaphores, TxLock, active scans, flight log tail).
+        #[arg(long, default_value_t = false)]
+        diagnose: bool,
     },
     /// Gracefully stop the repository daemon if running.
     Stop {
@@ -401,9 +400,6 @@ fn main() -> Result<()> {
     if raw_args.get(1).map(String::as_str) == Some("__code-mode-worker") {
         return olem_sandbox::run_worker_stdio();
     }
-    if raw_args.get(1).map(String::as_str) == Some("__mock-dap-adapter") {
-        return olem_verify::dap::run_mock_dap_adapter_stdio();
-    }
     if raw_args.get(1).map(String::as_str) == Some("hook") {
         let event = raw_args.get(2).map(String::as_str).unwrap_or("");
         let mut host = "auto";
@@ -426,14 +422,6 @@ fn main() -> Result<()> {
         }
         return run_sync_hook(event, host, root.as_deref());
     }
-
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
 
     let cli = Cli::parse();
     let command = if is_sync_command(&cli.command) {
@@ -1614,22 +1602,17 @@ async fn capture_exec_pipes(
 async fn async_main(command: Commands) -> Result<()> {
     match command {
         Commands::Daemon { root, socket } => {
+            // Acquire exclusive LeaderLock BEFORE opening SQLite or rotating logs so concurrent
+            // cold-start daemon spawns never race WAL migrations or clobber the leader's log file.
+            let repo = discover_repo_fast(&root);
+            let Some(leader_lock) = olem_proto::LeaderLock::try_acquire(repo.lock_path())? else {
+                return Ok(());
+            };
+            let _ = olem_proto::init_flight_log_file(repo.daemon_log_dir().join("daemon.jsonl"));
             let engine = OlemEngine::open(&root)?;
-            if let Ok(log_file) =
-                olem_proto::open_rotating_daemon_log(&engine.repo.daemon_log_path())
-            {
-                let _ = tracing_subscriber::fmt()
-                    .with_env_filter(
-                        tracing_subscriber::EnvFilter::try_from_default_env()
-                            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-                    )
-                    .with_ansi(false)
-                    .with_writer(std::sync::Mutex::new(log_file))
-                    .try_init();
-            }
             let sock = socket.unwrap_or_else(|| engine.repo.default_ipc_endpoint());
             let server = DaemonServer::new(engine, sock);
-            server.serve().await?;
+            server.serve_with_leader_lock(leader_lock).await?;
         }
         Commands::Mcp {
             root,
@@ -1654,45 +1637,86 @@ async fn async_main(command: Commands) -> Result<()> {
                     .await?;
             }
         }
-        Commands::Status { root, socket, op } => {
+        Commands::Status {
+            root,
+            socket,
+            op,
+            diagnose,
+        } => {
             let repo = discover_repo(&root);
             let sock = socket.unwrap_or_else(|| repo.socket_path());
-            let resp = match op {
-                Some(op_id) => {
-                    let req = DaemonRequest::GetOperation {
-                        op_id: op_id.clone(),
-                    };
-                    match DaemonClient::send(&sock, &req).await {
-                        Ok(resp) => resp,
-                        Err(_) => {
-                            let engine = OlemEngine::open(&root)?;
-                            let op_res = engine.get_operation(&op_id).await;
-                            engine.shutdown().await;
-                            match op_res {
-                                Some((in_progress, response)) => DaemonResponse::Operation {
-                                    op_id,
-                                    found: true,
-                                    in_progress,
-                                    response: Some(response),
-                                },
-                                None => DaemonResponse::Operation {
-                                    op_id,
-                                    found: false,
-                                    in_progress: false,
-                                    response: None,
-                                },
+            if diagnose {
+                let tx_lock_held = olem_proto::TxLock::acquire(
+                    repo.tx_lock_path(),
+                    std::time::Duration::from_millis(5),
+                )
+                .is_err();
+                let flight_log_path = repo.olem_data_dir().join("daemon.jsonl");
+                let log_tail: Vec<String> = std::fs::read_to_string(&flight_log_path)
+                    .ok()
+                    .map(|raw| {
+                        let lines: Vec<&str> = raw.lines().collect();
+                        lines
+                            .iter()
+                            .rev()
+                            .take(15)
+                            .rev()
+                            .map(|s| (*s).to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let live_status = DaemonClient::send(&sock, &DaemonRequest::Status).await.ok();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "repo_id": repo.repo_id,
+                        "worktree_root": repo.worktree_root,
+                        "socket_path": sock,
+                        "daemon_online": live_status.is_some(),
+                        "tx_lock_held": tx_lock_held,
+                        "status": live_status,
+                        "flight_log_path": flight_log_path,
+                        "flight_log_tail": log_tail,
+                    }))?
+                );
+            } else {
+                let resp = match op {
+                    Some(op_id) => {
+                        let req = DaemonRequest::GetOperation {
+                            op_id: op_id.clone(),
+                        };
+                        match DaemonClient::send(&sock, &req).await {
+                            Ok(resp) => resp,
+                            Err(_) => {
+                                let engine = OlemEngine::open(&root)?;
+                                let op_res = engine.get_operation(&op_id).await;
+                                engine.shutdown().await;
+                                match op_res {
+                                    Ok(Some((in_progress, response))) => DaemonResponse::Operation {
+                                        op_id,
+                                        found: true,
+                                        in_progress,
+                                        response: Some(response),
+                                    },
+                                    Ok(None) => DaemonResponse::Operation {
+                                        op_id,
+                                        found: false,
+                                        in_progress: false,
+                                        response: None,
+                                    },
+                                    Err(err) => DaemonResponse::Error { message: err.to_string() },
+                                }
                             }
                         }
                     }
-                }
-                None => DaemonClient::send(&sock, &DaemonRequest::Status).await?,
-            };
-            println!("{}", serde_json::to_string_pretty(&resp)?);
+                    None => DaemonClient::send(&sock, &DaemonRequest::Status).await?,
+                };
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
         }
         Commands::Stop { root, socket } => {
             let repo = discover_repo(&root);
-            let sock = socket.unwrap_or_else(|| repo.socket_path());
-            DaemonClient::shutdown_if_running(&sock).await;
+            DaemonClient::shutdown_for_repo(&repo, socket.as_deref()).await;
             println!("{{\"stopped\":true}}");
         }
         Commands::Gc {
@@ -2952,6 +2976,7 @@ mod tests {
             root: PathBuf::from("."),
             socket: None,
             op: None,
+            diagnose: false,
         };
         let stop_cmd = Commands::Stop {
             root: PathBuf::from("."),

@@ -12,7 +12,6 @@ olem-graph.workspace = true
 olem-proto.workspace = true
 olem-store.workspace = true
 oxc.workspace = true
-parking_lot.workspace = true
 rquickjs.workspace = true
 serde.workspace = true
 serde_json.workspace = true

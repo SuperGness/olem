@@ -6,22 +6,20 @@ mod impact_verify;
 #[cfg(test)]
 mod tests;
 
-use anyhow::Result;
-use ignore::WalkBuilder;
+use anyhow::{Context, Result};
 use olem_edit::{
     TxCommitMeta, TxCommittedReceipt, committed_journal_path_for_op, list_committed_journals,
     read_committed_journal, recover_pending_journals,
 };
-use olem_firewall::{is_sensitive_path, redact_secrets, redact_secrets_keep_lines};
+use olem_firewall::{is_sensitive_path, redact_secrets};
 use olem_graph::{
-    analyze_impact_shared, build_l0_map, build_warpgrep_prompt, compute_cpp_stamps,
-    compute_go_stamps, compute_java_stamps, compute_python_stamps, compute_rust_stamps,
-    compute_scip_stamps, compute_ts_stamps, compute_worktree_l0_stamp, configure_repo_walker,
-    execute_explore_indexed_cancellable, extract_outline, index_cpp_worktree,
-    index_external_scip_worktree, index_go_worktree, index_java_worktree, index_python_worktree,
-    index_rust_worktree, index_typescript_worktree, invalidate_walk_cache_for_root,
-    parse_warpgrep_kept_indices, prune_matches_by_indices,
+    analyze_impact_shared, build_l0_map, build_warpgrep_prompt, compute_all_semantic_stamps,
+    compute_worktree_l0_stamp, execute_explore_indexed_cancellable, extract_outline,
+    index_cpp_worktree, index_external_scip_worktree, index_go_worktree, index_java_worktree,
+    index_python_worktree, index_rust_worktree, index_typescript_worktree,
+    invalidate_walk_cache_for_root, parse_warpgrep_kept_indices, prune_matches_by_indices,
 };
+use olem_proto::Lock as Mutex;
 use olem_proto::{
     ApplyRequest, ApplyResponse, CodeModeRequest, CodeModeResponse, DEFAULT_SLICE_INLINE_CAP_BYTES,
     DEFAULT_TOTAL_INLINE_CAP_BYTES, DecodedFile, EditStatus, ExploreQuery, ExploreRequest,
@@ -32,17 +30,15 @@ use olem_proto::{
     VerifyStatus, WorktreeIndexStats, discover_repo, discover_repo_fast,
 };
 use olem_store::{KvMutateTryOutcome, KvWriteOutcome, OverlayFileEntry, StoreHandle};
-use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Sliding window (in explore calls) after which read-dedup entries automatically expire.
 pub const DEDUP_SLIDING_WINDOW_CALLS: u64 = 10;
 const DEFAULT_SESSION_ID: &str = "__default__";
 const MAX_ACTIVE_DEDUP_SESSIONS: usize = 64;
@@ -52,45 +48,26 @@ const MAX_RECENT_OPS: usize = 128;
 const IDEMPOTENT_RETRY_WINDOW_SECS: u64 = 600;
 const DEFAULT_AST_UNREFERENCED_CAP: usize = 64;
 
-/// Armed pre-commit cancellation state: client disconnect may still abort before disk writes start.
 pub const APPLY_CANCEL_ARMED: u8 = 0;
-/// Client disconnected before disk writes started; edit commit must abort without mutating files.
 pub const APPLY_CANCELLED: u8 = 1;
-/// Edit entered (or completed) its atomic commit phase; daemon must let it finish cleanly.
 pub const APPLY_COMMIT_STARTED: u8 = 2;
 
-/// Fast O(1) pre-check before walking/hashing workspace files for `input_snapshot_id`:
-/// returns `true` iff `status` is terminal, `report` has non-empty `input_snapshot_id` and
-/// `plan_id`, and `report.scope` strictly equals `requested`. Cross-scope reuse (`Affected -> Full`
-/// OR `Full -> Affected`) is disallowed because workspace feature unification can pass `--workspace`
-/// while standalone `-p <pkg>` fails to compile.
 pub fn verify_status_and_scope_reusable(
     status: VerifyStatus,
     report: Option<&VerifyResponse>,
     requested: VerifyScope,
 ) -> bool {
-    let terminal = matches!(
+    matches!(
         status,
         VerifyStatus::Passed
             | VerifyStatus::Failed
             | VerifyStatus::UncoveredZeroTests
             | VerifyStatus::TaintedByConcurrentEdit
-    );
-    if !terminal {
-        return false;
-    }
-    let Some(r) = report else {
-        return false;
-    };
-    if r.input_snapshot_id.is_empty() || r.plan_id.is_empty() {
-        return false;
-    }
-    r.scope == requested
+    ) && report.is_some_and(|r| {
+        !r.input_snapshot_id.is_empty() && !r.plan_id.is_empty() && r.scope == requested
+    })
 }
 
-/// Returns true iff an existing verification result matches the exact requested `VerifyScope`,
-/// current workspace `input_snapshot_id` (contents + file/dir permissions + symlinks), AND
-/// current verification `plan_id` (planned commands + fallback commands).
 pub fn verify_satisfies_requested_scope(
     status: VerifyStatus,
     report: Option<&VerifyResponse>,
@@ -98,30 +75,19 @@ pub fn verify_satisfies_requested_scope(
     current_input_snapshot_id: Option<&str>,
     current_plan_id: Option<&str>,
 ) -> bool {
-    if !verify_status_and_scope_reusable(status, report, requested) {
-        return false;
-    }
-    let Some(r) = report else {
-        return false;
-    };
-    let Some(cur_snap) = current_input_snapshot_id else {
-        return false;
-    };
-    let Some(cur_plan) = current_plan_id else {
-        return false;
-    };
-    r.input_snapshot_id == cur_snap && r.plan_id == cur_plan
+    verify_status_and_scope_reusable(status, report, requested)
+        && matches!(
+            (report, current_input_snapshot_id, current_plan_id),
+            (Some(r), Some(snap), Some(plan))
+                if r.input_snapshot_id == snap && r.plan_id == plan
+        )
 }
 
 fn next_op_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let raw = format!("{}-{nanos}-{seq}", std::process::id());
-    let hex = blake3::hash(raw.as_bytes()).to_hex();
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let hex = blake3::hash(format!("{}-{nanos}-{seq}", std::process::id()).as_bytes()).to_hex();
     format!("op-{}", &hex[..12])
 }
 
@@ -151,8 +117,7 @@ fn current_verify_env_fingerprint() -> String {
         h.update(v.as_bytes());
         h.update(&[0]);
     }
-    let hex = h.finalize().to_hex().to_string();
-    hex[..16].to_string()
+    h.finalize().to_hex()[..16].to_string()
 }
 
 fn default_true_bool() -> bool {
@@ -202,8 +167,7 @@ fn next_verify_req_ns() -> u64 {
     static LAST_NS: AtomicU64 = AtomicU64::new(0);
     let wall = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos().min(u64::MAX as u128) as u64);
     let mut prev = LAST_NS.load(Ordering::Relaxed);
     loop {
         let next = wall.max(prev.saturating_add(1));
@@ -232,6 +196,8 @@ struct PersistedOpRecord {
     #[serde(default)]
     active_verify_pid: u32,
     #[serde(default)]
+    active_verify_proc_start: Option<u64>,
+    #[serde(default)]
     verified_by_instance: String,
     #[serde(default)]
     verified_env_fingerprint: String,
@@ -243,17 +209,11 @@ struct PersistedOpRecord {
     pending_persist_warning: Option<String>,
 }
 
-/// Authoritative outcome of allocating a verification attempt inside SQLite `BEGIN IMMEDIATE`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyStartOutcome {
-    /// SQLite durably assigned attempt `n >= 1` and marked `in_progress = true`.
     Allocated(u64),
-    /// A strictly newer request (`req_ns`) already acquired the SQLite write lock.
     Superseded,
-    /// Operation record does not exist in memory, `tx_dir`, or SQLite.
     NotFound,
-    /// SQLite write failed; no attempt number was allocated, so the verification result must be
-    /// returned to the caller with this warning and must NOT update `olem status --op`.
     Unpersisted(String),
 }
 
@@ -275,6 +235,16 @@ fn remove_tx_committed_artifacts(tx_dir: &Path, op_id: &str) {
     let _ = fs::remove_file(legacy_tx_committed_receipt_path(tx_dir, op_id));
 }
 
+fn remove_tx_committed_artifacts_locked(repo: &RepoIdentity, op_id: &str) {
+    if let Ok(_lock) = TxLock::acquire(repo.tx_lock_path(), Duration::from_millis(50)) {
+        remove_tx_committed_artifacts(&repo.tx_dir(), op_id);
+    }
+}
+
+fn current_proc_start_token() -> Option<u64> {
+    olem_proto::capture_process_identity(std::process::id()).map(|id| id.start_token)
+}
+
 fn persisted_record_from_tx_receipt(r: TxCommittedReceipt) -> PersistedOpRecord {
     PersistedOpRecord {
         op_id: r.op_id,
@@ -287,6 +257,7 @@ fn persisted_record_from_tx_receipt(r: TxCommittedReceipt) -> PersistedOpRecord 
         state_seq: 1,
         active_verify_instance: r.active_verify_instance,
         active_verify_pid: r.active_verify_pid,
+        active_verify_proc_start: None,
         verified_by_instance: String::new(),
         verified_env_fingerprint: String::new(),
         response: r.response,
@@ -296,48 +267,62 @@ fn persisted_record_from_tx_receipt(r: TxCommittedReceipt) -> PersistedOpRecord 
     }
 }
 
-fn read_tx_committed_record(tx_dir: &Path, op_id: &str) -> Option<PersistedOpRecord> {
-    if let Some((_, receipt)) = read_committed_journal(tx_dir, op_id) {
-        return Some(persisted_record_from_tx_receipt(receipt));
-    }
-    // Upgrade fallback for any legacy `committed-*.receipt` file left by an earlier release.
-    let path = legacy_tx_committed_receipt_path(tx_dir, op_id);
-    let raw = fs::read_to_string(path).ok()?;
-    let mut rec = serde_json::from_str::<PersistedOpRecord>(&raw).ok()?;
-    if rec.op_id != op_id {
-        return None;
-    }
+fn read_legacy_tx_committed_record(path: &Path) -> Result<Option<PersistedOpRecord>> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => anyhow::bail!("failed to read legacy committed receipt '{}': {err}", path.display()),
+    };
+    let mut rec = serde_json::from_slice::<PersistedOpRecord>(&raw).map_err(|err| {
+        anyhow::anyhow!("failed to decode legacy committed receipt '{}': {err}", path.display())
+    })?;
     rec.receipt_persisted = false;
     rec.pending_persist_warning = None;
-    Some(rec)
+    Ok(Some(rec))
 }
 
-fn list_tx_committed_records(tx_dir: &Path) -> Vec<(PathBuf, PersistedOpRecord)> {
-    let mut out: Vec<(PathBuf, PersistedOpRecord)> = list_committed_journals(tx_dir)
+fn read_tx_committed_record(tx_dir: &Path, op_id: &str) -> Result<Option<PersistedOpRecord>> {
+    let journal = read_committed_journal(tx_dir, op_id)?;
+    let path = legacy_tx_committed_receipt_path(tx_dir, op_id);
+    let legacy = read_legacy_tx_committed_record(&path)?;
+    anyhow::ensure!(
+        legacy.as_ref().is_none_or(|rec| rec.op_id == op_id),
+        "failed to validate legacy committed receipt '{}': receipt op_id does not match requested op_id={op_id}",
+        path.display()
+    );
+    Ok(journal.map(|(_, receipt)| persisted_record_from_tx_receipt(receipt)).or(legacy))
+}
+
+fn list_tx_committed_records(tx_dir: &Path) -> Result<Vec<(PathBuf, PersistedOpRecord)>> {
+    let mut out: Vec<(PathBuf, PersistedOpRecord)> = list_committed_journals(tx_dir)?
         .into_iter()
         .map(|(p, r)| (p, persisted_record_from_tx_receipt(r)))
         .collect();
-    if let Ok(entries) = fs::read_dir(tx_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("receipt") {
-                continue;
-            }
-            if let Ok(raw) = fs::read_to_string(&path)
-                && let Ok(mut rec) = serde_json::from_str::<PersistedOpRecord>(&raw)
-            {
-                rec.receipt_persisted = false;
-                rec.pending_persist_warning = None;
+    match fs::read_dir(tx_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry.with_context(|| {
+                    format!("failed to read legacy receipt directory entry in '{}'", tx_dir.display())
+                })?.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("receipt") {
+                    continue;
+                }
+                let Some(rec) = read_legacy_tx_committed_record(&path)? else {
+                    continue;
+                };
+                anyhow::ensure!(
+                    path == legacy_tx_committed_receipt_path(tx_dir, &rec.op_id),
+                    "failed to validate legacy committed receipt '{}': receipt op_id does not match the filename",
+                    path.display()
+                );
                 out.push((path, rec));
             }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => anyhow::bail!("failed to list legacy committed receipts in '{}': {err}", tx_dir.display()),
     }
-    out.sort_by(|a, b| {
-        a.1.updated_at_secs
-            .cmp(&b.1.updated_at_secs)
-            .then_with(|| a.1.op_id.cmp(&b.1.op_id))
-    });
-    out
+    out.sort_by(|a, b| a.1.updated_at_secs.cmp(&b.1.updated_at_secs).then_with(|| a.1.op_id.cmp(&b.1.op_id)));
+    Ok(out)
 }
 
 fn disk_matches_post_apply_hashes(
@@ -345,11 +330,10 @@ fn disk_matches_post_apply_hashes(
     post_apply_hashes: &BTreeMap<String, String>,
 ) -> bool {
     !post_apply_hashes.is_empty()
-        && post_apply_hashes.iter().all(|(rel, expected_hash)| {
+        && post_apply_hashes.iter().all(|(rel, expected)| {
             fs::read(canon_root.join(rel))
                 .ok()
-                .map(|b| blake3::hash(&b).to_hex().to_string())
-                .is_some_and(|h| &h == expected_hash)
+                .is_some_and(|b| blake3::hash(&b).to_hex().as_str() == expected)
         })
 }
 
@@ -358,43 +342,28 @@ fn find_tx_committed_record_by_fingerprint(
     canon_root: &Path,
     edits_fingerprint: &str,
     now: u64,
-) -> Option<PersistedOpRecord> {
+) -> Result<Option<PersistedOpRecord>> {
     let mut best: Option<PersistedOpRecord> = None;
-    for (_, rec) in list_tx_committed_records(tx_dir) {
-        let rec_canon =
-            fs::canonicalize(&rec.worktree_root).unwrap_or_else(|_| rec.worktree_root.clone());
+    for (_, rec) in list_tx_committed_records(tx_dir)? {
+        let rec_canon = fs::canonicalize(&rec.worktree_root).unwrap_or_else(|_| rec.worktree_root.clone());
         if rec_canon == canon_root
             && rec.edits_fingerprint == edits_fingerprint
             && now.saturating_sub(rec.updated_at_secs) <= IDEMPOTENT_RETRY_WINDOW_SECS
-            && matches!(
-                rec.response.edit_status,
-                EditStatus::Committed | EditStatus::PartiallyCommitted
-            )
+            && matches!(rec.response.edit_status, EditStatus::Committed | EditStatus::PartiallyCommitted)
             && disk_matches_post_apply_hashes(canon_root, &rec.post_apply_hashes)
+            && best.as_ref().is_none_or(|curr| is_record_newer(&rec, curr))
         {
-            let replace = best.as_ref().is_none_or(|curr| is_record_newer(&rec, curr));
-            if replace {
-                best = Some(rec);
-            }
+            best = Some(rec);
         }
     }
-    best
+    Ok(best)
 }
 
 fn is_record_newer(candidate: &PersistedOpRecord, current: &PersistedOpRecord) -> bool {
-    let cand_key = (
-        candidate.verify_attempt,
-        candidate.state_seq,
-        u8::from(!candidate.in_progress),
-        candidate.updated_at_secs,
-    );
-    let curr_key = (
-        current.verify_attempt,
-        current.state_seq,
-        u8::from(!current.in_progress),
-        current.updated_at_secs,
-    );
-    cand_key > curr_key
+    let key = |r: &PersistedOpRecord| {
+        (r.verify_attempt, r.state_seq, u8::from(!r.in_progress), r.updated_at_secs)
+    };
+    key(candidate) > key(current)
 }
 
 fn response_with_persist_warning(rec: &PersistedOpRecord) -> ApplyResponse {
@@ -414,8 +383,7 @@ impl OpRegistry {
         let id = rec.op_id.clone();
         if let Some(existing) = self.by_id.get(&id) {
             if is_record_newer(existing, &rec)
-                || ((existing.verify_attempt, existing.state_seq)
-                    == (rec.verify_attempt, rec.state_seq)
+                || ((existing.verify_attempt, existing.state_seq) == (rec.verify_attempt, rec.state_seq)
                     && existing.receipt_persisted
                     && !rec.receipt_persisted)
             {
@@ -433,10 +401,7 @@ impl OpRegistry {
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 #[derive(Debug, Clone)]
@@ -457,7 +422,6 @@ struct SessionReadState {
     client_pid: Option<u32>,
     parent_pid: Option<u32>,
     host_session_alias: Option<String>,
-    // Key: (canonical_path, blake3_hash) -> covered ranges
     entries: HashMap<(PathBuf, String), Vec<ReadSpanRecord>>,
 }
 
@@ -469,15 +433,14 @@ struct SessionShard {
 
 impl SessionShard {
     fn new(created_seq: u64, now: u64) -> Self {
-        let state = SessionReadState {
-            created_seq,
-            last_active_secs: now,
-            ..Default::default()
-        };
         Self {
             created_seq,
             last_active_secs: AtomicU64::new(now),
-            state: Mutex::new(state),
+            state: Mutex::new(SessionReadState {
+                created_seq,
+                last_active_secs: now,
+                ..Default::default()
+            }),
         }
     }
 }
@@ -502,18 +465,28 @@ struct PendingSliceCommit {
     updated_entries: HashMap<(PathBuf, String), Vec<ReadSpanRecord>>,
     loaded_spans: Vec<((PathBuf, String), usize, usize)>,
     whole_file_shortcuts: HashMap<usize, WholeFileShortcut>,
-    unranged_whole_file_indices: std::collections::HashSet<usize>,
+    unranged_whole_file_indices: HashSet<usize>,
+}
+
+type KeyedAsyncLocks = Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
+
+fn weak_async_lock(map: &KeyedAsyncLocks, key: &str, prune_cap: usize) -> Arc<tokio::sync::Mutex<()>> {
+    let mut g = map.lock();
+    if let Some(existing) = g.get(key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if g.len() > prune_cap {
+        g.retain(|_, w| w.strong_count() > 0);
+    }
+    let m = Arc::new(tokio::sync::Mutex::new(()));
+    g.insert(key.to_string(), Arc::downgrade(&m));
+    m
 }
 
 fn explore_compute_concurrency() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(4, 16)
+    std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 16)
 }
 
-/// Core repository engine combining Store (WAL + FTS5 + AST cache + overlays), Graph, Firewall,
-/// Edit (with durable tx journal under exclusive TxLock), per-session Read Deduplication, and Frozen Snapshot Verification.
 #[derive(Clone)]
 pub struct OlemEngine {
     pub repo: RepoIdentity,
@@ -521,10 +494,10 @@ pub struct OlemEngine {
     runtime_instance_id: Arc<str>,
     read_dedup: Arc<Mutex<SessionReadRegistry>>,
     total_dedup_saved_bytes: Arc<AtomicUsize>,
-    session_read_locks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
+    session_read_locks: Arc<KeyedAsyncLocks>,
     explore_compute_permits: Arc<tokio::sync::Semaphore>,
     tx_mutex: Arc<tokio::sync::Mutex<()>>,
-    op_locks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
+    op_locks: Arc<KeyedAsyncLocks>,
     recent_ops: Arc<Mutex<OpRegistry>>,
     semantic_mem_cache: Arc<Mutex<impact_verify::SemanticMemoryCache>>,
     semantic_warm_inflight: Arc<Mutex<HashSet<PathBuf>>>,
@@ -535,41 +508,21 @@ pub struct OlemEngine {
 }
 
 impl OlemEngine {
-    /// Opens the repository engine without mutating or rolling back live transaction journals;
-    /// journal recovery runs exclusively under `TxLock` via `recover_journals_locked` or `apply`.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let repo = discover_repo(root.as_ref());
-        let store = StoreHandle::open(repo.db_path())?;
-        let runtime_instance_id: Arc<str> = Arc::from(next_op_id());
-        register_live_engine_instance(&runtime_instance_id);
-        Ok(Self {
-            repo,
-            store,
-            runtime_instance_id,
-            read_dedup: Arc::new(Mutex::new(SessionReadRegistry::default())),
-            total_dedup_saved_bytes: Arc::new(AtomicUsize::new(0)),
-            session_read_locks: Arc::new(Mutex::new(HashMap::new())),
-            explore_compute_permits: Arc::new(tokio::sync::Semaphore::new(
-                explore_compute_concurrency(),
-            )),
-            tx_mutex: Arc::new(tokio::sync::Mutex::new(())),
-            op_locks: Arc::new(Mutex::new(HashMap::new())),
-            recent_ops: Arc::new(Mutex::new(OpRegistry::default())),
-            semantic_mem_cache: Arc::new(Mutex::new(impact_verify::SemanticMemoryCache::default())),
-            semantic_warm_inflight: Arc::new(Mutex::new(HashSet::new())),
-            active_explore_scans: Arc::new(AtomicUsize::new(0)),
-            cancelled_explore_scans: Arc::new(AtomicU64::new(0)),
-            l0_rebuild_count: Arc::new(AtomicU64::new(0)),
-            shutdown_flag: Arc::new(AtomicBool::new(false)),
-        })
+        let db_path = repo.db_path();
+        Self::init_with_repo(repo, db_path)
     }
 
     pub fn open_with_db(root: impl AsRef<Path>, db_path: impl AsRef<Path>) -> Result<Self> {
-        let repo = discover_repo(root.as_ref());
+        Self::init_with_repo(discover_repo(root.as_ref()), db_path.as_ref().to_path_buf())
+    }
+
+    fn init_with_repo(repo: RepoIdentity, db_path: PathBuf) -> Result<Self> {
         let store = StoreHandle::open(db_path)?;
         let runtime_instance_id: Arc<str> = Arc::from(next_op_id());
         register_live_engine_instance(&runtime_instance_id);
-        Ok(Self {
+        let engine = Self {
             repo,
             store,
             runtime_instance_id,
@@ -588,7 +541,25 @@ impl OlemEngine {
             cancelled_explore_scans: Arc::new(AtomicU64::new(0)),
             l0_rebuild_count: Arc::new(AtomicU64::new(0)),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
-        })
+        };
+        engine.reconcile_startup_orphans();
+        Ok(engine)
+    }
+
+    fn reconcile_startup_orphans(&self) {
+        let Ok(_lock) = TxLock::acquire(self.repo.tx_lock_path(), Duration::from_millis(15)) else {
+            return;
+        };
+        // This only warms the in-memory cache. Recovery and operation lookups report disk errors.
+        let Ok(records) = list_tx_committed_records(&self.repo.tx_dir()) else {
+            return;
+        };
+        let mut g = self.recent_ops.lock();
+        for (_, mut rec) in records {
+            if self.reconcile_orphaned_op_record(&mut rec) {
+                g.upsert(rec);
+            }
+        }
     }
 
     fn session_shard_get(&self, session_key: &str) -> Option<Arc<SessionShard>> {
@@ -624,36 +595,16 @@ impl OlemEngine {
         }
         guard.next_created_seq += 1;
         let shard = Arc::new(SessionShard::new(guard.next_created_seq, now));
-        guard
-            .sessions
-            .insert(session_key.to_string(), Arc::clone(&shard));
+        guard.sessions.insert(session_key.to_string(), Arc::clone(&shard));
         shard
     }
 
     pub(super) fn op_lock_for(&self, op_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut g = self.op_locks.lock();
-        if let Some(existing) = g.get(op_id).and_then(|w| w.upgrade()) {
-            return existing;
-        }
-        if g.len() > MAX_RECENT_OPS * 2 {
-            g.retain(|_, w| w.strong_count() > 0);
-        }
-        let m = Arc::new(tokio::sync::Mutex::new(()));
-        g.insert(op_id.to_string(), Arc::downgrade(&m));
-        m
+        weak_async_lock(&self.op_locks, op_id, MAX_RECENT_OPS * 2)
     }
 
     pub(super) fn session_read_lock_for(&self, session_key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut g = self.session_read_locks.lock();
-        if let Some(existing) = g.get(session_key).and_then(|w| w.upgrade()) {
-            return existing;
-        }
-        if g.len() > MAX_ACTIVE_DEDUP_SESSIONS * 2 {
-            g.retain(|_, w| w.strong_count() > 0);
-        }
-        let m = Arc::new(tokio::sync::Mutex::new(()));
-        g.insert(session_key.to_string(), Arc::downgrade(&m));
-        m
+        weak_async_lock(&self.session_read_locks, session_key, MAX_ACTIVE_DEDUP_SESSIONS * 2)
     }
 
     pub fn worktree_root(&self) -> &Path {
@@ -668,69 +619,49 @@ impl OlemEngine {
         self.cancelled_explore_scans.load(Ordering::Relaxed)
     }
 
-    /// Acquires both the in-process transaction mutex and OS `tx.lock` before recovering
-    /// leftover crash journals and flushing any retained committed tx receipts into SQLite.
-    /// Invoked by the leader daemon only after holding `LeaderLock`.
     pub async fn recover_journals_locked(&self) -> Result<Vec<String>> {
         let _guard = self.tx_mutex.lock().await;
-        let lock_path = self.repo.tx_lock_path();
-        let tx_dir = self.repo.tx_dir();
-        let tx_dir_for_flush = tx_dir.clone();
+        let (lock_path, tx_dir) = (self.repo.tx_lock_path(), self.repo.tx_dir());
+        let tx_dir_flush = tx_dir.clone();
         let (notes, os_tx_lock) = tokio::task::spawn_blocking(move || -> Result<_> {
             let tx_lock = TxLock::acquire(&lock_path, TX_LOCK_TIMEOUT)?;
-            let notes = recover_pending_journals(&tx_dir)?;
-            Ok((notes, tx_lock))
+            Ok((recover_pending_journals(&tx_dir)?, tx_lock))
         })
         .await??;
 
-        let pending_receipts = list_tx_committed_records(&tx_dir_for_flush);
-        if !pending_receipts.is_empty() {
-            for (path, mut rec) in pending_receipts {
-                let op_lock = self.op_lock_for(&rec.op_id);
-                let _op_guard = op_lock.lock().await;
-                let db_existing = self
-                    .store
-                    .kv_get(format!("op:{}", rec.op_id))
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|raw| serde_json::from_str::<PersistedOpRecord>(&raw).ok());
-                if let Some(d) = db_existing
-                    && (d.verify_attempt, d.state_seq) >= (rec.verify_attempt, rec.state_seq)
-                {
+        for (path, mut rec) in list_tx_committed_records(&tx_dir_flush)? {
+            let op_lock = self.op_lock_for(&rec.op_id);
+            let _op_guard = op_lock.lock().await;
+            let db_existing = self.read_sqlite_op_record(&rec.op_id).await?;
+            if let Some(d) = db_existing
+                && (d.verify_attempt, d.state_seq) >= (rec.verify_attempt, rec.state_seq)
+            {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            let wt_id = if rec.worktree_root == self.repo.worktree_root {
+                self.repo.worktree_id.clone()
+            } else {
+                discover_repo_fast(&rec.worktree_root).worktree_id
+            };
+            match self.write_op_record_preserving_newer_fp(&rec, &wt_id).await {
+                Ok(KvWriteOutcome::Written) => {
                     let _ = fs::remove_file(&path);
-                    continue;
+                    rec.receipt_persisted = true;
+                    rec.pending_persist_warning = None;
+                    self.recent_ops.lock().upsert(rec);
                 }
-                let wt_id = if rec.worktree_root == self.repo.worktree_root {
-                    self.repo.worktree_id.clone()
-                } else {
-                    discover_repo_fast(&rec.worktree_root).worktree_id
-                };
-                match self.write_op_record_preserving_newer_fp(&rec, &wt_id).await {
-                    Ok(KvWriteOutcome::Written) => {
-                        let _ = fs::remove_file(&path);
-                        rec.receipt_persisted = true;
-                        rec.pending_persist_warning = None;
-                        let mut g = self.recent_ops.lock();
-                        g.upsert(rec);
-                    }
-                    Ok(KvWriteOutcome::DeferredBusy) => break,
-                    Err(_) => {}
-                }
+                Ok(KvWriteOutcome::DeferredBusy) => break,
+                Err(_) => {}
             }
         }
         drop(os_tx_lock);
         Ok(notes)
     }
 
-    /// Validates that `candidate` belongs to this engine's repository (`common_dir` match for Git
-    /// repositories, or exact `worktree_root` match for non-Git directories).
     pub fn validate_worktree_root(&self, candidate: &Path) -> Result<PathBuf> {
         let canon = fs::canonicalize(candidate).map_err(|_| {
-            anyhow::anyhow!(
-                "worktree_root '{}' does not exist or cannot be resolved",
-                candidate.display()
-            )
+            anyhow::anyhow!("worktree_root '{}' does not exist or cannot be resolved", candidate.display())
         })?;
         if self.repo.is_git_repo {
             let target = discover_repo(&canon);
@@ -738,24 +669,22 @@ impl OlemEngine {
                 .unwrap_or_else(|_| self.repo.common_dir.clone());
             let target_common =
                 fs::canonicalize(&target.common_dir).unwrap_or_else(|_| target.common_dir.clone());
-            if !target.is_git_repo || target_common != self_common {
-                anyhow::bail!(
-                    "worktree_root '{}' is outside repository '{}'",
-                    candidate.display(),
-                    self.repo.worktree_root.display()
-                );
-            }
+            anyhow::ensure!(
+                target.is_git_repo && target_common == self_common,
+                "worktree_root '{}' is outside repository '{}'",
+                candidate.display(),
+                self.repo.worktree_root.display()
+            );
             Ok(target.worktree_root)
         } else {
             let self_root = fs::canonicalize(&self.repo.worktree_root)
                 .unwrap_or_else(|_| self.repo.worktree_root.clone());
-            if canon != self_root {
-                anyhow::bail!(
-                    "worktree_root '{}' does not match workspace '{}'",
-                    candidate.display(),
-                    self.repo.worktree_root.display()
-                );
-            }
+            anyhow::ensure!(
+                canon == self_root,
+                "worktree_root '{}' does not match workspace '{}'",
+                candidate.display(),
+                self.repo.worktree_root.display()
+            );
             Ok(self_root)
         }
     }
@@ -775,8 +704,7 @@ impl OlemEngine {
         parent_pid: Option<u32>,
         host_session_id: Option<String>,
     ) {
-        let canon_wt =
-            fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
+        let canon_wt = fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
         let now = now_secs();
         let shard = self.session_shard_get_or_create(session_id, now, false);
         shard.last_active_secs.store(now, Ordering::Relaxed);
@@ -795,12 +723,9 @@ impl OlemEngine {
     }
 
     pub fn remove_session(&self, session_id: &str) {
-        let mut guard = self.read_dedup.lock();
-        guard.sessions.remove(session_id);
+        self.read_dedup.lock().sessions.remove(session_id);
     }
 
-    /// Clears `SessionReadMap` (optionally scoped to a specific worktree, or all on `None`),
-    /// invoked by `PreCompact` hooks so post-compaction reads reload full text cleanly.
     pub fn clear_session_reads(&self, worktree_root: Option<&Path>) {
         self.clear_session_reads_scoped(None, worktree_root, None);
     }
@@ -811,9 +736,7 @@ impl OlemEngine {
         worktree_root: Option<&Path>,
         caller_parent_pid: Option<u32>,
     ) {
-        let canon_wt =
-            worktree_root.map(|wt| fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf()));
-
+        let canon_wt = worktree_root.map(|wt| fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf()));
         let clear_one = |sess: &mut SessionReadState| {
             sess.clear_epoch = sess.clear_epoch.wrapping_add(1);
             if let Some(ref cwt) = canon_wt {
@@ -822,31 +745,38 @@ impl OlemEngine {
                 sess.entries.clear();
             }
         };
-
         let matches_wt = |sess: &SessionReadState| -> bool {
-            let Some(ref cwt) = canon_wt else {
-                return true;
-            };
-            sess.worktree_root.as_deref() == Some(cwt.as_path())
-                || sess.entries.keys().any(|(p, _)| p.starts_with(cwt))
+            canon_wt.as_ref().is_none_or(|cwt| {
+                sess.worktree_root.as_deref() == Some(cwt.as_path())
+                    || sess.entries.keys().any(|(p, _)| p.starts_with(cwt))
+            })
+        };
+        let unique_pid_match = |shards: &[&Arc<SessionShard>], ppid: u32| -> Option<Arc<SessionShard>> {
+            let mut found: Option<Arc<SessionShard>> = None;
+            for shard in shards {
+                let sess = shard.state.lock();
+                if matches_wt(&sess) && (sess.parent_pid == Some(ppid) || sess.client_pid == Some(ppid)) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(Arc::clone(shard));
+                }
+            }
+            found
         };
 
         if let Some(sid) = session_id {
-            // 1. Exact internal MCP session_id match
             if let Some(shard) = self.session_shard_get(sid) {
-                let mut sess = shard.state.lock();
-                clear_one(&mut sess);
+                clear_one(&mut shard.state.lock());
                 return;
             }
-            let snapshot: Vec<(String, Arc<SessionShard>)> = {
-                let guard = self.read_dedup.lock();
-                guard
-                    .sessions
-                    .iter()
-                    .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                    .collect()
-            };
-            // 2. Previously bound host_session_alias match
+            let snapshot: Vec<(String, Arc<SessionShard>)> = self
+                .read_dedup
+                .lock()
+                .sessions
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect();
             for (_, shard) in &snapshot {
                 let mut sess = shard.state.lock();
                 if sess.host_session_alias.as_deref() == Some(sid) {
@@ -854,26 +784,15 @@ impl OlemEngine {
                     return;
                 }
             }
-            // 3. Unique OS parent-PID lineage match (binds real multi-host `claude` instances accurately!)
-            if let Some(ppid) = caller_parent_pid {
-                let mut pid_matches: Vec<Arc<SessionShard>> = Vec::new();
-                for (_, shard) in &snapshot {
-                    let sess = shard.state.lock();
-                    if matches_wt(&sess)
-                        && (sess.parent_pid == Some(ppid) || sess.client_pid == Some(ppid))
-                    {
-                        pid_matches.push(Arc::clone(shard));
-                    }
-                }
-                if pid_matches.len() == 1 {
-                    let mut sess = pid_matches[0].state.lock();
-                    sess.host_session_alias = Some(sid.to_string());
-                    clear_one(&mut sess);
-                    return;
-                }
+            let refs: Vec<&Arc<SessionShard>> = snapshot.iter().map(|(_, s)| s).collect();
+            if let Some(ppid) = caller_parent_pid
+                && let Some(target) = unique_pid_match(&refs, ppid)
+            {
+                let mut sess = target.state.lock();
+                sess.host_session_alias = Some(sid.to_string());
+                clear_one(&mut sess);
+                return;
             }
-            // 4. FIFO binding onto the earliest unbound real session (preferring non-default MCP sessions)
-            //    for this worktree — NEVER wipe sibling sessions when an explicit `session_id` was provided!
             let mut best_non_default: Option<(u64, Arc<SessionShard>)> = None;
             let mut best_any: Option<(u64, Arc<SessionShard>)> = None;
             for (k, shard) in &snapshot {
@@ -882,9 +801,7 @@ impl OlemEngine {
                     continue;
                 }
                 let seq = sess.created_seq.max(shard.created_seq);
-                if k.as_str() != DEFAULT_SESSION_ID
-                    && best_non_default.as_ref().is_none_or(|(b, _)| seq < *b)
-                {
+                if k != DEFAULT_SESSION_ID && best_non_default.as_ref().is_none_or(|(b, _)| seq < *b) {
                     best_non_default = Some((seq, Arc::clone(shard)));
                 }
                 if best_any.as_ref().is_none_or(|(b, _)| seq < *b) {
@@ -899,31 +816,16 @@ impl OlemEngine {
             return;
         }
 
-        let snapshot: Vec<Arc<SessionShard>> = {
-            let guard = self.read_dedup.lock();
-            guard.sessions.values().cloned().collect()
-        };
-
-        // No explicit session_id: try unique parent_pid match first, otherwise clear matching worktree
-        if let Some(ppid) = caller_parent_pid {
-            let mut pid_matches: Vec<Arc<SessionShard>> = Vec::new();
-            for shard in &snapshot {
-                let sess = shard.state.lock();
-                if matches_wt(&sess)
-                    && (sess.parent_pid == Some(ppid) || sess.client_pid == Some(ppid))
-                {
-                    pid_matches.push(Arc::clone(shard));
-                }
-            }
-            if pid_matches.len() == 1 {
-                let mut sess = pid_matches[0].state.lock();
-                clear_one(&mut sess);
-                return;
-            }
+        let snapshot: Vec<Arc<SessionShard>> = self.read_dedup.lock().sessions.values().cloned().collect();
+        let refs: Vec<&Arc<SessionShard>> = snapshot.iter().collect();
+        if let Some(ppid) = caller_parent_pid
+            && let Some(target) = unique_pid_match(&refs, ppid)
+        {
+            clear_one(&mut target.state.lock());
+            return;
         }
         for shard in snapshot {
-            let mut sess = shard.state.lock();
-            clear_one(&mut sess);
+            clear_one(&mut shard.state.lock());
         }
     }
 
@@ -931,9 +833,6 @@ impl OlemEngine {
         self.total_dedup_saved_bytes.load(Ordering::Relaxed)
     }
 
-    /// Invalidates stale `(canon_path, old_hash)` read-dedup entries across sessions after `olem_apply`.
-    /// Never synthesizes unread `ReadSpanRecord` entries: each session must actually receive file body
-    /// text before future reads in that session can hit `[Cache Hit]`.
     pub(super) fn invalidate_stale_read_hashes_on_apply(
         &self,
         canon_root: &Path,
@@ -942,23 +841,18 @@ impl OlemEngine {
         if post_hashes.is_empty() {
             return;
         }
-        let mut updated_paths: Vec<(PathBuf, String)> = Vec::with_capacity(post_hashes.len());
-        for (rel, new_hash) in post_hashes {
-            let abs = canon_root.join(rel);
-            let canon = fs::canonicalize(&abs).unwrap_or(abs);
-            updated_paths.push((canon, new_hash.clone()));
-        }
-
-        let shards: Vec<Arc<SessionShard>> = {
-            let reg = self.read_dedup.lock();
-            reg.sessions.values().cloned().collect()
-        };
+        let updated_paths: Vec<(PathBuf, String)> = post_hashes
+            .iter()
+            .map(|(rel, new_hash)| {
+                let abs = canon_root.join(rel);
+                (fs::canonicalize(&abs).unwrap_or(abs), new_hash.clone())
+            })
+            .collect();
+        let shards: Vec<Arc<SessionShard>> = self.read_dedup.lock().sessions.values().cloned().collect();
         for shard in shards {
             let mut state = shard.state.lock();
             for (canon_path, new_hash) in &updated_paths {
-                state
-                    .entries
-                    .retain(|(p, h), _| !(p == canon_path && h != new_hash));
+                state.entries.retain(|(p, h), _| !(p == canon_path && h != new_hash));
             }
         }
     }
@@ -990,12 +884,7 @@ fn record_apply_continuity(wt_repo: &RepoIdentity, resp: &ApplyResponse) {
         file_notes.join(", ")
     );
     if !resp.failed_files.is_empty() {
-        let failed: Vec<&str> = resp
-            .failed_files
-            .iter()
-            .take(4)
-            .map(|f| f.path.as_str())
-            .collect();
+        let failed: Vec<&str> = resp.failed_files.iter().take(4).map(|f| f.path.as_str()).collect();
         note.push_str(&format!(" failed=[{}]", failed.join(", ")));
     }
     append_continuity_entry(wt_repo, &note);
@@ -1005,19 +894,15 @@ fn append_continuity_entry(repo: &RepoIdentity, line: &str) {
     const MAX_LINES: usize = 12;
     const MAX_BYTES: usize = 780;
     let path = repo.continuity_path();
-    let Some(parent) = path.parent() else {
-        return;
-    };
+    let Some(parent) = path.parent() else { return };
     let _ = fs::create_dir_all(parent);
     let mut lines: Vec<String> = fs::read_to_string(&path)
         .ok()
         .map(|s| s.lines().map(str::to_string).collect())
         .unwrap_or_default();
-    let compact = line.replace('\n', " ");
-    lines.push(compact);
+    lines.push(line.replace('\n', " "));
     if lines.len() > MAX_LINES {
-        let drain_n = lines.len() - MAX_LINES;
-        lines.drain(0..drain_n);
+        lines.drain(0..lines.len() - MAX_LINES);
     }
     let mut joined = lines.join("\n");
     while joined.len() > MAX_BYTES && lines.len() > 1 {
@@ -1034,8 +919,7 @@ fn append_continuity_entry(repo: &RepoIdentity, line: &str) {
     let _ = fs::write(&path, format!("{joined}\n"));
 }
 
-fn strip_copied_range_affixes(token: &str) -> &str {
-    let mut cur = token;
+fn strip_copied_range_affixes(mut cur: &str) -> &str {
     for prefix in ["start-", "lines-", "line-", "s-"] {
         if cur.len() > prefix.len()
             && cur[..prefix.len()].eq_ignore_ascii_case(prefix)
@@ -1062,11 +946,7 @@ fn parse_range_side(side: &str, placeholders: &[&str], default: usize) -> Option
     if lower.is_empty() || placeholders.contains(&lower.as_str()) {
         return Some(default);
     }
-    let digits = side
-        .strip_prefix('L')
-        .or_else(|| side.strip_prefix('l'))
-        .unwrap_or(side);
-    digits.parse::<usize>().ok()
+    side.strip_prefix(['L', 'l']).unwrap_or(side).parse::<usize>().ok()
 }
 
 fn parse_line_range_token(token: &str) -> Option<(usize, usize)> {
@@ -1075,82 +955,43 @@ fn parse_line_range_token(token: &str) -> Option<(usize, usize)> {
         if s.is_empty() && e.is_empty() {
             return None;
         }
-        let start = parse_range_side(s, &["s", "start"], 1)?;
-        let end = parse_range_side(e, &["e", "end", "$"], usize::MAX)?;
-        return Some((start, end));
+        return Some((
+            parse_range_side(s, &["s", "start"], 1)?,
+            parse_range_side(e, &["e", "end", "$"], usize::MAX)?,
+        ));
     }
-    normalized
-        .trim_start_matches(['L', 'l'])
-        .parse::<usize>()
-        .ok()
-        .map(|single| (single, single))
+    normalized.trim_start_matches(['L', 'l']).parse::<usize>().ok().map(|n| (n, n))
 }
 
 fn parse_read_file_spec(spec: &str) -> SliceRequest {
-    let (spec_clean, fresh) = match spec.strip_suffix("?fresh") {
-        Some(stripped) => (stripped, true),
-        None => (spec, false),
-    };
-    if let Some((path_part, frag)) = spec_clean.rsplit_once('#')
-        && !path_part.is_empty()
+    let (spec_clean, fresh) = spec.strip_suffix("?fresh").map_or((spec, false), |s| (s, true));
+    if let Some((path, frag)) = spec_clean.rsplit_once('#')
+        && !path.is_empty()
         && !frag.is_empty()
     {
-        if let Some((start, end)) = parse_line_range_token(frag) {
-            return SliceRequest {
-                path: path_part.to_string(),
-                start_line: Some(start),
-                end_line: Some(end),
-                symbol: None,
-                fresh,
-            };
-        }
-        return SliceRequest {
-            path: path_part.to_string(),
-            start_line: None,
-            end_line: None,
-            symbol: Some(frag.to_string()),
-            fresh,
+        return match parse_line_range_token(frag) {
+            Some((s, e)) => SliceRequest { path: path.into(), start_line: Some(s), end_line: Some(e), symbol: None, fresh },
+            None => SliceRequest { path: path.into(), start_line: None, end_line: None, symbol: Some(frag.into()), fresh },
         };
     }
-    if let Some((path_part, range_part)) = spec_clean.rsplit_once(':')
-        && let Some((start, end)) = parse_line_range_token(range_part)
+    if let Some((path, range)) = spec_clean.rsplit_once(':')
+        && let Some((s, e)) = parse_line_range_token(range)
     {
-        return SliceRequest {
-            path: path_part.to_string(),
-            start_line: Some(start),
-            end_line: Some(end),
-            symbol: None,
-            fresh,
-        };
+        return SliceRequest { path: path.into(), start_line: Some(s), end_line: Some(e), symbol: None, fresh };
     }
-    SliceRequest {
-        path: spec_clean.to_string(),
-        start_line: None,
-        end_line: None,
-        symbol: None,
-        fresh,
-    }
+    SliceRequest { path: spec_clean.into(), start_line: None, end_line: None, symbol: None, fresh }
 }
 
 fn git_head_commit(root: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(root)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
+    let out = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(root).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
 }
 
 fn truncate_chars_engine(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
     }
-    let keep = max_chars.saturating_sub(1);
-    let mut out: String = s.chars().take(keep).collect();
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
     out
 }
@@ -1161,33 +1002,22 @@ fn extract_redacted_error_signature(output: &str) -> String {
         .map(str::trim)
         .find(|l| {
             !l.is_empty()
-                && (l.contains("panicked at")
-                    || l.contains("assertion")
-                    || l.contains("error[E")
-                    || l.contains("FAILED")
-                    || l.contains("Error:")
-                    || l.contains("mismatch"))
+                && ["panicked at", "assertion", "error[E", "FAILED", "Error:", "mismatch"]
+                    .iter()
+                    .any(|kw| l.contains(kw))
         })
         .or_else(|| output.lines().map(str::trim).find(|l| !l.is_empty()))
         .unwrap_or("verify_failed");
-    let (redacted, _) = redact_secrets(picked);
-    truncate_chars_engine(&redacted, 80)
+    truncate_chars_engine(&redact_secrets(picked).0, 80)
 }
 
-fn extract_failure_symbols(
-    root: &Path,
-    changed_files: &[String],
-    output: &str,
-) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-
+fn extract_failure_symbols(root: &Path, changed_files: &[String], output: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
     for rel in changed_files {
         let abs = root.join(rel);
         if let Ok(bytes) = fs::read(&abs) {
-            let text = DecodedFile::decode_text(&bytes);
-            let grammar = GrammarId::from_path(&abs);
-            let outline = extract_outline(rel, grammar, &text);
+            let outline = extract_outline(rel, GrammarId::from_path(&abs), &DecodedFile::decode_text(&bytes));
             for sym in outline.symbols.into_iter().take(4) {
                 if seen.insert((sym.name.clone(), rel.clone())) {
                     out.push((sym.name, rel.clone()));
@@ -1195,29 +1025,19 @@ fn extract_failure_symbols(
             }
         }
     }
-
-    // Also capture failing test names from cargo/vitest output (`test foo::bar ... FAILED`)
+    let fallback_file = changed_files.first().cloned().unwrap_or_else(|| "tests".to_string());
     for line in output.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("test ")
+        if let Some(rest) = line.trim().strip_prefix("test ")
             && let Some(name) = rest.strip_suffix(" ... FAILED")
         {
             let sym = name.trim().to_string();
-            let file = changed_files
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "tests".to_string());
-            if !sym.is_empty() && seen.insert((sym.clone(), file.clone())) {
-                out.push((sym, file));
+            if !sym.is_empty() && seen.insert((sym.clone(), fallback_file.clone())) {
+                out.push((sym, fallback_file.clone()));
             }
         }
     }
-
     if out.is_empty() {
-        let file = changed_files
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "(worktree)".to_string());
+        let file = changed_files.first().cloned().unwrap_or_else(|| "(worktree)".to_string());
         out.push(("(worktree)".to_string(), file));
     }
     out

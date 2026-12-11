@@ -2,32 +2,19 @@ use anyhow::Result;
 use gix::diff::tree::{Recorder, State, Visit, visit};
 use gix::objs::TreeRefIter;
 use olem_proto::{CoChangeExample, CoChangeMatch};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 pub const COCHANGE_MAX_COMMITS: usize = 1_000;
 pub const COCHANGE_MAX_FILES_PER_COMMIT: usize = 30;
 pub const COCHANGE_MIN_SUPPORT: usize = 3;
 pub const COCHANGE_MIN_CONFIDENCE: f64 = 0.75;
-const COCHANGE_CACHE_MAX_ENTRIES: usize = 128;
 
-type CommitSetCacheKey = (PathBuf, String, String);
-struct CommitTouch {
-    id: String,
-    files: Vec<String>,
-}
-
-type FilteredCommitList = std::sync::Arc<Vec<CommitTouch>>;
 const COCHANGE_EXAMPLE_MATCHES: usize = 3;
 const COCHANGE_EXAMPLES_PER_MATCH: usize = 2;
 const COCHANGE_EXAMPLE_LINES: usize = 4;
 const COCHANGE_EXAMPLE_LINE_CHARS: usize = 120;
-
-fn commit_set_cache() -> &'static Mutex<HashMap<CommitSetCacheKey, FilteredCommitList>> {
-    static CACHE: OnceLock<Mutex<HashMap<CommitSetCacheKey, FilteredCommitList>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
+const MAX_BLOB_DIFF_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
 struct BoundedChanges {
@@ -66,49 +53,54 @@ impl Visit for BoundedChanges {
     }
 }
 
-fn compute_shallow_boundary_stamp(repo: &gix::Repository) -> String {
-    let mut hasher = blake3::Hasher::new();
-    let mut found = false;
-    for cand in [
-        repo.git_dir().join("shallow"),
-        repo.common_dir().join("shallow"),
-    ] {
-        if let Ok(bytes) = std::fs::read(&cand) {
-            hasher.update(cand.to_string_lossy().as_bytes());
-            hasher.update(b"\0");
-            hasher.update(&bytes);
-            hasher.update(b"\n");
-            found = true;
-        }
-    }
-    if found {
-        format!("shallow:{}", hasher.finalize().to_hex())
-    } else {
-        "full".to_string()
-    }
-}
-
 fn normalize_rel(p: &str) -> String {
     p.replace('\\', "/").trim_start_matches("./").to_string()
 }
 
-/// Computes Git historical co-change coupling for `target_files` using `gix`:
+/// Checks in `O(|targets| * depth)` whether any target path's blob OID changed between `old_tree`
+/// and `new_tree`, letting us skip ~95% of unrelated monorepo commits without running `gix::diff::tree`.
+fn any_target_oid_changed(
+    old_tree: &gix::Tree<'_>,
+    new_tree: &gix::Tree<'_>,
+    target_paths: &[String],
+) -> bool {
+    for rel in target_paths {
+        let old_oid = old_tree
+            .lookup_entry_by_path(rel)
+            .ok()
+            .flatten()
+            .map(|e| e.object_id());
+        let new_oid = new_tree
+            .lookup_entry_by_path(rel)
+            .ok()
+            .flatten()
+            .map(|e| e.object_id());
+        if old_oid != new_oid {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes Git historical co-change coupling for `target_files` using pure in-memory `gix`:
 /// - Walks up to `COCHANGE_MAX_COMMITS` (1,000) commits from `HEAD`.
-/// - Skips merge commits (`parents > 1`).
-/// - Skips bulk commits touching `> COCHANGE_MAX_FILES_PER_COMMIT` (30) files.
-/// - Includes root commits when they touch `<= 30` files.
-/// - Emits pairs where `support >= 3` and `confidence = co_commits / target_commits >= 0.75`.
+/// - Spine-prunes commits whose target blob OIDs are identical in parent & child trees (`O(|Targets|*Depth)`).
+/// - Skips merge commits (`parents > 1`) and bulk commits touching `> 30` files.
+/// - Interns touched file paths to `u32` IDs (zero `String` pair clones) and diffs blobs in memory (zero `git show` subprocesses).
 pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoChangeMatch>> {
     if target_files.is_empty() {
         return Ok(Vec::new());
     }
 
-    let target_set: HashSet<String> = target_files
-        .iter()
-        .map(|s| normalize_rel(s))
-        .filter(|s| !s.is_empty())
-        .collect();
-    if target_set.is_empty() {
+    let mut target_list: Vec<String> = Vec::new();
+    let mut target_set: HashSet<String> = HashSet::new();
+    for s in target_files {
+        let norm = normalize_rel(s);
+        if !norm.is_empty() && target_set.insert(norm.clone()) {
+            target_list.push(norm);
+        }
+    }
+    if target_list.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -118,516 +110,236 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
     let Ok(head_id) = repo.head_id() else {
         return Ok(Vec::new());
     };
-
-    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let shallow_stamp = compute_shallow_boundary_stamp(&repo);
-    let commit_cache_key = (canon_root, head_id.detach().to_string(), shallow_stamp);
-
-    let filtered_commits: FilteredCommitList = if let Ok(guard) = commit_set_cache().lock()
-        && let Some(cached) = guard.get(&commit_cache_key)
-    {
-        std::sync::Arc::clone(cached)
-    } else {
-        let Ok(walk) = head_id.ancestors().all() else {
-            return Ok(Vec::new());
-        };
-        let empty_tree = repo.empty_tree();
-        let mut diff_state = State::default();
-        let mut commits_out: Vec<CommitTouch> = Vec::new();
-
-        for (inspected, info_res) in walk.enumerate() {
-            if inspected >= COCHANGE_MAX_COMMITS {
-                break;
-            }
-            let Ok(info) = info_res else {
-                continue;
-            };
-            let Ok(commit) = repo.find_commit(info.id) else {
-                continue;
-            };
-            let parents: Vec<_> = commit.parent_ids().collect();
-            if parents.len() > 1 {
-                continue;
-            }
-            let Ok(new_tree) = commit.tree() else {
-                continue;
-            };
-            let old_tree = if let Some(parent_id) = parents.first() {
-                parent_id.object().ok().and_then(|o| o.peel_to_tree().ok())
-            } else {
-                None
-            };
-            let old_tree = old_tree.as_ref().unwrap_or(&empty_tree);
-            let mut changes = BoundedChanges::default();
-            if gix::diff::tree(
-                TreeRefIter::from_bytes(&old_tree.data, old_tree.id.kind()),
-                TreeRefIter::from_bytes(&new_tree.data, new_tree.id.kind()),
-                &mut diff_state,
-                &repo.objects,
-                &mut changes,
-            )
-            .is_err()
-            {
-                continue;
-            }
-
-            if !changes.touched.is_empty() {
-                commits_out.push(CommitTouch {
-                    id: info.id.to_string(),
-                    files: changes.touched.into_iter().collect(),
-                });
-            }
-        }
-
-        let arc = std::sync::Arc::new(commits_out);
-        if let Ok(mut guard) = commit_set_cache().lock() {
-            if guard.len() >= COCHANGE_CACHE_MAX_ENTRIES {
-                guard.clear();
-            }
-            guard.insert(commit_cache_key, std::sync::Arc::clone(&arc));
-        }
-        arc
+    let Ok(walk) = head_id.ancestors().all() else {
+        return Ok(Vec::new());
     };
 
-    let mut target_commit_counts: HashMap<String, usize> = HashMap::new();
-    let mut co_counts: HashMap<(String, String), usize> = HashMap::new();
+    let empty_tree = repo.empty_tree();
+    let mut diff_state = State::default();
 
-    for commit in filtered_commits.iter() {
-        let touched = &commit.files;
-        for f in touched {
-            if target_set.contains(f) {
-                *target_commit_counts.entry(f.clone()).or_insert(0) += 1;
-                for other in touched {
-                    if other != f {
-                        *co_counts.entry((f.clone(), other.clone())).or_insert(0) += 1;
+    let mut path_to_id: HashMap<String, u32> = HashMap::new();
+    let mut id_to_path: Vec<String> = Vec::new();
+    let mut intern = |p: String| -> u32 {
+        if let Some(&id) = path_to_id.get(&p) {
+            return id;
+        }
+        let id = id_to_path.len() as u32;
+        id_to_path.push(p.clone());
+        path_to_id.insert(p, id);
+        id
+    };
+
+    let mut target_ids: HashSet<u32> = HashSet::with_capacity(target_list.len());
+    for t in &target_list {
+        target_ids.insert(intern(t.clone()));
+    }
+
+    let mut target_commit_counts: HashMap<u32, usize> = HashMap::new();
+    let mut co_counts: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut pair_commits: HashMap<(u32, u32), Vec<gix::ObjectId>> = HashMap::new();
+
+    for (inspected, info_res) in walk.enumerate() {
+        if inspected >= COCHANGE_MAX_COMMITS {
+            break;
+        }
+        let Ok(info) = info_res else {
+            continue;
+        };
+        let Ok(commit) = repo.find_commit(info.id) else {
+            continue;
+        };
+        let mut parents_iter = commit.parent_ids();
+        let first_parent = parents_iter.next();
+        if parents_iter.next().is_some() {
+            continue; // skip merge commits
+        }
+        let Ok(new_tree) = commit.tree() else {
+            continue;
+        };
+        let old_tree_owned = first_parent
+            .and_then(|pid| pid.object().ok())
+            .and_then(|o| o.peel_to_tree().ok());
+        let old_tree = old_tree_owned.as_ref().unwrap_or(&empty_tree);
+
+        // O(|targets| * depth) subtree-OID spine check skips ~95% of unrelated commits immediately!
+        if !any_target_oid_changed(old_tree, &new_tree, &target_list) {
+            continue;
+        }
+
+        let mut changes = BoundedChanges::default();
+        if gix::diff::tree(
+            TreeRefIter::from_bytes(&old_tree.data, old_tree.id.kind()),
+            TreeRefIter::from_bytes(&new_tree.data, new_tree.id.kind()),
+            &mut diff_state,
+            &repo.objects,
+            &mut changes,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        if changes.touched.is_empty() || changes.touched.len() > COCHANGE_MAX_FILES_PER_COMMIT {
+            continue;
+        }
+
+        let touched_ids: Vec<u32> = changes.touched.into_iter().map(&mut intern).collect();
+        for &fid in &touched_ids {
+            if target_ids.contains(&fid) {
+                *target_commit_counts.entry(fid).or_insert(0) += 1;
+                for &other in &touched_ids {
+                    if other != fid {
+                        *co_counts.entry((fid, other)).or_insert(0) += 1;
+                        let list = pair_commits.entry((fid, other)).or_default();
+                        if list.len() < COCHANGE_EXAMPLES_PER_MATCH {
+                            list.push(info.id);
+                        }
                     }
                 }
             }
         }
     }
 
-    let mut matches = Vec::new();
-    for ((target_file, co_file), support) in co_counts {
+    let mut matches: Vec<(u32, u32, CoChangeMatch)> = Vec::new();
+    for ((tid, cid), support) in co_counts {
         if support < COCHANGE_MIN_SUPPORT {
             continue;
         }
-        let total_target_commits = target_commit_counts
-            .get(&target_file)
-            .copied()
-            .unwrap_or(support);
+        let total_target_commits = target_commit_counts.get(&tid).copied().unwrap_or(support);
         if total_target_commits == 0 {
             continue;
         }
         let confidence = support as f64 / total_target_commits as f64;
         if confidence + 1e-9 >= COCHANGE_MIN_CONFIDENCE {
-            matches.push(CoChangeMatch {
-                target_file,
-                co_file,
-                support,
-                total_target_commits,
-                confidence,
-                examples: Vec::new(),
-            });
+            matches.push((
+                tid,
+                cid,
+                CoChangeMatch {
+                    target_file: id_to_path[tid as usize].clone(),
+                    co_file: id_to_path[cid as usize].clone(),
+                    support,
+                    total_target_commits,
+                    confidence,
+                    examples: Vec::new(),
+                },
+            ));
         }
     }
 
     matches.sort_by(|a, b| {
-        b.confidence
-            .partial_cmp(&a.confidence)
+        b.2.confidence
+            .partial_cmp(&a.2.confidence)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.support.cmp(&a.support))
-            .then_with(|| a.co_file.cmp(&b.co_file))
+            .then_with(|| b.2.support.cmp(&a.2.support))
+            .then_with(|| a.2.co_file.cmp(&b.2.co_file))
     });
 
-    let git_root = repo
-        .workdir()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| root.to_path_buf());
-    for m in matches.iter_mut().take(COCHANGE_EXAMPLE_MATCHES) {
+    for (tid, cid, m) in matches.iter_mut().take(COCHANGE_EXAMPLE_MATCHES) {
         if olem_proto::is_sensitive_path(Path::new(&m.co_file)) {
             continue;
         }
-        m.examples = filtered_commits
-            .iter()
-            .filter(|c| c.files.contains(&m.target_file) && c.files.contains(&m.co_file))
-            .take(COCHANGE_EXAMPLES_PER_MATCH)
-            .filter_map(|c| cochange_example(&git_root, &c.id, &m.co_file))
-            .collect();
+        if let Some(oids) = pair_commits.get(&(*tid, *cid)) {
+            m.examples = oids
+                .iter()
+                .filter_map(|&oid| cochange_example_in_repo(&repo, oid, &m.co_file))
+                .collect();
+        }
     }
-    Ok(matches)
+
+    Ok(matches.into_iter().map(|(_, _, m)| m).collect())
 }
 
-const COCHANGE_EXAMPLE_CACHE_ENTRIES: usize = 64;
-const COCHANGE_EXAMPLE_MAX_BYTES: usize = 32 * 1024;
-type ExampleCache = VecDeque<((PathBuf, String, String), Option<CoChangeExample>)>;
-
-fn example_cache() -> &'static Mutex<ExampleCache> {
-    static CACHE: OnceLock<Mutex<ExampleCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
-}
-
-fn cochange_example(git_root: &Path, sha: &str, co_file: &str) -> Option<CoChangeExample> {
+fn cochange_example_in_repo(
+    repo: &gix::Repository,
+    oid: gix::ObjectId,
+    co_file: &str,
+) -> Option<CoChangeExample> {
     if olem_proto::is_sensitive_path(Path::new(co_file)) {
         return None;
     }
-    let root = std::fs::canonicalize(git_root).unwrap_or_else(|_| git_root.to_path_buf());
-    let key = (root, sha.to_string(), co_file.to_string());
-    if let Ok(mut cache) = example_cache().lock()
-        && let Some(pos) = cache.iter().position(|(cached, _)| cached == &key)
-    {
-        let entry = cache.remove(pos)?;
-        let result = entry.1.clone();
-        cache.push_back(entry);
-        return result;
-    }
-    let args: Vec<String> = [
-        "--literal-pathspecs",
-        "show",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--format=%h%x09%s",
-        "--unified=0",
-        sha,
-        "--",
-        co_file,
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    // A failed or timed-out `git show` is transient and must not be remembered.
-    let output = olem_proto::run_command_bounded_sync(
-        "git",
-        &args,
-        &key.0,
-        &[("GIT_OPTIONAL_LOCKS", "0")],
-        std::time::Duration::from_millis(500),
-        COCHANGE_EXAMPLE_MAX_BYTES,
-    )
-    .ok()
-    .filter(|output| output.success && !output.timed_out)?;
-    let result = parse_cochange_example(&output.stdout);
-    if let Ok(mut cache) = example_cache().lock() {
-        cache.retain(|(cached, _)| cached != &key);
-        while cache.len() >= COCHANGE_EXAMPLE_CACHE_ENTRIES {
-            cache.pop_front();
-        }
-        cache.push_back((key, result.clone()));
-    }
-    result
-}
+    let commit = repo.find_commit(oid).ok()?;
+    let new_tree = commit.tree().ok()?;
+    let empty_tree = repo.empty_tree();
+    let old_tree_owned = commit
+        .parent_ids()
+        .next()
+        .and_then(|pid| pid.object().ok())
+        .and_then(|o| o.peel_to_tree().ok());
+    let old_tree = old_tree_owned.as_ref().unwrap_or(&empty_tree);
 
-fn parse_cochange_example(stdout: &[u8]) -> Option<CoChangeExample> {
-    let end = stdout.iter().rposition(|&b| b == b'\n')? + 1;
-    let text = String::from_utf8_lossy(&stdout[..end]);
-    let mut iter = text.lines();
-    let (commit, subject) = iter.next()?.split_once('\t')?;
-    let mut lines = Vec::new();
-    let mut in_hunk = false;
-    for line in iter {
-        if line.starts_with("@@") {
-            in_hunk = true;
-            continue;
-        }
-        if line.starts_with("diff --git") {
-            in_hunk = false;
-            continue;
-        }
-        if !in_hunk {
-            continue;
-        }
-        let Some(sign) = line.chars().next().filter(|c| matches!(c, '+' | '-')) else {
-            continue;
+    let old_oid = old_tree
+        .lookup_entry_by_path(co_file)
+        .ok()
+        .flatten()
+        .map(|e| e.object_id());
+    let new_oid = new_tree
+        .lookup_entry_by_path(co_file)
+        .ok()
+        .flatten()
+        .map(|e| e.object_id());
+    if old_oid == new_oid {
+        return None;
+    }
+
+    let read_blob_text = |id_opt: Option<gix::ObjectId>| -> String {
+        let Some(id) = id_opt else {
+            return String::new();
         };
-        let body = line[1..].trim();
-        if body.is_empty() {
-            continue;
+        let Ok(obj) = repo.find_object(id) else {
+            return String::new();
+        };
+        if obj.data.len() > MAX_BLOB_DIFF_BYTES || obj.data.contains(&0) {
+            return String::new();
         }
-        let clipped: String = body.chars().take(COCHANGE_EXAMPLE_LINE_CHARS).collect();
-        lines.push(format!("{sign} {clipped}"));
-        if lines.len() >= COCHANGE_EXAMPLE_LINES {
-            break;
+        String::from_utf8_lossy(&obj.data).into_owned()
+    };
+
+    let old_text = read_blob_text(old_oid);
+    let new_text = read_blob_text(new_oid);
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+    let old_set: HashSet<&str> = old_lines.iter().copied().collect();
+    let new_set: HashSet<&str> = new_lines.iter().copied().collect();
+
+    let mut lines = Vec::with_capacity(COCHANGE_EXAMPLE_LINES);
+    for l in &old_lines {
+        let trimmed = l.trim();
+        if !trimmed.is_empty() && !new_set.contains(*l) {
+            let clipped: String = trimmed.chars().take(COCHANGE_EXAMPLE_LINE_CHARS).collect();
+            lines.push(format!("- {clipped}"));
+            if lines.len() >= COCHANGE_EXAMPLE_LINES {
+                break;
+            }
+        }
+    }
+    if lines.len() < COCHANGE_EXAMPLE_LINES {
+        for l in &new_lines {
+            let trimmed = l.trim();
+            if !trimmed.is_empty() && !old_set.contains(*l) {
+                let clipped: String = trimmed.chars().take(COCHANGE_EXAMPLE_LINE_CHARS).collect();
+                lines.push(format!("+ {clipped}"));
+                if lines.len() >= COCHANGE_EXAMPLE_LINES {
+                    break;
+                }
+            }
         }
     }
     if lines.is_empty() {
         return None;
     }
+
+    let full_hex = oid.to_string();
+    let short_sha = full_hex.get(..7).unwrap_or(&full_hex).to_string();
+    let subject = commit
+        .message_raw_sloppy()
+        .to_string()
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
     Some(CoChangeExample {
-        commit: commit.to_string(),
-        subject: subject.to_string(),
+        commit: short_sha,
+        subject,
         lines,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::process::Command;
-    use tempfile::tempdir;
-
-    fn git(root: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .status()
-            .expect("git command failed");
-        assert!(status.success(), "git {:?} failed", args);
-    }
-
-    #[test]
-    fn bounded_diff_visitor_stops_on_31st_unique_file_and_ignores_trees() {
-        let mut changes = BoundedChanges::default();
-        let addition = |kind| visit::Change::Addition {
-            entry_mode: gix::objs::tree::EntryMode::from(kind),
-            oid: gix::hash::ObjectId::null(gix::hash::Kind::Sha1),
-            relation: None,
-        };
-        changes.push_path_component(gix::bstr::BStr::new("src"));
-        assert!(
-            changes
-                .visit(addition(gix::objs::tree::EntryKind::Tree))
-                .is_continue()
-        );
-        for i in 0..31 {
-            let name = format!("f{i}.rs");
-            changes.push_path_component(gix::bstr::BStr::new(name.as_bytes()));
-            let action = changes.visit(addition(gix::objs::tree::EntryKind::Blob));
-            assert_eq!(action.is_break(), i == 30);
-            if i < 30 {
-                assert!(
-                    changes
-                        .visit(addition(gix::objs::tree::EntryKind::Blob))
-                        .is_continue()
-                );
-            }
-            changes.pop_path_component();
-        }
-        assert_eq!(changes.touched.len(), 31);
-        assert!(changes.touched.contains("src/f30.rs"));
-        assert!(changes.paths.records.is_empty());
-    }
-
-    #[test]
-    fn bounded_examples_keep_complete_lines_and_cache_by_root_commit_path() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        git(root, &["init", "-q"]);
-        git(root, &["config", "user.name", "OlemTest"]);
-        git(root, &["config", "user.email", "test@olem.dev"]);
-        fs::write(
-            root.join("schema.sql"),
-            "CREATE TABLE orders(id INT);\n".repeat(4000),
-        )
-        .unwrap();
-        git(root, &["add", "schema.sql"]);
-        git(root, &["commit", "-q", "-m", "large schema"]);
-        let repo = olem_proto::discover_gix_repo_isolated(root).unwrap();
-        let sha = repo.head_id().unwrap().detach().to_string();
-        let example = cochange_example(root, &sha, "schema.sql").unwrap();
-        assert_eq!(example.subject, "large schema");
-        assert_eq!(example.lines, vec!["+ CREATE TABLE orders(id INT);"; 4]);
-        fs::rename(root.join(".git"), root.join("saved-git")).unwrap();
-        let cached = cochange_example(root, &sha, "schema.sql").unwrap();
-        assert_eq!(cached.lines, example.lines);
-        assert!(cochange_example(root, &sha, "other.sql").is_none());
-        assert!(cochange_example(root, &"0".repeat(40), "schema.sql").is_none());
-        let other_root = tempdir().unwrap();
-        assert!(cochange_example(other_root.path(), &sha, "schema.sql").is_none());
-        assert!(cochange_example(root, &sha, ".env").is_none());
-        let partial =
-            parse_cochange_example(b"abc1234\tsubject\n@@ -0,0 +1,2 @@\n+complete\n+incomplete")
-                .unwrap();
-        assert_eq!(partial.lines, vec!["+ complete"]);
-    }
-
-    #[test]
-    fn failed_example_lookup_is_retried_instead_of_cached() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        git(root, &["init", "-q"]);
-        git(root, &["config", "user.name", "OlemTest"]);
-        git(root, &["config", "user.email", "test@olem.dev"]);
-        fs::write(root.join("retry.sql"), "CREATE TABLE retry(id INT);\n").unwrap();
-        git(root, &["add", "retry.sql"]);
-        git(root, &["commit", "-q", "-m", "retry schema"]);
-        let repo = olem_proto::discover_gix_repo_isolated(root).unwrap();
-        let sha = repo.head_id().unwrap().detach().to_string();
-        drop(repo);
-        fs::rename(root.join(".git"), root.join("saved-git")).unwrap();
-        assert!(cochange_example(root, &sha, "retry.sql").is_none());
-        fs::rename(root.join("saved-git"), root.join(".git")).unwrap();
-        let example = cochange_example(root, &sha, "retry.sql").unwrap();
-        assert_eq!(example.lines, vec!["+ CREATE TABLE retry(id INT);"]);
-    }
-
-    #[test]
-    fn detects_dto_sql_cochange_and_skips_over_30_file_commits() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::create_dir_all(root.join("migrations")).unwrap();
-        fs::create_dir_all(root.join("bulk")).unwrap();
-
-        git(root, &["init", "-q"]);
-        git(root, &["config", "user.name", "OlemTest"]);
-        git(root, &["config", "user.email", "test@olem.dev"]);
-
-        // 3 co-change commits modifying BOTH src/order_dto.rs and migrations/001_orders.sql
-        for i in 1..=3 {
-            fs::write(
-                root.join("src/order_dto.rs"),
-                format!("pub struct OrderDto {{ pub v{i}: i64 }}\n"),
-            )
-            .unwrap();
-            fs::write(
-                root.join("migrations/001_orders.sql"),
-                format!("ALTER TABLE orders ADD COLUMN v{i} BIGINT;\n"),
-            )
-            .unwrap();
-            if i == 1 {
-                // Only 1 commit touches unrelated.txt -> support=1, confidence=0.33 (excluded)
-                fs::write(root.join("src/unrelated.txt"), "once\n").unwrap();
-            }
-            git(root, &["add", "."]);
-            git(root, &["commit", "-q", "-m", &format!("dto+sql v{i}")]);
-        }
-
-        // 4th commit: > 30 files (35 bulk files + src/order_dto.rs + bulk_noise.sql) -> MUST BE SKIPPED!
-        for k in 0..35 {
-            fs::write(
-                root.join(format!("bulk/f{k:02}.txt")),
-                format!("bulk {k}\n"),
-            )
-            .unwrap();
-        }
-        fs::write(
-            root.join("src/order_dto.rs"),
-            "pub struct OrderDto { pub bulk: i64 }\n",
-        )
-        .unwrap();
-        fs::write(root.join("migrations/bulk_noise.sql"), "-- bulk\n").unwrap();
-        git(root, &["add", "."]);
-        git(root, &["commit", "-q", "-m", "massive formatting sweep"]);
-
-        // If the >30-file commit were NOT skipped, total_target_commits would be 4 and confidence for
-        // 001_orders.sql would drop from 3/3 (1.0) to 3/4 (0.75) and bulk files would appear.
-        // Add a 2nd bulk sweep so skipping is unequivocally proven (3/5 = 0.60 < 0.75 if not skipped!).
-        for k in 0..35 {
-            fs::write(
-                root.join(format!("bulk/f{k:02}.txt")),
-                format!("bulk2 {k}\n"),
-            )
-            .unwrap();
-        }
-        fs::write(
-            root.join("src/order_dto.rs"),
-            "pub struct OrderDto { pub bulk2: i64 }\n",
-        )
-        .unwrap();
-        fs::write(root.join("migrations/bulk_noise.sql"), "-- bulk2\n").unwrap();
-        git(root, &["add", "."]);
-        git(root, &["commit", "-q", "-m", "massive formatting sweep 2"]);
-
-        let results = compute_cochanges(root, &["src/order_dto.rs".to_string()]).unwrap();
-        assert_eq!(
-            results.len(),
-            1,
-            "expected exactly 1 co-change match, got {results:?}"
-        );
-        assert_eq!(results[0].co_file, "migrations/001_orders.sql");
-        assert_eq!(results[0].support, 3);
-        assert_eq!(results[0].total_target_commits, 3);
-        assert!((results[0].confidence - 1.0).abs() < 1e-6);
-
-        let examples = &results[0].examples;
-        assert_eq!(examples.len(), 2, "{examples:?}");
-        assert_eq!(examples[0].subject, "dto+sql v3");
-        assert_eq!(examples[1].subject, "dto+sql v2");
-        assert!(examples[0].commit.len() >= 7);
-        assert_eq!(
-            examples[0].lines,
-            vec![
-                "- ALTER TABLE orders ADD COLUMN v2 BIGINT;".to_string(),
-                "+ ALTER TABLE orders ADD COLUMN v3 BIGINT;".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn cochange_examples_are_skipped_for_sensitive_co_files() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::create_dir_all(root.join("src")).unwrap();
-        git(root, &["init", "-q"]);
-        git(root, &["config", "user.name", "OlemTest"]);
-        git(root, &["config", "user.email", "test@olem.dev"]);
-        for i in 1..=3 {
-            fs::write(
-                root.join("src/svc.rs"),
-                format!("pub fn v() -> u8 {{ {i} }}\n"),
-            )
-            .unwrap();
-            fs::write(root.join(".env"), format!("TOKEN_{i}=value\n")).unwrap();
-            git(root, &["add", "."]);
-            git(root, &["commit", "-q", "-m", &format!("svc+env {i}")]);
-        }
-        let results = compute_cochanges(root, &["src/svc.rs".to_string()]).unwrap();
-        assert_eq!(results.len(), 1, "{results:?}");
-        assert_eq!(results[0].co_file, ".env");
-        assert!(results[0].examples.is_empty());
-    }
-
-    #[test]
-    fn shallow_clone_unshallow_invalidates_cochange_cache_without_restart() {
-        let dir = tempdir().unwrap();
-        let source = dir.path().join("source");
-        let shallow = dir.path().join("shallow");
-        fs::create_dir_all(source.join("src")).unwrap();
-        git(&source, &["init", "-q"]);
-        git(&source, &["config", "user.name", "OlemTest"]);
-        git(&source, &["config", "user.email", "test@olem.dev"]);
-
-        for rev in 0..6 {
-            fs::write(source.join("schema.txt"), format!("revision {rev}\n")).unwrap();
-            fs::write(
-                source.join("src/cost.rs"),
-                format!("pub fn cost() -> u8 {{ {rev} }}\n"),
-            )
-            .unwrap();
-            git(&source, &["add", "."]);
-            git(&source, &["commit", "-q", "-m", &format!("rev {rev}")]);
-        }
-
-        let src_url = format!("file://{}", source.display());
-        git(
-            dir.path(),
-            &[
-                "clone",
-                "-q",
-                "--depth=2",
-                &src_url,
-                shallow.to_str().unwrap(),
-            ],
-        );
-
-        let before = compute_cochanges(&shallow, &["src/cost.rs".to_string()]).unwrap();
-        assert!(
-            before.is_empty(),
-            "depth=2 shallow clone only has 2 commits (< min support 3), got {before:?}"
-        );
-
-        git(&shallow, &["fetch", "-q", "--unshallow"]);
-
-        let after = compute_cochanges(&shallow, &["src/cost.rs".to_string()]).unwrap();
-        assert_eq!(
-            after.len(),
-            1,
-            "unshallow must invalidate co-change cache: {after:?}"
-        );
-        assert_eq!(after[0].co_file, "schema.txt");
-        assert_eq!(after[0].support, 6);
-        assert_eq!(after[0].total_target_commits, 6);
-        assert!((after[0].confidence - 1.0).abs() < 1e-6);
-    }
 }

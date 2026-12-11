@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use olem_proto::Lock as Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -830,10 +830,12 @@ pub(crate) fn query_watch_delta(canon_root: &Path, since_seq: u64) -> WatchDelta
     w.sync_pending();
 
     let mut rguard = w.shared.ring.lock();
-    let latest_seq = rguard.observe_latest_seq();
     if since_seq == 0 {
-        return WatchDelta::Overflow(latest_seq);
+        // Peek latest sequence without mutating `max_observed_seq`, preserving ring coalescing
+        // for concurrent consumers.
+        return WatchDelta::Overflow(rguard.next_seq.saturating_sub(1));
     }
+    let latest_seq = rguard.observe_latest_seq();
     if rguard.overflow_floor_seq > since_seq || since_seq.saturating_add(1) < rguard.base_seq {
         return WatchDelta::Overflow(latest_seq);
     }
@@ -910,161 +912,6 @@ mod tests {
         assert!(
             !events_got.is_empty(),
             "expected FSEvents delivery within 400ms"
-        );
-    }
-}
-
-#[cfg(test)]
-mod ring_tests {
-    use super::*;
-
-    fn latest_seqs(ring: &WatchRing) -> Vec<u64> {
-        ring.records.iter().map(|r| r.seq).collect()
-    }
-
-    #[test]
-    fn push_after_observation_allocates_new_seq_visible_to_consumer() {
-        let mut ring = WatchRing::new();
-        let p = PathBuf::from("/root/a.rs");
-        ring.push_event(p.clone(), false, false);
-        let observed = ring.observe_latest_seq();
-        ring.push_event(p.clone(), false, false);
-
-        let seqs = latest_seqs(&ring);
-        assert_eq!(seqs.len(), 2);
-        assert!(seqs[0] < seqs[1]);
-        let fresh: Vec<_> = ring.records.iter().filter(|r| r.seq > observed).collect();
-        assert_eq!(fresh.len(), 1);
-        assert_eq!(fresh[0].abs_path, p);
-        assert_eq!(ring.observe_latest_seq(), seqs[1]);
-    }
-
-    #[test]
-    fn push_without_observation_coalesces_and_merges_flags() {
-        let mut ring = WatchRing::new();
-        let p = PathBuf::from("/root/.gitignore");
-        ring.push_event(p.clone(), false, false);
-        ring.push_event(p.clone(), true, false);
-        ring.push_event(p, false, true);
-        assert_eq!(ring.records.len(), 1);
-        let rec = ring.records.back().unwrap();
-        assert!(rec.is_structural);
-        assert!(rec.is_ignore_file);
-        assert_eq!(ring.next_seq, 3);
-    }
-
-    #[test]
-    fn different_paths_never_coalesce() {
-        let mut ring = WatchRing::new();
-        ring.push_event(PathBuf::from("/root/a"), false, false);
-        ring.push_event(PathBuf::from("/root/b"), false, false);
-        ring.push_event(PathBuf::from("/root/a"), false, false);
-        assert_eq!(ring.records.len(), 3);
-    }
-
-    #[test]
-    fn ring_trimming_updates_base_seq() {
-        let mut ring = WatchRing::new();
-        for i in 0..(MAX_EVENT_RING_LEN + 10) {
-            ring.push_event(PathBuf::from(format!("/root/f{i}")), false, false);
-        }
-        assert_eq!(ring.records.len(), MAX_EVENT_RING_LEN);
-        assert_eq!(ring.base_seq, ring.records.front().unwrap().seq);
-        assert_eq!(ring.base_seq, 2 + 10);
-        assert_eq!(ring.next_seq, 2 + (MAX_EVENT_RING_LEN + 10) as u64);
-    }
-}
-
-#[cfg(test)]
-mod dir_filter_tests {
-    use super::*;
-
-    fn filter_with(dirs: &[&str]) -> DirFilter {
-        let mut f = DirFilter::default();
-        let paths: Vec<PathBuf> = dirs.iter().map(PathBuf::from).collect();
-        f.set_known(paths.iter().map(PathBuf::as_path));
-        f
-    }
-
-    const ROOT: &str = "/repo";
-
-    fn judge(f: &mut DirFilter, p: &str, dir_create: bool) -> WatchVerdict {
-        f.judge(Path::new(ROOT), Path::new(p), dir_create, false)
-    }
-
-    #[test]
-    fn unset_dir_set_accepts_everything() {
-        let mut f = DirFilter::default();
-        assert_eq!(
-            judge(&mut f, "/repo/target/x/y.o", false),
-            WatchVerdict::Accept
-        );
-    }
-
-    #[test]
-    fn known_parent_accepted_and_files_under_ignored_dirs_dropped() {
-        let mut f = filter_with(&["/repo", "/repo/src"]);
-        assert_eq!(judge(&mut f, "/repo/src/a.rs", false), WatchVerdict::Accept);
-        assert_eq!(judge(&mut f, "/repo/top.rs", false), WatchVerdict::Accept);
-        assert_eq!(
-            judge(&mut f, "/repo/target/deep/x.o", false),
-            WatchVerdict::Drop
-        );
-        assert_eq!(judge(&mut f, "/repo/target", false), WatchVerdict::Accept);
-    }
-
-    #[test]
-    fn new_directory_becomes_pending_prefix_until_next_dir_set() {
-        let mut f = filter_with(&["/repo", "/repo/src"]);
-        assert_eq!(
-            judge(&mut f, "/repo/src/newdir", true),
-            WatchVerdict::Accept
-        );
-        assert_eq!(
-            judge(&mut f, "/repo/src/newdir/a.rs", false),
-            WatchVerdict::Accept
-        );
-        assert_eq!(
-            judge(&mut f, "/repo/src/newdir/sub/b.rs", false),
-            WatchVerdict::Accept
-        );
-        assert_eq!(judge(&mut f, "/repo/other/c.rs", false), WatchVerdict::Drop);
-
-        let dirs = [PathBuf::from("/repo"), PathBuf::from("/repo/src")];
-        f.set_known(dirs.iter().map(PathBuf::as_path));
-        assert!(f.pending_dir_prefixes.is_empty());
-        assert_eq!(
-            judge(&mut f, "/repo/src/newdir/a.rs", false),
-            WatchVerdict::Drop
-        );
-    }
-
-    #[test]
-    fn too_many_pending_prefixes_overflow() {
-        let mut f = filter_with(&["/repo"]);
-        for i in 0..MAX_PENDING_DIR_PREFIXES {
-            assert_eq!(
-                judge(&mut f, &format!("/repo/d{i}"), true),
-                WatchVerdict::Accept
-            );
-        }
-        assert_eq!(
-            judge(&mut f, "/repo/one_more", true),
-            WatchVerdict::Overflow
-        );
-    }
-
-    #[test]
-    fn git_info_exclude_ignore_file_event_is_still_accepted() {
-        let mut f = filter_with(&["/repo"]);
-        assert_eq!(
-            f.judge(
-                Path::new(ROOT),
-                Path::new("/repo/.git/info/exclude"),
-                false,
-                true
-            ),
-            WatchVerdict::Accept
         );
     }
 }

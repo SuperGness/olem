@@ -230,11 +230,11 @@ where
 pub(crate) fn load_matching_sources<FSrc>(
     walked: &[WalkedFileEntry],
     is_source: FSrc,
-) -> Vec<(String, String)>
+) -> Vec<(String, Arc<str>)>
 where
     FSrc: Fn(&str) -> bool + Sync,
 {
-    let mut out: Vec<(String, String)> = walked
+    let mut out: Vec<(String, Arc<str>)> = walked
         .par_iter()
         .filter_map(|e| {
             let rel = e.rel_path.replace('\\', "/");
@@ -242,7 +242,7 @@ where
                 return None;
             }
             let text = load_cached_search_text(&e.abs_path)?;
-            Some((rel, text.to_string()))
+            Some((rel, text))
         })
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -331,6 +331,144 @@ pub(crate) fn dedup_edges(edges: Vec<SemanticEdge>) -> Vec<SemanticEdge> {
             ))
     });
     out
+}
+
+pub struct AllSemanticStamps {
+    pub rust: (String, String),
+    pub ts: (String, String),
+    pub go: (String, String),
+    pub java: (String, String),
+    pub python: (String, String),
+    pub cpp: (String, String),
+    pub scip: (String, String),
+}
+
+fn lang_stamps_from_walk<FSrc, FCfg>(
+    walked: &[WalkedFileEntry],
+    analyzer_version: &'static str,
+    is_source: FSrc,
+    is_config: FCfg,
+) -> (String, String)
+where
+    FSrc: Fn(&str) -> bool + Sync,
+    FCfg: Fn(&str) -> bool + Sync,
+{
+    let mut cfg_entries: Vec<(String, [u8; 32])> = walked
+        .par_iter()
+        .filter_map(|e| {
+            let rel = e.rel_path.replace('\\', "/");
+            if !is_config(&rel) {
+                return None;
+            }
+            Some((rel, cached_file_blake3(&e.abs_path)?))
+        })
+        .collect();
+    cfg_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut src_entries: Vec<(String, [u8; 32])> = walked
+        .par_iter()
+        .filter_map(|e| {
+            let rel = e.rel_path.replace('\\', "/");
+            if !is_source(&rel) {
+                return None;
+            }
+            Some((rel, cached_file_blake3(&e.abs_path)?))
+        })
+        .collect();
+    src_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut cfg_hasher = blake3::Hasher::new();
+    cfg_hasher.update(analyzer_version.as_bytes());
+    cfg_hasher.update(b"\0");
+    for (rel, h) in &cfg_entries {
+        cfg_hasher.update(rel.as_bytes());
+        cfg_hasher.update(b"=");
+        cfg_hasher.update(h);
+        cfg_hasher.update(b"\0");
+    }
+    let config_hash = cfg_hasher.finalize().to_hex().to_string();
+
+    let tree_stamp = if src_entries.is_empty() {
+        empty_tree_stamp()
+    } else {
+        let mut tree_hasher = blake3::Hasher::new();
+        for (rel, h) in &src_entries {
+            tree_hasher.update(rel.as_bytes());
+            tree_hasher.update(b"=");
+            tree_hasher.update(h);
+            tree_hasher.update(b"\0");
+        }
+        tree_hasher.finalize().to_hex().to_string()
+    };
+    (config_hash, tree_stamp)
+}
+
+/// Computes config + tree stamps for all 7 semantic analyzers in ONE worktree walk instead of 7.
+pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
+    crate::semantic_rust::run_on_semantic_pool(|| {
+        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let walked = collect_walk_files_cached(&canon_root).unwrap_or_default();
+        let (rs_cfg, rs_tree, _) = crate::semantic_rust::rust_stamps_from_walk(&canon_root, &walked);
+        let tsconfig = crate::semantic_ts::load_tsconfig_resolved(&canon_root);
+        let (ts_cfg, ts_tree, _) =
+            crate::semantic_ts::ts_stamps_from_walk(&canon_root, &tsconfig, &walked);
+        let go = lang_stamps_from_walk(
+            &walked,
+            crate::semantic_go::GO_SEMANTIC_ANALYZER_VERSION,
+            |r| r.ends_with(".go"),
+            |r| r == "go.mod" || r.ends_with("/go.mod") || r == "go.work" || r.ends_with("/go.work"),
+        );
+        let java = lang_stamps_from_walk(
+            &walked,
+            crate::semantic_java::JAVA_SEMANTIC_ANALYZER_VERSION,
+            |r| r.ends_with(".java"),
+            |r| {
+                r == "pom.xml"
+                    || r.ends_with("/pom.xml")
+                    || r == "build.gradle"
+                    || r.ends_with("/build.gradle")
+                    || r == "build.gradle.kts"
+                    || r.ends_with("/build.gradle.kts")
+            },
+        );
+        let python = lang_stamps_from_walk(
+            &walked,
+            crate::semantic_python::PYTHON_SEMANTIC_ANALYZER_VERSION,
+            |r| r.ends_with(".py") || r.ends_with(".pyi"),
+            |r| {
+                r == "pyproject.toml"
+                    || r == "setup.cfg"
+                    || r == "setup.py"
+                    || r.ends_with("/pyproject.toml")
+            },
+        );
+        let cpp = lang_stamps_from_walk(
+            &walked,
+            crate::semantic_cpp::CPP_SEMANTIC_ANALYZER_VERSION,
+            |r| {
+                matches!(
+                    olem_proto::GrammarId::from_path(Path::new(r)),
+                    olem_proto::GrammarId::C | olem_proto::GrammarId::Cpp
+                )
+            },
+            |r| {
+                r == "CMakeLists.txt"
+                    || r.ends_with("/CMakeLists.txt")
+                    || r == "Makefile"
+                    || r == "compile_commands.json"
+            },
+        );
+        let scip = crate::scip_wire::compute_scip_stamps(&canon_root);
+        AllSemanticStamps {
+            rust: (rs_cfg, rs_tree),
+            ts: (ts_cfg, ts_tree),
+            go,
+            java,
+            python,
+            cpp,
+            scip,
+        }
+    })
 }
 
 pub(crate) fn dedup_exports(exports: Vec<ExportedSymbolSig>) -> Vec<ExportedSymbolSig> {

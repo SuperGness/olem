@@ -1299,7 +1299,21 @@ pub enum DaemonRequest {
     CodeMode(CodeModeRequest),
 }
 
-pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 3;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DaemonDiagnostics {
+    pub heavy_permits_avail: usize,
+    pub heavy_permits_max: usize,
+    pub light_permits_avail: usize,
+    pub light_permits_max: usize,
+    pub code_mode_permits_avail: usize,
+    pub code_mode_permits_max: usize,
+    pub tx_lock_held: bool,
+    pub active_explore_scans: usize,
+    #[serde(default)]
+    pub recent_flights: Vec<crate::FlightEntry>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -1320,6 +1334,8 @@ pub enum DaemonResponse {
         db_path: PathBuf,
         active_sessions: usize,
         uptime_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostics: Option<DaemonDiagnostics>,
     },
     SessionAck {
         active_sessions: usize,

@@ -7,7 +7,6 @@ use std::fs;
 use std::process::Command;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
-use tokio::io::AsyncWriteExt;
 
 #[tokio::test]
 async fn dual_tier_quotas_js_64mb_and_combined_128mb_with_separate_rss() {
@@ -220,6 +219,48 @@ async fn multistep_ts_sdk_and_output_budget() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+
+    // Warm child worker binary + parent daemon Explore/Impact code pages on freshly linked debug builds
+    // before starting the timed 4000ms 7-step SDK execution budget.
+    let warm = olem_sandbox::run_code_mode(
+        &root,
+        None,
+        None,
+        CodeModeRequest {
+            worktree_root: Some(root.clone()),
+            code: "return 1;".to_string(),
+            coop_timeout_ms: Some(15_000),
+            kill_timeout_ms: Some(16_000),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(warm.status, CodeModeStatus::Ok);
+    let _ = engine
+        .impact(olem_proto::ImpactRequest {
+            worktree_root: Some(root.clone()),
+            symbols: vec!["price".into()],
+            ..Default::default()
+        })
+        .await;
+    let _ = DaemonClient::send(
+        &sock,
+        &DaemonRequest::Explore(ExploreRequest {
+            worktree_root: Some(root.clone()),
+            queries: vec![ExploreQuery::Lexical {
+                pattern: "price".into(),
+                path: None,
+                glob: None,
+                case_sensitive: Some(true),
+                word: None,
+                output_mode: None,
+                max_results: Some(5),
+            }],
+            ..Default::default()
+        }),
+    )
+    .await;
 
     let script = format!(
         r#"
@@ -447,15 +488,19 @@ async fn timeouts_500ms_coop_650ms_sigkill_under_700ms_and_daemon_scan_cancel() 
                 max_results: Some(50),
             })
             .collect();
-        let mut line = serde_json::to_string(&DaemonRequest::Explore(ExploreRequest {
+        let payload = serde_json::to_vec(&DaemonRequest::Explore(ExploreRequest {
             worktree_root: Some(root.clone()),
             queries: heavy_queries,
             ..Default::default()
         }))
         .unwrap();
-        line.push('\n');
-        raw_stream.write_all(line.as_bytes()).await.unwrap();
-        raw_stream.flush().await.unwrap();
+        olem_proto::write_ipc_frame_async(
+            &mut raw_stream,
+            &payload,
+            olem_proto::MAX_IPC_REQUEST_BYTES,
+        )
+        .await
+        .unwrap();
         // Drop immediately without waiting for reply -> kernel sends EOF to daemon `reader.fill_buf()`!
     }
 

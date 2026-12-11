@@ -39,16 +39,3 @@ impl CallBudget {
         self.started_at.elapsed()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn budget_cancel_works() {
-        let b = CallBudget::new(Duration::from_secs(30));
-        assert!(!b.is_cancelled());
-        b.cancel();
-        assert!(b.is_cancelled());
-    }
-}

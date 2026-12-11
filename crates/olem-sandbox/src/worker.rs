@@ -7,9 +7,9 @@ use olem_graph::{
 };
 use olem_proto::{
     CodeModeRequest, CodeModeResponse, CodeModeStatus, DaemonRequest, DaemonResponse, DecodedFile,
-    ExploreQuery, ExploreRequest, GrammarId, ImpactRequest, discover_repo, send_daemon_sync,
+    ExploreQuery, ExploreRequest, GrammarId, ImpactRequest, Lock as Mutex, discover_repo,
+    send_daemon_sync,
 };
-use parking_lot::Mutex;
 use rquickjs::function::Opt;
 use rquickjs::{Context as JsContext, Ctx, Error as JsError, Function, Object, Runtime, Value};
 use serde::{Deserialize, Serialize};
@@ -21,10 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::allocator::{
-    DEFAULT_JS_QUOTA_BYTES, DEFAULT_MANAGED_QUOTA_BYTES, EnterFallibleAlloc, JsQuotaCounters,
-    QuotaRustAllocator, arm_managed_quota, current_process_rss_bytes, disarm_managed_quota,
-    managed_heap_current, managed_heap_limit, managed_heap_peak, managed_is_armed,
-    mark_managed_tripped,
+    DEFAULT_JS_QUOTA_BYTES, DEFAULT_MANAGED_QUOTA_BYTES, JsQuotaCounters, QuotaRustAllocator,
+    current_process_rss_bytes,
 };
 use crate::transpile::transpile_typescript;
 
@@ -463,38 +461,21 @@ impl SdkBridge {
         let _ = olem_graph::parse_tree(GrammarId::TypeScript, source);
         let chunk_bytes = 1024 * 1024usize;
         let mut guard = self.retained_native.lock();
-        let limit = if managed_is_armed() {
-            managed_heap_limit()
-        } else {
-            self.counters.managed_limit
-        };
+        let limit = self.counters.managed_limit;
 
         for _ in 0..repeat_mb.max(1) {
             self.remaining_timeout()?;
-            let current_total = if managed_is_armed() {
-                managed_heap_current()
-            } else {
-                self.counters
-                    .js_current_bytes()
-                    .saturating_add(self.native_retained_bytes.load(Ordering::Relaxed))
-            };
-            if current_total.saturating_add(chunk_bytes) > limit {
-                self.counters.managed_tripped.store(true, Ordering::Release);
-                mark_managed_tripped();
+            if !self.counters.try_reserve_native(chunk_bytes) {
                 anyhow::bail!(
                     "OLEM_MANAGED_QUOTA_EXCEEDED: combined JS + native managed heap exceeded {limit} bytes"
                 );
             }
             let mut buf = Vec::<u8>::new();
-            {
-                let _fallible = EnterFallibleAlloc::new();
-                if buf.try_reserve_exact(chunk_bytes).is_err() {
-                    self.counters.managed_tripped.store(true, Ordering::Release);
-                    mark_managed_tripped();
-                    anyhow::bail!(
-                        "OLEM_MANAGED_QUOTA_EXCEEDED: fallible native allocation rejected at {limit} bytes"
-                    );
-                }
+            if buf.try_reserve_exact(chunk_bytes).is_err() {
+                self.counters.managed_tripped.store(true, Ordering::Release);
+                anyhow::bail!(
+                    "OLEM_MANAGED_QUOTA_EXCEEDED: fallible native allocation rejected at {limit} bytes"
+                );
             }
             let src_b = source.as_bytes();
             let fill = if src_b.is_empty() { 0x5Au8 } else { src_b[0] };
@@ -737,9 +718,7 @@ fn execute_worker_envelope_at(
         Err(e) => return failure_response(started, CodeModeStatus::TranspileError, &e.to_string()),
     };
 
-    if arm_global_allocator {
-        arm_managed_quota(managed_quota);
-    }
+    let _ = arm_global_allocator;
 
     let counters = JsQuotaCounters::new(js_quota, managed_quota);
     let eval_armed = Arc::new(AtomicBool::new(false));
@@ -877,19 +856,14 @@ fn execute_worker_envelope_at(
         }
     };
 
-    // Sample peak metrics and OS RSS BEFORE releasing buffers, then free & disarm so JSON serialization succeeds cleanly!
+    // Sample peak metrics and OS RSS BEFORE releasing buffers so JSON serialization succeeds cleanly!
     let js_heap_peak_bytes = counters.js_peak_bytes();
-    let managed_heap_peak_bytes = if arm_global_allocator {
-        managed_heap_peak().max(js_heap_peak_bytes)
-    } else {
-        js_heap_peak_bytes.saturating_add(native_retained_bytes.load(Ordering::Relaxed))
-    };
+    let managed_heap_peak_bytes = counters
+        .managed_peak_bytes()
+        .max(js_heap_peak_bytes.saturating_add(native_retained_bytes.load(Ordering::Relaxed)));
     let rss_bytes = current_process_rss_bytes();
 
     retained_native.lock().clear();
-    if arm_global_allocator {
-        disarm_managed_quota();
-    }
 
     let mut response = CodeModeResponse {
         status,

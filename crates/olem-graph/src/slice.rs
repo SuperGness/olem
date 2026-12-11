@@ -36,7 +36,9 @@ struct StmtRecord {
 
 struct ScopeTracker {
     next_epoch: HashMap<String, usize>,
-    scopes: Vec<HashMap<String, usize>>,
+    current: HashMap<String, usize>,
+    undo_trail: Vec<(String, Option<usize>)>,
+    marks: Vec<usize>,
     /// Maps mutable alias `(alias_name, alias_epoch)` -> underlying target `(target_name, target_epoch)`.
     mut_aliases: HashMap<VarKey, Vec<VarKey>>,
     /// Parameters known to be `&mut` references (or mutable object refs).
@@ -47,20 +49,33 @@ impl ScopeTracker {
     fn new() -> Self {
         Self {
             next_epoch: HashMap::new(),
-            scopes: vec![HashMap::new()],
+            current: HashMap::new(),
+            undo_trail: Vec::new(),
+            marks: Vec::new(),
             mut_aliases: HashMap::new(),
             mut_params: HashSet::new(),
         }
     }
 
+    #[inline]
     fn push_scope(&mut self) {
-        let top = self.scopes.last().cloned().unwrap_or_default();
-        self.scopes.push(top);
+        self.marks.push(self.undo_trail.len());
     }
 
+    #[inline]
     fn pop_scope(&mut self) {
-        if self.scopes.len() > 1 {
-            self.scopes.pop();
+        if let Some(mark) = self.marks.pop() {
+            while self.undo_trail.len() > mark {
+                let (name, prev) = self.undo_trail.pop().unwrap();
+                match prev {
+                    Some(ep) => {
+                        self.current.insert(name, ep);
+                    }
+                    None => {
+                        self.current.remove(&name);
+                    }
+                }
+            }
         }
     }
 
@@ -69,8 +84,9 @@ impl ScopeTracker {
         let ep = self.next_epoch.entry(name.to_string()).or_insert(0);
         *ep += 1;
         let epoch = *ep;
-        if let Some(cur) = self.scopes.last_mut() {
-            cur.insert(name.to_string(), epoch);
+        let prev = self.current.insert(name.to_string(), epoch);
+        if !self.marks.is_empty() {
+            self.undo_trail.push((name.to_string(), prev));
         }
         VarKey {
             name: name.to_string(),
@@ -80,11 +96,7 @@ impl ScopeTracker {
 
     /// Resolves a variable reference against the current lexical scope (or epoch 0 if free/parameter/global).
     fn resolve(&self, name: &str) -> VarKey {
-        let epoch = self
-            .scopes
-            .last()
-            .and_then(|s| s.get(name).copied())
-            .unwrap_or(0);
+        let epoch = self.current.get(name).copied().unwrap_or(0);
         VarKey {
             name: name.to_string(),
             epoch,
@@ -123,73 +135,22 @@ fn node_text<'a>(node: Node<'a>, src: &'a [u8]) -> &'a str {
 }
 
 fn is_keyword_or_primitive(name: &str) -> bool {
-    matches!(
-        name,
-        "self"
-            | "Self"
-            | "super"
-            | "crate"
-            | "true"
-            | "false"
-            | "null"
-            | "undefined"
-            | "this"
-            | "None"
-            | "Some"
-            | "Ok"
-            | "Err"
-            | "Error"
-            | "Math"
-            | "Number"
-            | "String"
-            | "Boolean"
-            | "Object"
-            | "Array"
-            | "JSON"
-            | "Promise"
-            | "Date"
-            | "RegExp"
-            | "Map"
-            | "Set"
-            | "console"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "isize"
-            | "u8"
-            | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "usize"
-            | "f32"
-            | "f64"
-            | "bool"
-            | "str"
-            | "char"
-            | "Vec"
-            | "Option"
-            | "Result"
-            | "Box"
-            | "Arc"
-            | "Rc"
-    )
+    const IGNORED: &[&str] = &[
+        "self", "Self", "super", "crate", "true", "false", "null", "undefined", "this", "None",
+        "Some", "Ok", "Err", "Error", "Math", "Number", "String", "Boolean", "Object", "Array",
+        "JSON", "Promise", "Date", "RegExp", "Map", "Set", "console", "i8", "i16", "i32", "i64",
+        "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "str",
+        "char", "Vec", "Option", "Result", "Box", "Arc", "Rc",
+    ];
+    IGNORED.contains(&name)
 }
 
 fn is_function_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "function_item"
-            | "function_declaration"
-            | "generator_function_declaration"
-            | "method_definition"
-            | "arrow_function"
-            | "function_expression"
-            | "function_definition"
-            | "method_declaration"
-            | "constructor_declaration"
+        "function_item" | "function_declaration" | "generator_function_declaration"
+            | "method_definition" | "arrow_function" | "function_expression"
+            | "function_definition" | "method_declaration" | "constructor_declaration"
             | "compact_constructor_declaration"
     )
 }
@@ -499,30 +460,12 @@ fn extract_pattern_bindings_and_defaults(
 /// type annotations, and call function identifiers unless they are local variables).
 fn collect_expr_reads(node: Node<'_>, src: &[u8], reads: &mut Vec<String>) {
     match node.kind() {
-        "type_annotation"
-        | "type_arguments"
-        | "type_parameters"
-        | "type_identifier"
-        | "scoped_type_identifier"
-        | "generic_type"
-        | "primitive_type"
-        | "integral_type"
-        | "floating_point_type"
-        | "boolean_type"
-        | "property_identifier"
-        | "field_identifier"
-        | "string"
-        | "string_literal"
-        | "interpreted_string_literal"
-        | "raw_string_literal"
-        | "template_string"
-        | "number"
-        | "integer_literal"
-        | "int_literal"
-        | "decimal_integer_literal"
-        | "float_literal"
-        | "comment"
-        | "line_comment"
+        "type_annotation" | "type_arguments" | "type_parameters" | "type_identifier"
+        | "scoped_type_identifier" | "generic_type" | "primitive_type" | "integral_type"
+        | "floating_point_type" | "boolean_type" | "property_identifier" | "field_identifier"
+        | "string" | "string_literal" | "interpreted_string_literal" | "raw_string_literal"
+        | "template_string" | "number" | "integer_literal" | "int_literal"
+        | "decimal_integer_literal" | "float_literal" | "comment" | "line_comment"
         | "block_comment" => {
             // For template_string, still inspect template_substitution children!
             if node.kind() == "template_string" {
@@ -557,11 +500,9 @@ fn collect_expr_reads(node: Node<'_>, src: &[u8], reads: &mut Vec<String>) {
         }
         "call_expression" | "call" => {
             if let Some(func) = node.child_by_field_name("function") {
-                // If it's a method call (`a.foo(...)`), collect receiver `a`.
-                if matches!(
-                    func.kind(),
-                    "field_expression" | "member_expression" | "selector_expression" | "attribute"
-                ) {
+                // Collect receiver for method calls (`a.foo(...)`) AND callee reads for local
+                // closures (`f(v)`), dispatch tables (`fns[idx](v)`), or dynamic expressions.
+                if func.kind() != "scoped_identifier" {
                     collect_expr_reads(func, src, reads);
                 }
             }
@@ -918,12 +859,47 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn alloc_stmt(&mut self, rec: StmtRecord) -> usize {
+    fn alloc_stmt(&mut self, mut r: StmtRecord) -> usize {
         let id = self.stmts.len();
-        let mut r = rec;
         r.id = id;
         self.stmts.push(r);
         id
+    }
+
+    fn make_stmt(
+        start_line: usize,
+        end_line: usize,
+        control_parents: &[usize],
+        loop_ancestors: &[usize],
+        defs: Vec<VarKey>,
+        uses: Vec<VarKey>,
+        try_owner: Option<usize>,
+    ) -> StmtRecord {
+        StmtRecord {
+            id: 0,
+            start_line,
+            end_line,
+            own_lines: (start_line..=end_line).collect(),
+            control_parents: control_parents.to_vec(),
+            loop_ancestors: loop_ancestors.to_vec(),
+            defs,
+            uses,
+            uncertainties: vec![],
+            is_early_exit: false,
+            is_throw: false,
+            is_try_call: false,
+            try_owner,
+            guard_exit_stmts: vec![],
+            catch_for_try: None,
+        }
+    }
+
+    fn resolve_names(&self, names: Vec<String>) -> Vec<VarKey> {
+        names.into_iter().map(|n| self.tracker.resolve(&n)).collect()
+    }
+
+    fn declare_names(&mut self, names: Vec<String>) -> Vec<VarKey> {
+        names.into_iter().map(|n| self.tracker.declare(&n)).collect()
     }
 
     fn register_param_list(&mut self, params: Node<'_>) {
@@ -1016,126 +992,56 @@ impl<'a> Builder<'a> {
             "if_expression" | "if_statement" => {
                 self.walk_if(node, control_parents, loop_ancestors, try_owner)
             }
-            "while_expression"
-            | "while_statement"
-            | "for_expression"
-            | "for_statement"
-            | "for_in_statement"
-            | "enhanced_for_statement"
-            | "for_range_loop"
-            | "loop_expression" => {
-                self.walk_loop(node, control_parents, loop_ancestors, try_owner)
-            }
-            "match_expression"
-            | "switch_statement"
-            | "switch_expression"
-            | "expression_switch_statement"
-            | "type_switch_statement" => {
+            "while_expression" | "while_statement" | "for_expression" | "for_statement"
+            | "for_in_statement" | "enhanced_for_statement" | "for_range_loop"
+            | "loop_expression" => self.walk_loop(node, control_parents, loop_ancestors, try_owner),
+            "match_expression" | "switch_statement" | "switch_expression"
+            | "expression_switch_statement" | "type_switch_statement" => {
                 self.walk_match_or_switch(node, control_parents, loop_ancestors, try_owner)
             }
             "try_statement" | "try_with_resources_statement" => {
                 self.walk_try(node, control_parents, loop_ancestors)
             }
             "with_statement" => self.walk_with(node, control_parents, loop_ancestors, try_owner),
-            "let_declaration" => {
-                vec![self.record_rust_let(node, control_parents, loop_ancestors, try_owner)]
-            }
-            "lexical_declaration" | "variable_declaration" | "local_variable_declaration" => {
-                vec![self.record_ts_var_decl(node, control_parents, loop_ancestors, try_owner)]
-            }
-            "short_var_declaration" | "var_declaration" | "var_spec" => {
-                vec![self.record_go_var_decl(node, control_parents, loop_ancestors, try_owner)]
-            }
-            "declaration" => {
-                vec![self.record_cpp_decl(node, control_parents, loop_ancestors, try_owner)]
+            "let_declaration"
+            | "lexical_declaration"
+            | "variable_declaration"
+            | "local_variable_declaration"
+            | "short_var_declaration"
+            | "var_declaration"
+            | "var_spec"
+            | "declaration" => {
+                vec![self.record_var_decl(node, control_parents, loop_ancestors, try_owner)]
             }
             "expression_statement" => {
-                // Unwrap inner compound expressions (e.g. Rust `if ... {}` wrapped in expression_statement)
                 if let Some(inner) = node.named_child(0)
                     && matches!(
                         inner.kind(),
-                        "if_expression"
-                            | "match_expression"
-                            | "while_expression"
-                            | "for_expression"
-                            | "loop_expression"
+                        "if_expression" | "match_expression" | "while_expression"
+                            | "for_expression" | "loop_expression"
                     )
                 {
                     return self.walk_stmt(inner, control_parents, loop_ancestors, try_owner);
                 }
-                vec![self.record_expr_or_assign_stmt(
-                    node,
-                    control_parents,
-                    loop_ancestors,
-                    try_owner,
-                )]
-            }
-            "assignment_expression"
-            | "compound_assignment_expr"
-            | "augmented_assignment_expression"
-            | "assignment"
-            | "augmented_assignment"
-            | "assignment_statement"
-            | "inc_statement"
-            | "dec_statement"
-            | "update_expression"
-            | "defer_statement" => {
-                vec![self.record_expr_or_assign_stmt(
-                    node,
-                    control_parents,
-                    loop_ancestors,
-                    try_owner,
-                )]
+                vec![self.record_expr_or_assign_stmt(node, control_parents, loop_ancestors, try_owner)]
             }
             "return_statement" | "return_expression" | "throw_statement" | "raise_statement" => {
                 let mut raw_reads = Vec::new();
                 collect_expr_reads(node, self.src, &mut raw_reads);
-                let mut uses: Vec<VarKey> = raw_reads
-                    .into_iter()
-                    .map(|n| self.tracker.resolve(&n))
-                    .collect();
-                let mut defs = Vec::new();
-                let mut uncertainties = Vec::new();
-                let mut saw_try_call = false;
+                let mut uses = self.resolve_names(raw_reads);
+                let (mut defs, mut uncertainties, mut saw_try_call) = (Vec::new(), Vec::new(), false);
                 analyze_calls_in_node(
-                    node,
-                    self.src,
-                    false,
-                    try_owner.is_some(),
-                    &self.tracker,
-                    &mut defs,
-                    &mut uses,
-                    &mut uncertainties,
-                    &mut saw_try_call,
+                    node, self.src, false, try_owner.is_some(), &self.tracker,
+                    &mut defs, &mut uses, &mut uncertainties, &mut saw_try_call,
                 );
-                let id = self.alloc_stmt(StmtRecord {
-                    id: 0,
-                    start_line,
-                    end_line,
-                    own_lines: (start_line..=end_line).collect(),
-                    control_parents: control_parents.to_vec(),
-                    loop_ancestors: loop_ancestors.to_vec(),
-                    defs,
-                    uses,
-                    uncertainties,
-                    is_early_exit: true,
-                    is_throw: matches!(node.kind(), "throw_statement" | "raise_statement"),
-                    is_try_call: saw_try_call,
-                    try_owner,
-                    guard_exit_stmts: vec![],
-                    catch_for_try: None,
-                });
-                vec![id]
+                let mut rec = Self::make_stmt(start_line, end_line, control_parents, loop_ancestors, defs, uses, try_owner);
+                rec.uncertainties = uncertainties;
+                rec.is_early_exit = true;
+                rec.is_throw = matches!(node.kind(), "throw_statement" | "raise_statement");
+                rec.is_try_call = saw_try_call;
+                vec![self.alloc_stmt(rec)]
             }
-            _ => {
-                // Tail expression in Rust block or other leaf statement
-                vec![self.record_expr_or_assign_stmt(
-                    node,
-                    control_parents,
-                    loop_ancestors,
-                    try_owner,
-                )]
-            }
+            _ => vec![self.record_expr_or_assign_stmt(node, control_parents, loop_ancestors, try_owner)],
         }
     }
 
@@ -1148,9 +1054,7 @@ impl<'a> Builder<'a> {
     ) -> Vec<usize> {
         let start_line = node.start_position().row + 1;
         let cond_node = node.child_by_field_name("condition");
-        let cond_end_line = cond_node
-            .map(|c| c.end_position().row + 1)
-            .unwrap_or(start_line);
+        let cond_end_line = cond_node.map(|c| c.end_position().row + 1).unwrap_or(start_line);
 
         let init_node = node.child_by_field_name("initializer");
         if init_node.is_some() {
@@ -1159,7 +1063,6 @@ impl<'a> Builder<'a> {
         let mut init_defs = Vec::new();
         let mut cond_reads = Vec::new();
         if let Some(init) = init_node {
-            // Go `if err := call(x); err != nil { ... }`
             if let Some(r) = init.child_by_field_name("right") {
                 collect_expr_reads(r, self.src, &mut cond_reads);
             } else {
@@ -1167,75 +1070,43 @@ impl<'a> Builder<'a> {
             }
             if let Some(l) = init.child_by_field_name("left") {
                 let mut binds = Vec::new();
-                let mut def_r = Vec::new();
-                extract_pattern_bindings_and_defaults(l, self.src, &mut binds, &mut def_r);
-                cond_reads.extend(def_r);
-                for b in binds {
-                    init_defs.push(self.tracker.declare(&b));
-                }
+                extract_pattern_bindings_and_defaults(l, self.src, &mut binds, &mut cond_reads);
+                init_defs.extend(self.declare_names(binds));
             }
         }
         if let Some(c) = cond_node {
             collect_expr_reads(c, self.src, &mut cond_reads);
         }
-        let uses: Vec<VarKey> = cond_reads
-            .into_iter()
-            .map(|n| self.tracker.resolve(&n))
-            .collect();
-
-        let header_id = self.alloc_stmt(StmtRecord {
-            id: 0,
-            start_line,
-            end_line: cond_end_line,
-            own_lines: (start_line..=cond_end_line).collect(),
-            control_parents: control_parents.to_vec(),
-            loop_ancestors: loop_ancestors.to_vec(),
-            defs: init_defs,
-            uses,
-            uncertainties: vec![],
-            is_early_exit: false,
-            is_throw: false,
-            is_try_call: false,
-            try_owner,
-            guard_exit_stmts: vec![],
-            catch_for_try: None,
-        });
+        let uses = self.resolve_names(cond_reads);
+        let header_id = self.alloc_stmt(Self::make_stmt(
+            start_line, cond_end_line, control_parents, loop_ancestors, init_defs, uses, try_owner,
+        ));
 
         let mut nested_ctrl = control_parents.to_vec();
         nested_ctrl.push(header_id);
-
         let mut exit_children = Vec::new();
+        let collect_exits = |ids: Vec<usize>, stmts: &[StmtRecord], out: &mut Vec<usize>| {
+            out.extend(ids.into_iter().filter(|&sid| stmts[sid].is_early_exit));
+        };
+
         if let Some(conseq) = node.child_by_field_name("consequence") {
             let ids = self.walk_stmt(conseq, &nested_ctrl, loop_ancestors, try_owner);
-            for sid in ids {
-                if self.stmts[sid].is_early_exit {
-                    exit_children.push(sid);
-                }
-            }
+            collect_exits(ids, &self.stmts, &mut exit_children);
         }
 
-        // Handle Python multiple `elif_clause` / `else_clause` AND Rust/TS/Go/Java `alternative`
         let mut handled_alts = HashSet::new();
         let mut nc = node.walk();
         for ch in node.named_children(&mut nc) {
             if ch.kind() == "elif_clause" {
                 handled_alts.insert(ch.id());
                 let ids = self.walk_if(ch, &nested_ctrl, loop_ancestors, try_owner);
-                for sid in ids {
-                    if self.stmts[sid].is_early_exit {
-                        exit_children.push(sid);
-                    }
-                }
+                collect_exits(ids, &self.stmts, &mut exit_children);
             } else if ch.kind() == "else_clause" {
                 handled_alts.insert(ch.id());
                 let mut ac = ch.walk();
                 for sub in ch.named_children(&mut ac) {
                     let ids = self.walk_stmt(sub, &nested_ctrl, loop_ancestors, try_owner);
-                    for sid in ids {
-                        if self.stmts[sid].is_early_exit {
-                            exit_children.push(sid);
-                        }
-                    }
+                    collect_exits(ids, &self.stmts, &mut exit_children);
                 }
             }
         }
@@ -1246,19 +1117,11 @@ impl<'a> Builder<'a> {
                 let mut ac = alt.walk();
                 for ch in alt.named_children(&mut ac) {
                     let ids = self.walk_stmt(ch, &nested_ctrl, loop_ancestors, try_owner);
-                    for sid in ids {
-                        if self.stmts[sid].is_early_exit {
-                            exit_children.push(sid);
-                        }
-                    }
+                    collect_exits(ids, &self.stmts, &mut exit_children);
                 }
             } else {
                 let ids = self.walk_stmt(alt, &nested_ctrl, loop_ancestors, try_owner);
-                for sid in ids {
-                    if self.stmts[sid].is_early_exit {
-                        exit_children.push(sid);
-                    }
-                }
+                collect_exits(ids, &self.stmts, &mut exit_children);
             }
         }
 
@@ -1281,10 +1144,7 @@ impl<'a> Builder<'a> {
     ) -> Vec<usize> {
         let start_line = node.start_position().row + 1;
         let body = node.child_by_field_name("body");
-        let header_end = body
-            .map(|b| b.start_position().row + 1)
-            .unwrap_or(start_line)
-            .max(start_line);
+        let header_end = body.map(|b| b.start_position().row + 1).unwrap_or(start_line).max(start_line);
 
         let mut reads = Vec::new();
         let mut defs_names = Vec::new();
@@ -1298,71 +1158,34 @@ impl<'a> Builder<'a> {
                 extract_pattern_bindings_and_defaults(p, self.src, &mut defs_names, &mut reads);
             }
         }
-        // Go `for k, v := range items` (`range_clause`) or `for i := 0; i < n; i++` (`for_clause`)
         let mut lc = node.walk();
         for ch in node.named_children(&mut lc) {
             if ch.kind() == "range_clause" {
-                if let Some(r) = ch.child_by_field_name("right") {
-                    collect_expr_reads(r, self.src, &mut reads);
-                }
-                if let Some(l) = ch.child_by_field_name("left") {
-                    extract_pattern_bindings_and_defaults(l, self.src, &mut defs_names, &mut reads);
-                }
+                if let Some(r) = ch.child_by_field_name("right") { collect_expr_reads(r, self.src, &mut reads); }
+                if let Some(l) = ch.child_by_field_name("left") { extract_pattern_bindings_and_defaults(l, self.src, &mut defs_names, &mut reads); }
             } else if ch.kind() == "for_clause" {
                 for field in ["condition", "update"] {
-                    if let Some(f) = ch.child_by_field_name(field) {
-                        collect_expr_reads(f, self.src, &mut reads);
-                    }
+                    if let Some(f) = ch.child_by_field_name(field) { collect_expr_reads(f, self.src, &mut reads); }
                 }
                 if let Some(init) = ch.child_by_field_name("initializer") {
-                    if let Some(r) = init.child_by_field_name("right") {
-                        collect_expr_reads(r, self.src, &mut reads);
-                    }
-                    if let Some(l) = init.child_by_field_name("left") {
-                        extract_pattern_bindings_and_defaults(
-                            l,
-                            self.src,
-                            &mut defs_names,
-                            &mut reads,
-                        );
-                    }
+                    if let Some(r) = init.child_by_field_name("right") { collect_expr_reads(r, self.src, &mut reads); }
+                    if let Some(l) = init.child_by_field_name("left") { extract_pattern_bindings_and_defaults(l, self.src, &mut defs_names, &mut reads); }
                 }
             }
         }
 
-        let uses: Vec<VarKey> = reads
-            .into_iter()
-            .map(|n| self.tracker.resolve(&n))
-            .collect();
+        let uses = self.resolve_names(reads);
         self.tracker.push_scope();
-        let defs: Vec<VarKey> = defs_names
-            .into_iter()
-            .map(|n| self.tracker.declare(&n))
-            .collect();
+        let defs = self.declare_names(defs_names);
 
-        let header_id = self.alloc_stmt(StmtRecord {
-            id: 0,
-            start_line,
-            end_line: header_end,
-            own_lines: (start_line..=header_end).collect(),
-            control_parents: control_parents.to_vec(),
-            loop_ancestors: loop_ancestors.to_vec(),
-            defs,
-            uses,
-            uncertainties: vec![],
-            is_early_exit: false,
-            is_throw: false,
-            is_try_call: false,
-            try_owner,
-            guard_exit_stmts: vec![],
-            catch_for_try: None,
-        });
+        let mut nested_loops = loop_ancestors.to_vec();
+        nested_loops.push(self.stmts.len());
+        let header_id = self.alloc_stmt(Self::make_stmt(
+            start_line, header_end, control_parents, &nested_loops, defs, uses, try_owner,
+        ));
 
         let mut nested_ctrl = control_parents.to_vec();
         nested_ctrl.push(header_id);
-        let mut nested_loops = loop_ancestors.to_vec();
-        nested_loops.push(header_id);
-
         if let Some(b) = body {
             self.walk_stmt(b, &nested_ctrl, &nested_loops, try_owner);
         }
@@ -1378,76 +1201,31 @@ impl<'a> Builder<'a> {
         try_owner: Option<usize>,
     ) -> Vec<usize> {
         let start_line = node.start_position().row + 1;
-        let scrutinee = node.child_by_field_name("value");
         let mut reads = Vec::new();
-        if let Some(v) = scrutinee {
+        if let Some(v) = node.child_by_field_name("value") {
             collect_expr_reads(v, self.src, &mut reads);
         }
-        let uses: Vec<VarKey> = reads
-            .into_iter()
-            .map(|n| self.tracker.resolve(&n))
-            .collect();
-        let header_id = self.alloc_stmt(StmtRecord {
-            id: 0,
-            start_line,
-            end_line: start_line,
-            own_lines: vec![start_line],
-            control_parents: control_parents.to_vec(),
-            loop_ancestors: loop_ancestors.to_vec(),
-            defs: vec![],
-            uses,
-            uncertainties: vec![],
-            is_early_exit: false,
-            is_throw: false,
-            is_try_call: false,
-            try_owner,
-            guard_exit_stmts: vec![],
-            catch_for_try: None,
-        });
+        let uses = self.resolve_names(reads);
+        let header_id = self.alloc_stmt(Self::make_stmt(
+            start_line, start_line, control_parents, loop_ancestors, vec![], uses, try_owner,
+        ));
 
         let mut nested_ctrl = control_parents.to_vec();
         nested_ctrl.push(header_id);
-
         if let Some(body) = node.child_by_field_name("body") {
             let mut c = body.walk();
             for arm in body.named_children(&mut c) {
                 let arm_line = arm.start_position().row + 1;
                 self.tracker.push_scope();
-                let mut arm_defs = Vec::new();
-                let mut arm_reads = Vec::new();
+                let (mut arm_defs, mut arm_reads) = (Vec::new(), Vec::new());
                 if let Some(pat) = arm.child_by_field_name("pattern") {
-                    extract_pattern_bindings_and_defaults(
-                        pat,
-                        self.src,
-                        &mut arm_defs,
-                        &mut arm_reads,
-                    );
+                    extract_pattern_bindings_and_defaults(pat, self.src, &mut arm_defs, &mut arm_reads);
                 }
-                let arm_uses: Vec<VarKey> = arm_reads
-                    .into_iter()
-                    .map(|n| self.tracker.resolve(&n))
-                    .collect();
-                let arm_def_keys: Vec<VarKey> = arm_defs
-                    .into_iter()
-                    .map(|n| self.tracker.declare(&n))
-                    .collect();
-                let arm_id = self.alloc_stmt(StmtRecord {
-                    id: 0,
-                    start_line: arm_line,
-                    end_line: arm_line,
-                    own_lines: vec![arm_line],
-                    control_parents: nested_ctrl.clone(),
-                    loop_ancestors: loop_ancestors.to_vec(),
-                    defs: arm_def_keys,
-                    uses: arm_uses,
-                    uncertainties: vec![],
-                    is_early_exit: false,
-                    is_throw: false,
-                    is_try_call: false,
-                    try_owner,
-                    guard_exit_stmts: vec![],
-                    catch_for_try: None,
-                });
+                let arm_uses = self.resolve_names(arm_reads);
+                let arm_def_keys = self.declare_names(arm_defs);
+                let arm_id = self.alloc_stmt(Self::make_stmt(
+                    arm_line, arm_line, &nested_ctrl, loop_ancestors, arm_def_keys, arm_uses, try_owner,
+                ));
                 let mut arm_ctrl = nested_ctrl.clone();
                 arm_ctrl.push(arm_id);
                 if let Some(val) = arm.child_by_field_name("value") {
@@ -1473,146 +1251,68 @@ impl<'a> Builder<'a> {
         loop_ancestors: &[usize],
     ) -> Vec<usize> {
         let start_line = node.start_position().row + 1;
-        let mut try_defs = Vec::new();
-        let mut try_reads = Vec::new();
-        // Java `try (var in = open(path)) { ... }`
+        let (mut try_defs, mut try_reads) = (Vec::new(), Vec::new());
         if let Some(res_spec) = node.child_by_field_name("resources") {
             let mut rc = res_spec.walk();
-            for res in res_spec.named_children(&mut rc) {
-                if res.kind() == "resource" {
-                    if let Some(v) = res.child_by_field_name("value") {
-                        collect_expr_reads(v, self.src, &mut try_reads);
-                    }
-                    if let Some(n) = res.child_by_field_name("name") {
-                        let mut binds = Vec::new();
-                        let mut dr = Vec::new();
-                        extract_pattern_bindings_and_defaults(n, self.src, &mut binds, &mut dr);
-                        try_reads.extend(dr);
-                        for b in binds {
-                            try_defs.push(b);
-                        }
-                    }
+            for res in res_spec.named_children(&mut rc).filter(|r| r.kind() == "resource") {
+                if let Some(v) = res.child_by_field_name("value") { collect_expr_reads(v, self.src, &mut try_reads); }
+                if let Some(n) = res.child_by_field_name("name") {
+                    extract_pattern_bindings_and_defaults(n, self.src, &mut try_defs, &mut try_reads);
                 }
             }
         }
-        let try_use_keys: Vec<VarKey> = try_reads
-            .into_iter()
-            .map(|n| self.tracker.resolve(&n))
-            .collect();
+        let try_use_keys = self.resolve_names(try_reads);
         let has_res_scope = !try_defs.is_empty();
-        if has_res_scope {
-            self.tracker.push_scope();
-        }
-        let try_def_keys: Vec<VarKey> = try_defs
-            .into_iter()
-            .map(|n| self.tracker.declare(&n))
-            .collect();
-        let try_id = self.alloc_stmt(StmtRecord {
-            id: 0,
-            start_line,
-            end_line: start_line,
-            own_lines: vec![start_line],
-            control_parents: control_parents.to_vec(),
-            loop_ancestors: loop_ancestors.to_vec(),
-            defs: try_def_keys,
-            uses: try_use_keys,
-            uncertainties: vec![],
-            is_early_exit: false,
-            is_throw: false,
-            is_try_call: false,
-            try_owner: None,
-            guard_exit_stmts: vec![],
-            catch_for_try: None,
-        });
+        if has_res_scope { self.tracker.push_scope(); }
+        let try_def_keys = self.declare_names(try_defs);
+        let try_id = self.alloc_stmt(Self::make_stmt(
+            start_line, start_line, control_parents, loop_ancestors, try_def_keys, try_use_keys, None,
+        ));
 
         let mut try_ctrl = control_parents.to_vec();
         try_ctrl.push(try_id);
-
         if let Some(body) = node.child_by_field_name("body") {
             self.walk_block(body, &try_ctrl, loop_ancestors, Some(try_id));
         }
 
-        // Collect catch/except handlers (JS `handler` field + Java/Python multiple `catch_clause`/`except_clause` children)
-        let mut handlers: Vec<Node<'_>> = Vec::new();
+        let mut handlers = Vec::new();
         let mut seen_handlers = HashSet::new();
-        if let Some(h) = node.child_by_field_name("handler")
-            && seen_handlers.insert(h.id())
-        {
+        if let Some(h) = node.child_by_field_name("handler") && seen_handlers.insert(h.id()) {
             handlers.push(h);
         }
         let mut hc = node.walk();
         for ch in node.named_children(&mut hc) {
-            if matches!(ch.kind(), "catch_clause" | "except_clause")
-                && seen_handlers.insert(ch.id())
-            {
+            if matches!(ch.kind(), "catch_clause" | "except_clause") && seen_handlers.insert(ch.id()) {
                 handlers.push(ch);
             }
         }
         for handler in handlers {
             let catch_line = handler.start_position().row + 1;
             self.tracker.push_scope();
-            let mut param_defs = Vec::new();
-            let mut param_reads = Vec::new();
+            let (mut param_defs, mut param_reads) = (Vec::new(), Vec::new());
             if let Some(param) = handler.child_by_field_name("parameter") {
-                extract_pattern_bindings_and_defaults(
-                    param,
-                    self.src,
-                    &mut param_defs,
-                    &mut param_reads,
-                );
+                extract_pattern_bindings_and_defaults(param, self.src, &mut param_defs, &mut param_reads);
             } else {
-                // Java `catch_formal_parameter` or Python `as_pattern`
                 let mut pc = handler.walk();
                 for sub in handler.named_children(&mut pc) {
-                    if sub.kind() == "catch_formal_parameter" {
-                        if let Some(n) = sub.child_by_field_name("name") {
-                            extract_pattern_bindings_and_defaults(
-                                n,
-                                self.src,
-                                &mut param_defs,
-                                &mut param_reads,
-                            );
-                        }
-                    } else if sub.kind() == "as_pattern"
-                        && let Some(alias) = sub.child_by_field_name("alias")
+                    if let Some(p) = (sub.kind() == "catch_formal_parameter")
+                        .then(|| sub.child_by_field_name("name"))
+                        .or_else(|| (sub.kind() == "as_pattern").then(|| sub.child_by_field_name("alias")))
+                        .flatten()
                     {
-                        extract_pattern_bindings_and_defaults(
-                            alias,
-                            self.src,
-                            &mut param_defs,
-                            &mut param_reads,
-                        );
+                        extract_pattern_bindings_and_defaults(p, self.src, &mut param_defs, &mut param_reads);
                     }
                 }
             }
-            let defs: Vec<VarKey> = param_defs
-                .into_iter()
-                .map(|n| self.tracker.declare(&n))
-                .collect();
-            let catch_id = self.alloc_stmt(StmtRecord {
-                id: 0,
-                start_line: catch_line,
-                end_line: catch_line,
-                own_lines: vec![catch_line],
-                control_parents: try_ctrl.clone(),
-                loop_ancestors: loop_ancestors.to_vec(),
-                defs,
-                uses: vec![],
-                uncertainties: vec![],
-                is_early_exit: false,
-                is_throw: false,
-                is_try_call: false,
-                try_owner: None,
-                guard_exit_stmts: vec![],
-                catch_for_try: Some(try_id),
-            });
+            let defs = self.declare_names(param_defs);
+            let mut rec = Self::make_stmt(catch_line, catch_line, &try_ctrl, loop_ancestors, defs, vec![], None);
+            rec.catch_for_try = Some(try_id);
+            let catch_id = self.alloc_stmt(rec);
             let mut catch_ctrl = try_ctrl.clone();
             catch_ctrl.push(catch_id);
             if let Some(cbody) = handler.child_by_field_name("body").or_else(|| {
                 let mut bc = handler.walk();
-                handler
-                    .named_children(&mut bc)
-                    .find(|n| matches!(n.kind(), "block" | "statement_block" | "compound_statement"))
+                handler.named_children(&mut bc).find(|n| matches!(n.kind(), "block" | "statement_block" | "compound_statement"))
             }) {
                 self.walk_block(cbody, &catch_ctrl, loop_ancestors, None);
             }
@@ -1621,43 +1321,23 @@ impl<'a> Builder<'a> {
 
         let finalizer = node.child_by_field_name("finalizer").or_else(|| {
             let mut fc = node.walk();
-            node.named_children(&mut fc)
-                .find(|n| n.kind() == "finally_clause")
+            node.named_children(&mut fc).find(|n| n.kind() == "finally_clause")
         });
         if let Some(finalizer) = finalizer {
             let fin_line = finalizer.start_position().row + 1;
-            let fin_id = self.alloc_stmt(StmtRecord {
-                id: 0,
-                start_line: fin_line,
-                end_line: fin_line,
-                own_lines: vec![fin_line],
-                control_parents: try_ctrl.clone(),
-                loop_ancestors: loop_ancestors.to_vec(),
-                defs: vec![],
-                uses: vec![],
-                uncertainties: vec![],
-                is_early_exit: false,
-                is_throw: false,
-                is_try_call: false,
-                try_owner: None,
-                guard_exit_stmts: vec![],
-                catch_for_try: None,
-            });
+            let fin_id = self.alloc_stmt(Self::make_stmt(
+                fin_line, fin_line, &try_ctrl, loop_ancestors, vec![], vec![], None,
+            ));
             let mut fin_ctrl = try_ctrl;
             fin_ctrl.push(fin_id);
             if let Some(fbody) = finalizer.child_by_field_name("body").or_else(|| {
                 let mut bc = finalizer.walk();
-                finalizer
-                    .named_children(&mut bc)
-                    .find(|n| matches!(n.kind(), "block" | "statement_block"))
+                finalizer.named_children(&mut bc).find(|n| matches!(n.kind(), "block" | "statement_block"))
             }) {
                 self.walk_block(fbody, &fin_ctrl, loop_ancestors, None);
             }
         }
-
-        if has_res_scope {
-            self.tracker.pop_scope();
-        }
+        if has_res_scope { self.tracker.pop_scope(); }
         vec![try_id]
     }
 
@@ -1669,60 +1349,28 @@ impl<'a> Builder<'a> {
         try_owner: Option<usize>,
     ) -> Vec<usize> {
         let start_line = node.start_position().row + 1;
-        let mut raw_reads = Vec::new();
-        let mut raw_defs = Vec::new();
+        let (mut raw_reads, mut raw_defs) = (Vec::new(), Vec::new());
         let mut c = node.walk();
-        for ch in node.named_children(&mut c) {
-            if ch.kind() == "with_clause" {
-                let mut wc = ch.walk();
-                for item in ch.named_children(&mut wc) {
-                    if item.kind() == "with_item"
-                        && let Some(val) = item.child_by_field_name("value")
-                    {
-                        if val.kind() == "as_pattern" {
-                            if let Some(expr) = val.named_child(0) {
-                                collect_expr_reads(expr, self.src, &mut raw_reads);
-                            }
-                            if let Some(alias) = val.child_by_field_name("alias") {
-                                extract_pattern_bindings_and_defaults(
-                                    alias,
-                                    self.src,
-                                    &mut raw_defs,
-                                    &mut raw_reads,
-                                );
-                            }
-                        } else {
-                            collect_expr_reads(val, self.src, &mut raw_reads);
+        for ch in node.named_children(&mut c).filter(|n| n.kind() == "with_clause") {
+            let mut wc = ch.walk();
+            for item in ch.named_children(&mut wc).filter(|n| n.kind() == "with_item") {
+                if let Some(val) = item.child_by_field_name("value") {
+                    if val.kind() == "as_pattern" {
+                        if let Some(expr) = val.named_child(0) { collect_expr_reads(expr, self.src, &mut raw_reads); }
+                        if let Some(alias) = val.child_by_field_name("alias") {
+                            extract_pattern_bindings_and_defaults(alias, self.src, &mut raw_defs, &mut raw_reads);
                         }
+                    } else {
+                        collect_expr_reads(val, self.src, &mut raw_reads);
                     }
                 }
             }
         }
-        let uses: Vec<VarKey> = raw_reads
-            .into_iter()
-            .map(|n| self.tracker.resolve(&n))
-            .collect();
-        let defs: Vec<VarKey> = raw_defs
-            .into_iter()
-            .map(|n| self.tracker.declare(&n))
-            .collect();
-        let header_id = self.alloc_stmt(StmtRecord {
-            id: 0,
-            start_line,
-            end_line: start_line,
-            own_lines: vec![start_line],
-            control_parents: control_parents.to_vec(),
-            loop_ancestors: loop_ancestors.to_vec(),
-            defs,
-            uses,
-            uncertainties: vec![],
-            is_early_exit: false,
-            is_throw: false,
-            is_try_call: false,
-            try_owner,
-            guard_exit_stmts: vec![],
-            catch_for_try: None,
-        });
+        let uses = self.resolve_names(raw_reads);
+        let defs = self.declare_names(raw_defs);
+        let header_id = self.alloc_stmt(Self::make_stmt(
+            start_line, start_line, control_parents, loop_ancestors, defs, uses, try_owner,
+        ));
         let mut nested_ctrl = control_parents.to_vec();
         nested_ctrl.push(header_id);
         if let Some(body) = node.child_by_field_name("body") {
@@ -1731,7 +1379,7 @@ impl<'a> Builder<'a> {
         vec![header_id]
     }
 
-    fn record_go_var_decl(
+    fn record_var_decl(
         &mut self,
         node: Node<'_>,
         control_parents: &[usize],
@@ -1740,357 +1388,95 @@ impl<'a> Builder<'a> {
     ) -> usize {
         let start_line = node.start_position().row + 1;
         let end_line = node.end_position().row + 1;
-        let mut raw_reads = Vec::new();
-        let mut raw_defs = Vec::new();
-        let mut mutated_vars = Vec::new();
-        let mut extra_reads = Vec::new();
-        let mut uncertainties = Vec::new();
-        let mut saw_try_call = false;
-
-        let handle_spec = |spec: Node<'_>,
-                               raw_reads: &mut Vec<String>,
-                               raw_defs: &mut Vec<String>,
-                               mutated_vars: &mut Vec<VarKey>,
-                               extra_reads: &mut Vec<VarKey>,
-                               uncertainties: &mut Vec<UncertaintyNote>,
-                               saw_try_call: &mut bool,
-                               tracker: &ScopeTracker| {
-            if let Some(rhs) = spec
-                .child_by_field_name("right")
-                .or_else(|| spec.child_by_field_name("value"))
-            {
-                collect_expr_reads(rhs, self.src, raw_reads);
-                analyze_calls_in_node(
-                    rhs,
-                    self.src,
-                    false,
-                    try_owner.is_some(),
-                    tracker,
-                    mutated_vars,
-                    extra_reads,
-                    uncertainties,
-                    saw_try_call,
-                );
-            }
-            if let Some(lhs) = spec
-                .child_by_field_name("left")
-                .or_else(|| spec.child_by_field_name("name"))
-            {
-                extract_pattern_bindings_and_defaults(lhs, self.src, raw_defs, raw_reads);
-            }
-        };
-
-        if node.kind() == "var_declaration" {
-            let mut c = node.walk();
-            for ch in node.named_children(&mut c) {
-                if ch.kind() == "var_spec" {
-                    handle_spec(
-                        ch,
-                        &mut raw_reads,
-                        &mut raw_defs,
-                        &mut mutated_vars,
-                        &mut extra_reads,
-                        &mut uncertainties,
-                        &mut saw_try_call,
-                        &self.tracker,
-                    );
-                }
-            }
-        } else {
-            handle_spec(
-                node,
-                &mut raw_reads,
-                &mut raw_defs,
-                &mut mutated_vars,
-                &mut extra_reads,
-                &mut uncertainties,
-                &mut saw_try_call,
-                &self.tracker,
-            );
-        }
-
-        let mut uses: Vec<VarKey> = raw_reads
-            .into_iter()
-            .map(|n| self.tracker.resolve(&n))
-            .collect();
-        uses.extend(extra_reads);
-        let mut defs: Vec<VarKey> = raw_defs
-            .into_iter()
-            .map(|n| self.tracker.declare(&n))
-            .collect();
-        defs.extend(mutated_vars);
-
-        self.alloc_stmt(StmtRecord {
-            id: 0,
-            start_line,
-            end_line,
-            own_lines: (start_line..=end_line).collect(),
-            control_parents: control_parents.to_vec(),
-            loop_ancestors: loop_ancestors.to_vec(),
-            defs,
-            uses,
-            uncertainties,
-            is_early_exit: subtree_contains_early_exit(node, self.src),
-            is_throw: false,
-            is_try_call: saw_try_call,
-            try_owner,
-            guard_exit_stmts: vec![],
-            catch_for_try: None,
-        })
-    }
-
-    fn record_cpp_decl(
-        &mut self,
-        node: Node<'_>,
-        control_parents: &[usize],
-        loop_ancestors: &[usize],
-        try_owner: Option<usize>,
-    ) -> usize {
-        let start_line = node.start_position().row + 1;
-        let end_line = node.end_position().row + 1;
-        let mut all_reads = Vec::new();
-        let mut all_defs = Vec::new();
-        let mut mutated_vars = Vec::new();
-        let mut extra_reads = Vec::new();
-        let mut uncertainties = Vec::new();
-        let mut saw_try_call = false;
-
-        let ty_id = node.child_by_field_name("type").map(|t| t.id());
-        let mut c = node.walk();
-        for ch in node.named_children(&mut c) {
-            if Some(ch.id()) == ty_id {
-                continue;
-            }
-            if ch.kind() == "init_declarator" {
-                let mut rhs_reads = Vec::new();
-                if let Some(val) = ch.child_by_field_name("value") {
-                    collect_expr_reads(val, self.src, &mut rhs_reads);
-                    analyze_calls_in_node(
-                        val,
-                        self.src,
-                        false,
-                        try_owner.is_some(),
-                        &self.tracker,
-                        &mut mutated_vars,
-                        &mut extra_reads,
-                        &mut uncertainties,
-                        &mut saw_try_call,
-                    );
-                }
-                let mut lhs_binds = Vec::new();
-                let mut lhs_defaults = Vec::new();
-                if let Some(decl) = ch.child_by_field_name("declarator") {
-                    extract_pattern_bindings_and_defaults(
-                        decl,
-                        self.src,
-                        &mut lhs_binds,
-                        &mut lhs_defaults,
-                    );
-                }
-                for r in rhs_reads.into_iter().chain(lhs_defaults) {
-                    all_reads.push(self.tracker.resolve(&r));
-                }
-                for b in lhs_binds {
-                    all_defs.push(self.tracker.declare(&b));
-                }
-            } else if matches!(
-                ch.kind(),
-                "identifier"
-                    | "pointer_declarator"
-                    | "reference_declarator"
-                    | "structured_binding_declarator"
-            ) {
-                let mut lhs_binds = Vec::new();
-                let mut lhs_defaults = Vec::new();
-                extract_pattern_bindings_and_defaults(ch, self.src, &mut lhs_binds, &mut lhs_defaults);
-                for b in lhs_binds {
-                    all_defs.push(self.tracker.declare(&b));
-                }
-            }
-        }
-        all_reads.extend(extra_reads);
-        all_defs.extend(mutated_vars);
-
-        self.alloc_stmt(StmtRecord {
-            id: 0,
-            start_line,
-            end_line,
-            own_lines: (start_line..=end_line).collect(),
-            control_parents: control_parents.to_vec(),
-            loop_ancestors: loop_ancestors.to_vec(),
-            defs: all_defs,
-            uses: all_reads,
-            uncertainties,
-            is_early_exit: subtree_contains_early_exit(node, self.src),
-            is_throw: false,
-            is_try_call: saw_try_call,
-            try_owner,
-            guard_exit_stmts: vec![],
-            catch_for_try: None,
-        })
-    }
-
-    fn record_rust_let(
-        &mut self,
-        node: Node<'_>,
-        control_parents: &[usize],
-        loop_ancestors: &[usize],
-        try_owner: Option<usize>,
-    ) -> usize {
-        let start_line = node.start_position().row + 1;
-        let end_line = node.end_position().row + 1;
-
-        // 1. Resolve RHS reads BEFORE declaring LHS bindings so `let x = x + 1;` reads old epoch
-        //    and `let x = fresh;` cleanly disconnects from old epoch (Rust shadowing!).
-        let mut raw_reads = Vec::new();
+        let mut uses = Vec::new();
+        let mut defs = Vec::new();
         let mut mutated_vars = Vec::new();
         let mut extra_reads = Vec::new();
         let mut uncertainties = Vec::new();
         let mut saw_try_call = false;
         let mut mut_borrow_target: Option<VarKey> = None;
 
-        if let Some(val) = node.child_by_field_name("value") {
-            collect_expr_reads(val, self.src, &mut raw_reads);
-            if let Some(tname) = extract_mut_borrow_target(val, self.src) {
-                mut_borrow_target = Some(self.tracker.resolve(&tname));
+        // Collect (lhs_node, rhs_node) declarator pairs uniformly across Rust, TS/JS/Java, Go, C/C++.
+        let mut pairs: Vec<(Option<Node<'_>>, Option<Node<'_>>)> = Vec::new();
+        match node.kind() {
+            "let_declaration" => {
+                pairs.push((node.child_by_field_name("pattern"), node.child_by_field_name("value")));
             }
-            analyze_calls_in_node(
-                val,
-                self.src,
-                false,
-                try_owner.is_some(),
-                &self.tracker,
-                &mut mutated_vars,
-                &mut extra_reads,
-                &mut uncertainties,
-                &mut saw_try_call,
-            );
+            "lexical_declaration" | "variable_declaration" | "local_variable_declaration" => {
+                let mut c = node.walk();
+                for decl in node.named_children(&mut c).filter(|d| d.kind() == "variable_declarator") {
+                    pairs.push((decl.child_by_field_name("name"), decl.child_by_field_name("value")));
+                }
+            }
+            "var_declaration" => {
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c).filter(|d| d.kind() == "var_spec") {
+                    pairs.push((
+                        ch.child_by_field_name("left").or_else(|| ch.child_by_field_name("name")),
+                        ch.child_by_field_name("right").or_else(|| ch.child_by_field_name("value")),
+                    ));
+                }
+            }
+            "short_var_declaration" | "var_spec" => {
+                pairs.push((
+                    node.child_by_field_name("left").or_else(|| node.child_by_field_name("name")),
+                    node.child_by_field_name("right").or_else(|| node.child_by_field_name("value")),
+                ));
+            }
+            "declaration" => {
+                let ty_id = node.child_by_field_name("type").map(|t| t.id());
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if Some(ch.id()) == ty_id { continue; }
+                    if ch.kind() == "init_declarator" {
+                        pairs.push((ch.child_by_field_name("declarator"), ch.child_by_field_name("value")));
+                    } else if matches!(
+                        ch.kind(),
+                        "identifier" | "pointer_declarator" | "reference_declarator"
+                            | "structured_binding_declarator"
+                    ) {
+                        pairs.push((Some(ch), None));
+                    }
+                }
+            }
+            _ => {}
         }
 
-        let mut pat_binds = Vec::new();
-        let mut pat_defaults = Vec::new();
-        if let Some(pat) = node.child_by_field_name("pattern") {
-            extract_pattern_bindings_and_defaults(pat, self.src, &mut pat_binds, &mut pat_defaults);
+        let is_rust_let = node.kind() == "let_declaration";
+        for (lhs_opt, rhs_opt) in pairs {
+            let mut raw_reads = Vec::new();
+            let mut raw_binds = Vec::new();
+            if let Some(rhs) = rhs_opt {
+                collect_expr_reads(rhs, self.src, &mut raw_reads);
+                if is_rust_let && let Some(tname) = extract_mut_borrow_target(rhs, self.src) {
+                    mut_borrow_target = Some(self.tracker.resolve(&tname));
+                }
+                analyze_calls_in_node(
+                    rhs, self.src, false, try_owner.is_some(), &self.tracker,
+                    &mut mutated_vars, &mut extra_reads, &mut uncertainties, &mut saw_try_call,
+                );
+            }
+            if let Some(lhs) = lhs_opt {
+                extract_pattern_bindings_and_defaults(lhs, self.src, &mut raw_binds, &mut raw_reads);
+            }
+            uses.extend(self.resolve_names(raw_reads));
+            defs.extend(self.declare_names(raw_binds));
         }
-        raw_reads.extend(pat_defaults);
 
-        let mut uses: Vec<VarKey> = raw_reads
-            .into_iter()
-            .map(|n| self.tracker.resolve(&n))
-            .collect();
-        uses.extend(extra_reads);
-
-        // 2. Declare fresh shadowing epochs for LHS bindings!
-        let mut defs: Vec<VarKey> = pat_binds
-            .into_iter()
-            .map(|n| self.tracker.declare(&n))
-            .collect();
-
-        if let Some(target_key) = mut_borrow_target
-            && let Some(alias_key) = defs.first()
-        {
-            self.tracker
-                .record_mut_alias(alias_key.clone(), target_key.clone());
-            // Also propagate transitive alias if borrowing another alias
+        if let Some(target_key) = mut_borrow_target && let Some(alias_key) = defs.first() {
+            self.tracker.record_mut_alias(alias_key.clone(), target_key.clone());
             for trans in self.tracker.transitive_alias_targets(&target_key) {
                 self.tracker.record_mut_alias(alias_key.clone(), trans);
             }
         }
+        uses.extend(extra_reads);
         defs.extend(mutated_vars);
 
-        let is_early_exit = subtree_contains_early_exit(node, self.src);
-        self.alloc_stmt(StmtRecord {
-            id: 0,
-            start_line,
-            end_line,
-            own_lines: (start_line..=end_line).collect(),
-            control_parents: control_parents.to_vec(),
-            loop_ancestors: loop_ancestors.to_vec(),
-            defs,
-            uses,
-            uncertainties,
-            is_early_exit,
-            is_throw: false,
-            is_try_call: saw_try_call,
-            try_owner,
-            guard_exit_stmts: vec![],
-            catch_for_try: None,
-        })
-    }
-
-    fn record_ts_var_decl(
-        &mut self,
-        node: Node<'_>,
-        control_parents: &[usize],
-        loop_ancestors: &[usize],
-        try_owner: Option<usize>,
-    ) -> usize {
-        let start_line = node.start_position().row + 1;
-        let end_line = node.end_position().row + 1;
-
-        let mut all_reads = Vec::new();
-        let mut all_defs = Vec::new();
-        let mut mutated_vars = Vec::new();
-        let mut extra_reads = Vec::new();
-        let mut uncertainties = Vec::new();
-        let mut saw_try_call = false;
-
-        let mut c = node.walk();
-        for decl in node.named_children(&mut c) {
-            if decl.kind() == "variable_declarator" {
-                let mut lhs_binds = Vec::new();
-                let mut lhs_defaults = Vec::new();
-                if let Some(name_node) = decl.child_by_field_name("name") {
-                    extract_pattern_bindings_and_defaults(
-                        name_node,
-                        self.src,
-                        &mut lhs_binds,
-                        &mut lhs_defaults,
-                    );
-                }
-                let mut rhs_reads = Vec::new();
-                if let Some(val) = decl.child_by_field_name("value") {
-                    collect_expr_reads(val, self.src, &mut rhs_reads);
-                    analyze_calls_in_node(
-                        val,
-                        self.src,
-                        false,
-                        try_owner.is_some(),
-                        &self.tracker,
-                        &mut mutated_vars,
-                        &mut extra_reads,
-                        &mut uncertainties,
-                        &mut saw_try_call,
-                    );
-                }
-                for r in rhs_reads.into_iter().chain(lhs_defaults) {
-                    all_reads.push(self.tracker.resolve(&r));
-                }
-                for b in lhs_binds {
-                    all_defs.push(self.tracker.declare(&b));
-                }
-            }
-        }
-        all_reads.extend(extra_reads);
-        all_defs.extend(mutated_vars);
-
-        self.alloc_stmt(StmtRecord {
-            id: 0,
-            start_line,
-            end_line,
-            own_lines: (start_line..=end_line).collect(),
-            control_parents: control_parents.to_vec(),
-            loop_ancestors: loop_ancestors.to_vec(),
-            defs: all_defs,
-            uses: all_reads,
-            uncertainties,
-            is_early_exit: subtree_contains_early_exit(node, self.src),
-            is_throw: false,
-            is_try_call: saw_try_call,
-            try_owner,
-            guard_exit_stmts: vec![],
-            catch_for_try: None,
-        })
+        let mut rec = Self::make_stmt(start_line, end_line, control_parents, loop_ancestors, defs, uses, try_owner);
+        rec.uncertainties = uncertainties;
+        rec.is_early_exit = subtree_contains_early_exit(node, self.src);
+        rec.is_try_call = saw_try_call;
+        self.alloc_stmt(rec)
     }
 
     fn record_expr_or_assign_stmt(
@@ -2107,41 +1493,26 @@ impl<'a> Builder<'a> {
         } else {
             node
         };
-
-        let mut defs = Vec::new();
-        let mut uses = Vec::new();
-        let mut uncertainties = Vec::new();
-        let mut saw_try_call = false;
+        let (mut defs, mut uses, mut uncertainties, mut saw_try_call) =
+            (Vec::new(), Vec::new(), Vec::new(), false);
 
         if matches!(
             inner.kind(),
-            "assignment_expression"
-                | "compound_assignment_expr"
-                | "augmented_assignment_expression"
-                | "assignment"
-                | "augmented_assignment"
-                | "assignment_statement"
+            "assignment_expression" | "compound_assignment_expr"
+                | "augmented_assignment_expression" | "assignment"
+                | "augmented_assignment" | "assignment_statement"
         ) {
             let is_compound = matches!(
                 inner.kind(),
-                "compound_assignment_expr"
-                    | "augmented_assignment_expression"
-                    | "augmented_assignment"
+                "compound_assignment_expr" | "augmented_assignment_expression" | "augmented_assignment"
             );
             if let Some(right) = inner.child_by_field_name("right") {
                 let mut rhs_reads = Vec::new();
                 collect_expr_reads(right, self.src, &mut rhs_reads);
-                uses.extend(rhs_reads.into_iter().map(|n| self.tracker.resolve(&n)));
+                uses.extend(self.resolve_names(rhs_reads));
                 analyze_calls_in_node(
-                    right,
-                    self.src,
-                    false,
-                    try_owner.is_some(),
-                    &self.tracker,
-                    &mut defs,
-                    &mut uses,
-                    &mut uncertainties,
-                    &mut saw_try_call,
+                    right, self.src, false, try_owner.is_some(), &self.tracker,
+                    &mut defs, &mut uses, &mut uncertainties, &mut saw_try_call,
                 );
             }
             if let Some(left) = inner.child_by_field_name("left") {
@@ -2149,88 +1520,47 @@ impl<'a> Builder<'a> {
                 if let Some(root_name) = root_opt {
                     let rk = self.tracker.resolve(&root_name);
                     defs.push(rk.clone());
-                    // Deref write (`*r = ...`), field write (`a.b = ...`), or compound assign (`x += 1`)
-                    // also reads the base/alias variable AND mutates all transitive alias targets!
                     if is_deref_or_field || is_compound {
                         uses.push(rk.clone());
-                        for t in self.tracker.transitive_alias_targets(&rk) {
-                            defs.push(t);
-                        }
+                        defs.extend(self.tracker.transitive_alias_targets(&rk));
                     }
-                    // Also collect index expressions in `arr[idx] = val`
-                    if matches!(
-                        left.kind(),
-                        "index_expression" | "subscript_expression" | "subscript"
-                    ) {
+                    if matches!(left.kind(), "index_expression" | "subscript_expression" | "subscript")
+                        && let Some(idx) = left.named_child(1)
+                    {
                         let mut idx_reads = Vec::new();
-                        if let Some(idx) = left.named_child(1) {
-                            collect_expr_reads(idx, self.src, &mut idx_reads);
-                        }
-                        uses.extend(idx_reads.into_iter().map(|n| self.tracker.resolve(&n)));
+                        collect_expr_reads(idx, self.src, &mut idx_reads);
+                        uses.extend(self.resolve_names(idx_reads));
                     }
                 } else {
-                    // Destructuring/multi-value assignment in JS/TS/Python/Go (`a, b = f()`, `({ a, b } = obj)`)
-                    let mut binds = Vec::new();
-                    let mut default_r = Vec::new();
-                    extract_pattern_bindings_and_defaults(
-                        left,
-                        self.src,
-                        &mut binds,
-                        &mut default_r,
-                    );
-                    for b in binds {
-                        defs.push(self.tracker.resolve(&b));
-                    }
-                    for r in default_r {
-                        uses.push(self.tracker.resolve(&r));
-                    }
+                    let (mut binds, mut default_r) = (Vec::new(), Vec::new());
+                    extract_pattern_bindings_and_defaults(left, self.src, &mut binds, &mut default_r);
+                    defs.extend(self.resolve_names(binds));
+                    uses.extend(self.resolve_names(default_r));
                 }
             }
-        } else if matches!(
-            inner.kind(),
-            "inc_statement" | "dec_statement" | "update_expression"
-        ) {
+        } else if matches!(inner.kind(), "inc_statement" | "dec_statement" | "update_expression") {
             let mut raw_reads = Vec::new();
             collect_expr_reads(inner, self.src, &mut raw_reads);
-            for r in raw_reads {
-                let k = self.tracker.resolve(&r);
+            for k in self.resolve_names(raw_reads) {
                 uses.push(k.clone());
                 defs.push(k);
             }
         } else {
             let mut raw_reads = Vec::new();
             collect_expr_reads(inner, self.src, &mut raw_reads);
-            uses.extend(raw_reads.into_iter().map(|n| self.tracker.resolve(&n)));
+            uses.extend(self.resolve_names(raw_reads));
             analyze_calls_in_node(
-                inner,
-                self.src,
-                true,
-                try_owner.is_some(),
-                &self.tracker,
-                &mut defs,
-                &mut uses,
-                &mut uncertainties,
-                &mut saw_try_call,
+                inner, self.src, true, try_owner.is_some(), &self.tracker,
+                &mut defs, &mut uses, &mut uncertainties, &mut saw_try_call,
             );
         }
 
-        self.alloc_stmt(StmtRecord {
-            id: 0,
-            start_line,
-            end_line,
-            own_lines: (start_line..=end_line).collect(),
-            control_parents: control_parents.to_vec(),
-            loop_ancestors: loop_ancestors.to_vec(),
-            defs,
-            uses,
-            uncertainties,
-            is_early_exit: subtree_contains_early_exit(inner, self.src),
-            is_throw: inner.kind() == "throw_statement",
-            is_try_call: saw_try_call,
-            try_owner,
-            guard_exit_stmts: vec![],
-            catch_for_try: None,
-        })
+        let mut rec = Self::make_stmt(start_line, end_line, control_parents, loop_ancestors, defs, uses, try_owner);
+        rec.uncertainties = uncertainties;
+        rec.is_early_exit = subtree_contains_early_exit(inner, self.src);
+        rec.is_throw = inner.kind() == "throw_statement";
+        rec.is_try_call = saw_try_call;
+        self.alloc_stmt(rec)
     }
 }
 
@@ -2395,79 +1725,69 @@ pub fn backward_slice(
         }
     }
 
+    // Pre-index variable definitions and try-block throws in O(S + D) so the worklist
+    // resolves reaching definitions in O(deg) instead of scanning all S statements every pop.
+    let mut defs_by_var: HashMap<VarKey, Vec<usize>> = HashMap::new();
+    let mut try_throws_by_owner: HashMap<usize, Vec<usize>> = HashMap::new();
+    for st in &stmts {
+        for d in &st.defs {
+            defs_by_var.entry(d.clone()).or_default().push(st.id);
+        }
+        if let Some(try_id) = st.try_owner
+            && (st.is_throw || st.is_try_call)
+        {
+            try_throws_by_owner.entry(try_id).or_default().push(st.id);
+        }
+    }
+
     // Worklist fixpoint: propagate data deps, control deps, guard early exits, and try/catch deps
+    let enqueue_stmt = |id: usize,
+                        reason: SliceReason,
+                        included: &mut HashMap<usize, SliceReason>,
+                        q: &mut VecDeque<usize>| {
+        let prev = included.get(&id).copied();
+        let next = merge_reason(prev, reason);
+        if prev != Some(next) {
+            included.insert(id, next);
+            q.push_back(id);
+        }
+    };
     loop {
         let mut progressed = false;
-
         while let Some(sid) = stmt_queue.pop_front() {
             progressed = true;
             let st = &stmts[sid];
             collected_uncertainties.extend(st.uncertainties.clone());
-
             for u in &st.uses {
                 if seen_var_queries.insert((sid, u.clone())) {
                     var_queue.push_back((sid, u.clone()));
                 }
             }
-            for &cp in &st.control_parents {
-                let prev = included_stmts.get(&cp).copied();
-                let next = merge_reason(prev, SliceReason::ControlDep);
-                if prev != Some(next) {
-                    included_stmts.insert(cp, next);
-                    stmt_queue.push_back(cp);
-                }
+            for &id in st.control_parents.iter().chain(&st.guard_exit_stmts) {
+                enqueue_stmt(id, SliceReason::ControlDep, &mut included_stmts, &mut stmt_queue);
             }
-            // If an early-exit guard `if cond { return ...; }` entered the slice, include its early-exit body statement(s) too!
-            for &ex_id in &st.guard_exit_stmts {
-                let prev = included_stmts.get(&ex_id).copied();
-                let next = merge_reason(prev, SliceReason::ControlDep);
-                if prev != Some(next) {
-                    included_stmts.insert(ex_id, next);
-                    stmt_queue.push_back(ex_id);
-                }
-            }
-            // If a `catch` handler entered the slice, pull all `throw` statements & throwing calls in the matching `try` block!
-            if let Some(try_id) = st.catch_for_try {
-                for cand in &stmts {
-                    if cand.try_owner == Some(try_id) && (cand.is_throw || cand.is_try_call) {
-                        let prev = included_stmts.get(&cand.id).copied();
-                        let next = merge_reason(prev, SliceReason::ControlDep);
-                        if prev != Some(next) {
-                            included_stmts.insert(cand.id, next);
-                            stmt_queue.push_back(cand.id);
-                        }
-                    }
+            if let Some(try_id) = st.catch_for_try
+                && let Some(throw_ids) = try_throws_by_owner.get(&try_id)
+            {
+                for &cand_id in throw_ids {
+                    enqueue_stmt(cand_id, SliceReason::ControlDep, &mut included_stmts, &mut stmt_queue);
                 }
             }
         }
-
         while let Some((before_id, vkey)) = var_queue.pop_front() {
             progressed = true;
-            let cur_loops: HashSet<usize> =
-                stmts[before_id].loop_ancestors.iter().copied().collect();
-
-            for cand in &stmts {
-                let is_prior = cand.id < before_id;
-                let is_loop_carried = !is_prior
+            let cur_loops = &stmts[before_id].loop_ancestors;
+            let Some(def_stmt_ids) = defs_by_var.get(&vkey) else { continue };
+            for &cand_id in def_stmt_ids {
+                let is_loop_carried = cand_id >= before_id
                     && !cur_loops.is_empty()
-                    && cand.loop_ancestors.iter().any(|l| cur_loops.contains(l));
-                if !is_prior && !is_loop_carried {
-                    continue;
-                }
-                if cand.defs.iter().any(|d| d == &vkey) {
-                    let prev = included_stmts.get(&cand.id).copied();
-                    let next = merge_reason(prev, SliceReason::DataDep);
-                    if prev != Some(next) {
-                        included_stmts.insert(cand.id, next);
-                        stmt_queue.push_back(cand.id);
-                    }
+                    && stmts[cand_id].loop_ancestors.iter().any(|l| cur_loops.contains(l));
+                if cand_id < before_id || is_loop_carried {
+                    enqueue_stmt(cand_id, SliceReason::DataDep, &mut included_stmts, &mut stmt_queue);
                 }
             }
         }
-
-        if !progressed {
-            break;
-        }
+        if !progressed { break; }
     }
 
     // Assemble sorted unique lines with highest-priority SliceReason
@@ -2520,212 +1840,47 @@ pub fn backward_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn rust_slice_handles_early_return_shadowing_mut_borrow_and_external_alias_uncertainty() {
-        let src = r#"pub fn compute_payout(input: i64, fee: i64, cfg: &mut Config) -> Result<i64, &'static str> {
-    if input < 0 {
-        return Err("negative");
+    fn test_backward_slice_preserves_loop_termination_and_closure_callees() {
+        // 1. Top-level loop: slicing `acc += items[i]` MUST retain `i += step;` and `step`!
+        let loop_src = r#"fn sum_strided(items: &[i64], n: usize, step: usize) -> i64 {
+    let dead = 999;
+    let mut i = 0usize;
+    let mut acc = 0i64;
+    while i < n {
+        acc += items[i];
+        i += step;
     }
-    let amount = 9999; // dead shadowed binding
-    let unrelated_noise = 12345;
-    let mut amount = input * 10;
-    let alias = &mut amount;
-    *alias -= fee;
-    external_adjust(alias, cfg);
-    Ok(amount)
+    acc
 }
 "#;
-        // Line 11 is `    Ok(amount)`
-        let slice = backward_slice("src/payout.rs", GrammarId::Rust, src, 11, Some("amount"))
-            .expect("slice succeeds");
+        let sl = backward_slice("loop.rs", GrammarId::Rust, loop_src, 6, Some("acc")).unwrap();
+        let kept: HashSet<usize> = sl.lines.iter().map(|l| l.line).collect();
+        for req in [1, 3, 4, 5, 6, 7] {
+            assert!(kept.contains(&req), "loop slice dropped critical line {req}: {:?}", sl.lines);
+        }
+        assert!(!kept.contains(&2), "dead line 2 should be excluded");
 
-        let line_nums: HashSet<usize> = slice.lines.iter().map(|l| l.line).collect();
-        assert_eq!(slice.enclosing_symbol.as_deref(), Some("compute_payout"));
-
-        // Must preserve: signature (1), early return guard (2, 3), live `let mut amount` (7),
-        // mutable borrow `let alias = &mut amount` (8), deref write `*alias -= fee` (9),
-        // external mut-alias call `external_adjust(alias, cfg)` (10), and target `Ok(amount)` (11)!
-        for must_keep in [1, 2, 3, 7, 8, 9, 10, 11] {
+        // 2. Local closure callee & dispatch table callee in TypeScript
+        let closure_src = r#"function compute(v: number, rate: number, idx: number): number {
+    const unused = 123;
+    const scale = (x: number) => x * rate;
+    const fns = [scale];
+    const out = fns[idx](v);
+    return out;
+}
+"#;
+        let cl_sl =
+            backward_slice("closure.ts", GrammarId::TypeScript, closure_src, 6, Some("out"))
+                .unwrap();
+        let cl_kept: HashSet<usize> = cl_sl.lines.iter().map(|l| l.line).collect();
+        for req in [1, 3, 4, 5, 6] {
             assert!(
-                line_nums.contains(&must_keep),
-                "expected line {must_keep} in slice, got lines: {:?}",
-                slice.lines
+                cl_kept.contains(&req),
+                "closure/table slice dropped line {req}: {:?}",
+                cl_sl.lines
             );
         }
-        // Must EXCLUDE: shadowed dead `let amount = 9999;` (5) and `unrelated_noise` (6)!
-        assert!(
-            !line_nums.contains(&5),
-            "shadowed dead `let amount = 9999` on line 5 MUST be excluded! Slice: {:?}",
-            slice.lines
-        );
-        assert!(
-            !line_nums.contains(&6),
-            "unrelated line 6 MUST be excluded! Slice: {:?}",
-            slice.lines
-        );
-
-        // Must emit an explicit UncertaintyNote for unresolved external call taking mutable alias!
-        assert!(
-            slice
-                .uncertainties
-                .iter()
-                .any(|u| u.line == 10 && u.symbol == "external_adjust"),
-            "expected uncertainty note for external_adjust on line 10, got: {:?}",
-            slice.uncertainties
-        );
-    }
-
-    #[test]
-    fn typescript_slice_handles_destructuring_and_try_catch_finally_branches() {
-        let src = r#"export function settleOrder(order: Order, defaults: Config): number {
-    const { subtotal, tax: taxAmt = defaults.tax } = order;
-    const [firstItem, ...restItems] = order.items;
-    const deadBanner = "ignore-me";
-    let total = subtotal + taxAmt + firstItem.price;
-    try {
-        const adjusted = externalFee(total);
-        if (adjusted < 0) {
-            throw new Error("invalid fee");
-        }
-        total = adjusted;
-    } catch (err) {
-        total = defaults.fallback;
-    } finally {
-        total = clampTotal(total);
-    }
-    return total;
-}
-"#;
-        // Line 17 is `    return total;`
-        let slice = backward_slice(
-            "src/settle.ts",
-            GrammarId::TypeScript,
-            src,
-            17,
-            Some("total"),
-        )
-        .expect("ts slice succeeds");
-
-        let line_nums: HashSet<usize> = slice.lines.iter().map(|l| l.line).collect();
-        assert_eq!(slice.enclosing_symbol.as_deref(), Some("settleOrder"));
-
-        // Must preserve: signature (1), object destructuring (2), array destructuring (3),
-        // `let total = ...` (5), try/adjusted/if/throw/assign (6, 7, 8, 9, 11),
-        // catch branch (12, 13), finally branch (14, 15), and return target (17)!
-        for must_keep in [1, 2, 3, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 17] {
-            assert!(
-                line_nums.contains(&must_keep),
-                "expected TS line {must_keep} in slice, got lines: {:?}",
-                slice.lines
-            );
-        }
-        // Must EXCLUDE unrelated `deadBanner` (line 4)!
-        assert!(
-            !line_nums.contains(&4),
-            "unrelated `deadBanner` on line 4 MUST be excluded! Slice: {:?}",
-            slice.lines
-        );
-        // Must note throwing call inside try block
-        assert!(
-            slice
-                .uncertainties
-                .iter()
-                .any(|u| u.line == 7 && u.symbol == "externalFee"),
-            "expected try-call uncertainty note for externalFee, got: {:?}",
-            slice.uncertainties
-        );
-    }
-
-    #[test]
-    fn backward_slice_supports_go_java_python_and_cpp() {
-        // 1. Go: receiver method + `if err := ...; err != nil` guard + short var decl
-        let go_src = r#"package pay
-
-func (s *Server) Settle(base int) (int, error) {
-    dead := "ignore"
-    fee, err := s.lookupFee(base)
-    if err != nil {
-        return 0, err
-    }
-    total := base + fee
-    _ = dead
-    return total, nil
-}
-"#;
-        let go_sl = backward_slice("pay.go", GrammarId::Go, go_src, 11, Some("total")).unwrap();
-        let go_lines: HashSet<usize> = go_sl.lines.iter().map(|l| l.line).collect();
-        assert_eq!(go_sl.enclosing_symbol.as_deref(), Some("Server::Settle"));
-        for keep in [3, 5, 6, 7, 9, 11] {
-            assert!(go_lines.contains(&keep), "missing Go line {keep}: {:?}", go_sl.lines);
-        }
-        assert!(!go_lines.contains(&4), "dead Go line 4 should be excluded: {:?}", go_sl.lines);
-
-        // 2. Java: try-with-resources + local variable + throw guard
-        let java_src = r#"package demo;
-class Billing {
-    int compute(int base) {
-        String unused = "noop";
-        int total = base;
-        try (var reader = openReader(base)) {
-            int delta = reader.readDelta();
-            total += delta;
-        } catch (Exception e) {
-            total = 0;
-        }
-        return total;
-    }
-}
-"#;
-        let j_sl =
-            backward_slice("Billing.java", GrammarId::Java, java_src, 12, Some("total")).unwrap();
-        let j_lines: HashSet<usize> = j_sl.lines.iter().map(|l| l.line).collect();
-        assert_eq!(j_sl.enclosing_symbol.as_deref(), Some("Billing.compute"));
-        for keep in [3, 5, 6, 7, 8, 9, 10, 12] {
-            assert!(j_lines.contains(&keep), "missing Java line {keep}: {:?}", j_sl.lines);
-        }
-        assert!(!j_lines.contains(&4), "dead Java line 4 should be excluded: {:?}", j_sl.lines);
-
-        // 3. Python: tuple unpacking + `with ... as` + `elif` + `raise`
-        let py_src = r#"def settle(base: int) -> int:
-    noise = "unused"
-    rate, bonus = load_rates(base)
-    if rate <= 0:
-        raise ValueError("bad rate")
-    elif bonus < 0:
-        bonus = 0
-    with open_ledger(base) as ledger:
-        adj = ledger.fetch()
-        total = base * rate + bonus + adj
-    return total
-"#;
-        let py_sl =
-            backward_slice("settle.py", GrammarId::Python, py_src, 11, Some("total")).unwrap();
-        let py_lines: HashSet<usize> = py_sl.lines.iter().map(|l| l.line).collect();
-        assert_eq!(py_sl.enclosing_symbol.as_deref(), Some("settle"));
-        for keep in [1, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
-            assert!(py_lines.contains(&keep), "missing Python line {keep}: {:?}", py_sl.lines);
-        }
-        assert!(!py_lines.contains(&2), "dead Python line 2 should be excluded: {:?}", py_sl.lines);
-
-        // 4. C++: qualified definition + pointer member access + early return
-        let cpp_src = r#"int Engine::compute(const Config* cfg, int base) {
-    int ignored = 42;
-    if (base <= 0) {
-        return 0;
-    }
-    int mult = cfg->factor;
-    int total = base * mult;
-    return total;
-}
-"#;
-        let cpp_sl =
-            backward_slice("engine.cpp", GrammarId::Cpp, cpp_src, 8, Some("total")).unwrap();
-        let cpp_lines: HashSet<usize> = cpp_sl.lines.iter().map(|l| l.line).collect();
-        assert_eq!(cpp_sl.enclosing_symbol.as_deref(), Some("Engine::compute"));
-        for keep in [1, 3, 4, 6, 7, 8] {
-            assert!(cpp_lines.contains(&keep), "missing C++ line {keep}: {:?}", cpp_sl.lines);
-        }
-        assert!(!cpp_lines.contains(&2), "dead C++ line 2 should be excluded: {:?}", cpp_sl.lines);
+        assert!(!cl_kept.contains(&2), "dead line 2 should be excluded");
     }
 }

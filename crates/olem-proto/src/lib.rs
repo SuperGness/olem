@@ -1,5 +1,7 @@
+pub mod arena_csr;
 pub mod budget;
 pub mod encoding;
+pub mod flight_log;
 pub mod git;
 pub mod grammar;
 pub mod ipc;
@@ -7,18 +9,26 @@ pub mod license;
 pub mod proc_exec;
 pub mod protocol;
 pub mod sensitive;
+pub mod sync_id;
 
+pub use arena_csr::{CompactEdge, CompactExport, CsrSemanticGraph, StringArena, norm_rel_path};
 pub use budget::CallBudget;
 pub use encoding::{DecodedFile, LineEnding};
+pub use flight_log::{
+    DegradeNotice, FlightEntry, PhaseTimers, init_flight_log_file, log_daemon_event, next_req_id,
+    now_epoch_ms, recent_flights, record_flight,
+};
 pub use git::{
-    DaemonDiscoveryRecord, LeaderLock, RepoIdentity, TxLock, current_parent_pid, discover_gix_repo,
-    discover_gix_repo_isolated, discover_repo, discover_repo_fast, is_pid_alive,
-    normalize_canon_path,
+    DaemonDiscoveryRecord, LeaderLock, ProcessIdentity, RepoIdentity, TxLock,
+    capture_process_identity, current_parent_pid, discover_gix_repo, discover_gix_repo_isolated,
+    discover_repo, discover_repo_fast, is_pid_alive, is_same_process_alive, normalize_canon_path,
+    terminate_pid_gracefully,
 };
 pub use grammar::GrammarId;
 pub use ipc::{
-    IpcListener, IpcStream, cleanup_endpoint_file, endpoint_exists, send_daemon_oneway_sync,
-    send_daemon_sync, sweep_stale_ipc_endpoints,
+    IpcListener, IpcStream, MAX_IPC_REQUEST_BYTES, MAX_IPC_RESPONSE_BYTES, cleanup_endpoint_file,
+    endpoint_exists, read_ipc_frame_async, read_ipc_frame_sync, send_daemon_oneway_sync,
+    send_daemon_sync, sweep_stale_ipc_endpoints, write_ipc_frame_async, write_ipc_frame_sync,
 };
 pub use license::{
     AuditReport, CrateLicenseAudit, EmbeddedComponentAudit, LicenseAuditError, LicenseDecision,
@@ -31,3 +41,4 @@ pub use proc_exec::{
 };
 pub use protocol::*;
 pub use sensitive::is_sensitive_path;
+pub use sync_id::{Lock, RwLock, TempDirGuard, next_unique_id};

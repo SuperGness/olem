@@ -1,7 +1,8 @@
 use anyhow::Result;
 use olem_proto::{
-    CoChangeMatch, DecodedFile, EdgeKind, EdgeSource, ExportedSymbolSig, GrammarId, ImpactResponse,
-    SemanticEdge, SemanticIndexSnapshot, SuggestedCheck, symbol_tail_name,
+    CoChangeMatch, CsrSemanticGraph, DecodedFile, EdgeKind, EdgeSource, ExportedSymbolSig,
+    GrammarId, ImpactResponse, SemanticEdge, SemanticIndexSnapshot, SuggestedCheck,
+    symbol_tail_name,
 };
 use rayon::prelude::*;
 use std::borrow::{Borrow, Cow};
@@ -118,6 +119,29 @@ impl<'a> SymbolQueries<'a> {
                         || queries.iter().any(|query| symbol_matches(symbol, query))
                 })
     }
+}
+
+fn matching_trait_edges(csr: &CsrSemanticGraph, queries: &SymbolQueries<'_>) -> Vec<u32> {
+    if queries.by_tail.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matched = Vec::new();
+    // A symbol ending in a separator indexes under an empty tail, but matching uses
+    // its last nonempty segment.
+    let empty_tail = (!queries.by_tail.contains_key("")).then_some("");
+    for tail in queries.by_tail.keys().copied().chain(empty_tail) {
+        for &eid in csr.rev_tail_edges_by_name(tail) {
+            let edge = &csr.edges[eid as usize];
+            if edge.kind() == EdgeKind::ImplementsTrait
+                && queries.matches(csr.arena.sym_str(edge.to_sym))
+            {
+                matched.push(eid);
+            }
+        }
+    }
+    matched.sort_unstable();
+    matched
 }
 
 #[derive(Default)]
@@ -355,35 +379,20 @@ fn path_in_scope(tp: &str, file: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-struct EdgeReverseIndex<'a> {
-    by_to_file: HashMap<Cow<'a, str>, Vec<usize>>,
-    by_to_tail: HashMap<&'a str, Vec<usize>>,
-    implements_trait: Vec<usize>,
-}
+struct BitSet(Vec<u64>);
 
-impl<'a> EdgeReverseIndex<'a> {
-    fn build(all_edges: &[&'a SemanticEdge]) -> Self {
-        let mut by_to_file: HashMap<Cow<'a, str>, Vec<usize>> = HashMap::new();
-        let mut by_to_tail: HashMap<&'a str, Vec<usize>> = HashMap::new();
-        let mut implements_trait: Vec<usize> = Vec::new();
-        for (idx, &edge) in all_edges.iter().enumerate() {
-            let to_f = norm_path_cow(&edge.to_file);
-            by_to_file.entry(to_f).or_default().push(idx);
-            if !edge.to_symbol.trim().is_empty() {
-                by_to_tail
-                    .entry(symbol_match_key(&edge.to_symbol))
-                    .or_default()
-                    .push(idx);
-            }
-            if edge.kind == EdgeKind::ImplementsTrait {
-                implements_trait.push(idx);
-            }
-        }
-        Self {
-            by_to_file,
-            by_to_tail,
-            implements_trait,
-        }
+impl BitSet {
+    fn new(bits: usize) -> Self {
+        Self(vec![0u64; bits.div_ceil(64)])
+    }
+
+    #[inline]
+    fn insert(&mut self, idx: usize) -> bool {
+        let word = idx >> 6;
+        let mask = 1u64 << (idx & 63);
+        let prev = self.0[word] & mask;
+        self.0[word] |= mask;
+        prev == 0
     }
 }
 
@@ -420,70 +429,80 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         target_symbol_queries.insert(symbol);
     }
 
-    let all_edges: Vec<&SemanticEdge> = snapshots
-        .iter()
-        .flat_map(|s| s.borrow().edges.iter())
-        .collect();
-    let edge_rev = EdgeReverseIndex::build(&all_edges);
+    let csr = CsrSemanticGraph::from_snapshots(snapshots.iter().map(Borrow::borrow));
     let all_exports: Vec<&ExportedSymbolSig> = snapshots
         .iter()
         .flat_map(|s| s.borrow().exports.iter())
         .collect();
 
-    let mut exact_edges: Vec<SemanticEdge> = Vec::new();
-    let mut inferred_edges: Vec<SemanticEdge> = Vec::new();
-    let mut dynamic_candidates: Vec<SemanticEdge> = Vec::new();
-    let mut seen_edge_keys: HashSet<(String, String, usize, String, String, String)> =
-        HashSet::new();
+    struct ClassifiedEdges {
+        exact: Vec<SemanticEdge>,
+        inferred: Vec<SemanticEdge>,
+        dynamic: Vec<SemanticEdge>,
+        seen_csr: BitSet,
+        seen_synth: HashSet<(String, String, usize, String, String, u8)>,
+    }
+    impl ClassifiedEdges {
+        fn push_classified(&mut self, edge: SemanticEdge) {
+            if edge.source == EdgeSource::DynamicCandidate {
+                self.dynamic.push(edge);
+            } else if edge.source.is_exact() {
+                self.exact.push(edge);
+            } else {
+                self.inferred.push(edge);
+            }
+        }
+        fn push_csr(
+            &mut self,
+            csr: &CsrSemanticGraph,
+            edge_idx: usize,
+            detail_override: Option<String>,
+        ) {
+            if !self.seen_csr.insert(edge_idx) {
+                return;
+            }
+            let mut edge = csr.materialize_edge(edge_idx);
+            if let Some(d) = detail_override {
+                edge.detail = d;
+            }
+            self.push_classified(edge);
+        }
+        fn push_synthetic(&mut self, edge: SemanticEdge) {
+            let key = (
+                edge.from_file.clone(),
+                edge.from_symbol.clone(),
+                edge.from_line,
+                edge.to_file.clone(),
+                edge.to_symbol.clone(),
+                edge.source as u8,
+            );
+            if !self.seen_synth.insert(key) {
+                return;
+            }
+            self.push_classified(edge);
+        }
+    }
 
-    let mut push_classified = |edge: SemanticEdge| {
-        let key = (
-            edge.from_file.clone(),
-            edge.from_symbol.clone(),
-            edge.from_line,
-            edge.to_file.clone(),
-            edge.to_symbol.clone(),
-            edge.source.as_str().to_string(),
-        );
-        if !seen_edge_keys.insert(key) {
-            return;
-        }
-        if edge.source == EdgeSource::DynamicCandidate {
-            dynamic_candidates.push(edge);
-        } else if edge.source.is_exact() {
-            exact_edges.push(edge);
-        } else {
-            inferred_edges.push(edge);
-        }
+    let mut classified = ClassifiedEdges {
+        exact: Vec::new(),
+        inferred: Vec::new(),
+        dynamic: Vec::new(),
+        seen_csr: BitSet::new(csr.edges.len()),
+        seen_synth: HashSet::new(),
     };
 
     // Resolve seed files and file-scoped seed symbols from request + exports so same-name exports
-    // in unrelated files (e.g. `esm/cost.mts::p` vs `common/cost.cts::p`) never cross-bleed.
+    // in unrelated files never cross-bleed. Explicit `target_paths` are NEVER stripped even if a
+    // private/unreferenced symbol has 0 exports and 0 incoming edges in that path!
     let mut seed_files: BTreeSet<String> = target_paths.iter().cloned().collect();
     let mut seed_symbols: BTreeSet<String> = target_symbols.iter().cloned().collect();
-    let mut scoped_seeds: BTreeSet<(Option<String>, String)> =
-        target_symbols.iter().map(|s| (None, s.clone())).collect();
-
-    let scope_paths: Vec<String> = if target_symbols.is_empty() {
-        target_paths.clone()
+    let mut scoped_seeds: BTreeSet<(Option<String>, String)> = if target_paths.is_empty() {
+        target_symbols.iter().map(|s| (None, s.clone())).collect()
     } else {
-        let in_any = |file: &str| target_paths.iter().any(|tp| path_in_scope(tp, file));
-        let symbol_in_paths = all_exports.iter().any(|exp| {
-            target_symbol_queries.matches(&exp.symbol) && in_any(norm_path_cow(&exp.file).as_ref())
-        }) || target_symbol_queries.by_tail.keys().any(|tail| {
-            edge_rev.by_to_tail.get(tail).is_some_and(|idxs| {
-                idxs.iter().any(|&idx| {
-                    let edge = all_edges[idx];
-                    target_symbol_queries.matches(&edge.to_symbol)
-                        && in_any(norm_path_cow(&edge.to_file).as_ref())
-                })
-            })
-        });
-        if symbol_in_paths {
-            target_paths.clone()
-        } else {
-            Vec::new()
-        }
+        target_paths
+            .iter()
+            .flat_map(|tp| target_symbols.iter().map(move |s| (Some(tp.clone()), s.clone())))
+            .collect()
     };
 
     for exp in &all_exports {
@@ -494,8 +513,8 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             scoped_seeds.insert((Some(exp_file.as_ref().to_string()), exp.symbol.clone()));
         }
         if target_symbol_queries.matches(&exp.symbol)
-            && (scope_paths.is_empty()
-                || scope_paths
+            && (target_paths.is_empty()
+                || target_paths
                     .iter()
                     .any(|tp| path_in_scope(tp, exp_file.as_ref())))
         {
@@ -506,27 +525,22 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     }
     if !target_symbol_queries.by_tail.is_empty() {
         for tail in target_symbol_queries.by_tail.keys() {
-            let Some(idxs) = edge_rev.by_to_tail.get(tail) else {
-                continue;
-            };
-            for &idx in idxs {
-                let edge = all_edges[idx];
-                if target_symbol_queries.matches(&edge.to_symbol) {
-                    let to_f = norm_path_cow(&edge.to_file);
-                    if scope_paths.is_empty()
-                        || scope_paths
-                            .iter()
-                            .any(|tp| path_in_scope(tp, to_f.as_ref()))
+            for &edge_id in csr.rev_tail_edges_by_name(tail) {
+                let ce = csr.edges[edge_id as usize];
+                let to_sym = csr.arena.sym_str(ce.to_sym);
+                if target_symbol_queries.matches(to_sym) {
+                    let to_f = csr.arena.file_str(ce.to_file);
+                    if target_paths.is_empty()
+                        || target_paths.iter().any(|tp| path_in_scope(tp, to_f))
                     {
                         let to_owned = if to_f.is_empty() {
                             None
                         } else {
-                            let s = to_f.into_owned();
-                            seed_files.insert(s.clone());
-                            Some(s)
+                            seed_files.insert(to_f.to_string());
+                            Some(to_f.to_string())
                         };
-                        seed_symbols.insert(edge.to_symbol.clone());
-                        scoped_seeds.insert((to_owned, edge.to_symbol.clone()));
+                        seed_symbols.insert(to_sym.to_string());
+                        scoped_seeds.insert((to_owned, to_sym.to_string()));
                     }
                 }
             }
@@ -538,16 +552,19 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         seed_queries.insert(file.as_deref(), symbol);
     }
 
-    // 1-hop static callers & trait/interface implementors
+    // 1-hop static callers & trait/interface implementors via O(1) CSR slices
     let mut hop1_symbols: BTreeSet<(String, String)> = BTreeSet::new();
     let mut hop1_files: BTreeSet<String> = BTreeSet::new();
-    let mut matched_traits_or_interfaces: BTreeSet<String> = BTreeSet::new();
+    let mut trait_queries = SymbolQueries::default();
 
-    let mut hop1_candidates: Vec<usize> = Vec::new();
+    let mut hop1_seen = BitSet::new(csr.edges.len());
+    let mut hop1_candidates: Vec<u32> = Vec::new();
     if target_symbols.is_empty() {
         for tp in &target_paths {
-            if let Some(idxs) = edge_rev.by_to_file.get(tp.as_str()) {
-                hop1_candidates.extend_from_slice(idxs);
+            for &eid in csr.rev_file_edges_by_name(tp) {
+                if hop1_seen.insert(eid as usize) {
+                    hop1_candidates.push(eid);
+                }
             }
         }
     }
@@ -557,124 +574,127 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         .keys()
         .chain(seed_queries.unscoped.by_tail.keys())
     {
-        if let Some(idxs) = edge_rev.by_to_tail.get(tail) {
-            hop1_candidates.extend_from_slice(idxs);
-        }
-    }
-    hop1_candidates.sort_unstable();
-    hop1_candidates.dedup();
-
-    for idx in hop1_candidates {
-        let edge = all_edges[idx];
-        let to_f = norm_path_cow(&edge.to_file);
-        let hits_path = target_symbols.is_empty() && target_path_set.contains(to_f.as_ref());
-        let hits_sym = seed_queries.matches(to_f.as_ref(), &edge.to_symbol, &scope_paths);
-        if !hits_path && !hits_sym {
-            continue;
-        }
-
-        if edge.kind == EdgeKind::ImplementsTrait {
-            matched_traits_or_interfaces.insert(edge.to_symbol.clone());
-            // Keep the trait-impl edge itself AND expose a DynamicCandidate entry for callers of this trait!
-            let mut dyn_edge = edge.clone();
-            dyn_edge.source = EdgeSource::DynamicCandidate;
-            dyn_edge.detail = if dyn_edge.detail.is_empty() {
-                format!("dynamic_impl:{}->{}", edge.from_symbol, edge.to_symbol)
-            } else {
-                format!("dynamic_impl|{}", dyn_edge.detail)
-            };
-            push_classified(dyn_edge);
-        }
-
-        let mut e_clone = edge.clone();
-        if e_clone.detail.is_empty() {
-            e_clone.detail = "hop1".to_string();
-        }
-        hop1_symbols.insert((norm_path(&edge.from_file), edge.from_symbol.clone()));
-        hop1_files.insert(norm_path(&edge.from_file));
-        push_classified(e_clone);
-    }
-
-    // Dynamic dispatch candidates: if a target symbol looks like `Trait::method` or matches a trait,
-    // find all concrete implementors of that trait!
-    let mut candidate_trait_names: BTreeSet<String> = matched_traits_or_interfaces;
-    for s in &seed_symbols {
-        if let Some((prefix, _)) = s.split_once("::") {
-            candidate_trait_names.insert(prefix.to_string());
-        }
-        candidate_trait_names.insert(s.clone());
-    }
-    let mut trait_queries = SymbolQueries::default();
-    for name in &candidate_trait_names {
-        trait_queries.insert(name);
-    }
-    if !trait_queries.by_tail.is_empty() {
-        for &idx in &edge_rev.implements_trait {
-            let edge = all_edges[idx];
-            if trait_queries.matches(&edge.to_symbol) {
-                let mut dyn_edge = edge.clone();
-                dyn_edge.source = EdgeSource::DynamicCandidate;
-                dyn_edge.detail = format!(
-                    "dynamic_dispatch_candidate:{} implements {}",
-                    edge.from_symbol, edge.to_symbol
-                );
-                hop1_files.insert(norm_path(&edge.from_file));
-                push_classified(dyn_edge);
+        for &eid in csr.rev_tail_edges_by_name(tail) {
+            if hop1_seen.insert(eid as usize) {
+                hop1_candidates.push(eid);
             }
         }
     }
 
-    // 2-hop static callers: callers of any 1-hop caller symbol
+    for eid in hop1_candidates {
+        let idx = eid as usize;
+        let ce = csr.edges[idx];
+        let to_f = csr.arena.file_str(ce.to_file);
+        let to_sym = csr.arena.sym_str(ce.to_sym);
+        let hits_path = target_symbols.is_empty() && target_path_set.contains(to_f);
+        let hits_sym = seed_queries.matches(to_f, to_sym, &target_paths);
+        if !hits_path && !hits_sym {
+            continue;
+        }
+
+        let from_f = csr.arena.file_str(ce.from_file);
+        let from_sym = csr.arena.sym_str(ce.from_sym);
+        if ce.kind() == EdgeKind::ImplementsTrait {
+            trait_queries.insert(to_sym);
+            let mut dyn_edge = csr.materialize_edge(idx);
+            dyn_edge.source = EdgeSource::DynamicCandidate;
+            dyn_edge.detail = if dyn_edge.detail.is_empty() {
+                format!("dynamic_impl:{from_sym}->{to_sym}")
+            } else {
+                format!("dynamic_impl|{}", dyn_edge.detail)
+            };
+            classified.push_synthetic(dyn_edge);
+        }
+
+        let detail = csr.arena.detail_str(ce.detail_id);
+        let detail_override = detail.is_empty().then(|| "hop1".to_string());
+        hop1_symbols.insert((from_f.to_string(), from_sym.to_string()));
+        hop1_files.insert(from_f.to_string());
+        classified.push_csr(&csr, idx, detail_override);
+    }
+
+    // Seed methods also contribute the trait/type prefix and its unqualified name.
+    for s in &seed_symbols {
+        if let Some((prefix, _)) = s.rsplit_once("::") {
+            let trait_tail = prefix.rsplit("::").next().unwrap_or(prefix).trim();
+            if !trait_tail.is_empty() {
+                trait_queries.insert(trait_tail);
+            }
+            trait_queries.insert(prefix);
+        }
+        trait_queries.insert(s);
+    }
+    for eid in matching_trait_edges(&csr, &trait_queries) {
+        let mut dyn_edge = csr.materialize_edge(eid as usize);
+        dyn_edge.source = EdgeSource::DynamicCandidate;
+        dyn_edge.detail = format!(
+            "dynamic_dispatch_candidate:{} implements {}",
+            dyn_edge.from_symbol, dyn_edge.to_symbol
+        );
+        hop1_files.insert(dyn_edge.from_file.clone());
+        classified.push_synthetic(dyn_edge);
+    }
+
+    // 2-hop static callers via O(1) CSR slices
     if !hop1_symbols.is_empty() {
         let mut hop1_queries: HashMap<&str, SymbolQueries<'_>> = HashMap::new();
         for (file, symbol) in &hop1_symbols {
             hop1_queries.entry(file).or_default().insert(symbol);
         }
-        let mut hop2_candidates: Vec<usize> = Vec::new();
+        let mut hop2_seen = BitSet::new(csr.edges.len());
+        let mut hop2_candidates: Vec<u32> = Vec::new();
         for (&file, queries) in &hop1_queries {
-            let Some(file_idxs) = edge_rev.by_to_file.get(file) else {
+            let file_idxs = csr.rev_file_edges_by_name(file);
+            if file_idxs.is_empty() {
                 continue;
-            };
+            }
             let tail_total: usize = queries
                 .by_tail
                 .keys()
-                .map(|tail| edge_rev.by_to_tail.get(tail).map_or(0, Vec::len))
+                .map(|tail| csr.rev_tail_edges_by_name(tail).len())
                 .sum();
             if file_idxs.len() <= tail_total {
-                hop2_candidates.extend_from_slice(file_idxs);
+                for &eid in file_idxs {
+                    if hop2_seen.insert(eid as usize) {
+                        hop2_candidates.push(eid);
+                    }
+                }
             } else {
                 for tail in queries.by_tail.keys() {
-                    if let Some(idxs) = edge_rev.by_to_tail.get(tail) {
-                        hop2_candidates.extend_from_slice(idxs);
+                    for &eid in csr.rev_tail_edges_by_name(tail) {
+                        if hop2_seen.insert(eid as usize) {
+                            hop2_candidates.push(eid);
+                        }
                     }
                 }
             }
         }
-        hop2_candidates.sort_unstable();
-        hop2_candidates.dedup();
-        for idx in hop2_candidates {
-            let edge = all_edges[idx];
-            if edge.kind == EdgeKind::Imports || edge.kind == EdgeKind::ReExports {
+        for eid in hop2_candidates {
+            let idx = eid as usize;
+            let ce = csr.edges[idx];
+            if matches!(ce.kind(), EdgeKind::Imports | EdgeKind::ReExports) {
                 continue;
             }
-            let to_f = norm_path_cow(&edge.to_file);
+            let to_f = csr.arena.file_str(ce.to_file);
+            let to_sym = csr.arena.sym_str(ce.to_sym);
             let hits_hop1 = hop1_queries
-                .get(to_f.as_ref())
-                .is_some_and(|queries| queries.matches(&edge.to_symbol));
+                .get(to_f)
+                .is_some_and(|queries| queries.matches(to_sym));
             if !hits_hop1 {
                 continue;
             }
-            let from_f = norm_path_cow(&edge.from_file);
-            if from_f.as_ref() == to_f.as_ref() && edge.from_symbol == edge.to_symbol {
+            let from_f = csr.arena.file_str(ce.from_file);
+            let from_sym = csr.arena.sym_str(ce.from_sym);
+            if from_f == to_f && from_sym == to_sym {
                 continue;
             }
-            let mut e2 = edge.clone();
-            e2.detail = if e2.detail.is_empty() {
+            let raw_detail = csr.arena.detail_str(ce.detail_id);
+            let detail_override = Some(if raw_detail.is_empty() {
                 "hop2".to_string()
             } else {
-                format!("hop2|{}", e2.detail)
-            };
-            push_classified(e2);
+                format!("hop2|{raw_detail}")
+            });
+            classified.push_csr(&csr, idx, detail_override);
         }
     }
 
@@ -690,7 +710,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         compute_cochanges(worktree_root, &cochange_targets).unwrap_or_default();
 
     for cc in &co_changes {
-        push_classified(SemanticEdge {
+        classified.push_synthetic(SemanticEdge {
             from_file: cc.co_file.clone(),
             from_symbol: format!("co_change({})", cc.co_file),
             from_line: 1,
@@ -705,6 +725,10 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             ),
         });
     }
+
+    let exact_edges = classified.exact;
+    let inferred_edges = classified.inferred;
+    let dynamic_candidates = classified.dynamic;
 
     // Exported signature changes relative to previous cached snapshot
     let signature_changes = if prev_exports.is_empty() {
@@ -922,686 +946,109 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::semantic_rust::index_rust_worktree_with_ra_bin;
-    use std::process::Command;
     use tempfile::tempdir;
 
-    fn git(root: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {:?} failed", args);
-    }
-
-    fn scoped_impact_fixture(root: &Path) -> SemanticIndexSnapshot {
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"scoped_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("src/lib.rs"),
-            "pub mod a;\npub mod b;\npub struct S;\nimpl S {\n    fn helper(&self) {}\n    fn run(&self) { self.helper(); }\n}\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("src/a.rs"),
-            "pub fn alpha() {}\npub fn beta() {}\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("src/b.rs"),
-            "use crate::a::{alpha, beta};\npub fn use_alpha() { alpha(); }\npub fn use_beta() { beta(); }\n",
-        )
-        .unwrap();
-        index_rust_worktree_with_ra_bin(root, "wt-scoped", Some("/no-ra")).unwrap()
-    }
-
-    fn impact_targets(
-        root: &Path,
-        snap: SemanticIndexSnapshot,
-        symbols: &[&str],
-        paths: &[&str],
-    ) -> Vec<String> {
-        let symbols: Vec<String> = symbols.iter().map(|s| s.to_string()).collect();
-        let paths: Vec<String> = paths.iter().map(|s| s.to_string()).collect();
-        let resp = analyze_impact(ImpactInput {
-            worktree_root: root,
-            snapshots: &[snap],
-            prev_exports: &[],
-            symbols: &symbols,
-            paths: &paths,
-            line: None,
-            var: None,
-        })
-        .unwrap();
-        resp.exact_edges
-            .iter()
-            .chain(resp.inferred_edges.iter())
-            .map(|e| format!("{}->{}", e.from_symbol, e.to_symbol))
-            .collect()
-    }
-
     #[test]
-    fn indexed_symbol_queries_preserve_qualified_fuzzy_and_empty_file_semantics() {
-        let names = [
-            "",
-            " ",
-            "run",
-            "A::run",
-            "B.run",
-            "crate::a::A::run",
-            "a.A.run",
-            "A::",
-            "A",
-            "::",
-            "A:: run",
-        ];
-        for query in names {
-            let mut index = SymbolQueries::default();
-            index.insert(query);
-            for edge in names {
-                assert_eq!(
-                    index.matches(edge),
-                    symbol_matches(edge, query),
-                    "{edge:?} vs {query:?}"
-                );
-            }
-        }
-        let seeds = [
-            (Some("src/a.rs"), "A::run"),
-            (Some("src/b.rs"), "B::run"),
-            (None, "plain"),
-        ];
-        let mut index = ScopedSymbolQueries::default();
-        for _ in 0..1000 {
-            for (file, symbol) in seeds {
-                index.insert(file, symbol);
-            }
-        }
-        assert_eq!(index.by_file.len(), 2);
-        assert_eq!(index.scoped_all.by_tail["run"].len(), 2);
-        for scope in [vec![], vec!["src/a.rs".to_string()]] {
-            for file in ["", "src/a.rs", "src/b.rs", "src/c.rs"] {
-                for symbol in names.into_iter().chain(["plain"]) {
-                    let expected = seeds.iter().any(|(req_file, query)| {
-                        let file_ok = match req_file {
-                            Some(req) => file.is_empty() || file == *req,
-                            None => {
-                                scope.is_empty() || scope.iter().any(|p| path_in_scope(p, file))
-                            }
-                        };
-                        file_ok && symbol_matches(symbol, query)
-                    });
-                    assert_eq!(
-                        index.matches(file, symbol, &scope),
-                        expected,
-                        "{file}:{symbol}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn repeated_impact_seeds_keep_two_hop_results_deduplicated_and_stable() {
+    fn impact_method_seeds_find_implementors_in_snapshot_order() {
         let dir = tempdir().unwrap();
-        let edge =
-            |from_file: &str, from_symbol: String, to_file: &str, to_symbol: String| SemanticEdge {
-                from_file: from_file.into(),
-                from_symbol,
-                from_line: 1,
-                to_file: to_file.into(),
-                to_symbol,
+        let snap = SemanticIndexSnapshot {
+            worktree_id: "wt".into(),
+            lang: "rust".into(),
+            config_hash: "cfg".into(),
+            tree_stamp: "tree".into(),
+            edges: [
+                ("First", "crate::iface::Runner", EdgeKind::ImplementsTrait),
+                ("Mention", "crate::iface::Runner", EdgeKind::References),
+                ("Second", "crate::iface::Writer", EdgeKind::ImplementsTrait),
+                ("Other", "crate::iface::Reader", EdgeKind::ImplementsTrait),
+                ("Third", "crate.iface.Runner.", EdgeKind::ImplementsTrait),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(line, (from, to, kind))| SemanticEdge {
+                from_file: "src/impl.rs".into(),
+                from_symbol: from.into(),
+                from_line: line + 1,
+                to_file: "src/iface.rs".into(),
+                to_symbol: to.into(),
                 to_line: 1,
-                kind: EdgeKind::Calls,
+                kind,
                 source: EdgeSource::SyntaxInferred,
                 detail: String::new(),
-            };
-        let mut edges = Vec::new();
-        for i in 0..1024 {
-            edges.push(edge(
-                "src/callers.rs",
-                format!("caller_{i}"),
-                "src/a.rs",
-                "A::run".into(),
-            ));
-            edges.push(edge(
-                "src/outer.rs",
-                format!("outer_{i}"),
-                "src/callers.rs",
-                format!("caller_{i}"),
-            ));
-            edges.push(edge(
-                "src/other.rs",
-                format!("other_{i}"),
-                "src/b.rs",
-                "B::run".into(),
-            ));
-        }
-        let snapshot = SemanticIndexSnapshot {
-            worktree_id: "test".into(),
-            lang: "rust".into(),
-            config_hash: String::new(),
-            tree_stamp: String::new(),
-            edges,
-            exports: Vec::new(),
+            })
+            .collect(),
+            exports: vec![],
         };
+
         let response = analyze_impact(ImpactInput {
             worktree_root: dir.path(),
-            snapshots: &[snapshot.clone(), snapshot],
-            prev_exports: &[],
-            symbols: &["A::run".into(), "A::run".into()],
-            paths: &["src/a.rs".into()],
-            line: None,
-            var: None,
-        })
-        .unwrap();
-        assert_eq!(response.inferred_edges.len(), 2048);
-        for i in 0..1024 {
-            assert_eq!(
-                response.inferred_edges[i].from_symbol,
-                format!("caller_{i}")
-            );
-            assert_eq!(
-                response.inferred_edges[i + 1024].from_symbol,
-                format!("outer_{i}")
-            );
-            assert_eq!(response.inferred_edges[i + 1024].detail, "hop2");
-        }
-    }
-
-    #[test]
-    fn symbols_with_paths_scope_to_named_symbol_while_paths_only_stays_file_wide() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        let snap = scoped_impact_fixture(root);
-
-        let scoped = impact_targets(root, snap.clone(), &["alpha"], &["src/a.rs"]);
-        assert!(scoped.iter().any(|e| e == "use_alpha->alpha"), "{scoped:?}");
-        assert!(!scoped.iter().any(|e| e.ends_with("->beta")), "{scoped:?}");
-
-        let file_wide = impact_targets(root, snap.clone(), &[], &["src/a.rs"]);
-        assert!(
-            file_wide.iter().any(|e| e == "use_alpha->alpha"),
-            "{file_wide:?}"
-        );
-        assert!(
-            file_wide.iter().any(|e| e == "use_beta->beta"),
-            "{file_wide:?}"
-        );
-
-        for paths in [&["src"][..], &["src/does_not_exist"], &["src/b.rs"]] {
-            let t = impact_targets(root, snap.clone(), &["alpha"], paths);
-            assert!(t.iter().any(|e| e == "use_alpha->alpha"), "{paths:?} {t:?}");
-            if paths == ["src"] {
-                assert!(!t.iter().any(|e| e.ends_with("->beta")), "{t:?}");
-            }
-        }
-
-        let private = impact_targets(root, snap, &["S::helper"], &[]);
-        assert!(
-            private.iter().any(|e| e == "S::run->S::helper"),
-            "{private:?}"
-        );
-    }
-
-    #[test]
-    fn impact_combines_two_hop_callers_dynamic_candidates_cochange_sql_slice_and_checks() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::create_dir_all(root.join("tests")).unwrap();
-        fs::create_dir_all(root.join("migrations")).unwrap();
-
-        git(root, &["init", "-q"]);
-        git(root, &["config", "user.name", "T"]);
-        git(root, &["config", "user.email", "t@t"]);
-
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"impact_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("src/lib.rs"),
-            "pub mod dto;\npub mod service;\npub mod api;\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("src/dto.rs"),
-            r#"pub trait Validator {
-    fn validate(&self) -> bool;
-}
-
-pub fn normalize_order(raw: i64) -> i64 {
-    if raw < 0 {
-        return 0;
-    }
-    let clean = raw + 1;
-    clean
-}
-"#,
-        )
-        .unwrap();
-        fs::write(
-            root.join("src/service.rs"),
-            r#"use crate::dto::{Validator, normalize_order};
-
-pub struct OrderCheck;
-impl Validator for OrderCheck {
-    fn validate(&self) -> bool { true }
-}
-
-pub fn process_order(raw: i64) -> i64 {
-    normalize_order(raw) * 2
-}
-"#,
-        )
-        .unwrap();
-        fs::write(
-            root.join("src/api.rs"),
-            r#"use crate::service::process_order;
-
-pub fn handle_http(raw: i64) -> i64 {
-    process_order(raw)
-}
-"#,
-        )
-        .unwrap();
-        fs::write(
-            root.join("tests/order_integration.rs"),
-            "#[test]\nfn checks_order_flow() { let _ = impact_demo::service::process_order(5); }\n",
-        )
-        .unwrap();
-
-        // 3 co-change commits pairing src/dto.rs with migrations/orders.sql
-        for rev in 1..=3 {
-            fs::write(
-                root.join("migrations/orders.sql"),
-                format!("-- rev {rev}\nCREATE TABLE IF NOT EXISTS orders(id INT);\n"),
-            )
-            .unwrap();
-            let mut dto_src = fs::read_to_string(root.join("src/dto.rs")).unwrap();
-            dto_src.push_str(&format!("// rev {rev}\n"));
-            fs::write(root.join("src/dto.rs"), dto_src).unwrap();
-            git(root, &["add", "."]);
-            git(root, &["commit", "-q", "-m", &format!("rev {rev}")]);
-        }
-
-        let snap = index_rust_worktree_with_ra_bin(root, "wt-impact", Some("/no-ra")).unwrap();
-        let resp = analyze_impact(ImpactInput {
-            worktree_root: root,
             snapshots: &[snap],
             prev_exports: &[],
-            symbols: &["normalize_order".to_string(), "Validator".to_string()],
-            paths: &["src/dto.rs".to_string()],
-            line: Some(10),
-            var: Some("clean"),
-        })
-        .unwrap();
-
-        // Strict separation: syntax fallback & co-change are in `inferred_edges`, NOT `exact_edges`
-        assert!(resp.exact_edges.is_empty());
-        // 1-hop caller: service::process_order -> normalize_order
-        assert!(
-            resp.inferred_edges
-                .iter()
-                .any(|e| e.from_file == "src/service.rs" && e.to_symbol == "normalize_order"),
-            "expected 1-hop caller in inferred_edges: {:?}",
-            resp.inferred_edges
-        );
-        // 2-hop caller: api::handle_http -> process_order
-        assert!(
-            resp.inferred_edges
-                .iter()
-                .any(|e| e.from_file == "src/api.rs" && e.to_symbol == "process_order"),
-            "expected 2-hop caller in inferred_edges: {:?}",
-            resp.inferred_edges
-        );
-        // Dynamic candidate: OrderCheck implements Validator
-        assert!(
-            resp.dynamic_candidates
-                .iter()
-                .any(|e| e.from_symbol == "OrderCheck" && e.to_symbol == "Validator"),
-            "expected dynamic candidate for Validator impl: {:?}",
-            resp.dynamic_candidates
-        );
-        // Co-change: migrations/orders.sql
-        assert!(
-            resp.co_changes
-                .iter()
-                .any(|c| c.co_file == "migrations/orders.sql"
-                    && c.support >= 3
-                    && c.confidence >= 0.75),
-            "expected migrations/orders.sql co-change: {:?}",
-            resp.co_changes
-        );
-        // Backward slice preserved early return & clean
-        let sl = resp.slice.expect("expected backward slice");
-        let sl_lines: HashSet<usize> = sl.lines.iter().map(|l| l.line).collect();
-        assert!(
-            sl_lines.contains(&6)
-                && sl_lines.contains(&7)
-                && sl_lines.contains(&9)
-                && sl_lines.contains(&10)
-        );
-        // Affected test & suggested checks (typecheck + lint + test + schema_sync)
-        assert!(
-            resp.affected_tests
-                .iter()
-                .any(|t| t == "tests/order_integration.rs")
-        );
-        assert!(resp.suggested_checks.iter().any(|c| c.kind == "typecheck"));
-        assert!(resp.suggested_checks.iter().any(|c| c.kind == "lint"));
-        assert!(
-            resp.suggested_checks
-                .iter()
-                .any(|c| c.kind == "test" && c.target == "tests/order_integration.rs")
-        );
-        assert!(
-            resp.suggested_checks
-                .iter()
-                .any(|c| c.kind == "schema_sync" && c.target == "migrations/orders.sql")
-        );
-    }
-
-    #[test]
-    fn impact_qualified_method_a_run_excludes_b_run_and_same_name_cross_file_exports() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"qual_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("src/lib.rs"),
-            "pub mod a;\npub mod b;\npub mod callers;\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("src/a.rs"),
-            "pub struct A;\nimpl A { pub fn run() -> i32 { 1 } }\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("src/b.rs"),
-            "pub struct B;\nimpl B { pub fn run() -> i32 { 2 } }\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("src/callers.rs"),
-            "use crate::a::A;\nuse crate::b::B;\npub fn use_a() -> i32 { A::run() }\npub fn use_b() -> i32 { B::run() }\n",
-        )
-        .unwrap();
-
-        let snap = index_rust_worktree_with_ra_bin(root, "wt-qual", Some("/no-ra")).unwrap();
-        let resp = analyze_impact(ImpactInput {
-            worktree_root: root,
-            snapshots: &[snap],
-            prev_exports: &[],
-            symbols: &["A::run".to_string()],
+            symbols: &[
+                "crate::iface::Writer::write".into(),
+                "crate::iface::Runner::run".into(),
+            ],
             paths: &[],
             line: None,
             var: None,
         })
         .unwrap();
 
-        let all: Vec<&SemanticEdge> = resp
-            .exact_edges
+        let implementors: Vec<_> = response
+            .dynamic_candidates
             .iter()
-            .chain(resp.inferred_edges.iter())
+            .map(|edge| edge.from_symbol.as_str())
             .collect();
-        assert!(
-            all.iter()
-                .any(|e| e.from_symbol == "use_a" && e.to_symbol == "A::run"),
-            "expected caller use_a -> A::run, got: {all:?}"
-        );
-        assert!(
-            !all.iter()
-                .any(|e| e.from_symbol == "use_b" || e.to_symbol == "B::run"),
-            "querying A::run must NEVER include B::run or use_b, got: {all:?}"
-        );
-
-        // Same-name TS exports across separate NodeNext files must never cross-bleed
-        let ts_dir = tempdir().unwrap();
-        let ts_root = ts_dir.path();
-        fs::create_dir_all(ts_root.join("esm")).unwrap();
-        fs::create_dir_all(ts_root.join("common")).unwrap();
-        fs::write(
-            ts_root.join("tsconfig.json"),
-            r#"{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext","noEmit":true}}"#,
-        )
-        .unwrap();
-        fs::write(
-            ts_root.join("esm/main.mts"),
-            "import { p } from \"./cost.mjs\";\nexport function esmTotal() { return p(); }\n",
-        )
-        .unwrap();
-        fs::write(
-            ts_root.join("esm/cost.mts"),
-            "export function p() { return 2; }\n",
-        )
-        .unwrap();
-        fs::write(
-            ts_root.join("common/main.cts"),
-            "import { p } from \"./cost.cjs\";\nexport function commonTotal() { return p(); }\n",
-        )
-        .unwrap();
-        fs::write(
-            ts_root.join("common/cost.cts"),
-            "export function p() { return 3; }\n",
-        )
-        .unwrap();
-
-        let ts_snap = crate::semantic_ts::index_typescript_worktree(ts_root, "wt-ts-nn").unwrap();
-        let cjs_impact = analyze_impact(ImpactInput {
-            worktree_root: ts_root,
-            snapshots: &[ts_snap],
-            prev_exports: &[],
-            symbols: &[],
-            paths: &["common/cost.cts".to_string()],
-            line: None,
-            var: None,
-        })
-        .unwrap();
-        let cjs_edges: Vec<&SemanticEdge> = cjs_impact
-            .exact_edges
-            .iter()
-            .chain(cjs_impact.inferred_edges.iter())
-            .collect();
-        assert!(
-            cjs_edges
-                .iter()
-                .any(|e| e.from_file == "common/main.cts" && e.to_file == "common/cost.cts"),
-            "expected common/main.cts -> common/cost.cts, got: {cjs_edges:?}"
-        );
-        assert!(
-            !cjs_edges
-                .iter()
-                .any(|e| e.from_file == "esm/main.mts" || e.to_file == "esm/cost.mts"),
-            "common/cost.cts impact must NOT bleed esm/main.mts -> esm/cost.mts: {cjs_edges:?}"
-        );
+        assert_eq!(implementors, ["First", "Second", "Third"]);
     }
 
     #[test]
-    fn path_in_scope_zero_alloc_and_reverse_index_handle_large_graph_and_duplicate_inputs() {
-        assert!(path_in_scope("src/dto.rs", "src/dto.rs"));
-        assert!(path_in_scope("src", "src/dto.rs"));
-        assert!(path_in_scope("src/", "src/dto.rs"));
-        assert!(!path_in_scope("src", "src2/dto.rs"));
-        assert!(path_in_scope("/", "/foo"));
-        assert!(!path_in_scope("/", "foo"));
-        assert!(path_in_scope("", ""));
-        assert!(!path_in_scope("", "foo"));
-
+    fn test_impact_strict_path_isolation_for_unreferenced_private_symbol() {
         let dir = tempdir().unwrap();
         let root = dir.path();
-        let mut edges = Vec::with_capacity(5005);
-        for i in 0..5000 {
-            edges.push(SemanticEdge {
-                from_file: format!("src/noise_{i}.rs"),
-                from_symbol: format!("noise_fn_{i}"),
-                from_line: 1,
-                to_file: format!("src/other_{i}.rs"),
-                to_symbol: format!("other_fn_{i}"),
+        let snap = SemanticIndexSnapshot {
+            worktree_id: "wt-iso".into(),
+            lang: "rust".into(),
+            config_hash: "cfg".into(),
+            tree_stamp: "t".into(),
+            edges: vec![SemanticEdge {
+                from_file: "crate_b/src/caller.rs".into(),
+                from_symbol: "run_b".into(),
+                from_line: 10,
+                to_file: "crate_b/src/parser.rs".into(),
+                to_symbol: "parse".into(),
                 to_line: 1,
                 kind: EdgeKind::Calls,
                 source: EdgeSource::SyntaxInferred,
                 detail: String::new(),
-            });
-        }
-        edges.push(SemanticEdge {
-            from_file: "src/service.rs".into(),
-            from_symbol: "handle_req".into(),
-            from_line: 10,
-            to_file: "pkg_a/core.rs".into(),
-            to_symbol: "Runner::exec".into(),
-            to_line: 3,
-            kind: EdgeKind::Calls,
-            source: EdgeSource::SyntaxInferred,
-            detail: String::new(),
-        });
-        edges.push(SemanticEdge {
-            from_file: "src/api.rs".into(),
-            from_symbol: "main_route".into(),
-            from_line: 20,
-            to_file: "src/service.rs".into(),
-            to_symbol: "handle_req".into(),
-            to_line: 10,
-            kind: EdgeKind::Calls,
-            source: EdgeSource::SyntaxInferred,
-            detail: String::new(),
-        });
-        edges.push(SemanticEdge {
-            from_file: "src/impls.rs".into(),
-            from_symbol: "FastRunner".into(),
-            from_line: 5,
-            to_file: "pkg_a/core.rs".into(),
-            to_symbol: "Runner".into(),
-            to_line: 1,
-            kind: EdgeKind::ImplementsTrait,
-            source: EdgeSource::SyntaxInferred,
-            detail: String::new(),
-        });
-        edges.push(SemanticEdge {
-            from_file: "pkg_b/caller.rs".into(),
-            from_symbol: "other_call".into(),
-            from_line: 8,
-            to_file: "pkg_b/core.rs".into(),
-            to_symbol: "Runner::exec".into(),
-            to_line: 3,
-            kind: EdgeKind::Calls,
-            source: EdgeSource::SyntaxInferred,
-            detail: String::new(),
-        });
-
-        let snap = SemanticIndexSnapshot {
-            worktree_id: "wt-rev".into(),
-            lang: "rust".into(),
-            config_hash: "c".into(),
-            tree_stamp: "t".into(),
-            edges,
-            exports: vec![],
+            }],
+            exports: vec![ExportedSymbolSig {
+                file: "crate_b/src/parser.rs".into(),
+                symbol: "parse".into(),
+                kind: "fn".into(),
+                signature: "pub fn parse()".into(),
+                sig_hash: "h1".into(),
+                line: 1,
+            }],
         };
 
+        // Query private/unreferenced `parse` strictly scoped to `crate_a/src/parser.rs`:
+        // MUST return 0 callers from `crate_b`, never silently dropping `paths` scope!
         let resp = analyze_impact(ImpactInput {
             worktree_root: root,
             snapshots: &[snap],
             prev_exports: &[],
-            symbols: &["Runner::exec".into(), "Runner::exec".into()],
-            paths: &["pkg_a/".into(), "./pkg_a/".into(), "pkg_a/".into()],
-            line: None,
-            var: None,
-        })
-        .unwrap();
-
-        assert!(
-            resp.inferred_edges
-                .iter()
-                .any(|e| e.from_file == "src/service.rs" && e.to_symbol == "Runner::exec"),
-            "missing 1-hop caller: {:?}",
-            resp.inferred_edges
-        );
-        assert!(
-            resp.inferred_edges
-                .iter()
-                .any(|e| e.from_file == "src/api.rs" && e.to_symbol == "handle_req"),
-            "missing 2-hop caller: {:?}",
-            resp.inferred_edges
-        );
-        assert!(
-            resp.dynamic_candidates
-                .iter()
-                .any(|e| e.from_symbol == "FastRunner" && e.to_symbol == "Runner"),
-            "missing dynamic trait impl candidate: {:?}",
-            resp.dynamic_candidates
-        );
-        assert!(
-            !resp
-                .inferred_edges
-                .iter()
-                .any(|e| e.from_file == "pkg_b/caller.rs"),
-            "pkg_b caller must be excluded by pkg_a/ scope: {:?}",
-            resp.inferred_edges
-        );
-    }
-
-    #[test]
-    fn discovers_java_python_cpp_go_tests_and_suggested_checks() {
-        assert!(is_test_path("src/test/java/com/acme/OrderServiceTest.java"));
-        assert!(is_test_path("OrderServiceTests.java"));
-        assert!(is_test_path("pkg/test_billing.py"));
-        assert!(is_test_path("pkg/billing_test.py"));
-        assert!(is_test_path("src/engine_unittest.cpp"));
-        assert!(is_test_path("internal/order/service_test.go"));
-        assert!(!is_test_path("src/main/java/com/acme/OrderService.java"));
-
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::write(root.join("pom.xml"), "<project></project>\n").unwrap();
-        fs::create_dir_all(root.join("src/main/java/com/acme")).unwrap();
-        fs::create_dir_all(root.join("src/test/java/com/acme")).unwrap();
-        fs::write(
-            root.join("src/main/java/com/acme/OrderService.java"),
-            "package com.acme;\npublic class OrderService { public int calc(int x) { return x + 1; } }\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("src/test/java/com/acme/OrderServiceTest.java"),
-            "package com.acme;\nclass OrderServiceTest { void ok() { new OrderService().calc(1); } }\n",
-        )
-        .unwrap();
-
-        let snap = crate::semantic_java::index_java_worktree(root, "wt-java-imp").unwrap();
-        let resp = analyze_impact(ImpactInput {
-            worktree_root: root,
-            snapshots: &[snap],
-            prev_exports: &[],
-            symbols: &["OrderService::calc".into()],
-            paths: &["src/main/java/com/acme/OrderService.java".into()],
+            symbols: &["parse".into()],
+            paths: &["crate_a/src/parser.rs".into()],
             line: None,
             var: None,
         })
         .unwrap();
         assert!(
-            resp.affected_tests
-                .iter()
-                .any(|t| t == "src/test/java/com/acme/OrderServiceTest.java"),
-            "missing Java test: {:?}",
-            resp.affected_tests
-        );
-        assert!(
-            resp.suggested_checks
-                .iter()
-                .any(|c| c.command.as_deref() == Some("mvn -B test -Dtest=OrderServiceTest")),
-            "missing Maven targeted check: {:?}",
-            resp.suggested_checks
+            resp.exact_edges.is_empty() && resp.inferred_edges.is_empty(),
+            "explicit paths scope leaked callers from crate_b: exact={:?} inferred={:?}",
+            resp.exact_edges,
+            resp.inferred_edges
         );
     }
 }

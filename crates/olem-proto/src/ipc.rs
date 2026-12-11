@@ -1,12 +1,132 @@
 use anyhow::{Context, Result};
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::protocol::{DaemonRequest, DaemonResponse};
+
+pub const MAX_IPC_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_IPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+#[cfg(unix)]
+fn endpoint_lock_path(endpoint: &Path) -> PathBuf {
+    let mut os = endpoint.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+#[cfg(unix)]
+fn try_flock_exclusive(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+/// Writes a length-prefixed `[u32_le_len][payload]` frame synchronously.
+pub fn write_ipc_frame_sync(
+    writer: &mut impl Write,
+    payload: &[u8],
+    max_bytes: usize,
+) -> std::io::Result<()> {
+    if payload.is_empty() || payload.len() > max_bytes || payload.len() > u32::MAX as usize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("IPC frame length {} out of bounds (1..={max_bytes})", payload.len()),
+        ));
+    }
+    let header = (payload.len() as u32).to_le_bytes();
+    writer.write_all(&header)?;
+    writer.write_all(payload)?;
+    writer.flush()
+}
+
+/// Reads a length-prefixed `[u32_le_len][payload]` frame synchronously.
+/// Returns `Ok(None)` ONLY on a clean EOF at byte 0 of the header; any truncated header or
+/// truncated payload returns `Err(UnexpectedEof)`.
+pub fn read_ipc_frame_sync(
+    reader: &mut impl Read,
+    max_bytes: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut header = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < 4 {
+        let n = reader.read(&mut header[filled..])?;
+        if n == 0 {
+            if filled == 0 {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated IPC frame header",
+            ));
+        }
+        filled += n;
+    }
+    let len = u32::from_le_bytes(header) as usize;
+    if len == 0 || len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("IPC frame length {len} out of bounds (1..={max_bytes})"),
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload)?;
+    Ok(Some(payload))
+}
+
+/// Writes a length-prefixed `[u32_le_len][payload]` frame asynchronously.
+pub async fn write_ipc_frame_async<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+    max_bytes: usize,
+) -> std::io::Result<()> {
+    if payload.is_empty() || payload.len() > max_bytes || payload.len() > u32::MAX as usize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("IPC frame length {} out of bounds (1..={max_bytes})", payload.len()),
+        ));
+    }
+    let header = (payload.len() as u32).to_le_bytes();
+    writer.write_all(&header).await?;
+    writer.write_all(payload).await?;
+    writer.flush().await
+}
+
+/// Reads a length-prefixed `[u32_le_len][payload]` frame asynchronously.
+/// Returns `Ok(None)` ONLY on a clean EOF at byte 0 of the header; any partial frame fails
+/// loudly with `ErrorKind::UnexpectedEof`.
+pub async fn read_ipc_frame_async<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut header = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < 4 {
+        let n = reader.read(&mut header[filled..]).await?;
+        if n == 0 {
+            if filled == 0 {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated IPC frame header",
+            ));
+        }
+        filled += n;
+    }
+    let len = u32::from_le_bytes(header) as usize;
+    if len == 0 || len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("IPC frame length {len} out of bounds (1..={max_bytes})"),
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await?;
+    Ok(Some(payload))
+}
 
 #[cfg(windows)]
 pub fn to_windows_pipe_name(endpoint: &Path) -> String {
@@ -42,17 +162,22 @@ impl IpcStream {
         #[cfg(windows)]
         {
             use tokio::net::windows::named_pipe::ClientOptions;
-            use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+            use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
 
             let pipe_name = to_windows_pipe_name(endpoint);
-            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
             loop {
                 match ClientOptions::new().open(&pipe_name) {
                     Ok(client) => return Ok(Self::NamedPipeClient(client)),
-                    Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    Err(err)
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(x) if x == ERROR_PIPE_BUSY as i32 || x == ERROR_FILE_NOT_FOUND as i32
+                        ) =>
+                    {
                         if std::time::Instant::now() >= deadline {
                             return Err(err).with_context(|| {
-                                format!("failed to connect to busy daemon pipe {pipe_name}")
+                                format!("failed to connect to daemon pipe {pipe_name}")
                             });
                         }
                         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -127,10 +252,23 @@ impl AsyncWrite for IpcStream {
 pub struct IpcListener {
     #[cfg(unix)]
     inner: tokio::net::UnixListener,
+    #[cfg(unix)]
+    _socket_lock: Option<(std::fs::File, PathBuf)>,
     #[cfg(windows)]
     pipe_name: String,
     #[cfg(windows)]
     current: tokio::net::windows::named_pipe::NamedPipeServer,
+    #[cfg(windows)]
+    standby: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+#[cfg(unix)]
+impl Drop for IpcListener {
+    fn drop(&mut self) {
+        if let Some((_, lock_path)) = self._socket_lock.take() {
+            let _ = std::fs::remove_file(lock_path);
+        }
+    }
 }
 
 impl IpcListener {
@@ -140,13 +278,26 @@ impl IpcListener {
             if let Some(parent) = endpoint.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            let lock_path = endpoint_lock_path(endpoint);
+            let socket_lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .ok()
+                .filter(try_flock_exclusive)
+                .map(|f| (f, lock_path));
             let inner = tokio::net::UnixListener::bind(endpoint).with_context(|| {
                 format!(
                     "failed to bind Olem daemon Unix socket {}",
                     endpoint.display()
                 )
             })?;
-            Ok(Self { inner })
+            Ok(Self {
+                inner,
+                _socket_lock: socket_lock,
+            })
         }
         #[cfg(windows)]
         {
@@ -157,7 +308,18 @@ impl IpcListener {
                 .reject_remote_clients(true)
                 .create(&pipe_name)
                 .with_context(|| format!("failed to bind Olem daemon Named Pipe {pipe_name}"))?;
-            Ok(Self { pipe_name, current })
+            // Pre-create a standby pipe instance so there is never a 0-listener handoff gap.
+            let standby = ServerOptions::new()
+                .reject_remote_clients(true)
+                .create(&pipe_name)
+                .with_context(|| {
+                    format!("failed to create standby Olem daemon Named Pipe {pipe_name}")
+                })?;
+            Ok(Self {
+                pipe_name,
+                current,
+                standby,
+            })
         }
     }
 
@@ -171,10 +333,11 @@ impl IpcListener {
         {
             use tokio::net::windows::named_pipe::ServerOptions;
             self.current.connect().await?;
-            let next = ServerOptions::new()
+            let fresh_standby = ServerOptions::new()
                 .reject_remote_clients(true)
                 .create(&self.pipe_name)?;
-            let connected = std::mem::replace(&mut self.current, next);
+            let next_current = std::mem::replace(&mut self.standby, fresh_standby);
+            let connected = std::mem::replace(&mut self.current, next_current);
             Ok(IpcStream::NamedPipeServer(connected))
         }
     }
@@ -196,6 +359,7 @@ pub fn cleanup_endpoint_file(endpoint: &Path) {
     #[cfg(unix)]
     {
         let _ = std::fs::remove_file(endpoint);
+        let _ = std::fs::remove_file(endpoint_lock_path(endpoint));
     }
     #[cfg(windows)]
     {
@@ -203,7 +367,8 @@ pub fn cleanup_endpoint_file(endpoint: &Path) {
     }
 }
 
-/// Cleans up abandoned `olem-*.sock` files in `temp_dir()` left behind by SIGKILLed processes.
+/// Cleans up abandoned `olem-*.sock` files in `temp_dir()` left behind by SIGKILLed processes
+/// using non-blocking `flock` on the companion `.sock.lock` file — never probing live sockets.
 pub fn sweep_stale_ipc_endpoints() -> usize {
     #[cfg(unix)]
     {
@@ -213,7 +378,6 @@ pub fn sweep_stale_ipc_endpoints() -> usize {
             return 0;
         };
         let mut removed = 0usize;
-        let now = std::time::SystemTime::now();
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name_s) = name.to_str() else {
@@ -228,17 +392,21 @@ pub fn sweep_stale_ipc_endpoints() -> usize {
             if !meta.file_type().is_socket() {
                 continue;
             }
-            if let Ok(modified) = meta.modified()
-                && now.duration_since(modified).unwrap_or_default() < Duration::from_secs(10)
-            {
-                continue;
-            }
             let p = entry.path();
-            if let Err(err) = std::os::unix::net::UnixStream::connect(&p)
-                && err.kind() == std::io::ErrorKind::ConnectionRefused
-                && std::fs::remove_file(&p).is_ok()
-            {
-                removed += 1;
+            let lock_p = endpoint_lock_path(&p);
+            if lock_p.exists() {
+                let Ok(lf) = std::fs::OpenOptions::new().read(true).write(true).open(&lock_p)
+                else {
+                    continue;
+                };
+                if !try_flock_exclusive(&lf) {
+                    // Companion lock is actively held by a live daemon; never probe the socket.
+                    continue;
+                }
+                if std::fs::remove_file(&p).is_ok() {
+                    let _ = std::fs::remove_file(&lock_p);
+                    removed += 1;
+                }
             }
         }
         removed
@@ -255,6 +423,7 @@ pub fn send_daemon_sync(
     req: &DaemonRequest,
     timeout: Duration,
 ) -> Result<DaemonResponse> {
+    let encoded = serde_json::to_vec(req)?;
     #[cfg(unix)]
     {
         let mut stream = std::os::unix::net::UnixStream::connect(endpoint)
@@ -262,58 +431,41 @@ pub fn send_daemon_sync(
         let _ = stream.set_write_timeout(Some(timeout));
         let _ = stream.set_read_timeout(Some(timeout));
 
-        let mut line = serde_json::to_string(req)?;
-        line.push('\n');
-        stream.write_all(line.as_bytes())?;
-        stream.flush()?;
-
-        let mut reader = BufReader::new(stream);
-        let mut resp_line = String::new();
-        let n = reader.read_line(&mut resp_line)?;
-        if n == 0 {
+        write_ipc_frame_sync(&mut stream, &encoded, MAX_IPC_REQUEST_BYTES)?;
+        let Some(resp_bytes) = read_ipc_frame_sync(&mut stream, MAX_IPC_RESPONSE_BYTES)? else {
             anyhow::bail!("daemon closed connection");
-        }
-        let resp: DaemonResponse = serde_json::from_str(resp_line.trim())?;
+        };
+        let resp: DaemonResponse = serde_json::from_slice(&resp_bytes)?;
         Ok(resp)
     }
     #[cfg(windows)]
     {
         let mut file = open_windows_pipe_sync(endpoint, timeout)?;
-        let mut line = serde_json::to_string(req)?;
-        line.push('\n');
-        file.write_all(line.as_bytes())?;
-        file.flush()?;
-
-        let mut reader = BufReader::new(file);
-        let mut resp_line = String::new();
-        let n = reader.read_line(&mut resp_line)?;
-        if n == 0 {
+        write_ipc_frame_sync(&mut file, &encoded, MAX_IPC_REQUEST_BYTES)?;
+        let Some(resp_bytes) = read_ipc_frame_sync(&mut file, MAX_IPC_RESPONSE_BYTES)? else {
             anyhow::bail!("daemon closed connection");
-        }
-        let resp: DaemonResponse = serde_json::from_str(resp_line.trim())?;
+        };
+        let resp: DaemonResponse = serde_json::from_slice(&resp_bytes)?;
         Ok(resp)
     }
 }
 
 /// Fire-and-forget synchronous IPC notification used by `<12ms` PreCompact hooks.
 pub fn send_daemon_oneway_sync(endpoint: &Path, req: &DaemonRequest, timeout: Duration) {
+    let Ok(encoded) = serde_json::to_vec(req) else {
+        return;
+    };
     #[cfg(unix)]
     {
         if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(endpoint) {
             let _ = stream.set_write_timeout(Some(timeout));
-            if let Ok(encoded) = serde_json::to_string(req) {
-                let _ = writeln!(stream, "{encoded}");
-                let _ = stream.flush();
-            }
+            let _ = write_ipc_frame_sync(&mut stream, &encoded, MAX_IPC_REQUEST_BYTES);
         }
     }
     #[cfg(windows)]
     {
         if let Ok(mut file) = open_windows_pipe_sync(endpoint, timeout) {
-            if let Ok(encoded) = serde_json::to_string(req) {
-                let _ = writeln!(file, "{encoded}");
-                let _ = file.flush();
-            }
+            let _ = write_ipc_frame_sync(&mut file, &encoded, MAX_IPC_REQUEST_BYTES);
         }
     }
 }

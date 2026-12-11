@@ -1,3 +1,4 @@
+pub use olem_proto::arena_csr;
 pub mod cochange;
 pub(crate) mod fswatch;
 pub mod grammars;
@@ -18,6 +19,7 @@ pub mod slice;
 pub mod trigram;
 pub mod warpgrep;
 
+pub use olem_proto::{CompactEdge, CompactExport, CsrSemanticGraph, StringArena};
 pub use cochange::{
     COCHANGE_MAX_COMMITS, COCHANGE_MAX_FILES_PER_COMMIT, COCHANGE_MIN_CONFIDENCE,
     COCHANGE_MIN_SUPPORT, compute_cochanges,
@@ -27,7 +29,7 @@ pub use grammars::{AstLang, parse_tree, ts_language};
 pub use impact::{ImpactInput, analyze_impact, analyze_impact_shared};
 pub use map::{
     L0RepoMap, build_l0_map, build_l0_map_fast, cached_global_gitignore, compute_worktree_l0_stamp,
-    configure_repo_walker,
+    configure_repo_walker, walk_repo_files,
 };
 pub use outline::{
     SymbolSpan, extract_go_receiver_type, extract_outline, find_import_block_span,
@@ -38,6 +40,7 @@ pub use search::{
     invalidate_walk_cache_for_root, is_sensitive_path,
 };
 pub use scip_wire::{compute_scip_stamps, index_external_scip_worktree};
+pub use semantic_common::{AllSemanticStamps, compute_all_semantic_stamps};
 pub use semantic_cpp::{compute_cpp_stamps, index_cpp_worktree};
 pub use semantic_go::{compute_go_stamps, index_go_worktree};
 pub use semantic_java::{compute_java_stamps, index_java_worktree};

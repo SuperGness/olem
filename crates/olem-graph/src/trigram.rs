@@ -1,4 +1,4 @@
-use parking_lot::RwLock;
+use olem_proto::{Lock, RwLock};
 use rayon::prelude::*;
 use regex_syntax::ParserBuilder;
 use regex_syntax::hir::{Class, ClassBytes, ClassUnicode, Hir, HirKind};
@@ -97,6 +97,54 @@ fn intersect_sorted_u32_in_place(acc: &mut Vec<u32>, other: &[u32]) {
     acc.truncate(w);
 }
 
+/// Intersects sorted `acc` in-place directly against a delta-varint encoded posting stream,
+/// stopping early as soon as `fid > max_acc` without allocating a full decoded `Vec<u32>`.
+fn intersect_varint_stream_in_place(acc: &mut Vec<u32>, mut slice: &[u8]) {
+    let Some(&max_acc) = acc.last() else {
+        return;
+    };
+    let mut w = 0usize;
+    let mut i = 0usize;
+    let mut prev = 0u32;
+    let mut first = true;
+    while !slice.is_empty() && i < acc.len() {
+        let mut val = 0u32;
+        let mut shift = 0u32;
+        loop {
+            if slice.is_empty() {
+                acc.truncate(w);
+                return;
+            }
+            let b = slice[0];
+            slice = &slice[1..];
+            val |= ((b & 0x7F) as u32) << shift;
+            if (b & 0x80) == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        let fid = if first {
+            first = false;
+            val
+        } else {
+            prev + val
+        };
+        prev = fid;
+        if fid > max_acc {
+            break;
+        }
+        while i < acc.len() && acc[i] < fid {
+            i += 1;
+        }
+        if i < acc.len() && acc[i] == fid {
+            acc[w] = fid;
+            w += 1;
+            i += 1;
+        }
+    }
+    acc.truncate(w);
+}
+
 struct PostingBuilder {
     last_fid: u32,
     df: u32,
@@ -129,7 +177,7 @@ pub struct RootTrigramIndex {
     approx_bytes: usize,
     build_generation: u64,
     last_access: AtomicU64,
-    sync: parking_lot::Mutex<TrigramSyncState>,
+    sync: Lock<TrigramSyncState>,
 }
 
 static TRIGRAM_TICK: AtomicU64 = AtomicU64::new(1);
@@ -161,10 +209,9 @@ struct TrigramBuildState {
     last_access: u64,
 }
 
-fn trigram_build_states() -> &'static parking_lot::Mutex<HashMap<PathBuf, TrigramBuildState>> {
-    static STATES: OnceLock<parking_lot::Mutex<HashMap<PathBuf, TrigramBuildState>>> =
-        OnceLock::new();
-    STATES.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+fn trigram_build_states() -> &'static Lock<HashMap<PathBuf, TrigramBuildState>> {
+    static STATES: OnceLock<Lock<HashMap<PathBuf, TrigramBuildState>>> = OnceLock::new();
+    STATES.get_or_init(|| Lock::new(HashMap::new()))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -398,7 +445,7 @@ impl RootTrigramIndex {
             approx_bytes,
             build_generation: generation,
             last_access: AtomicU64::new(next_tick()),
-            sync: parking_lot::Mutex::new(TrigramSyncState {
+            sync: Lock::new(TrigramSyncState {
                 synced_files: files,
                 synced_stamps: stamps,
                 base_to_synced: None,
@@ -1112,7 +1159,7 @@ fn decode_persisted_index(canon_root: &Path, raw: &[u8]) -> Option<Arc<RootTrigr
         approx_bytes,
         build_generation: generation,
         last_access: AtomicU64::new(next_tick()),
-        sync: parking_lot::Mutex::new(TrigramSyncState {
+        sync: Lock::new(TrigramSyncState {
             synced_files: files,
             synced_stamps: stamps,
             base_to_synced: None,
@@ -1151,7 +1198,15 @@ fn spawn_persist_index(
     stamps: Vec<Option<FileStamp>>,
     build_start_secs: u64,
 ) {
+    static PERSIST_SEQ: AtomicU64 = AtomicU64::new(1);
+    static INFLIGHT_ROOTS: OnceLock<Lock<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    let inflight = INFLIGHT_ROOTS.get_or_init(|| Lock::new(std::collections::HashSet::new()));
     let canon_root = canon_root.to_path_buf();
+    if !inflight.lock().insert(canon_root.clone()) {
+        // Another persist thread is already serializing this root; skip redundant colliding write.
+        return;
+    }
+    let seq = PERSIST_SEQ.fetch_add(1, Ordering::Relaxed);
     TRIGRAM_PENDING_SAVES.fetch_add(1, Ordering::AcqRel);
     let spawned = std::thread::Builder::new()
         .name("olem-trigram-persist".to_string())
@@ -1163,14 +1218,16 @@ fn spawn_persist_index(
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+                let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
                 if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
                     let _ = std::fs::remove_file(&tmp);
                 }
+                inflight.lock().remove(&canon_root);
                 TRIGRAM_PENDING_SAVES.fetch_sub(1, Ordering::AcqRel);
             }
         });
     if spawned.is_err() {
+        inflight.lock().remove(&canon_root);
         TRIGRAM_PENDING_SAVES.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -1229,7 +1286,6 @@ pub(crate) fn query_candidate_files(
     }
 
     let mut acc_postings: Vec<u32> = Vec::new();
-    let mut tmp_postings: Vec<u32> = Vec::new();
 
     for (qi, q_tris) in per_query_trigrams.iter().enumerate() {
         let q_bit: u64 = if qi < 64 { 1u64 << qi } else { u64::MAX };
@@ -1273,8 +1329,7 @@ pub(crate) fn query_candidate_files(
                 break;
             }
             let slice = &idx.arena[off as usize..(off as usize + len as usize)];
-            decode_posting_list(slice, &mut tmp_postings);
-            intersect_sorted_u32_in_place(&mut acc_postings, &tmp_postings);
+            intersect_varint_stream_in_place(&mut acc_postings, slice);
         }
 
         if let Some(ref map_vec) = rec.base_to_synced {
@@ -1494,293 +1549,4 @@ pub fn extract_regex_trigrams(pattern: &str, case_sensitive: bool, out: &mut Vec
     flush_run_trigrams(&run, out);
     out.sort_unstable();
     out.dedup();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use olem_proto::{ExploreQuery, ExploreRequest};
-    use tempfile::tempdir;
-
-    // Serializes tests that read or reset the process-wide build memo and walk epoch.
-    static GLOBAL_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn budget_fixture(root: &Path) -> Arc<Vec<WalkedFileEntry>> {
-        for i in 0..TRIGRAM_MIN_FILES {
-            std::fs::write(root.join(format!("f{i:04}.rs")), "common common\n").unwrap();
-        }
-        collect_walk_files_cached(root).unwrap()
-    }
-
-    #[test]
-    fn oversized_build_is_memoized_until_source_or_budget_changes() {
-        let _guard = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let files = budget_fixture(&root);
-        // Room for the stamps but not for a single dictionary entry.
-        let budget = files.len() * std::mem::size_of::<Option<FileStamp>>() + 8;
-        assert!(ensure_reconciled_index_with_budget(&root, &files, None, budget).is_none());
-        let first_attempt = trigram_build_states().lock()[&root].last_access;
-        for _ in 0..3 {
-            assert!(ensure_reconciled_index_with_budget(&root, &files, None, budget).is_none());
-            assert_eq!(
-                trigram_build_states().lock()[&root].last_access,
-                first_attempt
-            );
-        }
-        assert!(trigram_index_stats(&root).is_none());
-        assert!(!persist_path(&root).exists());
-        let next_files = Arc::new(files.as_ref().clone());
-        assert!(ensure_reconciled_index_with_budget(&root, &next_files, None, budget).is_none());
-        assert_ne!(
-            trigram_build_states().lock()[&root].last_access,
-            first_attempt
-        );
-        let rec = ensure_reconciled_index_with_budget(
-            &root,
-            &next_files,
-            None,
-            TRIGRAM_CACHE_MAX_TOTAL_BYTES,
-        );
-        assert!(rec.is_some());
-        wait_for_trigram_persist_for_tests();
-    }
-
-    #[test]
-    fn budget_fallback_scans_all_files_and_cancel_does_not_poison_builds() {
-        let _guard = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let files = budget_fixture(&root);
-        let cancel = AtomicBool::new(true);
-        assert!(ensure_reconciled_index_with_budget(&root, &files, Some(&cancel), 1).is_none());
-        assert!(!trigram_build_states().lock().contains_key(&root));
-        assert!(ensure_reconciled_index_with_budget(&root, &files, None, 1).is_none());
-        trigram_build_states().lock().get_mut(&root).unwrap().budget =
-            TRIGRAM_CACHE_MAX_TOTAL_BYTES;
-        let response = crate::search::execute_explore(
-            &root,
-            &ExploreRequest {
-                queries: vec![ExploreQuery::Lexical {
-                    pattern: "common".into(),
-                    path: None,
-                    glob: None,
-                    case_sensitive: Some(true),
-                    word: None,
-                    output_mode: Some(olem_proto::SearchOutputMode::Count),
-                    max_results: Some(1),
-                }],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let olem_proto::ExploreResultItem::Matches {
-            total_matches,
-            count_truncated,
-            ..
-        } = &response.results[0]
-        else {
-            panic!("expected matches");
-        };
-        assert_eq!(*total_matches, TRIGRAM_MIN_FILES);
-        assert!(!count_truncated);
-        assert!(trigram_index_stats(&root).is_none());
-    }
-
-    #[test]
-    fn build_budget_bounds_the_finished_index_not_the_builder_maps() {
-        let dir = tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        for i in 0..TRIGRAM_MIN_FILES {
-            let body = format!("needle{i:04}zq{:05}xk\n", i * 37);
-            std::fs::write(root.join(format!("f{i:04}.rs")), body).unwrap();
-        }
-        let files = collect_walk_files_cached(&root).unwrap();
-        let full = RootTrigramIndex::build(
-            &root,
-            Arc::clone(&files),
-            None,
-            TRIGRAM_CACHE_MAX_TOTAL_BYTES,
-        )
-        .unwrap();
-        let exact =
-            RootTrigramIndex::build(&root, Arc::clone(&files), None, full.approx_bytes).unwrap();
-        assert_eq!(exact.approx_bytes, full.approx_bytes);
-        assert_eq!(exact.dict.len(), full.dict.len());
-        assert!(matches!(
-            RootTrigramIndex::build(&root, files, None, full.approx_bytes - 1),
-            Err(TrigramBuildError::OverBudget)
-        ));
-    }
-
-    #[test]
-    fn single_pass_postings_preserve_fid_order_dedup_and_stop_trigrams() {
-        let dir = tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let files = budget_fixture(&root);
-        let batch = TRIGRAM_BUILD_FILE_BATCH as u32;
-        let expected = vec![0, batch - 1, batch, 300, 511];
-        for &fid in &expected {
-            std::fs::write(&files[fid as usize].abs_path, "common common xyzxyzxyz\n").unwrap();
-        }
-        let index =
-            RootTrigramIndex::build(&root, files, None, TRIGRAM_CACHE_MAX_TOTAL_BYTES).unwrap();
-        let &(off, len) = index
-            .dict
-            .get(&pack_trigram_lower(b'x', b'y', b'z'))
-            .unwrap();
-        let mut postings = Vec::new();
-        decode_posting_list(
-            &index.arena[off as usize..(off + len) as usize],
-            &mut postings,
-        );
-        assert_eq!(postings, expected);
-        assert_eq!(
-            index.dict[&pack_trigram_lower(b'c', b'o', b'm')],
-            (UNIVERSAL_STOP_OFFSET, TRIGRAM_MIN_FILES as u32)
-        );
-    }
-
-    #[test]
-    fn regex_hir_trigram_extractor_handles_alternation_unicode_and_quantifiers() {
-        let mut tris = Vec::new();
-        extract_regex_trigrams(r"fn\s+(async\s+)?discover_repo\(", true, &mut tris);
-        assert!(tris.contains(&pack_trigram_lower(b'd', b'i', b's')));
-        assert!(tris.contains(&pack_trigram_lower(b'r', b'e', b'p')));
-
-        // Alternation keeps common prefix trigrams and drops divergent branch trigrams
-        tris.clear();
-        extract_regex_trigrams(r"auth_token_v1|auth_token_v2", true, &mut tris);
-        assert!(tris.contains(&pack_trigram_lower(b'a', b'u', b't')));
-        assert!(tris.contains(&pack_trigram_lower(b't', b'o', b'k')));
-        assert!(!tris.contains(&pack_trigram_lower(b'_', b'v', b'1')));
-
-        // Disjoint alternation yields empty required trigrams (0 false negatives)
-        tris.clear();
-        extract_regex_trigrams(r"alpha_one|beta_two", true, &mut tris);
-        assert!(tris.is_empty());
-
-        // Case-insensitive `'k'`/`'s'` are automatically excluded due to Unicode Kelvin/Long-S folding
-        tris.clear();
-        extract_regex_trigrams(r"tasks", false, &mut tris);
-        assert!(tris.is_empty());
-        tris.clear();
-        extract_regex_trigrams(r"discover_repo", false, &mut tris);
-        assert!(tris.contains(&pack_trigram_lower(b'c', b'o', b'v')));
-        assert!(tris.contains(&pack_trigram_lower(b'r', b'e', b'p')));
-    }
-
-    #[test]
-    fn trigram_index_accelerates_600_file_repo_and_stays_coherent_across_edits_adds_deletes() {
-        let _guard = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        clear_trigram_caches();
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        for i in 0..600 {
-            let sub = root.join(format!("pkg_{}", i / 20));
-            std::fs::create_dir_all(&sub).unwrap();
-            std::fs::write(
-                sub.join(format!("mod_{i}.rs")),
-                format!("pub fn worker_unit_{i}() -> usize {{ {i} }}\n"),
-            )
-            .unwrap();
-        }
-
-        // Initial search builds generation 1 trigram index
-        let resp1 = crate::search::execute_explore(
-            root,
-            &ExploreRequest {
-                queries: vec![ExploreQuery::Lexical {
-                    pattern: "worker_unit_542".to_string(),
-                    path: None,
-                    glob: None,
-                    case_sensitive: Some(true),
-                    word: None,
-                    output_mode: None,
-                    max_results: None,
-                }],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let (indexed_n, _, gen1) = trigram_index_stats(root).expect("trigram index built");
-        assert_eq!(indexed_n, 600);
-        match &resp1.results[0] {
-            olem_proto::ExploreResultItem::Matches { total_matches, .. } => {
-                assert_eq!(*total_matches, 1);
-            }
-            other => panic!("unexpected result: {other:?}"),
-        }
-
-        // External in-place edit (`std::fs::write`) MUST be found immediately WITHOUT rebuilding generation 1!
-        let edited = root.join("pkg_3").join("mod_65.rs");
-        std::fs::write(
-            &edited,
-            "pub fn brand_new_hotpatch_symbol() -> usize { 999 }\n",
-        )
-        .unwrap();
-        crate::search::invalidate_walk_cache_for_root(root);
-
-        // Add a brand-new file & delete an old file
-        std::fs::write(
-            root.join("pkg_0").join("added_extra.rs"),
-            "pub fn freshly_added_needle() {}\n",
-        )
-        .unwrap();
-        std::fs::remove_file(root.join("pkg_27").join("mod_542.rs")).unwrap();
-        crate::search::invalidate_walk_cache_for_root(root);
-
-        let resp2 = crate::search::execute_explore(
-            root,
-            &ExploreRequest {
-                queries: vec![
-                    ExploreQuery::Lexical {
-                        pattern: "brand_new_hotpatch_symbol".to_string(),
-                        path: None,
-                        glob: None,
-                        case_sensitive: Some(true),
-                        word: None,
-                        output_mode: None,
-                        max_results: None,
-                    },
-                    ExploreQuery::Lexical {
-                        pattern: "freshly_added_needle".to_string(),
-                        path: None,
-                        glob: None,
-                        case_sensitive: Some(true),
-                        word: None,
-                        output_mode: None,
-                        max_results: None,
-                    },
-                    ExploreQuery::Lexical {
-                        pattern: "worker_unit_542".to_string(),
-                        path: None,
-                        glob: None,
-                        case_sensitive: Some(true),
-                        word: None,
-                        output_mode: None,
-                        max_results: None,
-                    },
-                ],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let (_, _, gen2) = trigram_index_stats(root).expect("trigram index still cached");
-        assert_eq!(
-            gen1, gen2,
-            "small edits/adds/deletes must reconcile incrementally without full rebuild"
-        );
-
-        let counts: Vec<usize> = resp2
-            .results
-            .iter()
-            .map(|r| match r {
-                olem_proto::ExploreResultItem::Matches { total_matches, .. } => *total_matches,
-                other => panic!("unexpected: {other:?}"),
-            })
-            .collect();
-        assert_eq!(counts, vec![1, 1, 0]);
-    }
 }

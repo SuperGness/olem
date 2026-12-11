@@ -4,7 +4,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 
 ## Summary
 
-- **External runtime & build crates audited**: 355
+- **External runtime & build crates audited**: 306
 - **Cargo legacy `/` separator crates parsed as SPDX `OR`**: 10
 - **Multi-license crates with copyleft branch excluded via permissive `OR` selection**: 2
 - **`uluru` (MPL-2.0) present in dependency graph**: No (verified absent)
@@ -74,7 +74,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `bitflags` | `1.3.2` | `MIT/Apache-2.0` | `MIT` |
 | `bitflags` | `2.13.2` | `MIT OR Apache-2.0` | `MIT` |
 | `blake3` | `1.8.9` | `CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception` | `Apache-2.0` |
-| `block-buffer` | `0.12.1` | `MIT OR Apache-2.0` | `MIT` |
 | `borsh` | `1.8.1` | `MIT OR Apache-2.0` | `MIT` |
 | `borsh-derive` | `1.8.1` | `Apache-2.0` | `Apache-2.0` |
 | `bstr` | `1.14.0` | `MIT OR Apache-2.0` | `MIT` |
@@ -93,7 +92,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `cobs` | `0.3.0` | `MIT OR Apache-2.0` | `MIT` |
 | `colorchoice` | `1.0.5` | `MIT OR Apache-2.0` | `MIT` |
 | `compact_str` | `0.10.0` | `MIT` | `MIT` |
-| `const-oid` | `0.10.3` | `Apache-2.0 OR MIT` | `MIT` |
 | `constant_time_eq` | `0.6.2` | `CC0-1.0 OR MIT-0 OR Apache-2.0` | `Apache-2.0` |
 | `core_detect` | `1.0.0` | `MIT/Apache-2.0` | `MIT` |
 | `cow-utils` | `0.1.3` | `MIT` | `MIT` |
@@ -103,17 +101,13 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `crossbeam-deque` | `0.8.8` | `MIT OR Apache-2.0` | `MIT` |
 | `crossbeam-epoch` | `0.9.21` | `MIT OR Apache-2.0` | `MIT` |
 | `crossbeam-utils` | `0.8.23` | `MIT OR Apache-2.0` | `MIT` |
-| `crypto-common` | `0.2.2` | `MIT OR Apache-2.0` | `MIT` |
-| `dashmap` | `6.2.1` | `MIT` | `MIT` |
 | `defmt` | `0.3.101` | `MIT OR Apache-2.0` | `MIT` |
 | `defmt` | `1.2.0` | `MIT OR Apache-2.0` | `MIT` |
 | `defmt-macros` | `1.2.0` | `MIT OR Apache-2.0` | `MIT` |
 | `defmt-parser` | `1.1.0` | `MIT OR Apache-2.0` | `MIT` |
-| `digest` | `0.11.3` | `MIT OR Apache-2.0` | `MIT` |
 | `displaydoc` | `0.2.7` | `MIT OR Apache-2.0` | `MIT` |
 | `dragonbox_ecma` | `0.1.12` | `Apache-2.0 WITH LLVM-exception OR BSL-1.0` | `Apache-2.0 WITH LLVM-exception` |
 | `dunce` | `1.0.5` | `CC0-1.0 OR MIT-0 OR Apache-2.0` | `Apache-2.0` |
-| `dyn-clone` | `1.0.20` | `MIT OR Apache-2.0` | `MIT` |
 | `either` | `1.19.0` | `MIT OR Apache-2.0` | `MIT` |
 | `embedded-io` | `0.4.0` | `MIT OR Apache-2.0` | `MIT` |
 | `embedded-io` | `0.6.1` | `MIT OR Apache-2.0` | `MIT` |
@@ -130,13 +124,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `find-msvc-tools` | `0.1.16` | `MIT OR Apache-2.0` | `MIT` |
 | `fnv` | `1.0.7` | `Apache-2.0 / MIT` | `MIT` |
 | `foldhash` | `0.2.0` | `Zlib` | `Zlib` |
-| `futures` | `0.3.34` | `MIT OR Apache-2.0` | `MIT` |
-| `futures-channel` | `0.3.34` | `MIT OR Apache-2.0` | `MIT` |
 | `futures-core` | `0.3.34` | `MIT OR Apache-2.0` | `MIT` |
-| `futures-executor` | `0.3.34` | `MIT OR Apache-2.0` | `MIT` |
-| `futures-io` | `0.3.34` | `MIT OR Apache-2.0` | `MIT` |
-| `futures-macro` | `0.3.34` | `MIT OR Apache-2.0` | `MIT` |
-| `futures-sink` | `0.3.34` | `MIT OR Apache-2.0` | `MIT` |
 | `futures-task` | `0.3.34` | `MIT OR Apache-2.0` | `MIT` |
 | `futures-util` | `0.3.34` | `MIT OR Apache-2.0` | `MIT` |
 | `getrandom` | `0.4.3` | `MIT OR Apache-2.0` | `MIT` |
@@ -151,7 +139,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `gix-config-value` | `0.21.2` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-date` | `0.19.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-diff` | `0.71.0` | `MIT OR Apache-2.0` | `MIT` |
-| `gix-dir` | `0.33.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-discover` | `0.58.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-encoding` | `0.1.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-error` | `0.5.3` | `MIT OR Apache-2.0` | `MIT` |
@@ -160,8 +147,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `gix-glob` | `0.30.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-hash` | `0.29.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-hashtable` | `0.19.0` | `MIT OR Apache-2.0` | `MIT` |
-| `gix-ignore` | `0.25.0` | `MIT OR Apache-2.0` | `MIT` |
-| `gix-imara-diff` | `0.3.4` | `Apache-2.0` | `Apache-2.0` |
 | `gix-index` | `0.59.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-lock` | `27.0.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-macros` | `0.2.2` | `MIT OR Apache-2.0` | `MIT` |
@@ -172,7 +157,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `gix-packetline` | `0.24.2` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-parallel` | `0.50.2` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-path` | `0.14.2` | `MIT OR Apache-2.0` | `MIT` |
-| `gix-pathspec` | `0.23.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-protocol` | `0.69.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-quote` | `0.10.2` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-ref` | `0.70.0` | `MIT OR Apache-2.0` | `MIT` |
@@ -181,8 +165,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `gix-revwalk` | `0.39.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-sec` | `0.17.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-shallow` | `0.16.0` | `MIT OR Apache-2.0` | `MIT` |
-| `gix-status` | `0.38.0` | `MIT OR Apache-2.0` | `MIT` |
-| `gix-submodule` | `0.37.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-tempfile` | `27.0.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-trace` | `0.3.2` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-transport` | `0.63.0` | `MIT OR Apache-2.0` | `MIT` |
@@ -190,19 +172,16 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `gix-url` | `0.41.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-utils` | `0.5.3` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-validate` | `0.13.2` | `MIT OR Apache-2.0` | `MIT` |
-| `gix-worktree` | `0.60.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-worktree-stream` | `0.40.0` | `MIT OR Apache-2.0` | `MIT` |
 | `gix-zlib` | `0.4.1` | `MIT OR Apache-2.0` | `MIT` |
 | `globset` | `0.4.22` | `Unlicense OR MIT` | `MIT` |
 | `grep-matcher` | `0.1.10` | `Unlicense OR MIT` | `MIT` |
 | `grep-regex` | `0.1.15` | `Unlicense OR MIT` | `MIT` |
 | `grep-searcher` | `0.1.18` | `Unlicense OR MIT` | `MIT` |
-| `hashbrown` | `0.14.5` | `MIT OR Apache-2.0` | `MIT` |
 | `hashbrown` | `0.16.1` | `MIT OR Apache-2.0` | `MIT` |
 | `hashbrown` | `0.17.2` | `MIT OR Apache-2.0` | `MIT` |
 | `heck` | `0.5.0` | `MIT OR Apache-2.0` | `MIT` |
 | `hmac-sha1-compact` | `1.1.9` | `ISC` | `ISC` |
-| `hybrid-array` | `0.4.15` | `MIT OR Apache-2.0` | `MIT` |
 | `icu_collections` | `2.4.0` | `Unicode-3.0` | `Unicode-3.0` |
 | `icu_locale_core` | `2.4.0` | `Unicode-3.0` | `Unicode-3.0` |
 | `icu_locale_fallback` | `2.4.0` | `Unicode-3.0` | `Unicode-3.0` |
@@ -222,7 +201,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `jiff-tzdb-platform` | `1.0.0` | `Unlicense OR MIT` | `MIT` |
 | `js-sys` | `0.3.107` | `MIT OR Apache-2.0` | `MIT` |
 | `json-escape-simd` | `3.1.3` | `MIT` | `MIT` |
-| `lazy_static` | `1.5.1` | `MIT OR Apache-2.0` | `MIT` |
 | `libc` | `0.2.191` | `MIT OR Apache-2.0` | `MIT` |
 | `libsqlite3-sys` | `0.40.0` | `MIT` | `MIT` |
 | `linux-raw-sys` | `0.12.1` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | `MIT` |
@@ -230,7 +208,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `lock_api` | `0.4.14` | `MIT OR Apache-2.0` | `MIT` |
 | `lock_api` | `0.5.0` | `MIT OR Apache-2.0` | `MIT` |
 | `log` | `0.4.35` | `MIT OR Apache-2.0` | `MIT` |
-| `matchers` | `0.2.0` | `MIT` | `MIT` |
 | `memchr` | `2.8.3` | `Unlicense OR MIT` | `MIT` |
 | `memmap2` | `0.9.12` | `MIT OR Apache-2.0` | `MIT` |
 | `miniz_oxide` | `0.9.1` | `MIT OR Zlib OR Apache-2.0` | `MIT` |
@@ -238,7 +215,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `multiversion_no_op` | `1.0.0` | `Apache-2.0 OR MIT` | `MIT` |
 | `nonempty` | `0.12.0` | `MIT` | `MIT` |
 | `nonmax` | `0.5.5` | `MIT OR Apache-2.0` | `MIT` |
-| `nu-ansi-term` | `0.50.3` | `MIT` | `MIT` |
 | `num-bigint` | `0.5.1` | `MIT OR Apache-2.0` | `MIT` |
 | `num-integer` | `0.1.47` | `MIT OR Apache-2.0` | `MIT` |
 | `num-traits` | `0.2.19` | `MIT OR Apache-2.0` | `MIT` |
@@ -272,7 +248,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `parking_lot` | `0.13.0` | `MIT OR Apache-2.0` | `MIT` |
 | `parking_lot_core` | `0.10.0` | `MIT OR Apache-2.0` | `MIT` |
 | `parking_lot_core` | `0.9.12` | `MIT OR Apache-2.0` | `MIT` |
-| `pastey` | `0.2.3` | `MIT OR Apache-2.0` | `MIT` |
 | `percent-encoding` | `2.3.2` | `MIT OR Apache-2.0` | `MIT` |
 | `phf` | `0.14.0` | `MIT` | `MIT` |
 | `phf_generator` | `0.14.0` | `MIT` | `MIT` |
@@ -293,13 +268,10 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `rayon-core` | `1.13.0` | `MIT OR Apache-2.0` | `MIT` |
 | `redox_syscall` | `0.5.18` | `MIT` | `MIT` |
 | `redox_syscall` | `0.9.5` | `MIT` | `MIT` |
-| `ref-cast` | `1.0.27` | `MIT OR Apache-2.0` | `MIT` |
-| `ref-cast-impl` | `1.0.27` | `MIT OR Apache-2.0` | `MIT` |
 | `regex` | `1.13.2` | `MIT OR Apache-2.0` | `MIT` |
 | `regex-automata` | `0.4.19` | `MIT OR Apache-2.0` | `MIT` |
 | `regex-syntax` | `0.8.12` | `MIT OR Apache-2.0` | `MIT` |
 | `relative-path` | `2.0.4` | `MIT OR Apache-2.0` | `MIT` |
-| `rmcp` | `3.12.0` | `Apache-2.0` | `Apache-2.0` |
 | `ropey` | `1.6.1` | `MIT` | `MIT` |
 | `rquickjs` | `0.15.0` | `MIT` | `MIT` |
 | `rquickjs-core` | `0.15.0` | `MIT` | `MIT` |
@@ -309,20 +281,14 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `rustix` | `1.1.6` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | `MIT` |
 | `rustversion` | `1.0.23` | `MIT OR Apache-2.0` | `MIT` |
 | `same-file` | `1.0.6` | `Unlicense/MIT` | `MIT` |
-| `schemars` | `1.2.3` | `MIT` | `MIT` |
-| `schemars_derive` | `1.2.3` | `MIT` | `MIT` |
 | `scopeguard` | `1.2.0` | `MIT OR Apache-2.0` | `MIT` |
 | `self_cell` | `1.3.0` | `Apache-2.0 OR GPL-2.0-only` | `Apache-2.0` |
 | `seq-macro` | `0.3.6` | `MIT OR Apache-2.0` | `MIT` |
 | `serde` | `1.0.229` | `MIT OR Apache-2.0` | `MIT` |
 | `serde_core` | `1.0.229` | `MIT OR Apache-2.0` | `MIT` |
 | `serde_derive` | `1.0.229` | `MIT OR Apache-2.0` | `MIT` |
-| `serde_derive_internals` | `0.30.0` | `MIT OR Apache-2.0` | `MIT` |
 | `serde_json` | `1.0.154` | `MIT OR Apache-2.0` | `MIT` |
-| `serde_spanned` | `0.6.9` | `MIT OR Apache-2.0` | `MIT` |
 | `sha1dc` | `0.1.5` | `MIT OR Apache-2.0` | `MIT` |
-| `sha2` | `0.11.3` | `MIT OR Apache-2.0` | `MIT` |
-| `sharded-slab` | `0.1.7` | `MIT` | `MIT` |
 | `shlex` | `2.0.1` | `MIT OR Apache-2.0` | `MIT` |
 | `signal-hook-registry` | `1.4.8` | `MIT OR Apache-2.0` | `MIT` |
 | `simdutf8` | `0.1.5` | `MIT OR Apache-2.0` | `MIT` |
@@ -343,24 +309,14 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `textwrap` | `0.16.4` | `MIT` | `MIT` |
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | `MIT` |
 | `thiserror-impl` | `2.0.21` | `MIT OR Apache-2.0` | `MIT` |
-| `thread_local` | `1.1.10` | `MIT OR Apache-2.0` | `MIT` |
 | `tinystr` | `0.8.5` | `Unicode-3.0` | `Unicode-3.0` |
 | `tinyvec` | `1.13.3` | `Zlib OR Apache-2.0 OR MIT` | `MIT` |
 | `tokio` | `1.54.1` | `MIT` | `MIT` |
 | `tokio-macros` | `2.7.2` | `MIT` | `MIT` |
-| `tokio-util` | `0.7.20` | `MIT` | `MIT` |
-| `toml` | `0.8.23` | `MIT OR Apache-2.0` | `MIT` |
-| `toml_datetime` | `0.6.11` | `MIT OR Apache-2.0` | `MIT` |
 | `toml_datetime` | `1.1.3+spec-1.1.0` | `MIT OR Apache-2.0` | `MIT` |
-| `toml_edit` | `0.22.27` | `MIT OR Apache-2.0` | `MIT` |
 | `toml_edit` | `0.25.21+spec-1.1.0` | `MIT OR Apache-2.0` | `MIT` |
 | `toml_parser` | `1.1.7+spec-1.1.0` | `MIT OR Apache-2.0` | `MIT` |
-| `toml_write` | `0.1.2` | `MIT OR Apache-2.0` | `MIT` |
-| `tracing` | `0.1.44` | `MIT` | `MIT` |
-| `tracing-attributes` | `0.1.31` | `MIT` | `MIT` |
-| `tracing-core` | `0.1.36` | `MIT` | `MIT` |
-| `tracing-log` | `0.2.0` | `MIT` | `MIT` |
-| `tracing-subscriber` | `0.3.23` | `MIT` | `MIT` |
+| `toml_writer` | `1.2.0+spec-1.1.0` | `MIT OR Apache-2.0` | `MIT` |
 | `tree-sitter` | `0.27.2` | `MIT` | `MIT` |
 | `tree-sitter-bash` | `0.25.1` | `MIT` | `MIT` |
 | `tree-sitter-c` | `0.24.2` | `MIT` | `MIT` |
@@ -372,9 +328,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `tree-sitter-python` | `0.25.0` | `MIT` | `MIT` |
 | `tree-sitter-rust` | `0.24.2` | `MIT` | `MIT` |
 | `tree-sitter-typescript` | `0.23.2` | `MIT` | `MIT` |
-| `typenum` | `1.20.1` | `MIT OR Apache-2.0` | `MIT` |
 | `unicode-bom` | `2.0.3` | `Apache-2.0` | `Apache-2.0` |
-| `unicode-general-category` | `1.1.0` | `Apache-2.0` | `Apache-2.0` |
 | `unicode-id-start` | `1.5.0` | `(MIT OR Apache-2.0) AND Unicode-3.0` | `MIT AND Unicode-3.0` |
 | `unicode-ident` | `1.0.27` | `(MIT OR Apache-2.0) AND Unicode-3.0` | `MIT AND Unicode-3.0` |
 | `unicode-normalization` | `0.1.26` | `(MIT OR Apache-2.0) AND Unicode-3.0` | `MIT AND Unicode-3.0` |
@@ -383,8 +337,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `utf8_iter` | `1.1.0` | `Apache-2.0 OR MIT` | `MIT` |
 | `utf8parse` | `0.2.2` | `Apache-2.0 OR MIT` | `MIT` |
 | `utf_types` | `1.0.0` | `Apache-2.0 OR MIT` | `MIT` |
-| `uuid` | `1.29.3` | `Apache-2.0 OR MIT` | `MIT` |
-| `valuable` | `0.1.1` | `MIT` | `MIT` |
 | `vcpkg` | `0.2.15` | `MIT/Apache-2.0` | `MIT` |
 | `vsimd` | `0.8.0` | `MIT` | `MIT` |
 | `walkdir` | `2.5.1` | `Unlicense/MIT` | `MIT` |
@@ -396,7 +348,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `winapi-util` | `0.1.11` | `Unlicense OR MIT` | `MIT` |
 | `windows-link` | `0.2.1` | `MIT OR Apache-2.0` | `MIT` |
 | `windows-sys` | `0.61.2` | `MIT OR Apache-2.0` | `MIT` |
-| `winnow` | `0.7.15` | `MIT` | `MIT` |
 | `winnow` | `1.0.5` | `MIT` | `MIT` |
 | `winreg` | `0.56.0` | `MIT` | `MIT` |
 | `writeable` | `0.6.4` | `Unicode-3.0` | `Unicode-3.0` |

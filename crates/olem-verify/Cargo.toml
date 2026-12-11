@@ -17,6 +17,8 @@ olem-store.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
 tokio.workspace = true
 tree-sitter.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
