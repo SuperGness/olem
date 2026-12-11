@@ -7,11 +7,12 @@ pub use daemon::{DaemonClient, DaemonServer, DaemonSessionClient};
 pub use engine::{CommitFaultBoundary, OlemEngine, VerifyStartOutcome};
 pub use installer::{
     DetectedHostInfo, GlobalHostPaths, InstallOptions, InstallReport, OLEM_LOGO_SVG,
-    detect_host_statuses, detect_installed_hosts, detect_workspace_host_statuses,
-    ensure_permanent_global_binary, extract_managed_block_mode, extract_managed_block_version,
-    find_executable_in_path, find_olem_in_path, install_agy, install_agy_global, install_claude,
-    install_claude_global, install_codex, install_codex_global, install_dsh, install_dsh_global,
-    install_dsh_profile, uninstall_agy, uninstall_agy_global, uninstall_claude, uninstall_claude_global,
+    codex_config_has_olem, codex_toml_extract_olem_cmd_args, detect_host_statuses,
+    detect_installed_hosts, detect_workspace_host_statuses, ensure_permanent_global_binary,
+    extract_managed_block_mode, extract_managed_block_version, find_executable_in_path,
+    find_olem_in_path, install_agy, install_agy_global, install_claude, install_claude_global,
+    install_codex, install_codex_global, install_dsh, install_dsh_global, install_dsh_profile,
+    uninstall_agy, uninstall_agy_global, uninstall_claude, uninstall_claude_global,
     uninstall_codex, uninstall_codex_global, uninstall_dsh, uninstall_dsh_global,
     uninstall_dsh_profile,
 };

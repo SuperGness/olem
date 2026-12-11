@@ -128,11 +128,7 @@ fn json_has_olem_mcp(path: &Path) -> bool {
 }
 
 fn toml_has_olem_mcp(path: &Path) -> bool {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| s.parse::<toml::Table>().ok())
-        .and_then(|t| t.get("mcp_servers")?.as_table()?.get("olem").cloned())
-        .is_some()
+    olem_host::codex_config_has_olem(path)
 }
 
 fn dsh_has_olem_patch(dsh_dir: &Path) -> bool {

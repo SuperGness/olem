@@ -358,14 +358,14 @@ impl Sha256 {
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
+        for (&k_i, &w_i) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = h
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(Self::K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(k_i)
+                .wrapping_add(w_i);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -428,15 +428,14 @@ fn detect_target_platform() -> Result<TargetPlatform> {
 
     // On Apple Silicon running inside x86_64 Rosetta, prefer native arm64 binary
     #[cfg(target_os = "macos")]
-    if arch == "x86_64" {
-        if let Ok(out) = Command::new("sysctl")
+    if arch == "x86_64"
+        && let Ok(out) = Command::new("sysctl")
             .args(["-n", "hw.optional.arm64"])
             .output()
-            && out.status.success()
-            && String::from_utf8_lossy(&out.stdout).trim() == "1"
-        {
-            arch = "aarch64";
-        }
+        && out.status.success()
+        && String::from_utf8_lossy(&out.stdout).trim() == "1"
+    {
+        arch = "aarch64";
     }
 
     match (os, arch) {
@@ -551,7 +550,7 @@ fn resolve_latest_release_tag(repo: &str) -> Result<SemVer> {
             if let Some(loc) = stderr
                 .lines()
                 .filter_map(|l| l.trim().strip_prefix("Location:"))
-                .last()
+                .next_back()
                 && let Some(tag) = extract_tag_from_redirect_url(loc)
             {
                 return SemVer::parse(&tag);

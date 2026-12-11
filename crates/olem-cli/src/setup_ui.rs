@@ -552,7 +552,7 @@ fn prompt_host_selection_with_mode(
         let stdin = io::stdin();
         let mut reader = stdin.lock();
         let mut stdout = io::stdout();
-        return prompt_numbered_fallback(&mut reader, &mut stdout, &mut state, version, subtitle);
+        prompt_numbered_fallback(&mut reader, &mut stdout, &mut state, version, subtitle)
     }
 
     #[cfg(windows)]
@@ -566,7 +566,7 @@ fn prompt_host_selection_with_mode(
         let stdin = io::stdin();
         let mut reader = stdin.lock();
         let mut stdout = io::stdout();
-        return prompt_numbered_fallback(&mut reader, &mut stdout, &mut state, version, subtitle);
+        prompt_numbered_fallback(&mut reader, &mut stdout, &mut state, version, subtitle)
     }
 
     #[cfg(not(any(unix, windows)))]
