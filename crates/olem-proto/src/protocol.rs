@@ -130,6 +130,10 @@ pub enum SearchOutputMode {
     Count,
 }
 
+fn default_files_pattern() -> String {
+    "*".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExploreQuery {
@@ -182,12 +186,22 @@ pub enum ExploreQuery {
     },
     Spill {
         spill_id: String,
-        #[serde(default)]
+        #[serde(default, alias = "pattern")]
         query: Option<String>,
         #[serde(default)]
         offset: Option<usize>,
-        #[serde(default)]
+        #[serde(default, alias = "max_results")]
         limit: Option<usize>,
+    },
+    Files {
+        #[serde(default = "default_files_pattern")]
+        pattern: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        glob: Option<String>,
+        #[serde(default)]
+        max_results: Option<usize>,
     },
 }
 

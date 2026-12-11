@@ -230,3 +230,89 @@ async fn retry_with_unreadable_receipt_does_not_repeat_edit() {
         retry_engine.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn p0_explore_files_and_multiword_token_fallback_work() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::write(
+        root.join("src/billing/settlement_batch.rs"),
+        "pub fn settle_batch_rounding(amount: i64) -> i64 {\n    // rounding overflow protection\n    amount.saturating_add(1)\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let engine = OlemEngine::open(root).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                queries: vec![
+                    ExploreQuery::Files {
+                        pattern: "settlebatch".into(),
+                        path: None,
+                        glob: None,
+                        max_results: Some(10),
+                    },
+                    ExploreQuery::Files {
+                        pattern: "*.rs".into(),
+                        path: Some("src/billing".into()),
+                        glob: None,
+                        max_results: Some(10),
+                    },
+                    ExploreQuery::Lexical {
+                        pattern: "settlement rounding overflow".into(),
+                        path: None,
+                        glob: None,
+                        case_sensitive: None,
+                        word: None,
+                        output_mode: None,
+                        max_results: Some(10),
+                    },
+                ],
+                ..Default::default()
+            },
+            Some("p0-s1"),
+        )
+        .await
+        .unwrap();
+
+    let mut saw_fuzzy_file = false;
+    let mut saw_glob_file = false;
+    let mut saw_fallback = false;
+    for item in &resp.results {
+        if let ExploreResultItem::Matches {
+            query_index,
+            pattern,
+            files,
+            matches,
+            ..
+        } = item
+        {
+            match *query_index {
+                0 => {
+                    assert!(
+                        files.iter().any(|f| f == "src/billing/settlement_batch.rs"),
+                        "fuzzy files missing target: {files:?}"
+                    );
+                    saw_fuzzy_file = true;
+                }
+                1 => {
+                    assert_eq!(files.as_slice(), ["src/billing/settlement_batch.rs"]);
+                    saw_glob_file = true;
+                }
+                2 => {
+                    assert!(pattern.ends_with(" [token-fallback]"), "expected fallback tag: {pattern}");
+                    assert!(
+                        matches.iter().any(|m| m.path == "src/billing/settlement_batch.rs"),
+                        "expected multiword fallback hit: {matches:?}"
+                    );
+                    saw_fallback = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_fuzzy_file && saw_glob_file && saw_fallback);
+    engine.shutdown().await;
+}

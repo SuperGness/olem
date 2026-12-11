@@ -68,6 +68,66 @@ fn check_keys(obj: &JsonObject, allowed: &[&str], ctx: &str, example: &str) -> R
     Ok(())
 }
 
+fn take_alias(obj: &mut JsonObject, canonical: &str, alias: &str) {
+    let Some(v) = obj.get(alias) else { return };
+    match obj.get(canonical) {
+        None => {
+            let v = v.clone();
+            obj.remove(alias);
+            obj.insert(canonical.into(), v);
+        }
+        Some(c) if c == v => {
+            obj.remove(alias);
+        }
+        Some(_) => {}
+    }
+}
+
+fn normalize_explore_query(obj: &mut JsonObject, kind: &str) {
+    match kind {
+        "lexical" | "regex" | "ast" | "files" => {
+            take_alias(obj, "pattern", "query");
+            take_alias(obj, "pattern", "args");
+            if obj.contains_key("pattern") {
+                obj.remove("args");
+            }
+            if kind == "files" && !obj.contains_key("pattern") {
+                obj.insert("pattern".into(), Value::String("*".into()));
+            }
+            if !obj.contains_key("path") {
+                let single = match obj.get("paths") {
+                    Some(Value::Array(a)) if a.len() == 1 => a[0].as_str().map(str::to_string),
+                    _ => None,
+                };
+                if let Some(p) = single {
+                    obj.remove("paths");
+                    obj.insert("path".into(), Value::String(p));
+                }
+            }
+        }
+        "git" => {
+            take_alias(obj, "args", "query");
+            take_alias(obj, "args", "pattern");
+            obj.remove("max_results");
+            obj.remove("max_bytes");
+        }
+        "outline" => {
+            if let Some(Value::String(p)) = obj.remove("path")
+                && let Value::Array(a) = obj.entry("paths").or_insert_with(|| Value::Array(Vec::new()))
+                && !a.iter().any(|x| x.as_str() == Some(p.as_str()))
+            {
+                a.push(Value::String(p));
+            }
+            obj.remove("max_results");
+        }
+        "spill" => {
+            take_alias(obj, "query", "pattern");
+            take_alias(obj, "limit", "max_results");
+        }
+        _ => {}
+    }
+}
+
 fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()> {
     match tool {
         "olem_explore" => {
@@ -84,28 +144,34 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                         fail_fast_err("E_INVALID_QUERY", &format!("queries[{i}] must be a JSON object"), r#"{"kind":"lexical","pattern":"target"}"#)
                     })?;
                     if !obj.contains_key("kind") {
-                        let has_pat = obj.get("pattern").is_some_and(Value::is_string);
-                        let has_other = ["args", "spill_id", "paths", "lang", "query"].iter().any(|k| obj.contains_key(*k));
+                        let has_pat = obj.get("pattern").is_some_and(Value::is_string) || obj.get("query").is_some_and(Value::is_string);
+                        let has_other = ["args", "spill_id", "paths", "lang"].iter().any(|k| obj.contains_key(*k));
                         if has_pat && !has_other {
                             obj.insert("kind".into(), Value::String("lexical".into()));
                         } else {
                             return Err(fail_fast_err(
                                 "E_MISSING_QUERY_KIND",
-                                &format!("queries[{i}] requires explicit \"kind\" (lexical|regex|ast|git|outline|spill)"),
+                                &format!("queries[{i}] requires explicit \"kind\" (lexical|regex|ast|files|git|outline|spill)"),
                                 r#"{"kind":"lexical","pattern":"foo"} or {"kind":"git","args":"status --short"}"#,
                             ));
                         }
                     }
-                    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
+                    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
+                    let kind = kind.as_str();
+                    normalize_explore_query(obj, kind);
                     let (allowed, ex): (&[&str], &str) = match kind {
                         "lexical" | "regex" => (
                             &["kind", "pattern", "path", "glob", "case_sensitive", "word", "output_mode", "max_results"],
                             r#"{"kind":"lexical","pattern":"foo","path":"src"}"#,
                         ),
                         "ast" => (&["kind", "pattern", "lang", "path", "glob", "max_results"], r#"{"kind":"ast","pattern":"fn $N()","lang":"rust"}"#),
-                        "git" => (&["kind", "args", "max_bytes"], r#"{"kind":"git","args":"status --short"}"#),
+                        "git" => (&["kind", "args"], r#"{"kind":"git","args":"status --short"}"#),
                         "outline" => (&["kind", "paths"], r#"{"kind":"outline","paths":["src/lib.rs"]}"#),
-                        "spill" => (&["kind", "spill_id", "query", "max_results"], r#"{"kind":"spill","spill_id":"spill-...","query":"error"}"#),
+                        "spill" => (
+                            &["kind", "spill_id", "query", "offset", "limit"],
+                            r#"{"kind":"spill","spill_id":"spill-...","pattern":"error"}"#,
+                        ),
+                        "files" => (&["kind", "pattern", "path", "glob", "max_results"], r#"{"kind":"files","pattern":"mcp.rs"}"#),
                         other => {
                             return Err(fail_fast_err(
                                 "E_INVALID_QUERY_KIND",
@@ -242,7 +308,7 @@ pub fn tool_definitions_with_sidecar(mode: OlemMode, sidecar_active: bool) -> Ve
             "items": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["lexical", "regex", "ast", "git", "outline", "spill"] },
+                    "kind": { "type": "string", "enum": ["lexical", "regex", "ast", "files", "git", "outline", "spill"] },
                     "pattern": { "type": "string" },
                     "path": { "type": "string" },
                     "glob": { "type": "string" },

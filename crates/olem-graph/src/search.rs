@@ -928,6 +928,42 @@ pub fn execute_explore_indexed_cancellable(
                     )),
                 }
             }
+            ExploreQuery::Files {
+                pattern,
+                path,
+                glob,
+                max_results,
+            } => {
+                match execute_files_query(
+                    &canon_root,
+                    pattern,
+                    path.as_deref(),
+                    glob.as_deref(),
+                    *max_results,
+                    &redacted_paths,
+                    cancel,
+                ) {
+                    Ok((total_matches, files)) => ordered_results.push((
+                        idx,
+                        ExploreResultItem::Matches {
+                            query_index: idx,
+                            pattern: pattern.clone(),
+                            total_matches,
+                            count_truncated: false,
+                            matches: Vec::new(),
+                            files,
+                            not_shown: Vec::new(),
+                        },
+                    )),
+                    Err(msg) => ordered_results.push((
+                        idx,
+                        ExploreResultItem::Error {
+                            query_index: idx,
+                            message: msg,
+                        },
+                    )),
+                }
+            }
             ExploreQuery::Outline { .. } | ExploreQuery::Spill { .. } => {}
         }
     }
@@ -2806,6 +2842,325 @@ fn resolve_safe_path_with_canon(canon_root: &Path, sub: &str) -> Option<PathBuf>
 pub(crate) fn collect_walk_files_cached(canon_root: &Path) -> Result<Arc<Vec<WalkedFileEntry>>> {
     let redacted = Mutex::new(Vec::new());
     collect_walk_files(canon_root, None, None, &redacted, None)
+}
+
+fn fuzzy_subsequence_score(haystack_lower: &str, needle_lower: &str) -> Option<i32> {
+    if needle_lower.is_empty() {
+        return Some(0);
+    }
+    let hb = haystack_lower.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.len() > hb.len() {
+        return None;
+    }
+    let mut hi = 0usize;
+    let mut score = 0i32;
+    let mut prev_match: Option<usize> = None;
+    for &b in nb {
+        let mut found = None;
+        while hi < hb.len() {
+            if hb[hi] == b {
+                found = Some(hi);
+                hi += 1;
+                break;
+            }
+            hi += 1;
+        }
+        let pos = found?;
+        score += 10;
+        if let Some(prev) = prev_match {
+            if pos == prev + 1 {
+                score += 18;
+            } else {
+                score -= ((pos - prev - 1).min(8)) as i32;
+            }
+        }
+        if pos == 0 || matches!(hb[pos - 1], b'/' | b'_' | b'-' | b'.') {
+            score += 14;
+        }
+        prev_match = Some(pos);
+    }
+    Some(score.max(1))
+}
+
+fn fuzzy_path_score(rel_path: &str, pattern: &str) -> Option<i32> {
+    let pat = pattern.trim();
+    if pat.is_empty() || pat == "*" {
+        return Some(1);
+    }
+    let pat_lower = pat.to_ascii_lowercase();
+    let rel_lower = rel_path.to_ascii_lowercase();
+    let basename_lower = rel_lower.rsplit('/').next().unwrap_or(&rel_lower);
+    let len_penalty = (rel_path.len() as i32).min(120) / 4;
+
+    if basename_lower == pat_lower {
+        return Some(1200 - len_penalty);
+    }
+    if rel_lower == pat_lower {
+        return Some(1150 - len_penalty);
+    }
+    if basename_lower.starts_with(&pat_lower) {
+        return Some(900 - len_penalty);
+    }
+    if basename_lower.contains(&pat_lower) {
+        return Some(700 - len_penalty);
+    }
+    if rel_lower.contains(&pat_lower) {
+        return Some(520 - len_penalty);
+    }
+    if let Some(sub) = fuzzy_subsequence_score(basename_lower, &pat_lower) {
+        return Some(320 + sub - len_penalty);
+    }
+    fuzzy_subsequence_score(&rel_lower, &pat_lower).map(|sub| 120 + sub - len_penalty)
+}
+
+fn execute_files_query(
+    canon_root: &Path,
+    pattern: &str,
+    sub_path: Option<&str>,
+    glob: Option<&str>,
+    max_results: Option<usize>,
+    redacted_paths: &Mutex<Vec<String>>,
+    cancel: Option<&AtomicBool>,
+) -> std::result::Result<(usize, Vec<String>), String> {
+    let cap = max_results.unwrap_or(DEFAULT_MAX_RESULTS).clamp(1, 200);
+    let trimmed = pattern.trim();
+    let has_glob_meta = trimmed.contains(['*', '?', '{', '[']);
+    let effective_glob = if has_glob_meta && glob.is_none() {
+        Some(trimmed)
+    } else {
+        glob
+    };
+    let walked = collect_walk_files(canon_root, sub_path, effective_glob, redacted_paths, cancel)
+        .map_err(|e| e.to_string())?;
+
+    if has_glob_meta && glob.is_some() {
+        let mut ob = OverrideBuilder::new(canon_root);
+        ob.add(trimmed)
+            .map_err(|e| format!("invalid file glob '{trimmed}': {e}"))?;
+        let ov = ob.build().map_err(|e| e.to_string())?;
+        let mut matched: Vec<String> = walked
+            .iter()
+            .filter(|e| override_matches_entry(&ov, canon_root, &e.abs_path))
+            .map(|e| e.rel_path.clone())
+            .collect();
+        matched.sort();
+        let total = matched.len();
+        matched.truncate(cap);
+        return Ok((total, matched));
+    }
+
+    if has_glob_meta || trimmed.is_empty() || trimmed == "*" {
+        let mut matched: Vec<String> = walked.iter().map(|e| e.rel_path.clone()).collect();
+        matched.sort();
+        let total = matched.len();
+        matched.truncate(cap);
+        return Ok((total, matched));
+    }
+
+    let mut scored: Vec<(i32, usize, &str)> = walked
+        .iter()
+        .filter_map(|e| {
+            fuzzy_path_score(&e.rel_path, trimmed)
+                .map(|score| (score, e.rel_path.len(), e.rel_path.as_str()))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(b.2)));
+    let total = scored.len();
+    let files = scored
+        .into_iter()
+        .take(cap)
+        .map(|(_, _, rel)| rel.to_string())
+        .collect();
+    Ok((total, files))
+}
+
+fn is_fallback_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "a" | "an"
+            | "and"
+            | "are"
+            | "as"
+            | "at"
+            | "be"
+            | "by"
+            | "do"
+            | "does"
+            | "for"
+            | "from"
+            | "how"
+            | "in"
+            | "into"
+            | "is"
+            | "it"
+            | "of"
+            | "on"
+            | "or"
+            | "that"
+            | "the"
+            | "this"
+            | "to"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "why"
+            | "with"
+    )
+}
+
+fn extract_multiword_tokens(pattern: &str) -> Vec<String> {
+    if !pattern.chars().any(char::is_whitespace) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for raw in pattern.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        let trimmed = raw.trim_matches('_');
+        if trimmed.len() < 2 {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !is_fallback_stopword(&lower) && !out.contains(&lower) {
+            out.push(lower);
+        }
+        if out.len() >= 6 {
+            break;
+        }
+    }
+    if out.len() < 2 {
+        out.clear();
+    }
+    out
+}
+
+/// Multi-word token/BM25 fallback for `ExploreQuery::Lexical` queries that contain whitespace
+/// and produced 0 exact literal matches. Returns ranked `SearchMatch` entries (definitions first).
+pub fn fallback_multiword_lexical_search(
+    root: &Path,
+    pattern: &str,
+    sub_path: Option<&str>,
+    glob: Option<&str>,
+    max_results: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<SearchMatch>> {
+    let tokens = extract_multiword_tokens(pattern);
+    if tokens.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let redacted = Mutex::new(Vec::new());
+    let walked = collect_walk_files(&canon_root, sub_path, glob, &redacted, cancel)?;
+    if walked.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let candidate_indices: Vec<usize> = if sub_path.is_none()
+        && glob.is_none()
+        && walked.len() >= crate::trigram::TRIGRAM_MIN_FILES
+    {
+        let per_q: Vec<Vec<u32>> = tokens
+            .iter()
+            .map(|t| {
+                let mut tris = Vec::new();
+                crate::trigram::extract_literal_trigrams(t, false, &mut tris);
+                tris
+            })
+            .collect();
+        if let Some(cands) =
+            crate::trigram::query_candidate_files(&canon_root, &walked, &per_q, cancel)
+        {
+            cands.into_iter().map(|(fid, _)| fid).collect()
+        } else {
+            (0..walked.len()).collect()
+        }
+    } else {
+        (0..walked.len()).collect()
+    };
+
+    let mut scored: Vec<(i32, SearchMatch)> = candidate_indices
+        .par_iter()
+        .filter_map(|&idx| {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
+            let entry = walked.get(idx)?;
+            let text = load_cached_search_text(&entry.abs_path)?;
+            let lower_text = text.to_ascii_lowercase();
+            let path_lower = entry.rel_path.to_ascii_lowercase();
+
+            let mut file_token_mask = 0u8;
+            let mut path_hits = 0i32;
+            for (ti, tok) in tokens.iter().enumerate() {
+                if path_lower.contains(tok.as_str()) {
+                    file_token_mask |= 1 << ti;
+                    path_hits += 1;
+                } else if lower_text.contains(tok.as_str()) {
+                    file_token_mask |= 1 << ti;
+                }
+            }
+            let distinct_file_hits = file_token_mask.count_ones() as i32;
+            let min_required = if tokens.len() >= 3 { 2 } else { 2 };
+            if distinct_file_hits < min_required {
+                return None;
+            }
+
+            let aux_penalty = if crate::map::is_aux_or_archive_rel(&entry.rel_path) {
+                -60
+            } else {
+                0
+            };
+            let mut best_in_file: Vec<(i32, usize, usize, &str)> = Vec::new();
+            for (li, (orig_line, low_line)) in text.lines().zip(lower_text.lines()).enumerate() {
+                let mut line_hits = 0i32;
+                let mut first_col = usize::MAX;
+                for tok in &tokens {
+                    if let Some(pos) = low_line.find(tok.as_str()) {
+                        line_hits += 1;
+                        first_col = first_col.min(pos + 1);
+                    }
+                }
+                if line_hits == 0 {
+                    continue;
+                }
+                let rank_bonus = match crate::rank::match_line_rank(orig_line) {
+                    0 => 80, // definition
+                    1 => 25, // code
+                    2 => 5,  // import
+                    _ => -20, // comment
+                };
+                let score = distinct_file_hits * 45 + line_hits * 55 + path_hits * 20 + rank_bonus + aux_penalty;
+                best_in_file.push((score, li + 1, first_col.min(orig_line.len().max(1)), orig_line));
+            }
+            best_in_file.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            best_in_file.truncate(2);
+            let out: Vec<(i32, SearchMatch)> = best_in_file
+                .into_iter()
+                .map(|(score, line, col, line_text)| {
+                    (
+                        score,
+                        SearchMatch {
+                            path: entry.rel_path.clone(),
+                            line,
+                            column: col,
+                            text: clip_match_line(line_text, col),
+                            scope: None,
+                        },
+                    )
+                })
+                .collect();
+            Some(out)
+        })
+        .flatten()
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.path.cmp(&b.1.path))
+            .then_with(|| a.1.line.cmp(&b.1.line))
+    });
+    scored.truncate(max_results.clamp(1, 30));
+    Ok(scored.into_iter().map(|(_, m)| m).collect())
 }
 
 fn override_matches_entry(

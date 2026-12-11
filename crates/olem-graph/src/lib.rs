@@ -38,7 +38,7 @@ pub use outline::{
 };
 pub use search::{
     execute_explore, execute_explore_indexed, execute_explore_indexed_cancellable,
-    invalidate_walk_cache_for_root, is_sensitive_path,
+    fallback_multiword_lexical_search, invalidate_walk_cache_for_root, is_sensitive_path,
 };
 pub use scip_wire::{compute_scip_stamps, index_external_scip_worktree};
 pub use semantic_common::{AllSemanticStamps, compute_all_semantic_stamps};

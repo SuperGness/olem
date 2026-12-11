@@ -893,6 +893,9 @@ impl OlemEngine {
 
         indexed_results.sort_by_key(|(qi, _)| *qi);
         documents.check_cancelled()?;
+        self.fallback_multiword_zero_hits(&root, &req.queries, &mut indexed_results, &documents, &fallback_budget)
+            .await;
+        documents.check_cancelled()?;
         let widen_notes = self
             .widen_zero_hit_queries(&root, &req.queries, &indexed_results, &documents, &fallback_budget)
             .await;
@@ -1098,6 +1101,105 @@ impl OlemEngine {
             );
         }
         Ok(resp)
+    }
+
+    pub(super) async fn fallback_multiword_zero_hits(
+        &self,
+        root: &Path,
+        req_queries: &[ExploreQuery],
+        results: &mut [(usize, ExploreResultItem)],
+        documents: &Arc<ExploreDocuments>,
+        fallback_budget: &Arc<ExploreFallbackBudget>,
+    ) {
+        let candidates: Vec<(usize, String, Option<String>, Option<String>, usize)> = results
+            .iter()
+            .filter_map(|(_, item)| {
+                let ExploreResultItem::Matches {
+                    query_index,
+                    total_matches: 0,
+                    matches,
+                    files,
+                    ..
+                } = item
+                else {
+                    return None;
+                };
+                if !matches.is_empty() || !files.is_empty() {
+                    return None;
+                }
+                let Some(ExploreQuery::Lexical {
+                    pattern,
+                    path,
+                    glob,
+                    max_results,
+                    ..
+                }) = req_queries.get(*query_index)
+                else {
+                    return None;
+                };
+                if !pattern.chars().any(char::is_whitespace) {
+                    return None;
+                }
+                Some((
+                    *query_index,
+                    pattern.clone(),
+                    path.clone(),
+                    glob.clone(),
+                    max_results.unwrap_or(10).min(12),
+                ))
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            return;
+        }
+        let Some(_fb_guard) = fallback_budget.try_acquire(documents) else {
+            return;
+        };
+        let (root_owned, active_ref, scan_cancel) = (
+            root.to_path_buf(),
+            Arc::clone(&self.active_explore_scans),
+            documents.scan_cancel(),
+        );
+        let Ok(recovered) = self
+            .run_explore_blocking(documents, move || {
+                active_ref.fetch_add(1, Ordering::Relaxed);
+                let mut out = Vec::new();
+                for (qi, pat, path, glob, cap) in candidates {
+                    if scan_cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        break;
+                    }
+                    if let Ok(hits) = olem_graph::fallback_multiword_lexical_search(
+                        &root_owned,
+                        &pat,
+                        path.as_deref(),
+                        glob.as_deref(),
+                        cap,
+                        scan_cancel.as_deref(),
+                    ) && !hits.is_empty()
+                    {
+                        out.push((qi, hits));
+                    }
+                }
+                active_ref.fetch_sub(1, Ordering::Relaxed);
+                out
+            })
+            .await
+        else {
+            return;
+        };
+
+        for (qi, hits) in recovered {
+            if let Some((_, ExploreResultItem::Matches { pattern, total_matches, matches, .. })) =
+                results.iter_mut().find(|(idx, _)| *idx == qi)
+            {
+                *total_matches = hits.len();
+                *matches = hits;
+                if !pattern.ends_with(" [token-fallback]") {
+                    pattern.push_str(" [token-fallback]");
+                }
+            }
+        }
     }
 
     pub(super) async fn resolve_cached_outlines(
