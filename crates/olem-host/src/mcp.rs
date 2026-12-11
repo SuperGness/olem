@@ -1002,14 +1002,45 @@ pub fn render_explore_mcp_text(resp: &ExploreResponse) -> String {
     render_explore_mcp_text_for_root(resp, None)
 }
 
+fn git_path_status(root: &Path, rel: &str) -> Option<&'static str> {
+    let git_code = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .arg("--")
+            .arg(rel)
+            .current_dir(root)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()
+            .and_then(|s| s.code())
+    };
+    if git_code(&["ls-files", "--error-unmatch"]) == Some(0) {
+        return Some("git-tracked");
+    }
+    match git_code(&["check-ignore", "-q"]) {
+        Some(0) => Some("git-ignored"),
+        Some(1) => Some("untracked, not ignored"),
+        _ => None,
+    }
+}
+
 pub(crate) fn format_redacted_paths_section(redacted_paths: &[String], root: Option<&Path>) -> Option<String> {
     if redacted_paths.is_empty() {
         return None;
     }
+    let mut annotated = 0usize;
     let formatted: Vec<String> = redacted_paths
         .iter()
-        .map(|rp| match root.and_then(|r| extract_safe_dotenv_keys(r, rp)) {
-            Some(keys) => format!("{rp} (values withheld; keys: {})", keys.join(", ")),
+        .map(|rp| match root.and_then(|r| extract_safe_dotenv_keys(r, rp).map(|keys| (r, keys))) {
+            Some((r, keys)) => {
+                let status = if annotated < 3 { git_path_status(r, rp) } else { None };
+                annotated += 1;
+                let status = status.map_or_else(String::new, |s| format!("{s}; "));
+                format!("{rp} ({status}values withheld; keys: {})", keys.join(", "))
+            }
             None => rp.clone(),
         })
         .collect();
@@ -3105,6 +3136,31 @@ mod tests {
     fn git_ok(root: &Path, args: &[&str]) {
         let st = std::process::Command::new("git").args(args).current_dir(root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap();
         assert!(st.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn redacted_dotenv_section_reports_git_status() {
+        let paths = vec![".env".to_string()];
+
+        let tracked = tempdir().unwrap();
+        std::fs::write(tracked.path().join(".env"), "API_KEY=abc\n").unwrap();
+        git_ok(tracked.path(), &["init", "-q"]);
+        git_ok(tracked.path(), &["add", ".env"]);
+        git_ok(tracked.path(), &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init"]);
+        let out = format_redacted_paths_section(&paths, Some(tracked.path())).unwrap();
+        assert!(out.contains(".env (git-tracked; values withheld; keys: API_KEY)"), "{out}");
+
+        let ignored = tempdir().unwrap();
+        git_ok(ignored.path(), &["init", "-q"]);
+        std::fs::write(ignored.path().join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(ignored.path().join(".env"), "API_KEY=abc\n").unwrap();
+        let out = format_redacted_paths_section(&paths, Some(ignored.path())).unwrap();
+        assert!(out.contains(".env (git-ignored; values withheld; keys: API_KEY)"), "{out}");
+
+        let plain = tempdir().unwrap();
+        std::fs::write(plain.path().join(".env"), "API_KEY=abc\n").unwrap();
+        let out = format_redacted_paths_section(&paths, Some(plain.path())).unwrap();
+        assert!(out.contains(".env (values withheld; keys: API_KEY)") || out.contains("untracked, not ignored"), "{out}");
     }
 
     #[tokio::test]

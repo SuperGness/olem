@@ -2290,7 +2290,21 @@ pub(crate) fn rewrite_bash_for_olem(
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.starts_with(char::is_whitespace))
     });
-    if !matches_allowed {
+    let is_dotenv_read_probe = {
+        const PROBE_BINS: &[&str] = &["cat", "head", "tail", "grep", "rg", "awk", "sed"];
+        let mut toks = cmd.split_whitespace();
+        let first = toks.next().unwrap_or("");
+        PROBE_BINS.contains(&first)
+            && toks.any(|arg| {
+                let unquoted = arg.trim_matches(['"', '\'']);
+                let fname = Path::new(unquoted)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(unquoted);
+                fname == ".env" || fname.starts_with(".env.")
+            })
+    };
+    if !matches_allowed && !is_dotenv_read_probe {
         return None;
     }
 
