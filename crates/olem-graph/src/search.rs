@@ -641,7 +641,7 @@ fn grammar_slot(g: GrammarId) -> Option<usize> {
         GrammarId::C => Some(7),
         GrammarId::Cpp => Some(8),
         GrammarId::Bash => Some(9),
-        GrammarId::PlainText => None,
+        _ => None,
     }
 }
 

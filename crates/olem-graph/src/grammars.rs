@@ -2,11 +2,105 @@ use ast_grep_core::language::Language;
 use ast_grep_core::matcher::PatternBuilder;
 use ast_grep_core::tree_sitter::{LanguageExt, StrDoc, TSLanguage};
 use ast_grep_core::{Pattern, PatternError};
-use olem_proto::GrammarId;
+use olem_proto::{GrammarId, Lock};
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 use tree_sitter::{Parser, Tree};
 
-/// Returns the tree-sitter Language for a GrammarId, if supported.
+/// Returns the optional directory searched for externally installed Tree-sitter dynamic libraries.
+pub fn dynamic_grammar_dir() -> Option<PathBuf> {
+    if let Ok(d) = std::env::var("OLEM_GRAMMAR_DIR")
+        && !d.trim().is_empty()
+    {
+        return Some(PathBuf::from(d));
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        return Some(PathBuf::from(home).join(".cache").join("olem").join("grammars"));
+    }
+    None
+}
+
+fn dynamic_grammar_spec(grammar: GrammarId) -> Option<(&'static [&'static str], &'static str)> {
+    match grammar {
+        GrammarId::CSharp => Some((&["tree-sitter-c_sharp", "tree-sitter-csharp"], "tree_sitter_c_sharp")),
+        GrammarId::Kotlin => Some((&["tree-sitter-kotlin"], "tree_sitter_kotlin")),
+        GrammarId::Swift => Some((&["tree-sitter-swift"], "tree_sitter_swift")),
+        GrammarId::Ruby => Some((&["tree-sitter-ruby"], "tree_sitter_ruby")),
+        GrammarId::Php => Some((&["tree-sitter-php"], "tree_sitter_php")),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn try_load_dynamic_ts_language(grammar: GrammarId) -> Option<TSLanguage> {
+    use std::ffi::CString;
+    let (lib_names, sym_name) = dynamic_grammar_spec(grammar)?;
+    let dir = dynamic_grammar_dir()?;
+    if !dir.is_dir() {
+        return None;
+    }
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let sym_c = CString::new(sym_name).ok()?;
+
+    for base in lib_names {
+        let cand = dir.join(format!("{base}.{ext}"));
+        if !cand.is_file() {
+            continue;
+        }
+        let Ok(path_c) = CString::new(cand.to_string_lossy().as_bytes()) else {
+            continue;
+        };
+        // SAFETY: `path_c` and `sym_c` are valid NUL-terminated C strings; handle intentionally stays
+        // resident for process lifetime so returned `TSLanguage` pointers remain valid.
+        unsafe {
+            let handle = libc::dlopen(path_c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            if handle.is_null() {
+                continue;
+            }
+            let sym = libc::dlsym(handle, sym_c.as_ptr());
+            if sym.is_null() {
+                libc::dlclose(handle);
+                continue;
+            }
+            let ctor: extern "C" fn() -> *const tree_sitter::ffi::TSLanguage =
+                std::mem::transmute(sym);
+            let raw = ctor();
+            if raw.is_null() {
+                libc::dlclose(handle);
+                continue;
+            }
+            let lang = TSLanguage::from_raw(raw);
+            let abi = lang.abi_version();
+            if (tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=tree_sitter::LANGUAGE_VERSION)
+                .contains(&abi)
+            {
+                return Some(lang);
+            }
+            libc::dlclose(handle);
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn try_load_dynamic_ts_language(_grammar: GrammarId) -> Option<TSLanguage> {
+    None
+}
+
+fn cached_dynamic_language(grammar: GrammarId) -> Option<TSLanguage> {
+    static CACHE: OnceLock<Lock<HashMap<GrammarId, Option<TSLanguage>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Lock::new(HashMap::new()));
+    if let Some(cached) = cache.lock().get(&grammar) {
+        return cached.clone();
+    }
+    let loaded = try_load_dynamic_ts_language(grammar);
+    cache.lock().insert(grammar, loaded.clone());
+    loaded
+}
+
+/// Returns the tree-sitter Language for a GrammarId, if supported (built-in or dynamically loaded).
 pub fn ts_language(grammar: GrammarId) -> Option<TSLanguage> {
     let lang: TSLanguage = match grammar {
         GrammarId::Rust => tree_sitter_rust::LANGUAGE.into(),
@@ -19,7 +113,19 @@ pub fn ts_language(grammar: GrammarId) -> Option<TSLanguage> {
         GrammarId::C => tree_sitter_c::LANGUAGE.into(),
         GrammarId::Cpp => tree_sitter_cpp::LANGUAGE.into(),
         GrammarId::Bash => tree_sitter_bash::LANGUAGE.into(),
-        GrammarId::PlainText => return None,
+        GrammarId::CSharp
+        | GrammarId::Kotlin
+        | GrammarId::Swift
+        | GrammarId::Ruby
+        | GrammarId::Php => return cached_dynamic_language(grammar),
+        GrammarId::Vue
+        | GrammarId::Svelte
+        | GrammarId::Markdown
+        | GrammarId::Json
+        | GrammarId::Yaml
+        | GrammarId::Toml
+        | GrammarId::Sql
+        | GrammarId::PlainText => return None,
     };
     Some(lang)
 }

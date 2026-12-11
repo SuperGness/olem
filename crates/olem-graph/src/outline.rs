@@ -17,10 +17,75 @@ pub struct SymbolSpan {
     pub signature: String,
 }
 
+/// Embedded `<script>` block inside a Vue or Svelte single-file component.
+#[derive(Debug, Clone)]
+pub struct EmbeddedScriptBlock {
+    pub grammar: GrammarId,
+    pub body_start_byte: usize,
+    pub body_end_byte: usize,
+    /// 0-based line count before `body_start_byte` (add to 1-based inner line to get SFC line).
+    pub start_line_offset: usize,
+}
+
+/// Extracts `<script>` blocks from Vue / Svelte files, mapping `lang="ts|tsx"` to TS/TSX grammars.
+pub fn extract_sfc_script_blocks(source: &str) -> Vec<EmbeddedScriptBlock> {
+    let lower = source.to_ascii_lowercase();
+    let mut blocks = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel_open) = lower[cursor..].find("<script") {
+        let open_pos = cursor + rel_open;
+        let after_tag = open_pos + "<script".len();
+        let next_ch = lower.as_bytes().get(after_tag).copied();
+        if !matches!(next_ch, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            cursor = after_tag;
+            continue;
+        }
+        let Some(rel_gt) = lower[after_tag..].find('>') else {
+            break;
+        };
+        let tag_end = after_tag + rel_gt;
+        let open_header = &lower[open_pos..=tag_end];
+        if open_header.ends_with("/>") {
+            cursor = tag_end + 1;
+            continue;
+        }
+        let body_start = tag_end + 1;
+        let Some(rel_close) = lower[body_start..].find("</script") else {
+            break;
+        };
+        let body_end = body_start + rel_close;
+        let grammar = if open_header.contains("lang=\"tsx\"") || open_header.contains("lang='tsx'") {
+            GrammarId::Tsx
+        } else if open_header.contains("lang=\"ts\"")
+            || open_header.contains("lang='ts'")
+            || open_header.contains("lang=\"typescript\"")
+            || open_header.contains("lang='typescript'")
+        {
+            GrammarId::TypeScript
+        } else {
+            GrammarId::JavaScript
+        };
+        let start_line_offset = source[..body_start].bytes().filter(|&b| b == b'\n').count();
+        blocks.push(EmbeddedScriptBlock {
+            grammar,
+            body_start_byte: body_start,
+            body_end_byte: body_end,
+            start_line_offset,
+        });
+        cursor = body_end + "</script".len();
+    }
+    blocks
+}
+
 /// Extracts a flat symbol outline for a source file using its language grammar.
 pub fn extract_outline(path: &str, grammar: GrammarId, source: &str) -> FileOutline {
-    let tree = parse_tree(grammar, source);
-    extract_outline_with_tree(path, grammar, source, tree.as_ref())
+    let total_lines = if source.is_empty() {
+        0
+    } else {
+        source.lines().count()
+    };
+    let spans = collect_symbol_spans(grammar, source);
+    extract_outline_from_spans(path, grammar, total_lines, &spans)
 }
 
 /// Extracts a flat symbol outline reusing a pre-parsed Tree-sitter `Tree`.
@@ -35,9 +100,10 @@ pub fn extract_outline_with_tree(
     } else {
         source.lines().count()
     };
-    let spans = tree
-        .map(|t| collect_symbol_spans_with_tree(grammar, source, t))
-        .unwrap_or_default();
+    let spans = match tree {
+        Some(t) => collect_symbol_spans_with_tree(grammar, source, t),
+        None => collect_symbol_spans(grammar, source),
+    };
     extract_outline_from_spans(path, grammar, total_lines, &spans)
 }
 
@@ -217,7 +283,20 @@ pub fn find_import_block_span_with_tree(
             GrammarId::Python => matches!(kind, "import_statement" | "import_from_statement"),
             GrammarId::Go | GrammarId::Java => kind == "import_declaration",
             GrammarId::C | GrammarId::Cpp => kind == "preproc_include",
-            GrammarId::Bash | GrammarId::PlainText => false,
+            GrammarId::Bash
+            | GrammarId::Vue
+            | GrammarId::Svelte
+            | GrammarId::CSharp
+            | GrammarId::Kotlin
+            | GrammarId::Swift
+            | GrammarId::Ruby
+            | GrammarId::Php
+            | GrammarId::Markdown
+            | GrammarId::Json
+            | GrammarId::Yaml
+            | GrammarId::Toml
+            | GrammarId::Sql
+            | GrammarId::PlainText => false,
         };
 
         if is_import {
@@ -373,11 +452,503 @@ pub fn leading_attributed_start_byte_with_offsets(
     (line_offsets[cur], cur + 1)
 }
 
-fn collect_symbol_spans(grammar: GrammarId, source: &str) -> Vec<SymbolSpan> {
-    let Some(tree) = parse_tree(grammar, source) else {
+/// Collects all symbol spans for any supported grammar (Tree-sitter AST or lightweight pure-Rust).
+pub fn collect_symbol_spans(grammar: GrammarId, source: &str) -> Vec<SymbolSpan> {
+    if let Some(tree) = parse_tree(grammar, source) {
+        return collect_symbol_spans_with_tree(grammar, source, &tree);
+    }
+    match grammar {
+        GrammarId::Vue | GrammarId::Svelte => collect_sfc_spans(source),
+        GrammarId::CSharp
+        | GrammarId::Kotlin
+        | GrammarId::Swift
+        | GrammarId::Ruby
+        | GrammarId::Php => collect_generic_code_spans(source),
+        GrammarId::Markdown => collect_markdown_spans(source),
+        GrammarId::Json => collect_json_spans(source),
+        GrammarId::Toml => collect_toml_spans(source),
+        GrammarId::Yaml => collect_yaml_spans(source),
+        GrammarId::Sql => collect_sql_spans(source),
+        _ => Vec::new(),
+    }
+}
+
+/// Pure-Rust structural symbol extractor for dynamically-loaded languages (`C#`, `Kotlin`, `Swift`,
+/// `Ruby`, `PHP`) when no external Tree-sitter shared library is installed.
+fn collect_generic_code_spans(source: &str) -> Vec<SymbolSpan> {
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
         return Vec::new();
-    };
-    collect_symbol_spans_with_tree(grammar, source, &tree)
+    }
+    let starts = line_starts_table(source);
+    let mut decls: Vec<(usize, String, String, String)> = Vec::new();
+    const MODIFIERS: &[&str] = &[
+        "public", "private", "protected", "internal", "fileprivate", "open", "static", "final",
+        "abstract", "sealed", "override", "virtual", "async", "suspend", "inline", "data",
+        "partial", "readonly", "export",
+    ];
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('*')
+        {
+            continue;
+        }
+        let mut tokens = trimmed.split_whitespace().peekable();
+        while let Some(&tok) = tokens.peek() {
+            if MODIFIERS.contains(&tok) {
+                tokens.next();
+            } else {
+                break;
+            }
+        }
+        let Some(kw) = tokens.next() else { continue };
+        let kind = match kw {
+            "class" | "record" | "actor" => "class",
+            "interface" | "protocol" => "interface",
+            "struct" => "struct",
+            "enum" => "enum",
+            "trait" => "trait",
+            "module" | "namespace" => "module",
+            "object" => "object",
+            "func" | "fun" | "def" | "function" => "function",
+            _ => continue,
+        };
+        let Some(raw_name) = tokens.next() else { continue };
+        let name: String = raw_name
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | ':'))
+            .collect();
+        let name = name.trim_matches(['.', ':']).to_string();
+        if !name.is_empty() {
+            decls.push((idx + 1, name, kind.to_string(), clip_sig(trimmed)));
+        }
+    }
+    let total = lines.len();
+    let mut out = Vec::with_capacity(decls.len());
+    for (i, (line_no, name, kind, sig)) in decls.iter().enumerate() {
+        let end_line = decls
+            .get(i + 1)
+            .map_or(total, |(nl, _, _, _)| nl.saturating_sub(1).max(*line_no));
+        out.push(SymbolSpan {
+            name: name.clone(),
+            qualified_name: name.clone(),
+            kind: kind.clone(),
+            start_byte: starts[line_no - 1],
+            end_byte: line_end_byte(source, &starts, end_line),
+            start_line: *line_no,
+            end_line,
+            signature: sig.clone(),
+        });
+    }
+    out
+}
+
+fn line_starts_table(source: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (i, b) in source.bytes().enumerate() {
+        if b == b'\n' && i + 1 < source.len() {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+fn byte_to_line_1based(starts: &[usize], offset: usize) -> usize {
+    starts.partition_point(|&s| s <= offset).max(1)
+}
+
+fn line_end_byte(source: &str, starts: &[usize], line_1based: usize) -> usize {
+    starts.get(line_1based).copied().unwrap_or(source.len())
+}
+
+fn clip_sig(s: &str) -> String {
+    let t = s.trim();
+    if t.len() <= 120 {
+        return t.to_string();
+    }
+    let mut cut = 120;
+    while cut > 0 && !t.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}...", &t[..cut])
+}
+
+fn collect_sfc_spans(source: &str) -> Vec<SymbolSpan> {
+    let mut out = Vec::new();
+    let lower = source.to_ascii_lowercase();
+    let starts = line_starts_table(source);
+    for tag in ["template", "script", "style"] {
+        let open_pat = format!("<{tag}");
+        let close_pat = format!("</{tag}");
+        let mut cursor = 0usize;
+        while let Some(rel) = lower[cursor..].find(&open_pat) {
+            let open_pos = cursor + rel;
+            let after = open_pos + open_pat.len();
+            if !matches!(
+                lower.as_bytes().get(after).copied(),
+                Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')
+            ) {
+                cursor = after;
+                continue;
+            }
+            let Some(gt) = lower[after..].find('>') else { break };
+            let tag_end = after + gt;
+            if lower[open_pos..=tag_end].ends_with("/>") {
+                cursor = tag_end + 1;
+                continue;
+            }
+            let Some(cl_rel) = lower[tag_end + 1..].find(&close_pat) else {
+                break;
+            };
+            let close_pos = tag_end + 1 + cl_rel;
+            let end_byte = lower[close_pos..]
+                .find('>')
+                .map_or(source.len(), |off| close_pos + off + 1);
+            let start_line = byte_to_line_1based(&starts, open_pos);
+            let end_line = byte_to_line_1based(&starts, end_byte.saturating_sub(1));
+            out.push(SymbolSpan {
+                name: tag.to_string(),
+                qualified_name: tag.to_string(),
+                kind: "section".to_string(),
+                start_byte: open_pos,
+                end_byte,
+                start_line,
+                end_line,
+                signature: clip_sig(&source[open_pos..=tag_end]),
+            });
+            cursor = end_byte;
+        }
+    }
+    for blk in extract_sfc_script_blocks(source) {
+        let body = &source[blk.body_start_byte..blk.body_end_byte];
+        if let Some(tree) = parse_tree(blk.grammar, body) {
+            for mut sp in collect_symbol_spans_with_tree(blk.grammar, body, &tree) {
+                sp.start_byte += blk.body_start_byte;
+                sp.end_byte += blk.body_start_byte;
+                sp.start_line += blk.start_line_offset;
+                sp.end_line += blk.start_line_offset;
+                out.push(sp);
+            }
+        }
+    }
+    out.sort_by_key(|s| (s.start_line, s.start_byte));
+    out
+}
+
+fn collect_markdown_spans(source: &str) -> Vec<SymbolSpan> {
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let starts = line_starts_table(source);
+    let mut headings: Vec<(usize, usize, String, String)> = Vec::new();
+    let mut in_fence: Option<char> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = if in_fence == Some('`') { None } else if in_fence.is_none() { Some('`') } else { in_fence };
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            in_fence = if in_fence == Some('~') { None } else if in_fence.is_none() { Some('~') } else { in_fence };
+            continue;
+        }
+        if in_fence.is_some() {
+            continue;
+        }
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=4).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+            let title = trimmed[hashes + 1..].trim().trim_end_matches('#').trim();
+            if !title.is_empty() {
+                headings.push((idx + 1, hashes, title.to_string(), clip_sig(trimmed)));
+            }
+        }
+    }
+    let total = lines.len();
+    let mut out = Vec::with_capacity(headings.len());
+    for (i, (line_no, level, title, sig)) in headings.iter().enumerate() {
+        let mut end_line = total;
+        for (next_line, next_level, _, _) in &headings[i + 1..] {
+            if next_level <= level {
+                end_line = next_line.saturating_sub(1).max(*line_no);
+                break;
+            }
+        }
+        let start_byte = starts[line_no - 1];
+        let end_byte = line_end_byte(source, &starts, end_line);
+        out.push(SymbolSpan {
+            name: title.clone(),
+            qualified_name: title.clone(),
+            kind: format!("h{level}"),
+            start_byte,
+            end_byte,
+            start_line: *line_no,
+            end_line,
+            signature: sig.clone(),
+        });
+    }
+    out
+}
+
+fn collect_json_spans(source: &str) -> Vec<SymbolSpan> {
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let starts = line_starts_table(source);
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut keys: Vec<(usize, String, String)> = Vec::new();
+
+    for (idx, line) in lines.iter().enumerate() {
+        let start_depth = depth;
+        let trimmed = line.trim();
+        if start_depth == 1
+            && let Some(after_q) = trimmed.strip_prefix('"')
+            && let Some(end_q) = after_q.find('"')
+            && after_q[end_q + 1..].trim_start().starts_with(':')
+        {
+            let key = &after_q[..end_q];
+            if !key.is_empty() {
+                keys.push((idx + 1, key.to_string(), clip_sig(trimmed)));
+            }
+        }
+        for b in line.bytes() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth = (depth - 1).max(0),
+                _ => {}
+            }
+        }
+    }
+    let total = lines.len();
+    let mut out = Vec::with_capacity(keys.len());
+    for (i, (line_no, key, sig)) in keys.iter().enumerate() {
+        let end_line = keys
+            .get(i + 1)
+            .map_or(total, |(nl, _, _)| nl.saturating_sub(1).max(*line_no));
+        out.push(SymbolSpan {
+            name: key.clone(),
+            qualified_name: key.clone(),
+            kind: "key".to_string(),
+            start_byte: starts[line_no - 1],
+            end_byte: line_end_byte(source, &starts, end_line),
+            start_line: *line_no,
+            end_line,
+            signature: sig.clone(),
+        });
+    }
+    out
+}
+
+fn collect_toml_spans(source: &str) -> Vec<SymbolSpan> {
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let starts = line_starts_table(source);
+    let mut sections: Vec<(usize, String, String, String)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("[[")
+            && let Some(end) = rest.find("]]")
+        {
+            let name = rest[..end].trim();
+            if !name.is_empty() {
+                sections.push((idx + 1, name.to_string(), "array_table".into(), clip_sig(trimmed)));
+            }
+        } else if let Some(rest) = trimmed.strip_prefix('[')
+            && let Some(end) = rest.find(']')
+        {
+            let name = rest[..end].trim();
+            if !name.is_empty() {
+                sections.push((idx + 1, name.to_string(), "table".into(), clip_sig(trimmed)));
+            }
+        } else if sections.is_empty()
+            && let Some((k, _)) = trimmed.split_once('=')
+        {
+            let key = k.trim().trim_matches(['"', '\'']);
+            if !key.is_empty() {
+                sections.push((idx + 1, key.to_string(), "key".into(), clip_sig(trimmed)));
+            }
+        }
+    }
+    let total = lines.len();
+    let mut out = Vec::with_capacity(sections.len());
+    for (i, (line_no, name, kind, sig)) in sections.iter().enumerate() {
+        let end_line = if kind == "key" {
+            *line_no
+        } else {
+            sections
+                .get(i + 1)
+                .map_or(total, |(nl, _, _, _)| nl.saturating_sub(1).max(*line_no))
+        };
+        out.push(SymbolSpan {
+            name: name.clone(),
+            qualified_name: name.clone(),
+            kind: kind.clone(),
+            start_byte: starts[line_no - 1],
+            end_byte: line_end_byte(source, &starts, end_line),
+            start_line: *line_no,
+            end_line,
+            signature: sig.clone(),
+        });
+    }
+    out
+}
+
+fn collect_yaml_spans(source: &str) -> Vec<SymbolSpan> {
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let starts = line_starts_table(source);
+    let mut keys: Vec<(usize, String, String)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if line.is_empty()
+            || line.starts_with([' ', '\t', '#', '-', '.'])
+            || line.starts_with("---")
+        {
+            continue;
+        }
+        if let Some((k, _)) = line.split_once(':') {
+            let key = k.trim().trim_matches(['"', '\'']);
+            if !key.is_empty() && !key.contains(' ') {
+                keys.push((idx + 1, key.to_string(), clip_sig(line)));
+            }
+        }
+    }
+    let total = lines.len();
+    let mut out = Vec::with_capacity(keys.len());
+    for (i, (line_no, key, sig)) in keys.iter().enumerate() {
+        let end_line = keys
+            .get(i + 1)
+            .map_or(total, |(nl, _, _)| nl.saturating_sub(1).max(*line_no));
+        out.push(SymbolSpan {
+            name: key.clone(),
+            qualified_name: key.clone(),
+            kind: "key".to_string(),
+            start_byte: starts[line_no - 1],
+            end_byte: line_end_byte(source, &starts, end_line),
+            start_line: *line_no,
+            end_line,
+            signature: sig.clone(),
+        });
+    }
+    out
+}
+
+fn collect_sql_spans(source: &str) -> Vec<SymbolSpan> {
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let starts = line_starts_table(source);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("CREATE ") || upper.starts_with("ALTER TABLE ") {
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            let mut kind_str = "stmt";
+            let mut name = None;
+            let mut ti = 1usize;
+            while ti < tokens.len() {
+                let tu = tokens[ti].to_ascii_uppercase();
+                if matches!(
+                    tu.as_str(),
+                    "OR" | "REPLACE" | "TEMP" | "TEMPORARY" | "UNIQUE" | "MATERIALIZED" | "RECURSIVE"
+                ) {
+                    ti += 1;
+                    continue;
+                }
+                if matches!(
+                    tu.as_str(),
+                    "TABLE" | "VIEW" | "FUNCTION" | "PROCEDURE" | "INDEX" | "TYPE" | "TRIGGER"
+                ) {
+                    kind_str = match tu.as_str() {
+                        "TABLE" => "table",
+                        "VIEW" => "view",
+                        "FUNCTION" => "function",
+                        "PROCEDURE" => "procedure",
+                        "INDEX" => "index",
+                        "TYPE" => "type",
+                        "TRIGGER" => "trigger",
+                        _ => "stmt",
+                    };
+                    ti += 1;
+                    if ti + 2 < tokens.len()
+                        && tokens[ti].eq_ignore_ascii_case("IF")
+                        && tokens[ti + 1].eq_ignore_ascii_case("NOT")
+                        && tokens[ti + 2].eq_ignore_ascii_case("EXISTS")
+                    {
+                        ti += 3;
+                    } else if ti < tokens.len() && tokens[ti].eq_ignore_ascii_case("CONCURRENTLY") {
+                        ti += 1;
+                    }
+                    if let Some(raw_name) = tokens.get(ti) {
+                        let cleaned = raw_name
+                            .split('(')
+                            .next()
+                            .unwrap_or(raw_name)
+                            .trim_matches(['"', '`', '[', ']', ';'])
+                            .to_string();
+                        if !cleaned.is_empty() {
+                            name = Some(cleaned);
+                        }
+                    }
+                    break;
+                }
+                break;
+            }
+            if let Some(sym_name) = name {
+                let start_line = i + 1;
+                let mut end_idx = i;
+                while end_idx < lines.len() {
+                    if lines[end_idx].contains(';') {
+                        break;
+                    }
+                    end_idx += 1;
+                }
+                let end_line = (end_idx + 1).min(lines.len());
+                let bare = sym_name.rsplit('.').next().unwrap_or(&sym_name).to_string();
+                out.push(SymbolSpan {
+                    name: bare,
+                    qualified_name: sym_name,
+                    kind: kind_str.to_string(),
+                    start_byte: starts[start_line - 1],
+                    end_byte: line_end_byte(source, &starts, end_line),
+                    start_line,
+                    end_line,
+                    signature: clip_sig(trimmed),
+                });
+                i = end_line;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 fn first_line_signature(source: &str, node: Node<'_>) -> String {
@@ -601,7 +1172,19 @@ fn classify_symbol(
             }
             _ => None,
         },
-        GrammarId::PlainText => None,
+        GrammarId::Vue
+        | GrammarId::Svelte
+        | GrammarId::CSharp
+        | GrammarId::Kotlin
+        | GrammarId::Swift
+        | GrammarId::Ruby
+        | GrammarId::Php
+        | GrammarId::Markdown
+        | GrammarId::Json
+        | GrammarId::Yaml
+        | GrammarId::Toml
+        | GrammarId::Sql
+        | GrammarId::PlainText => None,
     }
 }
 
@@ -641,5 +1224,44 @@ fn walk_node(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         walk_node(child, grammar, source, effective_scope, out);
+    }
+}
+
+#[cfg(test)]
+mod p1_outline_tests {
+    use super::*;
+
+    #[test]
+    fn vue_svelte_md_json_toml_yaml_sql_outlines_work() {
+        let vue = "<template>\n  <div>{{ count }}</div>\n</template>\n<script setup lang=\"ts\">\nexport function increment(v: number): number {\n  return v + 1;\n}\n</script>\n";
+        let vue_out = extract_outline("App.vue", GrammarId::Vue, vue);
+        let inc = vue_out.symbols.iter().find(|s| s.name == "increment").expect("increment symbol");
+        assert_eq!(inc.start_line, 5);
+        assert!(vue_out.symbols.iter().any(|s| s.name == "template"));
+
+        let md = "# Intro\nHello\n```md\n# FakeHeading\n```\n## Usage\nRun olem\n";
+        let md_out = extract_outline("README.md", GrammarId::Markdown, md);
+        assert!(md_out.symbols.iter().any(|s| s.name == "Intro" && s.start_line == 1));
+        assert!(md_out.symbols.iter().any(|s| s.name == "Usage" && s.start_line == 6));
+        assert!(!md_out.symbols.iter().any(|s| s.name == "FakeHeading"));
+
+        let json_src = "{\n  \"name\": \"olem\",\n  \"scripts\": {\n    \"dev\": \"vite\"\n  }\n}\n";
+        let json_out = extract_outline("package.json", GrammarId::Json, json_src);
+        assert!(json_out.symbols.iter().any(|s| s.name == "scripts" && s.start_line == 3));
+
+        let toml_src = "[workspace]\nmembers = []\n\n[profile.release]\nlto = \"fat\"\n";
+        let toml_out = extract_outline("Cargo.toml", GrammarId::Toml, toml_src);
+        assert!(toml_out.symbols.iter().any(|s| s.name == "workspace" && s.start_line == 1));
+        assert!(toml_out.symbols.iter().any(|s| s.name == "profile.release" && s.start_line == 4));
+
+        let yaml_src = "services:\n  api:\n    image: app\nvolumes:\n  data: {}\n";
+        let yaml_out = extract_outline("compose.yaml", GrammarId::Yaml, yaml_src);
+        assert!(yaml_out.symbols.iter().any(|s| s.name == "services" && s.start_line == 1));
+        assert!(yaml_out.symbols.iter().any(|s| s.name == "volumes" && s.start_line == 4));
+
+        let sql_src = "CREATE TABLE IF NOT EXISTS settlements (\n  id BIGINT PRIMARY KEY\n);\nCREATE OR REPLACE FUNCTION calc_fee(x INT) RETURNS INT AS $$\n  SELECT x;\n$$ LANGUAGE sql;\n";
+        let sql_out = extract_outline("001.sql", GrammarId::Sql, sql_src);
+        assert!(sql_out.symbols.iter().any(|s| s.name == "settlements" && s.start_line == 1 && s.end_line == 3));
+        assert!(sql_out.symbols.iter().any(|s| s.name == "calc_fee" && s.start_line == 4));
     }
 }

@@ -809,13 +809,13 @@ impl OlemEngine {
                 tokio::task::spawn_blocking(move || prepare_index_batch(&root, batch)).await?;
             let keys = prepared
                 .iter()
-                .filter(|f| f.file.grammar != GrammarId::PlainText)
+                .filter(|f| f.file.grammar.is_primary_code())
                 .map(|f| (f.file.hash.clone(), f.file.grammar.as_str().to_string()))
                 .collect();
             let existing = self.store.ast_exists_batch(keys).await?;
             let mut misses = Vec::new();
             for file in prepared {
-                if file.file.grammar == GrammarId::PlainText {
+                if !file.file.grammar.is_primary_code() {
                     live_map.insert(file.rel, file.file);
                 } else if existing.contains(&(file.file.hash.clone(), file.file.grammar.as_str().to_string())) {
                     cached_reused += 1;

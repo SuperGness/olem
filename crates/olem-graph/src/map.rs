@@ -267,20 +267,20 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
     let mut scored_files: Vec<(i32, String, PathBuf, GrammarId)> = files.into_iter().map(|path| {
         let rel = path.strip_prefix(&canon_root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
         let grammar = GrammarId::from_path(&path);
-        let score = if is_test_or_meta_rel(&rel) || grammar == GrammarId::PlainText { -10 } else { path_role_score(&rel) };
+        let score = if is_test_or_meta_rel(&rel) || !grammar.is_primary_code() { -10 } else { path_role_score(&rel) };
         (score, rel, path, grammar)
     }).collect();
     if budget_ms >= 50 && scored_files.len() <= 400 {
         let import_deadline = started + Duration::from_millis((budget_ms / 2).max(15));
         let mut stem_to_indices: HashMap<String, Vec<usize>> = HashMap::new();
         for (idx, (_, rel, _, g)) in scored_files.iter().enumerate() {
-            if !is_test_or_meta_rel(rel) && *g != GrammarId::PlainText && let Some(s) = module_stem_for_rel(rel) {
+            if !is_test_or_meta_rel(rel) && g.is_primary_code() && let Some(s) = module_stem_for_rel(rel) {
                 stem_to_indices.entry(s).or_default().push(idx);
             }
         }
         let (mut in_degrees, mut refs) = (vec![0i32; scored_files.len()], HashSet::new());
         for (idx, (_, rel, path, g)) in scored_files.iter().enumerate() {
-            if is_test_or_meta_rel(rel) || *g == GrammarId::PlainText { continue; }
+            if is_test_or_meta_rel(rel) || !g.is_primary_code() { continue; }
             if Instant::now() >= import_deadline { break; }
             let Some(text) = read_fast_source(path, Some(&import_deadline)) else { continue };
             refs.clear();
@@ -295,7 +295,7 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
     }
     let cmp_scored = |a: &(i32, String, PathBuf, GrammarId), b: &(i32, String, PathBuf, GrammarId)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
     let (base_header, partial_suffix) = (format!("[olem L0 map] toolchain={toolchain} files={total_files}"), format!(" ({budget_ms}ms-partial)"));
-    let has_primary = scored_files.iter().any(|(_, rel, _, g)| !is_test_or_meta_rel(rel) && *g != GrammarId::PlainText && !is_aux_or_archive_rel(rel));
+    let has_primary = scored_files.iter().any(|(_, rel, _, g)| !is_test_or_meta_rel(rel) && g.is_primary_code() && !is_aux_or_archive_rel(rel));
 
     let (mut body_lines, mut tail_files, mut outlined_dirs, mut nested_leaf_counts) = (Vec::new(), Vec::new(), HashSet::new(), HashMap::new());
     let (sym_cap, other_reserve, total_scored) = (if total_files <= 20 { 6 } else { 3 }, (max_bytes / 5).min(300), scored_files.len());
@@ -317,7 +317,7 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
         }
         let (rel, path, grammar) = (std::mem::take(&mut scored_files[idx].1), std::mem::take(&mut scored_files[idx].2), scored_files[idx].3);
         idx += 1;
-        if !is_test_or_meta_rel(&rel) && grammar != GrammarId::PlainText && !(has_primary && is_aux_or_archive_rel(&rel)) {
+        if !is_test_or_meta_rel(&rel) && grammar.is_primary_code() && !(has_primary && is_aux_or_archive_rel(&rel)) {
             let past_floor = scanned >= MIN_COLD_L0_OUTLINES || attempts >= MAX_COLD_L0_OUTLINE_ATTEMPTS || nested_skips >= MAX_COLD_L0_OUTLINE_ATTEMPTS * 4;
             let limit = past_floor.then_some(&scan_deadline);
             if limit.is_some_and(|d| Instant::now() >= *d) { scan_timed_out = true; timed_out = true; tail_files.push(rel); continue; }

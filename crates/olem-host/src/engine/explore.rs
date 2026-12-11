@@ -162,10 +162,10 @@ impl ExploreDocument {
         if let Some(cached) = self.symbol_spans.lock().get(&grammar) {
             return Arc::clone(cached);
         }
-        let spans = self
-            .tree(grammar)
-            .map(|t| collect_symbol_spans_with_tree(grammar, &self.text, &t))
-            .unwrap_or_default();
+        let spans = match self.tree(grammar) {
+            Some(t) => collect_symbol_spans_with_tree(grammar, &self.text, &t),
+            None => olem_graph::collect_symbol_spans(grammar, &self.text),
+        };
         Arc::clone(self.symbol_spans.lock().entry(grammar).or_insert_with(|| Arc::new(spans)))
     }
 
@@ -521,7 +521,7 @@ fn expand_outline_dirs(canon_root: &Path, paths: Vec<String>) -> (Vec<String>, V
         };
         let mut found: Vec<(usize, String)> = Vec::new();
         for (depth, path) in olem_graph::walk_repo_files(canon_root, &dir, Some(OUTLINE_DIR_MAX_DEPTH), false) {
-            if GrammarId::from_path(&path) == GrammarId::PlainText || is_sensitive_path(&path) {
+            if !GrammarId::from_path(&path).is_primary_code() || is_sensitive_path(&path) {
                 continue;
             }
             if let Ok(rel) = path.strip_prefix(canon_root) {

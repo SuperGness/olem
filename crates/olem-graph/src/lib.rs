@@ -25,15 +25,16 @@ pub use cochange::{
     COCHANGE_MIN_SUPPORT, compute_cochanges,
 };
 pub use fswatch::watch_event_counters;
-pub use grammars::{AstLang, parse_tree, ts_language};
+pub use grammars::{AstLang, dynamic_grammar_dir, parse_tree, ts_language};
 pub use impact::{ImpactInput, analyze_impact, analyze_impact_shared};
 pub use map::{
     L0RepoMap, build_l0_map, build_l0_map_fast, cached_global_gitignore, compute_worktree_l0_stamp,
     configure_repo_walker, walk_repo_files,
 };
 pub use outline::{
-    SymbolSpan, extract_go_receiver_type, extract_outline, find_import_block_span,
-    find_symbol_spans, find_symbol_spans_in, leading_attributed_start_byte,
+    EmbeddedScriptBlock, SymbolSpan, collect_symbol_spans, extract_go_receiver_type,
+    extract_outline, extract_sfc_script_blocks, find_import_block_span, find_symbol_spans,
+    find_symbol_spans_in, leading_attributed_start_byte,
 };
 pub use search::{
     execute_explore, execute_explore_indexed, execute_explore_indexed_cancellable,

@@ -131,9 +131,11 @@ impl StagedFile {
     fn symbols(&mut self) -> &[SymbolSpan] {
         self.syntax.refresh(&self.current_text);
         self.syntax.symbols.get_or_insert_with(|| {
-            self.syntax.current.as_ref()
-                .map(|t| olem_graph::outline::collect_symbol_spans_with_tree(self.grammar, &self.current_text, t))
-                .unwrap_or_default()
+            if let Some(t) = self.syntax.current.as_ref() {
+                olem_graph::outline::collect_symbol_spans_with_tree(self.grammar, &self.current_text, t)
+            } else {
+                olem_graph::collect_symbol_spans(self.grammar, &self.current_text)
+            }
         })
     }
     fn find_symbols(&mut self, symbol: &str) -> Vec<SymbolSpan> { find_symbol_spans_in(self.symbols(), symbol) }
@@ -1208,7 +1210,55 @@ fn error_touches_edited_range(err: &SyntaxErrorSite, edited_ranges: &[(usize, us
     })
 }
 
+fn check_sfc_script_ast_regression(file: &StagedFile) -> Option<AstDiagnostic> {
+    let old_blocks = olem_graph::extract_sfc_script_blocks(&file.decoded.text);
+    let new_blocks = olem_graph::extract_sfc_script_blocks(&file.current_text);
+    let mut old_err_count = 0usize;
+    for blk in &old_blocks {
+        let body = &file.decoded.text[blk.body_start_byte..blk.body_end_byte];
+        if let Some(tree) = olem_graph::parse_tree(blk.grammar, body) {
+            let offs = build_line_offsets(body);
+            let mut sites = Vec::new();
+            collect_syntax_errors(tree.root_node(), body, &offs, &mut sites);
+            old_err_count += sites.len();
+        }
+    }
+    let mut new_sites_mapped: Vec<SyntaxErrorSite> = Vec::new();
+    for blk in &new_blocks {
+        let body = &file.current_text[blk.body_start_byte..blk.body_end_byte];
+        if let Some(tree) = olem_graph::parse_tree(blk.grammar, body) {
+            let offs = build_line_offsets(body);
+            let mut sites = Vec::new();
+            collect_syntax_errors(tree.root_node(), body, &offs, &mut sites);
+            for mut s in sites {
+                s.line += blk.start_line_offset;
+                s.start_byte += blk.body_start_byte;
+                s.end_byte += blk.body_start_byte;
+                new_sites_mapped.push(s);
+            }
+        }
+    }
+    if new_sites_mapped.len() > old_err_count
+        && let Some(first_new) = new_sites_mapped.first()
+    {
+        return Some(AstDiagnostic {
+            path: file.rel_path.clone(),
+            grammar: file.grammar,
+            baseline_errors: old_err_count,
+            new_errors: new_sites_mapped.len(),
+            line: first_new.line,
+            column: first_new.column,
+            kind: first_new.kind.clone(),
+            context_snippet: numbered_context_snippet(&file.current_text, first_new.line, 5),
+        });
+    }
+    None
+}
+
 fn check_ast_regression(file: &mut StagedFile) -> Option<AstDiagnostic> {
+    if matches!(file.grammar, GrammarId::Vue | GrammarId::Svelte) {
+        return check_sfc_script_ast_regression(file);
+    }
     file.syntax.refresh(&file.current_text);
     let (baseline_tree, new_tree) = (file.syntax.baseline.as_ref()?, file.syntax.current.as_ref()?);
     let (mut baseline_sites, mut new_sites) = (Vec::new(), Vec::new());
@@ -1456,5 +1506,28 @@ mod tests {
             path: "broken_base.rs".into(), blocks: vec![blk("return x + 1;", "return x + 2;", None, None)],
         }]);
         assert!(valid.edit_status == EditStatus::Committed && fs::read_to_string(&rs_file).unwrap().contains("return x + 2;"));
+    }
+
+    #[test]
+    fn vue_script_ast_gate_rejects_broken_ts_with_mapped_line() {
+        let dir = tempdir().unwrap();
+        let vue_file = dir.path().join("Card.vue");
+        let baseline = "<template>\n  <div>hi</div>\n</template>\n<script lang=\"ts\">\nexport function compute(x: number): number {\n  return x + 1;\n}\n</script>\n";
+        fs::write(&vue_file, baseline).unwrap();
+        let broken = run_edits(dir.path(), vec![FileEdit::ReplaceBlocks {
+            path: "Card.vue".into(),
+            blocks: vec![blk("return x + 1;", "return x + ((;", None, None)],
+        }]);
+        assert_eq!(broken.edit_status, EditStatus::AbortedAst);
+        assert_eq!(fs::read_to_string(&vue_file).unwrap(), baseline);
+        assert!(broken.ast_diagnostics.iter().any(|d| d.line >= 5 && d.line <= 7), "{:?}", broken.ast_diagnostics);
+
+        let fixed = run_edits(dir.path(), vec![FileEdit::ReplaceSymbolBody {
+            path: "Card.vue".into(),
+            symbol: "compute".into(),
+            replacement: "function compute(x: number): number {\n  return x + 2;\n}".into(),
+        }]);
+        assert_eq!(fixed.edit_status, EditStatus::Committed);
+        assert!(fs::read_to_string(&vue_file).unwrap().contains("return x + 2;"));
     }
 }
