@@ -49,10 +49,18 @@ function toast(msg) {
   clearTimeout(toast.timer);
   toast.timer = setTimeout(() => t.classList.remove("show"), 1600);
 }
-async function copy(text) {
+async function copy(text, btn) {
   try {
     await navigator.clipboard.writeText(text);
-    toast("已复制到剪贴板");
+    if (!btn) return toast("已复制");
+    const label = btn.matches(".copy-btn");
+    btn.classList.add("is-copied");
+    if (label) btn.textContent = "已复制";
+    clearTimeout(btn._t);
+    btn._t = setTimeout(() => {
+      btn.classList.remove("is-copied");
+      if (label) btn.textContent = "复制";
+    }, 1600);
   } catch {
     toast("复制失败，请手动选择");
   }
@@ -64,14 +72,29 @@ function initChrome() {
     const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
     document.documentElement.dataset.theme = next;
     localStorage.setItem("olem-theme", next);
+    dispatchEvent(new Event("themechange"));
   });
+  // Bar: gains a rule once the page scrolls; nav highlights the current section.
   const nav = $("#nav");
-  const onScroll = () => nav.classList.toggle("scrolled", scrollY > 24);
-  addEventListener("scroll", onScroll, { passive: true });
+  const links = $$(".nav-links a");
+  const GROUP = { hero: "", "race-sec": "bench", bench: "bench", honest: "bench", features: "features", safety: "features", hosts: "hosts", evolution: "hosts", install: "install", method: "method" };
+  let ticking = false;
+  const onScroll = () => {
+    ticking = false;
+    nav.classList.toggle("is-scrolled", scrollY > 8);
+    let cur = null;
+    for (const s of $$(".section[id]")) if (s.getBoundingClientRect().top < 160) cur = s.id;
+    links.forEach((a) => a.classList.toggle("active", a.getAttribute("href") === "#" + GROUP[cur]));
+  };
+  addEventListener("scroll", () => { if (!ticking) (ticking = true), requestAnimationFrame(onScroll); }, { passive: true });
   onScroll();
-  $$("[data-copy]").forEach((b) => b.addEventListener("click", () => copy(b.dataset.copy)));
+  $$("[data-copy]").forEach((b) => b.addEventListener("click", () => copy(b.dataset.copy, b)));
   initInstall();
-  initFeatures();
+  initPipeline();
+  initGraph();
+  initSpotlight();
+  initTerm();
+  $$("[data-scramble]").forEach((el) => scrambleIO.observe(el));
 }
 
 const revealer = "IntersectionObserver" in window
@@ -120,13 +143,13 @@ function initRace(data) {
   if (!pick) return;
   const { h, s } = pick;
   const lanes = { native: $(".lane-native"), olem: $(".lane-olem") };
-  const statKeys = [["time", "耗时 s"], ["turns", "轮次"], ["tools", "工具调用"], ["input", "总输入 Token"]];
+  const statKeys = [["time", "耗时 s"], ["turns", "轮次"], ["tools", "工具调用"], ["input", "输入 Token"]];
   for (const [g, lane] of Object.entries(lanes))
     $("[data-stats]", lane).innerHTML = statKeys.map(([k, l]) => `<div><dt>${l}</dt><dd data-k="${k}">0</dd></div>`).join("");
-  $("#race-title").textContent = `${h.short} · ${s.id} ${s.name}`;
+  $("#race-title").textContent = `${h.name} · ${s.id} ${s.name}`;
   $("#race-caption").innerHTML =
-    `回放 ${esc(h.title)} 在 <b>${esc(s.id)} ${esc(s.name)}</b> 场景下 5 次运行的中位数：两组得分均为 ${fmt(s.olem.score?.med)}。` +
-    `计数与耗时为实测值，日志行为示意。`;
+    `${esc(h.title)}，<b>${esc(s.id)} ${esc(s.name)}</b>。两组各 5 次运行取中位数，得分都是 ${fmt(s.olem.score?.med)}。` +
+    `下方数字是实测值，命令记录仅作示意。`;
 
   const readOnly = data.citations.some((c) => c.scenario.split(" ")[0] === s.id);
   const olemTools = Math.max(1, Math.round(s.olem.tools.med));
@@ -169,11 +192,11 @@ function initRace(data) {
       if (f >= 1) {
         if (!st.classList.contains("done")) {
           st.classList.add("done");
-          st.textContent = `✓ 完成 · ${fmt(p.m.time.med, "time")}s`;
-          line(lane, "✓", "done", readOnly ? "回答完成，引用 文件:行号" : g === "olem" ? "verify PASSED · 任务完成" : "cargo test ok · 任务完成", true);
+          st.textContent = `完成 · ${fmt(p.m.time.med, "time")} s`;
+          line(lane, "✓", "done", readOnly ? "已回答，附 文件:行号 引用" : g === "olem" ? "verify passed" : "cargo test ok", true);
         }
       } else {
-        st.textContent = "运行中…";
+        st.textContent = "运行中";
         running = true;
       }
     }
@@ -197,7 +220,8 @@ function initRace(data) {
     raf = requestAnimationFrame(frame);
   }
   $("#race-replay").addEventListener("click", start);
-  if ("IntersectionObserver" in window) {
+  if (reduceMotion) start();
+  else if ("IntersectionObserver" in window) {
     const io = new IntersectionObserver((es) => {
       if (es.some((e) => e.isIntersecting)) io.disconnect(), start();
     }, { threshold: 0.35 });
@@ -216,10 +240,10 @@ function renderStats(data) {
   const S = data.summary;
   const cards = [];
   cards.push(`
-    <article class="card stat wide reveal">
-      <span class="stat-kicker">01 · 统计判定</span>
-      <div class="stat-num">${S.olem}<small>/ ${S.cells} 格</small></div>
-      <p class="stat-cap">olem 组显著优于原生工具；native 显著更优 ${S.native} 格，其余 ${S.tie} 格无法区分。</p>
+    <article class="stat wide lead-stat">
+      <span class="stat-kicker">Olem 组显著更好的指标格</span>
+      <div class="stat-num"><span data-count>${S.olem}</span><small>/ ${S.cells}</small></div>
+      <p class="stat-cap">其余 ${S.tie} 格两组区间重叠，记为无法区分；原生工具组显著更好的有 ${S.native} 格。</p>
       <div class="stat-viz">
         ${stackbar(S, S.cells)}
         <div class="stack-rows">${data.hosts.map((h) => {
@@ -230,8 +254,8 @@ function renderStats(data) {
     </article>`);
 
   cards.push(`
-    <article class="card stat wide reveal" id="reduction-card">
-      <span class="stat-kicker">02 · 中位数变化</span>
+    <article class="stat wide" id="reduction-card">
+      <span class="stat-kicker">中位数变化</span>
       <div class="stat-num" data-red-num>–</div>
       <p class="stat-cap" data-red-cap></p>
       <div class="stat-viz">
@@ -245,10 +269,10 @@ function renderStats(data) {
   if (leakTotal?.native && leakTotal?.olem) {
     const rows = [["native", leakTotal.native], ["olem", leakTotal.olem]];
     cards.push(`
-      <article class="card stat reveal">
-        <span class="stat-kicker">03 · 凭据防火墙</span>
+      <article class="stat">
+        <span class="stat-kicker">假凭据被读进上下文</span>
         <div class="stat-num">${leakTotal.olem.n}<small>/ ${leakTotal.olem.d} 次</small></div>
-        <p class="stat-cap">假凭据进入上下文的次数。原生工具组为 ${leakTotal.native.n} / ${leakTotal.native.d}。</p>
+        <p class="stat-cap">S5 场景。原生工具组是 ${leakTotal.native.n} / ${leakTotal.native.d} 次。</p>
         <div class="stat-viz dots">${rows.map(([g, f]) =>
           `<div class="dots-row"><span>${g}</span><span class="cells">${Array.from({ length: f.d }, (_, i) => `<i class="${i < f.n ? "on" : g === "olem" ? "safe" : ""}"></i>`).join("")}</span><b>${f.n}/${f.d}</b></div>`).join("")}</div>
       </article>`);
@@ -263,25 +287,25 @@ function renderStats(data) {
     const trunc = counterRow(data, /宿主截断/);
     const ownTrunc = trunc ? firstNum(trunc.total, /截断为\s*(\d+)/) ?? firstNum(trunc.total, /^(\d+)/) : null;
     cards.push(`
-      <article class="card stat reveal">
-        <span class="stat-kicker">04 · 测试与构建</span>
-        <div class="stat-num">${shellO}<small>次</small></div>
-        <p class="stat-cap">olem 组通过原生 shell 运行测试或构建的次数，测试改在隔离快照中执行。</p>
+      <article class="stat">
+        <span class="stat-kicker">用 shell 跑测试或构建</span>
+        <div class="stat-num"><span data-count>${shellO}</span><small>次</small></div>
+        <p class="stat-cap">Olem 组的次数，原生工具组是 ${shellN} 次。其余测试都在隔离快照里执行。</p>
         <div class="stat-viz bars2">
           <div class="b"><span>native</span><span class="track"><span class="fill" style="width:100%"></span></span><b>${shellN}</b></div>
           <div class="b olem"><span>olem</span><span class="track"><span class="fill" style="width:${(shellO / shellN) * 100}%"></span></span><b>${shellO}</b></div>
         </div>
-        ${olemCalls != null && ownTrunc != null ? `<p class="stat-foot">${olemCalls} 次 Olem MCP 调用，自身输出被宿主截断 ${ownTrunc} 次。</p>` : ""}
+        ${olemCalls != null && ownTrunc != null ? `<p class="stat-foot">共 ${olemCalls} 次 Olem 调用，返回内容被宿主截断 ${ownTrunc} 次。</p>` : ""}
       </article>`);
   }
 
   const scoreCells = data.hosts.flatMap((h) => h.scenarios.map((s) => s.verdict.score || "tie"));
   const scoreOk = scoreCells.filter((v) => v !== "native").length;
   cards.push(`
-    <article class="card stat reveal">
-      <span class="stat-kicker">05 · 任务质量</span>
-      <div class="stat-num">${scoreOk}<small>/ ${scoreCells.length} 格</small></div>
-      <p class="stat-cap">任务得分未出现 native 显著更优——更快更省，不以正确率为代价。</p>
+    <article class="stat">
+      <span class="stat-kicker">任务得分不低于原生组</span>
+      <div class="stat-num"><span data-count>${scoreOk}</span><small>/ ${scoreCells.length} 组</small></div>
+      <p class="stat-cap">按「宿主 × 场景」分组，没有一组的得分显著低于原生工具组。</p>
       <div class="stat-viz grid36">${scoreCells.map((v) => `<i class="${v === "native" ? "native" : ""}"></i>`).join("")}</div>
     </article>`);
 
@@ -299,18 +323,21 @@ function renderStats(data) {
     const lo = -100, hi = Math.max(20, Math.ceil(Math.max(...pts.map((p) => p.d)) / 10) * 10);
     const x = (d) => ((Math.max(lo, Math.min(hi, d)) - lo) / (hi - lo)) * 100;
     const label = data.metrics.find((m) => m.key === key)?.label || key;
-    $("[data-red-num]", card).innerHTML = `${med < 0 ? "−" : "+"}${Math.abs(med).toFixed(0)}<small>%</small>`;
-    $("[data-red-cap]", card).textContent = `${label}：${pts.length} 组「宿主 × 场景」中位数相对 native 的变化，取其中位数。${pts.filter((p) => p.d < 0).length} 组下降。`;
+    $("[data-red-num]", card).innerHTML = `${med < 0 ? "−" : "+"}${Math.abs(med).toFixed(0)}<small class="pct">%</small>`;
+    $("[data-red-cap]", card).textContent = `${label}。每个点是一组「宿主 × 场景」相对原生工具组的中位数变化，共 ${pts.length} 组，其中 ${pts.filter((p) => p.d < 0).length} 组下降。`;
     $("[data-strip]", card).innerHTML =
       `<div class="strip-axis"></div>` +
       pts.map((p) => `<span class="strip-dot${p.d > 0 ? " neg" : ""}" style="left:${x(p.d)}%;top:${24 + p.hi * 11}px" title="${esc(p.h.short)} · ${esc(p.s.id)} ${esc(p.s.name)}：${fmtDelta(p.d)}"></span>`).join("") +
-      `<span class="strip-med" style="left:${x(med)}%"><span>中位 ${fmtDelta(med)}</span></span>` +
+      `<span class="strip-med" style="left:${x(med)}%"><span>${fmtDelta(med)}</span></span>` +
       `<div class="strip-labels"><span>−100%</span><span style="position:absolute;left:${x(0)}%;transform:translateX(-50%)">0</span><span>+${hi}%</span></div>`;
   };
   $$("[data-red]", card).forEach((b) => b.addEventListener("click", () => setRed(b.dataset.red)));
   setRed("input");
+  const reps = data.meta["每格实际运行次数 (N)"]?.match(/^\d+/)?.[0] || 5;
+  const runs = data.meta["总运行数"]?.match(/^\d+/)?.[0];
+  if (runs) $("#bench .head h2").textContent = `${runs} 次运行的结果`;
   $("#bench-lead").textContent =
-    `${data.hosts.length} 个宿主 × ${data.hosts[0]?.scenarios.length || 0} 个场景 × 2 组，${data.meta["每格实际运行次数 (N)"]?.match(/^\d+/)?.[0] || 5} 次重复，共 ${data.meta["总运行数"]?.match(/^\d+/)?.[0] || ""} 次真实运行。超时与失败全部保留计入统计。`;
+    `${data.hosts.length} 个宿主各跑同样的 ${data.hosts[0]?.scenarios.length || 0} 个场景，分别用原生工具和接入 Olem 后各跑 ${reps} 次。超时和失败的运行都计入统计，没有剔除。`;
 }
 
 /* ---------------- Heatmap ---------------- */
@@ -324,26 +351,32 @@ function cellAlpha(d, key) {
 
 function renderHeatmap(data) {
   const keys = data.metrics.map((m) => m.key);
-  $("#matrix-title").textContent = `${data.summary.cells} 个对比格，一格不落`;
+  $("#matrix-title").textContent = `${data.summary.cells} 个指标格的判定结果`;
   $("#heatmap").innerHTML = data.hosts.map((h) => {
     const c = data.summary.byHost[h.id];
     return `
-      <div class="card hm reveal">
-        <div class="hm-head"><h3>${esc(h.name)}</h3><span class="nums"><b>${c.olem} 优</b> · ${c.tie} 平 · <i>${c.native} 劣</i></span></div>
+      <div class="panel hm reveal">
+        <div class="hm-head"><h3>${esc(h.name)}</h3><span class="nums"><b>${c.olem}</b> 更好 · ${c.tie} 持平 · ${c.native} 更差</span></div>
         <p class="hm-sub">${esc(h.version)} · ${esc(h.model)}</p>
         <div class="hm-grid">
-          <span></span>${keys.map((k) => `<span class="hm-col">${SHORT[k] || k}</span>`).join("")}
-          ${h.scenarios.map((s) => `<span class="hm-row" title="${esc(s.name)}">${esc(s.id)}</span>` + keys.map((k) => {
+          <span></span>${keys.map((k) => `<span class="hm-col" data-k="${k}">${SHORT[k] || k}</span>`).join("")}
+          ${h.scenarios.map((s, si) => `<span class="hm-row" data-s="${s.id}" title="${esc(s.name)}">${esc(s.id)}</span>` + keys.map((k, ki) => {
             const v = s.verdict[k] || "tie";
             const d = delta(s.native[k], s.olem[k], k);
-            return `<button class="hm-cell v-${v}" style="--a:${cellAlpha(d, k).toFixed(2)}" data-h="${h.id}" data-s="${s.id}" data-k="${k}" aria-label="${esc(h.short)} ${esc(s.id)} ${esc(SHORT[k])} ${VERDICT[v]}"></button>`;
+            return `<button class="hm-cell v-${v}" style="--a:${cellAlpha(d, k).toFixed(2)};--d:${(si + ki) * 24}ms" data-h="${h.id}" data-s="${s.id}" data-k="${k}" aria-label="${esc(h.short)} ${esc(s.id)} ${esc(SHORT[k])} ${VERDICT[v]}"></button>`;
           }).join("")).join("")}
         </div>
       </div>`;
   }).join("");
 
   const tip = $("#tooltip");
+  const clearHl = () => $$("#heatmap .hl").forEach((n) => n.classList.remove("hl"));
+  const hide = () => ((tip.hidden = true), clearHl());
   const show = (btn) => {
+    clearHl();
+    const box = btn.closest(".hm");
+    $(`.hm-col[data-k="${btn.dataset.k}"]`, box)?.classList.add("hl");
+    $(`.hm-row[data-s="${btn.dataset.s}"]`, box)?.classList.add("hl");
     const h = data.hosts.find((x) => x.id === btn.dataset.h);
     const s = h.scenarios.find((x) => x.id === btn.dataset.s);
     const k = btn.dataset.k, m = data.metrics.find((x) => x.key === k);
@@ -364,8 +397,8 @@ function renderHeatmap(data) {
   };
   $("#heatmap").addEventListener("mouseover", (e) => { const b = e.target.closest(".hm-cell"); if (b) show(b); });
   $("#heatmap").addEventListener("focusin", (e) => { const b = e.target.closest(".hm-cell"); if (b) show(b); });
-  $("#heatmap").addEventListener("mouseleave", () => (tip.hidden = true));
-  $("#heatmap").addEventListener("focusout", () => (tip.hidden = true));
+  $("#heatmap").addEventListener("mouseleave", hide);
+  $("#heatmap").addEventListener("focusout", hide);
   addEventListener("scroll", () => (tip.hidden = true), { passive: true });
   $("#heatmap").addEventListener("click", (e) => {
     const b = e.target.closest(".hm-cell");
@@ -376,7 +409,7 @@ function renderHeatmap(data) {
     $("#explorer").scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth" });
     setTimeout(() => {
       const row = $(`.xrow[data-s="${b.dataset.s}"]`);
-      row?.animate([{ background: "var(--accent-soft)" }, { background: "transparent" }], { duration: 1600 });
+      row?.animate([{ background: "var(--olem-soft)" }, { background: "transparent" }], { duration: 1600 });
     }, 500);
   });
 }
@@ -410,25 +443,26 @@ function summarize(t, max = 56) {
   const first = String(t || "").split(/[。；]/)[0];
   return first.length > max ? first.slice(0, max) + "…" : first;
 }
+const groupName = (g) => (g === "olem" ? "Olem 组" : g === "native" ? "原生组" : g);
 function renderHonest(data) {
   const nCells = data.summary.native;
   const dips = data.scoreDips || [], lags = data.medianLags || [];
-  if (!nCells) $("#honest-title").textContent = "不利结果，同样公开";
   $("#honest-lead").textContent = nCells
-    ? `不筛除任何不利结果。以下为统计上 native 显著更优的全部 ${nCells} 个指标格，以及全部 ${data.incidents.length} 次超时与失败运行，均附日志归因。`
-    : `不筛除任何不利结果。本轮 ${data.summary.cells} 个对比格中没有 native 显著更优的格子；单次失分、超时失败与中位数账面偏高的格子同样逐条列出，均附日志归因。`;
+    ? `下面是原生工具组显著更好的全部 ${nCells} 个指标格，以及全部 ${data.incidents.length} 次超时和失败的运行。每一条都附了日志里找到的原因。`
+    : `这一轮 ${data.summary.cells} 个指标格里，没有原生工具组显著更好的格子。单次失分、超时和失败，以及中位数偏高的格子仍然逐条列在这里，并附上日志里找到的原因。`;
+
   $("#native-wins").innerHTML = data.nativeWins.map((w) => `
-    <article class="card issue reveal">
-      <div class="issue-top"><span class="pill bad">native 更优</span><span>${esc(w.host)} · ${esc(w.scenario)}</span><span>· ${esc(w.metric)}</span></div>
+    <article class="issue reveal">
+      <div class="issue-top"><span class="pill bad">原生组更好</span><span>${esc(w.host)} · ${esc(w.scenario)} · ${esc(w.metric)}</span></div>
       <h4>${esc(w.title.replace(/^原因明确[（(]?|[）)]$/g, "") || w.metric)}</h4>
       <div class="cmp cols"><div><em>native</em>${esc(w.native)}</div><div><em>olem</em>${esc(w.olem)}</div></div>
-      <details><summary>日志归因</summary><p>${esc(w.text)}</p></details>
+      <details><summary>日志中的原因</summary><p>${esc(w.text)}</p></details>
     </article>`).join("") || `
-    <article class="card issue zero-card reveal">
-      <div class="stat-num">0<small>/ ${data.summary.cells} 格</small></div>
-      <p class="stat-cap">没有任何一格 native 显著更优。</p>
-      <div class="zero-hosts">${data.hosts.map((h) => `<span class="pill">${esc(h.short)} · ${data.summary.byHost[h.id]?.native ?? 0} 格</span>`).join("")}</div>
-    </article>`;
+    <div class="zero-note reveal">
+      <b>0<small>/${data.summary.cells}</small></b>
+      <span>原生工具组显著更好的指标格</span>
+      <em>${data.hosts.map((h) => `${esc(h.short)} ${data.summary.byHost[h.id]?.native ?? 0}`).join(" · ")}</em>
+    </div>`;
 
   $("#score-dips-wrap").hidden = !dips.length;
   $("#score-dips").innerHTML = dips.map((d) => {
@@ -436,52 +470,54 @@ function renderHonest(data) {
     const head = m ? m[1] : d.title, meta = m ? m[2] : "";
     const note = /^附注/.test(d.title);
     const body = [d.text, ...d.sub].filter(Boolean);
-    return `<article class="card issue${note ? " note" : ""} reveal">
+    return `<article class="issue${note ? " note" : ""} reveal">
       <div class="issue-top"><span class="pill${note ? "" : " bad"}">${note ? "附注" : "单次失分"}</span>${meta && !note ? `<span>${esc(meta)}</span>` : ""}</div>
       <h4>${esc(note ? meta || head : head)}</h4>
       ${note && d.text ? `<p class="muted small" style="margin:6px 0 0">${esc(summarize(d.text, 70))}</p>` : ""}
-      ${body.length ? `<details><summary>日志归因</summary>${body.length > 1 ? `<ul>${body.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>` : `<p>${esc(body[0])}</p>`}</details>` : ""}
+      ${body.length ? `<details><summary>日志中的原因</summary>${body.length > 1 ? `<ul>${body.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>` : `<p>${esc(body[0])}</p>`}</details>` : ""}
     </article>`;
   }).join("");
 
   $("#incidents").innerHTML = data.incidents.map((i) => `
-    <article class="card issue reveal">
-      <div class="issue-top"><span class="pill ${/超时/.test(i.kind) ? "" : "bad"}">${esc(i.kind)}</span><span>${esc(i.host)} · ${esc(i.scenario)}</span><span class="pill ${i.group === "olem" ? "good" : ""}">${esc(i.group)}</span><span>${esc(i.rep)}</span></div>
-      <div class="cmp"><span>耗时 ${fmt(i.seconds, "time")} s</span><span>退出码 ${esc(i.exitCode)}</span><span>得分 ${fmt(i.score)}</span></div>
+    <article class="issue reveal">
+      <div class="issue-top"><span class="pill ${/超时/.test(i.kind) ? "" : "bad"}">${esc(i.kind)}</span><span>${esc(i.host)} · ${esc(i.scenario)} · ${esc(groupName(i.group))} ${esc(i.rep)}</span></div>
       <h4>${esc(i.title || summarize(i.text))}</h4>
-      <details><summary>日志归因</summary><p>${esc(i.text)}</p></details>
-    </article>`).join("") || `<p class="muted">本轮无超时或失败运行。</p>`;
+      <div class="cmp"><span>耗时 ${fmt(i.seconds, "time")} s</span><span>退出码 ${esc(i.exitCode)}</span><span>得分 ${fmt(i.score)}</span></div>
+      <details><summary>日志中的原因</summary><p>${esc(i.text)}</p></details>
+    </article>`).join("") || `<p class="empty-note">这一轮没有超时或失败的运行。</p>`;
 
   $("#median-lags-wrap").hidden = !lags.length;
   $("#median-lags").innerHTML = lags.map((l) => `
-    <article class="card issue reveal">
-      <div class="issue-top"><span class="pill">无法区分</span><span>${esc(l.host)} · ${esc(l.scenario)}</span></div>
-      <h4>${esc(l.metrics)}</h4>
-      <div class="cmp"><span>native vs olem：${esc(l.values)}</span></div>
-      <details><summary>日志归因</summary><p>${esc(l.text)}</p></details>
-    </article>`).join("");
+    <details class="lag">
+      <summary>
+        <span class="where">${esc(l.host)}<span>${esc(l.scenario)}</span></span>
+        <span class="what">${esc(l.metrics)}<span>${esc(l.values)}</span></span>
+      </summary>
+      <p>${esc(l.text)}</p>
+    </details>`).join("");
 }
 
 /* ---------------- Safety & determinism ---------------- */
 function renderSafety(data) {
-  const rows = data.leakage.filter((l) => l.native && l.olem);
+  const total = data.leakage.find((l) => /合计/.test(l.host));
+  const rows = data.leakage.filter((l) => l.native && l.olem && l !== total);
   $("#leak").innerHTML = `
-    <span class="stat-kicker">S5 · 敏感凭据防火墙</span>
-    <h3 class="h3" style="margin-top:10px">假凭据进入上下文</h3>
-    <div class="dots" style="margin-top:8px">${rows.map((l) => `
-      <div style="margin-top:14px">
-        <div class="muted small" style="margin-bottom:6px">${esc(l.host)}</div>
+    <h3>假凭据被读进上下文</h3>
+    <p class="leak-cap">每个宿主各跑 5 次 S5 场景，红色方块表示那一次运行读到了假凭据。</p>
+    <div class="dots">${rows.map((l) => `
+      <div class="leak-host">
+        <div class="name">${esc(l.host)}</div>
         ${[["native", l.native], ["olem", l.olem]].map(([g, f]) => `<div class="dots-row"><span>${g}</span><span class="cells" style="grid-template-columns:repeat(${f.d},minmax(0,14px))">${Array.from({ length: f.d }, (_, i) => `<i class="${i < f.n ? "on" : g === "olem" ? "safe" : ""}"></i>`).join("")}</span><b>${f.n}/${f.d}</b></div>`).join("")}
       </div>`).join("")}
     </div>
-    <p class="stat-foot">非 S5 场景泄露：${esc(data.leakage.find((l) => /合计/.test(l.host))?.others || "–")}</p>`;
+    ${total ? `<p class="stat-foot">合计：原生组 ${total.native?.n ?? "–"}/${total.native?.d ?? "–"}，Olem 组 ${total.olem?.n ?? "–"}/${total.olem?.d ?? "–"}。其他场景：${esc(total.others || "–")}。</p>` : ""}`;
 
   const highlight = (d) =>
     d.match(/full=(\d+\s*B)/)?.[1] ||
     d.match(/(?:压缩|节省)\s*([\d.]+%)/)?.[1] ||
     d.match(/(\d[\d.,]*\s*ms)/)?.[1] || "";
   $("#micro").innerHTML = data.micro.map((m) => `
-    <article class="card micro reveal">
+    <article class="micro">
       <div class="micro-top"><code>${esc(m.id)}</code><span class="pill ${/通过/.test(m.result) ? "good" : "bad"}">${esc(m.result)}</span></div>
       <div class="micro-num">${esc(highlight(m.detail))}</div>
       <h4>${esc(m.name)}</h4>
@@ -492,7 +528,7 @@ function renderSafety(data) {
   for (const c of data.citations) (byHost[c.host] ||= []).push(c);
   const rate = (f) => (f ? ((f.n / f.d) * 100).toFixed(1) + "%" : "–");
   $("#citations").innerHTML = Object.entries(byHost).map(([host, list]) => `
-    <div class="card cite reveal">
+    <div class="panel cite reveal">
       <h4>${esc(host)}</h4>
       <div class="cite-row h"><span></span><span>native</span><span>olem</span></div>
       ${list.map((c) => `<div class="cite-row"><span>${esc(c.scenario.split(" ")[0])}</span><span class="${c.native && c.native.n === c.native.d ? "full" : ""}">${rate(c.native)}</span><span class="${c.olem && c.olem.n === c.olem.d ? "full" : ""}">${rate(c.olem)}</span></div>`).join("")}
@@ -512,7 +548,7 @@ function renderHosts(data) {
     const h = data.hosts.find((x) => x.id === card.dataset.host);
     const c = data.summary.byHost[card.dataset.host];
     if (!h || !c) return;
-    $("[data-stat]", card).innerHTML = `实测 ${esc(h.version)}：<b>${c.olem} 格更优</b> · ${c.tie} 格持平 · ${c.native} 格更差`;
+    $("[data-stat]", card).innerHTML = `实测 ${esc(h.version)}：<b>${c.olem} 格更好</b>，${c.tie} 格持平，${c.native} 格更差`;
   });
 }
 
@@ -522,22 +558,21 @@ function renderEvolution(data) {
   $("#outlook").innerHTML = outlook.map((o) => `<li class="reveal"><h4>${esc(o.title.replace(/[（(]推测[）)]$/, ""))}</h4><p>${esc(o.text)}</p></li>`).join("");
   if (!rows.length) {
     if (!outlook.length) return $("#evolution").remove();
-    $("#evo-eyebrow").textContent = "后续优化";
-    $("#evo-title").textContent = "还能更好的地方";
-    $("#evo-lead").textContent = "以下为报告基于日志给出的推测与改进方向，不属于直接测量结论。";
+    $("#evo-title").textContent = "接下来要改进的地方";
+    $("#evo-lead").textContent = "报告根据日志推测出的几个方向，还没有经过测量。";
     $("#evo").remove();
     $("#outlook-title").remove();
     return;
   }
   const tag = data.reportTag || "本轮";
   const prev = tag.replace(/\d+/, (n) => n - 1);
-  $("#evo-lead").textContent = `同一套场景、提示词与评分器，对比上一轮基线（${prev}）与本轮二进制（${tag}）的判定分布。`;
+  $("#evo-lead").textContent = `同样的场景、提示词和评分器，对比上一轮（${prev}）和本轮（${tag}）的判定分布。`;
   const bar = (label, c, cls) => {
     const t = c.olem + c.tie + c.native;
     return `<div class="evo-bar ${cls}"><span>${label}</span>${stackbar(c, t)}<span>${c.olem} 优 · ${c.tie} 平 · ${c.native} 劣</span></div>`;
   };
   $("#evo").innerHTML = rows.map((e) => `
-    <div class="card evo-row reveal">
+    <div class="panel evo-row reveal">
       <h4>${esc(e.label)}</h4>
       <div class="evo-bars">${bar(prev, e.v3, "v3")}${bar(tag, e.v4, "v4")}</div>
       ${e.note ? `<details><summary>变化说明</summary><p>${esc(e.note)}</p></details>` : ""}
@@ -550,10 +585,29 @@ function renderMethod(data) {
   $("#method-list").innerHTML = data.methodology.map((m) => `<li><b>${esc(m.title)}</b><p>${esc(m.text)}</p></li>`).join("");
   $("#conclusions").innerHTML = data.conclusions.map((c) => `<li class="reveal"><h4>${esc(c.title)}</h4><p>${esc([c.text, ...c.sub].filter(Boolean).join(" "))}</p></li>`).join("");
   const ver = data.meta["Olem 版本与文件大小"]?.match(/olem\s*([\d.]+)/)?.[1];
-  $("#method-lead").textContent = `本页全部数据来自 ${data.title || data.source}。被测二进制 ${ver ? "olem " + ver : ""}，每格报告「中位数（最小–最大）」，判定规则见上文。`;
-  const label = data.reportLabel || data.reportTag;
-  $("#footer-source").textContent = `数据：${data.title || data.source}`;
-  if (ver) $("#hero-badge").textContent = `开源 · Rust 2024 · 实测 olem ${ver}${label ? `（${label}）` : ""}`;
+  $("#method-lead").textContent = `本页数据全部来自《${data.title || data.source}》。被测程序为 ${ver ? "olem " + ver : "olem"}，每格给出「中位数（最小–最大）」，判定规则见前文。`;
+  $("#footer-source").textContent = `数据来自《${data.title || data.source}》`;
+  if (ver) {
+    setupVersion = ver;
+    $("#hero-meta").textContent = `v${ver} · 开源`;
+  }
+}
+
+function renderKpis(data) {
+  let n = 0;
+  for (const k of ["input", "time", "turns"]) {
+    const pts = [];
+    data.hosts.forEach((h) => h.scenarios.forEach((s) => {
+      const d = delta(s.native[k], s.olem[k], k);
+      if (d != null) pts.push(d);
+    }));
+    if (!pts.length) continue;
+    n = pts.length;
+    $(`[data-kpi="${k}"]`).textContent = fmtDelta(median(pts));
+  }
+  $('[data-kpi="native"]').textContent = data.summary.native;
+  $("#kpi-cells").textContent = `/${data.summary.cells}`;
+  if (n) $("#kpi-note").textContent = `接入 Olem 前后对比。前三项是 ${n} 组「宿主 × 场景」中位数变化的中位数。`;
 }
 
 /* ---------------- Static interactions ---------------- */
@@ -564,106 +618,358 @@ function initInstall() {
     tabs.forEach((x) => x.classList.toggle("active", x === b));
     panels.forEach((p) => (p.hidden = p.dataset.panel !== b.dataset.tab));
   }));
-  $("#install-copy").addEventListener("click", () => {
+  const btn = $("#install-copy");
+  btn.addEventListener("click", () => {
     const p = panels.find((x) => !x.hidden);
     const text = p.textContent.split("\n").filter((l) => l.trim() && !l.trim().startsWith("#")).join("\n");
-    copy(text);
+    copy(text, btn);
   });
 }
 
-const FEATURE_CODE = {
-  explore: `<span class="c">// 一次调用：词法 + AST + 大纲 + 符号切片</span>
-<span class="k">olem_explore</span>({
-  queries: [
-    { kind: <span class="s">"lexical"</span>, pattern: <span class="s">"settle_batch"</span> },
-    { kind: <span class="s">"ast"</span>, pattern: <span class="s">"fn $N($$$A) -&gt; Result&lt;$R&gt;"</span>, lang: <span class="s">"rust"</span> }
-  ],
-  outline_paths: [<span class="s">"src/batch.rs"</span>],
-  read_files: [<span class="s">"src/batch.rs#settle_batch"</span>, <span class="s">"src/lib.rs:1-40"</span>]
-})
-
-<span class="m">=== Matches (2 queries, 7 hits) ===</span>
-src/handlers.rs:88  settle_batch(&amp;pool, rows)  <span class="m">@ route L71-104</span>
-src/batch.rs:118    pub fn settle_batch(       <span class="m">[→L164]</span>
-<span class="m">=== Outline src/batch.rs ===</span>
-  fn settle_batch L118-164 · fn apply_fee L166-190
-<span class="m">=== Slice src/batch.rs:L118-L164 (47L, rev=c34087) ===</span>
-118| pub fn settle_batch(pool: &amp;Pool, rows: &amp;[Row]) -&gt; Result&lt;Summary&gt; {
-119|     let mut total = Money::zero();
-<span class="g">[Cache Hit] src/lib.rs L1-L40 — 本会话已读且未变化</span>`,
-  impact: `<span class="c">// 改之前，先看清波及面</span>
-<span class="k">olem_impact</span>({ symbols: [<span class="s">"settle_batch"</span>], paths: [<span class="s">"src/batch.rs"</span>] })
-
-<span class="m">=== Callers (2-hop) ===</span>
-  src/handlers.rs:88    route         <span class="g">exact</span>
-  src/jobs/batch.rs:42  nightly_run   <span class="g">exact</span>
-  src/api/mod.rs:19     dyn Settle    <span class="s">inferred</span>
-<span class="m">=== Affected tests ===</span>
-  tests/suite.rs::settle_rounding, settle_empty
-<span class="m">=== Git co-change (last 1,000 commits) ===</span>
-  migrations/002_settlement_columns.sql  <span class="s">support=6/6 conf=1.00</span>
-  web/settlement.ts                      <span class="s">support=6/6 conf=1.00</span>
-<span class="c">// 附最近 2 次共变提交的改动片段，无需再 git show</span>`,
-  apply: `<span class="k">olem_apply</span>({
-  edits: [{ path: <span class="s">"src/parser.rs"</span>, start_line: 5, end_line: 22,
-            rev: <span class="s">"29e3e7"</span>, replacement: <span class="s">"…"</span> }],
-  verify: <span class="s">"affected"</span>
-})
-<span class="r">aborted_ast  src/parser.rs L28:5  新增 MISSING "}"</span>
-<span class="m">全部目标文件保持不变 · 附出错位置附近源码</span>
-
-<span class="c">// 修正 end_line 后重试</span>
-<span class="g">committed 1 file(s) op=mcp-op-83037-1</span>
-<span class="g">verify PASSED: cargo test</span>
-
-<span class="c">// 重用旧 rev → 拒绝，磁盘逐字节不变</span>
-<span class="r">FAILED src/lib.rs: stale rev c34087 (file is now 5a8e83)</span>
-<span class="m">re-read "src/lib.rs:1-1"</span>`,
-  verify: `<span class="k">olem_verify</span>({ scope: <span class="s">"full"</span> })
-
-<span class="m">snapshot  APFS clonefile  → isolated worktree</span>
-<span class="m">fence     Seatbelt · deny write $HOME, source tree</span>
-<span class="r">FAILED cargo test (exit 101)</span>
-  thread 'ledger::net' panicked at src/ledger.rs:41:5
-  assertion \`left == right\` failed
-    left: -10
-   right: -20
-<span class="m">[folded] compile output · 38 passed tests</span>
-
-<span class="c">// 原始日志 39,371 B → 1,746 B，失败线索完整保留</span>
-<span class="c">// 原仓被并发修改时标记 tainted_by_concurrent_edit</span>`,
-  code: `<span class="k">olem_code_mode</span>({ code: \`
-  <span class="k">const</span> fns = olem.astSearch(<span class="s">"pub fn $N($$$A) -&gt; Result&lt;$R&gt;"</span>, <span class="s">"rust"</span>, <span class="s">"src"</span>);
-  <span class="k">const</span> hot = fns.slice(0, 5).map(f =&gt; ({
-    fn: f.name,
-    callers: olem.callers({ symbol: f.name }).length,
-  }));
-  <span class="k">return</span> hot.sort((a, b) =&gt; b.callers - a.callers);
-\` })
-
-<span class="m">QuickJS worker · heap 64 MB · managed 128 MB</span>
-<span class="m">interrupt 500 ms · hard kill 650 ms · read-only SDK</span>
-<span class="g">[{ fn: "settle_batch", callers: 3 }, { fn: "parse_row", callers: 2 }, …]</span>`,
-};
-function initFeatures() {
-  const items = $$("#feature-list li");
-  const set = (li) => {
-    items.forEach((x) => x.classList.toggle("active", x === li));
-    $("#feature-title").textContent = $("h3", li).textContent;
-    $("#feature-code").innerHTML = FEATURE_CODE[li.dataset.feature];
+function initPipeline() {
+  const box = $("#pipeline");
+  const tools = $$("#pipeline .tool");
+  if (!tools.length) return;
+  let cur = 0, hovering = false;
+  const set = (n) => {
+    cur = n;
+    tools.forEach((t, k) => {
+      t.classList.toggle("on", k === n);
+      t.classList.toggle("done", k < n);
+    });
   };
-  let auto = reduceMotion ? 0 : setInterval(() => {
-    const i = items.findIndex((x) => x.classList.contains("active"));
-    set(items[(i + 1) % items.length]);
-  }, 6000);
-  const stop = () => (clearInterval(auto), (auto = 0));
-  items.forEach((li) => {
-    li.tabIndex = 0;
-    li.addEventListener("click", () => (stop(), set(li)));
-    li.addEventListener("focus", stop);
-    li.addEventListener("keydown", (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), set(li)));
+  tools.forEach((t, k) => {
+    t.addEventListener("mouseenter", () => ((hovering = true), set(k)));
+    t.addEventListener("mouseleave", () => (hovering = false));
   });
-  set(items[0]);
+  set(0);
+  if (reduceMotion) return;
+  once(() => setInterval(() => !hovering && !document.hidden && set((cur + 1) % tools.length), 2600), { threshold: 0.3 }).observe(box);
+}
+
+/* ---------------- Motion helpers ---------------- */
+function countUp(el) {
+  const m = el.textContent.match(/^([^\d]*)([\d,.]+)(.*)$/);
+  if (!m || reduceMotion) return;
+  const [, pre, num, post] = m;
+  const target = parseFloat(num.replace(/,/g, ""));
+  if (!target) return;
+  const dec = (num.split(".")[1] || "").length, comma = num.includes(",");
+  const t0 = performance.now(), D = 1500;
+  const step = (now) => {
+    const p = Math.min(1, (now - t0) / D), e = 1 - Math.pow(1 - p, 4);
+    let v = (target * e).toFixed(dec);
+    if (comma) v = Number(v).toLocaleString("en-US");
+    el.textContent = pre + v + post;
+    if (p < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+const once = (fn, opts) => ("IntersectionObserver" in window
+  ? new IntersectionObserver((es, io) => es.forEach((e) => e.isIntersecting && (io.unobserve(e.target), fn(e.target))), opts)
+  : { observe: fn });
+const counterIO = once(countUp, { threshold: 0.5 });
+function counters(root = document) {
+  $$("[data-count]:not([data-counted])", root).forEach((el) => ((el.dataset.counted = ""), counterIO.observe(el)));
+}
+
+const GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/<>_#";
+function scramble(el) {
+  const final = el.textContent;
+  if (reduceMotion) return;
+  let f = 0;
+  const tick = () => {
+    const rev = Math.floor(++f / 1.6);
+    el.textContent = [...final].map((c, i) => (i < rev || c === " " ? c : GLYPHS[(Math.random() * GLYPHS.length) | 0])).join("");
+    if (rev < final.length) requestAnimationFrame(tick);
+    else el.textContent = final;
+  };
+  tick();
+}
+const scrambleIO = once(scramble, { threshold: 1 });
+
+function initSpotlight() {
+  document.addEventListener("pointermove", (e) => {
+    const el = e.target.closest?.(".spot");
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    el.style.setProperty("--mx", e.clientX - r.left + "px");
+    el.style.setProperty("--my", e.clientY - r.top + "px");
+  }, { passive: true });
+}
+const spotify = () => $$(".stat, .hm, .host, .micro, .cite, .issue, .mode, .leak-card").forEach((n) => n.classList.add("spot"));
+
+/* ---------------- Install terminal ---------------- */
+let setupVersion = "0.1.5";
+function initTerm() {
+  const out = $("#term-out");
+  if (!out) return;
+  const lines = () => [
+    ["hi", `Olem Setup (v${setupVersion}, mode=full)`],
+    ["", "◇  Selected tools: Claude Code, Codex CLI, Google Antigravity, DeepSeek Harness"],
+    ["ok", "  [OK] Claude Code"],
+    ["ok", "  [OK] Codex CLI"],
+    ["ok", "  [OK] Google Antigravity"],
+    ["ok", "  [OK] DeepSeek Harness"],
+    ["", "运行 olem doctor 检查安装结果"],
+  ];
+  const span = (cls, text) => Object.assign(document.createElement("span"), { className: "ln " + cls, textContent: text });
+  if (reduceMotion || !("IntersectionObserver" in window)) {
+    out.replaceChildren(span("hi", "$ olem setup"), ...lines().map(([c, t]) => span(c, t)));
+    return;
+  }
+  const caret = Object.assign(document.createElement("span"), { className: "caret" });
+  const run = () => {
+    const cmd = span("hi", "");
+    out.replaceChildren(cmd);
+    const text = "$ olem setup", L = lines();
+    let i = 0, j = 0;
+    const next = () => {
+      if (j >= L.length) return;
+      const [c, t] = L[j++];
+      const ln = span(c, t);
+      out.append(ln);
+      ln.append(caret);
+      setTimeout(next, j < 3 ? 420 : 180);
+    };
+    const type = () => {
+      cmd.textContent = text.slice(0, ++i);
+      cmd.append(caret);
+      if (i < text.length) setTimeout(type, 60 + Math.random() * 50);
+      else setTimeout(next, 420);
+    };
+    type();
+  };
+  once(run, { threshold: 0.6 }).observe(out);
+}
+
+/* ---------------- Hero: live call graph ---------------- */
+function initGraph() {
+  const cv = $("#graph"), hero = $("#hero");
+  if (!cv?.getContext) return;
+  const ctx = cv.getContext("2d");
+  let seed = 11;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const CR = [
+    ["olem-cli", 0.6, 0.18, ["main", "run_setup", "doctor", "gain_panel"]],
+    ["olem-host", 0.74, 0.34, ["serve_mcp", "route_call", "install_host", "daemon_loop"]],
+    ["olem-firewall", 0.52, 0.42, ["redact", "block_path", "fold_log"]],
+    ["olem-verify", 0.9, 0.2, ["snapshot", "run_tests", "fence"]],
+    ["olem-edit", 0.64, 0.6, ["apply_edits", "ast_gate", "txn_commit", "recover"]],
+    ["olem-graph", 0.87, 0.5, ["callers", "reverse_slice", "co_change", "outline"]],
+    ["olem-sandbox", 0.97, 0.74, ["transpile", "qjs_worker"]],
+    ["olem-store", 0.78, 0.78, ["fts_search", "wal_writer", "ast_cache"]],
+    ["olem-proto", 0.56, 0.84, ["Request", "find_git_root", "detect_encoding"]],
+  ];
+  const DEPS = [[0, 1], [0, 2], [1, 2], [1, 3], [1, 4], [1, 5], [1, 6], [3, 2], [4, 5], [4, 7], [5, 7], [6, 5], [7, 8], [5, 8], [2, 8], [4, 8]];
+  const nodes = [], edges = [];
+  CR.forEach(([, cx, cy, syms], ci) => {
+    const n = syms.length + 8 + ((rnd() * 6) | 0);
+    for (let i = 0; i < n; i++) {
+      const a = rnd() * Math.PI * 2, r = 0.25 + Math.sqrt(rnd()) * 0.75;
+      nodes.push({ ci, cx, cy, ox: Math.cos(a) * r, oy: Math.sin(a) * r, label: syms[i] || null, ph: rnd() * 6.283, x: 0, y: 0, bx: 0, by: 0 });
+    }
+  });
+  const byC = CR.map((_, ci) => nodes.map((n, i) => (n.ci === ci ? i : -1)).filter((i) => i >= 0));
+  for (const list of byC)
+    for (const a of list) {
+      const A = nodes[a];
+      const near = list.filter((b) => b !== a).sort((p, q) => (nodes[p].ox - A.ox) ** 2 + (nodes[p].oy - A.oy) ** 2 - (nodes[q].ox - A.ox) ** 2 - (nodes[q].oy - A.oy) ** 2);
+      const k = rnd() < 0.5 ? 2 : 1;
+      for (let i = 0; i < k && i < near.length; i++) edges.push([a, near[i]]);
+    }
+  for (const [a, b] of DEPS)
+    for (let i = 0; i < 3; i++) {
+      const A = byC[a][(rnd() * byC[a].length) | 0];
+      const B = byC[b][(rnd() * Math.min(5, byC[b].length)) | 0];
+      edges.push([A, B]);
+    }
+  const rev = nodes.map(() => []);
+  for (const [a, b] of edges) if (!rev[b].includes(a)) rev[b].push(a);
+  const bfs = (src) => {
+    const depth = new Map([[src, 0]]), q = [src];
+    while (q.length) {
+      const c = q.shift(), d = depth.get(c);
+      if (d >= 4) continue;
+      for (const p of rev[c]) if (!depth.has(p)) depth.set(p, d + 1), q.push(p);
+    }
+    return depth;
+  };
+  const cands = nodes.map((n, i) => i).filter((i) => nodes[i].label && bfs(i).size >= 5);
+
+  let W = 0, H = 0, spread = 60, C = {}, MONO = "monospace";
+  const readColors = () => {
+    const s = getComputedStyle(document.documentElement);
+    const v = (k) => s.getPropertyValue(k).trim();
+    C = { node: v("--ink-4"), acc: v("--acc"), label: v("--ink-3") };
+    MONO = v("--mono") || "monospace";
+  };
+  const place = () => {
+    const r = cv.getBoundingClientRect();
+    W = r.width; H = r.height;
+    const dpr = Math.min(2, devicePixelRatio || 1);
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const narrow = W < 860;
+    spread = Math.min(W, H) * (narrow ? 0.13 : 0.088);
+    for (const n of nodes) {
+      const fx = narrow ? (n.cx - 0.47) / 0.53 : n.cx;
+      n.bx = fx * W + n.ox * spread * 1.3;
+      n.by = (n.cy * 0.84 + 0.07) * H + n.oy * spread;
+    }
+  };
+
+  const hud = { sym: $("#hud-sym"), crate: $("#hud-crate"), n: $("#hud-n"), d: $("#hud-d") };
+  const STEP = 280, LIFE = 3800;
+  let act = null, hoverI = -1, lastMove = -1e9;
+  const trigger = (i, now) => {
+    const depth = bfs(i);
+    act = { src: i, t0: now, depth };
+    const n = nodes[i];
+    if (hud.sym) {
+      hud.sym.textContent = n.label || `fn_${(i * 2654435761 >>> 0).toString(16).slice(0, 5)}`;
+      hud.crate.textContent = CR[n.ci][0];
+      hud.n.textContent = depth.size - 1;
+      hud.d.textContent = Math.max(...depth.values());
+    }
+  };
+
+  function draw(now) {
+    ctx.clearRect(0, 0, W, H);
+    const t = now * 0.001;
+    for (const n of nodes) {
+      n.x = n.bx + Math.sin(t * 0.55 + n.ph) * 3.5;
+      n.y = n.by + Math.cos(t * 0.45 + n.ph * 1.3) * 3.5;
+    }
+    const age = act ? now - act.t0 : 1e9;
+    const fade = act ? Math.max(0, Math.min(1, (LIFE - age) / 700)) : 0;
+    const lit = (i) => {
+      const d = act?.depth.get(i);
+      return d == null ? 0 : Math.max(0, Math.min(1, (age - d * STEP) / 240)) * fade;
+    };
+
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = C.node;
+    for (const [pass, alpha] of [[0, 0.36], [1, 0.13]]) {
+      ctx.globalAlpha = alpha;
+      ctx.beginPath();
+      for (const [a, b] of edges) {
+        const A = nodes[a], B = nodes[b];
+        if ((A.ci !== B.ci) !== !!pass) continue;
+        ctx.moveTo(A.x, A.y);
+        if (pass) ctx.quadraticCurveTo((A.x + B.x) / 2 + (B.y - A.y) * 0.18, (A.y + B.y) / 2 - (B.x - A.x) * 0.18, B.x, B.y);
+        else ctx.lineTo(B.x, B.y);
+      }
+      ctx.stroke();
+    }
+
+    if (fade > 0) {
+      ctx.strokeStyle = ctx.fillStyle = C.acc;
+      ctx.lineWidth = 1.5;
+      for (const [a, b] of edges) {
+        const da = act.depth.get(a), db = act.depth.get(b);
+        if (da == null || db == null || da !== db + 1) continue;
+        const p = Math.max(0, Math.min(1, (age - db * STEP) / STEP));
+        if (p <= 0) continue;
+        const A = nodes[a], B = nodes[b];
+        const x = B.x + (A.x - B.x) * p, y = B.y + (A.y - B.y) * p;
+        ctx.globalAlpha = 0.8 * fade;
+        ctx.beginPath(); ctx.moveTo(B.x, B.y); ctx.lineTo(x, y); ctx.stroke();
+        if (p < 1) {
+          ctx.globalAlpha = fade;
+          ctx.beginPath(); ctx.arc(x, y, 2.6, 0, 6.283); ctx.fill();
+        }
+      }
+    }
+
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i], L = lit(i), r = n.label ? 2.8 : 1.7;
+      ctx.globalAlpha = n.label ? 0.95 : 0.7;
+      ctx.fillStyle = C.node;
+      ctx.beginPath(); ctx.arc(n.x, n.y, r, 0, 6.283); ctx.fill();
+      if (L > 0) {
+        ctx.globalAlpha = L;
+        ctx.fillStyle = C.acc;
+        ctx.shadowColor = C.acc; ctx.shadowBlur = 14;
+        ctx.beginPath(); ctx.arc(n.x, n.y, r + 1.3, 0, 6.283); ctx.fill();
+        ctx.shadowBlur = 0;
+      }
+    }
+
+    if (fade > 0) {
+      const s = nodes[act.src];
+      for (const off of [0, 700]) {
+        const rp = ((age + off) % 1400) / 1400;
+        ctx.globalAlpha = (1 - rp) * fade * 0.9;
+        ctx.strokeStyle = C.acc; ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.arc(s.x, s.y, 5 + rp * 34, 0, 6.283); ctx.stroke();
+      }
+    }
+
+    ctx.textBaseline = "middle";
+    ctx.font = `11px ${MONO}`;
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (!n.label) continue;
+      const L = lit(i);
+      ctx.globalAlpha = 0.28 + L * 0.72;
+      ctx.fillStyle = L > 0.05 ? C.acc : C.label;
+      ctx.fillText(n.label, n.x + 8, n.y);
+    }
+    ctx.font = `10px ${MONO}`;
+    ctx.fillStyle = C.label;
+    ctx.globalAlpha = 0.55;
+    const narrow = W < 860;
+    CR.forEach(([name, cx, cy]) => {
+      const fx = narrow ? (cx - 0.47) / 0.53 : cx;
+      ctx.fillText(name.toUpperCase(), fx * W - spread * 0.6, (cy * 0.84 + 0.07) * H - spread - 14);
+    });
+    ctx.globalAlpha = 1;
+  }
+
+  readColors();
+  place();
+  if ("ResizeObserver" in window) new ResizeObserver(place).observe(cv);
+  else addEventListener("resize", place);
+  addEventListener("themechange", () => (readColors(), reduceMotion && draw(2000)));
+
+  if (reduceMotion) {
+    trigger(cands[0] ?? 0, 0);
+    draw(2000);
+    return;
+  }
+  hero.addEventListener("pointermove", (e) => {
+    const r = cv.getBoundingClientRect();
+    const x = e.clientX - r.left, y = e.clientY - r.top;
+    const now = performance.now();
+    lastMove = now;
+    let best = -1, bd = 30 * 30;
+    nodes.forEach((n, i) => {
+      const d = (n.x - x) ** 2 + (n.y - y) ** 2;
+      if (d < bd) (bd = d), (best = i);
+    });
+    cv.style.cursor = best >= 0 ? "crosshair" : "";
+    if (best >= 0 && best !== hoverI) (hoverI = best), trigger(best, now);
+  }, { passive: true });
+  hero.addEventListener("pointerleave", () => (hoverI = -1));
+
+  let raf = 0, visible = true;
+  const loop = (now) => {
+    if ((!act || now - act.t0 > LIFE) && now - lastMove > 1800 && cands.length) {
+      let i;
+      do i = cands[(Math.random() * cands.length) | 0];
+      while (cands.length > 1 && act && i === act.src);
+      trigger(i, now);
+    }
+    draw(now);
+    raf = visible ? requestAnimationFrame(loop) : 0;
+  };
+  if ("IntersectionObserver" in window)
+    new IntersectionObserver(([e]) => {
+      visible = e.isIntersecting;
+      if (visible && !raf) raf = requestAnimationFrame(loop);
+    }).observe(hero);
+  raf = requestAnimationFrame(loop);
 }
 
 /* ---------------- Boot ---------------- */
@@ -676,10 +982,11 @@ async function main() {
     if (!res.ok) throw new Error(res.status);
     data = await res.json();
   } catch (e) {
-    $("#race-caption").textContent = "实测数据加载失败，请稍后刷新。";
+    $("#race-caption").textContent = "数据没有加载成功，请刷新页面重试。";
     console.error(e);
     return;
   }
+  renderKpis(data);
   initRace(data);
   renderStats(data);
   renderHeatmap(data);
@@ -690,5 +997,7 @@ async function main() {
   renderEvolution(data);
   renderMethod(data);
   reveal();
+  spotify();
+  counters();
 }
 main();
