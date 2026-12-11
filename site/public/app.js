@@ -77,7 +77,7 @@ function initChrome() {
   // Bar: gains a rule once the page scrolls; nav highlights the current section.
   const nav = $("#nav");
   const links = $$(".nav-links a");
-  const GROUP = { hero: "", "race-sec": "bench", bench: "bench", honest: "bench", features: "features", safety: "features", hosts: "hosts", evolution: "hosts", install: "install", method: "method" };
+  const GROUP = { hero: "", "race-sec": "bench", flow: "flow", bench: "bench", honest: "bench", features: "features", safety: "features", hosts: "hosts", evolution: "hosts", install: "install", method: "method" };
   let ticking = false;
   const onScroll = () => {
     ticking = false;
@@ -91,6 +91,7 @@ function initChrome() {
   $$("[data-copy]").forEach((b) => b.addEventListener("click", () => copy(b.dataset.copy, b)));
   initInstall();
   initPipeline();
+  initFlow();
   initGraph();
   initSpotlight();
   initTerm();
@@ -624,6 +625,188 @@ function initInstall() {
     const text = p.textContent.split("\n").filter((l) => l.trim() && !l.trim().startsWith("#")).join("\n");
     copy(text, btn);
   });
+}
+
+/* ---------------- Execution flow ---------------- */
+const FLOW_HOSTS = [["claude", "Claude Code"], ["codex", "Codex CLI"], ["agy", "Antigravity"], ["dsh", "DeepSeek Harness"]];
+const FLOW_LANES = [
+  ["AI 编程宿主", ""],
+  ["olem 进程", "MCP stdio · Hook · CLI"],
+  ["仓库守护进程", "索引 · 调用图 · 防火墙 · 事务"],
+  ["工作区 / 快照", "源码 · Git · 写时复制副本"],
+];
+const FLOW = [
+  { phase: "接入 · 只做一次" },
+  { from: 1, to: 0, label: "写入 MCP 配置和 Hook", title: "olem setup 接入宿主",
+    text: "检测本机装了哪些宿主，把 MCP 条目、Hook 和规则文件写进各自的配置。只改 Olem 自己的条目，重复执行结果不变。",
+    per: {
+      claude: { code: "$ olem setup\n  .mcp.json   olem · alwaysLoad\n  hooks       SessionStart · PreToolUse\n              PostToolUse · PreCompact\n  [OK] Claude Code" },
+      codex: { code: "$ olem setup\n  .codex/config.toml   [mcp_servers.olem]\n  .agents/skills/olem/SKILL.md\n  [OK] Codex CLI" },
+      agy: { code: "$ olem setup\n  MCP 配置   olem mcp\n  hooks      PreInvocation\n  规则文件   managed rules\n  [OK] Google Antigravity" },
+      dsh: { code: "$ olem setup\n  .dsh/olem.patch.yml\n  AGENTS.md · .dsh/skills/olem/SKILL.md\n  [OK] DeepSeek Harness" },
+    } },
+  { phase: "会话开始" },
+  { from: 0, to: 1, label: "启动 olem mcp，握手", title: "以 stdio 子进程启动",
+    text: "宿主打开会话时启动 olem mcp。initialize 返回按运行模式裁剪后的工具定义，5 个工具的 Schema 合计不到 1.8 KB。",
+    metric: "Schema 1,789 B（full 模式）",
+    code: "→ initialize\n← tools  explore · impact · apply\n         verify · code_mode\n← schema 1,789 B",
+    per: { claude: { text: "Claude Code 打开会话时启动 olem mcp。MCP 条目带 alwaysLoad，工具随会话直接加载，省掉一次 ToolSearch。5 个工具的 Schema 合计不到 1.8 KB。" } } },
+  { from: 1, to: 2, label: "连接仓库守护进程", title: "一个仓库，一个守护进程",
+    text: "按 Git common-dir 找到这个仓库的守护进程，通过 Unix Domain Socket（Windows 上是 Named Pipe）通信。没有就自动拉起，同一仓库的多个工作树共用一份索引。",
+    code: "transport  Unix Domain Socket\nelection   flock · git common-dir\nworktrees  shared index" },
+  { from: 2, to: 0, label: "注入 L0 项目地图", title: "先给模型一张地图", hosts: ["claude", "dsh"],
+    text: "把一份一两 KB 的项目地图放进上下文：主要目录、业务符号、入口文件。模型不必先在仓库里到处 ls。",
+    metric: "1,583 B · 8.7 ms（olem 仓库）",
+    code: "[L0] src/\n  batch.rs     settle_batch · apply_fee\n  handlers.rs  route\n  +N meta/asset files",
+    per: {
+      claude: { label: "SessionStart 注入 L0 地图", text: "SessionStart Hook 把一份一两 KB 的项目地图放进上下文：主要目录、业务符号、入口文件。模型不必先在仓库里到处 ls。" },
+      dsh: { label: "instructions 注入 L0 地图", text: "DSH 通过 MCP initialize.instructions 拿到一份一两 KB 的项目地图：主要目录、业务符号、入口文件。模型不必先在仓库里到处 ls。" },
+    } },
+  { phase: "查与析", note: "每轮对话按需重复" },
+  { from: 0, to: 1, label: "PreToolUse 改写简单搜索", title: "原生搜索也会被接住", hosts: ["claude"],
+    text: "模型有时还是会用 Bash 跑 grep、rg 这类简单搜索。PreToolUse Hook 会把它们改写成 Olem 查询，结果同样经过过滤和去重。",
+    code: "Bash(rg -n \"settle_batch\" src)\n→ PreToolUse 改写为 Olem 查询" },
+  { from: 0, to: 1, label: "olem exec 压缩命令输出", title: "命令行入口作为补充", hosts: ["codex"],
+    text: "Codex 跑测试或构建时可以通过 olem exec 执行，长日志压缩到失败位置附近；olem exec-slice 从报错行做逆向切片。",
+    metric: "cargo test 日志 39,371 B → 1,746 B",
+    code: "$ olem exec -- cargo test\n[folded] compile output · 38 passed\nFAILED ledger::net  src/ledger.rs:41:5" },
+  { from: 0, to: 2, label: "olem_explore / olem_impact", title: "多条查询合成一次调用",
+    text: "模型把文本、正则、AST 查询和要读的文件打包成一次调用，经 olem mcp 转给守护进程。一次最多 20 条查询、40 个文件大纲。需要多步推理时，也可以用 olem_code_mode 在沙箱里一次跑完。",
+    metric: "30,369 B，原生 10 次检索 553,404 B",
+    code: "olem_explore({\n  queries: 3,\n  outline_paths: 1,\n  read_files: [\"src/batch.rs#settle_batch\"]\n})" },
+  { from: 2, to: 3, label: "查索引，读代码", title: "索引和语法树都在本地",
+    text: "守护进程查 SQLite FTS5 倒排索引和 Tree-sitter 语法树缓存，计算调用链和 Git 共变。文件变化由 FSEvents / inotify 增量刷新，不需要全量重建。",
+    metric: "olem_impact 137.4 ms",
+    code: "fts5    lexical + trigram\nast     cache hit\ngraph   callers 2-hop\ngit     co-change support 6/6" },
+  { from: 2, to: 0, label: "过滤、裁剪后返回", title: "回到模型之前先过滤",
+    text: "结果先过上下文防火墙：拦截敏感文件、替换凭据、折叠日志，再按宿主的长度上限裁剪，超出的范围列成可直接复用的 read_files 请求。本会话读过且没变的内容只回一行提示。",
+    metric: "重复读取 17,033 B → 233 B",
+    code: "block   .env.production\nredact  OPENAI_API_KEY=sk-••••\nbudget  host limit\n[Cache Hit] src/lib.rs L1-L40",
+    per: {
+      claude: { code: "block   .env.production\nredact  OPENAI_API_KEY=sk-••••\nbudget  46 KB (Claude Code)\n[Cache Hit] src/lib.rs L1-L40" },
+      agy: { code: "block   .env.production\nredact  OPENAI_API_KEY=sk-••••\nbudget  9.5 KB (Antigravity)\n[Cache Hit] src/lib.rs L1-L40" },
+      dsh: { code: "block   .env.production\nredact  OPENAI_API_KEY=sk-••••\nbudget  7.7 KB (DSH)\n[Cache Hit] src/lib.rs L1-L40" },
+    } },
+  { phase: "改与验", note: "测试不过就回到这里" },
+  { from: 0, to: 2, label: "olem_apply 提交修改", title: "先在内存里改",
+    text: "多文件修改先在内存里合并，保留原来的编码、换行和文件权限。可以按行号加 rev 编辑，不用重复贴旧代码；文件在此期间被改过，就拒绝并提示重新读取。",
+    code: "olem_apply({\n  edits: [{ path, start_line, end_line,\n            rev: \"29e3e7\", replacement }],\n  verify: \"affected\"\n})" },
+  { from: 2, to: 0, kind: "fail", label: "语法不过：原样退回", title: "语法检查不过，磁盘不动",
+    text: "Tree-sitter 发现新增的 ERROR 或 MISSING 节点时，所有目标文件保持原样，返回出错位置和附近源码，模型改好再提交。",
+    metric: "19.6 ms 返回，磁盘零改动",
+    code: "aborted_ast  src/parser.rs L28:5\n  新增 MISSING \"}\"\n  全部目标文件保持不变" },
+  { from: 2, to: 3, label: "事务写盘", title: "写盘可以回滚",
+    text: "检查通过后写 Prepared 日志，临时文件 fsync，复核磁盘版本，再原子 rename。中途崩溃，重启时按哈希只回滚这次事务写入的内容，不覆盖别人的并发修改。",
+    code: "prepare → fsync → check → rename\ncommitted 4 file(s)" },
+  { from: 2, to: 3, label: "在隔离副本里跑测试", title: "测试不碰原仓库",
+    text: "olem_verify（或 apply 里的 verify 参数）用写时复制做快照：macOS 用 APFS clonefile，Linux 用 reflink。Seatbelt / Landlock 禁止写回 $HOME 和原仓库，只跑受影响的测试。",
+    metric: "920.8 ms，越界写入全部拦截",
+    code: "snapshot  APFS clonefile\nfence     Seatbelt · deny $HOME, repo\nrun       cargo test (affected)" },
+  { from: 2, to: 0, label: "返回精简的测试结论", title: "长日志只留关键几行",
+    text: "测试输出被提炼成失败断言和栈帧，编译输出和通过的用例折叠掉。原仓库在测试期间被改过，结果会标记 tainted_by_concurrent_edit。",
+    metric: "39,371 B → 1,746 B",
+    code: "FAILED ledger::net\n  src/ledger.rs:41:5  left -10, right -20\n[folded] 38 passed · compile output" },
+  { phase: "上下文压缩之后", hosts: ["claude", "agy"] },
+  { from: 0, to: 2, label: "压缩后同步会话状态", title: "压缩之后不丢进度", hosts: ["claude", "agy"],
+    text: "上下文被压缩后，之前读过的内容已经不在模型眼前。",
+    per: {
+      claude: { label: "PreCompact 重置会话状态", text: "PostToolUse 和 PreCompact Hook 维护会话状态。上下文压缩后已读记录随之重置，不会把模型已经看不到的内容当成「读过」而省略。",
+        code: "PostToolUse  记录本会话读取范围\nPreCompact   重置读取去重状态" },
+      agy: { label: "识别 /compact，补上进度", text: "PreInvocation Hook 识别到 /compact 后，重置已读记录，并注入一份连续性账本，模型压缩后可以接着之前的进度干活。",
+        code: "PreInvocation  检测到 /compact\n→ reset read-dedup\n→ inject continuity ledger" },
+    } },
+];
+
+function initFlow() {
+  const body = $("#flow-body");
+  if (!body) return;
+  const pad = (n) => String(n).padStart(2, "0");
+  const flowBox = $(".flow");
+  const detail = $("#flow-detail");
+  let host = "claude", items = [], steps = [], rows = [], lanes = [];
+  let cur = 0, playing = !reduceMotion, timer = 0, visible = false;
+  const DUR = 3400;
+  const hostName = () => FLOW_HOSTS.find((h) => h[0] === host)[1];
+  const laneName = (i) => (i ? FLOW_LANES[i][0] : hostName());
+
+  $("#flow-hosts").innerHTML = FLOW_HOSTS.map(([id, name]) => `<button type="button" data-host="${id}" class="${id === host ? "active" : ""}">${esc(name)}</button>`).join("");
+
+  const build = () => {
+    items = FLOW.filter((f) => !f.hosts || f.hosts.includes(host)).map((f) => ({ ...f, ...(f.per?.[host] || {}) }));
+    steps = items.filter((f) => f.label);
+    $("#flow-lanes").innerHTML = FLOW_LANES.map(([n, s], i) => `<div class="lane-h" data-lane="${i}"><b>${esc(n)}</b><span>${esc(i ? s : hostName())}</span></div>`).join("");
+    let n = 0;
+    body.innerHTML = `<div class="lifelines" aria-hidden="true">${FLOW_LANES.map((_, i) => `<i data-lane="${i}"></i>`).join("")}</div>` +
+      items.map((f) => {
+        if (f.phase) return `<div class="fp"><span>${esc(f.phase)}</span>${f.note ? `<em>↻ ${esc(f.note)}</em>` : ""}</div>`;
+        const i = n++, lo = Math.min(f.from, f.to), span = Math.abs(f.to - f.from);
+        return `<button class="fr${f.to < f.from ? " rev" : ""}${f.kind ? " " + f.kind : ""}" type="button" data-i="${i}" style="--lo:${lo};--span:${span}">
+          <span class="fr-arrow"><span class="fr-label"><b>${pad(i + 1)}</b>${esc(f.label)}</span><i class="fr-dot"></i></span>
+          <span class="fr-m"><b>${pad(i + 1)}</b>${esc(f.label)}<em>${esc(laneName(f.from))} → ${esc(laneName(f.to))}</em></span>
+        </button>`;
+      }).join("");
+    rows = $$(".fr", body);
+    lanes = $$("[data-lane]", flowBox);
+    rows.forEach((r) => r.addEventListener("click", () => (set(+r.dataset.i), setPlaying(false))));
+  };
+
+  const set = (i) => {
+    cur = (i + steps.length) % steps.length;
+    const f = steps[cur];
+    rows.forEach((r, k) => {
+      r.classList.toggle("on", k === cur);
+      r.classList.toggle("past", k < cur);
+    });
+    lanes.forEach((l) => l.classList.toggle("hl", +l.dataset.lane === f.from || +l.dataset.lane === f.to));
+    $("#flow-count").textContent = `${pad(cur + 1)} / ${pad(steps.length)}`;
+    const phase = items.slice(0, items.indexOf(f)).reverse().find((x) => x.phase)?.phase || "";
+    detail.classList.toggle("fail", f.kind === "fail");
+    detail.innerHTML = `
+      <div class="fd-top"><span>${esc(phase)}</span><span class="fd-route">${esc(laneName(f.from))} <i>→</i> ${esc(laneName(f.to))}</span></div>
+      <div class="fd-num">${pad(cur + 1)}</div>
+      <h3>${esc(f.title)}</h3>
+      ${f.metric ? `<p class="fd-metric"><span>实测</span>${esc(f.metric)}</p>` : ""}
+      <p class="fd-text">${esc(f.text)}</p>
+      <pre class="mini">${esc(f.code || "")}</pre>`;
+    if (!reduceMotion && detail.animate) detail.animate([{ opacity: 0, transform: "translateY(6px)" }, { opacity: 1, transform: "none" }], { duration: 320, easing: "ease-out" });
+    const bar = $("#flow-progress");
+    bar.style.transition = "none";
+    bar.style.width = "0%";
+    if (playing && visible && !reduceMotion) {
+      bar.offsetWidth;
+      bar.style.transition = `width ${DUR}ms linear`;
+      bar.style.width = "100%";
+    }
+  };
+  const schedule = () => {
+    clearTimeout(timer);
+    if (playing && visible) timer = setTimeout(() => (set(cur + 1), schedule()), DUR);
+  };
+  const setPlaying = (p) => {
+    playing = p;
+    flowBox.classList.toggle("paused", !p);
+    set(cur);
+    schedule();
+  };
+  $$("#flow-hosts button").forEach((b) => b.addEventListener("click", () => {
+    host = b.dataset.host;
+    $$("#flow-hosts button").forEach((x) => x.classList.toggle("active", x === b));
+    build();
+    set(0);
+    schedule();
+  }));
+  $("#flow-prev").addEventListener("click", () => (set(cur - 1), setPlaying(false)));
+  $("#flow-next").addEventListener("click", () => (set(cur + 1), setPlaying(false)));
+  $("#flow-play").addEventListener("click", () => setPlaying(!playing));
+  if ("IntersectionObserver" in window)
+    new IntersectionObserver(([e]) => {
+      visible = e.isIntersecting;
+      set(cur);
+      schedule();
+    }, { threshold: 0.3 }).observe(flowBox);
+  flowBox.classList.toggle("paused", !playing);
+  build();
+  set(0);
 }
 
 function initPipeline() {

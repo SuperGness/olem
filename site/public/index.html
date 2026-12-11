@@ -27,6 +27,7 @@
         <span>Olem</span>
       </a>
       <nav class="nav-links" aria-label="主导航">
+        <a href="#flow">流程</a>
         <a href="#bench">实测</a>
         <a href="#features">工具</a>
         <a href="#hosts">宿主</a>
@@ -85,6 +86,34 @@
           <div><dt>原生组显著更好的指标</dt><dd><span data-count data-kpi="native">0</span><small id="kpi-cells">/288</small></dd></div>
         </dl>
         <p class="kpi-note" id="kpi-note">接入 Olem 前后对比。前三项是 36 组「宿主 × 场景」中位数变化的中位数。</p>
+      </div>
+    </section>
+
+    <!-- 执行流程 -->
+    <section class="section" id="flow">
+      <div class="wrap">
+        <header class="head">
+          <p class="tag"><i></i><span data-scramble>HOW IT RUNS</span></p>
+          <h2>一次调用是怎么走完的</h2>
+          <p class="lead">从安装接入，到一次修改通过测试，请求在宿主、olem 进程、仓库守护进程和工作区之间这样流转。不同宿主的接入方式不一样，可以切换查看；点任意一步会停下来显示细节和实测数据。</p>
+        </header>
+        <div class="flow-bar"><span>以这个宿主为例</span><div class="seg" id="flow-hosts" role="tablist" aria-label="宿主"></div></div>
+        <div class="flow">
+          <div class="panel flow-chart">
+            <div class="flow-lanes" id="flow-lanes"></div>
+            <div class="flow-body" id="flow-body"></div>
+          </div>
+          <aside class="flow-side">
+            <div class="flow-ctrl">
+              <button class="ghost-btn" id="flow-prev" type="button" aria-label="上一步"><svg viewBox="0 0 16 16" width="13" height="13"><path d="M10 3 5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+              <button class="ghost-btn flow-play" id="flow-play" type="button"><span class="i-pause">暂停</span><span class="i-play">播放</span></button>
+              <button class="ghost-btn" id="flow-next" type="button" aria-label="下一步"><svg viewBox="0 0 16 16" width="13" height="13"><path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+              <span class="flow-count" id="flow-count">01 / 11</span>
+            </div>
+            <div class="flow-track"><span id="flow-progress"></span></div>
+            <article class="panel flow-detail" id="flow-detail" aria-live="polite"></article>
+          </aside>
+        </div>
       </div>
     </section>
 
