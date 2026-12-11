@@ -588,6 +588,9 @@ pub fn render_apply_mcp_text(resp: &ApplyResponse) -> String {
         } else {
             lines.push(format!("  {}{rev}: {summary}", f.path));
         }
+        for note in &f.notes {
+            lines.push(format!("    note: {note}"));
+        }
     }
 
     for ff in &resp.failed_files {

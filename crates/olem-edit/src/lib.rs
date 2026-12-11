@@ -313,7 +313,7 @@ pub struct ApplyOutcome {
     pub committed_journal_path: Option<PathBuf>,
 }
 
-type PreparedEditEntry = (StagedFile, Vec<u8>, String, Vec<String>, Vec<String>);
+type PreparedEditEntry = (StagedFile, Vec<u8>, String, Vec<String>, Vec<String>, Vec<String>);
 
 pub struct PreparedApply {
     request: ApplyRequest,
@@ -572,7 +572,13 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
         }
         if let Some(err) = edit_err { fail_err(&mut failed_files, err); continue; }
 
-        if let Some(diag) = check_ast_regression(&mut staged_file) {
+        let mut snap_notes = Vec::new();
+        let mut ast_diag = check_ast_regression(&mut staged_file);
+        if ast_diag.is_some() && let Some(notes) = try_snap_trailing_closers(&mut staged_file, file_edits) {
+            snap_notes = notes;
+            ast_diag = None;
+        }
+        if let Some(diag) = ast_diag {
             let hint = if file_edits.iter().any(|ed| matches!(ed, FileEdit::ReplaceSymbolBody { symbol, replacement, .. } if symbol != "imports" && symbol != "__imports__" && !looks_like_declaration_start(replacement))) {
                 "\nHint: 'symbol' replacement replaces the entire declaration including its signature (e.g. 'pub fn ... { ... }'). For a partial snippet edit inside a function, use {\"path\": \"...\", \"target\": \"<old lines>\", \"replacement\": \"<new lines>\"} instead."
             } else if file_edits.iter().any(|ed| matches!(ed, FileEdit::ReplaceLines { .. })) {
@@ -589,7 +595,7 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
         };
         let new_hash = blake3::hash(&new_bytes).to_hex().to_string();
         let (changed_ranges, modified_symbols) = compute_post_edit_locations(&mut staged_file);
-        prepared_owned.push((staged_file, new_bytes, new_hash, changed_ranges, modified_symbols));
+        prepared_owned.push((staged_file, new_bytes, new_hash, changed_ranges, modified_symbols, snap_notes));
     }
 
     if !failed_files.is_empty() && (!request.best_effort || prepared_owned.is_empty()) {
@@ -619,7 +625,7 @@ pub fn commit_prepared_edits_with_hooks(
         Err(outcome) => return Ok(outcome),
     };
     let verify_requested = request.verify.is_some();
-    for (file, _, _, _, _) in &prepared_owned {
+    for (file, _, _, _, _, _) in &prepared_owned {
         if let Err(err) = validate_prepared_file(&canon_root, file) {
             failed_files.push(FailedFileEdit { path: file.rel_path.clone(), error: err.to_string(), ast_diagnostic: None });
             return Ok(aborted_outcome(&request, EditStatus::AbortedConflict, err.to_string(), all_ast_diagnostics, failed_files));
@@ -627,7 +633,7 @@ pub fn commit_prepared_edits_with_hooks(
     }
 
     let (mut journal_entries, mut summaries, mut post_apply_hashes) = (Vec::with_capacity(prepared_owned.len()), Vec::with_capacity(prepared_owned.len()), BTreeMap::new());
-    for (file, new_bytes, new_hash, changed_ranges, modified_symbols) in &prepared_owned {
+    for (file, new_bytes, new_hash, changed_ranges, modified_symbols, notes) in &prepared_owned {
         let mut created_dirs = Vec::new();
         if !file.existed_before && let Some(mut cur) = file.abs_path.parent().map(Path::to_path_buf) {
             while !cur.exists() && cur.starts_with(&canon_root) && cur != canon_root {
@@ -647,7 +653,7 @@ pub fn commit_prepared_edits_with_hooks(
             line_ending: match file.decoded.line_ending { LineEnding::Lf => "lf".into(), LineEnding::CrLf => "crlf".into() },
             old_hash: short_hash(&file.original_hash), new_hash: short_hash(new_hash),
             bytes_before: file.original_bytes.len(), bytes_after: new_bytes.len(),
-            changed_ranges: changed_ranges.clone(), modified_symbols: modified_symbols.clone(),
+            changed_ranges: changed_ranges.clone(), modified_symbols: modified_symbols.clone(), notes: notes.clone(),
         });
     }
 
@@ -697,7 +703,7 @@ pub fn commit_prepared_edits_with_hooks(
     } else { None };
 
     let (mut committed_entries, mut parent_dirs) = (Vec::new(), BTreeSet::<PathBuf>::new());
-    for (idx, (file, new_bytes, _, _, _)) in prepared_owned.iter().enumerate() {
+    for (idx, (file, new_bytes, _, _, _, _)) in prepared_owned.iter().enumerate() {
         if let Some(p) = file.abs_path.parent() { parent_dirs.insert(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())); }
         if let Err(err) = write_file_atomically(file, new_bytes) {
             let rb = rollback_journal_entries(&committed_entries);
@@ -1069,6 +1075,36 @@ fn map_old_end_to_new(edits: &[ByteEdit], old_end: usize) -> Option<usize> {
         if cur >= e.pos + e.deleted_len { cur = cur - e.deleted_len + e.inserted_len; } else { return None; }
     }
     Some(cur)
+}
+
+const SNAP_CLOSERS: &[&str] = &["}", "};", "},", "})", "});", "}),", ")", ");", "),", "]", "];", "],"];
+
+fn try_snap_trailing_closers(file: &mut StagedFile, file_edits: &[&FileEdit]) -> Option<Vec<String>> {
+    if !file_edits.iter().all(|e| matches!(e, FileEdit::ReplaceLines { .. })) { return None; }
+    let line_count = file.original_line_count();
+    let (mut notes, mut owned) = (Vec::new(), Vec::with_capacity(file_edits.len()));
+    for edit in file_edits {
+        let FileEdit::ReplaceLines { path, start_line, end_line, replacement, rev } = edit else { return None };
+        let mut end = *end_line;
+        if end < line_count {
+            let norm = replacement.replace("\r\n", "\n");
+            let last = norm.trim_end_matches('\n').rsplit('\n').next().unwrap_or("").trim_end();
+            let (s, e) = file.original_line_bounds_to_byte_range(Some(end + 1), Some(end + 1));
+            let next = file.decoded.text[s..e].trim_end();
+            if last == next && SNAP_CLOSERS.contains(&last.trim()) {
+                notes.push(format!("end_line auto-extended L{start_line}-L{end} -> L{start_line}-L{}: replacement already ends with the closing `{}` found at L{}", end + 1, last.trim(), end + 1));
+                end += 1;
+            }
+        }
+        owned.push(FileEdit::ReplaceLines { path: path.clone(), start_line: *start_line, end_line: end, replacement: replacement.clone(), rev: rev.clone() });
+    }
+    if notes.is_empty() { return None; }
+    file.current_text = file.decoded.text.clone();
+    file.line_offsets = file.original_line_offsets.clone();
+    file.edits_log.clear();
+    file.syntax = StagedSyntax::new(file.grammar, &file.current_text);
+    let refs: Vec<&FileEdit> = owned.iter().collect();
+    (apply_line_replacements_batch(file, &refs).is_ok() && check_ast_regression(file).is_none()).then_some(notes)
 }
 
 fn apply_line_replacements_batch(file: &mut StagedFile, edits: &[&FileEdit]) -> Result<()> {
@@ -1486,6 +1522,47 @@ mod tests {
             path: "srv.go".into(), start_line: 1, end_line: 1, replacement: "package other".into(), rev: Some("000000".into()),
         }]);
         assert_eq!(stale.edit_status, EditStatus::AbortedConflict);
+    }
+
+    const SNAP_BASE: &str = "pub fn f(x: i32) -> i32 {\n    if x > 0 {\n        return x + 1;\n    }\n    0\n}\n";
+
+    fn snap_edit(end_line: usize, replacement: &str) -> FileEdit {
+        let rev = short_rev(&blake3::hash(SNAP_BASE.as_bytes()).to_hex());
+        FileEdit::ReplaceLines { path: "s.rs".into(), start_line: 3, end_line, replacement: replacement.into(), rev: Some(rev) }
+    }
+
+    #[test]
+    fn trailing_closer_under_inclusion_is_auto_snapped_with_note() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("s.rs");
+        fs::write(&file, SNAP_BASE).unwrap();
+        let resp = run_edits(dir.path(), vec![snap_edit(3, "        return x + 2;\n    }")]);
+        assert_eq!(resp.edit_status, EditStatus::Committed, "{resp:?}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "pub fn f(x: i32) -> i32 {\n    if x > 0 {\n        return x + 2;\n    }\n    0\n}\n");
+        assert_eq!(resp.files[0].notes.len(), 1, "{resp:?}");
+    }
+
+    #[test]
+    fn correct_end_line_needs_no_snap_note() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("s.rs");
+        fs::write(&file, SNAP_BASE).unwrap();
+        let resp = run_edits(dir.path(), vec![snap_edit(4, "        return x + 2;\n    }")]);
+        assert_eq!(resp.edit_status, EditStatus::Committed, "{resp:?}");
+        assert!(resp.files[0].notes.is_empty());
+    }
+
+    #[test]
+    fn snap_is_rejected_when_replacement_has_other_syntax_errors_or_indent_differs() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("s.rs");
+        fs::write(&file, SNAP_BASE).unwrap();
+        let broken = run_edits(dir.path(), vec![snap_edit(3, "        let = ;\n        return x + 2;\n    }")]);
+        assert_eq!(broken.edit_status, EditStatus::AbortedAst, "{broken:?}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), SNAP_BASE);
+        let indent = run_edits(dir.path(), vec![snap_edit(3, "        return x + 2;\n  }")]);
+        assert_eq!(indent.edit_status, EditStatus::AbortedAst, "{indent:?}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), SNAP_BASE);
     }
 
     #[test]

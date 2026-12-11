@@ -656,6 +656,8 @@ pub struct EditedFileSummary {
     /// Post-edit symbols overlapping the modified lines (e.g. `["Coupon::evaluate (L30-L68)"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modified_symbols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
