@@ -53,14 +53,9 @@ async function copy(text, btn) {
   try {
     await navigator.clipboard.writeText(text);
     if (!btn) return toast("已复制");
-    const label = btn.matches(".copy-btn");
     btn.classList.add("is-copied");
-    if (label) btn.textContent = "已复制";
     clearTimeout(btn._t);
-    btn._t = setTimeout(() => {
-      btn.classList.remove("is-copied");
-      if (label) btn.textContent = "复制";
-    }, 1600);
+    btn._t = setTimeout(() => btn.classList.remove("is-copied"), 1600);
   } catch {
     toast("复制失败，请手动选择");
   }
@@ -94,7 +89,6 @@ function initChrome() {
   initFlow();
   initGraph();
   initSpotlight();
-  initTerm();
   $$("[data-scramble]").forEach((el) => scrambleIO.observe(el));
 }
 
@@ -611,20 +605,71 @@ function renderKpis(data) {
   if (n) $("#kpi-note").textContent = `接入 Olem 前后对比。前三项是 ${n} 组「宿主 × 场景」中位数变化的中位数。`;
 }
 
-/* ---------------- Static interactions ---------------- */
-function initInstall() {
-  const tabs = $$("#install-tabs button");
-  const panels = $$(".install-panels [data-panel]");
-  tabs.forEach((b) => b.addEventListener("click", () => {
-    tabs.forEach((x) => x.classList.toggle("active", x === b));
-    panels.forEach((p) => (p.hidden = p.dataset.panel !== b.dataset.tab));
-  }));
-  const btn = $("#install-copy");
-  btn.addEventListener("click", () => {
-    const p = panels.find((x) => !x.hidden);
-    const text = p.textContent.split("\n").filter((l) => l.trim() && !l.trim().startsWith("#")).join("\n");
-    copy(text, btn);
+/* ---------------- Install ---------------- */
+const ICON_COPY = '<svg class="i-copy" viewBox="0 0 16 16" width="14" height="14"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 3.2V3a1.5 1.5 0 0 0-1.5-1.5H3A1.5 1.5 0 0 0 1.5 3v6A1.5 1.5 0 0 0 3 10.5h.2" fill="none" stroke="currentColor" stroke-width="1.4"/></svg><svg class="i-check" viewBox="0 0 16 16" width="14" height="14"><path d="m3 8.5 3 3 7-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const RAW = "https://raw.githubusercontent.com/SuperGness/olem/main";
+// [note, command] rows per install method; `f` is the setup flag, `m` the non-default mode.
+const INSTALL = {
+  npm: (f) => [
+    ["下载对应平台的程序，并接入已安装的宿主", `npx -y @olemer/cli setup${f}`],
+    ["或者全局安装，方便以后直接调用和升级", `npm install -g @olemer/cli && olem setup${f}`],
+  ],
+  sh: (f, m) => [
+    ["安装到 ~/.local/bin，并接入已安装的宿主", `curl -fsSL ${RAW}/install.sh | sh${m && ` -s -- --mode ${m}`}`],
+    ["CI 或无人值守：自动接入检测到的宿主", `curl -fsSL ${RAW}/install.sh | sh -s -- --yes${m && ` --mode ${m}`}`],
+  ],
+  ps: (f, m) => [
+    ["在 PowerShell 中运行", `${m && `$env:OLEM_MODE='${m}'; `}irm ${RAW}/install.ps1 | iex`],
+    ["CI 或无人值守：自动接入检测到的宿主", `$env:OLEM_YES='1'; ${m && `$env:OLEM_MODE='${m}'; `}irm ${RAW}/install.ps1 | iex`],
+  ],
+  brew: (f) => [
+    ["通过 Homebrew tap 安装", "brew install SuperGness/tap/olem"],
+    ["接入已安装的宿主", `olem setup${f}`],
+  ],
+  cargo: (f) => [
+    ["下载预编译的 Release 包", `cargo binstall olem-cli && olem setup${f}`],
+    ["或者从源码构建（Rust 1.96+，Edition 2024）", `cargo build --release -p olem-cli && ./target/release/olem setup${f}`],
+  ],
+};
+const roving = (items, pick) => items.forEach((b, i) => {
+  b.addEventListener("click", () => pick(b));
+  b.addEventListener("keydown", (e) => {
+    const d = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    const j = d ? (i + d + items.length) % items.length : { Home: 0, End: items.length - 1 }[e.key];
+    if (j == null) return;
+    e.preventDefault();
+    items[j].focus();
+    pick(items[j]);
   });
+});
+function initInstall() {
+  const tabs = $$("#install-tabs [role=tab]"), modes = $$("#install-modes [role=radio]"), box = $("#install-cmds");
+  const term = initTerm();
+  const st = { tab: localStorage.getItem("olem-install-tab"), mode: "full" };
+  if (!INSTALL[st.tab]) st.tab = "npm";
+  $$(".more-cmd .cmd-icon").forEach((n) => (n.innerHTML = ICON_COPY));
+  const render = () => {
+    const m = st.mode === "full" ? "" : st.mode;
+    tabs.forEach((b) => { const on = b.dataset.tab === st.tab; b.setAttribute("aria-selected", on); b.tabIndex = on ? 0 : -1; });
+    modes.forEach((b) => { const on = b.dataset.mode === st.mode; b.setAttribute("aria-checked", on); b.tabIndex = on ? 0 : -1; });
+    box.setAttribute("aria-labelledby", "itab-" + st.tab);
+    box.innerHTML = INSTALL[st.tab](m && ` --mode ${m}`, m).map(([note, cmd]) => `<div class="cmd-row">
+      <p class="cmd-note"># ${esc(note)}</p>
+      <div class="cmd-line"><span class="prompt" aria-hidden="true">${st.tab === "ps" ? "PS&gt;" : "$"}</span><code>${esc(cmd).replace(/--mode \w+|\$env:OLEM_MODE=&#39;\w+&#39;/, '<span class="flag">$&</span>')}</code><button type="button" class="row-copy" data-cmd="${esc(cmd)}" aria-label="复制命令"><span class="cmd-icon" aria-hidden="true">${ICON_COPY}</span></button></div>
+    </div>`).join("");
+    term(m);
+  };
+  roving(tabs, (b) => {
+    if (st.tab === b.dataset.tab) return;
+    localStorage.setItem("olem-install-tab", (st.tab = b.dataset.tab));
+    render();
+  });
+  roving(modes, (b) => st.mode !== b.dataset.mode && ((st.mode = b.dataset.mode), render()));
+  box.addEventListener("click", (e) => {
+    const b = e.target.closest(".row-copy");
+    if (b) copy(b.dataset.cmd, b);
+  });
+  render();
 }
 
 /* ---------------- Execution flow ---------------- */
@@ -641,7 +686,7 @@ const FLOW = [
     text: "检测本机装了哪些宿主，把 MCP 条目、Hook 和规则文件写进各自的配置。只改 Olem 自己的条目，重复执行结果不变。",
     per: {
       claude: { code: "$ olem setup\n  .mcp.json   olem · alwaysLoad\n  hooks       SessionStart · PreToolUse\n              PostToolUse · PreCompact\n  [OK] Claude Code" },
-      codex: { code: "$ olem setup\n  .codex/config.toml   [mcp_servers.olem]\n  .agents/skills/olem/SKILL.md\n  [OK] Codex CLI" },
+      codex: { code: "$ olem setup\n  .codex/config.toml   [mcp_servers.olem]\n  AGENTS.md              OLEM_MANAGED block\n  [OK] Codex CLI" },
       agy: { code: "$ olem setup\n  MCP 配置   olem mcp\n  hooks      PreInvocation\n  规则文件   managed rules\n  [OK] Google Antigravity" },
       dsh: { code: "$ olem setup\n  .dsh/olem.patch.yml\n  AGENTS.md · .dsh/skills/olem/SKILL.md\n  [OK] DeepSeek Harness" },
     } },
@@ -884,11 +929,12 @@ const spotify = () => $$(".stat, .hm, .host, .micro, .cite, .issue, .mode, .leak
 
 /* ---------------- Install terminal ---------------- */
 let setupVersion = "0.1.5";
+// Returns setMode(m): redraws the `olem setup` demo for the chosen mode, replaying once it has been seen.
 function initTerm() {
   const out = $("#term-out");
-  if (!out) return;
+  let mode = "", gen = 0, seen = false;
   const lines = () => [
-    ["hi", `Olem Setup (v${setupVersion}, mode=full)`],
+    ["hi", `Olem Setup (v${setupVersion}, mode=${mode || "full"})`],
     ["", "◇  Selected tools: Claude Code, Codex CLI, Google Antigravity, DeepSeek Harness"],
     ["ok", "  [OK] Claude Code"],
     ["ok", "  [OK] Codex CLI"],
@@ -896,34 +942,38 @@ function initTerm() {
     ["ok", "  [OK] DeepSeek Harness"],
     ["", "运行 olem doctor 检查安装结果"],
   ];
+  const cmdText = () => "$ olem setup" + (mode && ` --mode ${mode}`);
   const span = (cls, text) => Object.assign(document.createElement("span"), { className: "ln " + cls, textContent: text });
-  if (reduceMotion || !("IntersectionObserver" in window)) {
-    out.replaceChildren(span("hi", "$ olem setup"), ...lines().map(([c, t]) => span(c, t)));
-    return;
-  }
+  const draw = () => out.replaceChildren(span("hi", cmdText()), ...lines().map(([c, t]) => span(c, t)));
+  const animate = !reduceMotion && "IntersectionObserver" in window;
   const caret = Object.assign(document.createElement("span"), { className: "caret" });
   const run = () => {
-    const cmd = span("hi", "");
+    const id = ++gen, cmd = span("hi", ""), text = cmdText(), L = lines();
     out.replaceChildren(cmd);
-    const text = "$ olem setup", L = lines();
     let i = 0, j = 0;
+    const later = (fn, ms) => setTimeout(() => id === gen && fn(), ms);
     const next = () => {
       if (j >= L.length) return;
       const [c, t] = L[j++];
       const ln = span(c, t);
       out.append(ln);
       ln.append(caret);
-      setTimeout(next, j < 3 ? 420 : 180);
+      later(next, j < 3 ? 420 : 180);
     };
     const type = () => {
       cmd.textContent = text.slice(0, ++i);
       cmd.append(caret);
-      if (i < text.length) setTimeout(type, 60 + Math.random() * 50);
-      else setTimeout(next, 420);
+      if (i < text.length) later(type, 40 + Math.random() * 40);
+      else later(next, 360);
     };
     type();
   };
-  once(run, { threshold: 0.6 }).observe(out);
+  if (animate) once(() => ((seen = true), run()), { threshold: 0.6 }).observe(out);
+  return (m) => {
+    mode = m;
+    if (!animate) draw();
+    else if (seen) run();
+  };
 }
 
 /* ---------------- Hero: live call graph ---------------- */

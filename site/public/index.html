@@ -477,44 +477,33 @@ args = ["mcp"]
           <p class="tag"><i></i><span data-scramble>INSTALL</span></p>
           <h2>安装</h2>
           <p class="lead">会下载对应平台的预编译程序，不需要 Rust 工具链。装好后自动接入本机已安装的宿主。</p>
+          <p class="install-label">装好之后</p>
           <div class="install-more">
-            <div><code>olem doctor</code><span>检查 PATH、Schema 大小、宿主配置和守护进程</span></div>
-            <div><code>olem install --host claude --target-dir .</code><span>只接入当前项目，可加 <code>--dry-run</code> 预览</span></div>
-            <div><code>olem gain</code><span>查看本机的 Token 用量、缓存命中和节省量</span></div>
+            <button class="more-cmd" type="button" data-copy="olem doctor" aria-label="复制 olem doctor"><code>olem doctor</code><span>检查 PATH、Schema 大小、宿主配置和守护进程</span><span class="cmd-icon" aria-hidden="true"></span></button>
+            <button class="more-cmd" type="button" data-copy="olem install --host claude --target-dir ." aria-label="复制 olem install 命令"><code>olem install --host claude --target-dir .</code><span>只接入当前项目，可加 <code>--dry-run</code> 预览</span><span class="cmd-icon" aria-hidden="true"></span></button>
+            <button class="more-cmd" type="button" data-copy="olem gain" aria-label="复制 olem gain"><code>olem gain</code><span>查看本机的 Token 用量、缓存命中和节省量</span><span class="cmd-icon" aria-hidden="true"></span></button>
           </div>
         </header>
         <div class="install-main">
           <div class="term">
-            <div class="term-tabs" id="install-tabs" role="tablist">
-              <button class="active" data-tab="npm">npm</button>
-              <button data-tab="sh">macOS / Linux</button>
-              <button data-tab="ps">Windows</button>
-              <button data-tab="brew">Homebrew</button>
-              <button data-tab="cargo">Cargo</button>
+            <div class="term-tabs" id="install-tabs" role="tablist" aria-label="安装方式">
+              <button type="button" role="tab" id="itab-npm" aria-controls="install-cmds" data-tab="npm">npm</button>
+              <button type="button" role="tab" id="itab-sh" aria-controls="install-cmds" data-tab="sh">macOS / Linux</button>
+              <button type="button" role="tab" id="itab-ps" aria-controls="install-cmds" data-tab="ps">Windows</button>
+              <button type="button" role="tab" id="itab-brew" aria-controls="install-cmds" data-tab="brew">Homebrew</button>
+              <button type="button" role="tab" id="itab-cargo" aria-controls="install-cmds" data-tab="cargo">Cargo</button>
             </div>
-            <div class="install-panels">
-              <pre class="code" data-panel="npm"><span class="c"># 下载对应平台的程序，并接入已安装的宿主</span>
-npx -y @olemer/cli setup
-
-<span class="c"># 或者全局安装，方便以后直接调用和升级</span>
-npm install -g @olemer/cli &amp;&amp; olem setup</pre>
-              <pre class="code" data-panel="sh" hidden>curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/install.sh | sh</pre>
-              <pre class="code" data-panel="ps" hidden>irm https://raw.githubusercontent.com/SuperGness/olem/main/install.ps1 | iex</pre>
-              <pre class="code" data-panel="brew" hidden>brew install SuperGness/tap/olem
-olem setup</pre>
-              <pre class="code" data-panel="cargo" hidden><span class="c"># 下载预编译的 Release 包</span>
-cargo binstall olem-cli &amp;&amp; olem setup
-
-<span class="c"># 或者从源码构建（Rust 1.96+，Edition 2024）</span>
-cargo build --release -p olem-cli</pre>
-              <button class="copy-btn" id="install-copy" type="button">复制</button>
-            </div>
-            <div class="term-out" id="term-out" aria-label="olem setup 输出示意"></div>
+            <div class="install-cmds" id="install-cmds" role="tabpanel"></div>
+            <div class="term-out" id="term-out" aria-hidden="true"></div>
           </div>
-          <div class="modes">
-            <div class="mode"><b>lite</b><span>explore、apply、verify</span><em>上下文占用最小</em></div>
-            <div class="mode active"><b>full <i>默认</i></b><span>全部 5 个工具</span><em>日常开发</em></div>
-            <div class="mode"><b>ultra</b><span>5 个工具，外加变异测试</span><em>改动核心模块时</em></div>
+          <div class="modes-head">
+            <b id="modes-label">安装模式</b>
+            <span>装好后也能用 <code>olem update --mode</code> 切换</span>
+          </div>
+          <div class="modes" id="install-modes" role="radiogroup" aria-labelledby="modes-label">
+            <button type="button" role="radio" class="mode" data-mode="lite"><b>lite</b><span>explore、apply、verify</span><em>上下文占用最小</em></button>
+            <button type="button" role="radio" class="mode" data-mode="full"><b>full <i>默认</i></b><span>全部 5 个工具</span><em>日常开发</em></button>
+            <button type="button" role="radio" class="mode" data-mode="ultra"><b>ultra</b><span>5 个工具，外加变异测试</span><em>改动核心模块时</em></button>
           </div>
         </div>
       </div>
