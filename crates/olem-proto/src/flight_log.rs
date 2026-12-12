@@ -100,7 +100,7 @@ pub fn init_flight_log_file(path: impl AsRef<Path>) -> std::io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
-    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let size = file.metadata()?.len();
     let mut state = recorder().lock();
     state.log_path = Some(path);
     state.log_file = Some(file);
@@ -109,22 +109,25 @@ pub fn init_flight_log_file(path: impl AsRef<Path>) -> std::io::Result<()> {
 }
 
 fn append_jsonl_locked(state: &mut FlightState, line: &str) {
-    let Some(path) = state.log_path.clone() else {
+    let Some(path) = &state.log_path else {
         return;
     };
-    if state.log_bytes >= FLIGHT_LOG_ROTATE_BYTES {
-        state.log_file.take();
-        let rotated = path.with_extension("jsonl.1");
-        let _ = fs::rename(&path, &rotated);
-        if let Ok(fresh) = OpenOptions::new().create(true).append(true).open(&path) {
-            state.log_file = Some(fresh);
+    let result = (|| -> std::io::Result<()> {
+        if state.log_bytes >= FLIGHT_LOG_ROTATE_BYTES {
+            state.log_file.take();
+            fs::rename(path, path.with_extension("jsonl.1"))?;
             state.log_bytes = 0;
         }
-    }
-    if let Some(file) = state.log_file.as_mut()
-        && writeln!(file, "{line}").is_ok()
-    {
+        let file = match &mut state.log_file {
+            Some(file) => file,
+            slot => slot.insert(OpenOptions::new().create(true).append(true).open(path)?),
+        };
+        writeln!(file, "{line}")?;
         state.log_bytes = state.log_bytes.saturating_add(line.len() as u64 + 1);
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = writeln!(std::io::stderr(), "flight_log_write_failed path={} error={err}\n{line}", path.display());
     }
 }
 
@@ -143,16 +146,7 @@ pub fn record_flight(entry: FlightEntry) {
 pub fn recent_flights(limit: usize) -> Vec<FlightEntry> {
     let state = recorder().lock();
     let take = limit.min(state.ring.len());
-    state
-        .ring
-        .iter()
-        .rev()
-        .take(take)
-        .cloned()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect()
+    state.ring.range(state.ring.len() - take..).cloned().collect()
 }
 
 pub fn log_daemon_event(level: &str, event: &str, detail: &str) {
@@ -165,7 +159,7 @@ pub fn log_daemon_event(level: &str, event: &str, detail: &str) {
     })
     .to_string();
     let mut state = recorder().lock();
-    if state.log_file.is_some() {
+    if state.log_path.is_some() {
         append_jsonl_locked(&mut state, &line);
     } else {
         let _ = writeln!(std::io::stderr(), "{line}");

@@ -130,7 +130,7 @@ enum Commands {
         #[arg(long)]
         op: Option<String>,
         /// Print 3-AM P0 diagnostic snapshot (semaphores, TxLock, active scans, flight log tail).
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with = "op")]
         diagnose: bool,
     },
     /// Gracefully stop the repository daemon if running.
@@ -1650,7 +1650,6 @@ async fn async_main(command: Commands) -> Result<()> {
             let Some(leader_lock) = olem_proto::LeaderLock::try_acquire(repo.lock_path())? else {
                 return Ok(());
             };
-            let _ = olem_proto::init_flight_log_file(repo.daemon_log_dir().join("daemon.jsonl"));
             let engine = OlemEngine::open(&root)?;
             let sock = socket.unwrap_or_else(|| engine.repo.default_ipc_endpoint());
             let server = DaemonServer::new(engine, sock);
@@ -1696,36 +1695,28 @@ async fn async_main(command: Commands) -> Result<()> {
             let repo = discover_repo(&root);
             let sock = socket.unwrap_or_else(|| repo.socket_path());
             if diagnose {
-                let tx_lock_held = olem_proto::TxLock::acquire(
-                    repo.tx_lock_path(),
-                    std::time::Duration::from_millis(5),
-                )
-                .is_err();
+                let lock_probe = olem_proto::TxLock::is_held(repo.tx_lock_path());
                 let flight_log_path = repo.olem_data_dir().join("daemon.jsonl");
-                let log_tail: Vec<String> = std::fs::read_to_string(&flight_log_path)
-                    .ok()
-                    .map(|raw| {
-                        let lines: Vec<&str> = raw.lines().collect();
-                        lines
-                            .iter()
-                            .rev()
-                            .take(15)
-                            .rev()
-                            .map(|s| (*s).to_string())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let live_status = DaemonClient::send(&sock, &DaemonRequest::Status).await.ok();
+                let log = std::fs::read_to_string(&flight_log_path);
+                let mut log_tail = Vec::new();
+                if let Ok(raw) = &log {
+                    log_tail.extend(raw.lines().rev().take(15));
+                    log_tail.reverse();
+                }
+                let live_status = DaemonClient::send(&sock, &DaemonRequest::Status).await;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "repo_id": repo.repo_id,
                         "worktree_root": repo.worktree_root,
                         "socket_path": sock,
-                        "daemon_online": live_status.is_some(),
-                        "tx_lock_held": tx_lock_held,
-                        "status": live_status,
+                        "daemon_online": live_status.is_ok(),
+                        "daemon_error": live_status.as_ref().err().map(|e| format!("{e:#}")),
+                        "tx_lock_held": lock_probe.as_ref().ok(),
+                        "tx_lock_error": lock_probe.as_ref().err().map(ToString::to_string),
+                        "status": live_status.as_ref().ok(),
                         "flight_log_path": flight_log_path,
+                        "flight_log_error": log.as_ref().err().map(ToString::to_string),
                         "flight_log_tail": log_tail,
                     }))?
                 );

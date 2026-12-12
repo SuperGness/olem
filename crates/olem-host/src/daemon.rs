@@ -189,18 +189,26 @@ impl DaemonAdmission {
         }
     }
 
-    fn diagnostics(&self, engine: &OlemEngine) -> DaemonDiagnostics {
-        DaemonDiagnostics {
+    fn diagnostics(&self, engine: &OlemEngine) -> Option<DaemonDiagnostics> {
+        let path = engine.repo.tx_lock_path();
+        let tx_lock_held = match TxLock::is_held(&path) {
+            Ok(held) => held,
+            Err(err) => {
+                log_daemon_event("error", "tx_lock_probe_failed", &format!("{}: {err}", path.display()));
+                return None;
+            }
+        };
+        Some(DaemonDiagnostics {
             heavy_permits_avail: self.heavy_permits.available_permits(),
             heavy_permits_max: self.max_heavy,
             light_permits_avail: self.connection_permits.available_permits(),
             light_permits_max: self.max_connections,
             code_mode_permits_avail: self.code_mode_permits.available_permits(),
             code_mode_permits_max: self.max_code_mode,
-            tx_lock_held: TxLock::acquire(engine.repo.tx_lock_path(), Duration::from_millis(5)).is_err(),
+            tx_lock_held,
             active_explore_scans: engine.active_explore_scans(),
             recent_flights: recent_flights(25),
-        }
+        })
     }
 
     async fn acquire_class(&self, class: RequestAdmissionClass) -> Option<RequestPermit> {
@@ -416,10 +424,21 @@ impl DaemonServer {
     }
 
     pub async fn serve_with_leader_lock(self, _leader_lock: LeaderLock) -> Result<()> {
-        let _ = init_flight_log_file(self.engine.repo.olem_data_dir().join("daemon.jsonl"));
-        if let Err(err) = self.engine.recover_journals_locked().await {
-            self.engine.shutdown().await;
-            return Err(err).context("daemon startup journal recovery failed");
+        let log_path = self.engine.repo.olem_data_dir().join("daemon.jsonl");
+        if let Err(err) = init_flight_log_file(&log_path) {
+            log_daemon_event("error", "flight_log_open_failed", &format!("{}: {err}", log_path.display()));
+        }
+        match self.engine.recover_journals_locked().await {
+            Ok(notes) => {
+                for note in notes {
+                    log_daemon_event("warn", "apply_recovery", &note);
+                }
+            }
+            Err(err) => {
+                log_daemon_event("error", "apply_recovery_failed", &format!("stage=startup error={err:#}"));
+                self.engine.shutdown().await;
+                return Err(err).context("daemon startup journal recovery failed");
+            }
         }
         let _ = sweep_stale_ipc_endpoints();
         if endpoint_exists(&self.socket_path) {
@@ -788,7 +807,7 @@ async fn handle_connection(
                         db_path: engine.store.db_path().to_path_buf(),
                         active_sessions: reap_dead_or_expired_sessions(&sessions, &engine, now),
                         uptime_ms: started_at.elapsed().as_millis() as u64,
-                        diagnostics: Some(admission.diagnostics(&engine)),
+                        diagnostics: admission.diagnostics(&engine),
                     },
                     DaemonRequest::AttachSession { session_id, worktree_root, client_pid, parent_pid, host_session_id } => {
                         match engine.validate_worktree_root(&worktree_root) {
@@ -898,21 +917,32 @@ async fn handle_connection(
                         }
                     }
                     DaemonRequest::RecordOpVerify { op_id, verify_attempt, verify_status, verify_report, error } => {
-                        let _ = engine.record_op_verify_attempt(&op_id, verify_attempt, verify_status, verify_report, error).await;
-                        DaemonResponse::KvOk
+                        if verify_attempt.is_none_or(|attempt| attempt == 0) {
+                            DaemonResponse::Error { message: format!("op_id={op_id} requires verify_attempt >= 1") }
+                        } else if let Some(message) = engine.record_op_verify_attempt(&op_id, verify_attempt, verify_status, verify_report, error).await {
+                            log_daemon_event("error", "verify_receipt_failed", &message);
+                            DaemonResponse::Error { message }
+                        } else {
+                            DaemonResponse::KvOk
+                        }
                     }
                     DaemonRequest::GetOperation { op_id } => match engine.get_operation(&op_id).await {
                         Ok(Some((in_progress, response))) => DaemonResponse::Operation { op_id, found: true, in_progress, response: Some(response) },
                         Ok(None) => DaemonResponse::Operation { op_id, found: false, in_progress: false, response: None },
                         Err(err) => DaemonResponse::Error { message: err.to_string() },
                     },
-                    DaemonRequest::Verify(vr) => {
+                    DaemonRequest::Verify(vr) => 'verify: {
                         let op_id_opt = vr.op_id.clone();
                         let (verify_attempt, start_warn) = match op_id_opt.as_deref() {
                             Some(oid) => match engine.begin_op_verify(oid).await {
                                 crate::engine::VerifyStartOutcome::Allocated(n) => (Some(n), None),
                                 crate::engine::VerifyStartOutcome::Unpersisted(w) => (None, Some(w)),
-                                _ => (None, None),
+                                crate::engine::VerifyStartOutcome::NotFound => break 'verify DaemonResponse::Error {
+                                    message: format!("unknown op_id={oid}. Use a committed apply op_id or omit op_id for standalone verification"),
+                                },
+                                crate::engine::VerifyStartOutcome::Superseded => (None, Some(format!(
+                                    "op_id={oid} has a newer verification attempt. This result is returned to the caller only"
+                                ))),
                             },
                             None => (None, None),
                         };
@@ -1008,6 +1038,22 @@ async fn handle_connection(
         if !matches!(flight_tool, "status" | "ping") {
             let (status, error_code) = match &response {
                 DaemonResponse::Error { message } => ("error", Some(message.chars().take(120).collect())),
+                DaemonResponse::Apply(result) | DaemonResponse::ApplyCommitted { response: result, .. } => {
+                    if let Some(id) = &result.op_id { flight_op_id = Some(id.clone()); }
+                    if result.edit_status != EditStatus::Committed {
+                        ("error", Some(format!("{:?}", result.edit_status)))
+                    } else if !matches!(result.verify_status, VerifyStatus::NotRequested | VerifyStatus::Passed) {
+                        ("error", Some(format!("{:?}", result.verify_status)))
+                    } else if result.error.is_some() {
+                        ("warn", Some("committed_with_warning".into()))
+                    } else {
+                        ("ok", None)
+                    }
+                }
+                DaemonResponse::Verify(report) if !report.passed || report.tainted_by_concurrent_edit => {
+                    ("error", Some(format!("{:?}", verify_status_from_report(report))))
+                }
+                DaemonResponse::Verify(report) if report.persistence_warning.is_some() => ("warn", Some("verify_receipt_warning".into())),
                 _ => ("ok", None),
             };
             record_flight(FlightEntry {
@@ -1016,7 +1062,7 @@ async fn handle_connection(
                 tool: flight_tool.to_string(),
                 op_id: flight_op_id,
                 worktree: engine.repo.worktree_root.to_string_lossy().into_owned(),
-                status: status.to_string(),
+                status: status.into(),
                 dur_ms: req_started.elapsed().as_millis() as u64,
                 phases: PhaseTimers::default(),
                 degraded: Vec::new(),
@@ -1146,6 +1192,15 @@ where
 
 pub struct DaemonClient;
 
+#[derive(Debug)]
+struct UnconfirmedVerify(String);
+
+impl std::fmt::Display for UnconfirmedVerify {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
 impl DaemonClient {
     pub async fn apply_two_phase(socket_path: &Path, root: &Path, req: ApplyRequest) -> Result<ApplyResponse> {
         let sock = socket_path.to_path_buf();
@@ -1166,23 +1221,29 @@ impl DaemonClient {
     async fn send_on_stream(
         mut stream: IpcStream,
         request: &DaemonRequest,
-    ) -> std::result::Result<(DaemonResponse, Option<IpcStream>), (anyhow::Error, bool)> {
-        let encoded = serde_json::to_vec(request).map_err(|e| (e.into(), false))?;
-        write_ipc_frame_async(&mut stream, &encoded, MAX_IPC_REQUEST_BYTES).await.map_err(|e| (e.into(), true))?;
-        let resp_bytes = match read_ipc_frame_async(&mut stream, MAX_IPC_RESPONSE_BYTES).await {
-            Ok(Some(b)) => b,
-            Ok(None) => return Err((anyhow::anyhow!("daemon closed connection without replying"), true)),
-            Err(e) => return Err((e.into(), true)),
-        };
-        let resp = serde_json::from_slice(&resp_bytes)
-            .context("failed to parse daemon response JSON")
-            .map_err(|e| (e, false))?;
-        Ok((resp, Some(stream)))
+    ) -> Result<(DaemonResponse, IpcStream)> {
+        let encoded = serde_json::to_vec(request)?;
+        write_ipc_frame_async(&mut stream, &encoded, MAX_IPC_REQUEST_BYTES).await?;
+        let response = read_ipc_frame_async(&mut stream, MAX_IPC_RESPONSE_BYTES).await
+            .context("failed to read daemon response")
+            .and_then(|frame| frame.context("daemon closed connection without replying"))
+            .and_then(|bytes| serde_json::from_slice(&bytes).context("failed to parse daemon response JSON"));
+        let response = response.map_err(|err| {
+            let DaemonRequest::Verify(verify) = request else { return err };
+            let action = verify.op_id.as_deref().map_or_else(
+                || "check the running command before retrying".to_owned(),
+                |id| format!("check `olem status --op {id}` before retrying"),
+            );
+            let message = format!("olem_verify outcome unknown after dispatch: {err:#}. {action}");
+            log_daemon_event("warn", "verify_response_lost", &message);
+            err.context(UnconfirmedVerify(message))
+        })?;
+        Ok((response, stream))
     }
 
     async fn send_inner(socket_path: &Path, request: &DaemonRequest) -> Result<DaemonResponse> {
         let stream = IpcStream::connect(socket_path).await?;
-        Ok(Self::send_on_stream(stream, request).await.map_err(|(e, _)| e)?.0)
+        Ok(Self::send_on_stream(stream, request).await?.0)
     }
 
     /// Legacy v2 (newline-delimited JSON) single-request helper used strictly during
@@ -1444,6 +1505,9 @@ impl DaemonClient {
     }
 
     pub fn is_recoverable_transport_error(err: &anyhow::Error) -> bool {
+        if err.is::<UnconfirmedVerify>() {
+            return false;
+        }
         err.chain().any(|c| {
             c.downcast_ref::<std::io::Error>().is_some_and(|e| {
                 matches!(
@@ -1603,7 +1667,7 @@ impl DaemonSessionClient {
         generation: u64,
         request: &DaemonRequest,
         resp: &DaemonResponse,
-        reusable: Option<IpcStream>,
+        stream: IpcStream,
     ) {
         if matches!(request, DaemonRequest::DetachSession { .. } | DaemonRequest::Shutdown)
             || matches!(resp, DaemonResponse::ShutdownAck)
@@ -1616,14 +1680,12 @@ impl DaemonSessionClient {
         {
             return;
         }
-        if let Some(stream) = reusable {
-            *self.idle_stream.lock() = Some(PooledIpcStream {
-                endpoint: endpoint.to_path_buf(),
-                generation,
-                stream,
-                idle_since: Instant::now(),
-            });
-        }
+        *self.idle_stream.lock() = Some(PooledIpcStream {
+            endpoint: endpoint.to_path_buf(),
+            generation,
+            stream,
+            idle_since: Instant::now(),
+        });
     }
 
     async fn send_once(&self, endpoint: &Path, generation: u64, request: &DaemonRequest) -> Result<DaemonResponse> {
@@ -1633,12 +1695,12 @@ impl DaemonSessionClient {
                     self.maybe_return_pooled_stream(endpoint, generation, request, &resp, reusable);
                     return Ok(resp);
                 }
-                Err((err, true)) if DaemonClient::is_recoverable_transport_error(&err) => {}
-                Err((err, _)) => return Err(err),
+                Err(err) if DaemonClient::is_recoverable_transport_error(&err) => {}
+                Err(err) => return Err(err),
             }
         }
         let stream = IpcStream::connect(endpoint).await?;
-        let (resp, reusable) = DaemonClient::send_on_stream(stream, request).await.map_err(|(e, _)| e)?;
+        let (resp, reusable) = DaemonClient::send_on_stream(stream, request).await?;
         self.maybe_return_pooled_stream(endpoint, generation, request, &resp, reusable);
         Ok(resp)
     }
@@ -1759,6 +1821,34 @@ mod tests {
     use tempfile::tempdir;
 
     #[tokio::test]
+    async fn lost_verify_response_on_pooled_stream_does_not_run_the_command_twice() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let endpoint = olem_proto::discover_repo(&root).default_ipc_endpoint();
+        let mut listener = IpcListener::bind(&endpoint).unwrap();
+        let client = DaemonSessionClient::new(root, endpoint, None, "test".into(), None, None, None);
+        let server = tokio::spawn(async move {
+            let mut socket = listener.accept().await.unwrap();
+            read_ipc_frame_async(&mut socket, MAX_IPC_REQUEST_BYTES).await.unwrap().unwrap();
+            let ack = serde_json::to_vec(&DaemonResponse::KvOk).unwrap();
+            write_ipc_frame_async(&mut socket, &ack, MAX_IPC_RESPONSE_BYTES).await.unwrap();
+            let frame = read_ipc_frame_async(&mut socket, MAX_IPC_REQUEST_BYTES).await.unwrap().unwrap();
+            assert!(matches!(serde_json::from_slice(&frame).unwrap(), DaemonRequest::Verify(_)));
+            socket.write_all(&64u32.to_le_bytes()).await.unwrap();
+            tokio::task::yield_now().await;
+            socket.write_all(b"{\"status\":").await.unwrap();
+            drop(socket);
+            assert!(tokio::time::timeout(Duration::from_millis(200), listener.accept()).await.is_err());
+        });
+        client.send(&DaemonRequest::Ping).await.unwrap();
+        let request = DaemonRequest::Verify(VerifyRequest { op_id: Some("lost-ack".into()), ..Default::default() });
+        let err = client.send(&request).await.unwrap_err();
+        assert!(err.to_string().contains("olem status --op lost-ack"), "{err:#}");
+        assert!(!DaemonClient::is_recoverable_transport_error(&err));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn request_frames_enforce_cap_and_reject_truncated_payloads() {
         let mut oversized = (1024u32).to_le_bytes().to_vec();
         oversized.extend_from_slice(&vec![b'a'; 1024]);
@@ -1798,6 +1888,24 @@ mod tests {
         }
         assert_ne!(leader_pid, 0);
         DaemonServer::new(OlemEngine::open(&root).unwrap(), sock.clone()).serve().await.unwrap();
+
+        let unknown = DaemonRequest::Verify(VerifyRequest {
+            op_id: Some("nonexistent-op".into()), commands: vec!["echo unexpected".into()], ..Default::default()
+        });
+        let reply = DaemonClient::send(&sock, &unknown).await.unwrap();
+        assert!(matches!(reply, DaemonResponse::Error { message } if message.contains("unknown op_id=nonexistent-op")));
+        let conflict = DaemonRequest::ApplyCommit(olem_proto::ApplyRequest {
+            edits: vec![olem_proto::FileEdit::CreateFile {
+                path: "src/a.rs".into(), create: "overwrite".into(), overwrite: false,
+            }], ..Default::default()
+        });
+        let DaemonResponse::ApplyCommitted { op_id, response, .. } = DaemonClient::send(&sock, &conflict).await.unwrap()
+            else { panic!("expected a structured apply conflict") };
+        assert_eq!(response.edit_status, EditStatus::AbortedConflict);
+        assert!(olem_proto::recent_flights(32).iter().any(|entry| {
+            entry.op_id.as_ref() == Some(&op_id) && entry.status == "error"
+                && entry.error_code.as_deref() == Some("AbortedConflict")
+        }));
 
         let mut futs = Vec::new();
         for _ in 0..10 {

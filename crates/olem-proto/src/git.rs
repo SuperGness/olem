@@ -468,6 +468,20 @@ pub struct TxLock {
 }
 
 impl TxLock {
+    /// Probe an existing lock without creating a file or replacing the owner's PID.
+    pub fn is_held(path: impl AsRef<Path>) -> std::io::Result<bool> {
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(false),
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(err)) => Err(err),
+        }
+    }
+
     pub fn acquire(lock_path: impl AsRef<Path>, timeout: std::time::Duration) -> Result<Self> {
         Self::acquire_cancellable(lock_path, timeout, None)
     }
