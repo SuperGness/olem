@@ -49,10 +49,19 @@ pub fn has_binary_changed(path: &Path, initial: BinarySignature) -> bool {
     BinarySignature::from_path(path).is_some_and(|cur| cur != initial)
 }
 
+fn is_commentary_key(k: &str) -> bool {
+    matches!(
+        k,
+        "note" | "notes" | "comment" | "reason" | "summary" | "explanation" | "description"
+    ) || k.ends_with("_note")
+        || k.ends_with("_comment")
+}
+
 fn strip_host_wrapper_fields(args: &mut JsonObject) {
     for key in ["toolSummary", "waitForPreviousTools", "sandbox_permissions", "justification"] {
         args.remove(key);
     }
+    args.retain(|k, v| !(is_commentary_key(k) && (v.is_string() || v.is_null())));
 }
 
 fn fail_fast_err(code: &str, problem: &str, example: &str) -> anyhow::Error {
@@ -87,7 +96,7 @@ fn take_alias(obj: &mut JsonObject, canonical: &str, alias: &str) {
     }
 }
 
-fn normalize_explore_query(obj: &mut JsonObject, kind: &str) {
+fn normalize_explore_query(obj: &mut JsonObject, kind: &str) -> String {
     match kind {
         "lexical" | "regex" | "ast" | "files" => {
             take_alias(obj, "pattern", "query");
@@ -107,6 +116,20 @@ fn normalize_explore_query(obj: &mut JsonObject, kind: &str) {
                     obj.remove("paths");
                     obj.insert("path".into(), Value::String(p));
                 }
+            }
+            if kind == "ast"
+                && obj.get("pattern").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
+                && let Some(p) = obj
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            {
+                obj.clear();
+                obj.insert("kind".into(), Value::String("outline".into()));
+                obj.insert("paths".into(), json!([p]));
+                return "outline".to_string();
             }
         }
         "git" => {
@@ -130,6 +153,7 @@ fn normalize_explore_query(obj: &mut JsonObject, kind: &str) {
         }
         _ => {}
     }
+    kind.to_string()
 }
 
 fn normalize_worktree_root_aliases(args: &mut JsonObject) {
@@ -156,6 +180,65 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
     match tool {
         "olem_explore" => {
             const EX: &str = r#"{"queries":[{"kind":"lexical","pattern":"fn main","path":"src"}],"read_files":["src/lib.rs:1-40"]}"#;
+            if let Some(raw_path) = args.get("path").cloned() {
+                match raw_path {
+                    Value::Null => {
+                        args.remove("path");
+                    }
+                    Value::String(ref s) if s.trim().is_empty() => {
+                        args.remove("path");
+                    }
+                    Value::String(top_path) => {
+                        let mut applied = false;
+                        if let Some(Value::Array(queries)) = args.get_mut("queries")
+                            && !queries.is_empty()
+                        {
+                            let prefix_slash = format!("{}/", top_path.trim_end_matches('/'));
+                            for q in queries.iter_mut() {
+                                let Some(qobj) = q.as_object_mut() else { continue };
+                                let qkind = qobj.get("kind").and_then(Value::as_str).unwrap_or("lexical");
+                                match qkind {
+                                    "lexical" | "regex" | "ast" => {
+                                        if !qobj.contains_key("path") && !qobj.contains_key("paths") {
+                                            qobj.insert("path".into(), Value::String(top_path.clone()));
+                                        }
+                                        applied = true;
+                                    }
+                                    "files" => {
+                                        let pat_scoped = qobj
+                                            .get("pattern")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|p| p == top_path || p.starts_with(&prefix_slash));
+                                        if !qobj.contains_key("path") && !qobj.contains_key("paths") && !pat_scoped {
+                                            qobj.insert("path".into(), Value::String(top_path.clone()));
+                                        }
+                                        applied = true;
+                                    }
+                                    "outline" => {
+                                        if !qobj.contains_key("paths") && !qobj.contains_key("path") {
+                                            qobj.insert("paths".into(), json!([top_path.clone()]));
+                                            applied = true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else {
+                            let no_targets = ["read_files", "read_slices", "outline_paths"]
+                                .iter()
+                                .all(|k| args.get(*k).and_then(Value::as_array).is_none_or(Vec::is_empty));
+                            if no_targets {
+                                args.insert("read_files".into(), json!([top_path]));
+                                applied = true;
+                            }
+                        }
+                        if applied {
+                            args.remove("path");
+                        }
+                    }
+                    _ => {}
+                }
+            }
             check_keys(
                 args,
                 &["queries", "outline_paths", "read_slices", "read_files", "max_inline_bytes", "worktree_root", "warp_grep", "internal_peek"],
@@ -180,9 +263,9 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                             ));
                         }
                     }
-                    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
+                    let raw_kind = obj.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
+                    let kind = normalize_explore_query(obj, raw_kind.as_str());
                     let kind = kind.as_str();
-                    normalize_explore_query(obj, kind);
                     let (allowed, ex): (&[&str], &str) = match kind {
                         "lexical" | "regex" => (
                             &["kind", "pattern", "path", "glob", "case_sensitive", "word", "output_mode", "max_results"],
@@ -221,14 +304,24 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
             const EX: &str = r#"{"edits":[{"path":"src/lib.rs","start_line":10,"end_line":20,"rev":"a1b2c3","replacement":"new"}],"verify":"affected"}"#;
             check_keys(args, &["edits", "best_effort", "verify", "op_id", "worktree_root"], "olem_apply", EX)?;
             let edits = args
-                .get("edits")
-                .and_then(Value::as_array)
+                .get_mut("edits")
+                .and_then(Value::as_array_mut)
                 .filter(|a| !a.is_empty())
                 .ok_or_else(|| fail_fast_err("E_EMPTY_EDITS", "olem_apply requires a non-empty 'edits' array", EX))?;
-            for (i, edit) in edits.iter().enumerate() {
-                let obj = edit.as_object().ok_or_else(|| {
+            for (i, edit) in edits.iter_mut().enumerate() {
+                let obj = edit.as_object_mut().ok_or_else(|| {
                     fail_fast_err("E_INVALID_EDIT", &format!("edits[{i}] must be a JSON object"), EX)
                 })?;
+                if obj.get("overwrite").and_then(Value::as_bool) == Some(true)
+                    && !obj.contains_key("create")
+                    && obj.get("replacement").is_some_and(Value::is_string)
+                    && !["target", "blocks", "symbol", "start_line", "end_line", "insert", "insert_before", "insert_after", "draft"]
+                        .iter()
+                        .any(|k| obj.contains_key(*k))
+                    && let Some(rep) = obj.remove("replacement")
+                {
+                    obj.insert("create".into(), rep);
+                }
                 if obj.contains_key("content") {
                     return Err(fail_fast_err(
                         "E_AMBIGUOUS_APPLY_EDIT",
@@ -344,7 +437,7 @@ pub fn tool_definitions_with_options(mode: OlemMode, sidecar_active: bool, dynam
     let mut explore_props = serde_json::Map::from_iter([
         ("queries".into(), json!({
             "type": "array",
-            "description": "lexical|regex|ast|files{pattern,path?,glob?,max_results?} git{args} outline{paths} spill{spill_id,pattern?}",
+            "description": "lexical|regex|ast|files{pattern,path?,glob?} git{args} outline{paths} spill{spill_id,pattern?}",
             "items": {
                 "type": "object",
                 "properties": {
@@ -412,12 +505,12 @@ pub fn tool_definitions_with_options(mode: OlemMode, sidecar_active: bool, dynam
     let mut tools = vec![
         McpToolDef::new(
             "olem_explore",
-            "Batch search, AST outlines, dedup slices.",
+            "Batch search, outlines, dedup slices.",
             json!({ "type": "object", "properties": explore_props }),
         ),
         McpToolDef::new(
             "olem_apply",
-            "Atomic edit w/ AST gate, rollback, verify.",
+            "Atomic edit w/ AST gate & verify.",
             json!({
                 "type": "object",
                 "required": ["edits"],
@@ -453,7 +546,7 @@ pub fn tool_definitions_with_options(mode: OlemMode, sidecar_active: bool, dynam
         }
         tools.push(McpToolDef::new(
             "olem_impact",
-            "Callers, co-change, slice (1 path+line/var), checks.",
+            "Callers, co-change, slice(1 path+line/var).",
             json!({
                 "type": "object",
                 "properties": impact_props
@@ -461,7 +554,7 @@ pub fn tool_definitions_with_options(mode: OlemMode, sidecar_active: bool, dynam
         ));
         tools.push(McpToolDef::new(
             "olem_code_mode",
-            "TS sandbox: olem.search(q), olem.outline(paths), olem.readSlice(p,s,e), olem.impact(req), olem.map().",
+            "TS sandbox: olem.search, olem.outline, readSlice, impact, map.",
             json!({
                 "type": "object",
                 "required": ["code"],
@@ -2986,6 +3079,45 @@ mod tests {
         let Value::Object(mut a) = json!({"edits":[{"path":"a.rs","overwrite":true,"rev":"abc123"}]}) else { unreachable!() };
         let err = validate_and_prepare_mcp_args("olem_apply", &mut a).unwrap_err().to_string();
         assert!(err.contains("E_EDIT_WITHOUT_CONTENT") && err.contains("\"create\""), "{err}");
+
+        // Top-level `path` in olem_explore propagates into unscoped queries without double-prefixing `files`
+        let Value::Object(mut ep) = json!({
+            "queries": [
+                {"kind": "lexical", "pattern": "settlement"},
+                {"kind": "files", "pattern": "docs/*"}
+            ],
+            "path": "docs"
+        }) else { unreachable!() };
+        validate_and_prepare_mcp_args("olem_explore", &mut ep).unwrap();
+        let ereq: olem_proto::ExploreRequest = serde_json::from_value(Value::Object(ep)).unwrap();
+        assert!(matches!(&ereq.queries[0], Q::Lexical { path, .. } if path.as_deref() == Some("docs")));
+        assert!(matches!(&ereq.queries[1], Q::Files { path, pattern, .. } if path.is_none() && pattern == "docs/*"));
+
+        // Top-level `path` alone in olem_explore becomes `read_files`
+        let Value::Object(mut ep_solo) = json!({"path": "src/lib.rs:1-20"}) else { unreachable!() };
+        validate_and_prepare_mcp_args("olem_explore", &mut ep_solo).unwrap();
+        let ereq_solo: olem_proto::ExploreRequest = serde_json::from_value(Value::Object(ep_solo)).unwrap();
+        assert_eq!(ereq_solo.read_files, vec!["src/lib.rs:1-20"]);
+
+        // `kind: "ast"` without `pattern` but with `path` rewrites to `outline`
+        assert!(matches!(
+            one(json!({"kind":"ast","max_results":40,"path":"crates/olem-host/src/engine"})),
+            Q::Outline { paths } if paths == ["crates/olem-host/src/engine"]
+        ));
+
+        // `overwrite: true` + `replacement` without in-place anchors normalizes to `create`
+        let Value::Object(mut ao) = json!({
+            "edit_op_note": "full rewrite",
+            "edits": [{"path": "src/main.rs", "overwrite": true, "replacement": "fn main() {}\n"}]
+        }) else { unreachable!() };
+        strip_host_wrapper_fields(&mut ao);
+        validate_and_prepare_mcp_args("olem_apply", &mut ao).unwrap();
+        let areq: olem_proto::ApplyRequest = serde_json::from_value(Value::Object(ao)).unwrap();
+        assert!(matches!(
+            &areq.edits[0],
+            olem_proto::FileEdit::CreateFile { path, create, overwrite }
+                if path == "src/main.rs" && create == "fn main() {}\n" && *overwrite
+        ));
     }
 
     fn write_calc_fixture(root: &Path) {
