@@ -76,11 +76,20 @@ mod tests {
         .unwrap();
     assert_eq!(ok_resp.edit_status, EditStatus::Committed);
     assert_eq!(ok_resp.verify_status, VerifyStatus::Passed);
-    let report = ok_resp
+    let mut report = ok_resp
         .verify_report
         .expect("inline verify report expected");
     assert!(report.passed);
     assert!(report.snapshot_isolated);
+    let reusable = |r: &olem_proto::VerifyResponse| {
+        olem_host::engine::verify_satisfies_requested_scope(
+            ok_resp.verify_status, Some(r), VerifyScope::Affected,
+            Some(&r.input_snapshot_id), Some(&r.plan_id),
+        )
+    };
+    assert!(reusable(&report));
+    report.snapshot_isolated = false;
+    assert!(!reusable(&report), "live dependencies can change with an identical plan and snapshot ID");
 
     engine.shutdown().await;
 }

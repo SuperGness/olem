@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use olem_proto::TempDirGuard;
 use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
-use tree_sitter::Node;
+use olem_graph::outline::walk_preorder;
 
 const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 120;
 const MAX_CONCURRENT_SNAPSHOTS: usize = 4;
@@ -62,23 +62,17 @@ pub fn check_shell_syntax(cmd: &str) -> ShellCheckResult {
         return ShellCheckResult { command: cmd.into(), valid: false, error: Some("failed to initialize bash parser".into()) };
     };
     let mut err_msg = None;
-    find_bash_syntax_error(tree.root_node(), &mut err_msg);
+    walk_preorder(tree.root_node(), |node, _| {
+        if err_msg.is_some() { return false; }
+        let pos = node.start_position();
+        if node.is_missing() {
+            err_msg = Some(format!("shell syntax error: MISSING({}) at L{}:C{}", node.kind(), pos.row + 1, pos.column + 1));
+        } else if node.is_error() {
+            err_msg = Some(format!("shell syntax error: unexpected syntax at L{}:C{}", pos.row + 1, pos.column + 1));
+        }
+        err_msg.is_none() && node.has_error()
+    });
     ShellCheckResult { command: cmd.into(), valid: err_msg.is_none(), error: err_msg }
-}
-
-fn find_bash_syntax_error(node: Node<'_>, out: &mut Option<String>) {
-    if out.is_some() { return; }
-    let pos = node.start_position();
-    if node.is_missing() {
-        *out = Some(format!("shell syntax error: MISSING({}) at L{}:C{}", node.kind(), pos.row + 1, pos.column + 1));
-        return;
-    }
-    if node.is_error() {
-        *out = Some(format!("shell syntax error: unexpected syntax at L{}:C{}", pos.row + 1, pos.column + 1));
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) { find_bash_syntax_error(child, out); }
 }
 
 /// Runs verification in a frozen CoW snapshot with OS write-blocking on the source repo and Git common dir.
@@ -128,8 +122,13 @@ pub async fn run_verify_with_hook(
     freeze_hook: FreezeWindowHook<'_>,
 ) -> Result<VerifyResponse> {
     let started = Instant::now();
+    for (path, hash) in &request.expected_post_apply_hashes {
+        anyhow::ensure!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected_post_apply_hashes[{path:?}] must be the full 64-digit BLAKE3 hex digest returned by apply");
+    }
     let canon_root = olem_proto::normalize_canon_path(root);
     let repo = discover_repo(&canon_root);
+    let expected_keys = snapshot_paths(&canon_root, request.expected_post_apply_hashes.keys())?;
 
     let mut shell_checks = Vec::new();
     for cmd in &request.commands {
@@ -148,26 +147,17 @@ pub async fn run_verify_with_hook(
         }
     }
 
-    let expected_keys: Vec<String> = request.expected_post_apply_hashes.keys().cloned().collect();
-    let watch_seq_before = freeze_hook
-        .is_none()
-        .then(|| olem_graph::ensure_verify_watch_seq(&canon_root))
-        .flatten();
-    let (pre_stamps, pre_node_dep_key) = if watch_seq_before.is_some() {
-        let r = canon_root.clone();
-        let dep = tokio::task::spawn_blocking(move || compute_node_dep_key(&r))
-            .await
-            .context("pre-freeze node_dep worker panicked")?;
-        (None, dep)
-    } else {
-        let (r, k) = (canon_root.clone(), expected_keys.clone());
-        let (st, dep) = tokio::task::spawn_blocking(move || {
-            (collect_worktree_stamps(&r, &k), compute_node_dep_key(&r))
-        })
-        .await
-        .context("pre-freeze stamp worker panicked")?;
-        (Some(st), dep)
-    };
+    // Only inotify drains pending events synchronously. FSEvents can still have
+    // a write in flight when the snapshot finishes, even with zero latency.
+    let use_watcher = cfg!(target_os = "linux") && freeze_hook.is_none();
+    let r = canon_root.clone();
+    let (watch_seq_before, pre_stamps, pre_deps, dependency_files, expected_keys) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let seq = if use_watcher { olem_graph::ensure_verify_watch_seq(&r) } else { None };
+        let stamps = seq.is_none().then(|| collect_worktree_stamps(&r, &expected_keys));
+        let mut files = Vec::new();
+        let deps = inspect_node_dependencies(&r, Some(&mut files))?;
+        Ok((seq, stamps, deps, files, expected_keys))
+    }).await.context("pre-freeze stamp worker panicked")??;
     if let Some(hook) = freeze_hook { hook(&canon_root); }
 
     let queue_started = Instant::now();
@@ -175,11 +165,11 @@ pub async fn run_verify_with_hook(
         .map_err(|_| anyhow::anyhow!("snapshot semaphore closed"))?;
     let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
 
-    let (frozen, post_stamps, post_node_dep_key) = {
+    let (frozen, post_stamps, dependencies_changed) = {
         let (r, rp, k) = (canon_root.clone(), repo.clone(), expected_keys.clone());
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let snap = create_frozen_snapshot_for_repo(&r, &rp, &k, true)?;
-            let post_dep = compute_node_dep_key(&r);
+            let snap = create_frozen_snapshot_for_repo(&r, &rp, &k, true, &pre_deps, &dependency_files)?;
+            let dependencies_changed = pre_deps != inspect_node_dependencies(&r, None)?;
             let fast_clean = watch_seq_before
                 .and_then(|seq| olem_graph::verify_watch_window_clean(&r, seq))
                 .unwrap_or(false);
@@ -189,20 +179,20 @@ pub async fn run_verify_with_hook(
             } else {
                 Some(collect_worktree_stamps(&r, &k))
             };
-            Ok((snap, post, post_dep))
+            Ok((snap, post, dependencies_changed))
         }).await.context("snapshot worker task panicked")??
     };
     let snap_path = olem_proto::normalize_canon_path(frozen.temp_dir.path());
 
     let mut taint_msg: Option<(String, &'static str)> = None;
-    for (rel_path, expected_hash) in &request.expected_post_apply_hashes {
-        let actual = frozen.file_hashes.get(&rel_path.replace('\\', "/"));
-        if actual != Some(expected_hash) {
+    for (rel_path, expected_hash) in expected_keys.iter().zip(request.expected_post_apply_hashes.values()) {
+        let actual = frozen.file_hashes.get(rel_path);
+        if !actual.is_some_and(|hash| hash.eq_ignore_ascii_case(expected_hash)) {
             taint_msg = Some((
                 format!(
                     "[Verify Aborted: tainted_by_concurrent_edit] Concurrent external edit modified '{}' before verification snapshot '{}' froze (expected={}, actual={:?}). Committed edits remain on disk; re-run olem_verify to verify current workspace.",
                     rel_path, frozen.input_snapshot_id,
-                    &expected_hash[..16.min(expected_hash.len())],
+                    &expected_hash[..16],
                     actual.map(|s| &s[..16.min(s.len())])
                 ),
                 "aborted because frozen snapshot diverged from expected_post_apply_hashes",
@@ -223,7 +213,7 @@ pub async fn run_verify_with_hook(
             "aborted because worktree file mutated during snapshot freeze window",
         ));
     }
-    if taint_msg.is_none() && pre_node_dep_key != post_node_dep_key {
+    if taint_msg.is_none() && dependencies_changed {
         taint_msg = Some((
             format!(
                 "[Verify Aborted: tainted_by_concurrent_edit] Concurrent external edit modified 'node_modules' dependencies during verification snapshot '{}' freeze window. Re-run olem_verify to verify current workspace.",
@@ -264,7 +254,7 @@ pub async fn run_verify_with_hook(
             "entire repository", shell_checks,
             "Unable to detect verification toolchain; provide explicit `commands`.".into(),
             frozen.input_snapshot_id, sandbox_spec.label,
-            false, true, sandbox_spec.write_fenced, sandbox_spec.network_isolated, true, queue_wait_ms, started,
+            false, true, sandbox_spec.write_fenced, sandbox_spec.network_isolated, frozen.shared_dependencies.is_none(), queue_wait_ms, started,
         ));
     };
     let plan_id = hash_verify_plan_id(request.scope, &plan);
@@ -281,8 +271,16 @@ pub async fn run_verify_with_hook(
         &mut combined_raw, &mut actual_executed_targets, None,
     ).await?;
 
-    let mut executed_test_count = request.commands.is_empty()
-        .then(|| parse_executed_test_count(&plan.toolchain, &combined_raw)).flatten();
+    let count_toolchain = if request.commands.is_empty() {
+        Some(plan.toolchain.as_str())
+    } else {
+        infer_toolchain_from_commands(&request.commands)
+    };
+    let mut executed_test_count = count_toolchain
+        .and_then(|tc| parse_executed_test_count(tc, &combined_raw));
+    if !request.commands.is_empty() {
+        executed_test_count = executed_test_count.filter(|&n| n > 0);
+    }
 
     if all_passed && request.commands.is_empty() && executed_test_count == Some(0) && !plan.fallback_commands.is_empty() {
         combined_raw.push_str("\n[olem_verify] Targeted affected filter executed 0 tests; escalating to package/workspace test targets...\n");
@@ -327,9 +325,16 @@ pub async fn run_verify_with_hook(
     drop(frozen.temp_dir);
     drop(_verify_permit);
 
+    if let Some(reason) = frozen.shared_dependencies {
+        let detail = format!("node_modules uses live workspace dependencies ({reason}). Changes during verification can affect results.");
+        olem_proto::log_daemon_event("warn", "verify_shared_dependencies", &format!("snapshot={} {detail}", frozen.input_snapshot_id));
+        plan.uncovered_scope.push(detail);
+    }
     let processed = process_output(store, "olem_verify", &combined_raw, Some("error FAILED panicked assertion timeout")).await?;
     let banner = if all_passed {
-        let coverage_note = if plan.uncovered_scope.is_empty() {
+        let coverage_note = if frozen.shared_dependencies.is_some() {
+            "Tests used live node_modules. Dependency isolation was unavailable."
+        } else if plan.uncovered_scope.is_empty() {
             "Workspace changes verified; no need to re-run tests."
         } else {
             "Targeted affected tests passed (review `uncovered_scope` if public cross-module APIs changed)."
@@ -372,7 +377,7 @@ pub async fn run_verify_with_hook(
         workspace_cloned: true,
         write_fenced: sandbox_spec.write_fenced,
         network_isolated: sandbox_spec.network_isolated,
-        snapshot_isolated: true,
+        snapshot_isolated: frozen.shared_dependencies.is_none(),
         queue_wait_ms,
         duration_ms: started.elapsed().as_millis() as u64,
         diagnostic_snapshot,
@@ -427,6 +432,7 @@ impl Drop for SnapshotTempDir {
 
 struct FrozenSnapshot {
     temp_dir: SnapshotTempDir,
+    shared_dependencies: Option<&'static str>,
     input_snapshot_id: String,
     file_hashes: BTreeMap<String, String>,
     file_stamps: HashMap<String, FileStamp>,
@@ -1147,15 +1153,17 @@ pub(crate) fn apply_spec_env(cmd: &mut tokio::process::Command, spec: &SandboxSp
     if spec.network_isolated { cmd.env_remove("SSH_AUTH_SOCK"); }
 }
 
-async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize, out: &mut Vec<u8>) {
+async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize, out: &mut Vec<u8>) -> std::io::Result<()> {
     let (mut buf, mut omitted) = ([0u8; 8192], 0usize);
-    while let Ok(n) = reader.read(&mut buf).await {
+    loop {
+        let n = reader.read(&mut buf).await?;
         if n == 0 { break; }
         let take = n.min(max_bytes.saturating_sub(out.len()));
         if take > 0 { out.extend_from_slice(&buf[..take]); }
         omitted += n - take;
     }
     if omitted > 0 { out.extend_from_slice(format!("\n...[truncated {omitted} excessive output bytes]...\n").as_bytes()); }
+    Ok(())
 }
 
 // Kills the entire process tree and synchronously reaps the child before releasing cache leases.
@@ -1228,23 +1236,24 @@ async fn execute_process_without_queue(
     let (stdout_pipe, stderr_pipe) = (child.stdout.take().expect("piped stdout"), child.stderr.take().expect("piped stderr"));
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let result = tokio::time::timeout_at(deadline, async {
-        let (status, (), ()) = tokio::join!(
+        tokio::join!(
             child.wait(),
             read_stream_bounded(stdout_pipe, MAX_STREAM_CAPTURE_BYTES, &mut stdout),
             read_stream_bounded(stderr_pipe, MAX_STREAM_CAPTURE_BYTES, &mut stderr),
-        );
-        status
+        )
     }).await;
     match result {
-        Ok(wait_res) => {
-            tree_guard.disarm();
+        Ok((wait_res, stdout_res, stderr_res)) => {
             let status = wait_res.with_context(|| format!("failed waiting on verification command: {label}"))?;
+            tree_guard.disarm();
+            stdout_res.with_context(|| format!("reading verification stdout failed: {label}"))?;
+            stderr_res.with_context(|| format!("reading verification stderr failed: {label}"))?;
             Ok(CommandRunResult { passed: status.success(), exit_code: status.code().unwrap_or(-1), stdout, stderr, timed_out: false })
         }
         Err(_) => {
             tree_guard.inner.kill_tree();
             let _ = child.start_kill();
-            if tokio::time::timeout(Duration::from_millis(250), child.wait()).await.is_ok() { tree_guard.disarm(); }
+            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(250), child.wait()).await { tree_guard.disarm(); }
             Ok(timeout_result(stdout, stderr))
         }
     }
@@ -1344,6 +1353,42 @@ fn parse_pytest_test_count(raw_output: &str) -> Option<usize> {
             }
         }
         if saw { return Some(total); }
+    }
+    None
+}
+
+fn infer_toolchain_from_commands(commands: &[String]) -> Option<&'static str> {
+    for cmd in commands {
+        let lower = cmd.to_ascii_lowercase();
+        if lower.contains("cargo") {
+            return Some("cargo");
+        }
+        if lower.contains("pytest") {
+            return Some("pytest");
+        }
+        if lower.contains("go test") {
+            return Some("go");
+        }
+        if lower.contains("mvn") || lower.contains("mvnw") {
+            return Some("maven");
+        }
+        if lower.contains("gradle") {
+            return Some("gradle");
+        }
+        if lower.contains("ctest") {
+            return Some("ctest");
+        }
+        if lower.contains("vitest")
+            || lower.contains("jest")
+            || lower.contains("npm test")
+            || lower.contains("npm run test")
+            || lower.contains("pnpm test")
+            || lower.contains("yarn test")
+            || lower.contains("bun test")
+            || lower.contains("node --test")
+        {
+            return Some("node");
+        }
     }
     None
 }
@@ -1970,7 +2015,7 @@ fn hash_file_streaming(path: &Path) -> Result<String> {
 }
 
 fn is_critical_verify_path(rel_norm: &str, explicit_expected_paths: &[String]) -> bool {
-    explicit_expected_paths.iter().any(|p| p.replace('\\', "/") == rel_norm)
+    explicit_expected_paths.iter().any(|p| p == rel_norm)
         || matches!(rel_norm, "Cargo.toml" | "Cargo.lock" | "package.json" | "pyproject.toml" | "go.mod" | "Makefile")
         || ["src/", "crates/", "tests/", "benches/", "examples/", "lib/", "pkg/", "cmd/", "app/"].iter().any(|p| rel_norm.starts_with(p))
 }
@@ -2005,8 +2050,17 @@ fn record_ancestor_dir_modes(canon_root: &Path, rel_norm: &str, dir_modes: &mut 
 fn compute_manifest_snapshot_id(
     file_hashes: &BTreeMap<String, String>, file_modes: &BTreeMap<String, u32>,
     dir_modes: &BTreeMap<String, u32>, symlink_targets: &BTreeMap<String, String>,
+    dependencies: &NodeDependencies,
 ) -> String {
     let mut h = blake3::Hasher::new();
+    match dependencies {
+        NodeDependencies::Absent => {}
+        NodeDependencies::Local(stamp) => {
+            h.update(b"node_modules\0");
+            h.update(stamp.as_bytes());
+        }
+        NodeDependencies::Shared(_) => { h.update(b"shared-node_modules\0"); }
+    }
     for (rel, hash) in file_hashes {
         h.update(rel.as_bytes()); h.update(&[0]); h.update(hash.as_bytes()); h.update(&[0]);
         h.update(b"mode:"); h.update(&file_modes.get(rel).copied().unwrap_or(0).to_le_bytes()); h.update(&[0]);
@@ -2095,13 +2149,12 @@ fn collect_worktree_stamps(canon_root: &Path, explicit_expected_paths: &[String]
             stamps.insert(rel.to_string_lossy().replace('\\', "/"), file_stamp_from_meta(&meta));
         }
     }
-    for rel_str in explicit_expected_paths {
-        let norm = rel_str.replace('\\', "/");
-        if !stamps.contains_key(&norm)
-            && let Ok(meta) = fs::symlink_metadata(canon_root.join(&norm))
+    for norm in explicit_expected_paths {
+        if !stamps.contains_key(norm)
+            && let Ok(meta) = fs::symlink_metadata(canon_root.join(norm))
             && meta.file_type().is_file()
         {
-            stamps.insert(norm, file_stamp_from_meta(&meta));
+            stamps.insert(norm.clone(), file_stamp_from_meta(&meta));
         }
     }
     stamps
@@ -2112,8 +2165,29 @@ fn first_worktree_stamp_drift(pre: &HashMap<String, FileStamp>, post: &HashMap<S
         .or_else(|| pre.keys().find(|k| !post.contains_key(*k)).cloned())
 }
 
+// Apply accepts absolute paths and symlink aliases. Resolve them on the source
+// side only, so joining a snapshot destination can never select the host file.
+fn snapshot_paths<'a>(root: &Path, paths: impl Iterator<Item = &'a String>) -> Result<Vec<String>> {
+    paths.map(|path| {
+        let source = root.join(path.replace('\\', "/"));
+        let resolved = match olem_proto::try_normalize_canon_path(&source) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => source,
+            Err(e) => return Err(e).with_context(|| format!("cannot resolve expected file {path:?}")),
+        };
+        let rel = resolved.strip_prefix(root)
+            .with_context(|| format!("expected_post_apply_hashes[{path:?}] is outside the workspace"))?;
+        let norm = rel.to_str().context("expected file path is not UTF-8")?.replace('\\', "/");
+        anyhow::ensure!(!norm.is_empty() && Path::new(&norm).components().all(|c| matches!(c, std::path::Component::Normal(_))),
+            "expected_post_apply_hashes[{path:?}] must identify a file inside the workspace");
+        Ok(norm)
+    }).collect()
+}
+
 pub fn compute_input_snapshot_id(source_root: &Path, explicit_expected_paths: &[String]) -> Result<String> {
-    let canon_root = fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
+    let canon_root = olem_proto::normalize_canon_path(source_root);
+    let normalized = snapshot_paths(&canon_root, explicit_expected_paths.iter())?;
+    let explicit_expected_paths = normalized.as_slice();
     let (mut file_hashes, mut file_modes, mut dir_modes, mut symlink_targets) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     for entry in build_verify_snapshot_walker(&canon_root).build().flatten() {
         let src = entry.path();
@@ -2136,17 +2210,17 @@ pub fn compute_input_snapshot_id(source_root: &Path, explicit_expected_paths: &[
             }
         }
     }
-    for rel_str in explicit_expected_paths {
-        let norm = rel_str.replace('\\', "/");
+    for norm in normalized {
         if file_hashes.contains_key(&norm) { continue; }
-        if let Ok(c) = fs::canonicalize(canon_root.join(&norm)) && c.starts_with(&canon_root) && c.is_file() && !is_sensitive_path(&c) {
+        if let Ok(c) = olem_proto::try_normalize_canon_path(&canon_root.join(&norm)) && c.starts_with(&canon_root) && c.is_file() && !is_sensitive_path(&c) {
             let (h, m) = (hash_file_streaming(&c)?, file_mode_fingerprint(&c)?);
             record_ancestor_dir_modes(&canon_root, &norm, &mut dir_modes);
             file_modes.insert(norm.clone(), m);
             file_hashes.insert(norm, h);
         }
     }
-    Ok(compute_manifest_snapshot_id(&file_hashes, &file_modes, &dir_modes, &symlink_targets))
+    let dependencies = inspect_node_dependencies(&canon_root, None)?;
+    Ok(compute_manifest_snapshot_id(&file_hashes, &file_modes, &dir_modes, &symlink_targets, &dependencies))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2206,174 +2280,67 @@ fn make_tree_writable_for_remove(dir: &Path) {
 const NODE_DEPS_MAX_ENTRIES: usize = 200_000;
 const NODE_DEPS_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const NODE_DEPS_SEED_TIMEOUT: Duration = Duration::from_secs(30);
-const NODE_DEP_KEY_FILE: &str = ".olem-dep-key";
-const NODE_DEP_READY_FILE: &str = ".olem-dep-ready";
-const NODE_DEP_MANIFEST_FILES: &[&str] = &[
-    "package.json",
-    "package-lock.json",
-    "npm-shrinkwrap.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "bun.lockb",
-    "bun.lock",
-    ".npmrc",
-    ".yarnrc.yml",
-];
 
-#[derive(Debug, Clone)]
-struct NodeDepsBudget {
-    max_entries: usize,
-    max_bytes: u64,
-    entries_seen: usize,
-    bytes_seen: u64,
-    deadline: Instant,
+#[derive(Debug, PartialEq, Eq)]
+enum NodeDependencies {
+    Absent,
+    Local(blake3::Hash),
+    Shared(&'static str),
 }
 
-impl NodeDepsBudget {
-    fn default_cap() -> Self {
-        Self {
-            max_entries: NODE_DEPS_MAX_ENTRIES,
-            max_bytes: NODE_DEPS_MAX_BYTES,
-            entries_seen: 0,
-            bytes_seen: 0,
-            deadline: Instant::now() + NODE_DEPS_SEED_TIMEOUT,
+// Keep the copy list only on the pre-freeze pass. A lockfile describes the
+// install request, not the files that node will actually load.
+fn inspect_node_dependencies(
+    root: &Path, mut files: Option<&mut Vec<(PathBuf, fs::FileType)>>,
+) -> Result<NodeDependencies> {
+    let source = root.join("node_modules");
+    if !source.try_exists()? { return Ok(NodeDependencies::Absent); }
+    let deadline = Instant::now() + NODE_DEPS_SEED_TIMEOUT;
+    let mut stamp = blake3::Hasher::new();
+    let mut count = 0;
+    let mut bytes = 0u64;
+    let mut dirs = vec![source.clone()];
+    while let Some(dir) = dirs.pop() {
+        let mut children = Vec::new();
+        for entry in fs::read_dir(&dir).with_context(|| format!("reading dependencies in {}", dir.display()))? {
+            count += 1;
+            if count > NODE_DEPS_MAX_ENTRIES { return Ok(NodeDependencies::Shared("entry limit")); }
+            children.push(entry?.path());
         }
-    }
-
-    fn record_entry(&mut self, bytes: u64) -> Result<()> {
-        anyhow::ensure!(Instant::now() < self.deadline, "node_modules seeding deadline exceeded");
-        self.entries_seen = self.entries_seen.saturating_add(1);
-        anyhow::ensure!(self.entries_seen <= self.max_entries, "node_modules exceeds max entry cap ({})", self.max_entries);
-        self.bytes_seen = self.bytes_seen.saturating_add(bytes);
-        anyhow::ensure!(self.bytes_seen <= self.max_bytes, "node_modules exceeds max byte cap ({})", self.max_bytes);
-        Ok(())
-    }
-}
-
-fn stamp_node_modules_entry(hasher: &mut blake3::Hasher, label: &str, path: &Path) {
-    let Ok(meta) = fs::symlink_metadata(path) else { return };
-    hasher.update(b"nm-entry:");
-    hasher.update(label.as_bytes());
-    hasher.update(&[0]);
-    let ft = meta.file_type();
-    if ft.is_symlink() {
-        hasher.update(b"l:");
-        if let Ok(target) = fs::read_link(path) {
-            hasher.update(target.to_string_lossy().as_bytes());
-        }
-    } else if ft.is_file() {
-        hasher.update(b"f:");
-        if let Some((secs, nanos, len)) = metadata_mtime_tuple(&meta) {
-            hasher.update(&secs.to_le_bytes());
-            hasher.update(&nanos.to_le_bytes());
-            hasher.update(&len.to_le_bytes());
-        }
-    } else if ft.is_dir() {
-        hasher.update(b"d:");
-        let pkg_json = path.join("package.json");
-        if pkg_json.is_file() && let Ok(h) = hash_file_streaming(&pkg_json) {
-            hasher.update(b"pkg:");
-            hasher.update(h.as_bytes());
-        }
-        if let Some((secs, nanos, _)) = metadata_mtime_tuple(&meta) {
-            hasher.update(&secs.to_le_bytes());
-            hasher.update(&nanos.to_le_bytes());
-        }
-        if let Ok(rd) = fs::read_dir(path) {
-            let mut children: Vec<(String, PathBuf)> = rd
-                .flatten()
-                .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
-                .collect();
-            children.sort_by(|a, b| a.0.cmp(&b.0));
-            for (child_name, child_path) in children.into_iter().take(16) {
-                if let Ok(cm) = fs::symlink_metadata(&child_path)
-                    && cm.file_type().is_file()
-                    && let Some((secs, nanos, len)) = metadata_mtime_tuple(&cm)
-                {
-                    hasher.update(b"c:");
-                    hasher.update(child_name.as_bytes());
-                    hasher.update(&secs.to_le_bytes());
-                    hasher.update(&nanos.to_le_bytes());
-                    hasher.update(&len.to_le_bytes());
-                }
+        children.sort_unstable();
+        for path in children {
+            if Instant::now() >= deadline { return Ok(NodeDependencies::Shared("scan timeout")); }
+            let meta = fs::symlink_metadata(&path).with_context(|| format!("reading dependency {}", path.display()))?;
+            let kind = meta.file_type();
+            if kind.is_dir() {
+                dirs.push(path.clone());
+            } else if kind.is_file() {
+                bytes = bytes.saturating_add(meta.len());
+                if bytes > NODE_DEPS_MAX_BYTES { return Ok(NodeDependencies::Shared("byte limit")); }
             }
-        }
-    }
-    hasher.update(&[0]);
-}
-
-fn compute_node_dep_key(canon_root: &Path) -> Option<String> {
-    let pkg_json = canon_root.join("package.json");
-    let nm_dir = canon_root.join("node_modules");
-    if !pkg_json.is_file() || !nm_dir.is_dir() {
-        return None;
-    }
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"olem-node-deps-v2\0");
-    hasher.update(std::env::consts::OS.as_bytes());
-    hasher.update(&[0]);
-    hasher.update(std::env::consts::ARCH.as_bytes());
-    hasher.update(&[0]);
-
-    for name in NODE_DEP_MANIFEST_FILES {
-        hasher.update(b"manifest:");
-        hasher.update(name.as_bytes());
-        hasher.update(&[0]);
-        let p = canon_root.join(name);
-        if p.is_file() && let Ok(h) = hash_file_streaming(&p) {
-            hasher.update(b"present:");
-            hasher.update(h.as_bytes());
-        } else {
-            hasher.update(b"absent");
-        }
-        hasher.update(&[0]);
-    }
-
-    let nm_pkg_lock = nm_dir.join(".package-lock.json");
-    if nm_pkg_lock.is_file() && let Ok(h) = hash_file_streaming(&nm_pkg_lock) {
-        hasher.update(b"nm-lock:");
-        hasher.update(h.as_bytes());
-        hasher.update(&[0]);
-    } else if let Ok(rd) = fs::read_dir(&nm_dir) {
-        let mut top_entries: Vec<(String, PathBuf)> = rd
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                (name != NODE_DEP_KEY_FILE).then(|| (name, e.path()))
-            })
-            .collect();
-        top_entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, path) in top_entries {
-            if name.starts_with('@') && path.is_dir() {
-                if let Ok(scope_rd) = fs::read_dir(&path) {
-                    let mut scoped: Vec<(String, PathBuf)> = scope_rd
-                        .flatten()
-                        .map(|e| (format!("{}/{}", name, e.file_name().to_string_lossy()), e.path()))
-                        .collect();
-                    scoped.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (scoped_label, scoped_path) in scoped {
-                        stamp_node_modules_entry(&mut hasher, &scoped_label, &scoped_path);
-                    }
-                }
-            } else {
-                stamp_node_modules_entry(&mut hasher, &name, &path);
+            let rel = path.strip_prefix(&source)?;
+            let (secs, nanos, len, ino) = file_stamp_from_meta(&meta);
+            stamp.update(rel.as_os_str().as_encoded_bytes());
+            stamp.update(&[0]);
+            stamp.update(&secs.to_le_bytes());
+            stamp.update(&nanos.to_le_bytes());
+            stamp.update(&len.to_le_bytes());
+            stamp.update(&ino.to_le_bytes());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                stamp.update(&meta.ctime().to_le_bytes());
+                stamp.update(&meta.ctime_nsec().to_le_bytes());
             }
+            stamp.update(&file_mode_from_meta(&meta).to_le_bytes());
+            if kind.is_symlink() {
+                stamp.update(fs::read_link(&path)?.as_os_str().as_encoded_bytes());
+                stamp.update(&[0]);
+            }
+            if let Some(list) = &mut files { list.push((rel.to_owned(), kind)); }
         }
     }
-
-    let hex = hasher.finalize().to_hex().to_string();
-    Some(format!("node-{}", &hex[..24]))
-}
-
-fn snapshot_node_modules_matches_key(work_dir: &Path, expected_key: &str) -> bool {
-    let nm_dir = work_dir.join("node_modules");
-    let Ok(meta) = fs::symlink_metadata(&nm_dir) else { return false };
-    if !meta.file_type().is_dir() {
-        return false;
-    }
-    fs::read_to_string(nm_dir.join(NODE_DEP_KEY_FILE))
-        .ok()
-        .is_some_and(|s| s.trim() == expected_key)
+    Ok(NodeDependencies::Local(stamp.finalize()))
 }
 
 fn lexical_normalize_path(path: &Path) -> PathBuf {
@@ -2389,244 +2356,68 @@ fn lexical_normalize_path(path: &Path) -> PathBuf {
     out
 }
 
-fn is_safe_node_modules_symlink(
-    src_link: &Path,
-    link_target: &Path,
-    src_nm_root: &Path,
-    canon_workspace: &Path,
-) -> bool {
-    if link_target.is_absolute() {
-        return false;
-    }
-    let Some(parent) = src_link.parent() else { return false };
-    let lexical = lexical_normalize_path(&parent.join(link_target));
-    let within_src_nm = lexical.starts_with(src_nm_root) && !is_sensitive_path(&lexical);
-    let virtual_within_ws = src_link.strip_prefix(src_nm_root).ok().is_some_and(|rel| {
-        let virtual_link = canon_workspace.join("node_modules").join(rel);
-        virtual_link.parent().is_some_and(|vp| {
-            let vlex = lexical_normalize_path(&vp.join(link_target));
-            vlex.starts_with(canon_workspace) && !is_sensitive_path(&vlex)
-        })
-    });
-    if !within_src_nm && !virtual_within_ws {
-        return false;
-    }
-    if let Ok(canon_target) = fs::canonicalize(src_link) {
-        let canon_nm = fs::canonicalize(src_nm_root).unwrap_or_else(|_| src_nm_root.to_path_buf());
-        if !(canon_target.starts_with(&canon_nm) || canon_target.starts_with(canon_workspace))
-            || is_sensitive_path(&canon_target)
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn copy_node_modules_tree(
-    src_root: &Path,
-    dst_root: &Path,
-    canon_workspace: &Path,
-    budget: &mut NodeDepsBudget,
-) -> Result<()> {
-    budget.record_entry(0)?;
-    fs::create_dir_all(dst_root)?;
-    let mut stack = vec![(src_root.to_path_buf(), dst_root.to_path_buf())];
-    while let Some((cur_src, cur_dst)) = stack.pop() {
-        let rd = fs::read_dir(&cur_src)
-            .with_context(|| format!("failed to read node_modules dir {}", cur_src.display()))?;
-        for entry in rd {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name == NODE_DEP_KEY_FILE { continue; }
-            let (src_p, dst_p) = (entry.path(), cur_dst.join(&name));
-            let ft = entry.file_type()?;
-            if ft.is_dir() {
-                budget.record_entry(0)?;
-                fs::create_dir_all(&dst_p)?;
-                stack.push((src_p, dst_p));
-            } else if ft.is_symlink() {
-                budget.record_entry(0)?;
-                if let Ok(link_target) = fs::read_link(&src_p)
-                    && is_safe_node_modules_symlink(&src_p, &link_target, src_root, canon_workspace)
-                {
-                    remove_path_any(&dst_p);
-                    #[cfg(unix)]
-                    { let _ = std::os::unix::fs::symlink(&link_target, &dst_p); }
-                    #[cfg(windows)]
-                    {
-                        let sym_res = if src_p.is_dir() { std::os::windows::fs::symlink_dir(&link_target, &dst_p) }
-                        else { std::os::windows::fs::symlink_file(&link_target, &dst_p) };
-                        if sym_res.is_err()
-                            && let Ok(ct) = fs::canonicalize(&src_p)
-                            && ct.is_file() && !is_sensitive_path(&ct)
-                        {
-                            let len = fs::metadata(&ct).map(|m| m.len()).unwrap_or(0);
-                            budget.record_entry(len)?;
-                            let _ = clone_or_copy_file(&ct, &dst_p);
-                        }
-                    }
-                }
-            } else if ft.is_file() {
-                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                budget.record_entry(len)?;
-                clone_or_copy_file(&src_p, &dst_p)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn clone_or_copy_node_modules_from_cache(
-    cached_nm: &Path,
-    snap_nm: &Path,
-    canon_workspace: &Path,
-    budget: &mut NodeDepsBudget,
-) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(snap_nm) {
-        if meta.file_type().is_dir() {
-            make_tree_writable_for_remove(snap_nm);
-            let _ = fs::remove_dir_all(snap_nm);
+fn copy_node_dependencies(
+    root: &Path, snapshot: &Path, dependencies: &NodeDependencies, files: &[(PathBuf, fs::FileType)],
+) -> Result<Option<&'static str>> {
+    let src = root.join("node_modules");
+    let dst = snapshot.join("node_modules");
+    // The previous command may have written into its own dependency tree.
+    if let Ok(meta) = fs::symlink_metadata(&dst) {
+        if meta.is_dir() {
+            make_tree_writable_for_remove(&dst);
+            fs::remove_dir_all(&dst)?;
         } else {
-            remove_path_any(snap_nm);
+            fs::remove_file(&dst)?;
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        if let (Ok(c_src), Ok(c_dst)) = (
-            CString::new(cached_nm.as_os_str().as_bytes()),
-            CString::new(snap_nm.as_os_str().as_bytes()),
-        ) {
-            // SAFETY: Valid NUL-terminated paths; APFS directory clonefile creates an O(1) isolated CoW copy.
-            if unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) } == 0 {
-                return Ok(());
+    match dependencies {
+        NodeDependencies::Absent => return Ok(None),
+        NodeDependencies::Shared(reason) => return link_shared_dependencies(&src, &dst, reason),
+        NodeDependencies::Local(_) => {}
+    }
+    let deadline = Instant::now() + NODE_DEPS_SEED_TIMEOUT;
+    fs::create_dir(&dst)?;
+    for (rel, kind) in files {
+        if Instant::now() >= deadline {
+            fs::remove_dir_all(&dst)?;
+            return link_shared_dependencies(&src, &dst, "copy timeout");
+        }
+        let from = src.join(rel);
+        let to = dst.join(rel);
+        if kind.is_dir() {
+            fs::create_dir(&to)?;
+        } else if kind.is_file() {
+            clone_or_copy_file(&from, &to).with_context(|| format!("copying {}", from.display()))?;
+        } else if kind.is_symlink() {
+            let target = fs::read_link(&from)?;
+            let resolved = lexical_normalize_path(&from.parent().context("missing dependency parent")?.join(&target));
+            if target.is_absolute() || !resolved.starts_with(root) || is_sensitive_path(&resolved) { continue; }
+            if let Ok(actual) = olem_proto::try_normalize_canon_path(&from)
+                && (!actual.starts_with(root) || is_sensitive_path(&actual)) { continue; }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, &to)?;
+            #[cfg(windows)]
+            if from.is_dir() {
+                std::os::windows::fs::symlink_dir(target, &to)?;
+            } else if std::os::windows::fs::symlink_file(target, &to).is_err() {
+                clone_or_copy_file(&fs::canonicalize(&from)?, &to)?;
             }
         }
     }
-    copy_node_modules_tree(cached_nm, snap_nm, canon_workspace, budget)
+    Ok(None)
 }
 
-fn touch_node_deps_cache_meta(entry_dir: &Path, repo: &olem_proto::RepoIdentity) {
-    write_cache_entry_meta(entry_dir, &VerifyCacheEntryMeta {
-        worktree_root: repo.worktree_root.clone(),
-        repo_id: repo.repo_id.clone(),
-        worktree_id: repo.worktree_id.clone(),
-        last_used_epoch_secs: current_epoch_secs(),
-    });
-}
-
-fn seed_snapshot_node_modules(
-    canon_root: &Path,
-    snap_root: &Path,
-    repo: &olem_proto::RepoIdentity,
-    cache_base: &Path,
-    dep_key: &str,
-    budget: NodeDepsBudget,
-) -> Result<()> {
-    let node_deps_root = cache_base.join("node_deps");
-    let entry_dir = node_deps_root.join(dep_key);
-    let cached_nm = entry_dir.join("node_modules");
-    let ready_file = entry_dir.join(NODE_DEP_READY_FILE);
-    let snap_nm = snap_root.join("node_modules");
-
-    if snapshot_node_modules_matches_key(snap_root, dep_key) {
-        if entry_dir.is_dir() {
-            touch_node_deps_cache_meta(&entry_dir, repo);
-        }
-        return Ok(());
-    }
-
-    fs::create_dir_all(&node_deps_root)?;
-
-    let cache_is_ready = || {
-        cached_nm.is_dir()
-            && fs::read_to_string(&ready_file)
-                .ok()
-                .as_deref()
-                .map(str::trim)
-                == Some(dep_key)
-    };
-
-    // Fast path: shared lease on an already-ready cached dependency layer.
-    if let Ok(Some(_shared_lease)) = try_cache_lease_inner(&entry_dir, false, true, false)
-        && cache_is_ready()
-    {
-        touch_node_deps_cache_meta(&entry_dir, repo);
-        let mut seed_budget = budget;
-        clone_or_copy_node_modules_from_cache(&cached_nm, &snap_nm, canon_root, &mut seed_budget)?;
-        fs::write(snap_nm.join(NODE_DEP_KEY_FILE), dep_key.as_bytes())?;
-        return Ok(());
-    }
-
-    // Cache miss: populate `<cache_base>/node_deps/<dep_key>/node_modules` under exclusive lease.
-    if let Ok(Some(_excl_lease)) = try_cache_lease_inner(&entry_dir, false, false, true) {
-        fs::create_dir_all(&entry_dir)?;
-        if !cache_is_ready() {
-            static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let staging_nm = entry_dir.join(format!(".staging-{}-{seq}", std::process::id()));
-            if staging_nm.exists() {
-                make_tree_writable_for_remove(&staging_nm);
-                let _ = fs::remove_dir_all(&staging_nm);
-            }
-            if cached_nm.exists() {
-                make_tree_writable_for_remove(&cached_nm);
-                let _ = fs::remove_dir_all(&cached_nm);
-            }
-            let _ = fs::remove_file(&ready_file);
-
-            let mut pop_budget = budget.clone();
-            if let Err(err) = copy_node_modules_tree(
-                &canon_root.join("node_modules"),
-                &staging_nm,
-                canon_root,
-                &mut pop_budget,
-            ) {
-                make_tree_writable_for_remove(&staging_nm);
-                let _ = fs::remove_dir_all(&staging_nm);
-                return Err(err);
-            }
-            fs::rename(&staging_nm, &cached_nm)?;
-            fs::write(&ready_file, dep_key.as_bytes())?;
-        }
-        touch_node_deps_cache_meta(&entry_dir, repo);
-        let mut seed_budget = budget;
-        clone_or_copy_node_modules_from_cache(&cached_nm, &snap_nm, canon_root, &mut seed_budget)?;
-        fs::write(snap_nm.join(NODE_DEP_KEY_FILE), dep_key.as_bytes())?;
-        return Ok(());
-    }
-
-    // Contended cache fallback: seed isolated `snap_root/node_modules` directly with the same safety cap.
-    if let Ok(meta) = fs::symlink_metadata(&snap_nm) {
-        if meta.file_type().is_dir() {
-            make_tree_writable_for_remove(&snap_nm);
-            let _ = fs::remove_dir_all(&snap_nm);
-        } else {
-            remove_path_any(&snap_nm);
-        }
-    }
-    let mut direct_budget = budget;
-    copy_node_modules_tree(&canon_root.join("node_modules"), &snap_nm, canon_root, &mut direct_budget)?;
-    fs::write(snap_nm.join(NODE_DEP_KEY_FILE), dep_key.as_bytes())?;
-    Ok(())
-}
-
-/// Fallback when `node_modules` exceeds isolation budget/timeout: symlinks host `node_modules` read-only.
-fn link_snapshot_node_modules(canon_root: &Path, snap_root: &Path) {
-    let (host_nm, snap_nm) = (canon_root.join("node_modules"), snap_root.join("node_modules"));
-    if !host_nm.exists() { remove_path_any(&snap_nm); return; }
-    if fs::read_link(&snap_nm).ok().as_deref() == Some(host_nm.as_path()) { return; }
-    remove_path_any(&snap_nm);
+fn link_shared_dependencies(src: &Path, dst: &Path, reason: &'static str) -> Result<Option<&'static str>> {
     #[cfg(unix)]
-    { let _ = std::os::unix::fs::symlink(&host_nm, &snap_nm); }
+    std::os::unix::fs::symlink(src, dst)?;
     #[cfg(windows)]
-    { let _ = std::os::windows::fs::symlink_dir(&host_nm, &snap_nm); }
+    std::os::windows::fs::symlink_dir(src, dst)?;
+    Ok(Some(reason))
 }
 
 fn prune_stale_snapshot_entries(
     work_dir: &Path, live_files: &BTreeMap<String, String>, live_dirs: &BTreeMap<String, u32>,
-    live_symlinks: &BTreeMap<String, String>, preserve_node_dep_key: Option<&str>,
+    live_symlinks: &BTreeMap<String, String>,
 ) {
     let mut stack = vec![work_dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
@@ -2634,12 +2425,8 @@ fn prune_stale_snapshot_entries(
             let p = entry.path();
             let (Ok(rel), Ok(ft)) = (p.strip_prefix(work_dir), entry.file_type()) else { continue };
             let rel_norm = rel.to_string_lossy().replace('\\', "/");
+            if rel_norm == "node_modules" { continue; }
             if ft.is_dir() {
-                if rel_norm == "node_modules"
-                    && preserve_node_dep_key.is_some_and(|key| snapshot_node_modules_matches_key(work_dir, key))
-                {
-                    continue;
-                }
                 let prefix = format!("{rel_norm}/");
                 let needed = live_dirs.contains_key(&rel_norm)
                     || live_files.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
@@ -2656,8 +2443,8 @@ fn prune_stale_snapshot_entries(
     }
 }
 
-fn try_acquire_persistent_snapshot_slot(repo: &olem_proto::RepoIdentity, cache_root_override: Option<&Path>) -> Option<(PathBuf, PathBuf, CacheLease)> {
-    let snapshots_root = cache_root_override.map(Path::to_path_buf).unwrap_or_else(olem_cache_root).join("snapshots");
+fn try_acquire_persistent_snapshot_slot(repo: &olem_proto::RepoIdentity) -> Option<(PathBuf, PathBuf, CacheLease)> {
+    let snapshots_root = olem_cache_root().join("snapshots");
     fs::create_dir_all(&snapshots_root).ok()?;
     let slot_root = snapshots_root.join(format!("{}-{}", &repo.repo_id[..12], &repo.worktree_id[..8]));
     prune_dead_worktree_entries(&snapshots_root, &slot_root, true);
@@ -2716,26 +2503,14 @@ fn sync_one_snapshot_file(src: &Path, dst: &Path, now_secs: i64, prev_entry: Opt
     }, src_stamp))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn create_frozen_snapshot(source_root: &Path, explicit_expected_paths: &[String]) -> Result<FrozenSnapshot> {
-    let canon_root = fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
-    create_frozen_snapshot_for_repo(&canon_root, &discover_repo(&canon_root), explicit_expected_paths, false)
-}
-
 fn create_frozen_snapshot_for_repo(
     source_root: &Path, repo: &olem_proto::RepoIdentity, explicit_expected_paths: &[String], use_persistent_slot: bool,
+    dependencies: &NodeDependencies, dependency_files: &[(PathBuf, fs::FileType)],
 ) -> Result<FrozenSnapshot> {
-    create_frozen_snapshot_for_repo_in_cache(source_root, repo, explicit_expected_paths, use_persistent_slot, None)
-}
-
-fn create_frozen_snapshot_for_repo_in_cache(
-    source_root: &Path, repo: &olem_proto::RepoIdentity, explicit_expected_paths: &[String],
-    use_persistent_slot: bool, cache_root_override: Option<&Path>,
-) -> Result<FrozenSnapshot> {
-    let canon_root = fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
+    let canon_root = olem_proto::normalize_canon_path(source_root);
     let (mut manifest_save_path, mut prev_manifest) = (None, PersistentSnapshotManifest::default());
     let backing = if use_persistent_slot
-        && let Some((slot_root, work_dir, lock)) = try_acquire_persistent_snapshot_slot(repo, cache_root_override)
+        && let Some((slot_root, work_dir, lock)) = try_acquire_persistent_snapshot_slot(repo)
     {
         let mpath = slot_root.join(".snap-manifest.json");
         if let Ok(parsed) = fs::read_to_string(&mpath).ok().and_then(|r| serde_json::from_str::<PersistentSnapshotManifest>(&r).ok()).ok_or(()) {
@@ -2828,44 +2603,40 @@ fn create_frozen_snapshot_for_repo_in_cache(
             (SnapItem::File { .. }, None) => {}
         }
     }
-    for rel_str in explicit_expected_paths {
-        let norm = rel_str.replace('\\', "/");
-        if file_hashes.contains_key(&norm) { continue; }
-        if let Ok(c) = fs::canonicalize(canon_root.join(&norm)) && c.starts_with(&canon_root) && c.is_file() && !is_sensitive_path(&c) {
-            let (is_cow, _, em, stamp) = sync_one_snapshot_file(&c, &snap_root.join(&norm), now_secs, prev_manifest.files.get(&norm))?;
+    let shared_dependencies = copy_node_dependencies(&canon_root, &snap_root, dependencies, dependency_files)
+        .context("preparing verification snapshot node_modules")?;
+    for norm in explicit_expected_paths {
+        if file_hashes.contains_key(norm) { continue; }
+        if norm.starts_with("node_modules/") {
+            let target = snap_root.join(norm);
+            if target.is_file() && !is_sensitive_path(&target) {
+                record_ancestor_dir_modes(&canon_root, norm, &mut dir_modes);
+                file_modes.insert(norm.clone(), file_mode_fingerprint(&target)?);
+                file_hashes.insert(norm.clone(), hash_file_streaming(&target)?);
+            }
+            continue;
+        }
+        if let Ok(c) = olem_proto::try_normalize_canon_path(&canon_root.join(norm)) && c.starts_with(&canon_root) && c.is_file() && !is_sensitive_path(&c) {
+            let (is_cow, _, em, stamp) = sync_one_snapshot_file(&c, &snap_root.join(norm), now_secs, prev_manifest.files.get(norm))?;
             if is_cow { cow_count += 1; } else { regular_count += 1; }
-            record_ancestor_dir_modes(&canon_root, &norm, &mut dir_modes);
+            record_ancestor_dir_modes(&canon_root, norm, &mut dir_modes);
             file_modes.insert(norm.clone(), em.mode);
             file_hashes.insert(norm.clone(), em.blake3_hash.clone());
             file_stamps.insert(norm.clone(), stamp);
-            next_manifest_files.insert(norm, em);
+            next_manifest_files.insert(norm.clone(), em);
         }
     }
 
-    let desired_node_dep_key = compute_node_dep_key(&canon_root);
     if matches!(backing, SnapshotBacking::Persistent { .. }) {
-        prune_stale_snapshot_entries(&snap_root, &file_hashes, &dir_modes, &symlink_targets, desired_node_dep_key.as_deref());
+        prune_stale_snapshot_entries(&snap_root, &file_hashes, &dir_modes, &symlink_targets);
     }
-    if let Some(ref dep_key) = desired_node_dep_key {
-        let cache_base = cache_root_override.map(Path::to_path_buf).unwrap_or_else(olem_cache_root);
-        if seed_snapshot_node_modules(&canon_root, &snap_root, repo, &cache_base, dep_key, NodeDepsBudget::default_cap()).is_err() {
-            // Budget/timeout fallback: degrade to read-only symlink instead of leaving tests without node_modules.
-            let snap_nm = snap_root.join("node_modules");
-            if snap_nm.is_dir() {
-                make_tree_writable_for_remove(&snap_nm);
-                let _ = fs::remove_dir_all(&snap_nm);
-            }
-            link_snapshot_node_modules(&canon_root, &snap_root);
-        }
-    } else if canon_root.join("node_modules").exists() {
-        link_snapshot_node_modules(&canon_root, &snap_root);
-    }
-
     let (mut restricted_dirs, mut restricted_rel_dirs) = (Vec::new(), Vec::new());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut sorted: Vec<(&str, u32)> = dir_modes.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+        let mut sorted: Vec<(&str, u32)> = dir_modes.iter()
+            .filter(|(path, _)| !Path::new(path).starts_with("node_modules"))
+            .map(|(k, &v)| (k.as_str(), v)).collect();
         sorted.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
         for &(rel, mode) in &sorted {
             if (mode & 0o700) != 0o700 { restricted_dirs.push(snap_root.join(rel)); restricted_rel_dirs.push(rel.into()); }
@@ -2891,7 +2662,8 @@ fn create_frozen_snapshot_for_repo_in_cache(
     } else if cow_count > 0 { "hybrid-clonefile-copy" } else { "copy-fallback" }.into();
     Ok(FrozenSnapshot {
         temp_dir: SnapshotTempDir { backing, restricted_dirs },
-        input_snapshot_id: compute_manifest_snapshot_id(&file_hashes, &file_modes, &dir_modes, &symlink_targets),
+        input_snapshot_id: compute_manifest_snapshot_id(&file_hashes, &file_modes, &dir_modes, &symlink_targets, dependencies),
+        shared_dependencies,
         file_hashes, file_stamps, cow_backend,
     })
 }
@@ -3242,6 +3014,26 @@ mod tests {
         fs::write(canon_root.join("src/other.rs"), "pub fn other() -> i32 { 2 }\n").unwrap();
         let expected = BTreeMap::from([("src/lib.rs".into(), blake3::hash(orig_src.as_bytes()).to_hex().to_string())]);
 
+        let invalid = VerifyRequest {
+            expected_post_apply_hashes: BTreeMap::from([("src/lib.rs".into(), "界".repeat(21) + "a")]),
+            ..Default::default()
+        };
+        let err = run_verify_with_hook(&canon_root, &invalid, None, Some(&|_| panic!("must reject before snapshot"))).await.unwrap_err();
+        assert!(err.to_string().contains("src/lib.rs") && err.to_string().contains("BLAKE3"));
+
+        let mut absolute = VerifyRequest { commands: vec!["echo ok".into()], ..Default::default() };
+        let source = canon_root.join("src/lib.rs");
+        let hash = blake3::hash(orig_src.as_bytes()).to_hex().to_string().to_uppercase();
+        absolute.expected_post_apply_hashes.insert(source.to_string_lossy().into_owned(), hash.clone());
+        let before = file_stamp_from_meta(&fs::metadata(&source).unwrap());
+        let verified = run_verify(&canon_root, &absolute, None).await.unwrap();
+        assert!(verified.passed, "{}", verified.output);
+        assert_eq!(verified.input_snapshot_id, compute_input_snapshot_id(&canon_root, &[]).unwrap());
+        assert_eq!(before, file_stamp_from_meta(&fs::metadata(&source).unwrap()));
+        absolute.expected_post_apply_hashes.insert("../outside".into(), hash);
+        let err = run_verify_with_hook(&canon_root, &absolute, None, Some(&|_| panic!("must reject before snapshot"))).await.unwrap_err();
+        assert!(err.to_string().contains("../outside"));
+
         let taint1 = run_verify_with_hook(&canon_root, &VerifyRequest {
             scope: VerifyScope::Affected, changed_files: vec!["src/lib.rs".into()], commands: vec!["echo ok".into()],
             expected_post_apply_hashes: expected, ..Default::default()
@@ -3279,7 +3071,7 @@ mod tests {
         fs::write(root.join("src/.olem-atomic-stage-42-9.tmp"), "in-flight atomic write").unwrap();
         fs::write(root.join("src/.olem-tmp-11111111111111111111111111111111"), "untracked transient").unwrap();
         assert_eq!(compute_input_snapshot_id(root, &[]).unwrap(), base_id);
-        let snap = create_frozen_snapshot(root, &[]).unwrap();
+        let snap = create_frozen_snapshot_for_repo(root, &discover_repo(root), &[], false, &NodeDependencies::Absent, &[]).unwrap();
         assert_eq!(snap.input_snapshot_id, base_id);
         assert!(snap.temp_dir.path().join("src/.olem-tmp-00000000000000000000000000000000").exists());
         assert!(!snap.temp_dir.path().join("src/.olem-atomic-stage-42-9.tmp").exists());
@@ -3296,6 +3088,7 @@ mod tests {
         let proceed_flag = sync_dir.path().join("host-mutated.flag");
 
         fs::create_dir_all(root.join("node_modules/tiny-calc")).unwrap();
+        fs::write(root.join("node_modules/.package-lock.json"), r#"{"lockfileVersion":3}"#).unwrap();
         fs::write(root.join("package.json"), r#"{"name":"isolated-nm-e2e","version":"1.0.0","scripts":{"test":"node --test"}}"#).unwrap();
         fs::write(root.join("node_modules/tiny-calc/package.json"), r#"{"name":"tiny-calc","version":"1.0.0","main":"index.js"}"#).unwrap();
         fs::write(root.join("node_modules/tiny-calc/index.js"), "module.exports.version = 'v1'; module.exports.triple = (n) => n * 3;\n").unwrap();
@@ -3330,6 +3123,9 @@ mod tests {
 
         let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !started_flag.exists() {
+            if verify_task.is_finished() {
+                panic!("node verification exited before the startup signal: {:?}", verify_task.await);
+            }
             assert!(tokio::time::Instant::now() < wait_deadline, "node test did not signal startup");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -3345,10 +3141,13 @@ mod tests {
         // Second verification after dependency change must rebuild the dependency snapshot and observe v2.
         fs::write(
             root.join("calc.test.cjs"),
-            "const { test } = require('node:test');\nconst assert = require('node:assert/strict');\nconst calc = require('tiny-calc');\ntest('sees updated v2 dependency', () => { assert.equal(calc.version, 'v2'); assert.equal(calc.triple(2), 1998); });\n",
+            "const { test } = require('node:test');\nconst assert = require('node:assert/strict');\nconst calc = require('tiny-calc');\ntest('sees updated v2 dependency', () => { assert.equal(calc.version, 'v2'); assert.equal(calc.triple(2), 1998); assert.ok(!require('node:fs').existsSync('node_modules/.cache/probe.txt')); });\n",
         ).unwrap();
         let resp2 = run_verify(&root, &VerifyRequest { scope: VerifyScope::Full, ..Default::default() }, None).await.unwrap();
         assert!(resp2.passed && resp2.executed_test_count == Some(1), "rebuilt node dep verify failed: {}", resp2.output);
+        assert_eq!(resp2.input_snapshot_id, compute_input_snapshot_id(&root, &[]).unwrap());
+        fs::write(root.join("node_modules/tiny-calc/index.js"), "module.exports.version = 'v2'; module.exports.triple = (n) => n * 4;\n").unwrap();
+        assert_ne!(resp2.input_snapshot_id, compute_input_snapshot_id(&root, &[]).unwrap());
 
         // Concurrent node_modules edit DURING the freeze window must trigger taint detection.
         let taint = run_verify_with_hook(
@@ -3356,10 +3155,21 @@ mod tests {
             &VerifyRequest { scope: VerifyScope::Full, commands: vec!["echo ok".into()], ..Default::default() },
             None,
             Some(&|r| {
-                fs::write(r.join("node_modules/tiny-calc/package.json"), r#"{"name":"tiny-calc","version":"3.0.0","main":"index.js"}"#).unwrap();
+                fs::write(r.join("node_modules/tiny-calc/index.js"), "module.exports.triple = () => 0;\n").unwrap();
             }),
         ).await.unwrap();
         assert!(taint.tainted_by_concurrent_edit && !taint.passed, "concurrent node_modules mutation during freeze must taint verify");
+
+        let oversized = root.join("node_modules/large-fixture");
+        fs::File::create(&oversized).unwrap().set_len(NODE_DEPS_MAX_BYTES + 1).unwrap();
+        let check = VerifyRequest { commands: vec!["echo ok".into()], ..Default::default() };
+        let shared = run_verify(&root, &check, None).await.unwrap();
+        assert!(shared.passed && !shared.snapshot_isolated);
+        assert!(shared.uncovered_scope.iter().any(|note| note.contains("byte limit")));
+        fs::remove_file(oversized).unwrap();
+        let isolated = run_verify(&root, &check, None).await.unwrap();
+        assert!(isolated.passed && isolated.snapshot_isolated);
+        assert_ne!(isolated.input_snapshot_id, shared.input_snapshot_id);
     }
 
     #[test]
@@ -3381,6 +3191,33 @@ mod tests {
         assert_eq!(parse_executed_test_count("maven", "[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0\n"), Some(7));
         assert_eq!(parse_executed_test_count("gradle", "5 tests completed, 1 failed\n"), Some(5));
         assert_eq!(parse_executed_test_count("ctest", "100% tests passed, 0 tests failed out of 4\n"), Some(4));
+        assert_eq!(infer_toolchain_from_commands(&["cargo test --workspace".into()]), Some("cargo"));
+        assert_eq!(infer_toolchain_from_commands(&["pytest -q".into()]), Some("pytest"));
+        assert_eq!(infer_toolchain_from_commands(&["go test ./...".into()]), Some("go"));
+        assert_eq!(infer_toolchain_from_commands(&["npm test".into()]), Some("node"));
+        assert_eq!(infer_toolchain_from_commands(&["echo ok".into()]), None);
+    }
+
+    #[tokio::test]
+    async fn explicit_commands_parse_nonzero_test_count_without_failing_non_test_commands() {
+        let dir = tempdir().unwrap();
+        let test_req = VerifyRequest {
+            commands: vec![
+                "printf 'test result: ok. 6 passed; 0 failed; 0 ignored\\ntest result: ok. 2 passed; 0 failed; 0 ignored\\n' # cargo test".into(),
+            ],
+            ..Default::default()
+        };
+        let resp = run_verify(dir.path(), &test_req, None).await.unwrap();
+        assert!(resp.passed, "expected pass: {}", resp.output);
+        assert_eq!(resp.executed_test_count, Some(8));
+
+        let non_test_req = VerifyRequest {
+            commands: vec!["printf 'ok\\n' # cargo check".into()],
+            ..Default::default()
+        };
+        let resp2 = run_verify(dir.path(), &non_test_req, None).await.unwrap();
+        assert!(resp2.passed && !resp2.zero_tests_executed, "non-test custom command must pass: {}", resp2.output);
+        assert_eq!(resp2.executed_test_count, None);
     }
 
     #[cfg(target_os = "macos")]

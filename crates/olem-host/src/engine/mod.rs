@@ -64,7 +64,7 @@ pub fn verify_status_and_scope_reusable(
             | VerifyStatus::UncoveredZeroTests
             | VerifyStatus::TaintedByConcurrentEdit
     ) && report.is_some_and(|r| {
-        !r.input_snapshot_id.is_empty() && !r.plan_id.is_empty() && r.scope == requested
+        r.snapshot_isolated && !r.input_snapshot_id.is_empty() && !r.plan_id.is_empty() && r.scope == requested
     })
 }
 
