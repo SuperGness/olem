@@ -230,9 +230,18 @@ fn legacy_tx_committed_receipt_path(tx_dir: &Path, op_id: &str) -> PathBuf {
     tx_dir.join(format!("committed-{}.receipt", &hex[..32]))
 }
 
+fn remove_committed_receipt(path: &Path, op_id: &str) {
+    if let Err(err) = fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        olem_proto::log_daemon_event("warn", "receipt_cleanup_failed",
+            &format!("op_id={op_id} path={} error={err}", path.display()));
+    }
+}
+
 fn remove_tx_committed_artifacts(tx_dir: &Path, op_id: &str) {
-    let _ = fs::remove_file(committed_journal_path_for_op(tx_dir, op_id));
-    let _ = fs::remove_file(legacy_tx_committed_receipt_path(tx_dir, op_id));
+    remove_committed_receipt(&committed_journal_path_for_op(tx_dir, op_id), op_id);
+    remove_committed_receipt(&legacy_tx_committed_receipt_path(tx_dir, op_id), op_id);
 }
 
 fn remove_tx_committed_artifacts_locked(repo: &RepoIdentity, op_id: &str) {
@@ -629,32 +638,7 @@ impl OlemEngine {
         })
         .await??;
 
-        for (path, mut rec) in list_tx_committed_records(&tx_dir_flush)? {
-            let op_lock = self.op_lock_for(&rec.op_id);
-            let _op_guard = op_lock.lock().await;
-            let db_existing = self.read_sqlite_op_record(&rec.op_id).await?;
-            if let Some(d) = db_existing
-                && (d.verify_attempt, d.state_seq) >= (rec.verify_attempt, rec.state_seq)
-            {
-                let _ = fs::remove_file(&path);
-                continue;
-            }
-            let wt_id = if rec.worktree_root == self.repo.worktree_root {
-                self.repo.worktree_id.clone()
-            } else {
-                discover_repo_fast(&rec.worktree_root).worktree_id
-            };
-            match self.write_op_record_preserving_newer_fp(&rec, &wt_id).await {
-                Ok(KvWriteOutcome::Written) => {
-                    let _ = fs::remove_file(&path);
-                    rec.receipt_persisted = true;
-                    rec.pending_persist_warning = None;
-                    self.recent_ops.lock().upsert(rec);
-                }
-                Ok(KvWriteOutcome::DeferredBusy) => break,
-                Err(_) => {}
-            }
-        }
+        self.flush_committed_records(&tx_dir_flush).await?;
         drop(os_tx_lock);
         Ok(notes)
     }

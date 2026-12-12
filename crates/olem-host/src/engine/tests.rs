@@ -209,6 +209,9 @@ async fn retry_with_unreadable_receipt_does_not_repeat_edit() {
         let key = format!("op:{op_id}");
         let receipt = first_engine.store.kv_get(&key).await.unwrap().unwrap();
         first_engine.store.kv_put(&key, "{").await.unwrap();
+        assert!(matches!(first_engine.begin_op_verify(&op_id).await,
+            VerifyStartOutcome::Unpersisted(message) if message.contains(&op_id)));
+        assert_eq!(first_engine.store.kv_get(&key).await.unwrap().as_deref(), Some("{"));
         first_engine.shutdown().await;
 
         let retry_engine = OlemEngine::open(root).unwrap();
@@ -222,11 +225,19 @@ async fn retry_with_unreadable_receipt_does_not_repeat_edit() {
         assert!(error.contains(&op_id), "{error}");
 
         retry_engine.store.kv_put(key, receipt).await.unwrap();
-        let (replayed_id, response, _, reused) = retry_engine.apply_commit_only(req).await.unwrap();
+        let (replayed_id, response, _, reused) = retry_engine.apply_commit_only(req.clone()).await.unwrap();
         assert_eq!(replayed_id, op_id);
         assert_eq!(response.edit_status, EditStatus::Committed);
         assert!(reused);
         assert_eq!(fs::read_to_string(&path).unwrap(), "value = 1\nadded = 2\n");
+        if req.op_id.is_some() {
+            fs::write(&path, "external change\n").unwrap();
+            let (_, response, _, reused) = retry_engine.apply_commit_only(req).await.unwrap();
+            assert!(!reused);
+            assert_eq!(response.edit_status, EditStatus::AbortedConflict);
+            assert!(response.error.unwrap().contains(&op_id));
+            assert_eq!(fs::read_to_string(&path).unwrap(), "external change\n");
+        }
         retry_engine.shutdown().await;
     }
 }
