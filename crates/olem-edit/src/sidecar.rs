@@ -505,9 +505,12 @@ pub fn post_chat_completion_with_deadline(
     let mut full = Vec::with_capacity(header.len() + body_bytes.len());
     full.extend_from_slice(header.as_bytes());
     full.extend_from_slice(&body_bytes);
-    write_with_deadline(&mut stream, &full, deadline)?;
+    write_with_deadline(&mut stream, &full, deadline)
+        .map_err(|err| anyhow::anyhow!("sidecar request write failed: {err}"))?;
 
-    let (status, body) = read_http_response_bounded(&mut stream, MAX_HTTP_RESPONSE_BYTES, deadline)?;
+    let (status, body) = read_http_response_bounded(&mut stream, MAX_HTTP_RESPONSE_BYTES, deadline)
+        .map_err(|err| anyhow::anyhow!("sidecar response read failed: {err:#}"))?;
+    anyhow::ensure!(status != 206, "sidecar returned HTTP 206 Partial Content");
     if !(200..300).contains(&status) {
         let mut snippet = String::from_utf8_lossy(&body).into_owned();
         if let Some(key) = cfg.api_key.as_deref().filter(|k| !k.is_empty()) {
@@ -520,6 +523,17 @@ pub fn post_chat_completion_with_deadline(
         );
     }
     let val: Value = serde_json::from_slice(&body).context("invalid JSON response from sidecar")?;
+    if let Some(reason) = val.pointer("/choices/0/finish_reason")
+        && reason.as_str() != Some("stop")
+    {
+        let label = match reason.as_str() {
+            Some("length") => "length",
+            Some("content_filter") => "content_filter",
+            Some("tool_calls") => "tool_calls",
+            _ => "unknown",
+        };
+        anyhow::bail!("incomplete sidecar completion (finish_reason={label}), request a complete response");
+    }
     val.pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -546,14 +560,14 @@ pub fn merge_fast_apply_draft_with_deadline(
     let sys = "You are a deterministic Fast Apply code merger. Apply the draft edit to the original file and output ONLY the complete merged file source with no prose.";
     let usr = format!("<file path=\"{rel_path}\">\n{original}\n</file>\n<draft>\n{draft}\n</draft>");
     let raw = post_chat_completion_with_deadline(cfg, sys, &usr, 8_192, deadline)?;
-    let trimmed = raw.trim();
-    if let Some(after) = trimmed.strip_prefix("```")
-        && let Some(nl) = after.find('\n')
-        && let Some(end) = after[nl + 1..].rfind("```")
-    {
-        return Ok(after[nl + 1..nl + 1 + end].to_string());
-    }
-    Ok(raw)
+    let merged = if let Some(fenced) = raw.trim().strip_prefix("```") {
+        let (_, body) = fenced.split_once('\n').context("missing sidecar code block body")?;
+        body.strip_suffix("```").context("incomplete sidecar code block")?.to_owned()
+    } else {
+        raw
+    };
+    anyhow::ensure!(!merged.trim().is_empty(), "empty sidecar merge for '{rel_path}', use an explicit edit to clear a file");
+    Ok(merged)
 }
 
 #[cfg(test)]
@@ -652,6 +666,35 @@ mod tests {
             let _ = done_tx.send(());
             assert_eq!(merged.trim(), "fn ok() {}");
             handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn fragmented_http_success_must_not_publish_truncated_or_empty_merges() {
+        for (content, reason, expected) in [
+            ("fn partial() {}", "length", "finish_reason=length"),
+            ("```rust\nfn partial() {}", "stop", "incomplete sidecar code block"),
+            ("```rust\n```", "stop", "empty sidecar merge"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let cfg = SidecarConfig {
+                endpoint: format!("http://{}", listener.local_addr().unwrap()),
+                backend: SidecarBackend::OpenAiCompatible,
+                model: "local".into(), api_key: None, timeout_ms: 2_000,
+            };
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                read_http_request(&mut socket);
+                let body = json!({"choices":[{"message":{"content":content},"finish_reason":reason}]}).to_string();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                for (index, chunk) in response.as_bytes().chunks(7).enumerate() {
+                    std::thread::sleep(Duration::from_millis((index % 3) as u64));
+                    socket.write_all(chunk).unwrap();
+                }
+            });
+            let error = merge_fast_apply_draft(&cfg, "a.rs", "fn original() {}", "update").unwrap_err();
+            server.join().unwrap();
+            assert!(error.to_string().contains(expected), "{error}");
         }
     }
 
