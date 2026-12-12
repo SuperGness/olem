@@ -563,12 +563,183 @@ fn extract_import_module_hints(file_text: &str, called: &[String]) -> Vec<String
     modules
 }
 
-/// A3: Resolves up to 2 suspect production source specs called by failing tests (1-hop, smallest
-/// file/span first) so assertion-only test failures still attach the buggy production module.
+fn failure_hint_tokens(resp: &VerifyResponse) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "test", "tests", "assert", "assertion", "failed", "failure", "error", "expected",
+        "actual", "left", "right", "line", "must", "with", "from", "into", "that", "this",
+        "true", "false", "none", "some", "thread", "panicked", "running", "result", "cargo",
+        "target", "debug", "deps", "exit", "code", "status", "output", "warning",
+    ];
+    let mut raw = String::new();
+    if let Some(ft) = resp.diagnostic_snapshot.as_ref().and_then(|d| d.failed_test.as_deref()) {
+        raw.push_str(ft);
+        raw.push(' ');
+    }
+    for line in resp.output.lines() {
+        let t = line.trim();
+        if t.contains("panicked at")
+            || t.contains("assertion")
+            || t.starts_with("left:")
+            || t.starts_with("right:")
+            || t.contains("FAILED")
+            || (t.len() <= 220 && t.contains("must "))
+        {
+            raw.push_str(t);
+            raw.push(' ');
+            if raw.len() >= 1_200 {
+                break;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for tok in raw.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.len() < 4 {
+            continue;
+        }
+        let low = tok.to_ascii_lowercase();
+        if STOP.contains(&low.as_str()) || out.contains(&low) {
+            continue;
+        }
+        out.push(low);
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    out
+}
+
+fn candidate_failure_hint_hits(stem: &str, sym_name: &str, hint_tokens: &[String]) -> usize {
+    if hint_tokens.is_empty() {
+        return 0;
+    }
+    let mut words: Vec<String> = Vec::new();
+    for src in [stem, sym_name] {
+        for part in src.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if part.len() < 4 {
+                continue;
+            }
+            let low = part.to_ascii_lowercase();
+            if !words.contains(&low) {
+                words.push(low);
+            }
+        }
+    }
+    words
+        .iter()
+        .filter(|w| {
+            hint_tokens.iter().any(|t| {
+                t == *w
+                    || (t.len() >= 4 && w.starts_with(t.as_str()))
+                    || (w.len() >= 4 && t.starts_with(w.as_str()))
+            })
+        })
+        .count()
+}
+
+fn resolve_prod_callees_for_identifiers(
+    root: &Path,
+    called: &[String],
+    mod_hints: &[String],
+    failure_tokens: &[String],
+    exclude_paths: &[String],
+    limit: usize,
+) -> Vec<(String, String, usize, usize)> {
+    if called.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut prod_candidates: Vec<(bool, u64, String)> = Vec::new();
+    for (_, path) in olem_graph::map::walk_repo_files(root, root, Some(5), true) {
+        let path = path.as_path();
+        if olem_proto::GrammarId::from_path(path) == olem_proto::GrammarId::PlainText
+            || olem_proto::is_sensitive_path(path)
+        {
+            continue;
+        }
+        let Ok(rel_p) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel = rel_p.to_string_lossy().replace('\\', "/");
+        if is_test_like_rel_path(&rel)
+            || rel.split('/').any(|seg| matches!(seg, "dist" | "build"))
+            || olem_graph::map::is_aux_or_archive_rel(&rel)
+            || exclude_paths.iter().any(|p| p == &rel)
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > 128 * 1024 {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let hinted = mod_hints.iter().any(|m| m == stem);
+        prod_candidates.push((!hinted, meta.len(), rel));
+        if prod_candidates.len() >= 120 {
+            break;
+        }
+    }
+    prod_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
+    let mut matches: Vec<(usize, bool, usize, u64, String, String, usize, usize)> = Vec::new();
+    for (not_hinted, byte_len, rel) in prod_candidates {
+        let full = root.join(&rel);
+        let Ok(text) = std::fs::read_to_string(&full) else {
+            continue;
+        };
+        if !called.iter().any(|id| text.contains(id.as_str())) {
+            continue;
+        }
+        let grammar = olem_proto::GrammarId::from_path(&full);
+        let outline = olem_graph::outline::extract_outline(&rel, grammar, &text);
+        let hit_sym = outline.symbols.iter().find(|s| {
+            let short = s.name.rsplit("::").next().unwrap_or(&s.name);
+            !matches!(s.kind.as_str(), "mod" | "imports" | "import" | "impl")
+                && called.iter().any(|id| id == short || id == &s.name)
+        });
+        let Some(sym) = hit_sym else {
+            continue;
+        };
+        let (s, e) = (sym.start_line.max(1), sym.end_line.min(sym.start_line.max(1) + 59));
+        let spec = if is_small_whole_file(
+            root,
+            &rel,
+            VERIFY_SMALL_WHOLE_FILE_MAX_BYTES,
+            VERIFY_SMALL_WHOLE_FILE_MAX_LINES,
+        ) {
+            rel.clone()
+        } else {
+            format!("{rel}:{s}-{e}")
+        };
+        let stem = Path::new(&rel).file_stem().and_then(|x| x.to_str()).unwrap_or("");
+        let hint_hits = candidate_failure_hint_hits(stem, &sym.name, failure_tokens);
+        let span = sym.end_line.saturating_sub(sym.start_line) + 1;
+        matches.push((hint_hits, not_hinted, span, byte_len, rel, spec, s, e));
+    }
+    matches.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    matches
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, _, _, rel, spec, s, e)| (rel, spec, s, e))
+        .collect()
+}
+
+/// A3: Resolves up to 2 direct (1-hop) suspect production source specs called by failing tests
+/// plus up to 1 secondary (2-hop) callee helper when a direct façade/pipeline delegates to
+/// another production module, prioritizing callees whose names match failure/assertion context.
 fn suspect_prod_specs_for_failing_tests(
     root: &Path,
     test_windows: &[(String, Vec<(usize, usize)>)],
     already_seen_prod: &[String],
+    failure_tokens: &[String],
 ) -> Vec<String> {
     let mut called: Vec<String> = Vec::new();
     let mut mod_hints: Vec<String> = Vec::new();
@@ -599,83 +770,59 @@ fn suspect_prod_specs_for_failing_tests(
         return Vec::new();
     }
 
-    let mut prod_candidates: Vec<(bool, u64, String)> = Vec::new();
-    for (_, path) in olem_graph::map::walk_repo_files(root, root, Some(5), true) {
-        let path = path.as_path();
-        if olem_proto::GrammarId::from_path(path) == olem_proto::GrammarId::PlainText
-            || olem_proto::is_sensitive_path(path)
-        {
-            continue;
-        }
-        let Ok(rel_p) = path.strip_prefix(root) else {
-            continue;
-        };
-        let rel = rel_p.to_string_lossy().replace('\\', "/");
-        if is_test_like_rel_path(&rel)
-            || rel.split('/').any(|seg| matches!(seg, "dist" | "build"))
-            || olem_graph::map::is_aux_or_archive_rel(&rel)
-            || already_seen_prod.iter().any(|p| p == &rel)
-        {
-            continue;
-        }
-        let Ok(meta) = std::fs::metadata(path) else {
-            continue;
-        };
-        if meta.len() == 0 || meta.len() > 128 * 1024 {
-            continue;
-        }
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        let hinted = mod_hints.iter().any(|m| m == stem);
-        prod_candidates.push((!hinted, meta.len(), rel));
-        if prod_candidates.len() >= 120 {
-            break;
-        }
+    let hop1 = resolve_prod_callees_for_identifiers(
+        root,
+        &called,
+        &mod_hints,
+        failure_tokens,
+        already_seen_prod,
+        2,
+    );
+    let mut specs: Vec<String> = hop1.iter().map(|(_, spec, _, _)| spec.clone()).collect();
+    if hop1.is_empty() || specs.len() >= 3 {
+        return specs;
     }
-    prod_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
 
-    let mut matches: Vec<(bool, usize, u64, String)> = Vec::new();
-    for (not_hinted, byte_len, rel) in prod_candidates {
-        let full = root.join(&rel);
-        let Ok(text) = std::fs::read_to_string(&full) else {
+    let mut hop2_exclude: Vec<String> = already_seen_prod.to_vec();
+    let mut called2: Vec<String> = Vec::new();
+    let mut mod_hints2: Vec<String> = Vec::new();
+    for (rel, spec, s, e) in &hop1 {
+        hop2_exclude.push(rel.clone());
+        let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
             continue;
         };
-        if !called.iter().any(|id| text.contains(id.as_str())) {
-            continue;
-        }
-        let grammar = olem_proto::GrammarId::from_path(&full);
-        let outline = olem_graph::outline::extract_outline(&rel, grammar, &text);
-        let hit_sym = outline.symbols.iter().find(|s| {
-            let short = s.name.rsplit("::").next().unwrap_or(&s.name);
-            !matches!(s.kind.as_str(), "mod" | "imports" | "import" | "impl")
-                && called.iter().any(|id| id == short || id == &s.name)
-        });
-        let Some(sym) = hit_sym else {
-            continue;
-        };
-        let spec = if is_small_whole_file(
-            root,
-            &rel,
-            VERIFY_SMALL_WHOLE_FILE_MAX_BYTES,
-            VERIFY_SMALL_WHOLE_FILE_MAX_LINES,
-        ) {
-            rel.clone()
+        let slice_body = if spec.contains(':') {
+            let lines: Vec<&str> = text.lines().collect();
+            let from = s.saturating_sub(1).min(lines.len());
+            let to = (*e).min(lines.len());
+            if from < to { lines[from..to].join("\n") } else { String::new() }
         } else {
-            let s = sym.start_line.max(1);
-            let e = sym.end_line.min(s + 59);
-            format!("{rel}:{s}-{e}")
+            text.clone()
         };
-        let span = sym.end_line.saturating_sub(sym.start_line) + 1;
-        matches.push((not_hinted, span, byte_len, spec));
+        for id in extract_called_identifiers_from_slice(&slice_body) {
+            if !called.contains(&id) && !called2.contains(&id) {
+                called2.push(id);
+            }
+        }
+        for m in extract_import_module_hints(&text, &called2) {
+            if !mod_hints2.contains(&m) {
+                mod_hints2.push(m);
+            }
+        }
     }
-    matches.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.1.cmp(&b.1))
-    });
-    matches.into_iter().take(2).map(|(_, _, _, sp)| sp).collect()
+    for (_, spec, _, _) in resolve_prod_callees_for_identifiers(
+        root,
+        &called2,
+        &mod_hints2,
+        failure_tokens,
+        &hop2_exclude,
+        1,
+    ) {
+        if !specs.contains(&spec) {
+            specs.push(spec);
+        }
+    }
+    specs
 }
 
 /// Builds bounded failing production + test source specs from `VerifyResponse`, skipping
@@ -749,8 +896,9 @@ pub(crate) fn verify_failure_read_specs(root: &Path, resp: &VerifyResponse) -> V
         }
     }
 
+    let failure_tokens = failure_hint_tokens(resp);
     let suspect_prod_specs =
-        suspect_prod_specs_for_failing_tests(root, &aligned_test_windows, &prod_files);
+        suspect_prod_specs_for_failing_tests(root, &aligned_test_windows, &prod_files, &failure_tokens);
 
     let mut specs: Vec<String> = Vec::new();
     let mut seen_spec_files: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1569,5 +1717,66 @@ assertion `left == right` failed
             specs.iter().any(|s| s.starts_with("tests/fw_test.rs")),
             "failing test must also be attached: {specs:?}"
         );
+    }
+
+    #[test]
+    fn verify_failure_attaches_two_hop_helper_callee_from_wrapper_pipeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(
+            root.join("src/cap.rs"),
+            "pub fn clamp_val(v: i64) -> i64 { v }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/rounding.rs"),
+            "pub fn round_half_even(v: i64) -> i64 {\n    let q = v / 2;\n    q * 2\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/pipeline.rs"),
+            "use crate::cap::clamp_val;\nuse crate::rounding::round_half_even;\npub fn process_batch(v: i64) -> i64 {\n    clamp_val(round_half_even(v))\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("tests/noisy.rs"),
+            "use demo::pipeline::process_batch;\n#[test]\nfn checks_credit_memo() {\n    assert_eq!(process_batch(-5), -2, \"must round half-to-even\");\n}\n",
+        )
+        .unwrap();
+        let resp = VerifyResponse {
+            passed: false,
+            exit_code: 101,
+            scope: olem_proto::VerifyScope::Full,
+            toolchain: "cargo".into(),
+            executed_targets: vec!["cargo test".into()],
+            executed_test_count: Some(1),
+            zero_tests_executed: false,
+            selection_rationale: "full".into(),
+            uncovered_scope: vec![],
+            shell_checks: vec![],
+            raw_bytes: 120,
+            folded_bytes: 120,
+            output: "thread 'checks_credit_memo' panicked at tests/noisy.rs:4:5:\nassertion `left == right` failed: must round half-to-even".into(),
+            spill_id: None,
+            input_snapshot_id: String::new(),
+            plan_id: String::new(),
+            sandbox_backend: String::new(),
+            tainted_by_concurrent_edit: false,
+            workspace_cloned: true,
+            write_fenced: false,
+            network_isolated: false,
+            snapshot_isolated: true,
+            queue_wait_ms: 0,
+            duration_ms: 5,
+            diagnostic_snapshot: None,
+            mutation_report: None,
+            persistence_warning: None,
+        };
+        let specs = verify_failure_read_specs(root, &resp);
+        assert!(specs.iter().any(|s| s == "src/pipeline.rs"), "1-hop pipeline missing: {specs:?}");
+        assert!(specs.iter().any(|s| s == "src/rounding.rs"), "2-hop rounding helper must outrank smaller cap.rs via failure context: {specs:?}");
+        assert!(specs.iter().any(|s| s.starts_with("tests/noisy.rs")), "failing test missing: {specs:?}");
     }
 }
