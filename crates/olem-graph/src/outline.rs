@@ -140,8 +140,31 @@ pub fn collect_symbol_spans_with_tree(
     tree: &Tree,
 ) -> Vec<SymbolSpan> {
     let mut out = Vec::new();
-    walk_node(tree.root_node(), grammar, source, None, &mut out);
+    let mut scopes: Vec<(u32, String)> = Vec::new();
+    walk_preorder(tree.root_node(), |node, depth| {
+        if !node.is_named() { return false; }
+        while scopes.last().is_some_and(|(level, _)| *level >= depth) {
+            scopes.pop();
+        }
+        let scope = scopes.last().map(|(_, name)| name.as_str());
+        if let Some(name) = push_symbol(node, grammar, source, scope, &mut out) {
+            scopes.push((depth, name));
+        }
+        true
+    });
     out
+}
+
+pub fn walk_preorder<'tree>(root: Node<'tree>, mut visit_children: impl FnMut(Node<'tree>, u32) -> bool) {
+    let mut cursor = root.walk();
+    loop {
+        if visit_children(cursor.node(), cursor.depth()) && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() { return; }
+        }
+    }
 }
 
 fn normalize_qualified_sep(sym: &str) -> Cow<'_, str> {
@@ -1188,43 +1211,35 @@ fn classify_symbol(
     }
 }
 
-fn walk_node(
+fn push_symbol(
     node: Node<'_>,
     grammar: GrammarId,
     source: &str,
     scope: Option<&str>,
     out: &mut Vec<SymbolSpan>,
-) {
-    let mut next_scope_owned: Option<String> = None;
-    if let Some((name, kind, child_scope)) = classify_symbol(node, grammar, source) {
-        let explicit_parent = if grammar == GrammarId::Go && node.kind() == "method_declaration" {
-            extract_go_receiver_type(node, source)
-        } else {
-            None
-        };
-        let parent_scope = explicit_parent.as_deref().or(scope);
-        let qualified_name = match parent_scope {
-            Some(parent) if kind != "impl" => format!("{parent}::{name}"),
-            _ => name.clone(),
-        };
-        out.push(SymbolSpan {
-            name,
-            qualified_name,
-            kind,
-            start_byte: node.start_byte(),
-            end_byte: node.end_byte(),
-            start_line: node.start_position().row + 1,
-            end_line: node.end_position().row + 1,
-            signature: first_line_signature(source, node),
-        });
-        next_scope_owned = child_scope;
-    }
-
-    let effective_scope = next_scope_owned.as_deref().or(scope);
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_node(child, grammar, source, effective_scope, out);
-    }
+) -> Option<String> {
+    let (name, kind, child_scope) = classify_symbol(node, grammar, source)?;
+    let explicit_parent = if grammar == GrammarId::Go && node.kind() == "method_declaration" {
+        extract_go_receiver_type(node, source)
+    } else {
+        None
+    };
+    let parent_scope = explicit_parent.as_deref().or(scope);
+    let qualified_name = match parent_scope {
+        Some(parent) if kind != "impl" => format!("{parent}::{name}"),
+        _ => name.clone(),
+    };
+    out.push(SymbolSpan {
+        name,
+        qualified_name,
+        kind,
+        start_byte: node.start_byte(),
+        end_byte: node.end_byte(),
+        start_line: node.start_position().row + 1,
+        end_line: node.end_position().row + 1,
+        signature: first_line_signature(source, node),
+    });
+    child_scope
 }
 
 #[cfg(test)]

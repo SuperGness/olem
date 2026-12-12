@@ -380,7 +380,7 @@ pub(crate) fn generate_mutants(
         let mut offsets = vec![0];
         offsets.extend(source.match_indices('\n').map(|(i, _)| i + 1));
         let mut raw = Vec::new();
-        collect_ast_candidates(tree.root_node(), rel, grammar, &source, false, &mut raw);
+        collect_ast_candidates(tree.root_node(), rel, grammar, &source, &mut raw);
         for mut edit in raw {
             edit.line = offsets.partition_point(|&off| off <= edit.start_byte);
             groups.entry((rel.clone(), edit.line)).or_default().push(edit);
@@ -414,26 +414,29 @@ pub(crate) fn generate_mutants(
     selected
 }
 
-fn collect_ast_candidates(node: Node<'_>, rel_path: &str, grammar: GrammarId, source: &str, in_loop: bool, out: &mut Vec<CandidateEdit>) {
-    if grammar == GrammarId::Rust && is_rust_test_item(node, source) { return; }
-    let kind = node.kind();
-    let now_in_loop = in_loop || matches!(kind, "while_expression" | "while_statement" | "loop_expression" | "for_expression" | "for_statement");
-    if now_in_loop
-        && matches!(kind, "compound_assignment_expr" | "augmented_assignment" | "augmented_assignment_expression")
-        && let Some(cand) = try_loop_step_mutant(node, rel_path, source)
-    {
-        out.push(cand);
-    }
-    if matches!(kind, "binary_expression" | "binary_operator" | "comparison_operator" | "boolean_operator")
-        && !node.parent().is_some_and(|p| matches!(p.kind(), "while_expression" | "while_statement"))
-        && let Some(cand) = try_binary_mutant(node, rel_path, source)
-    {
-        out.push(cand);
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_ast_candidates(child, rel_path, grammar, source, now_in_loop, out);
-    }
+fn collect_ast_candidates(root: Node<'_>, rel_path: &str, grammar: GrammarId, source: &str, out: &mut Vec<CandidateEdit>) {
+    let mut outer_loop = None;
+    olem_graph::outline::walk_preorder(root, |node, depth| {
+        if outer_loop.is_some_and(|level| level >= depth) { outer_loop = None; }
+        if grammar == GrammarId::Rust && is_rust_test_item(node, source) { return false; }
+        let kind = node.kind();
+        if matches!(kind, "while_expression" | "while_statement" | "loop_expression" | "for_expression" | "for_statement") {
+            outer_loop.get_or_insert(depth);
+        }
+        if outer_loop.is_some()
+            && matches!(kind, "compound_assignment_expr" | "augmented_assignment" | "augmented_assignment_expression")
+            && let Some(cand) = try_loop_step_mutant(node, rel_path, source)
+        {
+            out.push(cand);
+        }
+        if matches!(kind, "binary_expression" | "binary_operator" | "comparison_operator" | "boolean_operator")
+            && !node.parent().is_some_and(|p| matches!(p.kind(), "while_expression" | "while_statement"))
+            && let Some(cand) = try_binary_mutant(node, rel_path, source)
+        {
+            out.push(cand);
+        }
+        true
+    });
 }
 
 fn is_rust_test_item(node: Node<'_>, source: &str) -> bool {
@@ -540,5 +543,12 @@ mod tests {
         let prio = HashMap::from([("lib.rs".to_string(), vec![(2, 2)])]);
         let cands = generate_mutants(dir.path(), &["lib.rs".into()], &prio, MAX_MUTANTS);
         assert!(!cands.is_empty() && cands.len() <= MAX_MUTANTS && cands.iter().all(|c| c.line == 2));
+        let source = "fn f(mut i: i32) { loop { loop { i += 1; break; } i += 2; break; } i += 3; }";
+        let tree = parse_tree(GrammarId::Rust, source).unwrap();
+        let mut edits = Vec::new();
+        collect_ast_candidates(tree.root_node(), "lib.rs", GrammarId::Rust, source, &mut edits);
+        let steps: Vec<_> = edits.iter().filter(|e| e.operator == "loop_step_zero")
+            .map(|e| &source[e.start_byte..e.end_byte]).collect();
+        assert_eq!(steps, ["1", "2"]);
     }
 }
