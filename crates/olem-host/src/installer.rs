@@ -193,10 +193,10 @@ fn claude_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
         ""
     };
     let extra = if mode == OlemMode::Lite { "" } else {
-        "\n- **Signature / type / schema change**: call `olem_impact` first (skip on body-only bugfixes); trust attached caller & `Git Co-Changes` slices (skip re-reads/`git log`). `olem_code_mode` for TS batches."
+        "\n- **Signature/schema change**: `olem_impact` first (skip on body-only fixes); trust attached caller & `Git Co-Changes` slices (skip re-reads/`git log`). `olem_code_mode` for TS batches."
     };
     format!(
-        "{CLAUDE_BLOCK_START}\n## Olem Workflow (mode={}, v{})\n\nCall preloaded `mcp__olem__*` directly (never through `ToolSearch`); trust `[olem L0 map]` and skip raw shell `rg`/`grep`/test loops (`.env` key audits: `olem_explore` returns safe keys via `[Redacted sensitive paths]` — skip Bash `awk`/`python` probes):{global_cwd_hint}\n- **Tests / bugfix**: run `olem_verify` first (auto-detects tests; returns folded failures + `rev` suspect slices).\n- **Locate / trace**: use `olem_explore` (`kind:\"files\"` for path glob/fuzzy). Known symbol -> `queries` only (no speculative `outline_paths`/whole-file reads; decisive defs auto-attach). Batch slices for unknown modules; cite `Ldef` directly.{extra}\n- **Edit**: minimal `olem_apply` (`>=4` lines w/ `rev` -> `{{path, start_line, end_line, rev, replacement}}` to skip pasting `target`; 1-3 lines -> `target`/`replacement`; `verify:\"affected\"|\"full\"`, `best_effort:true` for >=3 files). Reply immediately on `verify PASSED`; fix only `failed_files` on `partially_committed`.\n{CLAUDE_BLOCK_END}",
+        "{CLAUDE_BLOCK_START}\n## Olem Workflow (mode={}, v{})\n\nCall preloaded `mcp__olem__*` directly (never `ToolSearch`); trust `[olem L0 map]` and skip raw shell `rg`/`grep`/`git`/test loops (`.env` audits: `olem_explore` returns safe keys + git status via `[Redacted sensitive paths]`):{global_cwd_hint}\n- **Bugfix/tests**: `olem_verify` first (auto-detects tests; returns folded failures + `rev` suspect slices).\n- **Locate/trace**: `olem_explore` (`kind:\"files\"` paths; `kind:\"git\"` for `git log`/`diff`/`ls-files`). Known symbol -> `queries` only (decisive defs auto-attach); batch slices; cite `Ldef`.{extra}\n- **Edit**: minimal `olem_apply` (`>=4`L w/ `rev` -> `{{path,start_line,end_line,rev,replacement}}`; 1-3L -> `target`/`replacement`; `verify:\"affected\"|\"full\"`, `best_effort:true` >=3 files). Reply immediately on `verify PASSED`; fix only `failed_files` on `partially_committed`.\n{CLAUDE_BLOCK_END}",
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
     )
@@ -215,10 +215,10 @@ fn agy_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
         ""
     };
     let extra = if mode == OlemMode::Lite { "" } else {
-        "\n- **Signature / type / schema change**: `olem_impact` first (skip on body-only bugfixes); trust attached caller/`Git Co-Changes` slices (skip `read_file`/`git log`). Lazy `olem_code_mode` via `call_mcp_tool`."
+        "\n- **Signature/schema change**: `olem_impact` first (skip on body-only fixes); trust attached caller/`Git Co-Changes` slices (skip `read_file`/`git log`). Lazy `olem_code_mode` via `call_mcp_tool`."
     };
     format!(
-        "{CLAUDE_BLOCK_START}\n## Olem Workflow (Antigravity, mode={}, v{})\n\nEager: `{tool_list}` (pass `toolSummary`; skip `mcp/olem/*.json`). Trust `[olem L0 map]`; avoid raw shell search/tests (`.env` key audits -> `olem_explore` safe keys):{global_cwd_hint}\n- **Tests / bugfix**: `olem_verify` first (auto-detects tests; returns folded failures + `rev` suspect slices).\n- **Locate / trace**: `mcp_olem_olem_olem_explore` (<=9.5 KB; `kind:\"files\"` for paths; issue deferred ranges in parallel; `read_file` for 1 known file). Known symbol -> `queries` only (no speculative outlines/whole-file reads); cite `Ldef` directly.{extra}\n- **Edit**: minimal `olem_apply` (`>=4` lines w/ `rev` -> `start_line`/`end_line`/`rev`; 1-3 lines -> `target`/`replacement`; `verify:\"affected\"|\"full\"`, `best_effort:true` >=3 files). Stop on `verify PASSED`; `/compact` resets dedup. Swarm workers without MCP: use `olem explore`/`apply`/`verify`/`exec` CLI.\n{CLAUDE_BLOCK_END}",
+        "{CLAUDE_BLOCK_START}\n## Olem Workflow (Antigravity, mode={}, v{})\n\nEager: `{tool_list}` (pass `toolSummary`; skip `mcp/olem/*.json`). Trust `[olem L0 map]`; avoid raw shell search/`git`/tests (`.env` audits -> `olem_explore` safe keys + git status):{global_cwd_hint}\n- **Bugfix/tests**: `olem_verify` first (auto-detects tests; returns folded failures + `rev` suspect slices).\n- **Locate/trace**: `mcp_olem_olem_olem_explore` (<=9.5 KB; `kind:\"files\"`/`\"git\"`; parallel deferred ranges; `read_file` for 1 known file). Known symbol -> `queries` only; cite `Ldef`.{extra}\n- **Edit**: minimal `olem_apply` (`>=4`L w/ `rev` -> `start_line`/`end_line`/`rev`; 1-3L -> `target`/`replacement`; `verify:\"affected\"|\"full\"`, `best_effort:true` >=3 files). Stop on `verify PASSED`; `/compact` resets dedup. Swarm without MCP: `olem` CLI.\n{CLAUDE_BLOCK_END}",
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
     )
@@ -226,15 +226,15 @@ fn agy_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
 
 fn codex_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
     let global_cwd_hint = if is_global {
-        " Always pass `cwd: \"<workspace_root>\"` (active repo/worktree path) in every `tools.mcp__olem__*` call."
+        " Always pass `cwd: \"<workspace_root>\"` in every `tools.mcp__olem__*` call."
     } else {
         ""
     };
     let extra = if mode == OlemMode::Lite { "" } else {
-        "\n- **Signature / type / schema change**: `await tools.mcp__olem__olem_impact({symbols, paths})` first (skip on body-only bugfixes); trust attached caller/`Git Co-Changes` slices (skip `git log`)."
+        "\n- **Signature/schema change**: `olem_impact({{symbols,paths}})` first (skip on body-only fixes & skip pre-edit `olem_verify`); trust attached caller/`Git Co-Changes` slices."
     };
     format!(
-        "{CLAUDE_BLOCK_START}\n## Olem Workflow (Codex, mode={}, v{})\n\nCall pre-bound `tools.mcp__olem__*` directly on Turn 1 (skip `ALL_TOOLS.filter`/`SKILL.md` & raw shell `rg`/`grep`/test loops; `.env` audits -> `olem_explore` safe keys):{global_cwd_hint}\n- **Tests / bugfix**: `await tools.mcp__olem__olem_verify({{scope:\"full\"|\"affected\"}})` first (auto-detects tests + `rev` suspect slices).\n- **Locate / trace**: `await tools.mcp__olem__olem_explore({{queries:[{{kind:\"lexical\"|\"regex\"|\"files\"|\"git\", pattern, args, path, glob}}], read_files:[\"path\",\"path:1-80\",\"path#Sym\"]}})` (known symbol -> `queries` only; cite `Ldef` directly).{extra}\n- **Edit**: `await tools.mcp__olem__olem_apply({{edits:[{{path, start_line, end_line, rev, replacement}}], verify:\"full\"|\"affected\", best_effort:true}})` (prefer `start_line`/`end_line`/`rev` for `>=4` lines; `target`/`replacement` for 1-3 lines). Once `verify PASSED`, answer every part of the prompt directly (including root causes & citations) without post-verify shell commands or `git diff`; fix only `failed_files` on `partially_committed`.\n{CLAUDE_BLOCK_END}",
+        "{CLAUDE_BLOCK_START}\n## Olem Workflow (Codex, mode={}, v{})\n\nCall `tools.mcp__olem__*` directly on Turn 1 (skip `ALL_TOOLS.filter`/`SKILL.md` & raw shell `rg`/`grep`/`git`/test loops; `.env` audits -> `olem_explore` safe keys + git status):{global_cwd_hint}\n- **Bugfix/tests**: `olem_verify({{scope:\"full\"|\"affected\"}})` first (auto-detects tests + `rev` suspect slices).\n- **Locate/trace**: `olem_explore({{queries:[{{kind:\"lexical\"|\"regex\"|\"files\"|\"git\",pattern,args,path,glob}}],read_files:[\"path:s-e\",\"path#Sym\"]}})` — narrow targeted slices; known symbol -> `queries` only; cite `Ldef`.{extra}\n- **Edit**: `olem_apply({{edits:[{{path,start_line,end_line,rev,replacement}}],verify:\"full\"|\"affected\",best_effort:true}})` (`>=4`L w/ `rev` -> line range; 1-3L -> `target`). On `verify PASSED`, answer every prompt item directly (root causes + citations, no post-verify shell/`git diff`).\n{CLAUDE_BLOCK_END}",
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
     )
@@ -247,10 +247,10 @@ fn dsh_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
         ""
     };
     let extra = if mode == OlemMode::Lite { "" } else {
-        "\n- **Signature / type / schema change**: `mcp__olem__olem_impact` first (skip on body-only bugfixes; trust attached caller/`Git Co-Changes` slices, skip `git log`); `mcp__olem__olem_code_mode` for TS batches."
+        "\n- **Signature/schema change**: `mcp__olem__olem_impact` first (skip on body-only fixes; trust attached caller/`Git Co-Changes` slices, skip `git log`); `mcp__olem__olem_code_mode` for TS batches."
     };
     format!(
-        "{CLAUDE_BLOCK_START}\n## Olem Workflow (DeepSeek Harness, mode={}, v{})\n\nALWAYS call `mcp__olem__*` INSTEAD OF built-in `bash`/`read`/`grep`/`glob` (skip `skill` for `olem`) — NEVER use `bash` (`ls`/`grep`/`cat`/`git`/`cargo`) or `read` (even for 1-step lookups, `git status`/`ls-files`/`check-ignore`, or `.env` audits: `[olem L0 map]` `other:` lists files & `[Redacted sensitive paths]` lists safe `.env` keys):{global_cwd_hint}\n- **Tests / bugfix**: `mcp__olem__olem_verify` first (auto-detects tests + suspect slices); never run tests/builds via `bash`.\n- **Locate / trace**: `mcp__olem__olem_explore`. Known symbol -> `queries` only (no speculative outlines/whole-file reads; decisive defs auto-attach). Run deferred ranges in parallel; cite `Ldef`.{extra}\n- **Edit**: minimal `mcp__olem__olem_apply` (`>=4` lines w/ `rev` -> `start_line`/`end_line`/`rev`; 1-3 lines -> `target`/`replacement`; `verify:\"full\"|\"affected\"`, `best_effort:true` >=3 files). Once `verify PASSED`, reply immediately (no re-reads or `git diff`); fix only `failed_files` on `partially_committed`.\n{CLAUDE_BLOCK_END}",
+        "{CLAUDE_BLOCK_START}\n## Olem Workflow (DeepSeek Harness, mode={}, v{})\n\nALWAYS call `mcp__olem__*` INSTEAD OF built-in `bash`/`read`/`grep`/`glob` (skip `skill` for `olem`) — NEVER use `bash` (`ls`/`grep`/`cat`/`git`/`cargo`) or `read` (even for 1-step lookups, `git`, or `.env` audits: `[olem L0 map]` lists files & `[Redacted sensitive paths]` lists safe `.env` keys + git status):{global_cwd_hint}\n- **Bugfix/tests**: `mcp__olem__olem_verify` first (auto-detects tests + suspect slices); never run tests via `bash`.\n- **Locate/trace**: `mcp__olem__olem_explore` (`queries` only for known symbols; decisive defs auto-attach; parallel deferred ranges; cite `Ldef`).{extra}\n- **Edit**: minimal `mcp__olem__olem_apply` (`>=4`L w/ `rev` -> `start_line`/`end_line`/`rev`; 1-3L -> `target`/`replacement`; `verify:\"full\"|\"affected\"`, `best_effort:true` >=3 files). Reply immediately on `verify PASSED` (no re-reads/`git diff`); fix only `failed_files` on `partially_committed`.\n{CLAUDE_BLOCK_END}",
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
     )
