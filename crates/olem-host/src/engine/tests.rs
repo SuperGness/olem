@@ -238,7 +238,7 @@ async fn p0_explore_files_and_multiword_token_fallback_work() {
     fs::create_dir_all(root.join("src/billing")).unwrap();
     fs::write(
         root.join("src/billing/settlement_batch.rs"),
-        "pub fn settle_batch_rounding(amount: i64) -> i64 {\n    // rounding overflow protection\n    amount.saturating_add(1)\n}\n",
+        "pub fn settle_batch_rounding(amount: i64) -> i64 {\n    // 中文 rounding overflow protection\n    amount.saturating_add(1)\n}\n",
     )
     .unwrap();
     fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -303,6 +303,7 @@ async fn p0_explore_files_and_multiword_token_fallback_work() {
                 }
                 2 => {
                     assert!(pattern.ends_with(" [token-fallback]"), "expected fallback tag: {pattern}");
+                    assert!(matches.iter().any(|m| m.line == 2 && m.column == 11), "{matches:?}");
                     assert!(
                         matches.iter().any(|m| m.path == "src/billing/settlement_batch.rs"),
                         "expected multiword fallback hit: {matches:?}"

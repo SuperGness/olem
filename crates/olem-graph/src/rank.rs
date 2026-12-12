@@ -172,10 +172,14 @@ pub fn match_locality_band(m: &SearchMatch) -> u8 {
 }
 
 pub fn ranked_match_indices(pool: &[SearchMatch]) -> Vec<usize> {
-    ranked_match_prefix(pool, pool.len())
+    ranked_match_prefix_with_inline_tests(pool, &[], pool.len())
 }
 
-fn ranked_match_prefix(pool: &[SearchMatch], limit: usize) -> Vec<usize> {
+fn ranked_match_prefix_with_inline_tests(
+    pool: &[SearchMatch],
+    is_inline_test: &[bool],
+    limit: usize,
+) -> Vec<usize> {
     const TIER_COUNT: usize = 12;
     let limit = limit.min(pool.len());
     if limit == 0 {
@@ -201,7 +205,11 @@ fn ranked_match_prefix(pool: &[SearchMatch], limit: usize) -> Vec<usize> {
         let mut tier_tails = [end; TIER_COUNT];
         while index != end {
             let m = &pool[index];
-            let tier = usize::from(match_locality_band(m) * 4 + match_line_rank(&m.text));
+            let band = match match_locality_band(m) {
+                0 if is_inline_test.get(index).copied().unwrap_or(false) => 1,
+                b => b,
+            };
+            let tier = usize::from(band * 4 + match_line_rank(&m.text));
             let next_in_file = std::mem::replace(&mut next[index], end);
             let previous = std::mem::replace(&mut tier_tails[tier], index);
             if previous == end {
@@ -234,11 +242,22 @@ pub fn select_ranked_matches(
     pool: Vec<SearchMatch>,
     cap: usize,
 ) -> (Vec<SearchMatch>, Vec<(String, usize)>) {
+    select_ranked_matches_with_inline_tests(pool, &[], cap)
+}
+
+/// Like [`select_ranked_matches`], additionally demoting matches marked as inline tests
+/// (e.g., Rust `#[cfg(test)] mod tests` blocks) from production band 0 to test band 1
+/// even when `SearchMatch::scope` has not yet been populated.
+pub fn select_ranked_matches_with_inline_tests(
+    pool: Vec<SearchMatch>,
+    is_inline_test: &[bool],
+    cap: usize,
+) -> (Vec<SearchMatch>, Vec<(String, usize)>) {
     if pool.len() <= cap {
         return (pool, Vec::new());
     }
     let mut keep = vec![false; pool.len()];
-    for index in ranked_match_prefix(&pool, cap) {
+    for index in ranked_match_prefix_with_inline_tests(&pool, is_inline_test, cap) {
         keep[index] = true;
     }
     let mut omitted: HashMap<&str, usize> = HashMap::new();
@@ -326,5 +345,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn inline_test_flags_demote_unscoped_test_definitions_below_production_code() {
+        let pool = vec![
+            SearchMatch {
+                path: "src/a.rs".into(),
+                line: 200,
+                column: 1,
+                text: "fn test_dedup_behavior() {}".into(),
+                scope: None,
+            },
+            SearchMatch {
+                path: "src/b.rs".into(),
+                line: 10,
+                column: 1,
+                text: "let hit = lookup_dedup();".into(),
+                scope: None,
+            },
+        ];
+        let (kept, omitted) = select_ranked_matches_with_inline_tests(pool, &[true, false], 1);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path, "src/b.rs");
+        assert_eq!(omitted, vec![("src/a.rs".to_string(), 1)]);
     }
 }

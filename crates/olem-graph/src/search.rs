@@ -21,7 +21,7 @@ use std::time::UNIX_EPOCH;
 
 use crate::grammars::AstLang;
 use crate::outline::extract_outline;
-use crate::rank::select_ranked_matches;
+use crate::rank::select_ranked_matches_with_inline_tests;
 
 const DEFAULT_MAX_RESULTS: usize = 50;
 const FILE_CACHE_SHARDS: usize = 16;
@@ -2495,16 +2495,15 @@ fn execute_query_group_single_pass(
         .iter()
         .any(|q| matches!(q.matcher, CompiledMatcher::Ast { .. }));
 
-    let scan_one = |(file_idx, q_mask): (usize, u64),
-                    active: &[bool]|
-     -> (usize, Option<Arc<str>>, Vec<PerQueryFileHits>) {
+    type ScannedFileBatchItem = (usize, Option<Arc<str>>, Vec<(usize, usize)>, Vec<PerQueryFileHits>);
+    let scan_one = |(file_idx, q_mask): (usize, u64), active: &[bool]| -> ScannedFileBatchItem {
         let f_entry = &files[file_idx];
         let mut hits_for_file = vec![PerQueryFileHits::default(); q_len];
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return (file_idx, None, hits_for_file);
+            return (file_idx, None, Vec::new(), hits_for_file);
         }
         let Some((text_arc, line_ends)) = load_cached_search_entry(&f_entry.abs_path) else {
-            return (file_idx, None, hits_for_file);
+            return (file_idx, None, Vec::new(), hits_for_file);
         };
         let search_str: &str = text_arc.as_ref();
         let query_enabled =
@@ -2625,12 +2624,18 @@ fn execute_query_group_single_pass(
             }
         }
 
+        let has_lines = hits_for_file.iter().any(|h| h.first_span.is_some() || !h.matches.is_empty());
+        let inline_test_ranges = if has_lines && f_entry.grammar == GrammarId::Rust {
+            rust_cfg_test_line_ranges(search_str)
+        } else {
+            Vec::new()
+        };
         let retain_text = if should_retain_chunk_text(&hits_for_file, queries, query_enabled) {
             Some(text_arc)
         } else {
             None
         };
-        (file_idx, retain_text, hits_for_file)
+        (file_idx, retain_text, inline_test_ranges, hits_for_file)
     };
 
     let mut total_matches_by_q = vec![0usize; q_len];
@@ -2639,15 +2644,19 @@ fn execute_query_group_single_pass(
         .iter()
         .map(|q| Vec::with_capacity(q.max_results.min(64)))
         .collect();
+    let mut collected_inline_test_by_q: Vec<Vec<bool>> = queries
+        .iter()
+        .map(|q| Vec::with_capacity(q.max_results.min(64)))
+        .collect();
     let mut matched_files_by_q: Vec<Vec<String>> = (0..q_len).map(|_| Vec::new()).collect();
 
-    type ScannedFileBatchItem = (usize, Option<Arc<str>>, Vec<PerQueryFileHits>);
     let merge_batch_results =
         |batch_res: &[ScannedFileBatchItem],
          total_matches_by_q: &mut [usize],
          collected_by_q: &mut [Vec<SearchMatch>],
+         collected_inline_test_by_q: &mut [Vec<bool>],
          matched_files_by_q: &mut [Vec<String>]| {
-            for &(fi, ref text_opt, ref file_vec) in batch_res {
+            for &(fi, ref text_opt, ref test_ranges, ref file_vec) in batch_res {
                 for (qi, q) in queries.iter().enumerate() {
                     let fh = &file_vec[qi];
                     if fh.count == 0 {
@@ -2657,15 +2666,22 @@ fn execute_query_group_single_pass(
                     match q.output_mode {
                         SearchOutputMode::Content => {
                             let collected = &mut collected_by_q[qi];
+                            let collected_tests = &mut collected_inline_test_by_q[qi];
                             let pool_cap = q.max_results;
                             if collected.len() < pool_cap {
                                 if let Some(first_sp) = fh.first_span {
                                     if let Some(text_arc) = text_opt.as_ref() {
                                         let rel = &files[fi].rel_path;
                                         let push_span =
-                                            |sp: InlineMatchSpan, out: &mut Vec<SearchMatch>| {
+                                            |sp: InlineMatchSpan,
+                                             out: &mut Vec<SearchMatch>,
+                                             out_tests: &mut Vec<bool>| {
                                                 let raw = &text_arc
                                                     [sp.start as usize..sp.end as usize];
+                                                out_tests.push(line_in_ranges(
+                                                    sp.line as usize,
+                                                    test_ranges,
+                                                ));
                                                 out.push(SearchMatch {
                                                     scope: None,
                                                     path: rel.clone(),
@@ -2674,17 +2690,21 @@ fn execute_query_group_single_pass(
                                                     text: clip_match_line(raw, sp.col as usize),
                                                 });
                                             };
-                                        push_span(first_sp, collected);
+                                        push_span(first_sp, collected, collected_tests);
                                         for &sp in &fh.extra_spans {
                                             if collected.len() >= pool_cap {
                                                 break;
                                             }
-                                            push_span(sp, collected);
+                                            push_span(sp, collected, collected_tests);
                                         }
                                     }
                                 } else if !fh.matches.is_empty() {
                                     let needed = pool_cap - collected.len();
-                                    collected.extend(fh.matches.iter().take(needed).cloned());
+                                    for m in fh.matches.iter().take(needed) {
+                                        collected_tests
+                                            .push(line_in_ranges(m.line, test_ranges));
+                                        collected.push(m.clone());
+                                    }
                                 }
                             }
                         }
@@ -2761,6 +2781,7 @@ fn execute_query_group_single_pass(
             &chunk_res,
             &mut total_matches_by_q,
             &mut collected_by_q,
+            &mut collected_inline_test_by_q,
             &mut matched_files_by_q,
         );
         drop(chunk_res);
@@ -2788,8 +2809,10 @@ fn execute_query_group_single_pass(
     let mut final_items = Vec::with_capacity(q_len);
     for (qi, q) in queries.iter().enumerate() {
         let pool = std::mem::take(&mut collected_by_q[qi]);
+        let inline_tests = std::mem::take(&mut collected_inline_test_by_q[qi]);
         let pool_len = pool.len();
-        let (matches, mut not_shown) = select_ranked_matches(pool, q.result_cap);
+        let (matches, mut not_shown) =
+            select_ranked_matches_with_inline_tests(pool, &inline_tests, q.result_cap);
         if q.output_mode == SearchOutputMode::Content
             && total_matches_by_q[qi] > pool_len
             && !count_truncated_by_q[qi]
@@ -2814,6 +2837,241 @@ fn execute_query_group_single_pass(
         anyhow::bail!("explore scan cancelled");
     }
     Ok(final_items)
+}
+
+/// Scans a Rust source file for top-level `#[cfg(test)]` / `#[cfg(all(test, ...))]`
+/// blocks and returns their 1-based inclusive `(start_line, end_line)` spans.
+/// Tracks string literals, raw strings, char literals, and nested block comments so
+/// braces inside test fixtures cannot prematurely close a test block.
+fn rust_cfg_test_line_ranges(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains("cfg(") || !text.contains("test") {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut in_block_comment: usize = 0;
+    let mut in_string = false;
+    let mut in_raw_string: Option<usize> = None;
+    let mut pending_cfg = false;
+    let mut active_start: Option<usize> = None;
+    let mut brace_depth: i32 = 0;
+    let mut saw_open_brace = false;
+
+    let scan_code_slice = |slice: &str,
+                           in_block_comment: &mut usize,
+                           in_string: &mut bool,
+                           in_raw_string: &mut Option<usize>,
+                           count_braces: bool,
+                           brace_depth: &mut i32,
+                           saw_open_brace: &mut bool| -> bool {
+        let bytes = slice.as_bytes();
+        let n = bytes.len();
+        let mut i = 0;
+        let mut saw_semicolon = false;
+        while i < n {
+            if let Some(hashes) = *in_raw_string {
+                if bytes[i] == b'"' {
+                    let mut h = 0;
+                    while i + 1 + h < n && h < hashes && bytes[i + 1 + h] == b'#' {
+                        h += 1;
+                    }
+                    if h == hashes {
+                        *in_raw_string = None;
+                        i += 1 + hashes;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if *in_string {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(n);
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    *in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if *in_block_comment > 0 {
+                if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    *in_block_comment += 1;
+                    i += 2;
+                } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    *in_block_comment -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                *in_block_comment += 1;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'r'
+                && (i == 0
+                    || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+                    || (bytes[i - 1] == b'b'
+                        && (i == 1
+                            || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'))))
+            {
+                let mut j = i + 1;
+                while j < n && bytes[j] == b'#' {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'"' {
+                    *in_raw_string = Some(j - (i + 1));
+                    i = j + 1;
+                    continue;
+                }
+            }
+            if bytes[i] == b'"' {
+                *in_string = true;
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                if i + 2 < n && bytes[i + 1] == b'\\' {
+                    let mut j = i + 2;
+                    let limit = (i + 14).min(n);
+                    while j < limit {
+                        if bytes[j] == b'\'' {
+                            i = j + 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if j < limit {
+                        continue;
+                    }
+                } else if i + 2 < n && bytes[i + 2] == b'\'' && bytes[i + 1] != b'\'' {
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if count_braces {
+                if bytes[i] == b'{' {
+                    *brace_depth += 1;
+                    *saw_open_brace = true;
+                } else if bytes[i] == b'}' {
+                    *brace_depth -= 1;
+                } else if bytes[i] == b';' {
+                    saw_semicolon = true;
+                }
+            }
+            i += 1;
+        }
+        saw_semicolon
+    };
+
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw.trim();
+        let in_literal_or_comment = in_block_comment > 0 || in_string || in_raw_string.is_some();
+
+        if let Some(start) = active_start {
+            let saw_semi = scan_code_slice(
+                raw,
+                &mut in_block_comment,
+                &mut in_string,
+                &mut in_raw_string,
+                true,
+                &mut brace_depth,
+                &mut saw_open_brace,
+            );
+            if (saw_open_brace && brace_depth <= 0) || (!saw_open_brace && saw_semi) {
+                ranges.push((start, line_no));
+                active_start = None;
+                brace_depth = 0;
+                saw_open_brace = false;
+            }
+            continue;
+        }
+
+        if !in_literal_or_comment
+            && raw.len().saturating_sub(trimmed.len()) <= 4
+            && (trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test,"))
+        {
+            pending_cfg = true;
+            let rest = trimmed.split_once(']').map(|(_, r)| r.trim()).unwrap_or("");
+            if !rest.is_empty() && !rest.starts_with('#') && !rest.starts_with("//") {
+                pending_cfg = false;
+                active_start = Some(line_no);
+                brace_depth = 0;
+                saw_open_brace = false;
+                let saw_semi = scan_code_slice(
+                    rest,
+                    &mut in_block_comment,
+                    &mut in_string,
+                    &mut in_raw_string,
+                    true,
+                    &mut brace_depth,
+                    &mut saw_open_brace,
+                );
+                if (saw_open_brace && brace_depth <= 0) || (!saw_open_brace && saw_semi) {
+                    ranges.push((line_no, line_no));
+                    active_start = None;
+                    brace_depth = 0;
+                    saw_open_brace = false;
+                }
+            }
+            continue;
+        }
+
+        if pending_cfg && !in_literal_or_comment {
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+                continue;
+            }
+            pending_cfg = false;
+            active_start = Some(line_no);
+            brace_depth = 0;
+            saw_open_brace = false;
+            let saw_semi = scan_code_slice(
+                raw,
+                &mut in_block_comment,
+                &mut in_string,
+                &mut in_raw_string,
+                true,
+                &mut brace_depth,
+                &mut saw_open_brace,
+            );
+            if (saw_open_brace && brace_depth <= 0) || (!saw_open_brace && saw_semi) {
+                ranges.push((line_no, line_no));
+                active_start = None;
+                brace_depth = 0;
+                saw_open_brace = false;
+            }
+            continue;
+        }
+
+        scan_code_slice(
+            raw,
+            &mut in_block_comment,
+            &mut in_string,
+            &mut in_raw_string,
+            false,
+            &mut brace_depth,
+            &mut saw_open_brace,
+        );
+    }
+    if let Some(start) = active_start {
+        ranges.push((start, usize::MAX));
+    }
+    ranges
+}
+
+#[inline]
+fn line_in_ranges(line: usize, ranges: &[(usize, usize)]) -> bool {
+    let index = ranges.partition_point(|&(_, end)| end < line);
+    ranges.get(index).is_some_and(|&(start, _)| start <= line)
 }
 
 fn scan_cap(max_results: usize, output_mode: Option<SearchOutputMode>) -> usize {
@@ -3089,19 +3347,14 @@ pub fn fallback_multiword_lexical_search(
             let lower_text = text.to_ascii_lowercase();
             let path_lower = entry.rel_path.to_ascii_lowercase();
 
-            let mut file_token_mask = 0u8;
+            let mut distinct_file_hits = 0i32;
             let mut path_hits = 0i32;
-            for (ti, tok) in tokens.iter().enumerate() {
-                if path_lower.contains(tok.as_str()) {
-                    file_token_mask |= 1 << ti;
-                    path_hits += 1;
-                } else if lower_text.contains(tok.as_str()) {
-                    file_token_mask |= 1 << ti;
-                }
+            for tok in &tokens {
+                let in_path = path_lower.contains(tok.as_str());
+                path_hits += i32::from(in_path);
+                distinct_file_hits += i32::from(in_path || lower_text.contains(tok.as_str()));
             }
-            let distinct_file_hits = file_token_mask.count_ones() as i32;
-            let min_required = if tokens.len() >= 3 { 2 } else { 2 };
-            if distinct_file_hits < min_required {
+            if distinct_file_hits < 2 {
                 return None;
             }
 
@@ -3110,14 +3363,14 @@ pub fn fallback_multiword_lexical_search(
             } else {
                 0
             };
-            let mut best_in_file: Vec<(i32, usize, usize, &str)> = Vec::new();
+            let mut best_in_file: Vec<(i32, usize, usize, &str)> = Vec::with_capacity(2);
             for (li, (orig_line, low_line)) in text.lines().zip(lower_text.lines()).enumerate() {
                 let mut line_hits = 0i32;
-                let mut first_col = usize::MAX;
+                let mut first_byte = usize::MAX;
                 for tok in &tokens {
                     if let Some(pos) = low_line.find(tok.as_str()) {
                         line_hits += 1;
-                        first_col = first_col.min(pos + 1);
+                        first_byte = first_byte.min(pos);
                     }
                 }
                 if line_hits == 0 {
@@ -3130,13 +3383,17 @@ pub fn fallback_multiword_lexical_search(
                     _ => -20, // comment
                 };
                 let score = distinct_file_hits * 45 + line_hits * 55 + path_hits * 20 + rank_bonus + aux_penalty;
-                best_in_file.push((score, li + 1, first_col.min(orig_line.len().max(1)), orig_line));
+                // Lines arrive in order, so earlier lines win ties.
+                let rank = best_in_file.partition_point(|entry| entry.0 >= score);
+                if rank < 2 {
+                    best_in_file.truncate(1);
+                    best_in_file.insert(rank, (score, li + 1, first_byte, orig_line));
+                }
             }
-            best_in_file.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            best_in_file.truncate(2);
             let out: Vec<(i32, SearchMatch)> = best_in_file
                 .into_iter()
-                .map(|(score, line, col, line_text)| {
+                .map(|(score, line, first_byte, line_text)| {
+                    let col = line_text[..first_byte].chars().count() + 1;
                     (
                         score,
                         SearchMatch {
@@ -3154,6 +3411,9 @@ pub fn fallback_multiword_lexical_search(
         .flatten()
         .collect();
 
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        anyhow::bail!("explore scan cancelled");
+    }
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| a.1.path.cmp(&b.1.path))
@@ -3639,5 +3899,71 @@ mod tests {
                 other => panic!("unexpected result pair at query[{i}]: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn rust_cfg_test_ranges_handle_braces_in_strings_and_demote_inline_tests_in_search() {
+        let src = "\
+pub fn prod_dedup(v: &mut Vec<i32>) {
+    v.dedup();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_dedup_braces() {
+        let _s = \"}\";
+        let _r = r#\"}}}\"#;
+        let _c = '}';
+        let _lt: &'static str = \"dedup\";
+    }
+}
+
+pub fn after_tests_dedup() {}
+";
+        let ranges = rust_cfg_test_line_ranges(src);
+        assert_eq!(ranges, vec![(6, 14)], "exact mod tests line range");
+        assert!(!line_in_ranges(1, &ranges));
+        assert!(line_in_ranges(8, &ranges));
+        assert!(line_in_ranges(12, &ranges));
+        assert!(!line_in_ranges(16, &ranges));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/a_store.rs"),
+            "pub fn init() {}\n\n#[cfg(test)]\nmod tests {\n    fn test_dedup_a() {}\n    fn test_dedup_b() {}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/z_engine.rs"),
+            "pub fn lookup_dedup() -> bool { true }\n",
+        )
+        .unwrap();
+        let resp = execute_explore(
+            root,
+            &ExploreRequest {
+                queries: vec![ExploreQuery::Lexical {
+                    pattern: "dedup".into(),
+                    path: None,
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: None,
+                    output_mode: None,
+                    max_results: Some(1),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ExploreResultItem::Matches { matches, .. } = &resp.results[0] else {
+            panic!("expected Matches");
+        };
+        assert_eq!(matches.len(), 1);
+        assert_eq!(
+            matches[0].path, "src/z_engine.rs",
+            "production def must beat inline #[cfg(test)] fn even when test file sorts earlier"
+        );
     }
 }

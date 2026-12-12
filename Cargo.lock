@@ -1813,7 +1813,6 @@ dependencies = [
  "olem-proto",
  "olem-store",
  "rayon",
- "regex",
  "regex-syntax",
  "serde",
  "serde_json",
