@@ -1023,7 +1023,7 @@ static TRIGRAM_PENDING_SAVES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 const PERSIST_MAGIC: &[u8; 8] = b"OLEMTRI1";
-const PERSIST_FORMAT_VERSION: u32 = 1;
+const PERSIST_FORMAT_VERSION: u32 = 2;
 const PERSIST_RACY_WINDOW_SECS: i64 = 2;
 const PERSIST_HEADER_LEN: usize = 8 + 4 + 1 + 8 + 32;
 

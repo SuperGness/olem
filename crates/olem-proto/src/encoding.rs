@@ -1,5 +1,6 @@
 use encoding_rs::{Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,7 +26,7 @@ pub struct DecodedFile {
     pub line_ending: LineEnding,
     pub had_decode_errors: bool,
     pub mixed_line_endings: bool,
-    raw_mixed_lines: Option<Vec<(String, bool)>>,
+    raw_mixed_text: Option<String>,
 }
 
 impl DecodedFile {
@@ -37,7 +38,7 @@ impl DecodedFile {
             line_ending: LineEnding::Lf,
             had_decode_errors: false,
             mixed_line_endings: false,
-            raw_mixed_lines: None,
+            raw_mixed_text: None,
         }
     }
 
@@ -60,37 +61,34 @@ impl DecodedFile {
             }
         }
 
-        let crlf = raw_text.matches("\r\n").count();
-        let total_lf = raw_text.matches('\n').count();
-        let line_ending = line_ending_from_counts(crlf, total_lf);
-        let mixed_line_endings = crlf > 0 && crlf < total_lf;
-
-        let raw_mixed_lines = if mixed_line_endings {
-            Some(split_raw_lines_with_endings(&raw_text))
+        let (text, line_ending, raw_mixed_text) = if raw_text.as_bytes().contains(&b'\r') {
+            let normalized = raw_text.replace("\r\n", "\n");
+            let crlf = raw_text.len() - normalized.len();
+            let total_lf = normalized.bytes().filter(|&b| b == b'\n').count();
+            let mixed = crlf > 0 && crlf < total_lf;
+            (
+                normalized,
+                line_ending_from_counts(crlf, total_lf),
+                mixed.then_some(raw_text),
+            )
         } else {
-            None
-        };
-
-        let normalized = if crlf > 0 {
-            raw_text.replace("\r\n", "\n")
-        } else {
-            raw_text
+            (raw_text, LineEnding::Lf, None)
         };
 
         Self {
-            text: normalized,
+            text,
             encoding_name: encoding.name().to_string(),
             has_utf8_bom,
             line_ending,
             had_decode_errors,
-            mixed_line_endings,
-            raw_mixed_lines,
+            mixed_line_endings: raw_mixed_text.is_some(),
+            raw_mixed_text,
         }
     }
 
     /// Read-only decoding, exactly equivalent to `from_bytes(bytes).text`, including
     /// BOM detection, legacy fallback and replacement characters. Skips edit-only
-    /// round-trip validation and per-line copies. Never use this to authorize edits.
+    /// round-trip validation and line-ending metadata. Never use this to authorize edits.
     pub fn decode_text(bytes: &[u8]) -> String {
         let (encoding, slice, _, _) = select_encoding(bytes);
         let (text, _) = encoding.decode_without_bom_handling(slice);
@@ -111,22 +109,29 @@ impl DecodedFile {
             ));
         }
 
-        let normalized_lf = if lf_text.contains("\r\n") {
-            lf_text.replace("\r\n", "\n")
+        let normalized_lf = if lf_text.as_bytes().contains(&b'\r') {
+            Cow::Owned(lf_text.replace("\r\n", "\n"))
         } else {
-            lf_text.to_string()
+            Cow::Borrowed(lf_text)
         };
 
-        let with_endings = if let Some(ref orig_lines) = self.raw_mixed_lines {
-            reconstruct_mixed_endings(orig_lines, &normalized_lf, self.line_ending)
+        let with_endings = if let Some(ref original) = self.raw_mixed_text {
+            Cow::Owned(reconstruct_mixed_endings(
+                original,
+                &normalized_lf,
+                self.line_ending,
+            ))
         } else {
             match self.line_ending {
                 LineEnding::Lf => normalized_lf,
-                LineEnding::CrLf => normalized_lf.replace('\n', "\r\n"),
+                LineEnding::CrLf => Cow::Owned(normalized_lf.replace('\n', "\r\n")),
             }
         };
 
         let encoding = Encoding::for_label(self.encoding_name.as_bytes()).unwrap_or(UTF_8);
+        if encoding == UTF_8 && !self.has_utf8_bom {
+            return Ok(with_endings.into_owned().into_bytes());
+        }
         let mut out = Vec::with_capacity(with_endings.len() + 4);
         if self.has_utf8_bom && encoding == UTF_8 {
             out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
@@ -170,70 +175,58 @@ impl DecodedFile {
     }
 }
 
-fn split_raw_lines_with_endings(raw_text: &str) -> Vec<(String, bool)> {
-    let mut out = Vec::new();
-    for seg in raw_text.split_inclusive('\n') {
-        if let Some(stripped) = seg.strip_suffix("\r\n") {
-            out.push((stripped.to_string(), true));
-        } else if let Some(stripped) = seg.strip_suffix('\n') {
-            out.push((stripped.to_string(), false));
-        } else {
-            out.push((seg.to_string(), false));
-        }
-    }
-    out
-}
-
-fn reconstruct_mixed_endings(
-    orig: &[(String, bool)],
-    new_lf: &str,
-    default_ending: LineEnding,
-) -> String {
-    let mut new_segs: Vec<(&str, bool)> = Vec::new();
-    for seg in new_lf.split_inclusive('\n') {
-        if let Some(s) = seg.strip_suffix('\n') {
-            new_segs.push((s, true));
-        } else {
-            new_segs.push((seg, false));
-        }
-    }
-    if !new_lf.ends_with('\n') && !new_lf.is_empty() {
-        // Ensure final non-newline tail is captured if split_inclusive already emitted it
+fn reconstruct_mixed_endings(original: &str, new_lf: &str, default_ending: LineEnding) -> String {
+    fn without_ending(s: &str) -> &str {
+        s.strip_suffix("\r\n")
+            .or_else(|| s.strip_suffix('\n'))
+            .unwrap_or(s)
     }
 
-    let mut prefix = 0usize;
-    while prefix < orig.len() && prefix < new_segs.len() && orig[prefix].0 == new_segs[prefix].0 {
-        prefix += 1;
+    fn same_body((old, new): &(&str, &str)) -> bool {
+        without_ending(old) == new.strip_suffix('\n').unwrap_or(new)
     }
 
-    let mut orig_end = orig.len();
-    let mut new_end = new_segs.len();
-    while orig_end > prefix && new_end > prefix && orig[orig_end - 1].0 == new_segs[new_end - 1].0 {
-        orig_end -= 1;
-        new_end -= 1;
-    }
-
-    let mut out = String::with_capacity(new_lf.len() + new_segs.len());
-    for (idx, &(body, has_nl)) in new_segs.iter().enumerate() {
-        out.push_str(body);
-        if has_nl {
-            let use_crlf = if idx < prefix {
-                orig[idx].1
-            } else if idx >= new_end {
-                let orig_idx = orig_end + (idx - new_end);
-                orig.get(orig_idx)
-                    .map(|x| x.1)
-                    .unwrap_or(default_ending == LineEnding::CrLf)
-            } else {
-                default_ending == LineEnding::CrLf
-            };
-            if use_crlf {
-                out.push_str("\r\n");
-            } else {
+    // Only the final line of a matched region may gain or lose its terminator.
+    fn append_matching(out: &mut String, old: &str, new: &str) {
+        if new.ends_with('\n') {
+            out.push_str(old);
+            if !old.ends_with('\n') {
                 out.push('\n');
             }
+        } else {
+            out.push_str(without_ending(old));
         }
     }
+
+    let (mut old_start, mut new_start) = (0, 0);
+    for (old, new) in original
+        .split_inclusive('\n')
+        .zip(new_lf.split_inclusive('\n'))
+        .take_while(same_body)
+    {
+        old_start += old.len();
+        new_start += new.len();
+    }
+    let (mut old_end, mut new_end) = (original.len(), new_lf.len());
+    for (old, new) in original[old_start..]
+        .split_inclusive('\n')
+        .rev()
+        .zip(new_lf[new_start..].split_inclusive('\n').rev())
+        .take_while(same_body)
+    {
+        old_end -= old.len();
+        new_end -= new.len();
+    }
+
+    let changed = &new_lf[new_start..new_end];
+    let changed = match default_ending {
+        LineEnding::Lf => Cow::Borrowed(changed),
+        LineEnding::CrLf => Cow::Owned(changed.replace('\n', "\r\n")),
+    };
+    let mut out = String::with_capacity(old_start + changed.len() + (original.len() - old_end));
+    append_matching(&mut out, &original[..old_start], &new_lf[..new_start]);
+    out.push_str(&changed);
+    append_matching(&mut out, &original[old_end..], &new_lf[new_end..]);
     out
 }
 
@@ -261,5 +254,55 @@ fn line_ending_from_counts(crlf: usize, total_lf: usize) -> LineEnding {
         LineEnding::CrLf
     } else {
         LineEnding::Lf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_line_endings_preserve_unchanged_sections_and_respect_final_newline() {
+        let source = DecodedFile::from_bytes("同\r\n同\n尾\r\n".as_bytes());
+        for (edited, expected) in [
+            ("同\n同\n尾", "同\r\n同\n尾"),
+            ("同\n插入\n同\n尾", "同\r\n插入\r\n同\n尾"),
+            ("同\n尾\n", "同\r\n尾\r\n"),
+            ("", ""),
+        ] {
+            assert_eq!(source.try_encode_text(edited).unwrap(), expected.as_bytes());
+        }
+        let source = DecodedFile::from_bytes(b"a\r\nb\nc");
+        assert_eq!(source.try_encode_text("a\nb\nc\n").unwrap(), b"a\r\nb\nc\n");
+    }
+
+    #[test]
+    fn utf16_preserves_byte_order_and_rejects_truncated_input() {
+        for little in [true, false] {
+            let encode = |s: &str| {
+                std::iter::once(0xfeff)
+                    .chain(s.encode_utf16())
+                    .flat_map(|u| {
+                        if little {
+                            u.to_le_bytes()
+                        } else {
+                            u.to_be_bytes()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut raw = encode("a\r\nb\n尾");
+            let file = DecodedFile::from_bytes(&raw);
+            assert_eq!(
+                file.try_encode_text("a\n🌍\n尾").unwrap(),
+                encode("a\r\n🌍\r\n尾")
+            );
+            raw.pop();
+            assert!(
+                DecodedFile::from_bytes(&raw)
+                    .try_encode_text("changed")
+                    .is_err()
+            );
+        }
     }
 }

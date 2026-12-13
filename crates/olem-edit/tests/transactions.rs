@@ -54,6 +54,57 @@ fn malformed_revision_is_not_echoed_and_mass_ambiguity_is_bounded() {
 }
 
 #[test]
+fn tolerant_batch_keeps_only_the_terminators_present_in_the_file() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("data.txt");
+    for (replacement, expected) in [
+        ("新", "start\r\n新\r\n新"),
+        ("新\r\n", "start\r\n新\r\n新\r\n"),
+        ("", "start\r\n\r\n"),
+    ] {
+        fs::write(&file, "start\r\n  a\r\n b\r\n a\r\n  b").unwrap();
+        let req = ApplyRequest {
+            edits: vec![block("a\nb", replacement)],
+            ..Default::default()
+        };
+        let response = apply_edits(dir.path(), &req).unwrap();
+        assert_eq!(response.edit_status, EditStatus::Committed, "{response:?}");
+        assert_eq!(fs::read(&file).unwrap(), expected.as_bytes());
+    }
+}
+
+#[test]
+fn mixed_endings_and_changed_ranges_follow_insertions_and_deletions() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("data.txt");
+    let source = "\u{feff}head\r\nold\nlast\r\ntail";
+    for (replacement, expected, range) in [
+        (
+            "新\r\n二",
+            "\u{feff}head\r\n新\r\n二\r\nlast\r\ntail",
+            "L2-L3",
+        ),
+        ("", "\u{feff}head\r\nlast\r\ntail", "L2"),
+    ] {
+        fs::write(&file, source).unwrap();
+        let req = ApplyRequest {
+            edits: vec![FileEdit::ReplaceLines {
+                path: "data.txt".into(),
+                start_line: 2,
+                end_line: 2,
+                replacement: replacement.into(),
+                rev: Some(blake3::hash(source.as_bytes()).to_hex()[..6].to_owned()),
+            }],
+            ..Default::default()
+        };
+        let response = apply_edits(dir.path(), &req).unwrap();
+        assert_eq!(response.edit_status, EditStatus::Committed, "{response:?}");
+        assert_eq!(response.files[0].changed_ranges, [range]);
+        assert_eq!(fs::read(&file).unwrap(), expected.as_bytes());
+    }
+}
+
+#[test]
 fn original_lines_survive_out_of_order_edits_and_multiple_length_changes() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("data.txt");

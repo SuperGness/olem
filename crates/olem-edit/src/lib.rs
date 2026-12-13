@@ -25,6 +25,21 @@ struct ByteEdit {
     inserted_len: usize,
 }
 
+struct Replacement<'a> {
+    start: usize,
+    end: usize,
+    text: &'a str,
+    append_lf: bool,
+}
+
+fn normalize_lf(text: &str) -> Cow<'_, str> {
+    if text.as_bytes().contains(&b'\r') {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 struct StagedFile {
     rel_path: String,
     abs_path: PathBuf,
@@ -105,28 +120,40 @@ impl StagedFile {
         self.syntax.symbols = None;
     }
 
-    fn replace_ranges_batch(&mut self, edits: Vec<(usize, usize, Cow<'_, str>)>) {
-        if edits.is_empty() { return; }
+    // Both callers pass a borrowed slice iterator. Replay it in reverse for
+    // the edit log, then forward to build the text without a second edit array.
+    fn replace_ranges_batch<'a>(
+        &mut self,
+        mut edits: impl DoubleEndedIterator<Item = Replacement<'a>> + ExactSizeIterator + Clone,
+    ) {
+        if edits.len() == 0 { return; }
         if edits.len() == 1 {
-            let (s, e, r) = edits.into_iter().next().unwrap();
-            self.replace_range(s, e, &r);
+            let edit = edits.next().unwrap();
+            let text = if edit.append_lf {
+                Cow::Owned(format!("{}\n", edit.text))
+            } else {
+                Cow::Borrowed(edit.text)
+            };
+            self.replace_range(edit.start, edit.end, &text);
             return;
         }
-        debug_assert!(edits.windows(2).all(|w| w[0].1 <= w[1].0));
         self.syntax.current = None;
-        self.edits_log.extend(edits.iter().rev().map(|(start, end, text)| ByteEdit {
-            pos: *start,
-            deleted_len: end - start,
-            inserted_len: text.len(),
-        }));
-        let del: usize = edits.iter().map(|(s, e, _)| e - s).sum();
-        let ins: usize = edits.iter().map(|(_, _, r)| r.len()).sum();
-        let mut rebuilt = String::with_capacity(self.current_text.len() - del + ins);
+        self.edits_log.reserve(edits.len());
+        let mut size = self.current_text.len();
+        for edit in edits.clone().rev() {
+            let deleted_len = edit.end - edit.start;
+            let inserted_len = edit.text.len() + usize::from(edit.append_lf);
+            size = size - deleted_len + inserted_len;
+            self.edits_log.push(ByteEdit { pos: edit.start, deleted_len, inserted_len });
+        }
+        let mut rebuilt = String::with_capacity(size);
         let mut cursor = 0usize;
-        for (s, e, rep) in &edits {
-            rebuilt.push_str(&self.current_text[cursor..*s]);
-            rebuilt.push_str(rep);
-            cursor = *e;
+        for edit in edits {
+            debug_assert!(cursor <= edit.start);
+            rebuilt.push_str(&self.current_text[cursor..edit.start]);
+            rebuilt.push_str(edit.text);
+            if edit.append_lf { rebuilt.push('\n'); }
+            cursor = edit.end;
         }
         rebuilt.push_str(&self.current_text[cursor..]);
         self.current_text = rebuilt;
@@ -580,7 +607,7 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
                     if !*overwrite && (staged_file.existed_before || !staged_file.edits_log.is_empty()) {
                         Err(anyhow::anyhow!("target file '{}' already exists (set overwrite=true to replace)", staged_file.rel_path))
                     } else {
-                        let norm = create.replace("\r\n", "\n");
+                        let norm = normalize_lf(create);
                         staged_file.replace_range(0, staged_file.current_text.len(), &norm);
                         Ok(())
                     }
@@ -595,7 +622,7 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
                         (None, _) => Err(anyhow::anyhow!("fast_apply_draft unavailable: no inference sidecar configured")),
                         (_, None) => Err(anyhow::anyhow!("fast_apply_draft sidecar merge failed: invalid sidecar timeout")),
                         (Some(cfg), Some(dl)) => sidecar::merge_fast_apply_draft_with_deadline(cfg, &staged_file.rel_path, &staged_file.current_text, draft, dl)
-                            .map(|m| staged_file.replace_range(0, staged_file.current_text.len(), &m.replace("\r\n", "\n")))
+                            .map(|m| staged_file.replace_range(0, staged_file.current_text.len(), &normalize_lf(&m)))
                             .map_err(|e| anyhow::anyhow!("fast_apply_draft sidecar merge failed: {e:#}")),
                     }
                 }
@@ -929,11 +956,22 @@ fn resolve_target_path(canon_root: &Path, rel: &str, allow_missing: bool) -> Res
     anyhow::bail!("cannot resolve parent directory for '{rel}'")
 }
 
+fn indexed_lines<'a>(text: &'a str, offsets: &'a [usize]) -> impl DoubleEndedIterator<Item = &'a str> + Clone {
+    (0..line_count_from_offsets(offsets, text.len())).map(move |i| {
+        let end = offsets.get(i + 1).copied().unwrap_or(text.len());
+        let line = &text[offsets[i]..end];
+        match line.strip_suffix('\n') {
+            Some(body) => body.strip_suffix('\r').unwrap_or(body),
+            None => line,
+        }
+    })
+}
+
 fn compute_post_edit_locations(file: &mut StagedFile) -> (Vec<String>, Vec<String>) {
     let new_count = line_count_from_offsets(&file.line_offsets, file.current_text.len());
     if new_count == 0 || file.current_text == file.decoded.text { return (vec![], vec![]); }
-    let old = file.decoded.text.lines();
-    let new = file.current_text.lines();
+    let old = indexed_lines(&file.decoded.text, &file.original_line_offsets);
+    let new = indexed_lines(&file.current_text, &file.line_offsets);
     let prefix = old.clone().zip(new.clone()).take_while(|(a, b)| a == b).count();
     let suffix = old.rev().zip(new.rev())
         .take(file.original_line_count().min(new_count) - prefix)
@@ -1078,9 +1116,12 @@ fn format_block_failure_context(text: &str, target: &str, hint_line: Option<usiz
     format!("\nActual file lines near L{}-L{}:\n{}", center.saturating_sub(2).max(1), (center + 2).min(lines.len()), numbered_context_snippet(text, center, 2))
 }
 
-fn resolve_block_spans<'a>(
-    file: &StagedFile, idx: usize, block: &TextBlock, target: &str, replacement: &'a str,
-) -> Result<Vec<(usize, usize, Cow<'a, str>)>> {
+struct BlockMatches {
+    ranges: Vec<(usize, usize)>,
+    tolerant: bool,
+}
+
+fn resolve_block_spans(file: &StagedFile, idx: usize, block: &TextBlock, target: &str) -> Result<BlockMatches> {
     const MAX_DRIFT_LINES: usize = 50;
     let check_ambiguity = |hits: &[(usize, usize)], kind: &str| -> Result<()> {
         if hits.len() > 1 && !block.replace_all {
@@ -1093,36 +1134,28 @@ fn resolve_block_spans<'a>(
         }
         Ok(())
     };
-    let rep_for_tolerant = |s: usize, e: usize| {
-        let r = if file.current_text[s..e].ends_with('\n') && !replacement.ends_with('\n') {
-            Cow::Owned(format!("{replacement}\n"))
-        } else {
-            Cow::Borrowed(replacement)
-        };
-        (s, e, r)
-    };
     let (scope_start, scope_end) = file.line_bounds_to_byte_range(block.start_line, block.end_line);
     let exact_hits: Vec<_> = file.current_text[scope_start..scope_end].match_indices(target)
         .map(|(o, _)| (scope_start + o, scope_start + o + target.len())).collect();
     if !exact_hits.is_empty() {
         check_ambiguity(&exact_hits, "target")?;
-        return Ok(exact_hits.into_iter().map(|(s, e)| (s, e, Cow::Borrowed(replacement))).collect());
+        return Ok(BlockMatches { ranges: exact_hits, tolerant: false });
     }
     let tolerant_hits = find_whitespace_tolerant_matches(&file.current_text, &file.line_offsets, target, block.start_line, block.end_line);
     if !tolerant_hits.is_empty() {
         check_ambiguity(&tolerant_hits, "whitespace-tolerant match")?;
-        return Ok(tolerant_hits.into_iter().map(|(s, e)| rep_for_tolerant(s, e)).collect());
+        return Ok(BlockMatches { ranges: tolerant_hits, tolerant: true });
     }
     if block.start_line.is_some() || block.end_line.is_some() {
         let hint_line = block.start_line.or(block.end_line).unwrap_or(1);
         let mut full_exact = file.current_text.match_indices(target);
         if let Some((pos, _)) = full_exact.next() && full_exact.next().is_none()
             && file.byte_offset_to_line(pos).abs_diff(hint_line) <= MAX_DRIFT_LINES {
-            return Ok(vec![(pos, pos + target.len(), replacement.into())]);
+            return Ok(BlockMatches { ranges: vec![(pos, pos + target.len())], tolerant: false });
         }
         let full_tol = find_whitespace_tolerant_matches(&file.current_text, &file.line_offsets, target, None, None);
         if full_tol.len() == 1 && file.byte_offset_to_line(full_tol[0].0).abs_diff(hint_line) <= MAX_DRIFT_LINES {
-            return Ok(vec![rep_for_tolerant(full_tol[0].0, full_tol[0].1)]);
+            return Ok(BlockMatches { ranges: full_tol, tolerant: true });
         }
     }
     let sym_hint = if !target.contains('\n') && (target.contains("::") || ["impl ", "fn ", "pub fn "].iter().any(|p| target.starts_with(p))) {
@@ -1135,9 +1168,19 @@ fn apply_block_replacements(file: &mut StagedFile, blocks: &[TextBlock]) -> Resu
     anyhow::ensure!(!blocks.is_empty(), "empty blocks list for '{}'", file.rel_path);
     for (idx, block) in blocks.iter().enumerate() {
         block.validate().map_err(|reason| anyhow::anyhow!("{} blocks[{idx}] {reason}", file.rel_path))?;
-        let (target, replacement) = (block.target.replace("\r\n", "\n"), block.replacement.replace("\r\n", "\n"));
-        let resolved = resolve_block_spans(file, idx, block, &target, &replacement)?;
-        file.replace_ranges_batch(resolved);
+        let target = normalize_lf(&block.target);
+        let replacement = normalize_lf(&block.replacement);
+        let hits = resolve_block_spans(file, idx, block, &target)?;
+        // Tolerant matches span entire lines. Only the last line can lack LF.
+        let preserve_lf = hits.tolerant && !replacement.ends_with('\n');
+        let text_len = file.current_text.len();
+        let final_lf = file.current_text.ends_with('\n');
+        file.replace_ranges_batch(hits.ranges.iter().map(|&(start, end)| Replacement {
+            start,
+            end,
+            text: &replacement,
+            append_lf: preserve_lf && (end < text_len || final_lf),
+        }));
     }
     Ok(())
 }
@@ -1160,8 +1203,8 @@ fn infer_blocks_reread_range_for_text(text: &str, blocks: &[TextBlock]) -> (usiz
             max_l = max_l.max(e);
             continue;
         }
-        let norm_t = b.target.replace("\r\n", "\n");
-        if let Some(pos) = text.find(&norm_t) {
+        let norm_t = normalize_lf(&b.target);
+        if let Some(pos) = text.find(norm_t.as_ref()) {
             let text_len = text.len();
             let s = byte_offset_to_line_indexed(&line_offsets, text_len, pos);
             let e = byte_offset_to_line_indexed(
@@ -1243,7 +1286,7 @@ fn try_snap_trailing_closers(file: &mut StagedFile, file_edits: &[&FileEdit]) ->
         let FileEdit::ReplaceLines { path, start_line, end_line, replacement, rev } = edit else { return None };
         let mut end = *end_line;
         if end < line_count {
-            let norm = replacement.replace("\r\n", "\n");
+            let norm = normalize_lf(replacement);
             let last = norm.trim_end_matches('\n').rsplit('\n').next().unwrap_or("").trim_end();
             let (s, e) = file.original_line_bounds_to_byte_range(Some(end + 1), Some(end + 1));
             let next = file.decoded.text[s..e].trim_end();
@@ -1270,12 +1313,11 @@ fn apply_line_replacements_batch(file: &mut StagedFile, edits: &[&FileEdit]) -> 
         let FileEdit::ReplaceLines { start_line, end_line, replacement, .. } = edit else { continue };
         anyhow::ensure!(*start_line >= 1 && *start_line <= *end_line && *end_line <= line_count, "line range L{start_line}-L{end_line} is out of range for '{path}' ({line_count} lines)");
         let (old_s, old_e) = file.original_line_bounds_to_byte_range(Some(*start_line), Some(*end_line));
-        let ended_nl = file.decoded.text[old_s..old_e].ends_with('\n');
-        let mut rep = replacement.replace("\r\n", "\n");
-        if ended_nl && !rep.is_empty() && !rep.ends_with('\n') { rep.push('\n'); }
-        batch.push((old_s, old_e, (start_line, end_line, rep)));
+        let append_lf = !replacement.is_empty() && !replacement.ends_with('\n')
+            && file.decoded.text[old_s..old_e].ends_with('\n');
+        batch.push((old_s, old_e, (start_line, end_line), normalize_lf(replacement), append_lf));
     }
-    batch.sort_by_key(|(s, e, _)| (*s, *e));
+    batch.sort_by_key(|(s, e, ..)| (*s, *e));
     if let Some(pair) = batch.windows(2).find(|pair| pair[0].1 > pair[1].0) {
         let line = file.original_line_offsets.partition_point(|&offset| offset <= pair[1].0);
         anyhow::bail!("{path} line range starting at L{line} overlaps an earlier edit in this request");
@@ -1286,7 +1328,7 @@ fn apply_line_replacements_batch(file: &mut StagedFile, edits: &[&FileEdit]) -> 
     for run in file.edits_log.chunk_by(|right, left| left.pos + left.deleted_len <= right.pos) {
         let mut previous = run.iter().rev().peekable();
         let (mut removed, mut added) = (0, 0);
-        for (start, end, (first, last, _)) in &mut batch {
+        for (start, end, (first, last), ..) in &mut batch {
             while let Some(edit) = previous.next_if(|edit| edit.pos + edit.deleted_len <= *start) {
                 removed += edit.deleted_len;
                 added += edit.inserted_len;
@@ -1298,7 +1340,9 @@ fn apply_line_replacements_batch(file: &mut StagedFile, edits: &[&FileEdit]) -> 
             *end = *end - removed + added;
         }
     }
-    file.replace_ranges_batch(batch.into_iter().map(|(s, e, (_, _, rep))| (s, e, Cow::Owned(rep))).collect());
+    file.replace_ranges_batch(batch.iter().map(|&(start, end, _, ref text, append_lf)| {
+        Replacement { start, end, text, append_lf }
+    }));
     Ok(())
 }
 

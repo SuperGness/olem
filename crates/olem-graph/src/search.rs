@@ -269,39 +269,20 @@ pub(crate) fn decode_file_bytes_for_search(bytes: &[u8]) -> Option<String> {
     if bytes.len() > MAX_SEARCHABLE_FILE_BYTES {
         return None;
     }
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        let body = &bytes[3..];
+    let utf16_bom = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
+    if !utf16_bom {
         if body.contains(&0) {
             return None;
         }
         if let Ok(s) = std::str::from_utf8(body) {
-            Some(s.to_string())
-        } else {
-            let dec = DecodedFile::from_bytes(bytes);
-            if dec.had_decode_errors || dec.text.contains('\0') {
-                return None;
-            }
-            Some(dec.text)
+            return Some(s.to_string());
         }
-    } else if !bytes.contains(&0) {
-        if let Ok(s) = std::str::from_utf8(bytes) {
-            Some(s.to_string())
-        } else {
-            let dec = DecodedFile::from_bytes(bytes);
-            if dec.had_decode_errors || dec.text.contains('\0') {
-                return None;
-            }
-            Some(dec.text)
-        }
-    } else if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         let dec = DecodedFile::from_bytes(bytes);
-        if dec.had_decode_errors || dec.text.contains('\0') {
-            return None;
-        }
-        Some(dec.text)
-    } else {
-        None
+        return (!dec.text.contains('\0')).then_some(dec.text);
     }
+    let dec = DecodedFile::from_bytes(bytes);
+    (!dec.had_decode_errors && !dec.text.contains('\0')).then_some(dec.text)
 }
 
 /// Loads a text file's decoded contents, reusing a 16-shard memory cache ONLY when live
@@ -3844,6 +3825,56 @@ fn rel_display_with_canon(canon_root: &Path, full: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_finds_matches_in_files_with_invalid_utf8_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("latin1.rs"), b"// caf\xe9 comment\nfn NEEDLE_LATIN() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("gbk.rs"),
+            b"// \xb1\xe4\xc1\xbf \xd5\xe2\xca\xc7\xd6\xd0\xce\xc4\nfn NEEDLE_GBK() {}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("nul.rs"), b"fn NEEDLE_NUL() {}\n\0\0binary\n").unwrap();
+        std::fs::write(dir.path().join("utf8.rs"), "// h\u{e9}llo\nfn NEEDLE_UTF8() {}\n").unwrap();
+        for query in [
+            ExploreQuery::Lexical {
+                pattern: "NEEDLE".into(),
+                path: None,
+                glob: None,
+                case_sensitive: None,
+                word: None,
+                output_mode: Some(SearchOutputMode::Content),
+                max_results: None,
+            },
+            ExploreQuery::Regex {
+                pattern: "NEEDLE_[A-Z0-9]+".into(),
+                path: None,
+                glob: None,
+                case_sensitive: None,
+                word: None,
+                output_mode: Some(SearchOutputMode::Content),
+                max_results: None,
+            },
+        ] {
+            let response = execute_explore(
+                dir.path(),
+                &ExploreRequest {
+                    queries: vec![query],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let ExploreResultItem::Matches { matches, .. } = &response.results[0] else {
+                panic!("expected matches, got {:?}", response.results[0]);
+            };
+            let mut paths: Vec<&str> = matches.iter().map(|m| m.path.as_str()).collect();
+            paths.sort();
+            assert_eq!(paths, ["gbk.rs", "latin1.rs", "utf8.rs"], "{matches:?}");
+            let latin1 = matches.iter().find(|m| m.path == "latin1.rs").unwrap();
+            assert!(latin1.text.contains("fn NEEDLE_LATIN() {}"), "{}", latin1.text);
+        }
+    }
 
     #[test]
     fn small_root_walk_observes_creates_and_deletes_without_an_event_stream() {
