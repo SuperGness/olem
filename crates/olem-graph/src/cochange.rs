@@ -57,31 +57,64 @@ fn normalize_rel(p: &str) -> String {
     p.replace('\\', "/").trim_start_matches("./").to_string()
 }
 
-/// Checks in `O(|targets| * depth)` whether any target path's blob OID changed between `old_tree`
-/// and `new_tree`, letting us skip ~95% of unrelated monorepo commits without running `gix::diff::tree`.
+/// Walks each target path down both trees in lockstep and compares `(oid, mode)` per component:
+/// an identical entry means an identical rest of the path, so unrelated commits decode no
+/// objects beyond the already-loaded root trees.
 fn any_target_oid_changed(
+    repo: &gix::Repository,
     old_tree: &gix::Tree<'_>,
     new_tree: &gix::Tree<'_>,
     target_paths: &[String],
 ) -> bool {
-    for rel in target_paths {
-        let old_oid = old_tree
-            .lookup_entry_by_path(rel)
-            .ok()
-            .flatten()
-            .map(|e| e.object_id());
-        let new_oid = new_tree
-            .lookup_entry_by_path(rel)
-            .ok()
-            .flatten()
-            .map(|e| e.object_id());
-        if old_oid != new_oid {
-            return true;
-        }
-    }
-    false
+    target_paths.iter().any(|rel| {
+        let comps: Vec<&[u8]> = Path::new(rel)
+            .components()
+            .map(|c| c.as_os_str().as_encoded_bytes())
+            .collect();
+        target_changed_on_spine(repo, Some(old_tree), Some(new_tree), &comps)
+    })
 }
 
+fn target_changed_on_spine(
+    repo: &gix::Repository,
+    old: Option<&gix::Tree<'_>>,
+    new: Option<&gix::Tree<'_>>,
+    comps: &[&[u8]],
+) -> bool {
+    let Some((&name, rest)) = comps.split_first() else {
+        return false;
+    };
+    let entry = |tree: Option<&gix::Tree<'_>>| {
+        tree.and_then(|t| t.find_entry(name))
+            .map(|e| (e.object_id(), e.mode()))
+    };
+    let (old_entry, new_entry) = (entry(old), entry(new));
+    if old_entry == new_entry {
+        return false;
+    }
+    if rest.is_empty() {
+        return old_entry.map(|e| e.0) != new_entry.map(|e| e.0);
+    }
+    let subtree = |e: Option<(gix::ObjectId, gix::objs::tree::EntryMode)>| {
+        let (id, mode) = e?;
+        if !mode.is_tree() {
+            return None;
+        }
+        repo.find_object(id).ok()?.try_into_tree().ok()
+    };
+    let (old_sub, new_sub) = (subtree(old_entry), subtree(new_entry));
+    match (&old_sub, &new_sub) {
+        (None, None) => false,
+        (Some(only), None) | (None, Some(only)) => only
+            .lookup_entry(rest.iter().copied())
+            .ok()
+            .flatten()
+            .is_some(),
+        (Some(_), Some(_)) => {
+            target_changed_on_spine(repo, old_sub.as_ref(), new_sub.as_ref(), rest)
+        }
+    }
+}
 /// Computes Git historical co-change coupling for `target_files` using pure in-memory `gix`:
 /// - Walks up to `COCHANGE_MAX_COMMITS` (1,000) commits from `HEAD`.
 /// - Spine-prunes commits whose target blob OIDs are identical in parent & child trees (`O(|Targets|*Depth)`).
@@ -138,6 +171,10 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
     let mut co_counts: HashMap<(u32, u32), usize> = HashMap::new();
     let mut pair_commits: HashMap<(u32, u32), Vec<gix::ObjectId>> = HashMap::new();
 
+    // `(commit id, its tree)` of the previous commit's first parent, so the next walked commit
+    // does not decode the same tree again.
+    let mut kept: Option<(gix::ObjectId, gix::Tree<'_>)> = None;
+
     for (inspected, info_res) in walk.enumerate() {
         if inspected >= COCHANGE_MAX_COMMITS {
             break;
@@ -145,44 +182,63 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
         let Ok(info) = info_res else {
             continue;
         };
-        let Ok(commit) = repo.find_commit(info.id) else {
-            continue;
+        let reused = match kept.take() {
+            Some((id, tree)) if id == info.id => Some(tree),
+            _ => None,
         };
-        let mut parents_iter = commit.parent_ids();
-        let first_parent = parents_iter.next();
-        if parents_iter.next().is_some() {
-            continue; // skip merge commits
-        }
-        let Ok(new_tree) = commit.tree() else {
-            continue;
+        let (first_parent, new_tree) = match reused {
+            Some(tree) if !info.parent_ids.is_empty() => {
+                if info.parent_ids.len() > 1 {
+                    continue; // skip merge commits
+                }
+                (Some(info.parent_ids[0]), tree)
+            }
+            reused => {
+                let Ok(commit) = repo.find_commit(info.id) else {
+                    continue;
+                };
+                let mut parents_iter = commit.parent_ids();
+                let first_parent = parents_iter.next().map(|pid| pid.detach());
+                if parents_iter.next().is_some() {
+                    continue; // skip merge commits
+                }
+                let Some(tree) = reused.or_else(|| commit.tree().ok()) else {
+                    continue;
+                };
+                (first_parent, tree)
+            }
         };
         let old_tree_owned = first_parent
-            .and_then(|pid| pid.object().ok())
+            .and_then(|pid| repo.find_object(pid).ok())
             .and_then(|o| o.peel_to_tree().ok());
-        let old_tree = old_tree_owned.as_ref().unwrap_or(&empty_tree);
 
-        // O(|targets| * depth) subtree-OID spine check skips ~95% of unrelated commits immediately!
-        if !any_target_oid_changed(old_tree, &new_tree, &target_list) {
+        let touched = {
+            let old_tree = old_tree_owned.as_ref().unwrap_or(&empty_tree);
+            // Spine check skips ~95% of unrelated commits without decoding any subtree.
+            if !any_target_oid_changed(&repo, old_tree, &new_tree, &target_list) {
+                None
+            } else {
+                let mut changes = BoundedChanges::default();
+                gix::diff::tree(
+                    TreeRefIter::from_bytes(&old_tree.data, old_tree.id.kind()),
+                    TreeRefIter::from_bytes(&new_tree.data, new_tree.id.kind()),
+                    &mut diff_state,
+                    &repo.objects,
+                    &mut changes,
+                )
+                .ok()
+                .map(|_| changes.touched)
+            }
+        };
+        kept = old_tree_owned.zip(first_parent).map(|(tree, pid)| (pid, tree));
+        let Some(touched) = touched else {
+            continue;
+        };
+        if touched.is_empty() || touched.len() > COCHANGE_MAX_FILES_PER_COMMIT {
             continue;
         }
 
-        let mut changes = BoundedChanges::default();
-        if gix::diff::tree(
-            TreeRefIter::from_bytes(&old_tree.data, old_tree.id.kind()),
-            TreeRefIter::from_bytes(&new_tree.data, new_tree.id.kind()),
-            &mut diff_state,
-            &repo.objects,
-            &mut changes,
-        )
-        .is_err()
-        {
-            continue;
-        }
-        if changes.touched.is_empty() || changes.touched.len() > COCHANGE_MAX_FILES_PER_COMMIT {
-            continue;
-        }
-
-        let touched_ids: Vec<u32> = changes.touched.into_iter().map(&mut intern).collect();
+        let touched_ids: Vec<u32> = touched.into_iter().map(&mut intern).collect();
         for &fid in &touched_ids {
             if target_ids.contains(&fid) {
                 *target_commit_counts.entry(fid).or_insert(0) += 1;
@@ -231,6 +287,7 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.2.support.cmp(&a.2.support))
             .then_with(|| a.2.co_file.cmp(&b.2.co_file))
+            .then_with(|| a.2.target_file.cmp(&b.2.target_file))
     });
 
     for (tid, cid, m) in matches.iter_mut().take(COCHANGE_EXAMPLE_MATCHES) {
@@ -342,4 +399,185 @@ fn cochange_example_in_repo(
         subject,
         lines,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn any_target_oid_changed_reference(
+        old_tree: &gix::Tree<'_>,
+        new_tree: &gix::Tree<'_>,
+        target_paths: &[String],
+    ) -> bool {
+        for rel in target_paths {
+            let old_oid = old_tree
+                .lookup_entry_by_path(rel)
+                .ok()
+                .flatten()
+                .map(|e| e.object_id());
+            let new_oid = new_tree
+                .lookup_entry_by_path(rel)
+                .ok()
+                .flatten()
+                .map(|e| e.object_id());
+            if old_oid != new_oid {
+                return true;
+            }
+        }
+        false
+    }
+
+
+    fn git(root: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn write(root: &Path, rel: &str, body: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+
+    fn commit_all(root: &Path, msg: &str) {
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", msg]);
+    }
+
+    fn init_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        (dir, root)
+    }
+
+    fn build_history(root: &Path) {
+        write(root, "a/b/t.rs", "fn t() { 1 }\n");
+        write(root, "a/b/co.rs", "fn co() { 1 }\n");
+        commit_all(root, "add t and co");
+        write(root, "z/other.rs", "fn other() {}\n");
+        commit_all(root, "root-level unrelated");
+        write(root, "a/x.rs", "fn x() {}\n");
+        commit_all(root, "unrelated under a/");
+        write(root, "a/b/t.rs", "fn t() { 2 }\n");
+        write(root, "a/b/co.rs", "fn co() { 2 }\n");
+        commit_all(root, "t+co 1");
+        write(root, "a/b/t.rs", "fn t() { 3 }\n");
+        write(root, "a/b/co.rs", "fn co() { 3 }\n");
+        commit_all(root, "t+co 2");
+        write(root, "a/b/t.rs", "fn t() { 4 }\n");
+        commit_all(root, "t only");
+        std::fs::remove_file(root.join("a/b/t.rs")).unwrap();
+        commit_all(root, "delete t");
+        write(root, "a/b/t.rs", "fn t() { 5 }\n");
+        write(root, "a/b/co.rs", "fn co() { 4 }\n");
+        commit_all(root, "re-add t, change co");
+        std::fs::remove_dir_all(root.join("a/b")).unwrap();
+        write(root, "a/b", "now a file\n");
+        commit_all(root, "directory a/b becomes a file");
+        std::fs::remove_file(root.join("a/b")).unwrap();
+        write(root, "a/b/t.rs", "fn t() { 6 }\n");
+        write(root, "a/b/co.rs", "fn co() { 5 }\n");
+        commit_all(root, "restore directory with t+co");
+        write(root, "top.rs", "fn top() {}\n");
+        commit_all(root, "top only");
+    }
+
+    #[test]
+    fn spine_predicate_matches_reference_on_every_commit_and_pair_is_mined() {
+        let (_dir, root) = init_repo();
+        build_history(&root);
+        let repo = gix::open(&root).unwrap();
+        let empty_tree = repo.empty_tree();
+        let target_sets: [Vec<String>; 5] = [
+            vec!["a/b/t.rs".into()],
+            vec!["a/b/missing.rs".into()],
+            vec!["top.rs".into()],
+            vec!["a/b/t.rs".into(), "z/other.rs".into()],
+            vec!["nope/deep/x.rs".into()],
+        ];
+        let mut seen = 0;
+        let mut changed_somewhere = [false; 5];
+        for info in repo.head_id().unwrap().ancestors().all().unwrap() {
+            let commit = repo.find_commit(info.unwrap().id).unwrap();
+            let new_tree = commit.tree().unwrap();
+            let old_owned = commit
+                .parent_ids()
+                .next()
+                .and_then(|p| p.object().ok())
+                .and_then(|o| o.peel_to_tree().ok());
+            let old_tree = old_owned.as_ref().unwrap_or(&empty_tree);
+            for (i, targets) in target_sets.iter().enumerate() {
+                let want = any_target_oid_changed_reference(old_tree, &new_tree, targets);
+                let got = any_target_oid_changed(&repo, old_tree, &new_tree, targets);
+                assert_eq!(got, want, "commit {} targets {targets:?}", commit.id);
+                changed_somewhere[i] |= want;
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 11);
+        assert_eq!(changed_somewhere, [true, false, true, true, false]);
+
+        // t.rs is touched by commits 1, 4, 5, 6, 7, 8, 9, 10 (total 8); co.rs is touched together
+        // with it by 1, 4, 5, 8, 9, 10 (support 6); commits 6 and 7 touch t.rs without co.rs.
+        let matches = compute_cochanges(&root, &["a/b/t.rs".to_string()]).unwrap();
+        let pair = matches
+            .iter()
+            .find(|m| m.co_file == "a/b/co.rs")
+            .unwrap_or_else(|| panic!("pair missing: {matches:?}"));
+        assert_eq!(pair.target_file, "a/b/t.rs");
+        assert_eq!(pair.support, 6);
+        assert_eq!(pair.total_target_commits, 8);
+        assert!((pair.confidence - 0.75).abs() < 1e-9);
+        assert!(!pair.examples.is_empty());
+    }
+
+    #[test]
+    fn merge_commits_are_skipped_when_mining() {
+        let (_dir, root) = init_repo();
+        let lines = |a: &str, b: &str, c: &str| format!("{a}\nmid\n{b}\nmid2\n{c}\n");
+        write(&root, "a/t.rs", &lines("t0", "t0", "t0"));
+        write(&root, "a/co.rs", &lines("c0", "c0", "c0"));
+        commit_all(&root, "base");
+        write(&root, "a/t.rs", &lines("t1", "t0", "t0"));
+        write(&root, "a/co.rs", &lines("c1", "c0", "c0"));
+        commit_all(&root, "c2");
+        write(&root, "a/t.rs", &lines("t2", "t0", "t0"));
+        write(&root, "a/co.rs", &lines("c2", "c0", "c0"));
+        commit_all(&root, "c3");
+        git(&root, &["checkout", "-q", "-b", "feat"]);
+        write(&root, "a/t.rs", &lines("t2", "t0", "tF"));
+        write(&root, "a/co.rs", &lines("c2", "c0", "cF"));
+        commit_all(&root, "feat change");
+        git(&root, &["checkout", "-q", "main"]);
+        write(&root, "a/t.rs", &lines("tM", "t0", "t0"));
+        write(&root, "a/co.rs", &lines("cM", "c0", "c0"));
+        commit_all(&root, "main change");
+        git(&root, &["merge", "-q", "--no-ff", "-m", "merge feat", "feat"]);
+
+        // Commits touching both files: base, c2, c3, feat change, main change = 5. The merge
+        // commit also differs from its first parent in both files but must be skipped.
+        let matches = compute_cochanges(&root, &["a/t.rs".to_string()]).unwrap();
+        let pair = matches.iter().find(|m| m.co_file == "a/co.rs").unwrap();
+        assert_eq!(pair.support, 5);
+        assert_eq!(pair.total_target_commits, 5);
+        assert!((pair.confidence - 1.0).abs() < 1e-9);
+    }
 }
