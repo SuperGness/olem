@@ -53,10 +53,19 @@ pub fn walk_repo_files(canon_root: &Path, walk_dir: &Path, max_depth: Option<usi
     if let Some(d) = max_depth { builder.max_depth(Some(d)); }
     builder.filter_entry(move |e| {
         let name = e.file_name().to_str();
-        if skip_build_dirs { !matches!(name, Some(".git" | "target" | "node_modules" | ".agents" | ".claude" | ".olem-data")) }
+        if skip_build_dirs { !matches!(name, Some(".git" | "target" | "node_modules" | ".agents" | ".claude" | ".codex" | ".dsh" | ".olem-data")) }
         else { name != Some(".git") }
     });
     builder.build().flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())).map(|e| (e.depth(), e.into_path())).collect()
+}
+
+pub fn is_agent_host_config_rel(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./");
+    if trimmed.split('/').any(|seg| matches!(seg, ".codex" | ".claude" | ".dsh" | ".agents")) {
+        return true;
+    }
+    matches!(trimmed, ".mcp.json" | "AGENTS.md" | "CLAUDE.md" | "GEMINI.md")
 }
 
 pub fn is_aux_or_archive_rel(rel: &str) -> bool {
@@ -245,6 +254,8 @@ pub struct L0RepoMap {
     pub truncated: bool,
     #[serde(default)]
     pub walk_timed_out: bool,
+    #[serde(default)]
+    pub redacted_paths: Vec<String>,
     pub elapsed_ms: u64,
     pub rendered: String,
 }
@@ -260,8 +271,10 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
     let toolchain = detect_toolchain(&canon_root);
     let (scan_deadline, walk_deadline) = (started + Duration::from_millis(budget_ms), started + Duration::from_millis(budget_ms / 2));
 
-    let (mut files, mut timed_out) = (Vec::new(), false);
-    collect_files_fast(&canon_root, &walk_deadline, &mut files, &mut timed_out);
+    let (mut files, mut redacted_paths, mut timed_out) = (Vec::new(), Vec::new(), false);
+    collect_files_fast(&canon_root, &walk_deadline, &mut files, &mut redacted_paths, &mut timed_out);
+    redacted_paths.sort();
+    redacted_paths.dedup();
     let (walk_timed_out, total_files) = (timed_out, files.len());
 
     let mut scored_files: Vec<(i32, String, PathBuf, GrammarId)> = files.into_iter().map(|path| {
@@ -293,12 +306,41 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
         }
         for (idx, deg) in in_degrees.into_iter().enumerate() { scored_files[idx].0 += deg * 15; }
     }
+    if total_files > 20 {
+        let mut order: Vec<usize> = (0..scored_files.len()).collect();
+        order.sort_by(|&ia, &ib| scored_files[ib].0.cmp(&scored_files[ia].0).then_with(|| scored_files[ia].1.cmp(&scored_files[ib].1)));
+        let mut seen_pkgs: HashSet<String> = HashSet::new();
+        for idx in order {
+            if scored_files[idx].0 < 0 {
+                continue;
+            }
+            let (rel, path) = (&scored_files[idx].1, &scored_files[idx].2);
+            let fname = rel.rsplit('/').next().unwrap_or(rel);
+            let mut segs = rel.split('/');
+            let Some((top, pkg)) = segs.next().zip(segs.next()).filter(|(t, _)| matches!(*t, "crates" | "packages" | "apps" | "libs")) else {
+                continue;
+            };
+            let pkg_key = format!("{top}/{pkg}");
+            if seen_pkgs.contains(&pkg_key) {
+                continue;
+            }
+            if is_module_entry_filename(fname)
+                && std::fs::metadata(path).is_ok_and(|m| m.len() <= 2_200)
+            {
+                continue;
+            }
+            seen_pkgs.insert(pkg_key);
+            if scored_files[idx].0 < 40 {
+                scored_files[idx].0 = 42;
+            }
+        }
+    }
     let cmp_scored = |a: &(i32, String, PathBuf, GrammarId), b: &(i32, String, PathBuf, GrammarId)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
     let (base_header, partial_suffix) = (format!("[olem L0 map] toolchain={toolchain} files={total_files}"), format!(" ({budget_ms}ms-partial)"));
     let has_primary = scored_files.iter().any(|(_, rel, _, g)| !is_test_or_meta_rel(rel) && g.is_primary_code() && !is_aux_or_archive_rel(rel));
 
     let (mut body_lines, mut tail_files, mut outlined_dirs, mut nested_leaf_counts) = (Vec::new(), Vec::new(), HashSet::new(), HashMap::new());
-    let (sym_cap, other_reserve, total_scored) = (if total_files <= 20 { 6 } else { 3 }, (max_bytes / 5).min(300), scored_files.len());
+    let (sym_cap, other_reserve, total_scored) = (if total_files <= 20 { 6 } else { 2 }, (max_bytes / 5).min(300), scored_files.len());
     let (mut scanned, mut attempts, mut nested_skips, mut sorted_end, mut idx) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut scan_timed_out, mut partial) = (false, false);
     let mut est_bytes = base_header.len() + 1 + if walk_timed_out { partial_suffix.len() } else { 0 };
@@ -324,6 +366,11 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
             if should_cap_nested_leaf(&rel, &mut nested_leaf_counts) { nested_skips += 1; tail_files.push(rel); continue; }
             attempts += 1;
             if let Some(content) = read_fast_source(&path, limit) && let Some((lc, syms)) = scan_top_symbols_fast(&content, sym_cap, limit) {
+                let fname = rel.rsplit('/').next().unwrap_or(&rel);
+                if total_files > 12 && syms.is_empty() && lc <= 60 && is_module_entry_filename(fname) {
+                    tail_files.push(rel);
+                    continue;
+                }
                 let line = if syms.is_empty() { format!("  {rel} ({lc}L)") } else { format!("  {rel} ({lc}L): {}", syms.join(", ")) };
                 if let Some((par, _)) = rel.rsplit_once('/') { outlined_dirs.insert(par.into()); }
                 est_bytes += line.len() + 1;
@@ -350,10 +397,21 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
         if header.len() + line.len() + 1 > max_bytes { truncated = true; break; }
         header.push_str(&line); header.push('\n');
     }
-    L0RepoMap { root: canon_root, toolchain, total_files, truncated, walk_timed_out, elapsed_ms: started.elapsed().as_millis() as u64, rendered: header.trim_end().to_string() }
+    L0RepoMap { root: canon_root, toolchain, total_files, truncated, walk_timed_out, redacted_paths, elapsed_ms: started.elapsed().as_millis() as u64, rendered: header.trim_end().to_string() }
 }
 
-fn collect_files_fast(root: &Path, deadline: &Instant, out: &mut Vec<PathBuf>, timed_out: &mut bool) {
+fn collect_files_fast(root: &Path, deadline: &Instant, out: &mut Vec<PathBuf>, redacted_out: &mut Vec<String>, timed_out: &mut bool) {
+    if let Ok(rd) = fs::read_dir(root) {
+        for entry in rd.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                let p = entry.path();
+                if is_sensitive_path(&p) {
+                    let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                    redacted_out.push(rel);
+                }
+            }
+        }
+    }
     let (saw_aux, mut visited) = (std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), 0usize);
     for aux_pass in [false, true] {
         if aux_pass && !saw_aux.load(std::sync::atomic::Ordering::Relaxed) { break; }
@@ -381,14 +439,18 @@ fn collect_files_fast(root: &Path, deadline: &Instant, out: &mut Vec<PathBuf>, t
             if entry.file_type().is_some_and(|ft| ft.is_file()) {
                 let path = entry.into_path();
                 let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-                if aux_pass == is_aux_or_archive_rel(&rel) && !is_sensitive_path(&path) { out.push(path); }
+                if is_sensitive_path(&path) {
+                    if !aux_pass { redacted_out.push(rel); }
+                } else if aux_pass == is_aux_or_archive_rel(&rel) {
+                    out.push(path);
+                }
             }
         }
     }
 }
 
 fn skip_fast_dir(name: &str) -> bool {
-    matches!(name, ".git" | "target" | "node_modules" | ".agents" | ".claude" | ".olem-data" | "dist" | "build")
+    matches!(name, ".git" | "target" | "node_modules" | ".agents" | ".claude" | ".codex" | ".dsh" | ".olem-data" | "dist" | "build")
 }
 
 fn read_fast_source(path: &Path, deadline: Option<&Instant>) -> Option<String> {

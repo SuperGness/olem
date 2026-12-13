@@ -19,7 +19,9 @@ pub fn parse_warpgrep_kept_indices(raw: &str, total: usize) -> Option<Vec<usize>
     let cleaned = strip_code_fence(raw.trim());
     let candidate_json = if let Ok(v) = serde_json::from_str::<Value>(cleaned) {
         Some(v)
-    } else if let (Some(l), Some(r)) = (cleaned.find('['), cleaned.rfind(']')) {
+    } else if !cleaned.starts_with(['[', '{', '`'])
+        && let (Some(l), Some(r)) = (cleaned.find('['), cleaned.rfind(']'))
+    {
         (l <= r)
             .then(|| serde_json::from_str::<Value>(&cleaned[l..=r]).ok())
             .flatten()
@@ -40,11 +42,13 @@ pub fn parse_warpgrep_kept_indices(raw: &str, total: usize) -> Option<Vec<usize>
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for item in arr {
-        if let Some(n) = item.as_u64() {
-            let idx = n as usize;
-            if idx < total && seen.insert(idx) {
-                out.push(idx);
-            }
+        // A malformed selection must not turn a successful search into zero hits.
+        let idx = usize::try_from(item.as_u64()?).ok()?;
+        if idx >= total {
+            return None;
+        }
+        if seen.insert(idx) {
+            out.push(idx);
         }
     }
     Some(out)
@@ -70,4 +74,27 @@ fn strip_code_fence(s: &str) -> &str {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_selections_are_distinct_from_an_intentionally_empty_result() {
+        for reply in [
+            "[2]",
+            "[0, -1]",
+            "[0, \"1\"]",
+            r#"{"keep":[0]"#,
+            "```json\n[1]",
+        ] {
+            assert_eq!(parse_warpgrep_kept_indices(reply, 2), None, "{reply}");
+        }
+        assert_eq!(parse_warpgrep_kept_indices("[]", 2), Some(vec![]));
+        assert_eq!(
+            parse_warpgrep_kept_indices(r#"{"keep":[1,1,0]}"#, 2),
+            Some(vec![1, 0])
+        );
+    }
 }

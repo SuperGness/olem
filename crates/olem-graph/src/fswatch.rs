@@ -749,7 +749,11 @@ fn watcher_registry() -> &'static Mutex<HashMap<PathBuf, Arc<platform::PlatformW
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Starts or updates the kernel filesystem watcher for `canon_root`, returning `(active, current_seq)`.
+pub(crate) fn has_root_watcher(canon_root: &Path) -> bool {
+    watcher_registry().lock().contains_key(canon_root)
+}
+
+/// Starts or updates the filesystem watcher and returns its current sequence.
 pub(crate) fn ensure_root_watcher(
     canon_root: &Path,
     dirs: Option<&[(PathBuf, FileStamp)]>,

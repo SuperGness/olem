@@ -30,6 +30,7 @@ const FILE_CACHE_MAX_BYTES_PER_SHARD: usize = 1024 * 1024; // 16 MB total across
 const FILE_HASH_MAX_ENTRIES_PER_SHARD: usize = 8192;
 const WALK_CACHE_MAX_ENTRIES: usize = 64;
 const WALK_CACHE_MAX_WATCHED_DIRS: usize = 65_536;
+const WALK_WATCH_MIN_DIRS: usize = 128;
 const TEXT_MATCHER_CACHE_MAX_ENTRIES: usize = 512;
 pub(crate) const STAT_COHERENCE_LEASE_MS: u64 = 250;
 
@@ -457,7 +458,7 @@ fn is_walk_entry_fresh(canon_root: &Path, is_root_walk: bool, entry: &CachedWalk
     let cur_epoch = current_walk_invalidation_epoch();
     let now_ms = now_monotonic_ms();
     if is_root_walk
-        && entry.watched_dirs.len() >= 128
+        && entry.watched_dirs.len() >= WALK_WATCH_MIN_DIRS
         && entry.verified_epoch.load(Ordering::Relaxed) == cur_epoch
     {
         let saved_seq = entry.watch_seq.load(Ordering::Relaxed);
@@ -488,7 +489,7 @@ fn is_walk_entry_fresh(canon_root: &Path, is_root_walk: bool, entry: &CachedWalk
     {
         return false;
     }
-    let dir_changed = if entry.watched_dirs.len() >= 128 {
+    let dir_changed = if entry.watched_dirs.len() >= WALK_WATCH_MIN_DIRS {
         entry
             .watched_dirs
             .par_iter()
@@ -504,7 +505,7 @@ fn is_walk_entry_fresh(canon_root: &Path, is_root_walk: bool, entry: &CachedWalk
     }
     entry.verified_epoch.store(cur_epoch, Ordering::Relaxed);
     entry.verified_ms.store(now_ms, Ordering::Relaxed);
-    if is_root_walk
+    if is_root_walk && entry.watched_dirs.len() >= WALK_WATCH_MIN_DIRS
         && let crate::fswatch::WatchDelta::Events { latest_seq, .. }
         | crate::fswatch::WatchDelta::Overflow(latest_seq) =
             crate::fswatch::query_watch_delta(canon_root, entry.watch_seq.load(Ordering::Relaxed))
@@ -847,7 +848,7 @@ pub fn execute_explore_indexed_cancellable(
                 output_mode,
                 max_results,
             } => {
-                let cs = case_sensitive.unwrap_or(true);
+                let cs = case_sensitive.unwrap_or_else(|| pattern.chars().any(char::is_uppercase));
                 let wd = word.unwrap_or(false);
                 match compile_text_matcher(pattern, false, cs, wd) {
                     Ok(m) => {
@@ -3183,6 +3184,31 @@ fn execute_files_query(
 ) -> std::result::Result<(usize, Vec<String>), String> {
     let cap = max_results.unwrap_or(DEFAULT_MAX_RESULTS).clamp(1, 200);
     let trimmed = pattern.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('*')
+        .and_then(|s| s.strip_suffix('*'))
+        .filter(|s| !s.is_empty() && !s.contains(['*', '?', '[', '{', '/', '\\']))
+    {
+        let walked = collect_walk_files(canon_root, sub_path, glob, redacted_paths, cancel)
+            .map_err(|e| e.to_string())?;
+        let case_sensitive = inner.bytes().any(|b| b.is_ascii_uppercase());
+        let inner_low = inner.to_ascii_lowercase();
+        let mut matched: Vec<String> = walked
+            .iter()
+            .filter(|e| {
+                if case_sensitive {
+                    e.rel_path.contains(inner)
+                } else {
+                    e.rel_path.to_ascii_lowercase().contains(&inner_low)
+                }
+            })
+            .map(|e| e.rel_path.clone())
+            .collect();
+        matched.sort();
+        let total = matched.len();
+        matched.truncate(cap);
+        return Ok((total, matched));
+    }
     let has_glob_meta = trimmed.contains(['*', '?', '{', '[']);
     let effective_glob = if has_glob_meta && glob.is_none() {
         Some(trimmed)
@@ -3269,12 +3295,12 @@ fn is_fallback_stopword(tok: &str) -> bool {
 }
 
 fn extract_multiword_tokens(pattern: &str) -> Vec<String> {
-    if !pattern.chars().any(char::is_whitespace) {
+    if !pattern.chars().any(|c| c.is_whitespace() || c == '_' || c == '-') {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for raw in pattern.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-        let trimmed = raw.trim_matches('_');
+    for raw in pattern.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let trimmed = raw.trim();
         if trimmed.len() < 2 {
             continue;
         }
@@ -3462,11 +3488,32 @@ fn collect_walk_files(
     redacted_paths: &Mutex<Vec<String>>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Arc<Vec<WalkedFileEntry>>> {
+    let mut resolved_sub: Option<String> = sub_path.map(str::to_string);
     let search_root = match sub_path {
-        Some(p) => resolve_safe_path_with_canon(canon_root, p)
-            .ok_or_else(|| anyhow::anyhow!("path '{p}' is outside workspace or does not exist"))?,
+        Some(p) => match resolve_safe_path_with_canon(canon_root, p) {
+            Some(found) => found,
+            None => {
+                let mut fallback = None;
+                if !p.is_empty() && !p.starts_with('.') && !p.contains(['/', '\\']) {
+                    let mut hits = Vec::new();
+                    for prefix in ["crates", "packages", "src", "apps", "libs"] {
+                        let cand = format!("{prefix}/{p}");
+                        if let Some(res) = resolve_safe_path_with_canon(canon_root, &cand) {
+                            hits.push((cand, res));
+                        }
+                    }
+                    if hits.len() == 1 {
+                        let (cand, res) = hits.remove(0);
+                        resolved_sub = Some(cand);
+                        fallback = Some(res);
+                    }
+                }
+                fallback.ok_or_else(|| anyhow::anyhow!("path '{p}' is outside workspace or does not exist"))?
+            }
+        },
         None => canon_root.to_path_buf(),
     };
+    let eff_sub = resolved_sub.as_deref();
 
     // Fast in-memory glob filtering over the cached `(canon_root, sub_path)` file list:
     // avoids re-walking 50k+ directories on disk whenever a caller passes `glob`!
@@ -3479,7 +3526,7 @@ fn collect_walk_files(
         let mut ob = OverrideBuilder::new(&glob_base);
         ob.add(g).with_context(|| format!("invalid glob '{g}'"))?;
         let ov = ob.build()?;
-        let base_files = collect_walk_files(canon_root, sub_path, None, redacted_paths, cancel)?;
+        let base_files = collect_walk_files(canon_root, eff_sub, None, redacted_paths, cancel)?;
         let filtered: Vec<WalkedFileEntry> = if base_files.len() >= 2048 {
             base_files
                 .par_iter()
@@ -3496,8 +3543,8 @@ fn collect_walk_files(
         return Ok(Arc::new(filtered));
     }
 
-    let cache_key = (canon_root.to_path_buf(), sub_path.map(str::to_string));
-    let is_root_walk = sub_path.is_none();
+    let is_root_walk = eff_sub.is_none();
+    let cache_key = (canon_root.to_path_buf(), resolved_sub);
 
     if let Ok(guard) = walk_cache().read()
         && let Some(entry) = guard.get(&cache_key)
@@ -3533,6 +3580,15 @@ fn collect_walk_files(
     let search_in_node_modules = search_root
         .components()
         .any(|c| c.as_os_str() == "node_modules");
+    let explicit_host_dir = |dir_name: &str| {
+        search_root.components().any(|c| c.as_os_str() == dir_name)
+    };
+    let (in_codex, in_claude, in_dsh, in_agents) = (
+        explicit_host_dir(".codex"),
+        explicit_host_dir(".claude"),
+        explicit_host_dir(".dsh"),
+        explicit_host_dir(".agents"),
+    );
 
     let mut builder = WalkBuilder::new(&search_root);
     crate::map::configure_repo_walker(&mut builder, canon_root, &search_root);
@@ -3540,6 +3596,10 @@ fn collect_walk_files(
         let name = entry.file_name().to_string_lossy();
         match name.as_ref() {
             ".git" | ".olem-data" => false,
+            ".codex" => !entry.file_type().is_some_and(|ft| ft.is_dir()) || in_codex,
+            ".claude" => !entry.file_type().is_some_and(|ft| ft.is_dir()) || in_claude,
+            ".dsh" => !entry.file_type().is_some_and(|ft| ft.is_dir()) || in_dsh,
+            ".agents" => !entry.file_type().is_some_and(|ft| ft.is_dir()) || in_agents,
             "node_modules" => {
                 if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
                     true
@@ -3712,6 +3772,23 @@ fn collect_walk_files(
     } else {
         files.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
     }
+    if search_root.is_dir()
+        && let Ok(rd) = std::fs::read_dir(&search_root)
+    {
+        for entry in rd.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                let p = entry.path();
+                if is_sensitive_path(&p) {
+                    let rel = rel_display_with_canon(canon_root, &p);
+                    if !local_redacted.contains(&rel) {
+                        local_redacted.push(rel);
+                    }
+                }
+            }
+        }
+    }
+    local_redacted.sort();
+    local_redacted.dedup();
     if !local_redacted.is_empty()
         && let Ok(mut guard) = redacted_paths.lock()
     {
@@ -3720,7 +3797,14 @@ fn collect_walk_files(
     let files_arc = Arc::new(files);
 
     if !cache_overflow && !watched_dirs.is_empty() {
-        let init_watch_seq = if is_root_walk {
+        // Small walks already stat every directory. Avoid blocking on FSEventStreamStart
+        // for them, but refresh existing directory filters and keep Linux inotify registration.
+        let init_watch_seq = if is_root_walk
+            && (!cfg!(target_os = "macos")
+                || watched_dirs.len() >= WALK_WATCH_MIN_DIRS
+                || files_arc.len() >= crate::trigram::TRIGRAM_MIN_FILES
+                || crate::fswatch::has_root_watcher(canon_root))
+        {
             crate::fswatch::ensure_root_watcher(canon_root, Some(&watched_dirs)).unwrap_or(0)
         } else {
             0
@@ -3759,6 +3843,23 @@ fn rel_display_with_canon(canon_root: &Path, full: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_root_walk_observes_creates_and_deletes_without_an_event_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let file = root.join("src/a.rs");
+        std::fs::create_dir(root.join("src")).unwrap();
+        assert!(collect_walk_files_cached(&root).unwrap().is_empty());
+        std::fs::write(&file, "fn a() {}").unwrap();
+        let files = collect_walk_files_cached(&root).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].abs_path, file);
+        std::fs::remove_file(file).unwrap();
+        assert!(collect_walk_files_cached(&root).unwrap().is_empty());
+        #[cfg(target_os = "macos")]
+        assert!(!crate::fswatch::has_root_watcher(&root));
+    }
 
     #[test]
     fn explore_keeps_all_matches_when_content_limit_is_near_usize_max() {

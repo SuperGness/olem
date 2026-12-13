@@ -162,7 +162,10 @@ fn is_test_or_bench_match(m: &SearchMatch) -> bool {
 /// Locality band for match prioritization:
 /// 0 = production code, 1 = test/bench/example code or test scope, 2 = docs/prose/archive.
 pub fn match_locality_band(m: &SearchMatch) -> u8 {
-    if crate::map::is_aux_or_archive_rel(&m.path) || is_doc_or_prose_path(&m.path) {
+    if crate::map::is_aux_or_archive_rel(&m.path)
+        || crate::map::is_agent_host_config_rel(&m.path)
+        || is_doc_or_prose_path(&m.path)
+    {
         2
     } else if is_test_or_bench_match(m) {
         1
