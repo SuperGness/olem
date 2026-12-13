@@ -139,6 +139,24 @@ fn semantic_snapshot_bytes(s: &SemanticIndexSnapshot) -> usize {
 
 type WorktreeLockMap = HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>;
 
+fn semantic_read_or_miss<T>(
+    result: Result<Option<T>>,
+    lang: &str,
+    stage: &str,
+    wt_id: &str,
+) -> Option<T> {
+    result.unwrap_or_else(|err| {
+        olem_proto::log_daemon_event(
+            "warn",
+            "semantic_index_unreadable",
+            &format!(
+                "lang={lang} stage={stage} worktree={wt_id} error={err:#}; rebuilding from source"
+            ),
+        );
+        None
+    })
+}
+
 fn worktree_scoped_lock(
     locks_cell: &OnceLock<Mutex<WorktreeLockMap>>,
     root: &Path,
@@ -512,25 +530,31 @@ impl OlemEngine {
         {
             if saved_tree == tree_stamp {
                 if total_items <= SEMANTIC_FULL_LOAD_MAX_ITEMS {
-                    if let Some(cached) =
-                        self.store.load_semantic_index(ctx.wt_id, lang, cfg_hash, tree_stamp).await?
-                    {
+                    if let Some(cached) = semantic_read_or_miss(
+                        self.store.load_semantic_index(ctx.wt_id, lang, cfg_hash, tree_stamp).await,
+                        lang,
+                        "load",
+                        ctx.wt_id,
+                    ) {
                         let arc = Arc::new(cached);
                         self.semantic_mem_cache.lock().insert(Arc::clone(&arc), ctx.generation);
                         snapshots.push(arc);
                         resolved = true;
                     }
-                } else if let Some(sub) = self
-                    .store
-                    .query_semantic_impact_subgraph(
-                        ctx.wt_id,
-                        lang,
-                        ctx.symbols.to_vec(),
-                        ctx.paths.to_vec(),
-                        Vec::new(),
-                    )
-                    .await?
-                {
+                } else if let Some(sub) = semantic_read_or_miss(
+                    self.store
+                        .query_semantic_impact_subgraph(
+                            ctx.wt_id,
+                            lang,
+                            ctx.symbols.to_vec(),
+                            ctx.paths.to_vec(),
+                            Vec::new(),
+                        )
+                        .await,
+                    lang,
+                    "subgraph",
+                    ctx.wt_id,
+                ) {
                     snapshots.push(Arc::new(sub));
                     resolved = true;
                 }
@@ -548,22 +572,30 @@ impl OlemEngine {
                 .await??;
                 if let Some(delta) = delta_opt {
                     let dirty_for_exports = delta.dirty_files.clone();
-                    if let Some(prior_dirty_exports) = self.store.apply_semantic_delta(delta).await? {
+                    if let Some(prior_dirty_exports) = semantic_read_or_miss(
+                        self.store.apply_semantic_delta(delta).await,
+                        lang,
+                        "delta",
+                        ctx.wt_id,
+                    ) {
                         prev_exports.extend(prior_dirty_exports);
                         self.semantic_mem_cache
                             .lock()
                             .remove_with_generation(&cache_key, ctx.generation);
-                        if let Some(sub) = self
-                            .store
-                            .query_semantic_impact_subgraph(
-                                ctx.wt_id,
-                                lang,
-                                ctx.symbols.to_vec(),
-                                ctx.paths.to_vec(),
-                                dirty_for_exports,
-                            )
-                            .await?
-                        {
+                        if let Some(sub) = semantic_read_or_miss(
+                            self.store
+                                .query_semantic_impact_subgraph(
+                                    ctx.wt_id,
+                                    lang,
+                                    ctx.symbols.to_vec(),
+                                    ctx.paths.to_vec(),
+                                    dirty_for_exports,
+                                )
+                                .await,
+                            lang,
+                            "subgraph",
+                            ctx.wt_id,
+                        ) {
                             snapshots.push(Arc::new(sub));
                             resolved = true;
                         }
@@ -587,6 +619,13 @@ impl OlemEngine {
             let arc = Arc::new(fresh);
             let saved = self.store.save_semantic_index_shared(Arc::clone(&arc)).await;
             if arc.edges.len() + arc.exports.len() <= SEMANTIC_FULL_LOAD_MAX_ITEMS {
+                if let Err(err) = saved {
+                    olem_proto::log_daemon_event(
+                        "warn",
+                        "semantic_index_persist_failed",
+                        &format!("lang={lang} error={err:#}"),
+                    );
+                }
                 self.semantic_mem_cache.lock().insert(Arc::clone(&arc), ctx.generation);
                 snapshots.push(arc);
             } else {
@@ -605,7 +644,10 @@ impl OlemEngine {
                         ctx.paths.to_vec(),
                         Vec::new(),
                     )
-                    .await?
+                    .await
+                    .with_context(|| {
+                        format!("semantic index for lang={lang} unreadable right after rebuild")
+                    })?
                 {
                     snapshots.push(Arc::new(sub));
                 }

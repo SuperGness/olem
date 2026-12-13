@@ -12,7 +12,7 @@ pub mod sensitive;
 pub mod sync_id;
 
 pub use arena_csr::{
-    CompactEdge, CompactExport, CsrGraphView, CsrSemanticGraph, ReadOnlyMmap, StringArena,
+    CompactEdge, CompactExport, CsrSemanticGraph, ReadOnlyMmap, StringArena,
     norm_rel_path,
 };
 pub use budget::CallBudget;
