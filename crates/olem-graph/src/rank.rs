@@ -1,5 +1,5 @@
 use olem_proto::SearchMatch;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 const MODIFIERS: [&str; 14] = [
     "pub ",
@@ -183,7 +183,7 @@ fn ranked_match_prefix_with_inline_tests(
     is_inline_test: &[bool],
     limit: usize,
 ) -> Vec<usize> {
-    const TIER_COUNT: usize = 12;
+    const TIER_COUNT: usize = 13;
     let limit = limit.min(pool.len());
     if limit == 0 {
         return Vec::new();
@@ -206,13 +206,23 @@ fn ranked_match_prefix_with_inline_tests(
     let mut tiers: [VecDeque<usize>; TIER_COUNT] = Default::default();
     for mut index in file_heads {
         let mut tier_tails = [end; TIER_COUNT];
+        let mut seen_code_lines: HashSet<&str> = HashSet::new();
         while index != end {
             let m = &pool[index];
             let band = match match_locality_band(m) {
                 0 if is_inline_test.get(index).copied().unwrap_or(false) => 1,
                 b => b,
             };
-            let tier = usize::from(band * 4 + match_line_rank(&m.text));
+            let line_rank = match_line_rank(&m.text);
+            let is_dup_code = line_rank == 1 && {
+                let t = m.text.trim();
+                t.len() >= 4 && !seen_code_lines.insert(t)
+            };
+            let tier = if is_dup_code {
+                TIER_COUNT - 1
+            } else {
+                usize::from(band * 4 + line_rank)
+            };
             let next_in_file = std::mem::replace(&mut next[index], end);
             let previous = std::mem::replace(&mut tier_tails[tier], index);
             if previous == end {
@@ -372,5 +382,38 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].path, "src/b.rs");
         assert_eq!(omitted, vec![("src/a.rs".to_string(), 1)]);
+    }
+
+    #[test]
+    fn duplicate_code_lines_within_same_file_demote_below_unique_matches_and_comments() {
+        let pool = vec![
+            SearchMatch {
+                path: "src/worker.rs".into(),
+                line: 10,
+                column: 1,
+                text: "    js_heap_peak_bytes: 0,".into(),
+                scope: None,
+            },
+            SearchMatch {
+                path: "src/worker.rs".into(),
+                line: 20,
+                column: 1,
+                text: "    js_heap_peak_bytes: 0,".into(),
+                scope: None,
+            },
+            SearchMatch {
+                path: "src/worker.rs".into(),
+                line: 30,
+                column: 1,
+                text: "    /// Default 500ms cooperative interrupt timeout".into(),
+                scope: None,
+            },
+        ];
+        let (kept, omitted) = select_ranked_matches(pool, 2);
+        assert_eq!(
+            kept.iter().map(|m| m.line).collect::<Vec<_>>(),
+            vec![10, 30]
+        );
+        assert_eq!(omitted, vec![("src/worker.rs".to_string(), 1)]);
     }
 }

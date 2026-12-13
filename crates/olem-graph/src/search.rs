@@ -3321,6 +3321,96 @@ fn extract_multiword_tokens(pattern: &str) -> Vec<String> {
     out
 }
 
+/// Scores one file for the token fallback; returns at most 2 best lines as (score, match).
+fn score_fallback_file(rel_path: &str, text: &str, tokens: &[String]) -> Vec<(i32, SearchMatch)> {
+    let lower_text = text.to_ascii_lowercase();
+    let path_lower = rel_path.to_ascii_lowercase();
+
+    let mut hits: Vec<(usize, u8)> = Vec::new();
+    let mut text_mask = 0u32;
+    let mut path_mask = 0u32;
+    for (ti, tok) in tokens.iter().enumerate() {
+        let before = hits.len();
+        hits.extend(lower_text.match_indices(tok.as_str()).map(|(pos, _)| (pos, ti as u8)));
+        if hits.len() > before {
+            text_mask |= 1 << ti;
+        }
+        if path_lower.contains(tok.as_str()) {
+            path_mask |= 1 << ti;
+        }
+    }
+    let distinct_file_hits = (text_mask | path_mask).count_ones() as i32;
+    let path_hits = path_mask.count_ones() as i32;
+    if distinct_file_hits < 2 {
+        return Vec::new();
+    }
+    hits.sort_unstable();
+
+    let aux_penalty = if crate::map::is_aux_or_archive_rel(rel_path) {
+        -60
+    } else {
+        0
+    };
+    let mut best_in_file: Vec<(i32, usize, usize, &str)> = Vec::with_capacity(2);
+    let (mut line_start, mut line_no) = (0usize, 1usize);
+    let mut i = 0usize;
+    while i < hits.len() {
+        let first_pos = hits[i].0;
+        while let Some(off) = lower_text[line_start..first_pos].find('\n') {
+            line_start += off + 1;
+            line_no += 1;
+        }
+        let line_end = lower_text[line_start..]
+            .find('\n')
+            .map_or(lower_text.len(), |off| line_start + off);
+        let mut line_mask = 0u32;
+        while i < hits.len() && hits[i].0 < line_end {
+            line_mask |= 1 << hits[i].1;
+            i += 1;
+        }
+        let mut orig_line = &text[line_start..line_end];
+        if line_end < text.len() {
+            orig_line = orig_line.strip_suffix('\r').unwrap_or(orig_line);
+        }
+        let line_hits = line_mask.count_ones() as i32;
+        if best_in_file.len() == 2
+            && distinct_file_hits * 45 + line_hits * 55 + path_hits * 20 + 80 + aux_penalty <= best_in_file[1].0
+        {
+            continue;
+        }
+        let first_byte = first_pos - line_start;
+        let rank_bonus = match crate::rank::match_line_rank(orig_line) {
+            0 => 80, // definition
+            1 => 25, // code
+            2 => 5,  // import
+            _ => -20, // comment
+        };
+        let score = distinct_file_hits * 45 + line_hits * 55 + path_hits * 20 + rank_bonus + aux_penalty;
+        // Lines arrive in order, so earlier lines win ties.
+        let rank = best_in_file.partition_point(|entry| entry.0 >= score);
+        if rank < 2 {
+            best_in_file.truncate(1);
+            best_in_file.insert(rank, (score, line_no, first_byte, orig_line));
+        }
+    }
+    best_in_file
+        .into_iter()
+        .map(|(score, line, first_byte, line_text)| {
+            let col = line_text[..first_byte].chars().count() + 1;
+            (
+                score,
+                SearchMatch {
+                    path: rel_path.to_string(),
+                    line,
+                    column: col,
+                    text: clip_match_line(line_text, col),
+                    scope: None,
+                },
+            )
+        })
+        .collect()
+}
+
 /// Multi-word token/BM25 fallback for `ExploreQuery::Lexical` queries that contain whitespace
 /// and produced 0 exact literal matches. Returns ranked `SearchMatch` entries (definitions first).
 pub fn fallback_multiword_lexical_search(
@@ -3331,114 +3421,129 @@ pub fn fallback_multiword_lexical_search(
     max_results: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<SearchMatch>> {
+    fallback_multiword_lexical_search_with_stats(root, pattern, sub_path, glob, max_results, cancel)
+        .map(|(matches, _)| matches)
+}
+
+const FALLBACK_CHUNK_FILES: usize = 256;
+
+/// Also returns `(candidate files, files actually scored)`.
+fn fallback_multiword_lexical_search_with_stats(
+    root: &Path,
+    pattern: &str,
+    sub_path: Option<&str>,
+    glob: Option<&str>,
+    max_results: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<SearchMatch>, (usize, usize))> {
     let tokens = extract_multiword_tokens(pattern);
     if tokens.len() < 2 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), (0, 0)));
     }
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let redacted = Mutex::new(Vec::new());
     let walked = collect_walk_files(&canon_root, sub_path, glob, &redacted, cancel)?;
     if walked.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), (0, 0)));
     }
+    let k = max_results.clamp(1, 30);
 
-    let candidate_indices: Vec<usize> = if sub_path.is_none()
+    let per_q: Vec<Vec<u32>> = tokens
+        .iter()
+        .map(|t| {
+            let mut tris = Vec::new();
+            crate::trigram::extract_literal_trigrams(t, false, &mut tris);
+            tris
+        })
+        .collect();
+    let long: Vec<usize> = (0..tokens.len()).filter(|&i| !per_q[i].is_empty()).collect();
+    let short_count = (tokens.len() - long.len()) as u32;
+    let text_masks: Option<Vec<u64>> = if sub_path.is_none()
         && glob.is_none()
         && walked.len() >= crate::trigram::TRIGRAM_MIN_FILES
+        && !long.is_empty()
     {
-        let per_q: Vec<Vec<u32>> = tokens
-            .iter()
-            .map(|t| {
-                let mut tris = Vec::new();
-                crate::trigram::extract_literal_trigrams(t, false, &mut tris);
-                tris
-            })
-            .collect();
-        if let Some(cands) =
-            crate::trigram::query_candidate_files(&canon_root, &walked, &per_q, cancel)
-        {
-            cands.into_iter().map(|(fid, _)| fid).collect()
-        } else {
-            (0..walked.len()).collect()
-        }
-    } else {
-        (0..walked.len()).collect()
-    };
-
-    let mut scored: Vec<(i32, SearchMatch)> = candidate_indices
-        .par_iter()
-        .filter_map(|&idx| {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return None;
-            }
-            let entry = walked.get(idx)?;
-            let text = load_cached_search_text(&entry.abs_path)?;
-            let lower_text = text.to_ascii_lowercase();
-            let path_lower = entry.rel_path.to_ascii_lowercase();
-
-            let mut distinct_file_hits = 0i32;
-            let mut path_hits = 0i32;
-            for tok in &tokens {
-                let in_path = path_lower.contains(tok.as_str());
-                path_hits += i32::from(in_path);
-                distinct_file_hits += i32::from(in_path || lower_text.contains(tok.as_str()));
-            }
-            if distinct_file_hits < 2 {
-                return None;
-            }
-
-            let aux_penalty = if crate::map::is_aux_or_archive_rel(&entry.rel_path) {
-                -60
-            } else {
-                0
-            };
-            let mut best_in_file: Vec<(i32, usize, usize, &str)> = Vec::with_capacity(2);
-            for (li, (orig_line, low_line)) in text.lines().zip(lower_text.lines()).enumerate() {
-                let mut line_hits = 0i32;
-                let mut first_byte = usize::MAX;
-                for tok in &tokens {
-                    if let Some(pos) = low_line.find(tok.as_str()) {
-                        line_hits += 1;
-                        first_byte = first_byte.min(pos);
+        let long_lists: Vec<Vec<u32>> = long.iter().map(|&i| per_q[i].clone()).collect();
+        crate::trigram::query_candidate_files(&canon_root, &walked, &long_lists, cancel).map(
+            |cands| {
+                let mut masks = vec![0u64; walked.len()];
+                for (fid, mask) in cands {
+                    if let Some(m) = masks.get_mut(fid) {
+                        *m = mask;
                     }
                 }
-                if line_hits == 0 {
-                    continue;
-                }
-                let rank_bonus = match crate::rank::match_line_rank(orig_line) {
-                    0 => 80, // definition
-                    1 => 25, // code
-                    2 => 5,  // import
-                    _ => -20, // comment
-                };
-                let score = distinct_file_hits * 45 + line_hits * 55 + path_hits * 20 + rank_bonus + aux_penalty;
-                // Lines arrive in order, so earlier lines win ties.
-                let rank = best_in_file.partition_point(|entry| entry.0 >= score);
-                if rank < 2 {
-                    best_in_file.truncate(1);
-                    best_in_file.insert(rank, (score, li + 1, first_byte, orig_line));
-                }
-            }
-            let out: Vec<(i32, SearchMatch)> = best_in_file
-                .into_iter()
-                .map(|(score, line, first_byte, line_text)| {
-                    let col = line_text[..first_byte].chars().count() + 1;
-                    (
-                        score,
-                        SearchMatch {
-                            path: entry.rel_path.clone(),
-                            line,
-                            column: col,
-                            text: clip_match_line(line_text, col),
-                            scope: None,
-                        },
-                    )
+                masks
+            },
+        )
+    } else {
+        None
+    };
+
+    // `(score upper bound, walked index)`; the bound covers every line score `score_fallback_file`
+    // can emit for the file (80 is the largest rank bonus).
+    let ordered: Vec<(i32, usize)> = match &text_masks {
+        Some(masks) => {
+            let mut v: Vec<(i32, usize)> = (0..walked.len())
+                .filter_map(|i| {
+                    let rel_path = &walked[i].rel_path;
+                    let path_lower = rel_path.to_ascii_lowercase();
+                    let path_all = tokens.iter().filter(|t| path_lower.contains(t.as_str())).count() as u32;
+                    let mut path_long = 0u64;
+                    for (j, &ti) in long.iter().enumerate() {
+                        if path_lower.contains(tokens[ti].as_str()) {
+                            path_long |= 1u64 << j;
+                        }
+                    }
+                    let ub_text = short_count + masks[i].count_ones();
+                    let ub_distinct = short_count + (masks[i] | path_long).count_ones();
+                    if ub_text == 0 || ub_distinct < 2 {
+                        return None;
+                    }
+                    let aux_penalty = if crate::map::is_aux_or_archive_rel(rel_path) { -60 } else { 0 };
+                    let ub_score = ub_distinct as i32 * 45 + ub_text as i32 * 55 + path_all as i32 * 20 + 80 + aux_penalty;
+                    Some((ub_score, i))
                 })
                 .collect();
-            Some(out)
-        })
-        .flatten()
-        .collect();
+            v.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            v
+        }
+        None => (0..walked.len()).map(|i| (i32::MAX, i)).collect(),
+    };
+    let chunk_len = if text_masks.is_some() { FALLBACK_CHUNK_FILES } else { ordered.len().max(1) };
+
+    let mut scored: Vec<(i32, SearchMatch)> = Vec::new();
+    let mut files_scored = 0usize;
+    let mut next = 0usize;
+    while next < ordered.len() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        let end = (next + chunk_len).min(ordered.len());
+        let chunk = &ordered[next..end];
+        files_scored += chunk.len();
+        scored.extend(
+            chunk
+                .par_iter()
+                .filter_map(|&(_, idx)| {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return None;
+                    }
+                    let entry = walked.get(idx)?;
+                    let text = load_cached_search_text(&entry.abs_path)?;
+                    Some(score_fallback_file(&entry.rel_path, &text, &tokens))
+                })
+                .flatten()
+                .collect::<Vec<_>>(),
+        );
+        next = end;
+        if text_masks.is_some() && scored.len() >= k && next < ordered.len() {
+            let mut scores: Vec<i32> = scored.iter().map(|(s, _)| *s).collect();
+            let (_, kth, _) = scores.select_nth_unstable_by(k - 1, |a, b| b.cmp(a));
+            if *kth > ordered[next].0 {
+                break;
+            }
+        }
+    }
 
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         anyhow::bail!("explore scan cancelled");
@@ -3448,8 +3553,8 @@ pub fn fallback_multiword_lexical_search(
             .then_with(|| a.1.path.cmp(&b.1.path))
             .then_with(|| a.1.line.cmp(&b.1.line))
     });
-    scored.truncate(max_results.clamp(1, 30));
-    Ok(scored.into_iter().map(|(_, m)| m).collect())
+    scored.truncate(k);
+    Ok((scored.into_iter().map(|(_, m)| m).collect(), (ordered.len(), files_scored)))
 }
 
 fn override_matches_entry(
@@ -3847,6 +3952,89 @@ fn rel_display_with_canon(canon_root: &Path, full: &Path) -> String {
 mod tests {
     use super::*;
 
+    fn score_fallback_file_reference(
+        rel_path: &str,
+        text: &str,
+        tokens: &[String],
+    ) -> Vec<(i32, SearchMatch)> {
+        let lower_text = text.to_ascii_lowercase();
+        let path_lower = rel_path.to_ascii_lowercase();
+
+        let mut distinct_file_hits = 0i32;
+        let mut path_hits = 0i32;
+        for tok in tokens {
+            let in_path = path_lower.contains(tok.as_str());
+            path_hits += i32::from(in_path);
+            distinct_file_hits += i32::from(in_path || lower_text.contains(tok.as_str()));
+        }
+        if distinct_file_hits < 2 {
+            return Vec::new();
+        }
+
+        let aux_penalty = if crate::map::is_aux_or_archive_rel(rel_path) {
+            -60
+        } else {
+            0
+        };
+        let mut best_in_file: Vec<(i32, usize, usize, &str)> = Vec::with_capacity(2);
+        for (li, (orig_line, low_line)) in text.lines().zip(lower_text.lines()).enumerate() {
+            let mut line_hits = 0i32;
+            let mut first_byte = usize::MAX;
+            for tok in tokens {
+                if let Some(pos) = low_line.find(tok.as_str()) {
+                    line_hits += 1;
+                    first_byte = first_byte.min(pos);
+                }
+            }
+            if line_hits == 0 {
+                continue;
+            }
+            let rank_bonus = match crate::rank::match_line_rank(orig_line) {
+                0 => 80,
+                1 => 25,
+                2 => 5,
+                _ => -20,
+            };
+            let score = distinct_file_hits * 45 + line_hits * 55 + path_hits * 20 + rank_bonus + aux_penalty;
+            let rank = best_in_file.partition_point(|entry| entry.0 >= score);
+            if rank < 2 {
+                best_in_file.truncate(1);
+                best_in_file.insert(rank, (score, li + 1, first_byte, orig_line));
+            }
+        }
+        best_in_file
+            .into_iter()
+            .map(|(score, line, first_byte, line_text)| {
+                let col = line_text[..first_byte].chars().count() + 1;
+                (
+                    score,
+                    SearchMatch {
+                        path: rel_path.to_string(),
+                        line,
+                        column: col,
+                        text: clip_match_line(line_text, col),
+                        scope: None,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn outline_of_a_fifo_path_reports_a_note_instead_of_blocking() {
@@ -3920,6 +4108,210 @@ mod tests {
             let latin1 = matches.iter().find(|m| m.path == "latin1.rs").unwrap();
             assert!(latin1.text.contains("fn NEEDLE_LATIN() {}"), "{}", latin1.text);
         }
+    }
+
+    #[test]
+    fn token_fallback_scoring_matches_reference_on_generated_files() {
+        const WORDS: &[&str] = &[
+            "run", "runtime", "Run", "RUNTIME", "alpha", "Beta", "beta", "ab", "AB", "x1", "gamma",
+            "héllo", "变量", "fn", "pub fn", "use", "//", "#", "foo_bar", "unrelated", "",
+        ];
+        const TOKENS: &[&str] = &["run", "runtime", "alpha", "beta", "ab", "x1", "gamma", "llo"];
+        const PATHS: &[&str] = &[
+            "src/main.rs",
+            "src/run_tests.rs",
+            "docs/alpha/readme.md",
+            "vendor/beta.rs",
+            "tests/fixture_gamma.rs",
+            "a/b/ab.txt",
+        ];
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        let mut non_empty = 0usize;
+        for case in 0..4000 {
+            let mut text = String::new();
+            let lines = rng.below(12);
+            for _ in 0..lines {
+                if rng.below(8) == 0 {
+                    text.push_str(&"filler ".repeat(100 + rng.below(40)));
+                }
+                for _ in 0..rng.below(7) {
+                    text.push_str(WORDS[rng.below(WORDS.len())]);
+                    text.push(if rng.below(5) == 0 { '\t' } else { ' ' });
+                }
+                text.push_str(["\n", "\r\n", "\n\n"][rng.below(3)]);
+            }
+            text.push_str(["", "\n", "\r", "\r\n", "run \r", "alpha beta"][rng.below(6)]);
+            let mut tokens: Vec<String> = Vec::new();
+            for _ in 0..2 + rng.below(3) {
+                let t = TOKENS[rng.below(TOKENS.len())];
+                if !tokens.iter().any(|x| x == t) {
+                    tokens.push(t.to_string());
+                }
+            }
+            let path = PATHS[rng.below(PATHS.len())];
+            let got = score_fallback_file(path, &text, &tokens);
+            let want = score_fallback_file_reference(path, &text, &tokens);
+            non_empty += usize::from(!want.is_empty());
+            assert_eq!(got.len(), want.len(), "case {case}: {text:?} {tokens:?} {path}");
+            for ((gs, gm), (ws, wm)) in got.iter().zip(&want) {
+                assert_eq!(gs, ws, "case {case} score: {text:?} {tokens:?} {path}");
+                assert_eq!(gm.path, wm.path, "case {case}");
+                assert_eq!(gm.line, wm.line, "case {case}: {text:?} {tokens:?}");
+                assert_eq!(gm.column, wm.column, "case {case}: {text:?} {tokens:?}");
+                assert_eq!(gm.text, wm.text, "case {case}: {text:?} {tokens:?}");
+            }
+        }
+        assert!(non_empty > 1000, "generator too sparse: {non_empty}");
+    }
+
+    #[test]
+    fn token_fallback_pruning_keeps_exactly_the_brute_force_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let write_old = |rel: &str, body: &[u8]| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+                .unwrap();
+        };
+        for i in 0..620 {
+            write_old(
+                &format!("pkg_{:02}/f_{i:04}.txt", i / 20),
+                format!("filler line {i} common shared text\n").as_bytes(),
+            );
+        }
+        write_old("special/latin1_idx.rs", b"// caf\xe9 comment\nfn zq_latin_unique_marker() {}\n");
+        write_old("special/both.txt", b"zebra and quartz together\nzebra again\n");
+        write_old("special/zebra_only.txt", b"zebra alone here\n");
+        write_old("special/quartz_only.txt", b"quartz alone here\n");
+        write_old("special/zebra_in_path_quartz.txt", b"mentions quartz only\n");
+        write_old("special/qz_pair.txt", b"zebra with qz marker\n");
+        write_old("special/short_pair.txt", b"qz and xy markers with quartz\n");
+        write_old("special/pair_zq.txt", b"zebra quartz\n");
+        write_old("special/pair_qw.txt", b"quartz walrus\n");
+        write_old("special/pair_zw.txt", b"walrus zebra\n");
+        write_old("special/single_w.txt", b"walrus alone\n");
+        for i in 0..40 {
+            write_old(&format!("stop_full/f_{i:03}.txt"), b"fn stopalpha stopbeta() {}\n");
+        }
+        for i in 0..300 {
+            write_old(&format!("stopbeta_dir/p_{i:03}.txt"), b"fn stopalpha() {}\n");
+        }
+        for i in 0..250 {
+            write_old(
+                &format!("zz/vendor/tiebeta_a_{i:03}.txt"),
+                b"fn tiealpha() {}\ntiebeta elsewhere\n",
+            );
+        }
+        for i in 0..100 {
+            write_old(&format!("aa/vendor/tiebeta_b_{i:03}.txt"), b"fn tiealpha() {}\n");
+        }
+
+        let redacted = Mutex::new(Vec::new());
+        let walked = collect_walk_files(&root, None, None, &redacted, None).unwrap();
+        assert!(walked.len() >= crate::trigram::TRIGRAM_MIN_FILES);
+        let mut tris = Vec::new();
+        crate::trigram::extract_literal_trigrams("zebra", false, &mut tris);
+        assert!(
+            crate::trigram::query_candidate_files(&root, &walked, &[tris], None).is_some(),
+            "trigram index must be live for this test to exercise pruning"
+        );
+
+        let latin1_hit = execute_explore(
+            &root,
+            &ExploreRequest {
+                queries: vec![ExploreQuery::Lexical {
+                    pattern: "zq_latin_unique_marker".into(),
+                    path: None,
+                    glob: None,
+                    case_sensitive: None,
+                    word: None,
+                    output_mode: Some(SearchOutputMode::Content),
+                    max_results: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ExploreResultItem::Matches { matches, .. } = &latin1_hit.results[0] else {
+            panic!("expected matches, got {:?}", latin1_hit.results[0]);
+        };
+        assert!(
+            matches.iter().any(|m| m.path == "special/latin1_idx.rs"),
+            "non-UTF-8 file must be found through the trigram index: {matches:?}"
+        );
+
+        let brute = |pattern: &str, k: usize| -> Vec<SearchMatch> {
+            let tokens = extract_multiword_tokens(pattern);
+            let mut scored: Vec<(i32, SearchMatch)> = Vec::new();
+            for entry in walked.iter() {
+                if let Some(text) = load_cached_search_text(&entry.abs_path) {
+                    scored.extend(score_fallback_file_reference(&entry.rel_path, &text, &tokens));
+                }
+            }
+            scored.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.path.cmp(&b.1.path))
+                    .then_with(|| a.1.line.cmp(&b.1.line))
+            });
+            scored.truncate(k);
+            scored.into_iter().map(|(_, m)| m).collect()
+        };
+        let key = |v: &[SearchMatch]| -> Vec<(String, usize, usize, String)> {
+            v.iter()
+                .map(|m| (m.path.clone(), m.line, m.column, m.text.clone()))
+                .collect()
+        };
+        let check = |pattern: &str, k: usize| -> (usize, usize) {
+            let (got, stats) =
+                fallback_multiword_lexical_search_with_stats(&root, pattern, None, None, k, None).unwrap();
+            assert_eq!(key(&got), key(&brute(pattern, k)), "pattern {pattern:?} k={k}");
+            stats
+        };
+        let ks = [1usize, 5, 12, 30];
+        for pattern in [
+            "zebra quartz",
+            "zebra qz",
+            "qz xy quartz",
+            "zebra quartz walrus",
+            "zebra nothing_here_at_all",
+        ] {
+            for k in ks {
+                check(pattern, k);
+            }
+            if pattern == "zebra quartz" {
+                let got = fallback_multiword_lexical_search(&root, pattern, None, None, 30, None).unwrap();
+                assert!(!got.is_empty(), "vacuous pruning test");
+            }
+        }
+
+        let vocab = [
+            "zebra", "quartz", "walrus", "qz", "xy", "common", "shared", "filler", "stopalpha",
+            "stopbeta", "tiealpha", "tiebeta", "special", "markers", "alone",
+        ];
+        let mut rng = XorShift(0x2545_F491_4F6C_DD1D);
+        for _ in 0..40 {
+            let mut picked: Vec<&str> = Vec::new();
+            for _ in 0..2 + rng.below(4) {
+                let t = vocab[rng.below(vocab.len())];
+                if !picked.contains(&t) {
+                    picked.push(t);
+                }
+            }
+            let pattern = picked.join(" ");
+            for k in ks {
+                check(&pattern, k);
+            }
+        }
+
+        for k in ks {
+            let (candidates, scored) = check("stopalpha stopbeta", k);
+            assert!(scored < candidates, "k={k}: early stop must skip files ({scored}/{candidates})");
+        }
+        let (candidates, scored) = check("tiealpha tiebeta", 30);
+        assert_eq!(scored, candidates, "files that can tie the k-th score must still be scored");
     }
 
     #[test]
