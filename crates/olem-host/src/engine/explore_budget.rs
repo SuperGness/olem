@@ -244,7 +244,13 @@ fn explore_response_text_len(
         }
     }
     if !resp.redacted_paths.is_empty() {
-        add(redacted_paths_section_len(&resp.redacted_paths, root));
+        let len = resp
+            .redacted_section
+            .as_ref()
+            .map_or_else(|| redacted_paths_section_len(&resp.redacted_paths, root), String::len);
+        if len > 0 {
+            add(len);
+        }
     }
     if parts == 0 { "[No explore results]".len() } else { total }
 }
@@ -300,7 +306,14 @@ fn has_queries_or_outlines(items: &[ExploreResultItem], skip_pos: Option<usize>)
 }
 
 fn redacted_overhead(resp: &ExploreResponse, root: Option<&Path>) -> usize {
-    if resp.redacted_paths.is_empty() { 0 } else { redacted_paths_section_len(&resp.redacted_paths, root) + JOIN_BYTES }
+    if resp.redacted_paths.is_empty() {
+        return 0;
+    }
+    let len = resp
+        .redacted_section
+        .as_ref()
+        .map_or_else(|| redacted_paths_section_len(&resp.redacted_paths, root), String::len);
+    if len == 0 { 0 } else { len + JOIN_BYTES }
 }
 
 fn largest_fitting(lo: usize, hi: usize, mut fits: impl FnMut(usize) -> bool) -> Option<usize> {

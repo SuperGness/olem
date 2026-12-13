@@ -102,6 +102,39 @@ impl Drop for DeadlineWatchdog {
     }
 }
 
+pub(super) fn build_bounded_line_offsets(text: &str, max_doc_bytes: usize) -> Result<Vec<usize>> {
+    anyhow::ensure!(
+        text.len() <= max_doc_bytes,
+        "file line index exceeds explore execution byte limit"
+    );
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_lines = (max_doc_bytes - text.len()) / std::mem::size_of::<usize>();
+    anyhow::ensure!(
+        max_lines >= 1,
+        "file line index exceeds explore execution byte limit"
+    );
+    let bytes = text.as_bytes();
+    let init_cap = (bytes.len() / 40 + 1).clamp(1, 65_536).min(max_lines);
+    let mut offsets = Vec::with_capacity(init_cap);
+    offsets.push(0);
+    let scan_end = bytes.len() - 1;
+    let mut pos = 0usize;
+    while pos < scan_end {
+        let Some(rel) = bytes[pos..scan_end].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        if offsets.len() == max_lines {
+            anyhow::bail!("file line index exceeds explore execution byte limit");
+        }
+        let next_line_start = pos + rel + 1;
+        offsets.push(next_line_start);
+        pos = next_line_start;
+    }
+    Ok(offsets)
+}
+
 pub(super) struct ExploreDocument {
     pub text: String,
     pub hash: String,
@@ -110,18 +143,16 @@ pub(super) struct ExploreDocument {
     trees: Mutex<HashMap<GrammarId, Option<Arc<Tree>>>>,
     symbol_spans: Mutex<HashMap<GrammarId, Arc<Vec<SymbolSpan>>>>,
     tree_parses: AtomicUsize,
+    metrics: Option<Arc<ExploreRuntimeMetrics>>,
 }
 
 impl ExploreDocument {
-    fn new(bytes: &[u8]) -> Result<Self> {
+    fn new(bytes: &[u8], metrics: Option<Arc<ExploreRuntimeMetrics>>) -> Result<Self> {
         let text = DecodedFile::decode_text(bytes);
-        let line_bytes = text.lines().count().saturating_mul(std::mem::size_of::<usize>());
-        anyhow::ensure!(
-            text.len().saturating_add(line_bytes) <= MAX_EXPLORE_DOCUMENT_BYTES,
-            "file line index exceeds explore execution byte limit"
-        );
-        let base = text.as_ptr() as usize;
-        let line_offsets = text.lines().map(|l| l.as_ptr() as usize - base).collect();
+        let line_offsets = build_bounded_line_offsets(&text, MAX_EXPLORE_DOCUMENT_BYTES)?;
+        if let Some(ref m) = metrics {
+            m.files_decoded.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(Self {
             text,
             hash: blake3::hash(bytes).to_hex().to_string(),
@@ -130,6 +161,7 @@ impl ExploreDocument {
             trees: Mutex::new(HashMap::new()),
             symbol_spans: Mutex::new(HashMap::new()),
             tree_parses: AtomicUsize::new(0),
+            metrics,
         })
     }
 
@@ -154,6 +186,9 @@ impl ExploreDocument {
             return cached.clone();
         }
         self.tree_parses.fetch_add(1, Ordering::Relaxed);
+        if let Some(ref m) = self.metrics {
+            m.tree_parses.fetch_add(1, Ordering::Relaxed);
+        }
         let parsed = parse_tree(grammar, &self.text).map(Arc::new);
         self.trees.lock().entry(grammar).or_insert(parsed).clone()
     }
@@ -162,11 +197,33 @@ impl ExploreDocument {
         if let Some(cached) = self.symbol_spans.lock().get(&grammar) {
             return Arc::clone(cached);
         }
+        if let Some(ref m) = self.metrics
+            && let Some(cached_global) = m.span_cache.lock().get(&self.hash, grammar)
+        {
+            m.span_cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Arc::clone(
+                self.symbol_spans
+                    .lock()
+                    .entry(grammar)
+                    .or_insert(cached_global),
+            );
+        }
         let spans = match self.tree(grammar) {
             Some(t) => collect_symbol_spans_with_tree(grammar, &self.text, &t),
             None => olem_graph::collect_symbol_spans(grammar, &self.text),
         };
-        Arc::clone(self.symbol_spans.lock().entry(grammar).or_insert_with(|| Arc::new(spans)))
+        let arc_spans = Arc::new(spans);
+        if let Some(ref m) = self.metrics {
+            m.span_cache
+                .lock()
+                .insert(self.hash.clone(), grammar, Arc::clone(&arc_spans));
+        }
+        Arc::clone(
+            self.symbol_spans
+                .lock()
+                .entry(grammar)
+                .or_insert(arc_spans),
+        )
     }
 
     fn find_symbol_spans(&self, grammar: GrammarId, symbol: &str) -> Vec<SymbolSpan> {
@@ -202,6 +259,7 @@ pub(super) struct ExploreDocuments {
     canonical_paths: Mutex<HashMap<PathBuf, PathBuf>>,
     files: Mutex<HashMap<PathBuf, Arc<ExploreDocument>>>,
     retained_bytes: AtomicUsize,
+    metrics: Option<Arc<ExploreRuntimeMetrics>>,
 }
 
 impl ExploreDocuments {
@@ -210,6 +268,7 @@ impl ExploreDocuments {
         cancel: Option<Arc<AtomicBool>>,
         deadline_cancel: Option<Arc<AtomicBool>>,
         timeout: Duration,
+        metrics: Option<Arc<ExploreRuntimeMetrics>>,
     ) -> Self {
         Self {
             root: fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
@@ -219,6 +278,7 @@ impl ExploreDocuments {
             canonical_paths: Mutex::new(HashMap::new()),
             files: Mutex::new(HashMap::new()),
             retained_bytes: AtomicUsize::new(0),
+            metrics,
         }
     }
 
@@ -272,8 +332,12 @@ impl ExploreDocuments {
         let mut bytes = Vec::new();
         file.take(MAX_EXPLORE_FILE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
         anyhow::ensure!(bytes.len() <= MAX_EXPLORE_FILE_BYTES, "file exceeds explore execution byte limit");
+        if let Some(ref m) = self.metrics {
+            m.files_read.fetch_add(1, Ordering::Relaxed);
+            m.bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
         self.check_cancelled()?;
-        let doc = Arc::new(ExploreDocument::new(&bytes)?);
+        let doc = Arc::new(ExploreDocument::new(&bytes, self.metrics.clone())?);
         let size = doc.text.len() + doc.line_offsets.len() * std::mem::size_of::<usize>();
         let mut files = self.files.lock();
         if let Some(existing) = files.get(canon) {
@@ -355,7 +419,12 @@ pub(super) fn format_and_redact_head_prefix(doc: &ExploreDocument, max_bytes: us
 fn coalesce_same_call_slices(slices: Vec<SliceRequest>) -> Vec<SliceRequest> {
     const COALESCE_MAX_GAP_LINES: usize = 5;
     const COALESCE_MAX_MERGED_SPAN_LINES: usize = 165;
-    let is_whole = |sr: &SliceRequest| sr.symbol.is_none() && sr.start_line.is_none() && sr.end_line.is_none();
+    let is_whole = |sr: &SliceRequest| {
+        sr.symbol.is_none()
+            && sr.start_line.is_none()
+            && sr.end_line.is_none()
+            && sr.max_whole_file_lines.is_none()
+    };
     let whole_keys: HashSet<(String, bool)> =
         slices.iter().filter(|sr| is_whole(sr)).map(|sr| (sr.path.clone(), sr.fresh)).collect();
 
@@ -646,6 +715,39 @@ fn immediate_slice(path: String, total_lines: usize, content: String) -> FileSli
     }
 }
 
+fn merge_auto_attached_cache_hits(slices: Vec<FileSliceResult>) -> Vec<FileSliceResult> {
+    let mut out: Vec<FileSliceResult> = Vec::with_capacity(slices.len());
+    let mut hit_idx: HashMap<(String, Option<String>), (usize, Vec<(usize, usize)>)> =
+        HashMap::new();
+    for s in slices {
+        if !s.cache_hit {
+            out.push(s);
+            continue;
+        }
+        let key = (s.path.clone(), s.rev.clone());
+        if let Some((idx, spans)) = hit_idx.get_mut(&key) {
+            spans.push((s.start_line, s.end_line));
+            let entry = &mut out[*idx];
+            entry.start_line = entry.start_line.min(s.start_line);
+            entry.end_line = entry.end_line.max(s.end_line);
+            entry.saved_bytes = entry.saved_bytes.saturating_add(s.saved_bytes);
+            let span_list = spans
+                .iter()
+                .map(|(a, b)| format!("L{a}-L{b}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            entry.content = format!(
+                "[Cache Hit] Verified identical on disk ({span_list}; blake3 match); reuse loaded context, or pass '?fresh' to reload raw lines."
+            );
+        } else {
+            let idx = out.len();
+            hit_idx.insert(key, (idx, vec![(s.start_line, s.end_line)]));
+            out.push(s);
+        }
+    }
+    out
+}
+
 fn cache_hit_slice(
     path: String,
     rev: Option<String>,
@@ -813,6 +915,7 @@ impl OlemEngine {
             cancel.clone(),
             Some(Arc::clone(&effective_cancel)),
             timeout,
+            Some(Arc::clone(&self.explore_metrics)),
         ));
         let _watchdog = DeadlineWatchdog::arm(documents.deadline, cancel.clone(), effective_cancel);
         documents.check_cancelled()?;
@@ -867,7 +970,7 @@ impl OlemEngine {
                 Arc::clone(&self.active_explore_scans),
                 Arc::clone(&self.cancelled_explore_scans),
             );
-            let mut graph_resp = self
+            let graph_resp = self
                 .run_explore_blocking(&documents, move || {
                     active_r.fetch_add(1, Ordering::Relaxed);
                     let res = execute_explore_indexed_cancellable(&root_g, &indexed_graph_queries, cancel_g.as_deref());
@@ -877,8 +980,9 @@ impl OlemEngine {
                     }
                     res
                 })
-                .await??;
+                .await?;
             documents.check_cancelled()?;
+            let mut graph_resp = graph_resp?;
             redacted_paths.append(&mut graph_resp.redacted_paths);
             for item in graph_resp.results {
                 let qi = match &item {
@@ -905,6 +1009,7 @@ impl OlemEngine {
             spill_id: None,
             summary: None,
             redacted_paths,
+            redacted_section: None,
         };
         for (qi, text) in widen_notes {
             if let Some(pos) = resp.results.iter().position(
@@ -1000,6 +1105,7 @@ impl OlemEngine {
         if req.warp_grep
             && let Some(cfg) = olem_edit::sidecar::SidecarConfig::from_env_or_repo(&root)
         {
+            let mut first_failure = None;
             for item in &mut resp.results {
                 documents.check_cancelled()?;
                 if let ExploreResultItem::Matches { pattern, total_matches, matches, not_shown, .. } = item
@@ -1007,17 +1113,30 @@ impl OlemEngine {
                 {
                     let (sys, usr) = build_warpgrep_prompt(pattern, matches);
                     let cfg_c = cfg.clone();
-                    if let Ok(Some(reply)) = tokio::task::spawn_blocking(move || {
-                        olem_edit::sidecar::post_chat_completion(&cfg_c, &sys, &usr, 256).ok()
+                    let deadline = documents.deadline;
+                    let count = matches.len();
+                    let selection = tokio::task::spawn_blocking(move || {
+                        let deadline = deadline.min(olem_edit::sidecar::compute_request_deadline(&cfg_c)?);
+                        let reply = olem_edit::sidecar::post_chat_completion_with_deadline(
+                            &cfg_c, &sys, &usr, 256, deadline,
+                        )?;
+                        parse_warpgrep_kept_indices(&reply, count).context("invalid selection indices")
                     })
-                    .await
-                        && let Some(kept) = parse_warpgrep_kept_indices(&reply, matches.len())
-                    {
-                        *matches = prune_matches_by_indices(std::mem::take(matches), &kept);
-                        *total_matches = matches.len();
-                        not_shown.clear();
+                    .await?;
+                    match selection {
+                        Ok(kept) => {
+                            *matches = prune_matches_by_indices(std::mem::take(matches), &kept);
+                            *total_matches = matches.len();
+                            not_shown.clear();
+                        }
+                        Err(err) => { first_failure.get_or_insert(err); }
                     }
                 }
+            }
+            if let Some(err) = first_failure {
+                resp.results.push(ExploreResultItem::Note {
+                    text: format!("WarpGrep kept unfiltered matches for failed queries: {err:#}"),
+                });
             }
         }
 
@@ -1037,8 +1156,9 @@ impl OlemEngine {
                         .await
                 {
                     session_slice_guard = Some(guard);
+                    let merged_slices = merge_auto_attached_cache_hits(raw_slices);
                     let (mut kept, mut used) = (Vec::new(), 0usize);
-                    for s in raw_slices {
+                    for s in merged_slices {
                         if s.content.starts_with("[Error]") || s.content.starts_with("[Redirect]") {
                             continue;
                         }
@@ -1066,6 +1186,15 @@ impl OlemEngine {
         self.annotate_slice_scopes(&root, &mut resp.results, &documents, req.economic_budget).await;
         documents.check_cancelled()?;
 
+        if !resp.redacted_paths.is_empty() && resp.redacted_section.is_none() {
+            let (root_r, rpaths) = (root.clone(), resp.redacted_paths.clone());
+            resp.redacted_section = self
+                .run_explore_blocking(&documents, move || {
+                    crate::mcp::format_redacted_paths_section(&rpaths, Some(&root_r))
+                })
+                .await?;
+        }
+
         let is_pure_spill = !req.queries.is_empty()
             && req.read_slices.is_empty()
             && req.read_files.is_empty()
@@ -1083,7 +1212,9 @@ impl OlemEngine {
         let mut telemetry_saved_read_bytes = 0u64;
         if let Some(pending) = pending_dedup {
             telemetry_saved_read_bytes = pending.saved_bytes_added as u64;
-            self.commit_slice_dedup(pending);
+            if !req.defer_session_commit {
+                self.commit_slice_dedup(pending);
+            }
         }
         drop(session_slice_guard);
 
@@ -1137,7 +1268,7 @@ impl OlemEngine {
                 else {
                     return None;
                 };
-                if !pattern.chars().any(char::is_whitespace) {
+                if !pattern.chars().any(|c| c.is_whitespace() || c == '_' || c == '-') {
                     return None;
                 }
                 Some((
@@ -1349,6 +1480,66 @@ impl OlemEngine {
                     0,
                     String::new(),
                 ))));
+                continue;
+            }
+            if let Some(max_wl) = req.max_whole_file_lines {
+                if total_lines <= max_wl {
+                    pre_staged.push(PreStaged::Ready(StagedSlice::Loaded {
+                        req_path: req.path.clone(),
+                        fresh: req.fresh,
+                        is_unranged_whole_file: true,
+                        canon_file,
+                        hash,
+                        document,
+                        total_lines,
+                        start_l: 1,
+                        end_l: total_lines,
+                    }));
+                } else {
+                    let mut raw_ranges: Vec<(usize, usize)> = Vec::new();
+                    if let Some(ref sym) = req.symbol {
+                        let grammar = GrammarId::from_path(&canon_file);
+                        for sp in document.find_symbol_spans(grammar, sym).into_iter().take(2) {
+                            let (_, adj) = document.leading_attributed_start_byte(sp.start_byte);
+                            let sl = adj.clamp(1, total_lines);
+                            let el = sp.end_line.clamp(sl, total_lines);
+                            raw_ranges.push((sl, el));
+                        }
+                    }
+                    for &(s, e) in &req.fallback_ranges {
+                        let sl = s.max(1).clamp(1, total_lines);
+                        let el = e.max(sl).clamp(sl, total_lines);
+                        raw_ranges.push((sl, el));
+                    }
+                    if raw_ranges.is_empty() {
+                        raw_ranges.push((1, max_wl.max(1).min(total_lines)));
+                    }
+                    raw_ranges.sort_by_key(|&(s, e)| (s, e));
+                    let mut merged_ranges: Vec<(usize, usize)> = Vec::with_capacity(raw_ranges.len());
+                    for (s, e) in raw_ranges {
+                        if let Some((cur_s, cur_e)) = merged_ranges.last_mut()
+                            && s <= cur_e.saturating_add(4)
+                            && e.max(*cur_e).saturating_sub(*cur_s) <= max_wl
+                        {
+                            *cur_e = (*cur_e).max(e);
+                        } else {
+                            merged_ranges.push((s, e));
+                        }
+                    }
+                    for (start_l, end_l) in merged_ranges {
+                        pre_staged.push(PreStaged::Ready(StagedSlice::Loaded {
+                            req_path: req.path.clone(),
+                            fresh: req.fresh,
+                            is_unranged_whole_file: false,
+                            canon_file: canon_file.clone(),
+                            hash: hash.clone(),
+                            document: Arc::clone(&document),
+                            total_lines,
+                            start_l,
+                            end_l,
+                        }));
+                    }
+                }
                 continue;
             }
             let is_unranged_whole_file =
@@ -1734,6 +1925,56 @@ impl OlemEngine {
         }
         if pending.saved_bytes_added > 0 {
             self.total_dedup_saved_bytes.fetch_add(pending.saved_bytes_added, Ordering::Relaxed);
+        }
+    }
+
+    /// Reconciles `SessionReadMap` after post-hoc MCP response capping so any slice lines dropped
+    /// or truncated after `explore_session` do not count as already-delivered context.
+    pub fn reconcile_delivered_slice_spans(
+        &self,
+        root: &Path,
+        session_id: &str,
+        fetched: &[FileSliceResult],
+        delivered: &[(String, usize, usize)],
+    ) {
+        let Some(shard) = self.session_shard_get(session_id) else {
+            return;
+        };
+        let canon_root = olem_proto::normalize_canon_path(root);
+        let mut sess = shard.state.lock();
+        for f in fetched {
+            if f.cache_hit {
+                continue;
+            }
+            let actual = delivered
+                .iter()
+                .find(|(p, s, _)| *p == f.path && *s == f.start_line);
+            if actual.is_some_and(|(_, _, e)| *e >= f.end_line) {
+                continue;
+            }
+            let Ok(canon_file) = olem_proto::try_normalize_canon_path(&canon_root.join(&f.path)) else {
+                continue;
+            };
+            let rev_pref = f.rev.as_deref().unwrap_or("");
+            for ((cp, hash), spans) in sess.entries.iter_mut() {
+                if cp != &canon_file || (!rev_pref.is_empty() && !hash.starts_with(rev_pref)) {
+                    continue;
+                }
+                match actual {
+                    Some(&(_, ds, de)) if de >= ds => {
+                        for sp in spans.iter_mut() {
+                            if sp.start_line == f.start_line && sp.end_line == f.end_line {
+                                sp.start_line = ds;
+                                sp.end_line = de;
+                            }
+                        }
+                    }
+                    _ => {
+                        spans.retain(|sp| !(sp.start_line == f.start_line && sp.end_line == f.end_line));
+                    }
+                }
+            }
+            sess.entries.retain(|_, spans| !spans.is_empty());
         }
     }
 }

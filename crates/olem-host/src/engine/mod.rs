@@ -492,6 +492,112 @@ fn weak_async_lock(map: &KeyedAsyncLocks, key: &str, prune_cap: usize) -> Arc<to
     m
 }
 
+const MAX_SPAN_CACHE_ENTRIES: usize = 256;
+const MAX_SPAN_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExploreIoParseStats {
+    pub files_read: u64,
+    pub bytes_read: u64,
+    pub files_decoded: u64,
+    pub tree_parses: u64,
+    pub span_cache_hits: u64,
+    pub span_cache_entries: usize,
+    pub span_cache_bytes: usize,
+}
+
+struct SpanCacheEntry {
+    spans: Arc<Vec<olem_graph::outline::SymbolSpan>>,
+    approx_bytes: usize,
+    last_access_seq: u64,
+}
+
+#[derive(Default)]
+pub(super) struct SpanParseCache {
+    access_seq: u64,
+    total_bytes: usize,
+    entries: HashMap<(String, GrammarId), SpanCacheEntry>,
+}
+
+impl SpanParseCache {
+    fn estimate_spans_bytes(hash: &str, spans: &[olem_graph::outline::SymbolSpan]) -> usize {
+        let strings: usize = spans
+            .iter()
+            .map(|s| s.name.len() + s.qualified_name.len() + s.kind.len() + s.signature.len())
+            .sum();
+        hash.len()
+            .saturating_add(32)
+            .saturating_add(spans.len().saturating_mul(std::mem::size_of::<olem_graph::outline::SymbolSpan>()))
+            .saturating_add(strings)
+    }
+
+    pub(super) fn get(
+        &mut self,
+        hash: &str,
+        grammar: GrammarId,
+    ) -> Option<Arc<Vec<olem_graph::outline::SymbolSpan>>> {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        let seq = self.access_seq;
+        let key = (hash.to_string(), grammar);
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_access_seq = seq;
+        Some(Arc::clone(&entry.spans))
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        hash: String,
+        grammar: GrammarId,
+        spans: Arc<Vec<olem_graph::outline::SymbolSpan>>,
+    ) {
+        let approx_bytes = Self::estimate_spans_bytes(&hash, &spans);
+        if approx_bytes > MAX_SPAN_CACHE_BYTES / 2 {
+            return;
+        }
+        self.access_seq = self.access_seq.wrapping_add(1);
+        let seq = self.access_seq;
+        let key = (hash, grammar);
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_SPAN_CACHE_ENTRIES
+                || self.total_bytes.saturating_add(approx_bytes) > MAX_SPAN_CACHE_BYTES)
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_access_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.insert(
+            key,
+            SpanCacheEntry {
+                spans,
+                approx_bytes,
+                last_access_seq: seq,
+            },
+        );
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ExploreRuntimeMetrics {
+    pub(super) files_read: AtomicU64,
+    pub(super) bytes_read: AtomicU64,
+    pub(super) files_decoded: AtomicU64,
+    pub(super) tree_parses: AtomicU64,
+    pub(super) span_cache_hits: AtomicU64,
+    pub(super) span_cache: Mutex<SpanParseCache>,
+}
+
 fn explore_compute_concurrency() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 16)
 }
@@ -513,6 +619,7 @@ pub struct OlemEngine {
     active_explore_scans: Arc<AtomicUsize>,
     cancelled_explore_scans: Arc<AtomicU64>,
     l0_rebuild_count: Arc<AtomicU64>,
+    explore_metrics: Arc<ExploreRuntimeMetrics>,
     shutdown_flag: Arc<AtomicBool>,
 }
 
@@ -549,6 +656,7 @@ impl OlemEngine {
             active_explore_scans: Arc::new(AtomicUsize::new(0)),
             cancelled_explore_scans: Arc::new(AtomicU64::new(0)),
             l0_rebuild_count: Arc::new(AtomicU64::new(0)),
+            explore_metrics: Arc::new(ExploreRuntimeMetrics::default()),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
         };
         engine.reconcile_startup_orphans();
@@ -626,6 +734,22 @@ impl OlemEngine {
 
     pub fn cancelled_explore_scans(&self) -> u64 {
         self.cancelled_explore_scans.load(Ordering::Relaxed)
+    }
+
+    pub fn explore_io_parse_stats(&self) -> ExploreIoParseStats {
+        let (span_cache_entries, span_cache_bytes) = {
+            let guard = self.explore_metrics.span_cache.lock();
+            (guard.entries.len(), guard.total_bytes)
+        };
+        ExploreIoParseStats {
+            files_read: self.explore_metrics.files_read.load(Ordering::Relaxed),
+            bytes_read: self.explore_metrics.bytes_read.load(Ordering::Relaxed),
+            files_decoded: self.explore_metrics.files_decoded.load(Ordering::Relaxed),
+            tree_parses: self.explore_metrics.tree_parses.load(Ordering::Relaxed),
+            span_cache_hits: self.explore_metrics.span_cache_hits.load(Ordering::Relaxed),
+            span_cache_entries,
+            span_cache_bytes,
+        }
     }
 
     pub async fn recover_journals_locked(&self) -> Result<Vec<String>> {
@@ -944,23 +1068,51 @@ fn parse_line_range_token(token: &str) -> Option<(usize, usize)> {
     normalized.trim_start_matches(['L', 'l']).parse::<usize>().ok().map(|n| (n, n))
 }
 
-fn parse_read_file_spec(spec: &str) -> SliceRequest {
+pub(crate) fn parse_read_file_spec(spec: &str) -> SliceRequest {
     let (spec_clean, fresh) = spec.strip_suffix("?fresh").map_or((spec, false), |s| (s, true));
     if let Some((path, frag)) = spec_clean.rsplit_once('#')
         && !path.is_empty()
         && !frag.is_empty()
     {
         return match parse_line_range_token(frag) {
-            Some((s, e)) => SliceRequest { path: path.into(), start_line: Some(s), end_line: Some(e), symbol: None, fresh },
-            None => SliceRequest { path: path.into(), start_line: None, end_line: None, symbol: Some(frag.into()), fresh },
+            Some((s, e)) => SliceRequest {
+                path: path.into(),
+                start_line: Some(s),
+                end_line: Some(e),
+                symbol: None,
+                fresh,
+                ..Default::default()
+            },
+            None => SliceRequest {
+                path: path.into(),
+                start_line: None,
+                end_line: None,
+                symbol: Some(frag.into()),
+                fresh,
+                ..Default::default()
+            },
         };
     }
     if let Some((path, range)) = spec_clean.rsplit_once(':')
         && let Some((s, e)) = parse_line_range_token(range)
     {
-        return SliceRequest { path: path.into(), start_line: Some(s), end_line: Some(e), symbol: None, fresh };
+        return SliceRequest {
+            path: path.into(),
+            start_line: Some(s),
+            end_line: Some(e),
+            symbol: None,
+            fresh,
+            ..Default::default()
+        };
     }
-    SliceRequest { path: spec_clean.into(), start_line: None, end_line: None, symbol: None, fresh }
+    SliceRequest {
+        path: spec_clean.into(),
+        start_line: None,
+        end_line: None,
+        symbol: None,
+        fresh,
+        ..Default::default()
+    }
 }
 
 fn git_head_commit(root: &Path) -> Option<String> {

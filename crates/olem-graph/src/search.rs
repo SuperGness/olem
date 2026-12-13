@@ -1023,6 +1023,7 @@ pub fn execute_explore_indexed_cancellable(
         spill_id: None,
         summary: None,
         redacted_paths: redacted,
+        redacted_section: None,
     })
 }
 

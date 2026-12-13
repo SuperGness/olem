@@ -82,6 +82,10 @@ pub struct SliceRequest {
     pub symbol: Option<String>,
     #[serde(default)]
     pub fresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_whole_file_lines: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_ranges: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +236,10 @@ pub struct ExploreRequest {
     /// reads without restricting explicit line ranges or raw CLI/library calls.
     #[serde(default, skip_serializing_if = "is_false")]
     pub economic_budget: bool,
+    /// Defers committing loaded slice spans into `SessionReadMap` until the caller trims/selects
+    /// the slices that are actually delivered in the final bounded response.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub defer_session_commit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -327,7 +335,7 @@ pub enum ExploreResultItem {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExploreResponse {
     pub results: Vec<ExploreResultItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -336,6 +344,10 @@ pub struct ExploreResponse {
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redacted_paths: Vec<String>,
+    /// Pre-rendered safe redacted-paths summary (safe dotenv key names & batched Git status only;
+    /// secret values never included), shared across budget estimation, IPC, and final rendering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted_section: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

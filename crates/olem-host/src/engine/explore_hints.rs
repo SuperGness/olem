@@ -124,12 +124,19 @@ fn restricted_query_label(q: &ExploreQuery) -> Option<(ExploreQuery, String)> {
     Some((widened, parts.join(" ")))
 }
 
-fn collapse_small_definition(lines: &[&str]) -> Option<String> {
+fn small_definition_source(lines: &[&str]) -> Option<String> {
     if !(2..=SMALL_DEF_INLINE_MAX_LINES).contains(&lines.len()) {
         return None;
     }
-    let joined = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
-    (!joined.is_empty() && joined.len() <= SMALL_DEF_INLINE_MAX_CHARS).then_some(joined)
+    // Search results can be copied into an exact edit target.
+    let source = lines.join("\n");
+    (source.len() <= SMALL_DEF_INLINE_MAX_CHARS).then_some(source)
+}
+
+#[test]
+fn short_definition_preserves_edit_target() {
+    let source = "def page_count(total, size):\n    return total // size + 1";
+    assert_eq!(small_definition_source(&source.lines().collect::<Vec<_>>()).as_deref(), Some(source));
 }
 
 fn is_decisive_symbol_pattern(pattern: &str) -> bool {
@@ -158,6 +165,10 @@ pub(super) fn collect_decisive_match_slice_specs(results: &[ExploreResultItem]) 
         by_path.entry(path.to_string()).or_default().push((start, end));
     };
 
+    let mut pending_callsites: Vec<(&str, usize, usize)> = Vec::new();
+
+    // Pass 1: record all decisive symbol definitions across every query first so
+    // non-code/host-config callsites never crowd out real source definitions.
     for item in results {
         let ExploreResultItem::Matches { pattern, total_matches, count_truncated, matches, files, .. } = item else {
             continue;
@@ -172,9 +183,19 @@ pub(super) fn collect_decisive_match_slice_specs(results: &[ExploreResultItem]) 
         }
         let def_matches: Vec<(&SearchMatch, &MatchScope)> = matches
             .iter()
+            .filter(|m| !olem_graph::map::is_agent_host_config_rel(&m.path))
             .filter_map(|m| m.scope.as_ref().filter(|sc| sc.start_line == m.line).map(|sc| (m, sc)))
             .collect();
         if def_matches.is_empty() || def_matches.len() > 2 {
+            continue;
+        }
+        let all_single_line_consts = def_matches.iter().all(|(m, sc)| {
+            sc.end_line <= sc.start_line && {
+                let t = m.text.trim_start();
+                t.contains("const ") || t.contains("static ") || t.contains("type ")
+            }
+        });
+        if all_single_line_consts {
             continue;
         }
         let mut def_spans = Vec::new();
@@ -189,14 +210,24 @@ pub(super) fn collect_decisive_match_slice_specs(results: &[ExploreResultItem]) 
             if call_added >= DECISIVE_CALLSITE_MAX {
                 break;
             }
-            if m.scope.as_ref().is_some_and(|sc| sc.start_line == m.line)
+            let mt = m.text.trim_start();
+            if olem_graph::map::is_agent_host_config_rel(&m.path)
+                || mt.starts_with("use ")
+                || mt.starts_with("pub use ")
+                || mt.starts_with("import ")
+                || m.scope.as_ref().is_some_and(|sc| sc.start_line == m.line)
                 || def_spans.iter().any(|&(dp, ds, de)| dp == m.path && m.line >= ds && m.line <= de)
             {
                 continue;
             }
-            record(&m.path, m.line.saturating_sub(2).max(1), m.line + 2);
+            pending_callsites.push((&m.path, m.line.saturating_sub(2).max(1), m.line + 2));
             call_added += 1;
         }
+    }
+
+    // Pass 2: append callsites after all definitions have secured path slots.
+    for (path, start, end) in pending_callsites {
+        record(path, start, end);
     }
 
     let mut specs = Vec::new();
@@ -221,6 +252,7 @@ pub(super) fn collect_decisive_match_slice_specs(results: &[ExploreResultItem]) 
                 end_line: Some(e),
                 symbol: None,
                 fresh: false,
+                ..Default::default()
             });
             if specs.len() >= 5 {
                 return specs;
@@ -264,15 +296,24 @@ impl OlemEngine {
                     .get(m.path.as_str())
                     .and_then(|o| pick_tightest_scope(o, |s| s.start_line <= m.line && m.line <= s.end_line));
             }
-            let groups: HashSet<(&str, &str, usize)> = matches
-                .iter()
-                .filter_map(|m| m.scope.as_ref().filter(|s| m.line != s.start_line).map(|s| (m.path.as_str(), s.name.as_str(), s.start_line)))
-                .collect();
-            if groups.len() > SCOPE_MAX_GROUPS {
-                for m in matches.iter_mut() {
-                    if m.scope.as_ref().is_some_and(|s| m.line != s.start_line) {
-                        m.scope = None;
+            let mut allowed_groups: HashSet<(String, String, usize)> = HashSet::new();
+            for m in matches.iter_mut() {
+                let keep = match m.scope.as_ref() {
+                    Some(s) if m.line != s.start_line => {
+                        let gkey = (m.path.clone(), s.name.clone(), s.start_line);
+                        if allowed_groups.contains(&gkey) {
+                            true
+                        } else if allowed_groups.len() < SCOPE_MAX_GROUPS {
+                            allowed_groups.insert(gkey);
+                            true
+                        } else {
+                            false
+                        }
                     }
+                    _ => true,
+                };
+                if !keep {
+                    m.scope = None;
                 }
             }
             for (match_idx, m) in matches.iter().enumerate() {
@@ -302,7 +343,7 @@ impl OlemEngine {
                         continue;
                     }
                     let window: Vec<&str> = (from..to).filter_map(|i| doc.line(i)).collect();
-                    let collapsed = if is_small { collapse_small_definition(&window) } else { join_multiline_signature(&window) };
+                    let collapsed = if is_small { small_definition_source(&window) } else { join_multiline_signature(&window) };
                     if let Some(text) = collapsed {
                         patches.push((item_idx, match_idx, redact_secrets(&text).0));
                     }
@@ -490,7 +531,7 @@ impl OlemEngine {
         let Some(_fb_guard) = fallback_budget.try_acquire(documents) else { return Vec::new() };
         let (root_owned, active_ref, scan_cancel) =
             (root.to_path_buf(), Arc::clone(&self.active_explore_scans), documents.scan_cancel());
-        let Ok(Ok(resp)) = self
+        let Ok(Ok(mut resp)) = self
             .run_explore_blocking(documents, move || {
                 active_ref.fetch_add(1, Ordering::Relaxed);
                 let res = execute_explore_indexed_cancellable(&root_owned, &widened, scan_cancel.as_deref());
@@ -501,6 +542,7 @@ impl OlemEngine {
         else {
             return Vec::new();
         };
+        self.annotate_match_scopes(root, &mut resp.results, documents).await;
 
         let mut notes = Vec::new();
         for item in resp.results {
@@ -518,6 +560,21 @@ impl OlemEngine {
                 text.push_str(&format!(" (+{more} more)"));
             }
             text.push(']');
+            if total_matches <= WIDEN_MAX_RESULTS {
+                for m in matches.iter().take(WIDEN_MAX_RESULTS) {
+                    let snippet = redact_secrets(m.text.trim()).0;
+                    let scope_tag = match m.scope.as_ref() {
+                        Some(sc) if sc.start_line == m.line && sc.end_line > m.line => {
+                            format!(" [→L{}]", sc.end_line)
+                        }
+                        Some(sc) if sc.start_line != m.line => {
+                            format!(" [in {} def L{}, L{}-{}]", sc.name, sc.start_line, sc.start_line, sc.end_line)
+                        }
+                        _ => String::new(),
+                    };
+                    text.push_str(&format!("\n  {}:{}{}: {}", m.path, m.line, scope_tag, snippet));
+                }
+            }
             notes.push((query_index, text));
         }
         notes

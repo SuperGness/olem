@@ -36,6 +36,8 @@ pub struct McpToolDef {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Value>,
 }
 
 impl McpToolDef {
@@ -48,7 +50,13 @@ impl McpToolDef {
             name: name.into(),
             description: description.into(),
             input_schema,
+            annotations: None,
         }
+    }
+
+    pub fn read_only(mut self) -> Self {
+        self.annotations = Some(json!({ "readOnlyHint": true }));
+        self
     }
 
     pub fn schema_as_json_value(&self) -> Value {
@@ -647,7 +655,7 @@ mod tests {
         reader.read_line(&mut line).await.unwrap();
         let call_resp: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(call_resp["id"], 3);
-        assert_eq!(call_resp["result"]["isError"], false);
+        assert_eq!(call_resp["result"]["isError"], false, "{call_resp}");
         let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(
             text.contains("mcp_probe_marker"),

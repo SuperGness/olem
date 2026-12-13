@@ -34,6 +34,7 @@ async fn explore_redacts_secrets_dedups_slices_and_respects_budget_with_dotenv_k
                         end_line: Some(4),
                         symbol: None,
                         fresh: false,
+                        ..Default::default()
                     },
                     SliceRequest {
                         path: ".env".into(),
@@ -41,6 +42,7 @@ async fn explore_redacts_secrets_dedups_slices_and_respects_budget_with_dotenv_k
                         end_line: Some(5),
                         symbol: None,
                         fresh: false,
+                        ..Default::default()
                     },
                 ],
                 max_inline_bytes: Some(olem_proto::DSH_TOTAL_INLINE_CAP_BYTES),
@@ -68,6 +70,7 @@ async fn explore_redacts_secrets_dedups_slices_and_respects_budget_with_dotenv_k
                     end_line: Some(4),
                     symbol: None,
                     fresh: false,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -370,5 +373,257 @@ async fn p0_impact_attaches_rev_and_editable_caller_slices() {
     assert!(sl.rev.as_deref().is_some_and(|r| r.len() == 6));
     let rendered = crate::mcp::render_impact_u_shaped(&resp);
     assert!(rendered.contains("rev="), "expected rev in rendered impact:\n{rendered}");
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn explore_skips_host_config_dirs_and_never_displaces_source_definitions() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join(".codex")).unwrap();
+    fs::write(
+        root.join(".codex/hooks.json"),
+        "{\"hooks\":{\"SessionStart\":[{\"command\":\"olem hook session-start --host codex\"}]}}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("AGENTS.md"),
+        "<!-- OLEM_MANAGED_START -->\nUse start_line and end_line for edits.\n<!-- OLEM_MANAGED_END -->\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app.py"),
+        "from settings import resolve_port\n\ndef start(args):\n    return resolve_port(args.port)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("settings.py"),
+        "import os\n\nDEFAULT_PORT = 8040\n\ndef resolve_port(cli_port):\n    if cli_port is not None:\n        return cli_port\n    raw = os.environ.get(\"APP_PORT\")\n    if raw is not None:\n        return int(raw)\n    return DEFAULT_PORT\n",
+    )
+    .unwrap();
+
+    let engine = OlemEngine::open(root).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                economic_budget: true,
+                queries: vec![
+                    ExploreQuery::Lexical {
+                        pattern: "start".into(),
+                        path: None,
+                        glob: None,
+                        case_sensitive: Some(true),
+                        word: Some(false),
+                        output_mode: None,
+                        max_results: None,
+                    },
+                    ExploreQuery::Lexical {
+                        pattern: "resolve_port".into(),
+                        path: None,
+                        glob: None,
+                        case_sensitive: Some(true),
+                        word: Some(false),
+                        output_mode: None,
+                        max_results: None,
+                    },
+                ],
+                ..Default::default()
+            },
+            Some("sess-host-cfg-filter"),
+        )
+        .await
+        .unwrap();
+
+    let mut match_paths = Vec::new();
+    let mut slice_paths = Vec::new();
+    for item in &resp.results {
+        match item {
+            ExploreResultItem::Matches { matches, .. } => {
+                match_paths.extend(matches.iter().map(|m| m.path.clone()));
+            }
+            ExploreResultItem::Slices { slices } => {
+                slice_paths.extend(slices.iter().map(|s| s.path.clone()));
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        !match_paths.iter().any(|p| p.starts_with(".codex/")),
+        ".codex/ must be skipped in default search: {match_paths:?}"
+    );
+    assert!(
+        !slice_paths.iter().any(|p| p == "AGENTS.md" || p.starts_with(".codex/")),
+        "host config files must never be auto-attached as decisive slices: {slice_paths:?}"
+    );
+    assert!(
+        slice_paths.iter().any(|p| p == "app.py") && slice_paths.iter().any(|p| p == "settings.py"),
+        "both app.py and settings.py definitions must be auto-attached: {slice_paths:?}"
+    );
+    engine.shutdown().await;
+}
+
+#[test]
+fn single_pass_bounded_line_offsets_matches_std_lines_and_enforces_cap() {
+    let cases = [
+        "",
+        "\n",
+        "\n\n",
+        "single_line_no_newline",
+        "a\nb",
+        "a\nb\n",
+        "a\r\nb\r\n",
+        "a\rb\nc\r\n",
+        "你好\n世界\r\n🚀\n",
+    ];
+    for text in cases {
+        let base = text.as_ptr() as usize;
+        let expected: Vec<usize> = text.lines().map(|l| l.as_ptr() as usize - base).collect();
+        let actual = super::explore::build_bounded_line_offsets(text, 1024 * 1024).unwrap();
+        assert_eq!(actual, expected, "mismatch on input {text:?}");
+    }
+    // Tight budget allowing text (10 bytes) + at most 2 usize entries (16 bytes) = 26 bytes:
+    // 3-line input ("a\nb\nc\n", len 6, 3 * 8 = 24, 6 + 24 = 30 > 26) must bail immediately.
+    let err = super::explore::build_bounded_line_offsets("a\nb\nc\n", 26).unwrap_err();
+    assert!(err.to_string().contains("exceeds explore execution byte limit"));
+}
+
+#[tokio::test]
+async fn span_parse_cache_reuses_content_hash_and_deferred_followup_slices_read_once() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub mod calc;\npub mod tall;\npub fn entry(v: i32) -> i32 {\n    calc::compute(v) + tall::helper(v)\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/calc.rs"),
+        "pub fn compute(v: i32) -> i32 {\n    v * 2 + 1\n}\n",
+    )
+    .unwrap();
+    // Small byte size (< 3600 B) but > 90 lines so deferred max_whole_file_lines falls back to fallback_ranges
+    let mut tall_src = String::new();
+    for i in 1..=95 {
+        tall_src.push_str(&format!("pub fn f{i}() -> i32 {{ {i} }}\n"));
+    }
+    tall_src.push_str("pub fn helper(v: i32) -> i32 { crate::calc::compute(v) }\n");
+    fs::write(root.join("src/tall.rs"), &tall_src).unwrap();
+
+    let engine = OlemEngine::open(root).unwrap();
+
+    // 1. Cold outline read parses Tree-sitter once and populates SpanParseCache.
+    let _ = engine
+        .explore_with_session(
+            ExploreRequest {
+                outline_paths: vec!["src/calc.rs".into()],
+                ..Default::default()
+            },
+            Some("s-cache"),
+        )
+        .await
+        .unwrap();
+    let st1 = engine.explore_io_parse_stats();
+    assert_eq!(st1.files_read, 1);
+    assert_eq!(st1.files_decoded, 1);
+    assert_eq!(st1.tree_parses, 1);
+    assert_eq!(st1.span_cache_hits, 0);
+    assert_eq!(st1.span_cache_entries, 1);
+
+    // 2. Second cross-call symbol/outline lookup re-reads & verifies BLAKE3 content from disk
+    //    but hits SpanParseCache without a second Tree-sitter parse.
+    let sym_resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                read_files: vec!["src/calc.rs#compute".into()],
+                ..Default::default()
+            },
+            Some("s-cache"),
+        )
+        .await
+        .unwrap();
+    let st2 = engine.explore_io_parse_stats();
+    assert_eq!(st2.files_read, 2, "must still read raw bytes from disk to verify BLAKE3 content");
+    assert_eq!(st2.files_decoded, 2);
+    assert_eq!(st2.tree_parses, 1, "must reuse parsed SymbolSpans on matching BLAKE3 hash");
+    assert_eq!(st2.span_cache_hits, 1);
+    assert!(crate::mcp::render_explore_mcp_text(&sym_resp).contains("pub fn compute"));
+
+    // 3. `?fresh` forces raw numbered lines even after prior read in same session.
+    let fresh_resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                read_files: vec!["src/calc.rs#compute?fresh".into()],
+                ..Default::default()
+            },
+            Some("s-cache"),
+        )
+        .await
+        .unwrap();
+    assert!(crate::mcp::render_explore_mcp_text(&fresh_resp).contains("1|pub fn compute"));
+
+    // 4. Modifying content on disk changes BLAKE3 hash and triggers a new Tree-sitter parse.
+    fs::write(
+        root.join("src/calc.rs"),
+        "pub fn compute(v: i32) -> i32 {\n    v * 3 + 1\n}\n",
+    )
+    .unwrap();
+    let _ = engine
+        .explore_with_session(
+            ExploreRequest {
+                outline_paths: vec!["src/calc.rs".into()],
+                ..Default::default()
+            },
+            Some("s-cache"),
+        )
+        .await
+        .unwrap();
+    let st3 = engine.explore_io_parse_stats();
+    assert_eq!(st3.tree_parses, 2, "modified file content must bypass stale hash entry and re-parse");
+
+    // 5. Deferred conditional SliceRequest + MCP 2-batch followup timing stats:
+    let before_batch = crate::mcp::followup_rpc_batch_stats();
+    let before_reads = engine.explore_io_parse_stats().files_read;
+    let srv = crate::mcp::OlemMcpServer::direct(engine.clone());
+    let impact_txt = srv
+        .invoke_tool_json(
+            "olem_impact",
+            serde_json::json!({
+                "paths": ["src/calc.rs"],
+                "symbols": ["compute"]
+            }),
+        )
+        .await
+        .unwrap();
+    let after_batch = crate::mcp::followup_rpc_batch_stats();
+    let after_reads = engine.explore_io_parse_stats().files_read;
+    assert!(after_batch.batch1_calls > before_batch.batch1_calls, "Batch 1 RPC counter must advance");
+    assert!(after_batch.batch2_calls > before_batch.batch2_calls, "Batch 2 RPC counter must advance");
+    assert_eq!(
+        after_reads - before_reads,
+        3,
+        "each of the 3 attached files (calc.rs, lib.rs, tall.rs) must be read once by ExploreDocuments"
+    );
+    // src/calc.rs (<=90L) attached as full, src/tall.rs (96L > 90L) fell back to ranged caller window!
+    assert!(impact_txt.contains("src/calc.rs:L1-L3 (full 1-3/3L"), "expected full primary slice:\n{impact_txt}");
+    assert!(impact_txt.contains("src/tall.rs:L84-L96 (partial 84-96/96L"), "expected fallback partial slice for >90L small-byte file:\n{impact_txt}");
+
+    // Subsequent olem_explore on the same MCP server session must observe SessionReadMap dedup!
+    let followup_explore = srv
+        .invoke_tool_json(
+            "olem_explore",
+            serde_json::json!({
+                "read_files": ["src/calc.rs"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(followup_explore.contains("[Cache Hit"), "followup slice must register in SessionReadMap:\n{followup_explore}");
+
     engine.shutdown().await;
 }

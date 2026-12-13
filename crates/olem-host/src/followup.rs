@@ -1,4 +1,7 @@
-use olem_proto::{ApplyRequest, ApplyResponse, ExploreResponse, ExploreResultItem, FileSliceResult, ImpactRequest, ImpactResponse, VerifyResponse};
+use olem_proto::{
+    ApplyRequest, ApplyResponse, ExploreResponse, ExploreResultItem, FileSliceResult,
+    ImpactRequest, ImpactResponse, SliceRequest, VerifyResponse,
+};
 use std::path::Path;
 
 const FAILING_TEST_READ_MAX_SPAN: usize = 45;
@@ -60,6 +63,44 @@ fn is_safe_rel_workspace_file(root: &Path, rel: &str) -> bool {
     root.join(path).is_file()
 }
 
+fn is_small_file_candidate_meta(root: &Path, rel: &str, max_bytes: u64) -> bool {
+    let Ok(meta) = std::fs::metadata(root.join(rel)) else {
+        return false;
+    };
+    meta.is_file() && meta.len() > 0 && meta.len() <= max_bytes
+}
+
+fn push_conditional_or_ranged_slice_requests(
+    out: &mut Vec<SliceRequest>,
+    root: &Path,
+    rel: &str,
+    max_bytes: u64,
+    max_lines: usize,
+    fallback_ranges: Vec<(usize, usize)>,
+    fresh: bool,
+) {
+    if is_small_file_candidate_meta(root, rel, max_bytes) {
+        out.push(SliceRequest {
+            path: rel.to_string(),
+            fresh,
+            max_whole_file_lines: Some(max_lines),
+            fallback_ranges,
+            ..Default::default()
+        });
+    } else {
+        for (s, e) in fallback_ranges {
+            out.push(SliceRequest {
+                path: rel.to_string(),
+                start_line: Some(s),
+                end_line: Some(e),
+                fresh,
+                ..Default::default()
+            });
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_small_whole_file(root: &Path, rel: &str, max_bytes: u64, max_lines: usize) -> bool {
     let full = root.join(rel);
     let Ok(meta) = std::fs::metadata(&full) else {
@@ -110,6 +151,7 @@ fn merge_line_windows(
 
 /// Builds bounded `read_files` specs for unread external callers, small co-change files, and
 /// `<module>`-level external edges discovered by `olem_impact`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn impact_followup_read_specs(
     root: &Path,
     req: &ImpactRequest,
@@ -173,17 +215,61 @@ pub(crate) fn impact_followup_read_specs(
     let mut specs: Vec<String> = Vec::new();
     let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    if let Some(target) = req
-        .paths
-        .iter()
-        .find(|p| is_safe_rel_workspace_file(root, p) && is_small_whole_file(root, p, IMPACT_SMALL_WHOLE_FILE_MAX_BYTES, IMPACT_SMALL_WHOLE_FILE_MAX_LINES))
-    {
-        seen_files.insert(target.clone());
-        specs.push(target.clone());
+    if let Some(target) = req.paths.iter().find(|p| is_safe_rel_workspace_file(root, p)) {
+        if is_small_whole_file(
+            root,
+            target,
+            IMPACT_SMALL_WHOLE_FILE_MAX_BYTES,
+            IMPACT_SMALL_WHOLE_FILE_MAX_LINES,
+        ) {
+            seen_files.insert(target.clone());
+            specs.push(target.clone());
+        } else {
+            let mut target_lines = Vec::new();
+            if let Some(l) = req.line.filter(|&l| l > 0) {
+                target_lines.push(l);
+            }
+            for e in resp.exact_edges.iter().chain(resp.inferred_edges.iter()) {
+                if &e.to_file == target && e.to_line > 0 {
+                    target_lines.push(e.to_line);
+                }
+            }
+            if let Some(int_l) = internal_lines.get(target) {
+                target_lines.extend(int_l.iter().copied());
+            }
+            let merged = merge_line_windows(&target_lines, 12, 22, 12, 70, 2);
+            if !merged.is_empty() {
+                seen_files.insert(target.clone());
+                for (s, e) in merged {
+                    specs.push(format!("{target}:{s}-{e}"));
+                }
+            } else if let Some(sym) = req.symbols.first() {
+                seen_files.insert(target.clone());
+                specs.push(format!("{target}#{sym}"));
+            }
+        }
     }
 
-    let mut push_caller = |file: &str, lines: &[usize]| {
-        if !seen_files.insert(file.to_string()) {
+    let eligible_affected_tests: Vec<&str> = resp
+        .affected_tests
+        .iter()
+        .filter(|t| !t.contains("(inline unit tests)"))
+        .map(|t| t.split("::").next().unwrap_or(t).trim())
+        .filter(|p| {
+            !seen_files.contains(*p)
+                && is_safe_rel_workspace_file(root, p)
+                && is_small_whole_file(
+                    root,
+                    p,
+                    IMPACT_SMALL_WHOLE_FILE_MAX_BYTES,
+                    IMPACT_SMALL_WHOLE_FILE_MAX_LINES,
+                )
+        })
+        .collect();
+    let caller_cap = if eligible_affected_tests.is_empty() { 6 } else { 5 };
+
+    let mut push_caller = |file: &str, lines: &[usize], cap: usize| {
+        if specs.len() >= cap || !seen_files.insert(file.to_string()) {
             return;
         }
         if is_small_whole_file(
@@ -195,6 +281,9 @@ pub(crate) fn impact_followup_read_specs(
             specs.push(file.to_string());
         } else {
             for (s, e) in merge_line_windows(lines, 12, 18, 10, 60, 2) {
+                if specs.len() >= cap {
+                    break;
+                }
                 specs.push(format!("{file}:{s}-{e}"));
             }
         }
@@ -205,46 +294,27 @@ pub(crate) fn impact_followup_read_specs(
             .get(file)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        push_caller(file, lines);
+        push_caller(file, lines, caller_cap);
     }
     for file in internal_order.iter().take(1) {
         let lines = internal_lines
             .get(file)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        push_caller(file, lines);
+        push_caller(file, lines, caller_cap);
     }
 
-    let mut co_added = 0usize;
-    for c in resp
-        .co_changes
-        .iter()
-        .filter(|c| c.confidence >= 0.5 && c.support >= 2)
-    {
-        for candidate in [&c.co_file, &c.target_file] {
-            if co_added >= 2 {
-                break;
-            }
-            if req.paths.iter().any(|p| p == candidate)
-                || seen_files.contains(candidate)
-                || !is_safe_rel_workspace_file(root, candidate)
-                || !is_small_whole_file(
-                    root,
-                    candidate,
-                    IMPACT_SMALL_WHOLE_FILE_MAX_BYTES,
-                    IMPACT_SMALL_WHOLE_FILE_MAX_LINES,
-                )
-            {
-                continue;
-            }
-            seen_files.insert(candidate.clone());
-            specs.push(candidate.clone());
-            co_added += 1;
+    // Prioritize at least one affected external test before `<module>`-level edges exhaust the 6 slots.
+    for test_path in &eligible_affected_tests {
+        if specs.len() >= 6 {
+            break;
+        }
+        if seen_files.insert((*test_path).to_string()) {
+            specs.push((*test_path).to_string());
+            break;
         }
     }
 
-    // B5-3: Attach remaining small `<module>`-edge external files (e.g. re-exports / thin wrappers
-    // like `audit.rs`) using remaining spec budget so the model never needs a native `read_file`.
     for file in &module_order {
         if specs.len() >= 6 {
             break;
@@ -265,13 +335,359 @@ pub(crate) fn impact_followup_read_specs(
         {
             seen_files.insert(file.clone());
             for (s, e) in merge_line_windows(lines, 10, 14, 8, 40, 1) {
+                if specs.len() >= 6 {
+                    break;
+                }
                 specs.push(format!("{file}:{s}-{e}"));
             }
         }
     }
 
-    specs.truncate(6);
+    for test_path in &eligible_affected_tests {
+        if specs.len() >= 6 {
+            break;
+        }
+        if seen_files.insert((*test_path).to_string()) {
+            specs.push((*test_path).to_string());
+        }
+    }
+
+    // Attach co-change SQL/TS file slices when modifying data structures/types/whole files
+    // (or when commit examples are unavailable); for function-only signature changes where
+    // `=== Git Co-Changes ===` already shows paths and commit diff examples, keep paths+basis only.
+    let attach_cochange_slices = req.symbols.is_empty()
+        || req.symbols.iter().any(|s| {
+            olem_proto::symbol_tail_name(s)
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_uppercase())
+        })
+        || resp
+            .exact_edges
+            .iter()
+            .chain(resp.inferred_edges.iter())
+            .any(|e| {
+                matches!(
+                    e.kind,
+                    olem_proto::EdgeKind::TypeRef | olem_proto::EdgeKind::ImplementsTrait
+                )
+            })
+        || resp.co_changes.iter().any(|c| c.examples.is_empty());
+
+    let max_total_specs = if attach_cochange_slices { 7 } else { 6 };
+    if attach_cochange_slices {
+        let mut co_added = 0usize;
+        for c in resp
+            .co_changes
+            .iter()
+            .filter(|c| c.confidence >= 0.5 && c.support >= 2)
+        {
+            for candidate in [&c.co_file, &c.target_file] {
+                if co_added >= 2 || specs.len() >= max_total_specs {
+                    break;
+                }
+                if req.paths.iter().any(|p| p == candidate)
+                    || seen_files.contains(candidate)
+                    || !is_safe_rel_workspace_file(root, candidate)
+                    || !is_small_whole_file(
+                        root,
+                        candidate,
+                        IMPACT_SMALL_WHOLE_FILE_MAX_BYTES,
+                        IMPACT_SMALL_WHOLE_FILE_MAX_LINES,
+                    )
+                {
+                    continue;
+                }
+                seen_files.insert(candidate.clone());
+                specs.push(candidate.clone());
+                co_added += 1;
+            }
+        }
+    }
+
+    specs.truncate(max_total_specs);
     specs
+}
+
+/// Deferred-line-count `SliceRequest` builder for `olem_impact` follow-ups: uses `fs::metadata`
+/// only (zero file reads on disk) and pushes `max_whole_file_lines` + `fallback_ranges` down into
+/// `ExploreDocument` loading so each attached file is read and decoded at most once.
+pub(crate) fn impact_followup_slice_requests(
+    root: &Path,
+    req: &ImpactRequest,
+    resp: &ImpactResponse,
+) -> Vec<SliceRequest> {
+    let mut external_order: Vec<String> = Vec::new();
+    let mut external_lines: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut internal_order: Vec<String> = Vec::new();
+    let mut internal_lines: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut module_order: Vec<String> = Vec::new();
+    let mut module_lines: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+
+    for e in resp.exact_edges.iter().chain(resp.inferred_edges.iter()) {
+        if e.source == olem_proto::EdgeSource::GitCoChange
+            || !is_safe_rel_workspace_file(root, &e.from_file)
+        {
+            continue;
+        }
+        let is_external =
+            !req.paths.iter().any(|p| p == &e.from_file) && e.from_file != e.to_file;
+        if e.from_symbol == "<module>" {
+            if is_external {
+                if !module_lines.contains_key(&e.from_file) {
+                    module_order.push(e.from_file.clone());
+                }
+                if e.from_line > 0 {
+                    module_lines
+                        .entry(e.from_file.clone())
+                        .or_default()
+                        .push(e.from_line);
+                }
+            }
+            continue;
+        }
+        if is_external {
+            if !external_lines.contains_key(&e.from_file) {
+                external_order.push(e.from_file.clone());
+            }
+            if e.from_line > 0 {
+                external_lines
+                    .entry(e.from_file.clone())
+                    .or_default()
+                    .push(e.from_line);
+            }
+        } else {
+            if !internal_lines.contains_key(&e.from_file) {
+                internal_order.push(e.from_file.clone());
+            }
+            if e.from_line > 0 {
+                internal_lines
+                    .entry(e.from_file.clone())
+                    .or_default()
+                    .push(e.from_line);
+            }
+        }
+    }
+
+    let mut requests: Vec<SliceRequest> = Vec::new();
+    let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Some(target) = req.paths.iter().find(|p| is_safe_rel_workspace_file(root, p)) {
+        let mut target_lines = Vec::new();
+        if let Some(l) = req.line.filter(|&l| l > 0) {
+            target_lines.push(l);
+        }
+        if let Some(ref sl) = resp.slice
+            && &sl.path == target
+            && sl.target_line > 0
+        {
+            target_lines.push(sl.target_line);
+        }
+        for e in resp.exact_edges.iter().chain(resp.inferred_edges.iter()) {
+            if &e.to_file == target && e.to_line > 0 {
+                target_lines.push(e.to_line);
+            }
+        }
+        if let Some(int_l) = internal_lines.get(target) {
+            target_lines.extend(int_l.iter().copied());
+        }
+        let target_fallback = merge_line_windows(&target_lines, 12, 22, 12, 70, 2);
+        let sym_hint = req.symbols.first().cloned();
+        if is_small_file_candidate_meta(root, target, IMPACT_SMALL_WHOLE_FILE_MAX_BYTES) {
+            seen_files.insert(target.clone());
+            requests.push(SliceRequest {
+                path: target.clone(),
+                symbol: sym_hint,
+                max_whole_file_lines: Some(IMPACT_SMALL_WHOLE_FILE_MAX_LINES),
+                fallback_ranges: target_fallback,
+                ..Default::default()
+            });
+        } else if !target_fallback.is_empty() {
+            seen_files.insert(target.clone());
+            for (s, e) in target_fallback {
+                requests.push(SliceRequest {
+                    path: target.clone(),
+                    start_line: Some(s),
+                    end_line: Some(e),
+                    ..Default::default()
+                });
+            }
+        } else if let Some(sym) = sym_hint {
+            seen_files.insert(target.clone());
+            requests.push(SliceRequest {
+                path: target.clone(),
+                symbol: Some(sym),
+                ..Default::default()
+            });
+        }
+    }
+
+    let eligible_affected_tests: Vec<&str> = resp
+        .affected_tests
+        .iter()
+        .filter(|t| !t.contains("(inline unit tests)"))
+        .map(|t| t.split("::").next().unwrap_or(t).trim())
+        .filter(|p| {
+            !seen_files.contains(*p)
+                && is_safe_rel_workspace_file(root, p)
+                && is_small_file_candidate_meta(root, p, IMPACT_SMALL_WHOLE_FILE_MAX_BYTES)
+        })
+        .collect();
+    let caller_cap = if eligible_affected_tests.is_empty() { 6 } else { 5 };
+
+    let mut push_caller = |file: &str, lines: &[usize], cap: usize| {
+        if requests.len() >= cap || seen_files.contains(file) {
+            return;
+        }
+        let fallback = merge_line_windows(lines, 12, 18, 10, 60, 2);
+        let before_len = requests.len();
+        push_conditional_or_ranged_slice_requests(
+            &mut requests,
+            root,
+            file,
+            IMPACT_SMALL_WHOLE_FILE_MAX_BYTES,
+            IMPACT_SMALL_WHOLE_FILE_MAX_LINES,
+            fallback,
+            false,
+        );
+        if requests.len() > cap {
+            requests.truncate(cap);
+        }
+        if requests.len() > before_len {
+            seen_files.insert(file.to_string());
+        }
+    };
+
+    for file in external_order.iter().take(3) {
+        let lines = external_lines.get(file).map(Vec::as_slice).unwrap_or_default();
+        push_caller(file, lines, caller_cap);
+    }
+    for file in internal_order.iter().take(1) {
+        let lines = internal_lines.get(file).map(Vec::as_slice).unwrap_or_default();
+        push_caller(file, lines, caller_cap);
+    }
+
+    // Reserve at least one slot for an affected external test before `<module>` edges fill the 6-candidate budget.
+    for test_path in &eligible_affected_tests {
+        if requests.len() >= 6 {
+            break;
+        }
+        if seen_files.insert((*test_path).to_string()) {
+            requests.push(SliceRequest {
+                path: (*test_path).to_string(),
+                max_whole_file_lines: Some(IMPACT_SMALL_WHOLE_FILE_MAX_LINES),
+                fallback_ranges: vec![(1, 60)],
+                ..Default::default()
+            });
+            break;
+        }
+    }
+
+    for file in &module_order {
+        if requests.len() >= 6 {
+            break;
+        }
+        if seen_files.contains(file) {
+            continue;
+        }
+        let fallback = module_lines
+            .get(file)
+            .map(|l| merge_line_windows(l, 10, 14, 8, 40, 1))
+            .unwrap_or_default();
+        if is_small_file_candidate_meta(root, file, IMPACT_SMALL_WHOLE_FILE_MAX_BYTES)
+            || !fallback.is_empty()
+        {
+            let before_len = requests.len();
+            push_conditional_or_ranged_slice_requests(
+                &mut requests,
+                root,
+                file,
+                IMPACT_SMALL_WHOLE_FILE_MAX_BYTES,
+                IMPACT_SMALL_WHOLE_FILE_MAX_LINES,
+                fallback,
+                false,
+            );
+            if requests.len() > 6 {
+                requests.truncate(6);
+            }
+            if requests.len() > before_len {
+                seen_files.insert(file.clone());
+            }
+        }
+    }
+
+    for test_path in &eligible_affected_tests {
+        if requests.len() >= 6 {
+            break;
+        }
+        if seen_files.insert((*test_path).to_string()) {
+            requests.push(SliceRequest {
+                path: (*test_path).to_string(),
+                max_whole_file_lines: Some(IMPACT_SMALL_WHOLE_FILE_MAX_LINES),
+                fallback_ranges: vec![(1, 60)],
+                ..Default::default()
+            });
+        }
+    }
+
+    let attach_cochange_slices = req.symbols.is_empty()
+        || req.symbols.iter().any(|s| {
+            olem_proto::symbol_tail_name(s)
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_uppercase())
+        })
+        || resp
+            .exact_edges
+            .iter()
+            .chain(resp.inferred_edges.iter())
+            .any(|e| {
+                matches!(
+                    e.kind,
+                    olem_proto::EdgeKind::TypeRef | olem_proto::EdgeKind::ImplementsTrait
+                )
+            })
+        || resp.co_changes.iter().any(|c| c.examples.is_empty());
+
+    let max_total_requests = if attach_cochange_slices { 7 } else { 6 };
+    if attach_cochange_slices {
+        let mut co_added = 0usize;
+        for c in resp
+            .co_changes
+            .iter()
+            .filter(|c| c.confidence >= 0.5 && c.support >= 2)
+        {
+            for candidate in [&c.co_file, &c.target_file] {
+                if co_added >= 2 || requests.len() >= max_total_requests {
+                    break;
+                }
+                if req.paths.iter().any(|p| p == candidate)
+                    || seen_files.contains(candidate)
+                    || !is_safe_rel_workspace_file(root, candidate)
+                    || !is_small_file_candidate_meta(
+                        root,
+                        candidate,
+                        IMPACT_SMALL_WHOLE_FILE_MAX_BYTES,
+                    )
+                {
+                    continue;
+                }
+                seen_files.insert(candidate.clone());
+                requests.push(SliceRequest {
+                    path: candidate.clone(),
+                    max_whole_file_lines: Some(IMPACT_SMALL_WHOLE_FILE_MAX_LINES),
+                    ..Default::default()
+                });
+                co_added += 1;
+            }
+        }
+    }
+
+    requests.truncate(max_total_requests);
+    requests
 }
 
 fn is_test_like_rel_path(p: &str) -> bool {
@@ -704,12 +1120,10 @@ fn resolve_prod_callees_for_identifiers(
             continue;
         };
         let (s, e) = (sym.start_line.max(1), sym.end_line.min(sym.start_line.max(1) + 59));
-        let spec = if is_small_whole_file(
-            root,
-            &rel,
-            VERIFY_SMALL_WHOLE_FILE_MAX_BYTES,
-            VERIFY_SMALL_WHOLE_FILE_MAX_LINES,
-        ) {
+        let spec = if byte_len > 0
+            && byte_len <= VERIFY_SMALL_WHOLE_FILE_MAX_BYTES
+            && outline.total_lines <= VERIFY_SMALL_WHOLE_FILE_MAX_LINES
+        {
             rel.clone()
         } else {
             format!("{rel}:{s}-{e}")
@@ -828,6 +1242,7 @@ fn suspect_prod_specs_for_failing_tests(
 /// Builds bounded failing production + test source specs from `VerifyResponse`, skipping
 /// compiler warnings, aligning failing test slices to function boundaries, and attaching up to
 /// 2 1-hop suspect production callees called by failing tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn verify_failure_read_specs(root: &Path, resp: &VerifyResponse) -> Vec<String> {
     let mut order: Vec<String> = Vec::new();
     let mut lines_by_file: std::collections::HashMap<String, Vec<usize>> =
@@ -957,6 +1372,151 @@ pub(crate) fn verify_failure_read_specs(root: &Path, resp: &VerifyResponse) -> V
     specs
 }
 
+pub(crate) fn verify_failure_slice_requests(
+    root: &Path,
+    resp: &VerifyResponse,
+) -> Vec<SliceRequest> {
+    let mut order: Vec<String> = Vec::new();
+    let mut lines_by_file: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+
+    let mut record = |file: String, line: usize| {
+        if !lines_by_file.contains_key(&file) {
+            order.push(file.clone());
+        }
+        lines_by_file.entry(file).or_default().push(line);
+    };
+
+    if let Some(diag) = resp.diagnostic_snapshot.as_ref() {
+        for f in &diag.frames {
+            if let (Some(file), Some(line)) = (f.file.as_deref(), f.line)
+                && line > 0
+                && is_safe_rel_workspace_file(root, file)
+            {
+                record(file.to_string(), line);
+            }
+        }
+    }
+    for (file, line) in extract_output_file_line_sites(root, &resp.output) {
+        record(file, line);
+    }
+
+    let primary_test_spec = resp
+        .diagnostic_snapshot
+        .as_ref()
+        .and_then(failing_test_read_spec);
+    let primary_file = primary_test_spec
+        .as_deref()
+        .and_then(|spec| spec.split_once(':').map(|(f, _)| f))
+        .filter(|f| is_safe_rel_workspace_file(root, f));
+
+    let mut prod_files: Vec<String> = Vec::new();
+    let mut test_files: Vec<String> = Vec::new();
+    for f in order {
+        if is_test_like_rel_path(&f) {
+            test_files.push(f);
+        } else {
+            prod_files.push(f);
+        }
+    }
+    if let Some(pf) = primary_file {
+        if is_test_like_rel_path(pf) {
+            if let Some(pos) = test_files.iter().position(|f| f == pf) {
+                let item = test_files.remove(pos);
+                test_files.insert(0, item);
+            } else {
+                test_files.insert(0, pf.to_string());
+            }
+        } else if !prod_files.iter().any(|f| f == pf) {
+            prod_files.push(pf.to_string());
+        }
+    }
+
+    let mut aligned_test_windows: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
+    for tf in &test_files {
+        if let Some(lines) = lines_by_file.get(tf) {
+            let wins = align_file_windows_to_symbols(root, tf, lines, 3);
+            if !wins.is_empty() {
+                aligned_test_windows.push((tf.clone(), wins));
+            }
+        }
+    }
+
+    let failure_tokens = failure_hint_tokens(resp);
+    let suspect_prod_specs =
+        suspect_prod_specs_for_failing_tests(root, &aligned_test_windows, &prod_files, &failure_tokens);
+
+    let mut requests: Vec<SliceRequest> = Vec::new();
+    let mut seen_spec_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for file in prod_files.into_iter().take(2) {
+        seen_spec_files.insert(file.clone());
+        if is_small_file_candidate_meta(root, &file, VERIFY_SMALL_WHOLE_FILE_MAX_BYTES) {
+            let fb = lines_by_file
+                .get(&file)
+                .map(|l| merge_line_windows(l, 15, 15, 10, 45, 2))
+                .unwrap_or_default();
+            requests.push(SliceRequest {
+                path: file,
+                max_whole_file_lines: Some(VERIFY_SMALL_WHOLE_FILE_MAX_LINES),
+                fallback_ranges: fb,
+                ..Default::default()
+            });
+        } else if let Some(lines) = lines_by_file.get(&file) {
+            for (s, e) in align_file_windows_to_symbols(root, &file, lines, 2) {
+                requests.push(SliceRequest {
+                    path: file.clone(),
+                    start_line: Some(s),
+                    end_line: Some(e),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    for sp in suspect_prod_specs {
+        let sr = crate::engine::parse_read_file_spec(&sp);
+        if seen_spec_files.insert(sr.path.clone()) {
+            requests.push(sr);
+        }
+    }
+    for file in test_files.into_iter().take(2) {
+        if requests.len() >= 4 {
+            break;
+        }
+        if !seen_spec_files.insert(file.clone()) {
+            continue;
+        }
+        let fallback: Vec<(usize, usize)> = if let Some((_, wins)) =
+            aligned_test_windows.iter().find(|(tf, _)| tf == &file)
+            && !wins.is_empty()
+        {
+            wins.iter().copied().take(2).collect()
+        } else if Some(file.as_str()) == primary_file
+            && let Some(ref spec) = primary_test_spec
+        {
+            let sr = crate::engine::parse_read_file_spec(spec);
+            match (sr.start_line, sr.end_line) {
+                (Some(s), Some(e)) => vec![(s, e)],
+                _ => Vec::new(),
+            }
+        } else if let Some(lines) = lines_by_file.get(&file) {
+            merge_line_windows(lines, 15, 15, 10, 45, 2)
+        } else {
+            Vec::new()
+        };
+        push_conditional_or_ranged_slice_requests(
+            &mut requests,
+            root,
+            &file,
+            VERIFY_SMALL_WHOLE_FILE_MAX_BYTES,
+            VERIFY_SMALL_WHOLE_FILE_MAX_LINES,
+            fallback,
+            false,
+        );
+    }
+    requests.truncate(4);
+    requests
+}
+
 fn find_anchor_line_in_file(root: &Path, rel: &str, target: &str) -> Option<usize> {
     let anchor = target.lines().map(str::trim).find(|l| !l.is_empty())?;
     let full = root.join(rel);
@@ -984,6 +1544,7 @@ fn find_anchor_line_in_file(root: &Path, rel: &str, target: &str) -> Option<usiz
 /// Builds bounded `read_files` specs for failed `olem_apply` files (with `?fresh` so current
 /// numbered lines and `rev` are returned even when an earlier hash or identical file was read),
 /// or falls back to `verify_failure_read_specs` when edits committed but inline verification failed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn apply_failure_read_specs(
     root: &Path,
     req: &ApplyRequest,
@@ -1120,6 +1681,138 @@ pub(crate) fn apply_failure_read_specs(
         }
         specs.truncate(4);
         return specs;
+    }
+
+    Vec::new()
+}
+
+pub(crate) fn apply_failure_slice_requests(
+    root: &Path,
+    req: &ApplyRequest,
+    resp: &ApplyResponse,
+) -> Vec<SliceRequest> {
+    if !resp.failed_files.is_empty() {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut requests: Vec<SliceRequest> = Vec::new();
+        for ff in &resp.failed_files {
+            if seen.len() >= 2 {
+                break;
+            }
+            if !is_safe_rel_workspace_file(root, &ff.path) || !seen.insert(ff.path.clone()) {
+                continue;
+            }
+            let is_small_cand =
+                is_small_file_candidate_meta(root, &ff.path, IMPACT_SMALL_WHOLE_FILE_MAX_BYTES);
+            let mut focus_lines: Vec<usize> = Vec::new();
+            if let Some(ad) = ff.ast_diagnostic.as_ref()
+                && ad.line > 0
+            {
+                focus_lines.push(ad.line);
+            }
+            for ad in &resp.ast_diagnostics {
+                if ad.path == ff.path && ad.line > 0 {
+                    focus_lines.push(ad.line);
+                }
+            }
+            for edit in &req.edits {
+                match edit {
+                    olem_proto::FileEdit::ReplaceLines {
+                        path,
+                        start_line,
+                        end_line,
+                        ..
+                    } if path == &ff.path => {
+                        if *start_line > 0 {
+                            focus_lines.push(*start_line);
+                        }
+                        if *end_line > 0 {
+                            focus_lines.push(*end_line);
+                        }
+                    }
+                    olem_proto::FileEdit::ReplaceBlocks { path, blocks, .. }
+                        if path == &ff.path =>
+                    {
+                        for b in blocks {
+                            if let Some(sl) = b.start_line
+                                && sl > 0
+                            {
+                                focus_lines.push(sl);
+                            }
+                            if let Some(el) = b.end_line
+                                && el > 0
+                            {
+                                focus_lines.push(el);
+                            }
+                            if !is_small_cand
+                                && b.start_line.is_none()
+                                && b.end_line.is_none()
+                                && let Some(line) =
+                                    find_anchor_line_in_file(root, &ff.path, &b.target)
+                            {
+                                focus_lines.push(line);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut windows = merge_line_windows(&focus_lines, 12, 16, 10, 55, 2);
+            if windows.is_empty() {
+                windows.push((1, 60));
+            }
+            push_conditional_or_ranged_slice_requests(
+                &mut requests,
+                root,
+                &ff.path,
+                IMPACT_SMALL_WHOLE_FILE_MAX_BYTES,
+                IMPACT_SMALL_WHOLE_FILE_MAX_LINES,
+                windows,
+                true,
+            );
+        }
+        return requests;
+    }
+
+    if let Some(ref vr) = resp.verify_report
+        && !vr.passed
+    {
+        let mut requests: Vec<SliceRequest> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for f in resp.files.iter().take(2) {
+            if !is_safe_rel_workspace_file(root, &f.path) || !seen.insert(f.path.clone()) {
+                continue;
+            }
+            let mut focus_lines: Vec<usize> = Vec::new();
+            for cr in &f.changed_ranges {
+                for tok in cr.split('-') {
+                    if let Ok(n) = tok.trim().trim_start_matches('L').parse::<usize>()
+                        && n > 0
+                    {
+                        focus_lines.push(n);
+                    }
+                }
+            }
+            let mut windows = merge_line_windows(&focus_lines, 10, 12, 10, 50, 2);
+            if windows.is_empty() {
+                windows.push((1, 50));
+            }
+            push_conditional_or_ranged_slice_requests(
+                &mut requests,
+                root,
+                &f.path,
+                VERIFY_SMALL_WHOLE_FILE_MAX_BYTES,
+                VERIFY_SMALL_WHOLE_FILE_MAX_LINES,
+                windows,
+                true,
+            );
+        }
+        for sr in verify_failure_slice_requests(root, vr) {
+            if seen.insert(sr.path.clone()) {
+                requests.push(sr);
+            }
+        }
+        requests.truncate(4);
+        return requests;
     }
 
     Vec::new()
@@ -1638,6 +2331,71 @@ assertion `left == right` failed
             "small <module>-edge file must be attached: {specs:?}"
         );
         assert_eq!(specs.first().map(String::as_str), Some("src/core.rs"), "small edit target must come first: {specs:?}");
+    }
+
+    #[test]
+    fn impact_followup_balances_s3_type_cochange_and_s7_fn_signature_compression() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("crates/core/src")).unwrap();
+        std::fs::create_dir_all(root.join("crates/api/src")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::create_dir_all(root.join("web/types")).unwrap();
+        std::fs::write(root.join("crates/core/src/settlement.rs"), "pub struct SettlementRecord { pub id: i64 }\npub fn build_settlement_record() -> SettlementRecord { SettlementRecord { id: 1 } }\n").unwrap();
+        std::fs::write(root.join("crates/api/src/handlers.rs"), "pub fn h() { let _ = build_settlement_record(); }\n").unwrap();
+        std::fs::write(root.join("tests/api_test.rs"), "#[test] fn t() {}\n").unwrap();
+        std::fs::write(root.join("web/types/settlement.ts"), "export interface SettlementRecordDto { id: number; }\n").unwrap();
+
+        let mut resp = synthetic_impact(0);
+        resp.exact_edges = vec![olem_proto::SemanticEdge {
+            from_file: "crates/api/src/handlers.rs".into(),
+            from_symbol: "h".into(),
+            from_line: 1,
+            to_file: "crates/core/src/settlement.rs".into(),
+            to_symbol: "build_settlement_record".into(),
+            to_line: 2,
+            kind: olem_proto::EdgeKind::Calls,
+            source: olem_proto::EdgeSource::SyntaxInferred,
+            detail: String::new(),
+        }];
+        resp.affected_tests = vec!["tests/api_test.rs".into()];
+        resp.co_changes = vec![olem_proto::CoChangeMatch {
+            target_file: "crates/core/src/settlement.rs".into(),
+            co_file: "web/types/settlement.ts".into(),
+            support: 6,
+            total_target_commits: 6,
+            confidence: 1.0,
+            examples: vec![olem_proto::CoChangeExample {
+                commit: "ee75013".into(),
+                subject: "feat: init".into(),
+                lines: vec!["+ id: number;".into()],
+            }],
+        }];
+
+        // S7-style function-only signature change with commit examples -> target + caller + test attached, co-change TS body skipped
+        let s7_req = ImpactRequest {
+            symbols: vec!["build_settlement_record".into()],
+            paths: vec!["crates/core/src/settlement.rs".into()],
+            ..Default::default()
+        };
+        let s7_specs = impact_followup_read_specs(root, &s7_req, &resp);
+        assert_eq!(
+            s7_specs,
+            vec![
+                "crates/core/src/settlement.rs".to_string(),
+                "crates/api/src/handlers.rs".to_string(),
+                "tests/api_test.rs".to_string(),
+            ]
+        );
+
+        // S3-style struct/data change -> co-change TS body IS attached after target + caller + test
+        let s3_req = ImpactRequest {
+            symbols: vec!["build_settlement_record".into(), "SettlementRecord".into()],
+            paths: vec!["crates/core/src/settlement.rs".into()],
+            ..Default::default()
+        };
+        let s3_specs = impact_followup_read_specs(root, &s3_req, &resp);
+        assert!(s3_specs.contains(&"web/types/settlement.ts".to_string()), "{s3_specs:?}");
     }
 
     #[test]
