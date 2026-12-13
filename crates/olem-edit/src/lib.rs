@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
 
@@ -43,7 +43,6 @@ fn normalize_lf(text: &str) -> Cow<'_, str> {
 struct StagedFile {
     rel_path: String,
     abs_path: PathBuf,
-    canon_root: PathBuf,
     existed_before: bool,
     grammar: GrammarId,
     decoded: DecodedFile,
@@ -279,6 +278,41 @@ struct TxJournalEntry {
     original_bytes: Vec<u8>,
 }
 
+fn write_journal_binary(file: &mut fs::File, journal: &TxJournal) -> Result<()> {
+    let header = serde_json::to_vec(journal)?;
+    let header_len = u32::try_from(header.len()).context("journal header too large")?;
+    let entry_count = u32::try_from(journal.entries.len()).context("too many journal entries")?;
+    for entry in &journal.entries {
+        u32::try_from(entry.original_bytes.len())
+            .with_context(|| format!("journal entry too large for '{}'", entry.rel_path))?;
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    {
+        let mut writer = BufWriter::new(&mut *file);
+        writer.write_all(JOURNAL_BIN_MAGIC)?;
+        writer.write_all(&[0u8; 32])?;
+        let mut write_hashed = |buf: &[u8]| -> std::io::Result<()> {
+            hasher.update(buf);
+            writer.write_all(buf)
+        };
+        write_hashed(&header_len.to_le_bytes())?;
+        write_hashed(&header)?;
+        write_hashed(&entry_count.to_le_bytes())?;
+        for entry in &journal.entries {
+            let len = entry.original_bytes.len() as u32;
+            write_hashed(&len.to_le_bytes())?;
+            write_hashed(&entry.original_bytes)?;
+        }
+        writer.flush()?;
+    }
+    let checksum = hasher.finalize();
+    file.seek(SeekFrom::Start(8))?;
+    file.write_all(checksum.as_bytes())?;
+    Ok(())
+}
+
+#[cfg(test)]
 fn encode_journal_binary(journal: &TxJournal) -> Result<Vec<u8>> {
     let header = serde_json::to_vec(journal)?;
     let payload_size: usize = journal.entries.iter().map(|entry| 4 + entry.original_bytes.len()).sum();
@@ -352,7 +386,17 @@ pub struct ApplyOutcome {
     pub committed_journal_path: Option<PathBuf>,
 }
 
-type PreparedEditEntry = (StagedFile, Vec<u8>, String, Vec<String>, Vec<String>, Vec<String>);
+struct PreparedFile {
+    rel_path: String,
+    abs_path: PathBuf,
+    existed_before: bool,
+    original_mode: u32,
+    original_hash: String,
+    original_bytes: Vec<u8>,
+    new_bytes: Vec<u8>,
+    new_hash: String,
+    summary: EditedFileSummary,
+}
 
 pub struct PreparedApply {
     staged: std::result::Result<PreparedFiles, ApplyOutcome>,
@@ -362,7 +406,7 @@ struct PreparedFiles {
     op_id: Option<String>,
     verify_requested: bool,
     canon_root: PathBuf,
-    files: Vec<PreparedEditEntry>,
+    files: Vec<PreparedFile>,
     failed_files: Vec<FailedFileEdit>,
     ast_diagnostics: Vec<AstDiagnostic>,
 }
@@ -515,7 +559,7 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
         }).push(edit);
     }
 
-    let mut prepared_owned: Vec<PreparedEditEntry> = Vec::with_capacity(file_order.len());
+    let mut prepared_owned: Vec<PreparedFile> = Vec::with_capacity(file_order.len());
     let (mut failed_files, mut all_ast_diagnostics) = (Vec::new(), Vec::new());
     let mut shared_sidecar: Option<(Option<sidecar::SidecarConfig>, Option<std::time::Instant>)> = None;
 
@@ -579,7 +623,7 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
         let original_line_offsets = build_line_offsets(&current_text);
         let grammar = GrammarId::from_path(&abs_path);
         let mut staged_file = StagedFile {
-            rel_path: rel_path.clone(), abs_path, canon_root: canon_root.clone(), existed_before, grammar,
+            rel_path: rel_path.clone(), abs_path, existed_before, grammar,
             syntax: StagedSyntax::new(grammar, &current_text), decoded, original_bytes, original_hash,
             original_mode, line_offsets: original_line_offsets.clone(), original_line_offsets, current_text, edits_log: Vec::new(),
         };
@@ -654,7 +698,41 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
         };
         let new_hash = blake3::hash(&new_bytes).to_hex().to_string();
         let (changed_ranges, modified_symbols) = compute_post_edit_locations(&mut staged_file);
-        prepared_owned.push((staged_file, new_bytes, new_hash, changed_ranges, modified_symbols, snap_notes));
+        let summary = EditedFileSummary {
+            path: staged_file.rel_path.clone(),
+            encoding: staged_file.decoded.encoding_name.clone(),
+            line_ending: match staged_file.decoded.line_ending {
+                LineEnding::Lf => "lf".into(),
+                LineEnding::CrLf => "crlf".into(),
+            },
+            old_hash: short_hash(&staged_file.original_hash),
+            new_hash: short_hash(&new_hash),
+            bytes_before: staged_file.original_bytes.len(),
+            bytes_after: new_bytes.len(),
+            changed_ranges,
+            modified_symbols,
+            notes: snap_notes,
+        };
+        let StagedFile {
+            rel_path,
+            abs_path,
+            existed_before,
+            original_mode,
+            original_hash,
+            original_bytes,
+            ..
+        } = staged_file;
+        prepared_owned.push(PreparedFile {
+            rel_path,
+            abs_path,
+            existed_before,
+            original_mode,
+            original_hash,
+            original_bytes,
+            new_bytes,
+            new_hash,
+            summary,
+        });
     }
 
     if !failed_files.is_empty() && (!request.best_effort || prepared_owned.is_empty()) {
@@ -687,7 +765,7 @@ pub fn commit_prepared_edits_with_hooks(
         Ok(s) => s,
         Err(outcome) => return Ok(outcome),
     };
-    for (file, _, _, _, _, _) in &prepared_owned {
+    for file in &prepared_owned {
         if let Err(err) = validate_prepared_file(&canon_root, file) {
             failed_files.push(FailedFileEdit { path: file.rel_path.clone(), error: err.to_string(), ast_diagnostic: None });
             return Ok(aborted_outcome(request_id, verify_requested, EditStatus::AbortedConflict, err.to_string(), all_ast_diagnostics, failed_files));
@@ -695,8 +773,7 @@ pub fn commit_prepared_edits_with_hooks(
     }
 
     let (mut journal_entries, mut summaries, mut post_apply_hashes) = (Vec::with_capacity(prepared_owned.len()), Vec::with_capacity(prepared_owned.len()), BTreeMap::new());
-    for (file, new_bytes, new_hash, changed_ranges, modified_symbols, notes) in &mut prepared_owned {
-        let bytes_before = file.original_bytes.len();
+    for file in &mut prepared_owned {
         let mut created_dirs = Vec::new();
         if !file.existed_before && let Some(mut cur) = file.abs_path.parent().map(Path::to_path_buf) {
             while !cur.exists() && cur.starts_with(&canon_root) && cur != canon_root {
@@ -707,17 +784,11 @@ pub fn commit_prepared_edits_with_hooks(
         }
         journal_entries.push(TxJournalEntry {
             rel_path: file.rel_path.clone(), abs_path: file.abs_path.clone(), existed_before: file.existed_before,
-            original_hash: file.original_hash.clone(), target_new_hash: new_hash.clone(), original_mode: file.original_mode,
+            original_hash: file.original_hash.clone(), target_new_hash: file.new_hash.clone(), original_mode: file.original_mode,
             created_dirs, original_bytes: std::mem::take(&mut file.original_bytes),
         });
-        post_apply_hashes.insert(file.rel_path.clone(), new_hash.clone());
-        summaries.push(EditedFileSummary {
-            path: file.rel_path.clone(), encoding: file.decoded.encoding_name.clone(),
-            line_ending: match file.decoded.line_ending { LineEnding::Lf => "lf".into(), LineEnding::CrLf => "crlf".into() },
-            old_hash: short_hash(&file.original_hash), new_hash: short_hash(new_hash),
-            bytes_before, bytes_after: new_bytes.len(),
-            changed_ranges: std::mem::take(changed_ranges), modified_symbols: std::mem::take(modified_symbols), notes: std::mem::take(notes),
-        });
+        post_apply_hashes.insert(file.rel_path.clone(), file.new_hash.clone());
+        summaries.push(file.summary.clone());
     }
 
     let op_id = commit_meta.map(|m| m.op_id.clone()).or_else(|| request_id.clone());
@@ -751,18 +822,17 @@ pub fn commit_prepared_edits_with_hooks(
             (dir.join(format!("{tx_id}.journal")), None, Some("prepared".into()), request_id.clone(), None)
         };
         let journal = TxJournal { tx_id: tx_id.clone(), op_id: op_id_field, state, worktree_root: canon_root.clone(), entries: journal_entries, receipt };
-        let jbytes = encode_journal_binary(&journal)?;
-        journal_entries = journal.entries;
         let prep_tmp = dir.join(format!(".preparing-{tx_id}.tmp"));
         let stage_res = (|| -> Result<()> {
             {
                 let mut jf = fs::OpenOptions::new().write(true).create_new(true).open(&prep_tmp)?;
-                jf.write_all(&jbytes)?;
+                write_journal_binary(&mut jf, &journal)?;
                 sync_temp_file_ordered(&jf)?;
             }
             fs::rename(&prep_tmp, &jpath)?;
             sync_dir_ordered(dir)
         })();
+        journal_entries = journal.entries;
         if let Err(err) = stage_res {
             let _ = fs::remove_file(&prep_tmp);
             return Err(err).with_context(|| format!("tx_id={tx_id} stage=prepare journal={}", jpath.display()));
@@ -771,8 +841,8 @@ pub fn commit_prepared_edits_with_hooks(
     } else { None };
 
     let mut parent_dirs = BTreeSet::<PathBuf>::new();
-    for (idx, (file, new_bytes, _, _, _, _)) in prepared_owned.iter().enumerate() {
-        if let Err(err) = write_file_atomically(file, new_bytes) {
+    for (idx, file) in prepared_owned.iter().enumerate() {
+        if let Err(err) = write_file_atomically(&canon_root, file) {
             let rb = rollback_journal_entries(&canon_root, &journal_entries[..idx]);
             let mut errs = rb.errors;
             if errs.is_empty() && let Some((ref dir, ref jpath, _)) = journal_path {
@@ -1511,13 +1581,62 @@ fn sync_temp_file_ordered(f: &fs::File) -> std::io::Result<()> {
     f.sync_all()
 }
 
-fn validate_prepared_file(canon_root: &Path, file: &StagedFile) -> Result<()> {
+fn open_file_nonblocking(path: &Path, nofollow: bool) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = libc::O_NONBLOCK;
+        if nofollow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
+    }
+    #[cfg(not(unix))]
+    let _ = nofollow;
+    opts.open(path)
+}
+
+fn hash_reader_blake3(file: &mut fs::File) -> std::io::Result<blake3::Hash> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(file)?;
+    Ok(hasher.finalize())
+}
+
+fn open_and_hash_regular_nofollow(path: &Path) -> std::io::Result<Option<(blake3::Hash, u64, u32)>> {
+    let mut file = match open_file_nonblocking(path, true) {
+        Ok(f) => f,
+        #[cfg(unix)]
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::EOPNOTSUPP)) => {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let mode = get_unix_mode(&meta.permissions()) & 0o7777;
+    let hash = hash_reader_blake3(&mut file)?;
+    Ok(Some((hash, meta.len(), mode)))
+}
+
+fn validate_prepared_file(canon_root: &Path, file: &PreparedFile) -> Result<()> {
     let resolved = resolve_target_path(canon_root, &file.rel_path, !file.existed_before)?;
     anyhow::ensure!(resolved == file.abs_path && !is_sensitive_path(&resolved), "concurrent target path change detected on '{}'", file.rel_path);
     if file.existed_before {
-        let (exp_m, cur_m) = (file.original_mode & 0o7777, get_unix_mode(&fs::metadata(&resolved)?.permissions()) & 0o7777);
+        let mut f = open_file_nonblocking(&resolved, false)
+            .with_context(|| format!("failed to open '{}' for validation", file.rel_path))?;
+        let meta = f
+            .metadata()
+            .with_context(|| format!("failed to stat '{}' for validation", file.rel_path))?;
+        anyhow::ensure!(meta.is_file(), "'{}' is not a regular file", resolved.display());
+        let (exp_m, cur_m) = (file.original_mode & 0o7777, get_unix_mode(&meta.permissions()) & 0o7777);
         anyhow::ensure!(cur_m == exp_m, "concurrent external permission change detected on '{}' ({exp_m:o} -> {cur_m:o}) before rename", file.rel_path);
-        anyhow::ensure!(blake3::hash(&olem_proto::read_regular_file(&resolved)?).to_hex().as_str() == file.original_hash, "concurrent external modification detected on '{}' before rename", file.rel_path);
+        let cur_hash = hash_reader_blake3(&mut f)
+            .with_context(|| format!("failed to read '{}' for validation", file.rel_path))?;
+        anyhow::ensure!(cur_hash.to_hex().as_str() == file.original_hash, "concurrent external modification detected on '{}' before rename", file.rel_path);
     } else {
         match fs::symlink_metadata(&resolved) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1528,18 +1647,18 @@ fn validate_prepared_file(canon_root: &Path, file: &StagedFile) -> Result<()> {
     Ok(())
 }
 
-fn write_file_atomically(file: &StagedFile, new_bytes: &[u8]) -> Result<()> {
+fn write_file_atomically(canon_root: &Path, file: &PreparedFile) -> Result<()> {
     let parent = file.abs_path.parent().ok_or_else(|| anyhow::anyhow!("target file has no parent directory"))?;
     fs::create_dir_all(parent)?;
     let tmp_path = parent.join(format!(".olem-atomic-stage-{}-{}.tmp", std::process::id(), olem_proto::next_unique_id("")));
     let res = (|| -> Result<()> {
         {
             let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
-            f.write_all(new_bytes)?;
+            f.write_all(&file.new_bytes)?;
             apply_unix_mode(&f, file.original_mode)?;
             sync_temp_file_ordered(&f)?;
         }
-        validate_prepared_file(&file.canon_root, file)?;
+        validate_prepared_file(canon_root, file)?;
         if file.existed_before {
             fs::rename(&tmp_path, &file.abs_path)?;
         } else {
@@ -1557,8 +1676,8 @@ fn write_file_atomically(file: &StagedFile, new_bytes: &[u8]) -> Result<()> {
 fn rollback_journal_entries(root: &Path, entries: &[TxJournalEntry]) -> RollbackOutcome {
     let (mut outcome, mut dirty_parents) = (RollbackOutcome::default(), BTreeSet::<PathBuf>::new());
     for entry in entries.iter().rev() {
-        let meta = match fs::symlink_metadata(&entry.abs_path) {
-            Ok(meta) if meta.is_file() => meta,
+        match fs::symlink_metadata(&entry.abs_path) {
+            Ok(meta) if meta.is_file() => {}
             Ok(_) => {
                 outcome.warnings.push(format!("preserved non-regular file '{}' during rollback", entry.rel_path));
                 continue;
@@ -1568,7 +1687,7 @@ fn rollback_journal_entries(root: &Path, entries: &[TxJournalEntry]) -> Rollback
                 continue;
             }
             Err(e) => { outcome.errors.push(format!("failed to stat '{}' during rollback: {e}", entry.rel_path)); continue; }
-        };
+        }
         // A parent directory may have been replaced between publication and recovery.
         // A matching content hash alone does not establish ownership of the new path.
         let Some(parent) = entry.abs_path.parent() else {
@@ -1588,13 +1707,26 @@ fn rollback_journal_entries(root: &Path, entries: &[TxJournalEntry]) -> Rollback
             outcome.errors.push(format!("unsafe rollback path for '{}': check workspace and parent directories before retrying recovery", entry.rel_path));
             continue;
         }
-        let disk_bytes = match fs::read(&entry.abs_path) {
-            Ok(b) => b,
-            Err(e) => { outcome.errors.push(format!("failed to read '{}' during rollback: {e}", entry.rel_path)); continue; }
+        let (disk_hash, disk_len, cur_m) = match open_and_hash_regular_nofollow(&entry.abs_path) {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                outcome.warnings.push(format!("preserved non-regular file '{}' during rollback", entry.rel_path));
+                continue;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if entry.existed_before {
+                    outcome.warnings.push(format!("target '{}' was externally removed before rollback", entry.rel_path));
+                }
+                continue;
+            }
+            Err(e) => {
+                outcome.errors.push(format!("failed to read '{}' during rollback: {e}", entry.rel_path));
+                continue;
+            }
         };
-        let (disk_hash, cur_m, exp_m) = (blake3::hash(&disk_bytes).to_hex().to_string(), get_unix_mode(&meta.permissions()) & 0o7777, entry.original_mode & 0o7777);
-        if entry.existed_before && disk_hash == entry.original_hash && cur_m == exp_m { continue; }
-        if disk_hash != entry.target_new_hash {
+        let (disk_hash_hex, exp_m) = (disk_hash.to_hex(), entry.original_mode & 0o7777);
+        if entry.existed_before && disk_hash_hex.as_str() == entry.original_hash && cur_m == exp_m { continue; }
+        if disk_hash_hex.as_str() != entry.target_new_hash {
             outcome.warnings.push(format!("preserved concurrent user version of '{}' during three-state rollback", entry.rel_path));
             continue;
         }
@@ -1633,12 +1765,10 @@ fn rollback_journal_entries(root: &Path, entries: &[TxJournalEntry]) -> Rollback
                 sync_temp_file_ordered(&f)?;
             }
             // Staging and syncing the backup may take long enough for an editor to save again.
-            let current = fs::symlink_metadata(&entry.abs_path)?;
-            if !current.is_file()
-                || get_unix_mode(&current.permissions()) & 0o7777 != cur_m
-                || fs::read(&entry.abs_path)? != disk_bytes
-            {
-                anyhow::bail!("target changed while staging rollback, preserved concurrent version");
+            match open_and_hash_regular_nofollow(&entry.abs_path)? {
+                Some((now_hash, now_len, now_m))
+                    if now_m == cur_m && now_len == disk_len && now_hash == disk_hash => {}
+                _ => anyhow::bail!("target changed while staging rollback, preserved concurrent version"),
             }
             fs::rename(&tmp, &entry.abs_path)?;
             Ok(())
@@ -2089,5 +2219,121 @@ mod tests {
         );
         assert_eq!(omitted_rev.edit_status, EditStatus::Committed);
         assert!(fs::read_to_string(&peer).unwrap().contains("88"));
+    }
+
+    #[test]
+    fn streaming_binary_journal_matches_olemjrn1_spec_and_rejects_truncation_or_corruption() {
+        let dir = tempdir().unwrap();
+        let (root, tx_dir) = (dir.path(), dir.path().join(".tx"));
+        fs::create_dir_all(&tx_dir).unwrap();
+        let a_path = root.join("a.rs");
+        let b_path = root.join("b.bin");
+        let orig_a = b"pub fn a() -> i32 { 1 }\n".to_vec();
+        let new_a = b"pub fn a() -> i32 { 99 }\n".to_vec();
+        let orig_b: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let new_b: Vec<u8> = (0..20_000u32).map(|i| ((i + 7) % 251) as u8).collect();
+        fs::write(&a_path, &new_a).unwrap();
+        fs::write(&b_path, &new_b).unwrap();
+        let canon_root = fs::canonicalize(root).unwrap();
+        let canon_a = fs::canonicalize(&a_path).unwrap();
+        let canon_b = fs::canonicalize(&b_path).unwrap();
+        let mode_a = get_unix_mode(&fs::metadata(&canon_a).unwrap().permissions());
+        let mode_b = get_unix_mode(&fs::metadata(&canon_b).unwrap().permissions());
+
+        let journal = TxJournal {
+            tx_id: "tx-spec-check".into(),
+            op_id: Some("op-spec-1".into()),
+            state: Some("prepared".into()),
+            worktree_root: canon_root.clone(),
+            entries: vec![
+                TxJournalEntry {
+                    rel_path: "a.rs".into(),
+                    abs_path: canon_a.clone(),
+                    existed_before: true,
+                    original_hash: blake3::hash(&orig_a).to_hex().to_string(),
+                    target_new_hash: blake3::hash(&new_a).to_hex().to_string(),
+                    original_mode: mode_a,
+                    created_dirs: vec![],
+                    original_bytes: orig_a.clone(),
+                },
+                TxJournalEntry {
+                    rel_path: "b.bin".into(),
+                    abs_path: canon_b.clone(),
+                    existed_before: true,
+                    original_hash: blake3::hash(&orig_b).to_hex().to_string(),
+                    target_new_hash: blake3::hash(&new_b).to_hex().to_string(),
+                    original_mode: mode_b,
+                    created_dirs: vec![],
+                    original_bytes: orig_b.clone(),
+                },
+                TxJournalEntry {
+                    rel_path: "created.txt".into(),
+                    abs_path: canon_root.join("created.txt"),
+                    existed_before: false,
+                    original_hash: String::new(),
+                    target_new_hash: blake3::hash(b"new").to_hex().to_string(),
+                    original_mode: 0o644,
+                    created_dirs: vec![],
+                    original_bytes: vec![],
+                },
+            ],
+            receipt: None,
+        };
+
+        let expected_bytes = encode_journal_binary(&journal).unwrap();
+        let jpath = tx_dir.join("tx-spec-check.journal");
+        {
+            let mut jf = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&jpath)
+                .unwrap();
+            write_journal_binary(&mut jf, &journal).unwrap();
+        }
+        let streamed_bytes = fs::read(&jpath).unwrap();
+        assert_eq!(streamed_bytes, expected_bytes, "streamed journal must match OLEMJRN1 byte-for-byte");
+
+        let decoded = decode_journal_bytes(&streamed_bytes).unwrap();
+        assert_eq!(decoded.entries.len(), 3);
+        assert_eq!(decoded.entries[0].original_bytes, orig_a);
+        assert_eq!(decoded.entries[1].original_bytes, orig_b);
+        assert!(decoded.entries[2].original_bytes.is_empty());
+
+        // 1. Truncated / half-written binary journals at various offsets must fail without modifying target files
+        for cut in [8usize, 39, 40, 42, 60, expected_bytes.len() - 1] {
+            fs::write(&jpath, &expected_bytes[..cut]).unwrap();
+            assert!(recover_pending_journals(&tx_dir).is_err(), "cut={cut} must fail");
+            assert_eq!(fs::read(&canon_a).unwrap(), new_a);
+            assert_eq!(fs::read(&canon_b).unwrap(), new_b);
+        }
+
+        // 2. Trailing garbage bytes must fail without modifying target files
+        let mut with_trailing = expected_bytes.clone();
+        with_trailing.push(0xAA);
+        fs::write(&jpath, &with_trailing).unwrap();
+        assert!(recover_pending_journals(&tx_dir).is_err());
+        assert_eq!(fs::read(&canon_a).unwrap(), new_a);
+
+        // 3. Checksum mismatch (corrupted digest or corrupted payload) aborts before touching target files
+        for flip_pos in [12usize, expected_bytes.len() - 5] {
+            let mut corrupted = expected_bytes.clone();
+            corrupted[flip_pos] ^= 0x01;
+            fs::write(&jpath, &corrupted).unwrap();
+            let err = recover_pending_journals(&tx_dir).unwrap_err().to_string();
+            assert!(err.contains("checksum mismatch"), "unexpected err at {flip_pos}: {err}");
+            assert_eq!(fs::read(&canon_a).unwrap(), new_a);
+            assert_eq!(fs::read(&canon_b).unwrap(), new_b);
+        }
+
+        // 4. Unfinished .preparing-*.tmp is unlinked while valid binary journal recovers both files
+        let stale_tmp = tx_dir.join(".preparing-tx-interrupted.tmp");
+        fs::write(&stale_tmp, &expected_bytes[..55]).unwrap();
+        fs::write(&jpath, &expected_bytes).unwrap();
+        let notes = recover_pending_journals(&tx_dir).unwrap();
+        assert!(!notes.is_empty());
+        assert!(!stale_tmp.exists());
+        assert!(!jpath.exists());
+        assert_eq!(fs::read(&canon_a).unwrap(), orig_a);
+        assert_eq!(fs::read(&canon_b).unwrap(), orig_b);
     }
 }

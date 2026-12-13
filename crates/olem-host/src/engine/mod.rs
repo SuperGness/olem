@@ -334,16 +334,29 @@ fn list_tx_committed_records(tx_dir: &Path) -> Result<Vec<(PathBuf, PersistedOpR
     Ok(out)
 }
 
+fn regular_file_matches_blake3(path: &Path, expected_hex: &str) -> bool {
+    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(&mut file).is_ok()
+        && hasher.finalize().to_hex().as_str() == expected_hex
+}
+
 fn disk_matches_post_apply_hashes(
     canon_root: &Path,
     post_apply_hashes: &BTreeMap<String, String>,
 ) -> bool {
     !post_apply_hashes.is_empty()
-        && post_apply_hashes.iter().all(|(rel, expected)| {
-            fs::read(canon_root.join(rel))
-                .ok()
-                .is_some_and(|b| blake3::hash(&b).to_hex().as_str() == expected)
-        })
+        && post_apply_hashes
+            .iter()
+            .all(|(rel, expected)| regular_file_matches_blake3(&canon_root.join(rel), expected))
 }
 
 fn find_tx_committed_record_by_fingerprint(

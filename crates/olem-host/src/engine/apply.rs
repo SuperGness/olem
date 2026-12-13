@@ -444,7 +444,7 @@ impl OlemEngine {
 
     pub(super) async fn apply_commit_only_inner(
         &self,
-        req: ApplyRequest,
+        mut req: ApplyRequest,
         fault_boundary: Option<CommitFaultBoundary>,
         cancel_state: Option<Arc<AtomicU8>>,
     ) -> Result<(String, ApplyResponse, BTreeMap<String, String>, bool)> {
@@ -458,14 +458,22 @@ impl OlemEngine {
             discover_repo_fast(&canon_root)
         };
         let (tx_dir, tx_lock_path) = (wt_repo.tx_dir(), wt_repo.tx_lock_path());
-        let explicit_op_id = req.op_id.clone().filter(|s| !s.trim().is_empty());
+        let explicit_op_id = req.op_id.take().filter(|s| !s.trim().is_empty());
         let op_id = explicit_op_id.clone().unwrap_or_else(next_op_id);
-        let edits_fingerprint = blake3::hash(&serde_json::to_vec(&req.edits)?).to_hex().to_string();
+        let edits_fingerprint = {
+            let mut hasher = blake3::Hasher::new();
+            serde_json::to_writer(&mut hasher, &req.edits)?;
+            hasher.finalize().to_hex().to_string()
+        };
+        let scoped_fp_key = format!("op_fp:{}:{edits_fingerprint}", wt_repo.worktree_id);
+        let legacy_fp_key = explicit_op_id
+            .is_none()
+            .then(|| format!("op_fp:{edits_fingerprint}"));
         let verify_requested = req.verify.is_some();
+        let mut req_for_prepare = Some(req);
         let mut prepared = None;
 
         loop {
-            let now = now_secs();
             let _tx_guard = self.tx_mutex.lock().await;
             check_apply_not_cancelled(cancel_state.as_deref())?;
             let (lock_path, tx_dir_rec, cancel_lock) =
@@ -483,6 +491,7 @@ impl OlemEngine {
                 Ok(lock)
             })
             .await??;
+            let now = now_secs();
 
             // 1. Explicit `op_id` idempotency lookup inside the commit lock (bound to worktree + edits)
             if let Some(ref req_oid) = explicit_op_id
@@ -511,6 +520,8 @@ impl OlemEngine {
                     _ => None,
                 };
                 if let Some(detail) = conflict {
+                    drop(os_tx_lock);
+                    drop(_tx_guard);
                     olem_proto::log_daemon_event("warn", "apply_replay_conflict", &detail);
                     let conflict_resp = ApplyResponse {
                         op_id: Some(req_oid.clone()),
@@ -526,13 +537,13 @@ impl OlemEngine {
                         error: Some(detail),
                         verify_report: None,
                     };
-                    drop(os_tx_lock);
                     return Ok((req_oid.clone(), conflict_resp, BTreeMap::new(), false));
                 }
                 check_apply_not_cancelled(cancel_state.as_deref())?;
                 enter_apply_commit_phase(cancel_state.as_deref(), "replay")?;
                 self.backfill_unpersisted_op_record(&mut rec, &wt_repo.worktree_id).await;
                 drop(os_tx_lock);
+                drop(_tx_guard);
                 return Ok(self.prepare_replayed_response(rec, verify_requested));
             }
 
@@ -572,14 +583,14 @@ impl OlemEngine {
 
                 let mut last_oid: Option<String> = None;
                 for fp_key in [
-                    format!("op_fp:{}:{edits_fingerprint}", wt_repo.worktree_id),
-                    format!("op_fp:{edits_fingerprint}"),
+                    scoped_fp_key.as_str(),
+                    legacy_fp_key.as_deref().unwrap_or(scoped_fp_key.as_str()),
                 ] {
                     if matched_rec.is_some() {
                         break;
                     }
                     check_apply_not_cancelled(cancel_state.as_deref())?;
-                    if let Some(oid) = self.read_sqlite_fingerprint(&fp_key, &op_id).await?
+                    if let Some(oid) = self.read_sqlite_fingerprint(fp_key, &op_id).await?
                         && last_oid.as_deref() != Some(oid.as_str())
                     {
                         if let Some(rec) = self.load_latest_op_locked(&oid).await?
@@ -605,6 +616,7 @@ impl OlemEngine {
                     enter_apply_commit_phase(cancel_state.as_deref(), "replay")?;
                     self.backfill_unpersisted_op_record(&mut rec, &wt_repo.worktree_id).await;
                     drop(os_tx_lock);
+                    drop(_tx_guard);
                     return Ok(self.prepare_replayed_response(rec, verify_requested));
                 }
             }
@@ -615,11 +627,13 @@ impl OlemEngine {
                 drop(os_tx_lock);
                 drop(_tx_guard);
                 let root_for_prepare = canon_root.clone();
-                let mut req_for_prepare = req.clone();
-                req_for_prepare.op_id = Some(op_id.clone());
+                let mut prepare_req = req_for_prepare
+                    .take()
+                    .expect("prepare_edits runs at most once per apply");
+                prepare_req.op_id = Some(op_id.clone());
                 prepared = Some(
                     tokio::task::spawn_blocking(move || {
-                        olem_edit::prepare_edits(&root_for_prepare, &req_for_prepare)
+                        olem_edit::prepare_edits(&root_for_prepare, &prepare_req)
                     })
                     .await??,
                 );
@@ -680,11 +694,10 @@ impl OlemEngine {
                 invalidate_walk_cache_for_root(&canon_root);
                 self.invalidate_stale_read_hashes_on_apply(&canon_root, &post_hashes);
 
-                let warm_root = canon_root.clone();
-                let in_progress = resp.edit_status == EditStatus::Committed && req.verify.is_some();
+                let in_progress = resp.edit_status == EditStatus::Committed && verify_requested;
                 let mut rec = PersistedOpRecord {
                     op_id: op_id.clone(),
-                    worktree_root: canon_root,
+                    worktree_root: canon_root.clone(),
                     edits_fingerprint: edits_fingerprint.clone(),
                     post_apply_hashes: post_hashes.clone(),
                     in_progress,
@@ -705,12 +718,14 @@ impl OlemEngine {
                     receipt_persisted: true,
                     pending_persist_warning: None,
                 };
-                let fp_key = format!("op_fp:{}:{edits_fingerprint}", wt_repo.worktree_id);
                 let mut spawn_backfill = false;
                 let persisted = {
                     let op_lock = self.op_lock_for(&op_id);
                     let _op_guard = op_lock.lock().await;
-                    match self.write_op_record_to_sqlite(&rec, Some(&fp_key)).await {
+                    match self
+                        .write_op_record_to_sqlite(&rec, Some(&scoped_fp_key))
+                        .await
+                    {
                         Ok(KvWriteOutcome::Written) => {
                             if fault_boundary
                                 == Some(CommitFaultBoundary::AfterSqliteBeforeJournalUnlink)
@@ -743,8 +758,19 @@ impl OlemEngine {
                     let warning = format!("failed to backfill pending operation receipts: {err:#}");
                     resp.error = merge_optional_errors(resp.error.take(), Some(warning));
                 }
+                record_apply_continuity(&wt_repo, &resp);
+
+                // Release both cross-process TxLock and tx_mutex before spawning background
+                // receipt backfill or semantic warmup tasks.
+                drop(os_tx_lock);
+                drop(_tx_guard);
+
+                let warm_root = canon_root;
                 if spawn_backfill {
-                    self.spawn_deferred_receipt_backfill(op_id.clone(), wt_repo.worktree_id.clone());
+                    self.spawn_deferred_receipt_backfill(
+                        op_id.clone(),
+                        wt_repo.worktree_id.clone(),
+                    );
                 } else if fault_boundary.is_none()
                     && std::env::var("OLEM_DISABLE_BG_WARMUP").ok().as_deref() != Some("1")
                     && resp
@@ -762,11 +788,11 @@ impl OlemEngine {
                         eng.semantic_warm_inflight.lock().remove(&warm_root);
                     });
                 }
-                record_apply_continuity(&wt_repo, &resp);
+            } else {
+                drop(os_tx_lock);
+                drop(_tx_guard);
             }
 
-            drop(os_tx_lock);
-            drop(_tx_guard);
             return Ok((op_id, resp, post_hashes, false));
         }
     }
@@ -1308,5 +1334,77 @@ impl OlemEngine {
         }
 
         Ok(resp)
+    }
+}
+
+#[cfg(test)]
+mod streaming_hash_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_disk_hash_matches_large_regular_files_and_rejects_non_regular() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // >256 KiB payload to span multiple internal reader chunks in Hasher::update_reader
+        let payload: Vec<u8> = (0..(300 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_hex = blake3::hash(&payload).to_hex().to_string();
+        fs::write(root.join("big.bin"), &payload).unwrap();
+
+        let empty_hashes = BTreeMap::new();
+        assert!(!disk_matches_post_apply_hashes(root, &empty_hashes));
+
+        let mut expected = BTreeMap::new();
+        expected.insert("big.bin".to_string(), expected_hex.clone());
+        assert!(disk_matches_post_apply_hashes(root, &expected));
+
+        // 1-byte mutation must fail
+        let mut altered = payload;
+        *altered.last_mut().unwrap() ^= 0xff;
+        fs::write(root.join("big.bin"), &altered).unwrap();
+        assert!(!disk_matches_post_apply_hashes(root, &expected));
+
+        // Directory at target path must fail cleanly
+        fs::remove_file(root.join("big.bin")).unwrap();
+        fs::create_dir(root.join("big.bin")).unwrap();
+        assert!(!disk_matches_post_apply_hashes(root, &expected));
+
+        // Missing path must fail cleanly
+        fs::remove_dir(root.join("big.bin")).unwrap();
+        assert!(!disk_matches_post_apply_hashes(root, &expected));
+
+        // On Unix, a FIFO at target path must return false immediately without blocking
+        #[cfg(unix)]
+        {
+            let fifo_path = root.join("big.bin");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(!disk_matches_post_apply_hashes(root, &expected));
+        }
+    }
+
+    #[test]
+    fn streaming_edits_fingerprint_matches_serde_json_to_vec() {
+        let edits = vec![olem_proto::FileEdit::ReplaceBlocks {
+            path: "src/lib.rs".into(),
+            rev: Some("abcdef".into()),
+            blocks: vec![olem_proto::TextBlock {
+                target: "old_value".into(),
+                replacement: "new_value".repeat(4096),
+                start_line: Some(1),
+                end_line: Some(10),
+                replace_all: false,
+            }],
+        }];
+        let expected = blake3::hash(&serde_json::to_vec(&edits).unwrap())
+            .to_hex()
+            .to_string();
+        let mut hasher = blake3::Hasher::new();
+        serde_json::to_writer(&mut hasher, &edits).unwrap();
+        let streamed = hasher.finalize().to_hex().to_string();
+        assert_eq!(streamed, expected);
     }
 }
