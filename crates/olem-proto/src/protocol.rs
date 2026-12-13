@@ -387,6 +387,8 @@ pub enum FileEdit {
     ReplaceBlocks {
         path: String,
         blocks: Vec<TextBlock>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev: Option<String>,
     },
     ReplaceLines {
         path: String,
@@ -459,11 +461,24 @@ impl<'de> Deserialize<'de> for FileEdit {
         let invalid = |reason: &str| D::Error::custom(format!("edit '{path}' ({mode}): {reason}"));
         let has_bounds = raw.start_line.is_some() || raw.end_line.is_some();
         let flat_block = mode == "replace_blocks" && raw.blocks.is_none();
-        if (has_bounds && !flat_block && mode != "replace_lines") || (raw.replace_all && !flat_block)
-            || (raw.rev.is_some() && mode != "replace_lines")
+        if mode == "replace_blocks" && raw.blocks.is_some() && has_bounds {
+            return Err(invalid(
+                "cannot combine outer start_line/end_line with 'blocks'; put start_line and end_line inside the corresponding blocks[i] entry",
+            ));
+        }
+        if mode == "replace_blocks" && raw.blocks.is_some() && raw.replace_all {
+            return Err(invalid(
+                "cannot combine outer replace_all with 'blocks'; set replace_all inside the corresponding blocks[i] entry",
+            ));
+        }
+        if (has_bounds && !flat_block && mode != "replace_lines")
+            || (raw.replace_all && !flat_block)
+            || (raw.rev.is_some() && !matches!(mode, "replace_lines" | "replace_blocks"))
             || (raw.overwrite && !matches!(mode, "create_file" | "create"))
         {
-            return Err(invalid("use rev with a line replacement, replace_all with target, and overwrite with create"));
+            return Err(invalid(
+                "use rev with line-range or target/blocks edits, replace_all with target/blocks[i], and overwrite with create",
+            ));
         }
         let edit = match mode {
             "replace_blocks" => {
@@ -481,7 +496,7 @@ impl<'de> Deserialize<'de> for FileEdit {
                 for (index, block) in blocks.iter().enumerate() {
                     block.validate().map_err(|reason| invalid(&format!("blocks[{index}] {reason}")))?;
                 }
-                FileEdit::ReplaceBlocks { path, blocks }
+                FileEdit::ReplaceBlocks { path, blocks, rev: raw.rev.take() }
             }
             "replace_lines" => {
                 let start_line = raw.start_line.ok_or_else(|| invalid("missing start_line"))?;
@@ -1373,7 +1388,47 @@ mod file_edit_inference_tests {
             r#"{"path":"a.rs","target":"old","replacement":"new","start_line":3,"end_line":9}"#,
         )
         .unwrap();
-        assert!(matches!(hinted, FileEdit::ReplaceBlocks { .. }));
+        assert!(matches!(hinted, FileEdit::ReplaceBlocks { rev: None, .. }));
+
+        // Single target + rev and batched blocks + rev both deserialize and round-trip cleanly
+        let target_with_rev: FileEdit = serde_json::from_str(
+            r#"{"path":"a.rs","target":"old","replacement":"new","rev":"bfe684"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            target_with_rev,
+            FileEdit::ReplaceBlocks { ref rev, .. } if rev.as_deref() == Some("bfe684")
+        ));
+        let rt_target: FileEdit =
+            serde_json::from_str(&serde_json::to_string(&target_with_rev).unwrap()).unwrap();
+        assert!(matches!(
+            rt_target,
+            FileEdit::ReplaceBlocks { ref rev, ref blocks, .. }
+                if rev.as_deref() == Some("bfe684") && blocks.len() == 1
+        ));
+
+        let blocks_with_rev: FileEdit = serde_json::from_str(
+            r#"{"path":"a.rs","rev":"451f7f","blocks":[{"target":"a","replacement":"b"},{"target":"c","replacement":"d","start_line":10,"end_line":20}]}"#,
+        )
+        .unwrap();
+        let rt_blocks: FileEdit =
+            serde_json::from_str(&serde_json::to_string(&blocks_with_rev).unwrap()).unwrap();
+        assert!(matches!(
+            rt_blocks,
+            FileEdit::ReplaceBlocks { ref rev, ref blocks, .. }
+                if rev.as_deref() == Some("451f7f") && blocks.len() == 2
+        ));
+
+        // Batched blocks combined with outer start_line/end_line gives dedicated conflict guidance
+        let outer_bounds_err = serde_json::from_str::<FileEdit>(
+            r#"{"path":"a.rs","start_line":1,"end_line":10,"blocks":[{"target":"x","replacement":"y"}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            outer_bounds_err.contains("blocks[i]"),
+            "expected guidance to move bounds into blocks[i], got: {outer_bounds_err}"
+        );
         for invalid in [
             r#"{"path":"a.rs","target":"x","replacement":"y","create":"z"}"#,
             r#"{"path":"a.rs","symbol":"f","insert_before":"x","insert_after":"y"}"#,

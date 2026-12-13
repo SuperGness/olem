@@ -1,0 +1,162 @@
+use olem_edit::{apply_edits, apply_edits_with_tx_and_hook, recover_pending_journals};
+use olem_proto::{ApplyRequest, EditStatus, FileEdit, TextBlock};
+use std::fs;
+use tempfile::tempdir;
+
+fn create(path: &str) -> FileEdit {
+    FileEdit::CreateFile {
+        path: path.into(),
+        create: "published".into(),
+        overwrite: false,
+    }
+}
+
+fn block(target: &str, replacement: &str) -> FileEdit {
+    FileEdit::ReplaceBlocks {
+        path: "data.txt".into(),
+        blocks: vec![TextBlock {
+            target: target.into(),
+            replacement: replacement.into(),
+            start_line: None,
+            end_line: None,
+            replace_all: true,
+        }],
+        rev: None,
+    }
+}
+
+#[test]
+fn malformed_revision_is_not_echoed_and_mass_ambiguity_is_bounded() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("data.txt");
+    let source = "old\n".repeat(10_000);
+    fs::write(&file, &source).unwrap();
+    let mut request = ApplyRequest::default();
+    let mut edit = block("old", "new");
+    if let FileEdit::ReplaceBlocks { rev, blocks, .. } = &mut edit {
+        *rev = Some("private-input\nforged-log".into());
+        blocks[0].replace_all = false;
+    }
+    request.edits.push(edit);
+    let invalid = apply_edits(dir.path(), &request).unwrap();
+    assert_eq!(invalid.edit_status, EditStatus::AbortedConflict);
+    let message = invalid.error.unwrap();
+    assert!(message.contains("6 hex digits") && !message.contains("private-input"));
+    if let FileEdit::ReplaceBlocks { rev, .. } = &mut request.edits[0] {
+        *rev = None;
+    }
+    let ambiguous = apply_edits(dir.path(), &request).unwrap();
+    assert_eq!(ambiguous.edit_status, EditStatus::AbortedConflict);
+    let message = ambiguous.error.unwrap();
+    assert!(message.contains("10000 occurrences") && message.contains("replace_all"));
+    assert!(message.len() < 1024);
+    assert_eq!(fs::read_to_string(file).unwrap(), source);
+}
+
+#[test]
+fn original_lines_survive_out_of_order_edits_and_multiple_length_changes() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("data.txt");
+    let source = "一\r\nold\r\n二\r\nold\r\n三\r\nold\r\n四";
+    fs::write(&file, source).unwrap();
+    let line = |n, replacement: &str| FileEdit::ReplaceLines {
+        path: "data.txt".into(),
+        start_line: n,
+        end_line: n,
+        replacement: replacement.into(),
+        rev: Some(blake3::hash(source.as_bytes()).to_hex()[..6].to_owned()),
+    };
+    let mut request = ApplyRequest {
+        edits: vec![
+            block("old", "new\nremove"),
+            block("\nremove", ""),
+            line(7, "D"),
+            line(1, "A"),
+            line(3, ""),
+            line(5, "C"),
+        ],
+        ..Default::default()
+    };
+    request.edits.push(line(4, "overlap"));
+    let error = apply_edits(dir.path(), &request).unwrap();
+    assert_eq!(error.edit_status, EditStatus::AbortedConflict);
+    assert_eq!(fs::read_to_string(&file).unwrap(), source);
+    request.edits.pop();
+    let response = apply_edits(dir.path(), &request).unwrap();
+    assert_eq!(response.edit_status, EditStatus::Committed, "{response:?}");
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        "A\r\nnew\r\nnew\r\nC\r\nnew\r\nD"
+    );
+}
+
+#[test]
+fn concurrent_save_after_first_publish_rolls_back_new_directories() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let tx = root.join("tx");
+    let data = root.join("data.txt");
+    fs::write(&data, "old").unwrap();
+    let req = ApplyRequest {
+        edits: vec![create("new/sub/a.txt"), block("old", "replacement")],
+        ..Default::default()
+    };
+    let save = |_: usize, _: &str| {
+        fs::write(&data, "user version")?;
+        Ok(())
+    };
+    let result = apply_edits_with_tx_and_hook(root, Some(&tx), &req, Some(&save)).unwrap();
+    assert_eq!(result.response.edit_status, EditStatus::AbortedConflict);
+    assert!(result.response.error.unwrap().contains("data.txt"));
+    assert_eq!(fs::read_to_string(data).unwrap(), "user version");
+    assert!(!root.join("new").exists());
+    assert_eq!(fs::read_dir(tx).unwrap().count(), 0);
+}
+
+#[test]
+fn crash_recovery_removes_shared_new_parents_in_one_pass() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let tx = root.join("tx");
+    let req = ApplyRequest {
+        edits: vec![create("new/sub/a.txt"), create("new/sub/b.txt")],
+        ..Default::default()
+    };
+    let crash = |idx: usize, _: &str| {
+        anyhow::ensure!(idx != 1, "interrupted");
+        Ok(())
+    };
+    apply_edits_with_tx_and_hook(root, Some(&tx), &req, Some(&crash)).unwrap_err();
+    assert!(root.join("new/sub/b.txt").is_file());
+    assert!(!recover_pending_journals(&tx).unwrap().is_empty());
+    assert!(!root.join("new").exists());
+    assert!(recover_pending_journals(&tx).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_never_removes_an_identical_file_under_a_redirected_parent() {
+    let dir = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    let root = dir.path();
+    let tx = root.join("tx");
+    let req = ApplyRequest {
+        edits: vec![create("new/a.txt")],
+        ..Default::default()
+    };
+    let crash = |_: usize, _: &str| anyhow::bail!("interrupted");
+    apply_edits_with_tx_and_hook(root, Some(&tx), &req, Some(&crash)).unwrap_err();
+    fs::rename(root.join("new"), root.join("saved")).unwrap();
+    fs::write(other.path().join("a.txt"), "published").unwrap();
+    std::os::unix::fs::symlink(other.path(), root.join("new")).unwrap();
+    let result = recover_pending_journals(&tx);
+    assert_eq!(
+        fs::read_to_string(other.path().join("a.txt")).unwrap(),
+        "published"
+    );
+    assert!(result.unwrap_err().to_string().contains("new/a.txt"));
+    fs::remove_file(root.join("new")).unwrap();
+    fs::rename(root.join("saved"), root.join("new")).unwrap();
+    recover_pending_journals(&tx).unwrap();
+    assert!(!root.join("new").exists());
+}

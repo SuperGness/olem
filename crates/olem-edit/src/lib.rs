@@ -11,6 +11,7 @@ use olem_proto::{
     FailedFileEdit, FileEdit, GrammarId, LineEnding, TextBlock, VerifyStatus,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
@@ -104,7 +105,7 @@ impl StagedFile {
         self.syntax.symbols = None;
     }
 
-    fn replace_ranges_batch(&mut self, edits: Vec<(usize, usize, String)>) {
+    fn replace_ranges_batch(&mut self, edits: Vec<(usize, usize, Cow<'_, str>)>) {
         if edits.is_empty() { return; }
         if edits.len() == 1 {
             let (s, e, r) = edits.into_iter().next().unwrap();
@@ -327,22 +328,23 @@ pub struct ApplyOutcome {
 type PreparedEditEntry = (StagedFile, Vec<u8>, String, Vec<String>, Vec<String>, Vec<String>);
 
 pub struct PreparedApply {
-    request: ApplyRequest,
     staged: std::result::Result<PreparedFiles, ApplyOutcome>,
 }
 
 struct PreparedFiles {
+    op_id: Option<String>,
+    verify_requested: bool,
     canon_root: PathBuf,
     files: Vec<PreparedEditEntry>,
     failed_files: Vec<FailedFileEdit>,
     ast_diagnostics: Vec<AstDiagnostic>,
 }
 
-fn aborted_outcome(req: &ApplyRequest, status: EditStatus, err: String, diags: Vec<AstDiagnostic>, failed: Vec<FailedFileEdit>) -> ApplyOutcome {
+fn aborted_outcome(op_id: Option<String>, verify: bool, status: EditStatus, err: String, diags: Vec<AstDiagnostic>, failed: Vec<FailedFileEdit>) -> ApplyOutcome {
     ApplyOutcome {
         response: ApplyResponse {
-            op_id: req.op_id.clone(), edit_status: status,
-            verify_status: if req.verify.is_some() { VerifyStatus::SkippedEditAborted } else { VerifyStatus::NotRequested },
+            op_id, edit_status: status,
+            verify_status: if verify { VerifyStatus::SkippedEditAborted } else { VerifyStatus::NotRequested },
             files: vec![], failed_files: failed, ast_diagnostics: diags, error: Some(err), verify_report: None,
         },
         post_apply_hashes: BTreeMap::new(), committed_journal_path: None,
@@ -462,23 +464,28 @@ pub fn apply_edits_with_tx_receipt_and_hooks(
 }
 
 pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedApply> {
+    let verify_requested = request.verify.is_some();
     let make_aborted = |status, err, diags, failed| PreparedApply {
-        request: request.clone(), staged: Err(aborted_outcome(request, status, err, diags, failed)),
+        staged: Err(aborted_outcome(request.op_id.clone(), verify_requested, status, err, diags, failed)),
     };
     if request.edits.is_empty() {
         return Ok(make_aborted(EditStatus::AbortedConflict, "edits list cannot be empty".into(), vec![], vec![]));
     }
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let (mut file_order, mut edits_by_file): (Vec<String>, BTreeMap<String, Vec<&FileEdit>>) = (Vec::new(), BTreeMap::new());
+    let canon_root = fs::canonicalize(root)
+        .with_context(|| format!("stage=prepare cannot resolve workspace '{}'", root.display()))?;
+    let mut file_order = Vec::new();
+    let mut edits_by_file = BTreeMap::new();
     for edit in &request.edits {
         let rel_path = match edit {
             FileEdit::ReplaceSymbolBody { path, .. } | FileEdit::InsertBeforeSymbol { path, .. }
             | FileEdit::InsertAfterSymbol { path, .. } | FileEdit::ReplaceBlocks { path, .. }
             | FileEdit::ReplaceLines { path, .. } | FileEdit::CreateFile { path, .. }
-            | FileEdit::FastApplyDraft { path, .. } => path.clone(),
+            | FileEdit::FastApplyDraft { path, .. } => path,
         };
-        if !edits_by_file.contains_key(&rel_path) { file_order.push(rel_path.clone()); }
-        edits_by_file.entry(rel_path).or_default().push(edit);
+        edits_by_file.entry(rel_path).or_insert_with(|| {
+            file_order.push(rel_path);
+            Vec::new()
+        }).push(edit);
     }
 
     let mut prepared_owned: Vec<PreparedEditEntry> = Vec::with_capacity(file_order.len());
@@ -486,7 +493,7 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
     let mut shared_sidecar: Option<(Option<sidecar::SidecarConfig>, Option<std::time::Instant>)> = None;
 
     for rel_path in file_order {
-        let file_edits = &edits_by_file[&rel_path];
+        let file_edits = &edits_by_file[rel_path];
         let (first_is_create, first_overwrite) = match file_edits[0] {
             FileEdit::CreateFile { overwrite, .. } => (true, *overwrite),
             _ => (false, false),
@@ -494,7 +501,7 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
         let fail_err = |failed: &mut Vec<FailedFileEdit>, error: String| {
             failed.push(FailedFileEdit { path: rel_path.clone(), error, ast_diagnostic: None });
         };
-        let abs_path = match resolve_target_path(&canon_root, &rel_path, first_is_create) {
+        let abs_path = match resolve_target_path(&canon_root, rel_path, first_is_create) {
             Ok(p) => p,
             Err(e) => { fail_err(&mut failed_files, e.to_string()); continue; }
         };
@@ -502,7 +509,10 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
             fail_err(&mut failed_files, format!("refusing to edit sensitive credential file '{rel_path}'"));
             continue;
         }
-        let existed_before = abs_path.exists();
+        let existed_before = match abs_path.try_exists() {
+            Ok(exists) => exists,
+            Err(err) => { fail_err(&mut failed_files, format!("cannot inspect '{rel_path}': {err}")); continue; }
+        };
         if first_is_create && existed_before && !first_overwrite {
             fail_err(&mut failed_files, format!("target file '{rel_path}' already exists (set overwrite=true to replace)"));
             continue;
@@ -526,6 +536,17 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
         } else {
             (Vec::new(), 0o644, DecodedFile::empty_utf8(), String::new())
         };
+
+        if let Err(rev_err) = validate_file_edit_revisions(
+            rel_path,
+            existed_before,
+            &original_hash,
+            &decoded.text,
+            file_edits,
+        ) {
+            fail_err(&mut failed_files, rev_err.to_string());
+            continue;
+        }
 
         let current_text = decoded.text.clone();
         let original_line_offsets = build_line_offsets(&current_text);
@@ -597,7 +618,7 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
             } else { "" };
             let msg = format!("AST syntax gate rejected '{}' at L{}:{} ({}): newly introduced syntax error{hint}", diag.path, diag.line, diag.column, diag.kind);
             all_ast_diagnostics.push(diag.clone());
-            failed_files.push(FailedFileEdit { path: rel_path, error: msg, ast_diagnostic: Some(diag) });
+            failed_files.push(FailedFileEdit { path: rel_path.clone(), error: msg, ast_diagnostic: Some(diag) });
             continue;
         }
         let new_bytes = match staged_file.decoded.try_encode_text(&staged_file.current_text) {
@@ -621,8 +642,10 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
         ));
     }
     Ok(PreparedApply {
-        request: request.clone(),
-        staged: Ok(PreparedFiles { canon_root, files: prepared_owned, failed_files, ast_diagnostics: all_ast_diagnostics }),
+        staged: Ok(PreparedFiles {
+            op_id: request.op_id.clone(), verify_requested, canon_root, files: prepared_owned,
+            failed_files, ast_diagnostics: all_ast_diagnostics,
+        }),
     })
 }
 
@@ -630,16 +653,17 @@ pub fn commit_prepared_edits_with_hooks(
     prepared: PreparedApply, tx_dir: Option<&Path>, commit_meta: Option<&TxCommitMeta>,
     post_rename_hook: PostRenameHook<'_>, post_commit_hook: PostCommitJournalHook<'_>,
 ) -> Result<ApplyOutcome> {
-    let request = prepared.request;
-    let PreparedFiles { canon_root, files: mut prepared_owned, mut failed_files, ast_diagnostics: all_ast_diagnostics } = match prepared.staged {
+    let PreparedFiles {
+        op_id: request_id, verify_requested, canon_root, files: mut prepared_owned,
+        mut failed_files, ast_diagnostics: all_ast_diagnostics,
+    } = match prepared.staged {
         Ok(s) => s,
         Err(outcome) => return Ok(outcome),
     };
-    let verify_requested = request.verify.is_some();
     for (file, _, _, _, _, _) in &prepared_owned {
         if let Err(err) = validate_prepared_file(&canon_root, file) {
             failed_files.push(FailedFileEdit { path: file.rel_path.clone(), error: err.to_string(), ast_diagnostic: None });
-            return Ok(aborted_outcome(&request, EditStatus::AbortedConflict, err.to_string(), all_ast_diagnostics, failed_files));
+            return Ok(aborted_outcome(request_id, verify_requested, EditStatus::AbortedConflict, err.to_string(), all_ast_diagnostics, failed_files));
         }
     }
 
@@ -669,7 +693,7 @@ pub fn commit_prepared_edits_with_hooks(
         });
     }
 
-    let op_id = commit_meta.map(|m| m.op_id.clone()).or_else(|| request.op_id.clone());
+    let op_id = commit_meta.map(|m| m.op_id.clone()).or_else(|| request_id.clone());
     let final_response = if failed_files.is_empty() {
         ApplyResponse { op_id, edit_status: EditStatus::Committed, verify_status: VerifyStatus::NotRequested, files: summaries, failed_files: vec![], ast_diagnostics: vec![], error: None, verify_report: None }
     } else {
@@ -697,7 +721,7 @@ pub fn commit_prepared_edits_with_hooks(
             };
             (prepared_journal_path_for_op(dir, &meta.op_id), Some(committed_journal_path_for_op(dir, &meta.op_id)), None, Some(meta.op_id.clone()), Some(rec))
         } else {
-            (dir.join(format!("{tx_id}.journal")), None, Some("prepared".into()), request.op_id.clone(), None)
+            (dir.join(format!("{tx_id}.journal")), None, Some("prepared".into()), request_id.clone(), None)
         };
         let journal = TxJournal { tx_id: tx_id.clone(), op_id: op_id_field, state, worktree_root: canon_root.clone(), entries: journal_entries, receipt };
         let jbytes = encode_journal_binary(&journal)?;
@@ -721,13 +745,9 @@ pub fn commit_prepared_edits_with_hooks(
 
     let mut parent_dirs = BTreeSet::<PathBuf>::new();
     for (idx, (file, new_bytes, _, _, _, _)) in prepared_owned.iter().enumerate() {
-        if let Some(p) = file.abs_path.parent() { parent_dirs.insert(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())); }
         if let Err(err) = write_file_atomically(file, new_bytes) {
-            let rb = rollback_journal_entries(&journal_entries[..idx]);
+            let rb = rollback_journal_entries(&canon_root, &journal_entries[..idx]);
             let mut errs = rb.errors;
-            for pdir in &parent_dirs {
-                if let Err(e) = sync_dir_checked(pdir) { errs.push(format!("parent sync '{}': {e}", pdir.display())); }
-            }
             if errs.is_empty() && let Some((ref dir, ref jpath, _)) = journal_path {
                 if let Err(e) = fs::remove_file(jpath) { errs.push(format!("journal unlink '{}': {e}", jpath.display())); }
                 else if let Err(e) = sync_dir_checked(dir) { errs.push(format!("tx_dir sync '{}': {e}", dir.display())); }
@@ -737,14 +757,17 @@ pub fn commit_prepared_edits_with_hooks(
             if !errs.is_empty() {
                 anyhow::bail!("{msg} | CRITICAL rollback/journal persistence failure: {}", errs.join("; "));
             }
-            return Ok(aborted_outcome(&request, EditStatus::AbortedConflict, msg, vec![], failed_files));
+            return Ok(aborted_outcome(request_id, verify_requested, EditStatus::AbortedConflict, msg, vec![], failed_files));
         }
+        // Persist both the file and any newly created directory entries, children first.
+        parent_dirs.extend(file.abs_path.parent().map(Path::to_path_buf));
+        parent_dirs.extend(journal_entries[idx].created_dirs.iter().filter_map(|dir| dir.parent().map(Path::to_path_buf)));
         if let Some(hook) = post_rename_hook { hook(idx, &file.rel_path)?; }
     }
 
     let finalize_res: Result<Option<PathBuf>> = (|| {
         let last_idx = parent_dirs.len().saturating_sub(1);
-        for (i, pdir) in parent_dirs.iter().enumerate() {
+        for (i, pdir) in parent_dirs.iter().rev().enumerate() {
             let res = if journal_path.is_none() && i == last_idx { sync_dir_checked(pdir) } else { sync_dir_ordered(pdir) };
             res.with_context(|| format!("failed to fsync parent dir '{}'", pdir.display()))?;
         }
@@ -764,7 +787,7 @@ pub fn commit_prepared_edits_with_hooks(
     let committed_journal_path = match finalize_res {
         Ok(cpath) => cpath,
         Err(fin_err) => {
-            let mut rb = rollback_journal_entries(&journal_entries);
+            let mut rb = rollback_journal_entries(&canon_root, &journal_entries);
             if rb.errors.is_empty() && let Some((dir, jpath, _)) = &journal_path {
                 if let Err(err) = fs::remove_file(jpath) {
                     rb.errors.push(format!("failed to remove prepared journal '{}': {err}", jpath.display()));
@@ -802,23 +825,38 @@ pub fn recover_pending_journals(tx_dir: &Path) -> Result<Vec<String>> {
             Ok(b) => b,
             Err(e) => { errors.push(format!("failed to read journal '{}': {e}", path.display())); continue; }
         };
-        let journal = match decode_journal_bytes(&raw) {
+        let mut journal = match decode_journal_bytes(&raw) {
             Ok(j) => j,
             Err(e) => { errors.push(format!("corrupt journal '{}': {e}", path.display())); continue; }
         };
         if journal.state.as_deref() == Some("committed") { continue; }
+        // Legacy JSON journals may use a workspace alias such as /var on macOS.
+        // Normalize only the root, never follow a redirected directory below it.
+        if !raw.starts_with(JOURNAL_BIN_MAGIC) {
+            let root = &journal.worktree_root;
+            let canon = fs::canonicalize(root)
+                .with_context(|| format!("stage=recover cannot resolve workspace for '{}'", path.display()))?;
+            for entry in &mut journal.entries {
+                for p in std::iter::once(&mut entry.abs_path).chain(&mut entry.created_dirs) {
+                    if let Ok(suffix) = p.strip_prefix(root) {
+                        *p = canon.join(suffix);
+                    }
+                }
+            }
+            journal.worktree_root = canon;
+        }
         if let Some(entry) = journal.entries.iter().find(|entry| entry.existed_before
             && blake3::hash(&entry.original_bytes).to_hex().as_str() != entry.original_hash) {
             errors.push(format!("corrupt journal '{}' original hash mismatch for '{}'", path.display(), entry.rel_path));
             continue;
         }
-        let rb = rollback_journal_entries(&journal.entries);
-        notes.push(format!("recovered journal {}", journal.tx_id));
-        notes.extend(rb.warnings);
+        let rb = rollback_journal_entries(&journal.worktree_root, &journal.entries);
         if !rb.errors.is_empty() {
-            errors.extend(rb.errors.into_iter().map(|e| format!("journal {}: {e}", journal.tx_id)));
+            errors.extend(rb.errors.into_iter().map(|e| format!("stage=recover tx_id={}: {e}", journal.tx_id)));
             continue;
         }
+        notes.push(format!("recovered journal {}", journal.tx_id));
+        notes.extend(rb.warnings);
         match fs::remove_file(&path) {
             Ok(()) => unlinked_any = true,
             Err(e) => errors.push(format!("failed to remove recovered journal '{}': {e}", path.display())),
@@ -871,7 +909,7 @@ fn apply_unix_mode(file: &fs::File, mode: u32) -> std::io::Result<()> {
 
 fn resolve_target_path(canon_root: &Path, rel: &str, allow_missing: bool) -> Result<PathBuf> {
     let candidate = if Path::new(rel).is_absolute() { PathBuf::from(rel) } else { canon_root.join(rel) };
-    if candidate.exists() {
+    if candidate.try_exists().with_context(|| format!("cannot inspect target '{rel}'"))? {
         let canon = fs::canonicalize(&candidate).with_context(|| format!("failed to canonicalize '{rel}'"))?;
         anyhow::ensure!(canon.starts_with(canon_root), "path '{rel}' escapes workspace root");
         return Ok(canon);
@@ -879,7 +917,7 @@ fn resolve_target_path(canon_root: &Path, rel: &str, allow_missing: bool) -> Res
     anyhow::ensure!(allow_missing, "target file '{rel}' does not exist");
     let mut ancestor = candidate.parent();
     while let Some(anc) = ancestor {
-        if anc.exists() {
+        if anc.try_exists().with_context(|| format!("cannot inspect parent of '{rel}'"))? {
             let canon_anc = fs::canonicalize(anc)?;
             anyhow::ensure!(canon_anc.starts_with(canon_root), "path '{rel}' escapes workspace root");
             let suffix = candidate.strip_prefix(anc)?;
@@ -1040,34 +1078,47 @@ fn format_block_failure_context(text: &str, target: &str, hint_line: Option<usiz
     format!("\nActual file lines near L{}-L{}:\n{}", center.saturating_sub(2).max(1), (center + 2).min(lines.len()), numbered_context_snippet(text, center, 2))
 }
 
-fn resolve_block_spans(file: &StagedFile, idx: usize, block: &TextBlock, target: &str, replacement: &str) -> Result<Vec<(usize, usize, String)>> {
+fn resolve_block_spans<'a>(
+    file: &StagedFile, idx: usize, block: &TextBlock, target: &str, replacement: &'a str,
+) -> Result<Vec<(usize, usize, Cow<'a, str>)>> {
     const MAX_DRIFT_LINES: usize = 50;
+    let check_ambiguity = |hits: &[(usize, usize)], kind: &str| -> Result<()> {
+        if hits.len() > 1 && !block.replace_all {
+            let mut locations = hits.iter().take(12)
+                .map(|&(s, _)| format!("L{}", file.byte_offset_to_line(s)))
+                .collect::<Vec<_>>().join(", ");
+            if hits.len() > 12 { locations.push_str(", ..."); }
+            anyhow::bail!("ambiguous {kind} in '{}' (block #{idx}): matched {} occurrences at [{locations}]; provide more context, line bounds, or replace_all=true{}",
+                file.rel_path, hits.len(), format_block_failure_context(&file.current_text, target, block.start_line));
+        }
+        Ok(())
+    };
     let rep_for_tolerant = |s: usize, e: usize| {
-        let r = if file.current_text[s..e].ends_with('\n') && !replacement.ends_with('\n') { format!("{replacement}\n") } else { replacement.into() };
+        let r = if file.current_text[s..e].ends_with('\n') && !replacement.ends_with('\n') {
+            Cow::Owned(format!("{replacement}\n"))
+        } else {
+            Cow::Borrowed(replacement)
+        };
         (s, e, r)
     };
     let (scope_start, scope_end) = file.line_bounds_to_byte_range(block.start_line, block.end_line);
-    let exact_hits: Vec<usize> = file.current_text[scope_start..scope_end].match_indices(target).map(|(o, _)| scope_start + o).collect();
+    let exact_hits: Vec<_> = file.current_text[scope_start..scope_end].match_indices(target)
+        .map(|(o, _)| (scope_start + o, scope_start + o + target.len())).collect();
     if !exact_hits.is_empty() {
-        if exact_hits.len() > 1 && !block.replace_all {
-            let ls: Vec<String> = exact_hits.iter().map(|o| format!("L{}", file.byte_offset_to_line(*o))).collect();
-            anyhow::bail!("ambiguous target in '{}' (block #{idx}): matched {} occurrences at [{}]; provide more context, line bounds, or replace_all=true{}", file.rel_path, exact_hits.len(), ls.join(", "), format_block_failure_context(&file.current_text, target, block.start_line));
-        }
-        return Ok(if block.replace_all { exact_hits.into_iter().map(|p| (p, p + target.len(), replacement.into())).collect() } else { vec![(exact_hits[0], exact_hits[0] + target.len(), replacement.into())] });
+        check_ambiguity(&exact_hits, "target")?;
+        return Ok(exact_hits.into_iter().map(|(s, e)| (s, e, Cow::Borrowed(replacement))).collect());
     }
     let tolerant_hits = find_whitespace_tolerant_matches(&file.current_text, &file.line_offsets, target, block.start_line, block.end_line);
     if !tolerant_hits.is_empty() {
-        if tolerant_hits.len() > 1 && !block.replace_all {
-            let ls: Vec<String> = tolerant_hits.iter().map(|(s, _)| format!("L{}", file.byte_offset_to_line(*s))).collect();
-            anyhow::bail!("ambiguous whitespace-tolerant match in '{}' (block #{idx}): matched {} occurrences at [{}]{}", file.rel_path, tolerant_hits.len(), ls.join(", "), format_block_failure_context(&file.current_text, target, block.start_line));
-        }
+        check_ambiguity(&tolerant_hits, "whitespace-tolerant match")?;
         return Ok(tolerant_hits.into_iter().map(|(s, e)| rep_for_tolerant(s, e)).collect());
     }
     if block.start_line.is_some() || block.end_line.is_some() {
         let hint_line = block.start_line.or(block.end_line).unwrap_or(1);
-        let full_exact: Vec<usize> = file.current_text.match_indices(target).map(|(o, _)| o).collect();
-        if full_exact.len() == 1 && file.byte_offset_to_line(full_exact[0]).abs_diff(hint_line) <= MAX_DRIFT_LINES {
-            return Ok(vec![(full_exact[0], full_exact[0] + target.len(), replacement.into())]);
+        let mut full_exact = file.current_text.match_indices(target);
+        if let Some((pos, _)) = full_exact.next() && full_exact.next().is_none()
+            && file.byte_offset_to_line(pos).abs_diff(hint_line) <= MAX_DRIFT_LINES {
+            return Ok(vec![(pos, pos + target.len(), replacement.into())]);
         }
         let full_tol = find_whitespace_tolerant_matches(&file.current_text, &file.line_offsets, target, None, None);
         if full_tol.len() == 1 && file.byte_offset_to_line(full_tol[0].0).abs_diff(hint_line) <= MAX_DRIFT_LINES {
@@ -1092,6 +1143,95 @@ fn apply_block_replacements(file: &mut StagedFile, blocks: &[TextBlock]) -> Resu
 }
 
 fn short_rev(hash: &str) -> String { hash.chars().take(6).collect() }
+
+fn infer_blocks_reread_range_for_text(text: &str, blocks: &[TextBlock]) -> (usize, usize) {
+    let line_offsets = build_line_offsets(text);
+    let total = line_count_from_offsets(&line_offsets, text.len()).max(1);
+    if total <= 60 {
+        return (1, total);
+    }
+    let mut min_l = usize::MAX;
+    let mut max_l = 0usize;
+    for b in blocks {
+        if b.start_line.is_some() || b.end_line.is_some() {
+            let s = b.start_line.unwrap_or(1).clamp(1, total);
+            let e = b.end_line.unwrap_or(s.saturating_add(20)).clamp(s, total);
+            min_l = min_l.min(s);
+            max_l = max_l.max(e);
+            continue;
+        }
+        let norm_t = b.target.replace("\r\n", "\n");
+        if let Some(pos) = text.find(&norm_t) {
+            let text_len = text.len();
+            let s = byte_offset_to_line_indexed(&line_offsets, text_len, pos);
+            let e = byte_offset_to_line_indexed(
+                &line_offsets,
+                text_len,
+                pos.saturating_add(norm_t.len().saturating_sub(1)),
+            );
+            min_l = min_l.min(s);
+            max_l = max_l.max(e);
+        } else if let Some(anchor) = norm_t.lines().map(str::trim).find(|l| l.len() >= 3) {
+            for (idx, src_line) in text.lines().enumerate() {
+                if src_line.trim().contains(anchor) {
+                    let s = idx + 1;
+                    let e = s.saturating_add(norm_t.lines().count()).min(total);
+                    min_l = min_l.min(s);
+                    max_l = max_l.max(e);
+                    break;
+                }
+            }
+        }
+    }
+    if min_l <= max_l && min_l != usize::MAX {
+        (min_l.saturating_sub(5).max(1), max_l.saturating_add(5).min(total))
+    } else {
+        (1, total.min(60))
+    }
+}
+
+fn validate_file_edit_revisions(
+    rel_path: &str,
+    existed_before: bool,
+    original_hash: &str,
+    decoded_text: &str,
+    file_edits: &[&FileEdit],
+) -> Result<()> {
+    let current = short_rev(original_hash);
+    for edit in file_edits {
+        let rev = match edit {
+            FileEdit::ReplaceLines { start_line, end_line, rev, .. } => {
+                let Some(rev_s) = rev.as_deref().map(str::trim).filter(|r| !r.is_empty()) else {
+                    anyhow::bail!(
+                        "line-range edit needs \"rev\" from the \"=== Slice … rev=xxxxxx ===\" header of the read that showed these lines; re-read \"{rel_path}:{start_line}-{end_line}\" or use {{path,target,replacement}}"
+                    );
+                };
+                rev_s
+            }
+            FileEdit::ReplaceBlocks { rev: Some(raw_rev), .. } => {
+                let rev_s = raw_rev.trim();
+                if rev_s.is_empty() {
+                    anyhow::bail!(
+                        "invalid blank \"rev\" for \"{rel_path}\": omit \"rev\" for unversioned target/blocks edits, or pass the 6-char hex revision from the \"=== Slice … rev=xxxxxx ===\" header"
+                    );
+                }
+                rev_s
+            }
+            _ => continue,
+        };
+        if !existed_before || !rev.eq_ignore_ascii_case(&current) {
+            anyhow::ensure!(rev.len() == 6 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid rev for '{rel_path}': re-read the file and pass the 6 hex digits from its slice header");
+            let (start, end) = match edit {
+                FileEdit::ReplaceLines { start_line, end_line, .. } => (*start_line, *end_line),
+                FileEdit::ReplaceBlocks { blocks, .. } => infer_blocks_reread_range_for_text(decoded_text, blocks),
+                _ => unreachable!(),
+            };
+            anyhow::bail!("stale rev {rev} (file is now {current}): \"{rel_path}\" changed since it was read; re-read \"{rel_path}:{start}-{end}\"");
+        }
+    }
+    Ok(())
+}
 
 const SNAP_CLOSERS: &[&str] = &["}", "};", "},", "})", "});", "}),", ")", ");", "),", "]", "];", "],"];
 
@@ -1124,29 +1264,41 @@ fn try_snap_trailing_closers(file: &mut StagedFile, file_edits: &[&FileEdit]) ->
 }
 
 fn apply_line_replacements_batch(file: &mut StagedFile, edits: &[&FileEdit]) -> Result<()> {
-    let (path, current, line_count) = (file.rel_path.clone(), short_rev(&file.original_hash), file.original_line_count());
+    let (path, line_count) = (&file.rel_path, file.original_line_count());
     let mut batch = Vec::with_capacity(edits.len());
     for edit in edits {
-        let FileEdit::ReplaceLines { start_line, end_line, replacement, rev, .. } = edit else { continue };
-        let Some(rev) = rev.as_deref().map(str::trim).filter(|r| !r.is_empty()) else {
-            anyhow::bail!("line-range edit needs \"rev\" from the \"=== Slice … rev=xxxxxx ===\" header of the read that showed these lines; re-read \"{path}:{start_line}-{end_line}\" or use {{path,target,replacement}}");
-        };
-        anyhow::ensure!(rev.eq_ignore_ascii_case(&current), "stale rev {rev} (file is now {current}): \"{path}\" changed since it was read; re-read \"{path}:{start_line}-{end_line}\"");
+        let FileEdit::ReplaceLines { start_line, end_line, replacement, .. } = edit else { continue };
         anyhow::ensure!(*start_line >= 1 && *start_line <= *end_line && *end_line <= line_count, "line range L{start_line}-L{end_line} is out of range for '{path}' ({line_count} lines)");
         let (old_s, old_e) = file.original_line_bounds_to_byte_range(Some(*start_line), Some(*end_line));
         let ended_nl = file.decoded.text[old_s..old_e].ends_with('\n');
-        let Some((ns, ne)) = map_unchanged_range(&file.edits_log, old_s, old_e) else {
-            anyhow::bail!("{path} L{start_line}-L{end_line} overlaps an earlier edit in this request");
-        };
         let mut rep = replacement.replace("\r\n", "\n");
         if ended_nl && !rep.is_empty() && !rep.ends_with('\n') { rep.push('\n'); }
-        batch.push((ns, ne, rep));
+        batch.push((old_s, old_e, (start_line, end_line, rep)));
     }
     batch.sort_by_key(|(s, e, _)| (*s, *e));
     if let Some(pair) = batch.windows(2).find(|pair| pair[0].1 > pair[1].0) {
-        anyhow::bail!("{path} line range starting at L{} overlaps an earlier edit in this request", file.byte_offset_to_line(pair[1].0));
+        let line = file.original_line_offsets.partition_point(|&offset| offset <= pair[1].0);
+        anyhow::bail!("{path} line range starting at L{line} overlaps an earlier edit in this request");
     }
-    file.replace_ranges_batch(batch);
+
+    // Each descending run is disjoint in its starting coordinates. Walk it left to
+    // right alongside the sorted ranges, then use the new coordinates for the next run.
+    for run in file.edits_log.chunk_by(|right, left| left.pos + left.deleted_len <= right.pos) {
+        let mut previous = run.iter().rev().peekable();
+        let (mut removed, mut added) = (0, 0);
+        for (start, end, (first, last, _)) in &mut batch {
+            while let Some(edit) = previous.next_if(|edit| edit.pos + edit.deleted_len <= *start) {
+                removed += edit.deleted_len;
+                added += edit.inserted_len;
+            }
+            if previous.peek().is_some_and(|edit| edit.pos < *end) {
+                anyhow::bail!("{path} L{first}-L{last} overlaps an earlier edit in this request; combine the overlapping edits or re-read the file");
+            }
+            *start = *start - removed + added;
+            *end = *end - removed + added;
+        }
+    }
+    file.replace_ranges_batch(batch.into_iter().map(|(s, e, (_, _, rep))| (s, e, Cow::Owned(rep))).collect());
     Ok(())
 }
 
@@ -1218,20 +1370,6 @@ fn delimiter_imbalance(tree: &Tree, text: &str) -> [usize; 3] {
         false
     });
     bal.map(|count| count.unsigned_abs() as usize)
-}
-
-fn map_unchanged_range(edits: &[ByteEdit], mut start: usize, mut end: usize) -> Option<(usize, usize)> {
-    for edit in edits {
-        if end <= edit.pos {
-            continue;
-        }
-        if start < edit.pos + edit.deleted_len {
-            return None;
-        }
-        start = start - edit.deleted_len + edit.inserted_len;
-        end = end - edit.deleted_len + edit.inserted_len;
-    }
-    Some((start, end))
 }
 
 fn script_errors(text: &str) -> Vec<SyntaxErrorSite> {
@@ -1372,7 +1510,7 @@ fn write_file_atomically(file: &StagedFile, new_bytes: &[u8]) -> Result<()> {
     res
 }
 
-fn rollback_journal_entries(entries: &[TxJournalEntry]) -> RollbackOutcome {
+fn rollback_journal_entries(root: &Path, entries: &[TxJournalEntry]) -> RollbackOutcome {
     let (mut outcome, mut dirty_parents) = (RollbackOutcome::default(), BTreeSet::<PathBuf>::new());
     for entry in entries.iter().rev() {
         let meta = match fs::symlink_metadata(&entry.abs_path) {
@@ -1387,6 +1525,25 @@ fn rollback_journal_entries(entries: &[TxJournalEntry]) -> RollbackOutcome {
             }
             Err(e) => { outcome.errors.push(format!("failed to stat '{}' during rollback: {e}", entry.rel_path)); continue; }
         };
+        // A parent directory may have been replaced between publication and recovery.
+        // A matching content hash alone does not establish ownership of the new path.
+        let Some(parent) = entry.abs_path.parent() else {
+            outcome.errors.push(format!("missing parent directory for '{}' during rollback", entry.rel_path));
+            continue;
+        };
+        let norm_parent = match fs::canonicalize(parent) {
+            Ok(path) => path,
+            Err(err) => {
+                outcome.errors.push(format!("cannot resolve parent of '{}' during rollback: {err}", entry.rel_path));
+                continue;
+            }
+        };
+        if !parent.starts_with(root) || norm_parent != parent
+            || entry.created_dirs.iter().any(|dir| dir == root || !dir.starts_with(root) || !parent.starts_with(dir))
+        {
+            outcome.errors.push(format!("unsafe rollback path for '{}': check workspace and parent directories before retrying recovery", entry.rel_path));
+            continue;
+        }
         let disk_bytes = match fs::read(&entry.abs_path) {
             Ok(b) => b,
             Err(e) => { outcome.errors.push(format!("failed to read '{}' during rollback: {e}", entry.rel_path)); continue; }
@@ -1402,21 +1559,25 @@ fn rollback_journal_entries(entries: &[TxJournalEntry]) -> RollbackOutcome {
             outcome.warnings.push(format!("preserved concurrent user permission change on '{}' ({exp_m:o} -> {cur_m:o}) during three-state rollback", entry.rel_path));
             continue;
         }
-        let Some(parent) = entry.abs_path.parent() else {
-            outcome.errors.push(format!("missing parent directory for '{}' during rollback", entry.rel_path));
-            continue;
-        };
-        let norm_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
         if !entry.existed_before {
             if let Err(e) = fs::remove_file(&entry.abs_path) {
                 outcome.errors.push(format!("failed to unlink newly created '{}' during rollback: {e}", entry.rel_path));
                 continue;
             }
-            let mut sync_t = norm_parent;
+            dirty_parents.insert(norm_parent);
             for dir in &entry.created_dirs {
-                if fs::remove_dir(dir).is_ok() && let Some(p) = dir.parent() { sync_t = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()); }
+                match fs::remove_dir(dir) {
+                    Ok(()) => {
+                        dirty_parents.remove(dir);
+                        dirty_parents.extend(dir.parent().map(Path::to_path_buf));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => break,
+                    Err(err) => {
+                        outcome.errors.push(format!("failed to remove directory '{}' during rollback: {err}", dir.display()));
+                        break;
+                    }
+                }
             }
-            dirty_parents.insert(sync_t);
             continue;
         }
         let tmp = parent.join(format!(".olem-atomic-stage-rb-{}-{}.tmp", std::process::id(), olem_proto::next_unique_id("")));
@@ -1471,6 +1632,7 @@ mod tests {
         let block = FileEdit::ReplaceBlocks {
             path: "data.txt".into(),
             blocks: vec![blk("a\na\nb", "变更", None, None)],
+            rev: None,
         };
         let lines = |end_line| FileEdit::ReplaceLines {
             path: "data.txt".into(), start_line: 1, end_line,
@@ -1527,9 +1689,9 @@ mod tests {
         let req = ApplyRequest {
             op_id: Some("op-crash-1".into()), worktree_root: None, verify: None, best_effort: false,
             edits: vec![
-                FileEdit::ReplaceBlocks { path: "src/a.rs".into(), blocks: vec![blk("{ 1 }", "{ 10 }", None, None)] },
+                FileEdit::ReplaceBlocks { path: "src/a.rs".into(), blocks: vec![blk("{ 1 }", "{ 10 }", None, None)], rev: None },
                 FileEdit::CreateFile { path: "src/newdir/c.rs".into(), create: "pub fn c() -> i32 { 3 }\n".into(), overwrite: false },
-                FileEdit::ReplaceBlocks { path: "src/b.rs".into(), blocks: vec![blk("{ 2 }", "{ 20 }", None, None)] },
+                FileEdit::ReplaceBlocks { path: "src/b.rs".into(), blocks: vec![blk("{ 2 }", "{ 20 }", None, None)], rev: None },
             ],
         };
         let hook = |idx: usize, _: &str| if idx == 1 { anyhow::bail!("simulated power loss") } else { Ok(()) };
@@ -1570,7 +1732,7 @@ mod tests {
         let crlf_path = dir.path().join("win.rs");
         fs::write(&crlf_path, "\u{feff}pub fn f() -> i32 {\r\n    let x = 1;\r\n    x\r\n}\r\n").unwrap();
         let resp = run_edits(dir.path(), vec![FileEdit::ReplaceBlocks {
-            path: "win.rs".into(), blocks: vec![blk("let x = 1;\nx", "    let x = 42;\n    x", Some(1), Some(4))],
+            path: "win.rs".into(), blocks: vec![blk("let x = 1;\nx", "    let x = 42;\n    x", Some(1), Some(4))], rev: None,
         }]);
         assert_eq!(resp.edit_status, EditStatus::Committed, "{resp:?}");
         let raw = fs::read(&crlf_path).unwrap();
@@ -1643,22 +1805,22 @@ mod tests {
         let baseline = "fn broken_existing() {\n    let = ;\n}\n\npub fn healthy(x: i32) -> i32 {\n    if x > 0 {\n        return x + 1;\n    }\n    0\n}\n";
         fs::write(&rs_file, baseline).unwrap();
         let bad_brace = run_edits(dir.path(), vec![FileEdit::ReplaceBlocks {
-            path: "broken_base.rs".into(), blocks: vec![blk("    if x > 0 {\n        return x + 1;\n    }", "    if x > 0 {\n        return x + 1;", None, None)],
+            path: "broken_base.rs".into(), blocks: vec![blk("    if x > 0 {\n        return x + 1;\n    }", "    if x > 0 {\n        return x + 1;", None, None)], rev: None,
         }]);
         assert!(bad_brace.edit_status == EditStatus::AbortedAst && fs::read_to_string(&rs_file).unwrap() == baseline);
         let coalesced = run_edits(dir.path(), vec![FileEdit::ReplaceBlocks {
-            path: "broken_base.rs".into(), blocks: vec![blk("    let = ;", "    let = ; let ??? = ((", None, None)],
+            path: "broken_base.rs".into(), blocks: vec![blk("    let = ;", "    let = ; let ??? = ((", None, None)], rev: None,
         }]);
         assert_eq!(coalesced.edit_status, EditStatus::AbortedAst);
         let valid = run_edits(dir.path(), vec![FileEdit::ReplaceBlocks {
-            path: "broken_base.rs".into(), blocks: vec![blk("return x + 1;", "return x + 2;", None, None)],
+            path: "broken_base.rs".into(), blocks: vec![blk("return x + 1;", "return x + 2;", None, None)], rev: None,
         }]);
         assert!(valid.edit_status == EditStatus::Committed && fs::read_to_string(&rs_file).unwrap().contains("return x + 2;"));
 
         let nested = format!("fn nested() {{ let _ = {}1{}; }}\nfn after() {{}}\n", "(".repeat(12_000), ")".repeat(12_000));
         fs::write(&rs_file, &nested).unwrap();
         let edited = run_edits(dir.path(), vec![FileEdit::ReplaceBlocks {
-            path: "broken_base.rs".into(), blocks: vec![blk("1", "2", None, None)],
+            path: "broken_base.rs".into(), blocks: vec![blk("1", "2", None, None)], rev: None,
         }]);
         assert_eq!(edited.edit_status, EditStatus::Committed, "{edited:?}");
         assert_eq!(fs::read_to_string(rs_file).unwrap(), nested.replace('1', "2"));
@@ -1673,6 +1835,7 @@ mod tests {
         let broken = run_edits(dir.path(), vec![FileEdit::ReplaceBlocks {
             path: "Card.vue".into(),
             blocks: vec![blk("return x + 1;", "return x + ((;", None, None)],
+            rev: None,
         }]);
         assert_eq!(broken.edit_status, EditStatus::AbortedAst);
         assert_eq!(fs::read_to_string(&vue_file).unwrap(), baseline);
@@ -1697,11 +1860,171 @@ mod tests {
             let response = run_edits(dir.path(), vec![FileEdit::ReplaceBlocks {
                 path: name.into(),
                 blocks: vec![blk("first = ;", "first = 1;", None, None), blk("second = 2;", "second = ;", None, None)],
+                rev: None,
             }]);
             assert_eq!(response.edit_status, EditStatus::AbortedAst, "{response:?}");
             let diag = &response.ast_diagnostics[0];
             assert_eq!((diag.baseline_errors, diag.new_errors, diag.line), (1, 1, 3));
             assert_eq!(fs::read_to_string(file).unwrap(), source);
         }
+    }
+
+    #[test]
+    fn replace_blocks_supports_optional_file_rev_and_rejects_stale_ambiguity_and_syntax() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("handlers.rs");
+        let src = "pub fn a() -> i32 {\n    1\n}\n\npub fn b() -> i32 {\n    2\n}\n";
+        fs::write(&file, src).unwrap();
+        let cur_rev = short_rev(&blake3::hash(src.as_bytes()).to_hex());
+
+        // 1. Stale rev on ReplaceBlocks is rejected before modifying anything and reports current rev + range
+        let stale = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "handlers.rs".into(),
+                blocks: vec![blk("    1", "    10", None, None)],
+                rev: Some("000000".into()),
+            }],
+        );
+        assert_eq!(stale.edit_status, EditStatus::AbortedConflict);
+        let err_msg = &stale.failed_files[0].error;
+        assert!(
+            err_msg.contains("stale rev 000000")
+                && err_msg.contains(&format!("file is now {cur_rev}"))
+                && err_msg.contains("handlers.rs:1-"),
+            "unexpected stale error: {err_msg}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), src);
+
+        // 2. If second edit on same file has stale rev, ALL edits on that file abort cleanly before mutation
+        let multi_same_file_stale = run_edits(
+            dir.path(),
+            vec![
+                FileEdit::ReplaceBlocks {
+                    path: "handlers.rs".into(),
+                    blocks: vec![blk("    1", "    10", None, None)],
+                    rev: Some(cur_rev.clone()),
+                },
+                FileEdit::ReplaceBlocks {
+                    path: "handlers.rs".into(),
+                    blocks: vec![blk("    2", "    20", None, None)],
+                    rev: Some("deadbe".into()),
+                },
+            ],
+        );
+        assert_eq!(multi_same_file_stale.edit_status, EditStatus::AbortedConflict);
+        assert_eq!(fs::read_to_string(&file).unwrap(), src);
+
+        // 3. Valid rev + ambiguous target is still rejected
+        let ambig_src = "pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 1 }\n";
+        fs::write(&file, ambig_src).unwrap();
+        let ambig_rev = short_rev(&blake3::hash(ambig_src.as_bytes()).to_hex());
+        let ambig = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "handlers.rs".into(),
+                blocks: vec![blk("{ 1 }", "{ 2 }", None, None)],
+                rev: Some(ambig_rev.clone()),
+            }],
+        );
+        assert_eq!(ambig.edit_status, EditStatus::AbortedConflict);
+
+        // 4. Valid rev + AST syntax error is still rejected
+        fs::write(&file, src).unwrap();
+        let bad_ast = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "handlers.rs".into(),
+                blocks: vec![blk("    1", "    let = ;", None, None)],
+                rev: Some(cur_rev.clone()),
+            }],
+        );
+        assert_eq!(bad_ast.edit_status, EditStatus::AbortedAst);
+        assert_eq!(fs::read_to_string(&file).unwrap(), src);
+
+        // 5. Valid rev on single target AND batched blocks both commit cleanly
+        let ok_single: FileEdit = serde_json::from_str(&format!(
+            r#"{{"path":"handlers.rs","target":"    1","replacement":"    10","rev":"{cur_rev}"}}"#
+        ))
+        .unwrap();
+        let r1 = run_edits(dir.path(), vec![ok_single]);
+        assert_eq!(r1.edit_status, EditStatus::Committed, "{r1:?}");
+        let rev2 = &r1.files[0].new_hash[..6];
+        let ok_batch: FileEdit = serde_json::from_str(&format!(
+            r#"{{"path":"handlers.rs","rev":"{rev2}","blocks":[{{"target":"    10","replacement":"    100"}},{{"target":"    2","replacement":"    200"}}]}}"#
+        ))
+        .unwrap();
+        let r2 = run_edits(dir.path(), vec![ok_batch]);
+        assert_eq!(r2.edit_status, EditStatus::Committed, "{r2:?}");
+        let post_r2_src = "pub fn a() -> i32 {\n    100\n}\n\npub fn b() -> i32 {\n    200\n}\n";
+        assert_eq!(fs::read_to_string(&file).unwrap(), post_r2_src);
+        let rev3 = short_rev(&blake3::hash(post_r2_src.as_bytes()).to_hex());
+
+        // 6. Batch block overlap conflict within a single ReplaceBlocks (with valid rev) aborts cleanly
+        let overlap_batch = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "handlers.rs".into(),
+                blocks: vec![
+                    blk("pub fn a() -> i32 {\n    100\n}", "pub fn a() -> i32 {\n    101\n}", None, None),
+                    blk("    100\n}", "    102\n}", None, None),
+                ],
+                rev: Some(rev3.clone()),
+            }],
+        );
+        assert_eq!(overlap_batch.edit_status, EditStatus::AbortedConflict);
+        assert_eq!(fs::read_to_string(&file).unwrap(), post_r2_src);
+
+        // 7. Multi-file atomic rollback: valid rev on handlers.rs + stale rev on peer.rs leaves BOTH untouched
+        let peer = dir.path().join("peer.rs");
+        let peer_src = "pub fn peer() -> i32 {\n    7\n}\n";
+        fs::write(&peer, peer_src).unwrap();
+        let multi_rollback = run_edits(
+            dir.path(),
+            vec![
+                FileEdit::ReplaceBlocks {
+                    path: "handlers.rs".into(),
+                    blocks: vec![blk("    100", "    999", None, None)],
+                    rev: Some(rev3),
+                },
+                FileEdit::ReplaceBlocks {
+                    path: "peer.rs".into(),
+                    blocks: vec![blk("    7", "    77", None, None)],
+                    rev: Some("badrev".into()),
+                },
+            ],
+        );
+        assert_eq!(multi_rollback.edit_status, EditStatus::AbortedConflict);
+        assert_eq!(fs::read_to_string(&file).unwrap(), post_r2_src, "handlers.rs must roll back when peer.rs has stale rev");
+        assert_eq!(fs::read_to_string(&peer).unwrap(), peer_src, "peer.rs must stay untouched on stale rev");
+
+        // 8. Explicit blank/whitespace rev on target/blocks is rejected as parameter error, while omitted rev succeeds
+        for blank in ["", "   ", "\t\n"] {
+            let blank_target = run_edits(
+                dir.path(),
+                vec![FileEdit::ReplaceBlocks {
+                    path: "peer.rs".into(),
+                    blocks: vec![blk("    7", "    77", None, None)],
+                    rev: Some(blank.into()),
+                }],
+            );
+            assert_eq!(blank_target.edit_status, EditStatus::AbortedConflict);
+            assert!(
+                blank_target.failed_files[0].error.contains("blank \"rev\""),
+                "unexpected blank rev error: {:?}",
+                blank_target.failed_files
+            );
+            assert_eq!(fs::read_to_string(&peer).unwrap(), peer_src);
+        }
+        let omitted_rev = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "peer.rs".into(),
+                blocks: vec![blk("    7", "    88", None, None)],
+                rev: None,
+            }],
+        );
+        assert_eq!(omitted_rev.edit_status, EditStatus::Committed);
+        assert!(fs::read_to_string(&peer).unwrap().contains("88"));
     }
 }

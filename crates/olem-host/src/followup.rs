@@ -1034,7 +1034,7 @@ pub(crate) fn apply_failure_read_specs(
                             focus_lines.push(*end_line);
                         }
                     }
-                    olem_proto::FileEdit::ReplaceBlocks { path, blocks } if path == &ff.path => {
+                    olem_proto::FileEdit::ReplaceBlocks { path, blocks, .. } if path == &ff.path => {
                         for b in blocks {
                             if let Some(sl) = b.start_line
                                 && sl > 0
@@ -1417,6 +1417,7 @@ mod tests {
                         end_line: None,
                         replace_all: false,
                     }],
+                    rev: None,
                 },
             ],
             ..Default::default()

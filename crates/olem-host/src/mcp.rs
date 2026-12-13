@@ -303,6 +303,30 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
         "olem_apply" => {
             const EX: &str = r#"{"edits":[{"path":"src/lib.rs","start_line":10,"end_line":20,"rev":"a1b2c3","replacement":"new"}],"verify":"affected"}"#;
             check_keys(args, &["edits", "best_effort", "verify", "op_id", "worktree_root"], "olem_apply", EX)?;
+            if let Some(v) = args.get("verify").cloned() {
+                match v {
+                    Value::Null => {
+                        args.remove("verify");
+                    }
+                    Value::String(ref s) if matches!(s.as_str(), "affected" | "full") => {}
+                    Value::String(s) => {
+                        return Err(fail_fast_err(
+                            "E_INVALID_VERIFY_SCOPE",
+                            &format!(
+                                "unsupported verify={s:?}; omit the 'verify' field when inline verification is not needed, or pass \"affected\" | \"full\""
+                            ),
+                            r#"{"edits":[{"path":"src/lib.rs","target":"old","replacement":"new"}]}"#,
+                        ));
+                    }
+                    _ => {
+                        return Err(fail_fast_err(
+                            "E_INVALID_VERIFY_SCOPE",
+                            "invalid 'verify' value; omit the 'verify' field when inline verification is not needed, or pass \"affected\" | \"full\"",
+                            r#"{"edits":[{"path":"src/lib.rs","target":"old","replacement":"new"}]}"#,
+                        ));
+                    }
+                }
+            }
             let edits = args
                 .get_mut("edits")
                 .and_then(Value::as_array_mut)
@@ -349,6 +373,19 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                     &format!("edits[{i}]"),
                     EX,
                 )?;
+                if obj.get("rev").is_some_and(Value::is_null) {
+                    obj.remove("rev");
+                } else if let Some(rev_val) = obj.get("rev")
+                    && !rev_val.as_str().is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Err(fail_fast_err(
+                        "E_INVALID_REV",
+                        &format!(
+                            "edits[{i}].rev cannot be blank or non-string; omit 'rev' for unversioned target/blocks edits, or pass the 6-char hex revision from === Slice … rev=xxxxxx ==="
+                        ),
+                        EX,
+                    ));
+                }
                 if obj.contains_key("create")
                     && ["start_line", "end_line", "target", "symbol", "blocks"].iter().any(|k| obj.contains_key(*k))
                 {
@@ -357,6 +394,58 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                         &format!("edits[{i}] combines 'create' with line/target/symbol fields; separate file creation from in-place replacement"),
                         r#"{"path":"new.rs","create":"...","overwrite":true}"#,
                     ));
+                }
+                if obj.contains_key("blocks") && (obj.contains_key("start_line") || obj.contains_key("end_line")) {
+                    return Err(fail_fast_err(
+                        "E_BLOCKS_OUTER_LINE_BOUNDS",
+                        &format!(
+                            "edits[{i}] combines 'blocks' with outer 'start_line'/'end_line'; move 'start_line'/'end_line' into the corresponding blocks[j] entry"
+                        ),
+                        r#"{"path":"src/lib.rs","blocks":[{"target":"old","replacement":"new","start_line":10,"end_line":20}]}"#,
+                    ));
+                }
+                if let Some(blocks_val) = obj.get("blocks") {
+                    let blocks_arr = blocks_val.as_array().filter(|a| !a.is_empty()).ok_or_else(|| {
+                        fail_fast_err(
+                            "E_EMPTY_BLOCKS",
+                            &format!("edits[{i}].blocks must be a non-empty array of {{target, replacement}} objects"),
+                            r#"{"path":"src/lib.rs","blocks":[{"target":"old","replacement":"new"}]}"#,
+                        )
+                    })?;
+                    for (j, bval) in blocks_arr.iter().enumerate() {
+                        let bobj = bval.as_object().ok_or_else(|| {
+                            fail_fast_err(
+                                "E_INVALID_BLOCK",
+                                &format!("edits[{i}].blocks[{j}] must be a JSON object"),
+                                r#"{"target":"old","replacement":"new"}"#,
+                            )
+                        })?;
+                        let has_target = ["target", "old_string", "old_text"]
+                            .iter()
+                            .any(|k| bobj.get(*k).and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
+                        if !has_target {
+                            let hint = if bobj.contains_key("start_line") || bobj.contains_key("end_line") {
+                                "; for line-range edits without 'target', pass top-level {\"path\":\"...\",\"start_line\":1,\"end_line\":5,\"rev\":\"...\",\"replacement\":\"...\"}"
+                            } else {
+                                ""
+                            };
+                            return Err(fail_fast_err(
+                                "E_MISSING_BLOCK_TARGET",
+                                &format!("edits[{i}].blocks[{j}] is missing required non-empty field 'target'{hint}"),
+                                r#"{"path":"src/lib.rs","blocks":[{"target":"old text","replacement":"new text"}]}"#,
+                            ));
+                        }
+                        let has_rep = ["replacement", "new_string", "new_text"]
+                            .iter()
+                            .any(|k| bobj.get(*k).is_some_and(Value::is_string));
+                        if !has_rep {
+                            return Err(fail_fast_err(
+                                "E_MISSING_BLOCK_REPLACEMENT",
+                                &format!("edits[{i}].blocks[{j}] is missing required string field 'replacement'"),
+                                r#"{"path":"src/lib.rs","blocks":[{"target":"old text","replacement":"new text"}]}"#,
+                            ));
+                        }
+                    }
                 }
             }
             Ok(())

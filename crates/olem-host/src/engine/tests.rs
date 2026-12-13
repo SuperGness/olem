@@ -134,6 +134,7 @@ async fn apply_commit_persists_op_and_reconciles_orphaned_pid_identity() {
     let resp = engine
         .apply(ApplyRequest {
             edits: vec![FileEdit::ReplaceBlocks {
+                rev: None,
                 path: "lib.rs".into(),
                 blocks: vec![olem_proto::TextBlock {
                     target: "1".into(),
@@ -190,6 +191,7 @@ async fn retry_with_unreadable_receipt_does_not_repeat_edit() {
         let req = ApplyRequest {
             op_id: explicit_op_id,
             edits: vec![FileEdit::ReplaceBlocks {
+                rev: None,
                 path: "values.txt".into(),
                 blocks: vec![olem_proto::TextBlock {
                     target: "value = 1".into(),
