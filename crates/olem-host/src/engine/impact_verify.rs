@@ -683,15 +683,15 @@ impl OlemEngine {
             for (line, text) in sl.lines.iter_mut().zip(safe) {
                 line.text = text;
             }
-            let cand = root.join(&sl.path);
-            if let Ok(canon) = fs::canonicalize(&cand)
-                && canon.starts_with(&root)
-                && !is_sensitive_path(&canon)
-                && let Ok(bytes) = fs::read(&canon)
-            {
-                sl.rev = Some(olem_store::blake3_hex(&bytes)[..6].to_string());
-                if sl.total_lines.is_none() {
-                    sl.total_lines = Some(DecodedFile::decode_text(&bytes).lines().count());
+            if sl.rev.is_none() || sl.total_lines.is_none() {
+                let cand = root.join(&sl.path);
+                if let Ok(canon) = fs::canonicalize(&cand)
+                    && canon.starts_with(&root)
+                    && !is_sensitive_path(&canon)
+                    && let Ok(bytes) = fs::read(&canon)
+                {
+                    sl.rev.get_or_insert_with(|| olem_store::blake3_hex(&bytes)[..6].to_string());
+                    sl.total_lines.get_or_insert_with(|| DecodedFile::decode_text(&bytes).lines().count());
                 }
             }
         }

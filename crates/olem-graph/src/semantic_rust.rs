@@ -62,7 +62,7 @@ impl CompactRustDef {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct DefRef {
     file_idx: u32,
     def_idx: u32,
@@ -136,7 +136,7 @@ fn normalize_sig(raw: &str) -> String {
 }
 
 /// Bump whenever Rust semantic resolution rules change so stale SQLite snapshots invalidate.
-pub const RUST_SEMANTIC_ANALYZER_VERSION: &str = "rust-sem-v11";
+pub const RUST_SEMANTIC_ANALYZER_VERSION: &str = "rust-sem-v12";
 
 static SEMANTIC_POOL_INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2444,6 +2444,59 @@ fn resolve_rust_files_subset(
     let empty_externs: HashSet<&str> = HashSet::new();
     let empty_globs: Vec<String> = Vec::new();
 
+    // Map each `impl Trait for Type { fn method }` DefRef to its canonical `Trait::method` DefRef
+    // so callers importing both a trait and one or more implementing types (`use m::{Trait, Impl};`)
+    // resolve method calls unambiguously to the trait method family.
+    let mut impl_method_to_trait_method: HashMap<DefRef, DefRef> = HashMap::new();
+    for (fi, (_, ext)) in extracted_files.iter().enumerate() {
+        if ext.trait_impls.is_empty() {
+            continue;
+        }
+        let (pkg_dir, unit): (&str, &str) = (&ext.pkg_dir, &ext.unit_id);
+        let mut fi_aliases: HashMap<&str, HashMap<&str, String>> = HashMap::new();
+        for imp in &ext.imports {
+            if imp.fn_span.is_none() && !imp.is_glob {
+                let norm = normalize_import_target_in_pkg(pkg_dir, unit, &imp.scope_mod, &imp.target_path);
+                fi_aliases.entry(imp.scope_mod.as_str()).or_default().insert(imp.alias.as_str(), norm);
+            }
+        }
+        for (impl_mod, ty_name, tr_raw, _impl_line, methods) in &ext.trait_impls {
+            let amap = fi_aliases.get(impl_mod.as_str()).unwrap_or(&empty_aliases);
+            let tr_resolved = amap
+                .get(tr_raw.as_str())
+                .cloned()
+                .or_else(|| tr_raw.split_once("::").and_then(|(h, t)| amap.get(h).map(|mh| format!("{mh}::{t}"))))
+                .unwrap_or_else(|| resolve_relative_rust_path(impl_mod, tr_raw));
+            let tr_def = resolve_target_in_unit(pkg_dir, unit, &tr_resolved).or_else(|| {
+                let short = tr_raw.rsplit("::").next().unwrap_or(tr_raw);
+                pick_unique_scoped(by_name.get(short)?, unit, pkg_dir, true)
+            });
+            let Some(tr_dr) = tr_def else { continue };
+            let tr = &extracted_files[tr_dr.file_idx as usize].1.defs[tr_dr.def_idx as usize];
+            let tr_name = tr.name.as_ref();
+            for (mname, mline) in methods {
+                let trait_method_q = format!("{tr_name}::{mname}");
+                let Some(tm_ids) = by_qualified.get(trait_method_q.as_str()) else { continue };
+                let same_tr: Vec<DefRef> = tm_ids.iter().copied().filter(|dr| dr.file_idx == tr_dr.file_idx).collect();
+                if same_tr.len() != 1 {
+                    continue;
+                }
+                let tm_dr = same_tr[0];
+                let impl_q = format!("{ty_name}::{mname}");
+                if let Some((def_idx, _)) = ext.defs.iter().enumerate().find(|(_, d)| {
+                    d.kind == RustItemKind::Fn
+                        && d.line as usize == *mline
+                        && d.qualified_str() == impl_q
+                }) {
+                    impl_method_to_trait_method.insert(
+                        DefRef { file_idx: fi as u32, def_idx: def_idx as u32 },
+                        tm_dr,
+                    );
+                }
+            }
+        }
+    }
+
     let resolve_one_file = |file_idx: usize| -> (usize, Vec<SemanticEdge>) {
         let (ref rel, ref extracted) = extracted_files[file_idx];
         if exact_covered_from_files.contains(rel) {
@@ -2627,6 +2680,31 @@ fn resolve_rust_files_subset(
                     if imported_matches.len() == 1 {
                         target_dr = Some(imported_matches[0]);
                         detail = format!("rust_method_call:.{callee}");
+                    } else if imported_matches.len() > 1 {
+                        // In Rust, calling a trait method on a concrete type requires importing both the trait
+                        // and the concrete type. Collapse candidates belonging strictly to one trait method family.
+                        let mut canonical: Option<DefRef> = None;
+                        let mut same_family = true;
+                        for &dr in &imported_matches {
+                            let root = impl_method_to_trait_method.get(&dr).copied().unwrap_or(dr);
+                            match canonical {
+                                None => canonical = Some(root),
+                                Some(prev) if prev == root => {}
+                                Some(_) => {
+                                    same_family = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if same_family
+                            && let Some(root_dr) = canonical
+                            && imported_matches
+                                .iter()
+                                .any(|dr| impl_method_to_trait_method.get(dr) == Some(&root_dr))
+                        {
+                            target_dr = Some(root_dr);
+                            detail = format!("rust_trait_method_call:.{callee}");
+                        }
                     } else if imported_matches.is_empty() {
                         let same_unit: Vec<DefRef> = cross.iter().copied().filter(|&dr| {
                             extracted_files[dr.file_idx as usize].1.unit_id.as_ref() == caller_unit
@@ -3072,6 +3150,125 @@ impl From<u32> for Foo {
         assert!(
             diffs.is_empty(),
             "reordering generic From<T> impls must produce 0 signature diffs, got: {diffs:?}"
+        );
+    }
+
+    #[test]
+    fn test_rust_trait_method_call_with_concrete_type_import_resolves_without_distractor_bleed() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"f3demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub mod pricing;\npub mod invoice;\npub mod checkout;\npub mod unrelated;\npub mod ambiguous;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/pricing.rs"),
+            r#"pub trait PricingEngine {
+    fn calculate_fee(&self, amount: u64) -> u64;
+}
+pub struct StandardPricing;
+impl PricingEngine for StandardPricing {
+    fn calculate_fee(&self, amount: u64) -> u64 { amount / 10 }
+}
+pub struct VipPricing;
+impl PricingEngine for VipPricing {
+    fn calculate_fee(&self, amount: u64) -> u64 { amount / 20 }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/invoice.rs"),
+            r#"use crate::pricing::{PricingEngine, StandardPricing};
+pub fn compute_invoice(engine: &StandardPricing, amount: u64) -> u64 {
+    amount + engine.calculate_fee(amount)
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/checkout.rs"),
+            r#"use crate::invoice::compute_invoice;
+use crate::pricing::StandardPricing;
+pub fn checkout_total(amount: u64) -> u64 {
+    compute_invoice(&StandardPricing, amount)
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/unrelated.rs"),
+            r#"pub struct UnrelatedCache;
+impl UnrelatedCache {
+    pub fn calculate_fee(&self, x: u64) -> u64 { x + 1 }
+}
+pub fn unrelated_caller() -> u64 { UnrelatedCache.calculate_fee(5) }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/ambiguous.rs"),
+            r#"use crate::pricing::PricingEngine;
+use crate::unrelated::UnrelatedCache;
+pub fn ambiguous_caller(c: &UnrelatedCache) -> u64 {
+    let _ = std::marker::PhantomData::<&dyn PricingEngine>;
+    c.calculate_fee(5)
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/billing_test.rs"),
+            "use f3demo::checkout::checkout_total;\n#[test]\nfn test_checkout_total() { assert_eq!(checkout_total(100), 110); }\n",
+        )
+        .unwrap();
+
+        let snap = index_rust_worktree(root, "wt-f3-trait-concrete").unwrap();
+        let impact = crate::impact::analyze_impact(crate::impact::ImpactInput {
+            worktree_root: root,
+            snapshots: &[snap],
+            prev_exports: &[],
+            symbols: &["calculate_fee".to_string()],
+            paths: &["src/pricing.rs".to_string()],
+            line: None,
+            var: None,
+        })
+        .unwrap();
+
+        let all_callers: Vec<&str> = impact
+            .exact_edges
+            .iter()
+            .chain(impact.inferred_edges.iter())
+            .map(|e| e.from_symbol.as_str())
+            .collect();
+        assert!(
+            all_callers.contains(&"compute_invoice"),
+            "1-hop concrete trait caller compute_invoice must be found: {all_callers:?}"
+        );
+        assert!(
+            all_callers.contains(&"checkout_total"),
+            "2-hop caller checkout_total must be found: {all_callers:?}"
+        );
+        assert!(
+            !all_callers.contains(&"unrelated_caller"),
+            "unrelated same-name caller must not be attributed: {all_callers:?}"
+        );
+        assert!(
+            !all_callers.contains(&"ambiguous_caller"),
+            "genuinely ambiguous caller importing trait + unrelated struct must not be attributed: {all_callers:?}"
+        );
+        assert!(
+            impact.affected_tests.iter().any(|t| t.contains("billing_test.rs")),
+            "affected test billing_test.rs must be discovered: {:?}",
+            impact.affected_tests
         );
     }
 }

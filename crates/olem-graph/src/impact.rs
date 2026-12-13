@@ -6,7 +6,7 @@ use olem_proto::{
 };
 use rayon::prelude::*;
 use std::borrow::{Borrow, Cow};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -744,22 +744,33 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             .collect()
     };
 
-    // Optional intra-procedural backward slice when `line` is supplied
+    // Optional intra-procedural backward slice when `line` is supplied:
+    // compute slice, total_lines, and raw-bytes BLAKE3 rev from a single disk read.
     let slice = if let Some(line_no) = line {
         let slice_path = target_paths
             .first()
             .cloned()
             .or_else(|| seed_files.iter().next().cloned());
         if let Some(rel_p) = slice_path {
-            let abs_p = worktree_root.join(&rel_p);
-            let text_opt = load_cached_search_text(&abs_p).or_else(|| {
-                fs::read(&abs_p)
+            let canon_root = fs::canonicalize(worktree_root)
+                .unwrap_or_else(|_| worktree_root.to_path_buf());
+            let cand = canon_root.join(&rel_p);
+            if let Ok(canon) = fs::canonicalize(&cand)
+                && canon.starts_with(&canon_root)
+                && !crate::search::is_sensitive_path(&canon)
+                && let Ok(bytes) = fs::read(&canon)
+            {
+                let rev = blake3::hash(&bytes).to_hex()[..6].to_string();
+                let text = DecodedFile::decode_text(&bytes);
+                let total_lines = text.lines().count();
+                let grammar = GrammarId::from_path(&canon);
+                backward_slice(&rel_p, grammar, &text, line_no, var)
                     .ok()
-                    .map(|bytes| Arc::from(DecodedFile::decode_text(&bytes)))
-            });
-            if let Some(text) = text_opt {
-                let grammar = GrammarId::from_path(&abs_p);
-                backward_slice(&rel_p, grammar, &text, line_no, var).ok()
+                    .map(|mut sl| {
+                        sl.rev = Some(rev);
+                        sl.total_lines = Some(total_lines);
+                        sl
+                    })
             } else {
                 None
             }
@@ -785,94 +796,509 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     let affected_tests =
         discover_affected_tests(worktree_root, &all_touched_files, &all_touched_symbols);
 
-    let mut suggested_checks: Vec<SuggestedCheck> = Vec::new();
-    let has_rust = all_touched_files.iter().any(|f| f.ends_with(".rs"))
-        || worktree_root.join("Cargo.toml").is_file();
-    let has_ts = all_touched_files
-        .iter()
-        .any(|f| f.ends_with(".ts") || f.ends_with(".tsx"))
-        || worktree_root.join("tsconfig.json").is_file();
-    let has_go = all_touched_files.iter().any(|f| f.ends_with(".go"))
-        || worktree_root.join("go.mod").is_file();
-    let has_maven = worktree_root.join("pom.xml").is_file();
-    let has_gradle = worktree_root.join("build.gradle").is_file()
-        || worktree_root.join("build.gradle.kts").is_file();
-    let has_java = all_touched_files.iter().any(|f| f.ends_with(".java"))
-        || has_maven
-        || has_gradle;
-    let has_cmake = worktree_root.join("CMakeLists.txt").is_file();
-    let mvn_bin = if worktree_root.join("mvnw").is_file() {
-        "./mvnw"
-    } else {
-        "mvn"
-    };
-    let gradle_bin = if worktree_root.join("gradlew").is_file() {
-        "./gradlew"
-    } else {
-        "gradle"
-    };
+    let mut suggested_checks = build_offline_suggested_checks(
+        worktree_root,
+        &all_touched_files,
+        &affected_tests,
+        &co_changes,
+    );
+    suggested_checks = deduplicate_suggested_checks(suggested_checks);
 
-    if has_rust {
-        suggested_checks.push(SuggestedCheck {
-            kind: "typecheck".to_string(),
-            target: "workspace".to_string(),
-            command: Some("cargo check --tests".to_string()),
-            reason: "verify Rust types, traits, and cross-crate signatures".to_string(),
-        });
-        suggested_checks.push(SuggestedCheck {
-            kind: "lint".to_string(),
-            target: "workspace".to_string(),
-            command: Some("cargo clippy --tests".to_string()),
-            reason: "check Rust lints on modified and caller modules".to_string(),
-        });
+    Ok(ImpactResponse {
+        exact_edges,
+        inferred_edges,
+        dynamic_candidates,
+        co_changes,
+        signature_changes,
+        slice,
+        caller_slices: vec![],
+        affected_tests,
+        suggested_checks,
+        historical_hints: vec![],
+        verify_report: None,
+        duration_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
+const TS_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts"];
+const JS_TS_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+const ESLINT_CONFIG_FILES: &[&str] = &[
+    "eslint.config.js",
+    "eslint.config.mjs",
+    "eslint.config.cjs",
+    "eslint.config.ts",
+    "eslint.config.mts",
+    "eslint.config.cts",
+    ".eslintrc",
+    ".eslintrc.js",
+    ".eslintrc.cjs",
+    ".eslintrc.json",
+    ".eslintrc.yaml",
+    ".eslintrc.yml",
+];
+const VITEST_CONFIG_FILES: &[&str] = &[
+    "vitest.config.ts",
+    "vitest.config.mts",
+    "vitest.config.cts",
+    "vitest.config.js",
+    "vitest.config.mjs",
+    "vitest.config.cjs",
+];
+const JEST_CONFIG_FILES: &[&str] = &[
+    "jest.config.ts",
+    "jest.config.js",
+    "jest.config.mjs",
+    "jest.config.cjs",
+    "jest.config.json",
+];
+
+fn has_any_ext(path: &str, exts: &[&str]) -> bool {
+    exts.iter().any(|ext| path.ends_with(ext))
+}
+
+fn is_dts_path(path: &str) -> bool {
+    path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts")
+}
+
+fn shell_quote_simple(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+    {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
     }
-    if has_ts {
-        suggested_checks.push(SuggestedCheck {
-            kind: "typecheck".to_string(),
-            target: "tsconfig.json".to_string(),
-            command: Some("npx tsc --noEmit".to_string()),
-            reason: "verify TypeScript types, aliases, and JSX props".to_string(),
-        });
-        suggested_checks.push(SuggestedCheck {
-            kind: "lint".to_string(),
-            target: "typescript".to_string(),
-            command: Some("npx eslint .".to_string()),
-            reason: "run TypeScript linter on impacted files".to_string(),
-        });
+}
+
+fn prefix_workdir(rel_dir: &str, cmd: &str) -> String {
+    if rel_dir.is_empty() || rel_dir == "." {
+        cmd.to_string()
+    } else {
+        format!("cd {} && {cmd}", shell_quote_simple(rel_dir))
     }
-    if has_go {
-        suggested_checks.push(SuggestedCheck {
+}
+
+fn ancestor_rel_dirs(rel_file: &str) -> Vec<String> {
+    let norm = norm_path(rel_file);
+    let mut out = Vec::new();
+    let mut cur = Path::new(&norm).parent();
+    while let Some(p) = cur {
+        let s = p.to_string_lossy().replace('\\', "/");
+        if s.is_empty() || s == "." {
+            break;
+        }
+        out.push(s);
+        cur = p.parent();
+    }
+    out.push(String::new());
+    out
+}
+
+fn find_nearest_config(
+    worktree_root: &Path,
+    rel_file: &str,
+    candidates: &[&str],
+) -> Option<(String, String)> {
+    for dir in ancestor_rel_dirs(rel_file) {
+        let base = if dir.is_empty() {
+            worktree_root.to_path_buf()
+        } else {
+            worktree_root.join(&dir)
+        };
+        for cand in candidates {
+            if base.join(cand).is_file() {
+                let rel_cfg = if dir.is_empty() {
+                    (*cand).to_string()
+                } else {
+                    format!("{dir}/{cand}")
+                };
+                return Some((dir, rel_cfg));
+            }
+        }
+    }
+    None
+}
+
+fn find_local_node_bin(worktree_root: &Path, proj_dir: &str, bin_name: &str) -> Option<String> {
+    let mut dirs = Vec::new();
+    if !proj_dir.is_empty() && proj_dir != "." {
+        let mut cur = Some(Path::new(proj_dir));
+        while let Some(p) = cur {
+            let s = p.to_string_lossy().replace('\\', "/");
+            if s.is_empty() || s == "." {
+                break;
+            }
+            dirs.push(s);
+            cur = p.parent();
+        }
+    }
+    dirs.push(String::new());
+
+    for (up_hops, anc) in dirs.into_iter().enumerate() {
+        let bin_dir = if anc.is_empty() {
+            worktree_root.join("node_modules/.bin")
+        } else {
+            worktree_root.join(&anc).join("node_modules/.bin")
+        };
+        let has_bin = bin_dir.join(bin_name).is_file()
+            || (cfg!(windows) && bin_dir.join(format!("{bin_name}.cmd")).is_file());
+        if has_bin {
+            if up_hops == 0 {
+                return Some(format!("./node_modules/.bin/{bin_name}"));
+            }
+            let ups = std::iter::repeat_n("..", up_hops).collect::<Vec<_>>().join("/");
+            return Some(format!("{ups}/node_modules/.bin/{bin_name}"));
+        }
+    }
+    None
+}
+
+fn read_package_json(worktree_root: &Path, proj_dir: &str) -> Option<serde_json::Value> {
+    let path = if proj_dir.is_empty() {
+        worktree_root.join("package.json")
+    } else {
+        worktree_root.join(proj_dir).join("package.json")
+    };
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn pkg_mentions_tool(pkg: &serde_json::Value, tool: &str) -> bool {
+    let in_deps = ["dependencies", "devDependencies"]
+        .iter()
+        .any(|k| pkg.get(*k).and_then(|v| v.as_object()).is_some_and(|m| m.contains_key(tool)));
+    let in_scripts = pkg
+        .get("scripts")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| m.values().filter_map(|v| v.as_str()).any(|s| s.contains(tool)));
+    in_deps || in_scripts
+}
+
+fn strip_proj_prefix(rel_path: &str, proj_dir: &str) -> String {
+    if proj_dir.is_empty() || proj_dir == "." {
+        rel_path.to_string()
+    } else {
+        rel_path
+            .strip_prefix(&format!("{proj_dir}/"))
+            .unwrap_or(rel_path)
+            .to_string()
+    }
+}
+
+fn build_offline_suggested_checks(
+    worktree_root: &Path,
+    all_touched_files: &BTreeSet<String>,
+    affected_tests: &[String],
+    co_changes: &[olem_proto::CoChangeMatch],
+) -> Vec<SuggestedCheck> {
+    let mut checks: Vec<SuggestedCheck> = Vec::new();
+    let fallback_root_probe = all_touched_files.is_empty();
+
+    // 1. Rust checks (root workspace or subdirectory Cargo manifests)
+    let touched_rs: Vec<&String> = all_touched_files.iter().filter(|f| f.ends_with(".rs")).collect();
+    if !touched_rs.is_empty() || (fallback_root_probe && worktree_root.join("Cargo.toml").is_file()) {
+        if worktree_root.join("Cargo.toml").is_file() {
+            checks.push(SuggestedCheck {
+                kind: "typecheck".to_string(),
+                target: "workspace".to_string(),
+                command: Some("cargo check --tests".to_string()),
+                reason: "verify Rust types, traits, and cross-crate signatures".to_string(),
+            });
+            checks.push(SuggestedCheck {
+                kind: "lint".to_string(),
+                target: "workspace".to_string(),
+                command: Some("cargo clippy --tests".to_string()),
+                reason: "check Rust lints on modified and caller modules".to_string(),
+            });
+        } else {
+            let mut cargo_dirs: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut unconfigured_rs: Vec<String> = Vec::new();
+            for f in &touched_rs {
+                if let Some(found) = find_nearest_config(worktree_root, f, &["Cargo.toml"]) {
+                    cargo_dirs.insert(found);
+                } else {
+                    unconfigured_rs.push((*f).clone());
+                }
+            }
+            for (cdir, cmanifest) in cargo_dirs {
+                checks.push(SuggestedCheck {
+                    kind: "typecheck".to_string(),
+                    target: cmanifest.clone(),
+                    command: Some(prefix_workdir(&cdir, "cargo check --tests")),
+                    reason: "verify Rust types, traits, and signatures".to_string(),
+                });
+                checks.push(SuggestedCheck {
+                    kind: "lint".to_string(),
+                    target: cmanifest,
+                    command: Some(prefix_workdir(&cdir, "cargo clippy --tests")),
+                    reason: "check Rust lints on modified and caller modules".to_string(),
+                });
+            }
+            for f in unconfigured_rs {
+                checks.push(SuggestedCheck {
+                    kind: "typecheck".to_string(),
+                    target: f,
+                    command: None,
+                    reason: "not run: no Cargo.toml manifest found for impacted Rust file".to_string(),
+                });
+            }
+        }
+    }
+
+    // 2. TypeScript typecheck (project-scoped tsconfig + offline local tsc only; never `npx tsc`)
+    let touched_ts: Vec<&String> = all_touched_files
+        .iter()
+        .filter(|f| has_any_ext(f, TS_EXTENSIONS))
+        .collect();
+    let mut ts_projects: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut unconfigured_ts: Vec<String> = Vec::new();
+    if !touched_ts.is_empty() {
+        for f in &touched_ts {
+            if let Some(found) = find_nearest_config(
+                worktree_root,
+                f,
+                &["tsconfig.json", "tsconfig.app.json", "tsconfig.build.json"],
+            ) {
+                ts_projects.insert(found);
+            } else {
+                unconfigured_ts.push((*f).clone());
+            }
+        }
+    } else if fallback_root_probe && worktree_root.join("tsconfig.json").is_file() {
+        ts_projects.insert((String::new(), "tsconfig.json".to_string()));
+    }
+
+    for (proj_dir, tsconfig_rel) in &ts_projects {
+        let cfg_name = Path::new(tsconfig_rel)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("tsconfig.json");
+        if let Some(tsc_bin) = find_local_node_bin(worktree_root, proj_dir, "tsc") {
+            let cmd = if cfg_name == "tsconfig.json" {
+                prefix_workdir(proj_dir, &format!("{tsc_bin} --noEmit"))
+            } else {
+                prefix_workdir(
+                    proj_dir,
+                    &format!("{tsc_bin} --noEmit -p {}", shell_quote_simple(cfg_name)),
+                )
+            };
+            checks.push(SuggestedCheck {
+                kind: "typecheck".to_string(),
+                target: tsconfig_rel.clone(),
+                command: Some(cmd),
+                reason: "verify TypeScript types offline with local tsc".to_string(),
+            });
+        } else {
+            checks.push(SuggestedCheck {
+                kind: "typecheck".to_string(),
+                target: tsconfig_rel.clone(),
+                command: None,
+                reason: "not run: TypeScript config found, but local node_modules/.bin/tsc is not installed"
+                    .to_string(),
+            });
+        }
+    }
+    if !unconfigured_ts.is_empty() {
+        let all_dts = unconfigured_ts.iter().all(|f| is_dts_path(f));
+        let reason = if all_dts {
+            "not run: standalone TypeScript declaration file(s) without tsconfig.json"
+        } else {
+            "not run: no tsconfig.json found for impacted TypeScript file(s)"
+        };
+        for f in unconfigured_ts {
+            checks.push(SuggestedCheck {
+                kind: "typecheck".to_string(),
+                target: f,
+                command: None,
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    // 3. ESLint checks (only when project explicitly configures ESLint; local binary only)
+    let touched_jsts: Vec<&String> = all_touched_files
+        .iter()
+        .filter(|f| has_any_ext(f, JS_TS_EXTENSIONS))
+        .collect();
+    let mut eslint_projects: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for f in &touched_jsts {
+        if let Some(found) = find_nearest_config(worktree_root, f, ESLINT_CONFIG_FILES) {
+            eslint_projects.entry(found).or_default().insert((*f).clone());
+        } else if let Some((pkg_dir, pkg_rel)) = find_nearest_config(worktree_root, f, &["package.json"])
+            && let Some(pkg) = read_package_json(worktree_root, &pkg_dir)
+            && (pkg.get("eslintConfig").is_some() || pkg_mentions_tool(&pkg, "eslint"))
+        {
+            eslint_projects.entry((pkg_dir, pkg_rel)).or_default().insert((*f).clone());
+        }
+    }
+    for f in all_touched_files {
+        let base = Path::new(f.as_str()).file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if ESLINT_CONFIG_FILES.contains(&base) {
+            let dir = Path::new(f.as_str())
+                .parent()
+                .and_then(|p| p.to_str())
+                .unwrap_or("")
+                .to_string();
+            eslint_projects.entry((dir, f.clone())).or_default();
+        }
+    }
+    if eslint_projects.is_empty() && fallback_root_probe {
+        for cand in ESLINT_CONFIG_FILES {
+            if worktree_root.join(cand).is_file() {
+                eslint_projects.entry((String::new(), (*cand).to_string())).or_default();
+                break;
+            }
+        }
+    }
+    for ((eslint_dir, cfg_target), proj_files) in eslint_projects {
+        if let Some(eslint_bin) = find_local_node_bin(worktree_root, &eslint_dir, "eslint") {
+            let config_changed = all_touched_files.contains(&cfg_target)
+                || ESLINT_CONFIG_FILES.iter().any(|cfg| {
+                    let rel = if eslint_dir.is_empty() {
+                        (*cfg).to_string()
+                    } else {
+                        format!("{eslint_dir}/{cfg}")
+                    };
+                    all_touched_files.contains(&rel)
+                });
+            let pkg_requires_full = read_package_json(worktree_root, &eslint_dir)
+                .and_then(|pkg| {
+                    pkg.get("scripts")?
+                        .get("lint")?
+                        .as_str()
+                        .map(|s| s.contains("--ext") || s.contains("--project"))
+                })
+                .unwrap_or(false);
+            let rel_files: Vec<String> = proj_files
+                .iter()
+                .filter(|f| {
+                    let b = Path::new(f.as_str()).file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    !ESLINT_CONFIG_FILES.contains(&b)
+                })
+                .map(|f| shell_quote_simple(&strip_proj_prefix(f, &eslint_dir)))
+                .collect();
+            let (eslint_args, reason) = if fallback_root_probe
+                || config_changed
+                || pkg_requires_full
+                || rel_files.is_empty()
+                || rel_files.len() > 8
+            {
+                (".".to_string(), "run local ESLint offline on impacted project")
+            } else {
+                (rel_files.join(" "), "run local ESLint offline on impacted file(s)")
+            };
+            checks.push(SuggestedCheck {
+                kind: "lint".to_string(),
+                target: cfg_target,
+                command: Some(prefix_workdir(&eslint_dir, &format!("{eslint_bin} {eslint_args}"))),
+                reason: reason.to_string(),
+            });
+        } else {
+            checks.push(SuggestedCheck {
+                kind: "lint".to_string(),
+                target: cfg_target,
+                command: None,
+                reason: "not run: ESLint is configured, but local node_modules/.bin/eslint is not installed"
+                    .to_string(),
+            });
+        }
+    }
+
+    // 4. Go / Java / C++ build & static checks
+    let touched_go = all_touched_files.iter().any(|f| f.ends_with(".go"));
+    if (touched_go || fallback_root_probe) && worktree_root.join("go.mod").is_file() {
+        checks.push(SuggestedCheck {
             kind: "lint".to_string(),
             target: "go.mod".to_string(),
             command: Some("go vet ./...".to_string()),
             reason: "verify Go package types, signatures, and static vet checks".to_string(),
         });
     }
-    if has_java && has_maven {
-        suggested_checks.push(SuggestedCheck {
+    let has_maven = worktree_root.join("pom.xml").is_file();
+    let has_gradle =
+        worktree_root.join("build.gradle").is_file() || worktree_root.join("build.gradle.kts").is_file();
+    let touched_java = all_touched_files.iter().any(|f| f.ends_with(".java"));
+    let mvn_bin = if worktree_root.join("mvnw").is_file() { "./mvnw" } else { "mvn" };
+    let gradle_bin = if worktree_root.join("gradlew").is_file() { "./gradlew" } else { "gradle" };
+    if (touched_java || fallback_root_probe) && has_maven {
+        checks.push(SuggestedCheck {
             kind: "typecheck".to_string(),
             target: "pom.xml".to_string(),
-            command: Some(format!("{mvn_bin} -B test-compile")),
-            reason: "compile Java main and test sources against modified classes".to_string(),
+            command: Some(format!("{mvn_bin} -B -o test-compile")),
+            reason: "compile Java main and test sources offline against modified classes".to_string(),
         });
-    } else if has_java && has_gradle {
-        suggested_checks.push(SuggestedCheck {
+    } else if (touched_java || fallback_root_probe) && has_gradle {
+        checks.push(SuggestedCheck {
             kind: "typecheck".to_string(),
             target: "build.gradle".to_string(),
-            command: Some(format!("{gradle_bin} --no-daemon testClasses")),
-            reason: "compile Java main and test classes via Gradle".to_string(),
+            command: Some(format!("{gradle_bin} --no-daemon --offline testClasses")),
+            reason: "compile Java main and test classes offline via Gradle".to_string(),
         });
     }
-    for test_target in &affected_tests {
-        let cmd = if test_target.ends_with(".rs") {
-            Path::new(test_target)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(|stem| format!("cargo test --test {stem}"))
-        } else if test_target.contains("(inline unit tests)") {
-            Some("cargo test --lib".to_string())
-        } else if test_target.ends_with(".ts") || test_target.ends_with(".tsx") {
-            Some(format!("npx vitest run {test_target}"))
+
+    let has_cmake = worktree_root.join("CMakeLists.txt").is_file();
+    let root_has_cargo = worktree_root.join("Cargo.toml").is_file();
+
+    // 5. Affected tests (offline local runners only, deduplicated downstream)
+    for test_target in affected_tests {
+        let mut reason = "affected test referencing target or 1-hop callers".to_string();
+        let cmd = if test_target.contains("(inline unit tests)") {
+            let src_file = test_target.split(" (inline unit tests)").next().unwrap_or(test_target);
+            if root_has_cargo {
+                Some("cargo test --lib".to_string())
+            } else if let Some((cdir, _)) = find_nearest_config(worktree_root, src_file, &["Cargo.toml"]) {
+                Some(prefix_workdir(&cdir, "cargo test --lib"))
+            } else {
+                reason = "not run: no Cargo.toml manifest found for affected inline unit tests".to_string();
+                None
+            }
+        } else if test_target.ends_with(".rs") {
+            let stem = Path::new(test_target).file_stem().and_then(|s| s.to_str());
+            if let Some(stem) = stem {
+                if root_has_cargo {
+                    Some(format!("cargo test --test {stem}"))
+                } else if let Some((cdir, _)) = find_nearest_config(worktree_root, test_target, &["Cargo.toml"]) {
+                    Some(prefix_workdir(&cdir, &format!("cargo test --test {stem}")))
+                } else {
+                    reason = "not run: no Cargo.toml manifest found for affected Rust test".to_string();
+                    None
+                }
+            } else {
+                None
+            }
+        } else if has_any_ext(test_target, JS_TS_EXTENSIONS) {
+            let proj_dir = find_nearest_config(worktree_root, test_target, VITEST_CONFIG_FILES)
+                .or_else(|| find_nearest_config(worktree_root, test_target, JEST_CONFIG_FILES))
+                .or_else(|| find_nearest_config(worktree_root, test_target, &["package.json", "tsconfig.json"]))
+                .map(|(d, _)| d)
+                .unwrap_or_default();
+            let rel_test = strip_proj_prefix(test_target, &proj_dir);
+            let pkg = read_package_json(worktree_root, &proj_dir);
+            let prefers_jest = find_nearest_config(worktree_root, test_target, JEST_CONFIG_FILES).is_some()
+                || pkg.as_ref().is_some_and(|p| pkg_mentions_tool(p, "jest") && !pkg_mentions_tool(p, "vitest"));
+            if !prefers_jest && let Some(vitest_bin) = find_local_node_bin(worktree_root, &proj_dir, "vitest") {
+                Some(prefix_workdir(
+                    &proj_dir,
+                    &format!("{vitest_bin} run {}", shell_quote_simple(&rel_test)),
+                ))
+            } else if let Some(jest_bin) = find_local_node_bin(worktree_root, &proj_dir, "jest") {
+                Some(prefix_workdir(
+                    &proj_dir,
+                    &format!("{jest_bin} --runTestsByPath {}", shell_quote_simple(&rel_test)),
+                ))
+            } else if !has_any_ext(test_target, TS_EXTENSIONS)
+                && pkg.as_ref().is_some_and(|p| pkg_mentions_tool(p, "node --test"))
+            {
+                Some(prefix_workdir(
+                    &proj_dir,
+                    &format!("node --test {}", shell_quote_simple(&rel_test)),
+                ))
+            } else {
+                reason = "not run: affected JS/TS test found, but local test runner (e.g. node_modules/.bin/vitest) is not installed".to_string();
+                None
+            }
         } else if test_target.ends_with("_test.go") {
             let dir = Path::new(test_target)
                 .parent()
@@ -889,14 +1315,14 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
             if !stem.is_empty() && has_maven {
-                Some(format!("{mvn_bin} -B test -Dtest={stem}"))
+                Some(format!("{mvn_bin} -B -o test -Dtest={stem}"))
             } else if !stem.is_empty() && has_gradle {
-                Some(format!("{gradle_bin} --no-daemon test --tests '*{stem}'"))
+                Some(format!("{gradle_bin} --no-daemon --offline test --tests '*{stem}'"))
             } else {
                 None
             }
         } else if test_target.ends_with(".py") {
-            Some(format!("pytest -q {test_target}"))
+            Some(format!("pytest -q {}", shell_quote_simple(test_target)))
         } else if has_cmake
             && (test_target.ends_with(".c")
                 || test_target.ends_with(".cc")
@@ -907,16 +1333,17 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         } else {
             None
         };
-        suggested_checks.push(SuggestedCheck {
+        checks.push(SuggestedCheck {
             kind: "test".to_string(),
             target: test_target.clone(),
             command: cmd,
-            reason: "affected test referencing target or 1-hop callers".to_string(),
+            reason,
         });
     }
-    for cc in &co_changes {
+
+    for cc in co_changes {
         if is_schema_or_migration_path(&cc.co_file) {
-            suggested_checks.push(SuggestedCheck {
+            checks.push(SuggestedCheck {
                 kind: "schema_sync".to_string(),
                 target: cc.co_file.clone(),
                 command: None,
@@ -927,21 +1354,48 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             });
         }
     }
+    checks
+}
 
-    Ok(ImpactResponse {
-        exact_edges,
-        inferred_edges,
-        dynamic_candidates,
-        co_changes,
-        signature_changes,
-        slice,
-        caller_slices: vec![],
-        affected_tests,
-        suggested_checks,
-        historical_hints: vec![],
-        verify_report: None,
-        duration_ms: t0.elapsed().as_millis() as u64,
-    })
+fn deduplicate_suggested_checks(checks: Vec<SuggestedCheck>) -> Vec<SuggestedCheck> {
+    let mut out: Vec<SuggestedCheck> = Vec::with_capacity(checks.len());
+    let mut target_sets: Vec<Vec<String>> = Vec::with_capacity(checks.len());
+    let mut cmd_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut nocmd_index: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+
+    for check in checks {
+        if let Some(ref cmd) = check.command
+            && !cmd.trim().is_empty()
+        {
+            let key = cmd.trim().to_string();
+            if let Some(&idx) = cmd_index.get(&key) {
+                if !target_sets[idx].contains(&check.target) {
+                    target_sets[idx].push(check.target);
+                    out[idx].target = target_sets[idx].join(", ");
+                }
+            } else {
+                let idx = out.len();
+                cmd_index.insert(key, idx);
+                target_sets.push(vec![check.target.clone()]);
+                out.push(check);
+            }
+        } else {
+            let key = (check.kind.clone(), check.reason.clone());
+            if let Some(&idx) = nocmd_index.get(&key) {
+                if !target_sets[idx].contains(&check.target) {
+                    target_sets[idx].push(check.target);
+                    out[idx].target = target_sets[idx].join(", ");
+                }
+            } else {
+                let idx = out.len();
+                nocmd_index.insert(key, idx);
+                target_sets.push(vec![check.target.clone()]);
+                out.push(check);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1051,5 +1505,162 @@ mod tests {
             resp.exact_edges,
             resp.inferred_edges
         );
+    }
+
+    #[test]
+    fn suggested_checks_cover_dts_single_subdir_uninstalled_and_deduplicate_commands() {
+        // 1. Pure declaration file (.d.ts) without tsconfig or package.json -> never suggests npx
+        let dts_dir = tempdir().unwrap();
+        fs::create_dir_all(dts_dir.path().join("types")).unwrap();
+        fs::write(dts_dir.path().join("types/api.d.ts"), "export interface ApiDto { id: string; }\n").unwrap();
+        let dts_resp = analyze_impact(ImpactInput {
+            worktree_root: dts_dir.path(),
+            snapshots: &[],
+            prev_exports: &[],
+            symbols: &[],
+            paths: &["types/api.d.ts".into()],
+            line: None,
+            var: None,
+        })
+        .unwrap();
+        assert!(!dts_resp.suggested_checks.iter().any(|c| c.command.as_deref().is_some_and(|s| s.contains("npx"))));
+        assert!(dts_resp.suggested_checks.iter().any(|c| {
+            c.kind == "typecheck" && c.command.is_none() && c.reason.contains("declaration")
+        }));
+
+        // 2. Configured single root project WITHOUT installed node_modules -> reports not run, no npx
+        let uninst_dir = tempdir().unwrap();
+        fs::write(uninst_dir.path().join("tsconfig.json"), r#"{"compilerOptions":{"strict":true}}"#).unwrap();
+        fs::write(uninst_dir.path().join("eslint.config.mjs"), "export default [];\n").unwrap();
+        fs::write(uninst_dir.path().join("package.json"), r#"{"devDependencies":{"vitest":"^1.0.0"}}"#).unwrap();
+        fs::create_dir_all(uninst_dir.path().join("src")).unwrap();
+        fs::write(uninst_dir.path().join("src/math.ts"), "export const add = (a: number, b: number) => a + b;\n").unwrap();
+        fs::write(uninst_dir.path().join("src/math.test.ts"), "import { add } from './math';\nadd(1, 2);\n").unwrap();
+        let uninst_resp = analyze_impact(ImpactInput {
+            worktree_root: uninst_dir.path(),
+            snapshots: &[],
+            prev_exports: &[],
+            symbols: &["add".into()],
+            paths: &["src/math.ts".into()],
+            line: None,
+            var: None,
+        })
+        .unwrap();
+        for c in &uninst_resp.suggested_checks {
+            assert!(c.command.is_none(), "missing node_modules/.bin must not emit executable command: {c:?}");
+            assert!(c.reason.contains("not run"));
+        }
+
+        // 3. Single root project WITH local binaries installed -> recommends offline ./node_modules/.bin/*
+        let bin_dir = uninst_dir.path().join("node_modules/.bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        for tool in ["tsc", "eslint", "vitest"] {
+            fs::write(bin_dir.join(tool), "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(bin_dir.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let single_resp = analyze_impact(ImpactInput {
+            worktree_root: uninst_dir.path(),
+            snapshots: &[],
+            prev_exports: &[],
+            symbols: &["add".into()],
+            paths: &["src/math.ts".into()],
+            line: None,
+            var: None,
+        })
+        .unwrap();
+        assert!(single_resp.suggested_checks.iter().any(|c| c.command.as_deref() == Some("./node_modules/.bin/tsc --noEmit")));
+        assert!(single_resp.suggested_checks.iter().any(|c| c.command.as_deref() == Some("./node_modules/.bin/eslint src/math.ts")));
+        assert!(single_resp.suggested_checks.iter().any(|c| c.command.as_deref() == Some("./node_modules/.bin/vitest run src/math.test.ts")));
+
+        let cfg_resp = analyze_impact(ImpactInput {
+            worktree_root: uninst_dir.path(),
+            snapshots: &[],
+            prev_exports: &[],
+            symbols: &[],
+            paths: &["eslint.config.mjs".into()],
+            line: None,
+            var: None,
+        })
+        .unwrap();
+        assert!(cfg_resp.suggested_checks.iter().any(|c| c.command.as_deref() == Some("./node_modules/.bin/eslint .")));
+
+        // 4. Subdirectory TS project + Rust root workspace with two inline unit test modules -> correct workdir & deduplicated `cargo test --lib`
+        let sub_dir = tempdir().unwrap();
+        fs::write(sub_dir.path().join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+        fs::create_dir_all(sub_dir.path().join("src")).unwrap();
+        fs::write(sub_dir.path().join("src/a.rs"), "pub fn foo() -> i32 { 1 }\n#[cfg(test)] mod tests { use super::*; #[test] fn t1() { assert_eq!(foo(), 1); } }\n").unwrap();
+        fs::write(sub_dir.path().join("src/b.rs"), "pub fn bar() -> i32 { crate::a::foo() }\n#[cfg(test)] mod tests { use super::*; #[test] fn t2() { assert_eq!(bar(), 1); } }\n").unwrap();
+        fs::create_dir_all(sub_dir.path().join("apps/web/node_modules/.bin")).unwrap();
+        fs::write(sub_dir.path().join("apps/web/tsconfig.json"), "{}").unwrap();
+        fs::write(sub_dir.path().join("apps/web/node_modules/.bin/tsc"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::create_dir_all(sub_dir.path().join("apps/web/src")).unwrap();
+        fs::write(sub_dir.path().join("apps/web/src/dto.ts"), "export type Dto = { v: number };\n").unwrap();
+
+        let sub_snap = SemanticIndexSnapshot {
+            worktree_id: "wt-sub".into(),
+            lang: "rust".into(),
+            config_hash: "c".into(),
+            tree_stamp: "t".into(),
+            edges: vec![SemanticEdge {
+                from_file: "src/b.rs".into(),
+                from_symbol: "bar".into(),
+                from_line: 1,
+                to_file: "src/a.rs".into(),
+                to_symbol: "foo".into(),
+                to_line: 1,
+                kind: EdgeKind::Calls,
+                source: EdgeSource::SyntaxInferred,
+                detail: String::new(),
+            }],
+            exports: vec![],
+        };
+        let sub_resp = analyze_impact(ImpactInput {
+            worktree_root: sub_dir.path(),
+            snapshots: &[sub_snap],
+            prev_exports: &[],
+            symbols: &["foo".into()],
+            paths: &["src/a.rs".into(), "apps/web/src/dto.ts".into()],
+            line: None,
+            var: None,
+        })
+        .unwrap();
+        assert!(sub_resp.suggested_checks.iter().any(|c| {
+            c.target == "apps/web/tsconfig.json"
+                && c.command.as_deref() == Some("cd apps/web && ./node_modules/.bin/tsc --noEmit")
+        }));
+        let lib_test_checks: Vec<_> = sub_resp
+            .suggested_checks
+            .iter()
+            .filter(|c| c.command.as_deref() == Some("cargo test --lib"))
+            .collect();
+        assert_eq!(lib_test_checks.len(), 1, "duplicate cargo test --lib commands must be merged: {lib_test_checks:?}");
+        assert!(lib_test_checks[0].target.contains("src/a.rs") && lib_test_checks[0].target.contains("src/b.rs"));
+    }
+
+    #[test]
+    fn impact_backward_slice_populates_rev_and_total_lines_from_single_raw_bytes() {
+        let dir = tempdir().unwrap();
+        let src_bytes = b"\xEF\xBB\xBFpub fn calc(a: i64) -> i64 {\r\n    let b = a + 2;\r\n    b * 3\r\n}\r\n";
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/calc.rs"), src_bytes).unwrap();
+        let expected_rev = blake3::hash(src_bytes).to_hex()[..6].to_string();
+
+        let resp = analyze_impact(ImpactInput {
+            worktree_root: dir.path(),
+            snapshots: &[],
+            prev_exports: &[],
+            symbols: &[],
+            paths: &["src/calc.rs".into()],
+            line: Some(3),
+            var: Some("b"),
+        })
+        .unwrap();
+        let sl = resp.slice.expect("expected backward slice");
+        assert_eq!(sl.rev.as_deref(), Some(expected_rev.as_str()));
+        assert_eq!(sl.total_lines, Some(4));
     }
 }
