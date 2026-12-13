@@ -1766,6 +1766,55 @@ fn batch_git_dotenv_statuses(root: &Path, rels: &[String]) -> HashMap<String, St
     out
 }
 
+fn sibling_dotenv_template_note(
+    root: &Path,
+    rp: &str,
+    keys: &[String],
+    redacted_paths: &[String],
+) -> String {
+    let norm = rp.replace('\\', "/");
+    let (parent, fname) = match norm.rsplit_once('/') {
+        Some((p, f)) => (p, f),
+        None => ("", norm.as_str()),
+    };
+    if fname != ".env" {
+        return String::new();
+    }
+    let mut notes = Vec::new();
+    for tpl_name in [".env.example", ".env.sample", ".env.template"] {
+        let tpl_rel = if parent.is_empty() {
+            tpl_name.to_string()
+        } else {
+            format!("{parent}/{tpl_name}")
+        };
+        if redacted_paths.iter().any(|x| x.replace('\\', "/") == tpl_rel) || !root.join(&tpl_rel).is_file() {
+            continue;
+        }
+        if let Some(tpl_keys) = extract_safe_dotenv_keys(root, &tpl_rel) {
+            let same_set = tpl_keys.len() == keys.len() && tpl_keys.iter().all(|k| keys.contains(k));
+            if same_set {
+                notes.push(format!("{tpl_rel} has identical keys"));
+            } else {
+                let extra: Vec<&str> = tpl_keys
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|k| !keys.iter().any(|x| x == k))
+                    .collect();
+                if extra.is_empty() {
+                    notes.push(format!("{tpl_rel} has subset of keys ({}/{})", tpl_keys.len(), keys.len()));
+                } else {
+                    notes.push(format!("{tpl_rel} additional keys: {}", extra.join(", ")));
+                }
+            }
+        }
+    }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", notes.join("; "))
+    }
+}
+
 pub(crate) fn format_redacted_paths_section(redacted_paths: &[String], root: Option<&Path>) -> Option<String> {
     if redacted_paths.is_empty() {
         return None;
@@ -1790,8 +1839,11 @@ pub(crate) fn format_redacted_paths_section(redacted_paths: &[String], root: Opt
                 let status = statuses
                     .get(&rp)
                     .map_or_else(String::new, |s| format!("{s}; "));
+                let tpl_note = root
+                    .map(|r| sibling_dotenv_template_note(r, &rp, &keys, redacted_paths))
+                    .unwrap_or_default();
                 format!(
-                    "{rp} ({status}omitted from files/git listings & values withheld; keys: {})",
+                    "{rp} ({status}omitted from files/git listings & values withheld; keys: {}{tpl_note})",
                     keys.join(", ")
                 )
             }
@@ -4262,6 +4314,24 @@ mod tests {
         assert!(
             out.contains(".env (omitted from files/git listings & values withheld; keys: API_KEY)"),
             "{out}"
+        );
+
+        std::fs::write(plain.path().join(".env.example"), "API_KEY=placeholder\n").unwrap();
+        let out_same = format_redacted_paths_section(&paths, Some(plain.path())).unwrap();
+        assert!(
+            out_same.contains("keys: API_KEY; .env.example has identical keys)"),
+            "{out_same}"
+        );
+
+        std::fs::write(
+            plain.path().join(".env.example"),
+            "API_KEY=placeholder\nEXTRA_FLAG=1\n",
+        )
+        .unwrap();
+        let out_extra = format_redacted_paths_section(&paths, Some(plain.path())).unwrap();
+        assert!(
+            out_extra.contains("keys: API_KEY; .env.example additional keys: EXTRA_FLAG)"),
+            "{out_extra}"
         );
     }
 
