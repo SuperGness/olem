@@ -494,12 +494,14 @@ where
                     trigger_roots_refresh(framing);
                 }
                 let srv = Arc::clone(&server);
+                let outer_in_flight = server.acquire_in_flight();
                 let tx = out_tx.clone();
                 let tasks_ref = Arc::clone(&active_tasks);
                 let id_key = id.to_string();
                 let id_for_cleanup = id_key.clone();
                 let mut tasks = active_tasks.lock().await;
                 let join = tokio::spawn(async move {
+                    let _in_flight_until_queued = outer_in_flight;
                     let outcome = srv.handle_tool_call(&tool_name, args).await;
                     let resp = match outcome {
                         McpCallOutcome::Ok(text) => jsonrpc_ok(
@@ -546,12 +548,13 @@ where
     pending_client_reqs.lock().clear();
     server.abort_pending_roots_refresh();
     drop(out_tx);
-    if clean_eof && writer_exit.is_none() {
+    let shutdown_signaled = shutdown_flag.load(Ordering::Acquire);
+    if (clean_eof || shutdown_signaled) && writer_exit.is_none() {
         const EOF_DRAIN_GRACE: Duration = Duration::from_secs(30);
         tokio::select! {
             res = &mut writer_task => writer_exit = Some(res),
             _ = tokio::time::sleep(EOF_DRAIN_GRACE) => {}
-            _ = shutdown_notify.notified() => {}
+            _ = shutdown_notify.notified(), if !shutdown_signaled => {}
         }
     }
     for (_, handle) in active_tasks.lock().await.drain() {

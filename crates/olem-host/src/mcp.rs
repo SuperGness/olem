@@ -3195,9 +3195,9 @@ enum ExecutionBackend {
     Direct(OlemEngine),
 }
 
-struct InFlightGuard(Arc<AtomicUsize>);
+pub(crate) struct InFlightGuard(Arc<AtomicUsize>);
 impl InFlightGuard {
-    fn acquire(counter: Arc<AtomicUsize>) -> Self {
+    pub(crate) fn acquire(counter: Arc<AtomicUsize>) -> Self {
         counter.fetch_add(1, Ordering::AcqRel);
         Self(counter)
     }
@@ -3417,6 +3417,7 @@ impl OlemMcpServer {
     pub fn session_id(&self) -> &str { &self.session_id }
     pub fn mode(&self) -> OlemMode { self.mode }
     pub fn in_flight_handle(&self) -> Arc<AtomicUsize> { Arc::clone(&self.in_flight) }
+    pub(crate) fn acquire_in_flight(&self) -> InFlightGuard { InFlightGuard::acquire(Arc::clone(&self.in_flight)) }
     pub fn tools(&self) -> &[McpToolDef] { &self.tools }
 
     fn uses_direct(&self) -> bool {
@@ -3800,7 +3801,7 @@ impl OlemMcpServer {
     }
 
     pub async fn handle_tool_call(&self, name: &str, mut raw_args_obj: JsonObject) -> McpCallOutcome {
-        let _guard = InFlightGuard::acquire(Arc::clone(&self.in_flight));
+        let _guard = self.acquire_in_flight();
         if self.mode == OlemMode::Lite && matches!(name, "olem_impact" | "olem_code_mode") {
             return McpCallOutcome::InvalidParams(format!("tool '{name}' is disabled in lite mode; enable full or ultra mode"));
         }

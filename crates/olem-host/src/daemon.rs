@@ -1452,13 +1452,17 @@ impl DaemonClient {
         }
 
         let deadline = Instant::now() + DAEMON_START_WAIT_TIMEOUT;
+        let mut poll_ms = 5u64;
         while Instant::now() < deadline {
             match Self::send(&active_sock(), &DaemonRequest::Ping).await {
                 Ok(DaemonResponse::Pong { protocol_version, .. }) if protocol_version == DAEMON_PROTOCOL_VERSION => {
                     return Ok(());
                 }
                 Ok(DaemonResponse::Error { message }) if is_daemon_busy_message(&message) => return Ok(()),
-                _ => tokio::time::sleep(Duration::from_millis(30)).await,
+                _ => {
+                    tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+                    poll_ms = (poll_ms * 2).min(30);
+                }
             }
         }
         if LeaderLock::is_locked(repo.lock_path()) {
