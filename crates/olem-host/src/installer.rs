@@ -188,15 +188,15 @@ fn agy_plugin_manifest_json() -> Result<String> {
 
 fn claude_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
     let global_cwd_hint = if is_global {
-        " Always pass `\"cwd\": \"<workspace_root>\"` (active repo/worktree path)."
+        " Always pass `\"cwd\": \"<workspace_root>\"`."
     } else {
         ""
     };
     let extra = if mode == OlemMode::Lite { "" } else {
-        "\n- **Signature/schema change**: `olem_impact` first (skip on body-only fixes); trust attached caller & `Git Co-Changes` slices (skip re-reads/`git log`). `olem_code_mode` for TS batches."
+        "\n- **Signature/schema change**: `olem_impact` first (skip on body-only fixes); edit attached full slices (`1-N/N`) directly without re-reading; if fields/schema changed, co-edit attached `Git Co-Changes` slices (skip `git log`/`show`). `olem_code_mode` for TS batches."
     };
     format!(
-        "{CLAUDE_BLOCK_START}\n## Olem Workflow (mode={}, v{})\n\nCall preloaded `mcp__olem__*` directly (never `ToolSearch`); trust `[olem L0 map]` and skip raw shell `rg`/`grep`/`git`/test loops (`.env` audits: `olem_explore` returns safe keys + git status via `[Redacted sensitive paths]`):{global_cwd_hint}\n- **Bugfix/tests**: `olem_verify` first (auto-detects tests; returns folded failures + `rev` suspect slices).\n- **Locate/trace**: `olem_explore` (`kind:\"files\"` paths; `kind:\"git\"` for `git log`/`diff`/`ls-files`). Known symbol -> `queries` only (decisive defs auto-attach); batch slices; cite `Ldef`.{extra}\n- **Edit**: minimal `olem_apply` (`>=4`L w/ `rev` -> `{{path,start_line,end_line,rev,replacement}}`; 1-3L -> `target`/`replacement`; `verify:\"affected\"|\"full\"`, `best_effort:true` >=3 files). Reply immediately on `verify PASSED`; fix only `failed_files` on `partially_committed`.\n{CLAUDE_BLOCK_END}",
+        "{CLAUDE_BLOCK_START}\n## Olem Workflow (mode={}, v{})\n\nCall preloaded `mcp__olem__*` directly (never `ToolSearch`); trust `[olem L0 map]`, skip shell `rg`/`grep`/`git`/test loops (`.env` audits -> `olem_explore` returns safe keys + git status via `[Redacted sensitive paths]`):{global_cwd_hint}\n- **Bugfix/tests**: `olem_verify` first (auto-detects tests + `rev` suspect slices).\n- **Locate/trace**: `olem_explore` (`kind:\"files\"`|`\"git\"`; known symbol -> `queries` only; batch slices; cite `Ldef`).{extra}\n- **Edit**: batch multi-file edits in one `olem_apply` (`>=4`L -> `{{path,start_line,end_line,rev,replacement}}`; 1-3L -> `target`/`blocks` with optional `rev`; `verify:\"affected\"|\"full\"`). Reply immediately on `verify PASSED` (no re-reads/`git diff`); fix only `failed_files` on `partially_committed`.\n{CLAUDE_BLOCK_END}",
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
     )
@@ -210,33 +210,57 @@ fn agy_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
         .collect::<Vec<_>>()
         .join("`, `");
     let global_cwd_hint = if is_global {
-        " Always pass `\"cwd\": \"<workspace_root>\"` (active project/worktree path)."
+        " Always pass `\"cwd\": \"<workspace_root>\"`."
     } else {
         ""
     };
     let extra = if mode == OlemMode::Lite { "" } else {
-        "\n- **Signature/schema change**: `olem_impact` first (skip on body-only fixes); trust attached caller/`Git Co-Changes` slices (skip `read_file`/`git log`). Lazy `olem_code_mode` via `call_mcp_tool`."
+        "\n- **Signature/schema change**: `olem_impact` first (exhaustive 1-hop & 2-hop callers + `rev` slices attached -> edit full slices (`1-N/N`) directly via `olem_apply` without follow-up `olem_explore` or `read_file`; unlisted workspace files have 0 references; co-edit `Git Co-Changes` only if fields/schema changed). Lazy `olem_code_mode` via `call_mcp_tool`."
     };
     format!(
-        "{CLAUDE_BLOCK_START}\n## Olem Workflow (Antigravity, mode={}, v{})\n\nEager: `{tool_list}` (pass `toolSummary`; skip `mcp/olem/*.json`). Trust `[olem L0 map]`; avoid raw shell search/`git`/tests (`.env` audits -> `olem_explore` safe keys + git status):{global_cwd_hint}\n- **Bugfix/tests**: `olem_verify` first (auto-detects tests; returns folded failures + `rev` suspect slices).\n- **Locate/trace**: `mcp_olem_olem_olem_explore` (<=9.5 KB; `kind:\"files\"`/`\"git\"`; parallel deferred ranges; `read_file` for 1 known file). Known symbol -> `queries` only; cite `Ldef`.{extra}\n- **Edit**: minimal `olem_apply` (`>=4`L w/ `rev` -> `start_line`/`end_line`/`rev`; 1-3L -> `target`/`replacement`; `verify:\"affected\"|\"full\"`, `best_effort:true` >=3 files). Stop on `verify PASSED`; `/compact` resets dedup. Swarm without MCP: `olem` CLI.\n{CLAUDE_BLOCK_END}",
+        "{CLAUDE_BLOCK_START}\n## Olem Workflow (Antigravity, mode={}, v{})\n\nEager: `{tool_list}` (pass `toolSummary`; skip `mcp/olem/*.json`; MCP paths are repo-relative, native `read_file` requires absolute paths). Trust `[olem L0 map]` (`.env` audits -> `olem_explore` safe keys + git status):{global_cwd_hint}\n- **Bugfix/tests**: Unknown failures -> `olem_verify`. For a known single-file fix in unattended mode, use native edit/test if MCP writes need confirmation; respect denials without retrying.\n- **Locate/trace**: `mcp_olem_olem_olem_explore` (<=9.5 KB; `kind:\"files\"`|`\"git\"`; known symbol -> `queries` only; cite `Ldef`).{extra}\n- **Edit**: atomic `olem_apply` (`>=4`L -> `start_line`/`end_line`/`rev`; 1-3L -> `target`/`blocks` + optional `rev`; `verify:\"affected\"|\"full\"`; `best_effort:true` only for independent edits). Stop on `verify PASSED`; `/compact` resets dedup. Swarm without MCP: `olem` CLI.\n{CLAUDE_BLOCK_END}",
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
     )
 }
 
 fn codex_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
-    let global_cwd_hint = if is_global {
-        " Always pass `cwd: \"<workspace_root>\"` in every `tools.mcp__olem__*` call."
-    } else {
-        ""
-    };
-    let extra = if mode == OlemMode::Lite { "" } else {
-        "\n- **Signature/schema change**: `olem_impact({{symbols,paths}})` first (skip on body-only fixes & skip pre-edit `olem_verify`); trust attached caller/`Git Co-Changes` slices."
-    };
+    let tools = active_tool_names(mode);
+    let full_names: Vec<String> = tools.iter().map(|t| format!("`tools.mcp__olem__{t}`")).collect();
+    let cwd_kv = if is_global { ",cwd:\"<workspace_root>\"" } else { "" };
+    let global_cwd_hint = if is_global { " Pass `cwd:\"<workspace_root>\"`." } else { "" };
+    let mut examples = Vec::new();
+    if tools.contains(&"olem_verify") {
+        examples.push(format!(
+            "- **Failing tests**: `await tools.mcp__olem__olem_verify({{scope:\"affected\"{cwd_kv}}})` ONLY for existing failures (skip before refactors)."
+        ));
+    }
+    if tools.contains(&"olem_explore") {
+        examples.push(format!(
+            "- **Locate**: `await tools.mcp__olem__olem_explore({{queries:[{{kind:\"regex\",pattern:\"foo|bar\",path:\"pkg\"}}]{cwd_kv}}})` (`lexical`|`regex`|`files`|`git`; scope `path` to named crate/dir; smart-case; cite `Ldef`)."
+        ));
+    }
+    if tools.contains(&"olem_impact") {
+        examples.push(format!(
+            "- **Signature/schema**: `await tools.mcp__olem__olem_impact({{symbols:[\"sym\"],paths:[\"path\"]{cwd_kv}}})` first (1&2-hop callers + `rev` slices -> edit via `olem_apply`; co-edit `Git Co-Changes` if schema changed)."
+        ));
+    }
+    if tools.contains(&"olem_code_mode") {
+        examples.push(format!(
+            "- **TS batch**: `await tools.mcp__olem__olem_code_mode({{code:\"return olem.outline(['src/lib.rs']);\"{cwd_kv}}})`."
+        ));
+    }
+    if tools.contains(&"olem_apply") {
+        examples.push(format!(
+            "- **Edit**: `await tools.mcp__olem__olem_apply({{edits:[{{path:\"a.rs\",start_line:1,end_line:5,rev:\"a1b2c3\",replacement:\"fn f(){{}}\\n\"}}],verify:\"affected\"{cwd_kv}}})` (`\"full\"` for workspace `cargo test`; 1-3L `target`/`blocks`; atomic default, `best_effort:true` if independent). Stop on `verify PASSED`."
+        ));
+    }
     format!(
-        "{CLAUDE_BLOCK_START}\n## Olem Workflow (Codex, mode={}, v{})\n\nCall `tools.mcp__olem__*` directly on Turn 1 (skip `ALL_TOOLS.filter`/`SKILL.md` & raw shell `rg`/`grep`/`git`/test loops; `.env` audits -> `olem_explore` safe keys + git status):{global_cwd_hint}\n- **Bugfix/tests**: `olem_verify({{scope:\"full\"|\"affected\"}})` first (auto-detects tests + `rev` suspect slices).\n- **Locate/trace**: `olem_explore({{queries:[{{kind:\"lexical\"|\"regex\"|\"files\"|\"git\",pattern,args,path,glob}}],read_files:[\"path:s-e\",\"path#Sym\"]}})` — narrow targeted slices; known symbol -> `queries` only; cite `Ldef`.{extra}\n- **Edit**: `olem_apply({{edits:[{{path,start_line,end_line,rev,replacement}}],verify:\"full\"|\"affected\",best_effort:true}})` (`>=4`L w/ `rev` -> line range; 1-3L -> `target`). On `verify PASSED`, answer every prompt item directly (root causes + citations, no post-verify shell/`git diff`).\n{CLAUDE_BLOCK_END}",
+        "{CLAUDE_BLOCK_START}\n## Olem (Codex, mode={}, v{})\n\nCall {} directly on Turn 1 (do not pre-list `tools`; skip shell `rg`/`git`/tests; `.env` -> `[Redacted sensitive paths]`).{global_cwd_hint} Only on `ReferenceError`, check `Object.keys(tools).filter(k=>k.startsWith(\"mcp__olem__\"))` once; on policy denial, use native tools.\n{}\n{CLAUDE_BLOCK_END}",
         mode.as_str(),
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        full_names.join(", "),
+        examples.join("\n"),
     )
 }
 
@@ -247,10 +271,10 @@ fn dsh_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
         ""
     };
     let extra = if mode == OlemMode::Lite { "" } else {
-        "\n- **Signature/schema change**: `mcp__olem__olem_impact` first (skip on body-only fixes; trust attached caller/`Git Co-Changes` slices, skip `git log`); `mcp__olem__olem_code_mode` for TS batches."
+        "\n- **Signature/schema change**: `mcp__olem__olem_impact` first (skip on body-only fixes); edit attached full slices (`1-N/N`) directly; if fields/schema changed, co-edit attached `Git Co-Changes` slices (skip `git log`/`show`); `mcp__olem__olem_code_mode` for TS batches."
     };
     format!(
-        "{CLAUDE_BLOCK_START}\n## Olem Workflow (DeepSeek Harness, mode={}, v{})\n\nALWAYS call `mcp__olem__*` INSTEAD OF built-in `bash`/`read`/`grep`/`glob` (skip `skill` for `olem`) — NEVER use `bash` (`ls`/`grep`/`cat`/`git`/`cargo`) or `read` (even for 1-step lookups, `git`, or `.env` audits: `[olem L0 map]` lists files & `[Redacted sensitive paths]` lists safe `.env` keys + git status):{global_cwd_hint}\n- **Bugfix/tests**: `mcp__olem__olem_verify` first (auto-detects tests + suspect slices); never run tests via `bash`.\n- **Locate/trace**: `mcp__olem__olem_explore` (`queries` only for known symbols; decisive defs auto-attach; parallel deferred ranges; cite `Ldef`).{extra}\n- **Edit**: minimal `mcp__olem__olem_apply` (`>=4`L w/ `rev` -> `start_line`/`end_line`/`rev`; 1-3L -> `target`/`replacement`; `verify:\"full\"|\"affected\"`, `best_effort:true` >=3 files). Reply immediately on `verify PASSED` (no re-reads/`git diff`); fix only `failed_files` on `partially_committed`.\n{CLAUDE_BLOCK_END}",
+        "{CLAUDE_BLOCK_START}\n## Olem Workflow (DeepSeek Harness, mode={}, v{})\n\nALWAYS call `mcp__olem__*` INSTEAD OF built-in `bash`/`read`/`grep`/`glob` (skip `skill` for `olem`) — NEVER use `bash` (`ls`/`grep`/`cat`/`git`/`cargo`) or `read` (`[olem L0 map]` lists files & `[Redacted sensitive paths]` lists safe `.env` keys + git status):{global_cwd_hint}\n- **Bugfix/tests**: `mcp__olem__olem_verify` first (auto-detects tests + suspect slices); never run tests via `bash`.\n- **Locate/trace**: `mcp__olem__olem_explore` (`kind:\"lexical\"|\"regex\"|\"files\"|\"git\"`; known symbols -> `queries` only; cite `Ldef`).{extra}\n- **Edit**: batch multi-file edits in one `mcp__olem__olem_apply` (`>=4`L -> `start_line`/`end_line`/`rev`; 1-3L -> `target`/`blocks` + optional `rev`; `verify:\"affected\"|\"full\"`). Reply immediately on `verify PASSED` (no re-reads/`git diff`); fix only `failed_files` on `partially_committed`.\n{CLAUDE_BLOCK_END}",
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
     )
@@ -1527,8 +1551,49 @@ mod codex_toml_tests {
         let dir = tempdir().unwrap();
         install_codex(&repo_opts(dir.path())).unwrap();
         assert!(dir.path().join(".codex").join("config.toml").exists());
-        assert!(dir.path().join("AGENTS.md").exists());
+        let agents_md = fs::read_to_string(dir.path().join("AGENTS.md")).unwrap();
+        assert!(agents_md.contains("tools.mcp__olem__olem_impact({symbols:[\"sym\"],paths:[\"path\"]})"));
         assert!(!dir.path().join(".agents").exists());
+    }
+
+    #[test]
+    fn codex_managed_rules_cover_all_modes_scopes_and_preserve_user_content() {
+        let dir = tempdir().unwrap();
+        let agents_path = dir.path().join("AGENTS.md");
+        fs::write(&agents_path, "# Project Custom Rules\nKeep header.\n\n## Footer\nKeep footer.\n").unwrap();
+
+        for mode in [OlemMode::Lite, OlemMode::Full, OlemMode::Ultra] {
+            let mut opts = repo_opts(dir.path());
+            opts.mode = mode;
+            install_codex(&opts).unwrap();
+            let repo_md = fs::read_to_string(&agents_path).unwrap();
+            assert!(repo_md.contains("# Project Custom Rules\nKeep header."));
+            assert!(repo_md.contains("## Footer\nKeep footer."));
+            assert!(!repo_md.contains("skip `ALL_TOOLS.filter`"));
+            assert!(repo_md.contains("startsWith(\"mcp__olem__\")"));
+            assert!(!repo_md.contains(",best_effort:true})"), "default apply example must stay atomic: {repo_md}");
+
+            for tool in active_tool_names(mode) {
+                let expected_call = format!("tools.mcp__olem__{tool}({{");
+                assert!(repo_md.contains(&expected_call), "missing {expected_call} in repo {mode:?}: {repo_md}");
+            }
+            if mode == OlemMode::Lite {
+                assert!(!repo_md.contains("tools.mcp__olem__olem_impact"));
+                assert!(!repo_md.contains("tools.mcp__olem__olem_code_mode"));
+            }
+
+            let gdir = tempdir().unwrap();
+            let gpaths = GlobalHostPaths::under_home(gdir.path());
+            let fake_bin = dir.path().join("fake-olem");
+            fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
+            install_codex_global(&gpaths, &fake_bin, mode, false).unwrap();
+            let global_md = fs::read_to_string(gpaths.codex_dir.join("AGENTS.md")).unwrap();
+            for tool in active_tool_names(mode) {
+                let expected_call = format!("tools.mcp__olem__{tool}({{");
+                assert!(global_md.contains(&expected_call), "missing {expected_call} in global {mode:?}");
+            }
+            assert!(global_md.contains("cwd:\"<workspace_root>\""));
+        }
     }
 
     #[test]

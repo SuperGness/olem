@@ -4827,6 +4827,111 @@ mod tests {
         engine.shutdown().await;
     }
 
+    #[test]
+    fn codex_installed_rules_evaluate_cleanly_in_js_and_stay_compact() {
+        let has_node = std::process::Command::new("node")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+
+        for mode in [OlemMode::Lite, OlemMode::Full, OlemMode::Ultra] {
+            for is_global in [false, true] {
+                let dir = tempdir().unwrap();
+                let md = if is_global {
+                    let gpaths = crate::installer::GlobalHostPaths::under_home(dir.path());
+                    let fake_bin = dir.path().join("fake-olem");
+                    std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
+                    crate::installer::install_codex_global(&gpaths, &fake_bin, mode, false).unwrap();
+                    std::fs::read_to_string(gpaths.codex_dir.join("AGENTS.md")).unwrap()
+                } else {
+                    let opts = crate::installer::InstallOptions {
+                        target_dir: dir.path().to_path_buf(),
+                        olem_binary: PathBuf::from("/usr/local/bin/olem"),
+                        repo_root: dir.path().to_path_buf(),
+                        mode,
+                        dry_run: false,
+                    };
+                    crate::installer::install_codex(&opts).unwrap();
+                    std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap()
+                };
+                if !is_global && mode == OlemMode::Full {
+                    assert!(
+                        md.len() <= 1_450,
+                        "project AGENTS.md should stay compact (<= 1,450 B), got {} B:\n{md}",
+                        md.len()
+                    );
+                }
+
+                let mut snippets = Vec::new();
+                let mut rest = md.as_str();
+                while let Some(s) = rest.find('`') {
+                    let after_s = &rest[s + 1..];
+                    let Some(e) = after_s.find('`') else { break };
+                    let code = &after_s[..e];
+                    if code.starts_with("await tools.mcp__olem__") {
+                        snippets.push(code.to_string());
+                    }
+                    rest = &after_s[e + 1..];
+                }
+                assert_eq!(
+                    snippets.len(),
+                    match mode { OlemMode::Lite => 3, OlemMode::Full | OlemMode::Ultra => 5 },
+                    "unexpected snippet count for {mode:?} global={is_global}: {snippets:?}"
+                );
+
+                if has_node {
+                    let js_body = snippets.join(";\n");
+                    let script = format!(
+                        "const calls = [];\nconst tools = new Proxy({{}}, {{ get: (_, k) => async (arg) => {{ calls.push([k, arg]); return {{}}; }} }});\n(async () => {{\n{js_body};\nconsole.log(JSON.stringify(calls));\n}})().catch(e => {{ console.error(e); process.exit(1); }});"
+                    );
+                    let out = std::process::Command::new("node")
+                        .args(["-e", &script])
+                        .output()
+                        .expect("node execution");
+                    assert!(
+                        out.status.success(),
+                        "Codex rule JS evaluation failed ({mode:?}, global={is_global}): {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let calls: Vec<(String, Value)> = serde_json::from_slice(&out.stdout).unwrap();
+                    for (full_name, arg_val) in calls {
+                        let short = full_name.strip_prefix("mcp__olem__").expect("mcp__olem__ prefix");
+                        let mut obj = arg_val.as_object().expect("object args").clone();
+                        validate_and_prepare_mcp_args(short, &mut obj)
+                            .unwrap_or_else(|e| panic!("{short} failed MCP validation: {e} ({obj:?})"));
+                        let prepared = Value::Object(obj);
+                        match short {
+                            "olem_verify" => {
+                                let r: VerifyRequest = serde_json::from_value(prepared).unwrap();
+                                assert_eq!(r.scope, VerifyScope::Affected);
+                            }
+                            "olem_explore" => {
+                                let r: ExploreRequest = serde_json::from_value(prepared).unwrap();
+                                assert!(!r.queries.is_empty());
+                            }
+                            "olem_impact" => {
+                                let r: ImpactRequest = serde_json::from_value(prepared).unwrap();
+                                assert!(!r.symbols.is_empty() && !r.paths.is_empty());
+                            }
+                            "olem_code_mode" => {
+                                let r: CodeModeRequest = serde_json::from_value(prepared).unwrap();
+                                assert!(!r.code.is_empty());
+                            }
+                            "olem_apply" => {
+                                let r: ApplyRequest = serde_json::from_value(prepared).unwrap();
+                                assert!(!r.edits.is_empty());
+                                assert_eq!(r.verify, Some(VerifyScope::Affected));
+                            }
+                            other => panic!("unexpected tool {other}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn impact_91_92_line_same_file_target_and_caller_keeps_slices_and_reconciles_dedup() {
         for total_lines in [90usize, 91, 92] {
