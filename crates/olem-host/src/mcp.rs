@@ -520,6 +520,29 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                     r#"{"paths":["src/lib.rs"],"line":42,"var":"total"}"#,
                 ));
             }
+            for (key, hint) in [
+                ("symbols", "the symbol name, e.g. \"run_verify\" or \"Type::method\""),
+                ("paths", "a workspace-relative file path"),
+            ] {
+                if let Some(items) = args.get(key).and_then(Value::as_array)
+                    && let Some(i) = items.iter().position(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+                {
+                    return Err(fail_fast_err(
+                        "E_BLANK_IMPACT_TARGET",
+                        &format!("{key}[{i}] is blank; pass {hint}"),
+                        EX,
+                    ));
+                }
+            }
+            if let Some(line) = args.get("line").filter(|v| !v.is_null())
+                && line.as_u64().is_none_or(|n| n < 1)
+            {
+                return Err(fail_fast_err(
+                    "E_INVALID_LINE",
+                    &format!("'line' is 1-based; got {line}"),
+                    r#"{"paths":["src/lib.rs"],"line":42}"#,
+                ));
+            }
             Ok(())
         }
         "olem_code_mode" => {
@@ -2037,7 +2060,14 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
     }
 
     let rendered = order_u_shaped(top, middle, bottom);
-    if rendered.trim().is_empty() { "[No callers, co-changes, or affected tests found]".into() } else { rendered }
+    let warnings: Vec<String> = resp.warnings.iter().map(|w| format!("[Warning] {w}")).collect();
+    if rendered.trim().is_empty() {
+        if warnings.is_empty() { "[No callers, co-changes, or affected tests found]".into() } else { warnings.join("\n") }
+    } else if warnings.is_empty() {
+        rendered
+    } else {
+        format!("{}\n{rendered}", warnings.join("\n"))
+    }
 }
 
 const IMPACT_SACRIFICE_ORDER: [&str; 7] = [
@@ -3396,6 +3426,17 @@ impl OlemMcpServer {
             "olem_explore" => {
                 let mut req: ExploreRequest = serde_json::from_value(args_val)
                     .map_err(|e| anyhow::anyhow!("[E_INVALID_ARGS] invalid olem_explore arguments: {e}"))?;
+                if req.queries.is_empty()
+                    && req.outline_paths.is_empty()
+                    && req.read_slices.is_empty()
+                    && req.read_files.is_empty()
+                {
+                    return Err(fail_fast_err(
+                        "E_EMPTY_EXPLORE",
+                        "olem_explore needs at least one of 'queries', 'outline_paths' or 'read_files'",
+                        r#"{"queries":[{"kind":"lexical","pattern":"fn main"}],"read_files":["src/lib.rs:1-40"]}"#,
+                    ));
+                }
                 if !req.internal_peek && req.max_inline_bytes.is_none() {
                     req.economic_budget = true;
                     for q in &mut req.queries {
@@ -4158,6 +4199,43 @@ mod tests {
             .handle_tool_call("olem_impact", serde_json::from_value(json!({ "paths": ["a.rs", "b.rs"], "line": 1, "var": "a" })).unwrap())
             .await;
         assert!(matches!(bad_slice, McpCallOutcome::ToolError(ref m) if m.contains("[E_SLICE_REQUIRES_SINGLE_PATH]")));
+        for (args, code) in [
+            (json!({ "symbols": ["ok", "  "] }), "[E_BLANK_IMPACT_TARGET]"),
+            (json!({ "symbols": [7] }), "[E_BLANK_IMPACT_TARGET]"),
+            (json!({ "paths": [""] }), "[E_BLANK_IMPACT_TARGET]"),
+            (json!({ "paths": ["a.rs"], "line": 0 }), "[E_INVALID_LINE]"),
+            (json!({ "paths": ["a.rs"], "line": "3" }), "[E_INVALID_LINE]"),
+        ] {
+            let out = srv.handle_tool_call("olem_impact", serde_json::from_value(args.clone()).unwrap()).await;
+            assert!(matches!(out, McpCallOutcome::ToolError(ref m) if m.contains(code)), "{args}: {out:?}");
+        }
+        let null_line = srv
+            .handle_tool_call("olem_impact", serde_json::from_value(json!({ "paths": ["a.rs"], "line": null })).unwrap())
+            .await;
+        assert!(!matches!(null_line, McpCallOutcome::ToolError(ref m) if m.contains("[E_INVALID_LINE]")), "{null_line:?}");
+        let empty_explore = srv.handle_tool_call("olem_explore", serde_json::Map::new()).await;
+        assert!(matches!(empty_explore, McpCallOutcome::ToolError(ref m) if m.contains("[E_EMPTY_EXPLORE]")), "{empty_explore:?}");
+        let McpCallOutcome::Ok(missing_outline) = srv
+            .handle_tool_call("olem_explore", serde_json::from_value(json!({ "outline_paths": ["no/such.rs"] })).unwrap())
+            .await
+        else {
+            panic!("expected Ok outline response");
+        };
+        assert!(missing_outline.contains("not found or unreadable"), "{missing_outline}");
+        let McpCallOutcome::Ok(missing_path) = srv
+            .handle_tool_call("olem_impact", serde_json::from_value(json!({ "paths": ["no/such.rs"] })).unwrap())
+            .await
+        else {
+            panic!("expected Ok impact response");
+        };
+        assert!(missing_path.starts_with("[Warning] path 'no/such.rs' not found"), "{missing_path}");
+        let McpCallOutcome::Ok(far_line) = srv
+            .handle_tool_call("olem_impact", serde_json::from_value(json!({ "paths": ["a.rs"], "line": 9999 })).unwrap())
+            .await
+        else {
+            panic!("expected Ok impact response");
+        };
+        assert!(far_line.contains("no backward slice for a.rs:9999"), "{far_line}");
 
         let net_err = srv
             .handle_tool_call("olem_verify", serde_json::from_value(json!({ "allow_network": true, "commands": ["echo ok"] })).unwrap())
@@ -4167,6 +4245,74 @@ mod tests {
             .handle_tool_call("olem_verify", serde_json::from_value(json!({ "allow_network": false, "commands": ["exit 1"] })).unwrap())
             .await;
         assert!(matches!(fail_verify, McpCallOutcome::ToolError(_)));
+    }
+
+    #[test]
+    fn impact_warnings_render_at_the_top_and_survive_the_cap() {
+        let edge = |i: usize| olem_proto::SemanticEdge {
+            from_file: format!("src/caller_{i}.rs"),
+            from_symbol: format!("caller_{i}"),
+            from_line: i + 1,
+            to_file: "src/lib.rs".into(),
+            to_symbol: "target".into(),
+            to_line: 1,
+            kind: olem_proto::EdgeKind::Calls,
+            source: olem_proto::EdgeSource::SyntaxInferred,
+            detail: String::new(),
+        };
+        let resp = |edges: usize| ImpactResponse {
+            exact_edges: (0..edges).map(edge).collect(),
+            inferred_edges: Vec::new(),
+            dynamic_candidates: Vec::new(),
+            co_changes: Vec::new(),
+            signature_changes: Vec::new(),
+            slice: None,
+            caller_slices: Vec::new(),
+            affected_tests: Vec::new(),
+            suggested_checks: Vec::new(),
+            historical_hints: Vec::new(),
+            verify_report: None,
+            warnings: vec!["first warning".into(), "second warning".into()],
+            duration_ms: 1,
+        };
+        let full = render_impact_u_shaped(&resp(40));
+        assert!(full.starts_with("[Warning] first warning\n[Warning] second warning\n"), "{full}");
+        assert!(full.find("[Warning]").unwrap() < full.find("=== ").unwrap());
+        let capped = render_impact_u_shaped_capped(&resp(40), 400);
+        assert!(capped.len() < full.len());
+        assert!(capped.contains("[Warning] first warning") && capped.contains("[Warning] second warning"), "{capped}");
+        let only = render_impact_u_shaped(&resp(0));
+        assert_eq!(only, "[Warning] first warning\n[Warning] second warning");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fifo_paths_fail_fast_in_explore_and_impact_instead_of_hanging() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.rs"), "pub fn a() {}\n").unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(root.join("pipe.fifo")).status().unwrap().success());
+        let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
+        for args in [
+            json!({ "read_files": ["pipe.fifo"] }),
+            json!({ "outline_paths": ["pipe.fifo"] }),
+        ] {
+            let call = srv.handle_tool_call("olem_explore", call_args(args.clone()));
+            let out = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+                .await
+                .unwrap_or_else(|_| panic!("olem_explore {args} must not hang"));
+            let text = match out {
+                McpCallOutcome::Ok(t) | McpCallOutcome::ToolError(t) => t,
+                other => panic!("unexpected outcome {other:?}"),
+            };
+            assert!(text.contains("not a regular file"), "{args}: {text}");
+        }
+        let call = srv.handle_tool_call("olem_impact", call_args(json!({ "paths": ["pipe.fifo"], "line": 1 })));
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+            .await
+            .expect("olem_impact must not hang");
+        let McpCallOutcome::Ok(text) = out else { panic!("unexpected outcome {out:?}") };
+        assert!(text.contains("not a regular file"), "{text}");
     }
 
     #[tokio::test]
@@ -4518,6 +4664,7 @@ mod tests {
             suggested_checks: vec![],
             historical_hints: vec![],
             verify_report: None,
+            warnings: Vec::new(),
             duration_ms: 1,
         };
         let uncapped = render_impact_u_shaped(&resp);
@@ -4606,6 +4753,7 @@ mod tests {
             ],
             historical_hints: vec![],
             verify_report: None,
+            warnings: Vec::new(),
             duration_ms: 1,
         };
         let rendered = render_impact_u_shaped(&resp);
@@ -5053,6 +5201,7 @@ mod tests {
             suggested_checks: vec![],
             historical_hints: vec![],
             verify_report: None,
+            warnings: Vec::new(),
             duration_ms: 1,
         };
         let reqs = crate::followup::impact_followup_slice_requests(root2, &imp_req, &imp_resp);

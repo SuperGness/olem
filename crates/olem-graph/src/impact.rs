@@ -240,7 +240,9 @@ fn discover_affected_tests(
             continue;
         }
         if rel.ends_with(".rs")
-            && let Ok(text) = fs::read_to_string(root.join(rel))
+            && let Some(text) = olem_proto::read_regular_file(&root.join(rel))
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
             && (text.contains("#[test]")
                 || text.contains("#[tokio::test]")
                 || text.contains("#[cfg(test)]"))
@@ -746,6 +748,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
 
     // Optional intra-procedural backward slice when `line` is supplied:
     // compute slice, total_lines, and raw-bytes BLAKE3 rev from a single disk read.
+    let mut warnings: Vec<String> = Vec::new();
     let slice = if let Some(line_no) = line {
         let slice_path = target_paths
             .first()
@@ -758,7 +761,15 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             if let Ok(canon) = fs::canonicalize(&cand)
                 && canon.starts_with(&canon_root)
                 && !crate::search::is_sensitive_path(&canon)
-                && let Ok(bytes) = fs::read(&canon)
+                && let Some(bytes) = match olem_proto::read_regular_file(&canon) {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) => {
+                        if err.kind() == std::io::ErrorKind::InvalidInput {
+                            warnings.push(format!("{err}; no backward slice"));
+                        }
+                        None
+                    }
+                }
             {
                 let rev = blake3::hash(&bytes).to_hex()[..6].to_string();
                 let text = DecodedFile::decode_text(&bytes);
@@ -816,6 +827,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         suggested_checks,
         historical_hints: vec![],
         verify_report: None,
+        warnings,
         duration_ms: t0.elapsed().as_millis() as u64,
     })
 }
@@ -1402,6 +1414,25 @@ fn deduplicate_suggested_checks(checks: Vec<SuggestedCheck>) -> Vec<SuggestedChe
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn line_slice_on_a_fifo_path_returns_a_warning_instead_of_blocking() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        assert!(std::process::Command::new("mkfifo").arg(root.join("pipe.fifo")).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let resp = analyze_impact_shared(&root, &[], &[], &[], &["pipe.fifo".to_string()], Some(1), None);
+            let _ = tx.send(resp.map_err(|e| e.to_string()));
+        });
+        let resp = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("impact on a FIFO must not hang")
+            .unwrap();
+        assert!(resp.slice.is_none());
+        assert!(resp.warnings.iter().any(|w| w.contains("not a regular file")), "{:?}", resp.warnings);
+    }
 
     #[test]
     fn impact_method_seeds_find_implementors_in_snapshot_order() {

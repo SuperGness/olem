@@ -487,8 +487,8 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
         } => {
             let repo = discover_repo(&root);
             let abs = repo.worktree_root.join(&path);
-            let bytes =
-                std::fs::read(&abs).with_context(|| format!("failed to read {}", abs.display()))?;
+            let bytes = olem_proto::read_regular_file(&abs)
+                .with_context(|| format!("failed to read {}", abs.display()))?;
             let text = DecodedFile::decode_text(&bytes);
             let grammar = GrammarId::from_path(&abs);
             let slice = olem_graph::backward_slice(&path, grammar, &text, line, var.as_deref())?;

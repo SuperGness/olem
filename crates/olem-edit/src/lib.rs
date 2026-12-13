@@ -545,7 +545,7 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
             continue;
         }
         let (original_bytes, original_mode, decoded, original_hash) = if existed_before {
-            let bytes = match fs::read(&abs_path) {
+            let bytes = match olem_proto::read_regular_file(&abs_path) {
                 Ok(b) => b,
                 Err(e) => { fail_err(&mut failed_files, format!("failed to read '{rel_path}': {e}")); continue; }
             };
@@ -1517,7 +1517,7 @@ fn validate_prepared_file(canon_root: &Path, file: &StagedFile) -> Result<()> {
     if file.existed_before {
         let (exp_m, cur_m) = (file.original_mode & 0o7777, get_unix_mode(&fs::metadata(&resolved)?.permissions()) & 0o7777);
         anyhow::ensure!(cur_m == exp_m, "concurrent external permission change detected on '{}' ({exp_m:o} -> {cur_m:o}) before rename", file.rel_path);
-        anyhow::ensure!(blake3::hash(&fs::read(&resolved)?).to_hex().as_str() == file.original_hash, "concurrent external modification detected on '{}' before rename", file.rel_path);
+        anyhow::ensure!(blake3::hash(&olem_proto::read_regular_file(&resolved)?).to_hex().as_str() == file.original_hash, "concurrent external modification detected on '{}' before rename", file.rel_path);
     } else {
         match fs::symlink_metadata(&resolved) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1664,6 +1664,25 @@ mod tests {
     }
     fn blk(target: &str, replacement: &str, start_line: Option<usize>, end_line: Option<usize>) -> TextBlock {
         TextBlock { target: target.into(), replacement: replacement.into(), start_line, end_line, replace_all: false }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_targeting_a_fifo_fails_fast_instead_of_blocking() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        assert!(std::process::Command::new("mkfifo").arg(root.join("pipe.fifo")).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let resp = run_edits(&root, vec![FileEdit::ReplaceBlocks {
+                path: "pipe.fifo".into(), blocks: vec![blk("a", "b", None, None)], rev: None,
+            }]);
+            let _ = tx.send(resp);
+        });
+        let resp = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("apply on a FIFO must not hang");
+        assert_ne!(resp.edit_status, EditStatus::Committed);
+        let errors = format!("{resp:?}");
+        assert!(errors.contains("not a regular file"), "{errors}");
     }
 
     #[test]

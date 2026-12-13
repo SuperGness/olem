@@ -677,6 +677,27 @@ impl OlemEngine {
         })
         .await??;
 
+        for p in &req.paths {
+            match fs::metadata(root.join(p)) {
+                Ok(meta) if !meta.is_file() && !meta.is_dir() => resp.warnings.push(format!(
+                    "path '{p}' is not a regular file; callers/tests below are name-based matches only"
+                )),
+                Ok(_) => {}
+                Err(_) => resp.warnings.push(format!(
+                    "path '{p}' not found in workspace; callers/tests below are name-based matches only"
+                )),
+            }
+        }
+        if let Some(line) = req.line
+            && resp.slice.is_none()
+            && !resp.warnings.iter().any(|w| w.contains("no backward slice"))
+        {
+            let path = req.paths.first().map_or("", String::as_str);
+            resp.warnings.push(format!(
+                "no backward slice for {path}:{line} (line out of range, outside a function, or unsupported language)"
+            ));
+        }
+
         if let Some(ref mut sl) = resp.slice {
             let texts: Vec<&str> = sl.lines.iter().map(|l| l.text.as_str()).collect();
             let safe = olem_firewall::redact_line_texts(&texts);
@@ -688,7 +709,7 @@ impl OlemEngine {
                 if let Ok(canon) = fs::canonicalize(&cand)
                     && canon.starts_with(&root)
                     && !is_sensitive_path(&canon)
-                    && let Ok(bytes) = fs::read(&canon)
+                    && let Ok(bytes) = olem_proto::read_regular_file(&canon)
                 {
                     sl.rev.get_or_insert_with(|| olem_store::blake3_hex(&bytes)[..6].to_string());
                     sl.total_lines.get_or_insert_with(|| DecodedFile::decode_text(&bytes).lines().count());
@@ -744,8 +765,9 @@ impl OlemEngine {
                 changed_files: changed.into_iter().collect(),
                 ..Default::default()
             };
-            if let Ok(vresp) = self.verify(vreq).await {
-                resp.verify_report = Some(vresp);
+            match self.verify(vreq).await {
+                Ok(vresp) => resp.verify_report = Some(vresp),
+                Err(err) => resp.warnings.push(format!("run_checks could not run: {err:#}")),
             }
         }
 

@@ -16,7 +16,7 @@ pub use arena_csr::{
     norm_rel_path,
 };
 pub use budget::CallBudget;
-pub use encoding::{DecodedFile, LineEnding};
+pub use encoding::{DecodedFile, LineEnding, read_regular_file};
 pub use flight_log::{
     DegradeNotice, FlightEntry, PhaseTimers, init_flight_log_file, log_daemon_event, next_req_id,
     now_epoch_ms, recent_flights, record_flight,

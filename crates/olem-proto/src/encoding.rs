@@ -1,6 +1,7 @@
 use encoding_rs::{Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,6 +17,18 @@ impl LineEnding {
             LineEnding::CrLf => "\r\n",
         }
     }
+}
+
+/// Reads a caller-supplied path only if it is a regular file, so FIFOs, sockets and
+/// device nodes inside a workspace cannot block the reader.
+pub fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
+    std::fs::read(path)
 }
 
 #[derive(Debug, Clone)]

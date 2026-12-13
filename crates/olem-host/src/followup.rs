@@ -48,6 +48,10 @@ const IMPACT_SMALL_WHOLE_FILE_MAX_LINES: usize = 90;
 const VERIFY_SMALL_WHOLE_FILE_MAX_BYTES: u64 = 2_800;
 const VERIFY_SMALL_WHOLE_FILE_MAX_LINES: usize = 70;
 
+fn read_text_regular_file(path: &Path) -> Option<String> {
+    String::from_utf8(olem_proto::read_regular_file(path).ok()?).ok()
+}
+
 fn is_safe_rel_workspace_file(root: &Path, rel: &str) -> bool {
     if rel.is_empty() {
         return false;
@@ -1103,7 +1107,7 @@ fn resolve_prod_callees_for_identifiers(
     let mut matches: Vec<(usize, bool, usize, u64, String, String, usize, usize)> = Vec::new();
     for (not_hinted, byte_len, rel) in prod_candidates {
         let full = root.join(&rel);
-        let Ok(text) = std::fs::read_to_string(&full) else {
+        let Some(text) = read_text_regular_file(&full) else {
             continue;
         };
         if !called.iter().any(|id| text.contains(id.as_str())) {
@@ -1158,7 +1162,7 @@ fn suspect_prod_specs_for_failing_tests(
     let mut called: Vec<String> = Vec::new();
     let mut mod_hints: Vec<String> = Vec::new();
     for (rel, windows) in test_windows.iter().take(2) {
-        let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
+        let Some(text) = read_text_regular_file(&root.join(rel)) else {
             continue;
         };
         let all_lines: Vec<&str> = text.lines().collect();
@@ -1202,7 +1206,7 @@ fn suspect_prod_specs_for_failing_tests(
     let mut mod_hints2: Vec<String> = Vec::new();
     for (rel, spec, s, e) in &hop1 {
         hop2_exclude.push(rel.clone());
-        let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
+        let Some(text) = read_text_regular_file(&root.join(rel)) else {
             continue;
         };
         let slice_body = if spec.contains(':') {
@@ -1869,6 +1873,7 @@ mod tests {
             }],
             historical_hints: vec![],
             verify_report: None,
+            warnings: Vec::new(),
             duration_ms: 1,
             caller_slices: vec![],
         }
@@ -2322,6 +2327,7 @@ assertion `left == right` failed
             }],
             historical_hints: vec![],
             verify_report: None,
+            warnings: Vec::new(),
             duration_ms: 2,
             caller_slices: vec![],
         };

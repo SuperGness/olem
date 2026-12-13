@@ -1149,7 +1149,7 @@ fn extract_failure_symbols(root: &Path, changed_files: &[String], output: &str) 
     let mut seen = BTreeSet::new();
     for rel in changed_files {
         let abs = root.join(rel);
-        if let Ok(bytes) = fs::read(&abs) {
+        if let Ok(bytes) = olem_proto::read_regular_file(&abs) {
             let outline = extract_outline(rel, GrammarId::from_path(&abs), &DecodedFile::decode_text(&bytes));
             for sym in outline.symbols.into_iter().take(4) {
                 if seen.insert((sym.name.clone(), rel.clone())) {

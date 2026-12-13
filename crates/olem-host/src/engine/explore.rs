@@ -324,6 +324,7 @@ impl ExploreDocuments {
         if let Some(doc) = self.files.lock().get(canon).cloned() {
             return Ok(doc);
         }
+        anyhow::ensure!(fs::metadata(canon)?.is_file(), "'{}' is not a regular file", canon.display());
         let file = fs::File::open(canon)?;
         anyhow::ensure!(
             file.metadata()?.len() <= MAX_EXPLORE_FILE_BYTES as u64,
@@ -1026,7 +1027,32 @@ impl OlemEngine {
             documents.check_cancelled()?;
             expanded.truncate(MAX_EXPLORE_OUTLINES);
             let (outlines, mut outline_redacted) = self.resolve_cached_outlines(&root, &expanded, &documents).await?;
+            let (irregular, missing): (Vec<&String>, Vec<&String>) = expanded
+                .iter()
+                .filter(|p| !outlines.iter().any(|o| &o.path == *p) && !outline_redacted.contains(*p))
+                .partition(|p| {
+                    documents
+                        .canonicalize(Path::new(p.as_str()))
+                        .ok()
+                        .and_then(|canon| fs::metadata(canon).ok())
+                        .is_some_and(|meta| !meta.is_file())
+                });
             resp.results.push(ExploreResultItem::Outlines { outlines });
+            if !irregular.is_empty() {
+                let shown = irregular.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ");
+                resp.results.push(ExploreResultItem::Note {
+                    text: format!("[outline: not a regular file (FIFO, socket or device), skipped: {shown}]"),
+                });
+            }
+            if !missing.is_empty() {
+                let shown = missing.iter().take(5).map(|p| p.as_str()).collect::<Vec<_>>().join(", ");
+                let more = if missing.len() > 5 { format!(" (+{} more)", missing.len() - 5) } else { String::new() };
+                resp.results.push(ExploreResultItem::Note {
+                    text: format!(
+                        "[outline: not found or unreadable inside the workspace: {shown}{more} — locate files with {{\"kind\":\"files\",\"pattern\":\"<name>\"}}]"
+                    ),
+                });
+            }
             resp.results.extend(
                 dir_redirect_notes.into_iter().chain(dir_notes).map(|text| ExploreResultItem::Note { text }),
             );

@@ -1246,6 +1246,8 @@ pub struct ImpactResponse {
     pub historical_hints: Vec<HistoricalFixHint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_report: Option<VerifyResponse>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub duration_ms: u64,
 }
 

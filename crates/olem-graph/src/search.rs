@@ -667,6 +667,7 @@ pub fn execute_explore(root: &Path, request: &ExploreRequest) -> Result<ExploreR
     if !all_outline_paths.is_empty() {
         let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let redacted_paths = Mutex::new(Vec::<String>::new());
+        let irregular_paths = Mutex::new(Vec::<String>::new());
         let outlines: Vec<FileOutline> = all_outline_paths
             .par_iter()
             .filter_map(|rel| {
@@ -677,13 +678,33 @@ pub fn execute_explore(root: &Path, request: &ExploreRequest) -> Result<ExploreR
                     }
                     return None;
                 }
-                let bytes = std::fs::read(&full).ok()?;
+                let bytes = match olem_proto::read_regular_file(&full) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        if err.kind() == std::io::ErrorKind::InvalidInput
+                            && let Ok(mut guard) = irregular_paths.lock()
+                        {
+                            guard.push(rel.clone());
+                        }
+                        return None;
+                    }
+                };
                 let decoded_text = DecodedFile::decode_text(&bytes);
                 let grammar = GrammarId::from_path(&full);
                 Some(extract_outline(rel, grammar, &decoded_text))
             })
             .collect();
         resp.results.push(ExploreResultItem::Outlines { outlines });
+        let mut irregular = irregular_paths.into_inner().unwrap_or_default();
+        if !irregular.is_empty() {
+            irregular.sort();
+            resp.results.push(ExploreResultItem::Note {
+                text: format!(
+                    "[outline: not a regular file (FIFO, socket or device), skipped: {}]",
+                    irregular.join(", ")
+                ),
+            });
+        }
         resp.redacted_paths
             .extend(redacted_paths.into_inner().unwrap_or_default());
         resp.redacted_paths.sort();
@@ -3825,6 +3846,31 @@ fn rel_display_with_canon(canon_root: &Path, full: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn outline_of_a_fifo_path_reports_a_note_instead_of_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        assert!(std::process::Command::new("mkfifo").arg(root.join("pipe.fifo")).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let resp = execute_explore(
+                &root,
+                &ExploreRequest {
+                    outline_paths: vec!["pipe.fifo".into()],
+                    ..Default::default()
+                },
+            );
+            let _ = tx.send(resp.map_err(|e| e.to_string()));
+        });
+        let resp = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("outline of a FIFO must not hang")
+            .unwrap();
+        let rendered = format!("{:?}", resp.results);
+        assert!(rendered.contains("not a regular file") && rendered.contains("pipe.fifo"), "{rendered}");
+    }
 
     #[test]
     fn search_finds_matches_in_files_with_invalid_utf8_bytes() {
