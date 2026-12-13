@@ -575,7 +575,7 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
                         (_, None) => Err(anyhow::anyhow!("fast_apply_draft sidecar merge failed: invalid sidecar timeout")),
                         (Some(cfg), Some(dl)) => sidecar::merge_fast_apply_draft_with_deadline(cfg, &staged_file.rel_path, &staged_file.current_text, draft, dl)
                             .map(|m| staged_file.replace_range(0, staged_file.current_text.len(), &m.replace("\r\n", "\n")))
-                            .map_err(|e| anyhow::anyhow!("fast_apply_draft sidecar merge failed: {e}")),
+                            .map_err(|e| anyhow::anyhow!("fast_apply_draft sidecar merge failed: {e:#}")),
                     }
                 }
             };

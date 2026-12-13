@@ -148,22 +148,39 @@ fn parse_loopback_endpoint(endpoint: &str) -> Result<(Vec<SocketAddr>, String, S
         Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/').to_string()),
         None => (rest, String::new()),
     };
-    if authority.is_empty() || authority.contains(['@', '?', '#']) {
-        anyhow::bail!("invalid host in sidecar endpoint");
+    if authority.is_empty() || authority.contains('@') || rest.contains(['?', '#']) {
+        anyhow::bail!("use a loopback sidecar base URL without credentials, query or fragment");
     }
+    let parse_port = |raw: &str| {
+        raw.parse::<u16>()
+            .ok()
+            .filter(|&port| port != 0 && raw.bytes().all(|b| b.is_ascii_digit()))
+            .context("sidecar port must be a number from 1 to 65535")
+    };
     let (host, port): (&str, u16) = if let Some(after_lbrack) = authority.strip_prefix('[') {
         let end = after_lbrack
             .find(']')
             .ok_or_else(|| anyhow::anyhow!("unclosed IPv6 host in sidecar endpoint"))?;
         let h = &after_lbrack[..end];
-        let p = after_lbrack[end + 1..]
-            .strip_prefix(':')
-            .map(|s| s.parse::<u16>())
-            .transpose()?
-            .unwrap_or(80);
+        let p = match &after_lbrack[end + 1..] {
+            "" => 80,
+            suffix => parse_port(
+                suffix
+                    .strip_prefix(':')
+                    .context("expected :port after IPv6 host")?,
+            )?,
+        };
+        anyhow::ensure!(
+            h.parse::<std::net::Ipv6Addr>().is_ok(),
+            "expected an IPv6 address inside brackets"
+        );
         (h, p)
     } else if let Some((h, ps)) = authority.rsplit_once(':') {
-        (h, ps.parse::<u16>()?)
+        anyhow::ensure!(
+            !h.contains(':'),
+            "use brackets for IPv6, for example http://[::1]:8000"
+        );
+        (h, parse_port(ps)?)
     } else {
         (authority, 80)
     };
@@ -249,8 +266,10 @@ impl Read for DeadlineReader<'_> {
         let n = match self.stream.read(&mut buf[..limit]) {
             Ok(n) => n,
             Err(e)
-                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
-                    && Instant::now() >= self.deadline =>
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) && Instant::now() >= self.deadline =>
             {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -293,6 +312,7 @@ fn http_status(line: &str) -> Result<u16> {
     }
     parts
         .next()
+        .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse::<u16>().ok())
         .filter(|s| (100..600).contains(s))
         .ok_or_else(|| anyhow::anyhow!("malformed sidecar HTTP status code"))
@@ -321,6 +341,13 @@ fn read_http_response_bounded(
             let (name, value) = line
                 .split_once(':')
                 .ok_or_else(|| anyhow::anyhow!("malformed sidecar HTTP header"))?;
+            anyhow::ensure!(
+                !name.is_empty()
+                    && !name
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control()),
+                "malformed sidecar HTTP header name"
+            );
             if name.eq_ignore_ascii_case("content-length") {
                 let value = value.trim();
                 if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
@@ -495,32 +522,38 @@ pub fn post_chat_completion_with_deadline(
     remaining(deadline)?;
     let (addrs, authority, base_path) = parse_loopback_endpoint(&cfg.endpoint)?;
     let auth = auth_header(cfg)?;
-    let mut stream = connect_loopback(&addrs, deadline).context("failed to connect to sidecar")?;
-    let body_bytes =
-        serde_json::to_vec(&build_completion_payload(cfg, system_prompt, user_prompt, max_tokens))?;
+    let backend = cfg.backend.as_str();
+    let mut stream = connect_loopback(&addrs, deadline).with_context(|| {
+        format!("sidecar stage=connect backend={backend}; check the local service and port")
+    })?;
+    let body_bytes = serde_json::to_vec(&build_completion_payload(
+        cfg,
+        system_prompt,
+        user_prompt,
+        max_tokens,
+    ))?;
     let header = format!(
         "POST {base_path}/v1/chat/completions HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}Connection: close\r\n\r\n",
         body_bytes.len()
     );
-    let mut full = Vec::with_capacity(header.len() + body_bytes.len());
-    full.extend_from_slice(header.as_bytes());
-    full.extend_from_slice(&body_bytes);
-    write_with_deadline(&mut stream, &full, deadline)
-        .map_err(|err| anyhow::anyhow!("sidecar request write failed: {err}"))?;
+    for bytes in [header.as_bytes(), body_bytes.as_slice()] {
+        write_with_deadline(&mut stream, bytes, deadline)
+            .with_context(|| format!("sidecar stage=write backend={backend}"))?;
+    }
 
     let (status, body) = read_http_response_bounded(&mut stream, MAX_HTTP_RESPONSE_BYTES, deadline)
-        .map_err(|err| anyhow::anyhow!("sidecar response read failed: {err:#}"))?;
+        .with_context(|| format!("sidecar stage=read backend={backend}"))?;
     anyhow::ensure!(status != 206, "sidecar returned HTTP 206 Partial Content");
     if !(200..300).contains(&status) {
-        let mut snippet = String::from_utf8_lossy(&body).into_owned();
-        if let Some(key) = cfg.api_key.as_deref().filter(|k| !k.is_empty()) {
-            snippet = snippet.replace(key, "[redacted]");
-        }
-        anyhow::bail!(
-            "sidecar ({}) HTTP {status}: {}",
-            cfg.backend.as_str(),
-            snippet.chars().take(240).collect::<String>()
-        );
+        // A backend error can echo the entire prompt, including private source code.
+        let hint = match status {
+            401 | 403 => "check sidecar API credentials",
+            404 => "check the base URL and model name",
+            413 => "reduce the input size",
+            429 => "retry later or check local capacity",
+            _ => "check the sidecar service logs",
+        };
+        anyhow::bail!("sidecar stage=response backend={backend} HTTP {status}: {hint}");
     }
     let val: Value = serde_json::from_slice(&body).context("invalid JSON response from sidecar")?;
     if let Some(reason) = val.pointer("/choices/0/finish_reason")
@@ -532,7 +565,9 @@ pub fn post_chat_completion_with_deadline(
             Some("tool_calls") => "tool_calls",
             _ => "unknown",
         };
-        anyhow::bail!("incomplete sidecar completion (finish_reason={label}), request a complete response");
+        anyhow::bail!(
+            "incomplete sidecar completion (finish_reason={label}), request a complete response"
+        );
     }
     val.pointer("/choices/0/message/content")
         .and_then(Value::as_str)
@@ -558,15 +593,23 @@ pub fn merge_fast_apply_draft_with_deadline(
     deadline: Instant,
 ) -> Result<String> {
     let sys = "You are a deterministic Fast Apply code merger. Apply the draft edit to the original file and output ONLY the complete merged file source with no prose.";
-    let usr = format!("<file path=\"{rel_path}\">\n{original}\n</file>\n<draft>\n{draft}\n</draft>");
+    let usr =
+        format!("<file path=\"{rel_path}\">\n{original}\n</file>\n<draft>\n{draft}\n</draft>");
     let raw = post_chat_completion_with_deadline(cfg, sys, &usr, 8_192, deadline)?;
     let merged = if let Some(fenced) = raw.trim().strip_prefix("```") {
-        let (_, body) = fenced.split_once('\n').context("missing sidecar code block body")?;
-        body.strip_suffix("```").context("incomplete sidecar code block")?.to_owned()
+        let (_, body) = fenced
+            .split_once('\n')
+            .context("missing sidecar code block body")?;
+        body.strip_suffix("```")
+            .context("incomplete sidecar code block")?
+            .to_owned()
     } else {
         raw
     };
-    anyhow::ensure!(!merged.trim().is_empty(), "empty sidecar merge for '{rel_path}', use an explicit edit to clear a file");
+    anyhow::ensure!(
+        !merged.trim().is_empty(),
+        "empty sidecar merge for '{rel_path}', use an explicit edit to clear a file"
+    );
     Ok(merged)
 }
 
@@ -673,34 +716,123 @@ mod tests {
     fn fragmented_http_success_must_not_publish_truncated_or_empty_merges() {
         for (content, reason, expected) in [
             ("fn partial() {}", "length", "finish_reason=length"),
-            ("```rust\nfn partial() {}", "stop", "incomplete sidecar code block"),
+            (
+                "```rust\nfn partial() {}",
+                "stop",
+                "incomplete sidecar code block",
+            ),
             ("```rust\n```", "stop", "empty sidecar merge"),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let cfg = SidecarConfig {
                 endpoint: format!("http://{}", listener.local_addr().unwrap()),
                 backend: SidecarBackend::OpenAiCompatible,
-                model: "local".into(), api_key: None, timeout_ms: 2_000,
+                model: "local".into(),
+                api_key: None,
+                timeout_ms: 2_000,
             };
             let server = std::thread::spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
                 read_http_request(&mut socket);
-                let body = json!({"choices":[{"message":{"content":content},"finish_reason":reason}]}).to_string();
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let body =
+                    json!({"choices":[{"message":{"content":content},"finish_reason":reason}]})
+                        .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
                 for (index, chunk) in response.as_bytes().chunks(7).enumerate() {
                     std::thread::sleep(Duration::from_millis((index % 3) as u64));
                     socket.write_all(chunk).unwrap();
                 }
             });
-            let error = merge_fast_apply_draft(&cfg, "a.rs", "fn original() {}", "update").unwrap_err();
+            let error =
+                merge_fast_apply_draft(&cfg, "a.rs", "fn original() {}", "update").unwrap_err();
             server.join().unwrap();
             assert!(error.to_string().contains(expected), "{error}");
         }
     }
 
     #[test]
+    fn reject_invalid_loopback_urls_before_sending_source() {
+        for endpoint in [
+            "http://[::1]typo",
+            "http://[localhost]:8000",
+            "http://127.0.0.1:0",
+            "http://localhost:8000/base?token=private",
+            "http://localhost:8000/base#fragment",
+        ] {
+            assert!(parse_loopback_endpoint(endpoint).is_err());
+        }
+        assert_eq!(
+            parse_loopback_endpoint("http://[::1]:8000/base/")
+                .unwrap()
+                .2,
+            "/base"
+        );
+    }
+
+    #[test]
+    fn error_responses_cannot_echo_prompts_or_credentials_into_diagnostics() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = SidecarConfig {
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            backend: SidecarBackend::Mlx,
+            model: "local".into(),
+            api_key: Some("private-key".into()),
+            timeout_ms: 2_000,
+        };
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_http_request(&mut socket);
+            let body = "private-key private-source another-user-secret";
+            write!(
+                socket,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let err = post_chat_completion(&cfg, "sys", "private-source", 32).unwrap_err();
+        server.join().unwrap();
+        let message = format!("{err:#}");
+        assert!(message.contains("HTTP 401") && message.contains("backend=mlx"));
+        assert!(!message.contains("private") && !message.contains("another-user-secret"));
+    }
+
+    #[test]
+    fn slow_fragments_share_one_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n")
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..16 {
+                std::thread::sleep(Duration::from_millis(25));
+                if socket.write_all(b"x").is_err() {
+                    break;
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let err = read_http_response_bounded(&mut client, 4096, deadline).unwrap_err();
+        drop(client);
+        server.join().unwrap();
+        let kind = err.downcast_ref::<io::Error>().unwrap().kind();
+        assert!(
+            matches!(kind, io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn http_rejects_incomplete_ambiguous_and_oversized_responses() {
         for raw in [
+            "HTTP/1.1 0200 OK\r\nContent-Length: 2\r\n\r\nok",
+            "HTTP/1.1 200 OK\r\nContent-Length : 99\r\nContent-Length: 2\r\n\r\nok",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\nContent-Length: 2\r\n\r\nok",
             "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
