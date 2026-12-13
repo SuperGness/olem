@@ -192,6 +192,112 @@ fn normalize_worktree_root_aliases(args: &mut JsonObject) {
     }
 }
 
+fn expand_rev_guarded_line_blocks(edits: &mut Vec<Value>) {
+    let mut out: Vec<Value> = Vec::with_capacity(edits.len());
+    for edit in edits.drain(..) {
+        let Some(obj) = edit.as_object() else {
+            out.push(edit);
+            continue;
+        };
+        let Some(path) = obj.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            out.push(edit);
+            continue;
+        };
+        let only_block_outer_keys = obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "mode" | "path" | "blocks" | "rev"));
+        let outer_rev_invalid = obj
+            .get("rev")
+            .is_some_and(|v| !v.is_null() && !v.as_str().is_some_and(|s| !s.trim().is_empty()));
+        let Some(blocks_arr) = obj
+            .get("blocks")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty() && only_block_outer_keys && !outer_rev_invalid)
+        else {
+            out.push(edit);
+            continue;
+        };
+        let outer_rev = obj
+            .get("rev")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut line_edits: Vec<Value> = Vec::new();
+        let mut target_blocks: Vec<Value> = Vec::new();
+        let mut can_expand = true;
+        for bval in blocks_arr {
+            let Some(bobj) = bval.as_object() else {
+                can_expand = false;
+                break;
+            };
+            let has_any_target_key = ["target", "old_string", "old_text"]
+                .iter()
+                .any(|k| bobj.get(*k).is_some_and(|v| !v.is_null()));
+            if has_any_target_key {
+                target_blocks.push(bval.clone());
+                continue;
+            }
+            let valid_keys = bobj.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "start_line" | "end_line" | "replacement" | "new_string" | "new_text" | "rev"
+                )
+            });
+            let (Some(s), Some(e)) = (
+                bobj.get("start_line").and_then(Value::as_u64),
+                bobj.get("end_line").and_then(Value::as_u64),
+            ) else {
+                can_expand = false;
+                break;
+            };
+            let rep_opt = bobj
+                .get("replacement")
+                .or_else(|| bobj.get("new_string"))
+                .or_else(|| bobj.get("new_text"))
+                .and_then(Value::as_str);
+            let blk_rev_opt = match bobj.get("rev") {
+                None => outer_rev,
+                Some(v) if v.is_null() => outer_rev,
+                Some(v) => v.as_str().map(str::trim).filter(|r| !r.is_empty()),
+            };
+            let (true, Some(rep), Some(eff_rev)) = (valid_keys, rep_opt, blk_rev_opt) else {
+                can_expand = false;
+                break;
+            };
+            let mut le = JsonObject::new();
+            if let Some(m) = obj.get("mode") {
+                le.insert("mode".into(), m.clone());
+            }
+            le.insert("path".into(), Value::String(path.to_string()));
+            le.insert("start_line".into(), Value::Number(s.into()));
+            le.insert("end_line".into(), Value::Number(e.into()));
+            le.insert("replacement".into(), Value::String(rep.to_string()));
+            le.insert("rev".into(), Value::String(eff_rev.to_string()));
+            line_edits.push(Value::Object(le));
+        }
+
+        if can_expand && !line_edits.is_empty() {
+            out.extend(line_edits);
+            if !target_blocks.is_empty() {
+                let mut be = JsonObject::new();
+                if let Some(m) = obj.get("mode") {
+                    be.insert("mode".into(), m.clone());
+                }
+                be.insert("path".into(), Value::String(path.to_string()));
+                be.insert("blocks".into(), Value::Array(target_blocks));
+                if let Some(r) = outer_rev {
+                    be.insert("rev".into(), Value::String(r.to_string()));
+                }
+                out.push(Value::Object(be));
+            }
+        } else {
+            out.push(edit);
+        }
+    }
+    *edits = out;
+}
+
 fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()> {
     if matches!(
         tool,
@@ -354,6 +460,7 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                 .and_then(Value::as_array_mut)
                 .filter(|a| !a.is_empty())
                 .ok_or_else(|| fail_fast_err("E_EMPTY_EDITS", "olem_apply requires a non-empty 'edits' array", EX))?;
+            expand_rev_guarded_line_blocks(edits);
             for (i, edit) in edits.iter_mut().enumerate() {
                 let obj = edit.as_object_mut().ok_or_else(|| {
                     fail_fast_err("E_INVALID_EDIT", &format!("edits[{i}] must be a JSON object"), EX)
@@ -447,7 +554,7 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                             .any(|k| bobj.get(*k).and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
                         if !has_target {
                             let hint = if bobj.contains_key("start_line") || bobj.contains_key("end_line") {
-                                "; for line-range edits without 'target', pass top-level {\"path\":\"...\",\"start_line\":1,\"end_line\":5,\"rev\":\"...\",\"replacement\":\"...\"}"
+                                "; for line-range edits without 'target', include 'rev' from === Slice … rev=xxxxxx === (or pass top-level {\"path\":\"...\",\"start_line\":1,\"end_line\":5,\"rev\":\"...\",\"replacement\":\"...\"})"
                             } else {
                                 ""
                             };
@@ -5208,6 +5315,61 @@ mod tests {
         assert!(
             reqs.iter().any(|r| r.path == "tests/core_it.rs"),
             "affected external test must retain a candidate slot even with 6+ callers: {reqs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn targetless_rev_guarded_blocks_expand_pure_and_mixed_atomically_and_reject_stale_rev() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let initial = "pub fn alpha() -> i32 {\n    1\n}\n\npub fn beta() -> i32 {\n    2\n}\n\n// Schema rev 6\n";
+        std::fs::write(root.join("a.rs"), initial).unwrap();
+        let rev: String = blake3::hash(initial.as_bytes()).to_hex()[..6].to_string();
+
+        let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
+        let stale = srv
+            .handle_tool_call(
+                "olem_apply",
+                call_args(json!({
+                    "edits": [{
+                        "path": "a.rs",
+                        "rev": "000000",
+                        "blocks": [
+                            { "start_line": 1, "end_line": 3, "replacement": "pub fn alpha() -> i32 {\n    10\n    + 5\n}" }
+                        ]
+                    }]
+                })),
+            )
+            .await;
+        assert!(
+            matches!(stale, McpCallOutcome::ToolError(ref t) if t.contains("stale rev")),
+            "expected stale rev rejection, got {stale:?}"
+        );
+
+        let McpCallOutcome::Ok(ok_txt) = srv
+            .handle_tool_call(
+                "olem_apply",
+                call_args(json!({
+                    "edits": [{
+                        "path": "a.rs",
+                        "rev": rev,
+                        "blocks": [
+                            { "start_line": 1, "end_line": 3, "replacement": "pub fn alpha() -> i32 {\n    10\n    + 5\n}" },
+                            { "start_line": 5, "end_line": 7, "replacement": "pub fn beta() -> i32 {\n    20\n}" },
+                            { "target": "// Schema rev 6", "replacement": "// Schema rev 7" }
+                        ]
+                    }]
+                })),
+            )
+            .await
+        else {
+            panic!("expected Ok mixed rev-guarded blocks apply");
+        };
+        assert!(ok_txt.contains("committed 1 file(s)"), "{ok_txt}");
+        let updated = std::fs::read_to_string(root.join("a.rs")).unwrap();
+        assert_eq!(
+            updated,
+            "pub fn alpha() -> i32 {\n    10\n    + 5\n}\n\npub fn beta() -> i32 {\n    20\n}\n\n// Schema rev 7\n"
         );
     }
 
