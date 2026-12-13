@@ -21,6 +21,8 @@ const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 const WRITER_STEP_BUSY_TIMEOUT_MS: u64 = 15;
 const WRITER_RETRY_BACKOFF_MS: u64 = 20;
 const IMMEDIATE_TX_MAX_WAIT_MS: u64 = 2_000;
+const OPEN_BUSY_TIMEOUT_MS: u64 = 5_000;
+const OPEN_INIT_MAX_WAIT_MS: u64 = 10_000;
 const READ_POOL_SIZE: usize = 4;
 const WRITER_QUEUE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_UNREFERENCED_AST_BYTES: u64 = 128 * 1024 * 1024;
@@ -162,6 +164,15 @@ pub struct LogWatermark {
 enum DbTarget {
     File(PathBuf),
     SharedMemory(String),
+}
+
+impl DbTarget {
+    fn display_name(&self) -> String {
+        match self {
+            DbTarget::File(path) => path.display().to_string(),
+            DbTarget::SharedMemory(uri) => uri.clone(),
+        }
+    }
 }
 
 struct ReaderPool {
@@ -509,9 +520,9 @@ fn open_and_init_connection(target: &DbTarget) -> Result<Connection> {
             uri, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         ).with_context(|| format!("failed to open shared-memory SQLite {uri}"))?,
     };
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA journal_size_limit=67108864; PRAGMA synchronous=NORMAL;
-         PRAGMA busy_timeout=5000; PRAGMA mmap_size=33554432; PRAGMA foreign_keys=ON;
+    conn.busy_timeout(Duration::from_millis(OPEN_BUSY_TIMEOUT_MS)).context("failed to set open busy_timeout")?;
+    let init_sql = "PRAGMA journal_mode=WAL; PRAGMA journal_size_limit=67108864; PRAGMA synchronous=NORMAL;
+         PRAGMA mmap_size=33554432; PRAGMA foreign_keys=ON;
          CREATE TABLE IF NOT EXISTS kv_store (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS ast_blobs (blake3_hash TEXT NOT NULL, grammar_id TEXT NOT NULL, payload BLOB NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (blake3_hash, grammar_id));
          CREATE INDEX IF NOT EXISTS idx_ast_blobs_updated_at ON ast_blobs(updated_at DESC);
@@ -525,8 +536,24 @@ fn open_and_init_connection(target: &DbTarget) -> Result<Connection> {
          CREATE INDEX IF NOT EXISTS idx_fix_clues_sym ON historical_fix_clues(symbol, file_path, created_at DESC);
          CREATE TABLE IF NOT EXISTS telemetry_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, worktree_id TEXT NOT NULL, tool TEXT NOT NULL, saved_read_bytes INTEGER NOT NULL DEFAULT 0, raw_bytes INTEGER NOT NULL DEFAULT 0, folded_bytes INTEGER NOT NULL DEFAULT 0, redaction_count INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '');
          CREATE INDEX IF NOT EXISTS idx_telemetry_events_wt_ts ON telemetry_events(worktree_id, ts_ms DESC);
-         CREATE TABLE IF NOT EXISTS log_watermarks (source_path TEXT PRIMARY KEY, byte_offset INTEGER NOT NULL, file_size INTEGER NOT NULL, mtime_ms INTEGER NOT NULL, state_json TEXT NOT NULL, updated_at INTEGER NOT NULL);",
-    ).context("failed to initialize Olem SQLite WAL schema")?;
+         CREATE TABLE IF NOT EXISTS log_watermarks (source_path TEXT PRIMARY KEY, byte_offset INTEGER NOT NULL, file_size INTEGER NOT NULL, mtime_ms INTEGER NOT NULL, state_json TEXT NOT NULL, updated_at INTEGER NOT NULL);";
+    let (deadline, mut backoff_ms) = (Instant::now() + Duration::from_millis(OPEN_INIT_MAX_WAIT_MS), 20u64);
+    loop {
+        match conn.execute_batch(init_sql) {
+            Ok(()) => break,
+            Err(e) if is_rusqlite_busy(&e) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(200);
+            }
+            Err(e) if is_rusqlite_busy(&e) => {
+                return Err(anyhow::Error::from(e)).with_context(|| format!(
+                    "failed to initialize Olem SQLite WAL schema at {}: another olem process holds the database lock (run `olem status --diagnose`)",
+                    target.display_name()
+                ));
+            }
+            Err(e) => return Err(anyhow::Error::from(e)).context("failed to initialize Olem SQLite WAL schema"),
+        }
+    }
     migrate_schema_if_needed(&mut conn)?;
     if maintenance_value(&conn, RETENTION_MAINTENANCE_KEY)?.is_none() {
         let _ = db_maintain_retention(&mut conn, &RetentionPolicy::default(), false);
@@ -541,12 +568,17 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool
 }
 
 fn migrate_schema_if_needed(conn: &mut Connection) -> Result<()> {
-    let user_ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !table_has_column(conn, "spills", "content_hash")? {
-        conn.execute_batch("ALTER TABLE spills ADD COLUMN content_hash TEXT;")?;
+    let current_ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if current_ver >= CURRENT_SCHEMA_VERSION && table_has_column(conn, "spills", "content_hash")? {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let user_ver: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if !table_has_column(&tx, "spills", "content_hash")? {
+        tx.execute_batch("ALTER TABLE spills ADD COLUMN content_hash TEXT;")?;
     }
     if user_ver < CURRENT_SCHEMA_VERSION {
-        conn.execute_batch(
+        tx.execute_batch(
             "DROP TRIGGER IF EXISTS trg_spill_chunks_ai; DROP TRIGGER IF EXISTS trg_spill_chunks_au; DROP TRIGGER IF EXISTS trg_spill_chunks_ad;
              DROP TABLE IF EXISTS spill_fts_porter; DROP TABLE IF EXISTS spill_fts_trigram;
              DROP TABLE IF EXISTS semantic_edges; DROP TABLE IF EXISTS semantic_exports;
@@ -556,8 +588,9 @@ fn migrate_schema_if_needed(conn: &mut Connection) -> Result<()> {
              CREATE TRIGGER trg_spill_chunks_ad AFTER DELETE ON spill_chunks BEGIN INSERT INTO spill_fts_trigram(spill_fts_trigram, rowid, content) VALUES ('delete', old.rowid, old.content); END;
              INSERT INTO spill_fts_trigram(spill_fts_trigram) VALUES ('rebuild');",
         ).context("failed to migrate SQLite schema to v5 CSR + trigram FTS")?;
-        conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -1119,6 +1152,38 @@ mod tests {
         let exists = store.ast_exists_batch(vec![(h.clone(), "tsx".into()), ("missing".into(), "rust".into())]).await.unwrap();
         assert!(exists.contains(&(h, "tsx".into())) && exists.len() == 1);
         store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_open_of_fresh_database_never_reports_busy() {
+        for round in 0..5 {
+            let dir = tempdir().unwrap();
+            let db = dir.path().join("olem.db");
+            let barrier = Arc::new(std::sync::Barrier::new(16));
+            let threads: Vec<_> = (0..16)
+                .map(|_| {
+                    let (db, barrier) = (db.clone(), Arc::clone(&barrier));
+                    thread::spawn(move || {
+                        barrier.wait();
+                        StoreHandle::open(&db).map_err(|e| format!("{e:#}"))
+                    })
+                })
+                .collect();
+            let mut handles = Vec::new();
+            for t in threads {
+                match t.join().unwrap() {
+                    Ok(h) => handles.push(h),
+                    Err(e) => panic!("round {round}: concurrent open failed: {e}"),
+                }
+            }
+            for (i, h) in handles.iter().enumerate() {
+                h.kv_put(format!("k{i}"), "v").await.unwrap();
+                assert_eq!(h.kv_get(format!("k{i}")).await.unwrap().as_deref(), Some("v"));
+            }
+            for h in &handles {
+                h.shutdown().await;
+            }
+        }
     }
 
     #[tokio::test]

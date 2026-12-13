@@ -38,7 +38,7 @@ mod tests {
     )
     .unwrap();
 
-    let engine = OlemEngine::open_with_db(root, dir.path().join("olem.db")).unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join(".olem-data/olem.db")).unwrap();
 
     // 1. AST syntax error aborts BEFORE verification -> verify_status == SkippedEditAborted
     let bad_resp = engine
@@ -366,7 +366,7 @@ async fn workspace_reverse_dep_verify_and_explore_budget_defers_slice_without_fa
     )
     .unwrap();
 
-    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join(".olem-data/olem.db")).unwrap();
 
     // Editing `crates/core_lib/src/calc/mod.rs` passes `core_lib` unit tests,
     // AND reverse-dependent `consumer` integration test MUST be selected and catch the regression!
@@ -5048,7 +5048,7 @@ async fn line_edit_uses_rev_from_slice_header_and_rejects_stale_rev() {
     let root = dir.path();
     let body: String = (1..=12).map(|i| format!("// line {i}\n")).collect();
     fs::write(root.join("notes.rs"), &body).unwrap();
-    let engine = OlemEngine::open_with_db(root, root.join("olem.db")).unwrap();
+    let engine = OlemEngine::open_with_db(root, root.join(".olem-data/olem.db")).unwrap();
 
     let read = engine
         .explore_with_session(
