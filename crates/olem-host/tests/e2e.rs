@@ -75,7 +75,7 @@ mod tests {
         .await
         .unwrap();
     assert_eq!(ok_resp.edit_status, EditStatus::Committed);
-    assert_eq!(ok_resp.verify_status, VerifyStatus::Passed);
+    assert_eq!(ok_resp.verify_status, VerifyStatus::Passed, "{:?}", ok_resp.verify_report);
     let mut report = ok_resp
         .verify_report
         .expect("inline verify report expected");
@@ -2072,6 +2072,30 @@ impl Drop for TouchOnDrop {
     }
 }
 
+// A copied test file can appear before the post-freeze checks have finished.
+// Wait for the process running inside the isolated snapshot to signal readiness.
+async fn wait_for_node_verification(marker: &str) {
+    let snapshots = olem_verify::olem_cache_root().join("snapshots");
+    let tmp = std::env::temp_dir();
+    for _ in 0..200 {
+        for (root, prefix, tests) in [
+            (&snapshots, "", "worktree/tests"),
+            (&tmp, "olem-verify-snap-", "tests"),
+        ] {
+            if let Ok(entries) = fs::read_dir(root)
+                && entries.flatten().any(|e| {
+                    e.file_name().to_string_lossy().starts_with(prefix)
+                        && e.path().join(tests).join(marker).is_file()
+                })
+            {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("verification did not start in its snapshot: {marker}");
+}
+
 #[tokio::test]
 async fn overlapping_verifications_for_same_op_keep_newest_attempt_outcome() {
     let _env_read_guard = timeout_env_rwlock().read().await;
@@ -2104,15 +2128,15 @@ async fn overlapping_verifications_for_same_op_keep_newest_attempt_outcome() {
         "exports.value = function value() { return 1; };\n",
     )
     .unwrap();
-    let marker = format!("olem-overlap-marker-{}", std::process::id());
+    let marker = olem_proto::next_unique_id("olem-overlap-marker");
     let release_json = serde_json::to_string(&release.to_string_lossy().to_string()).unwrap();
     let slow_test = format!(
-        "// {marker}\n\
-const test = require('node:test');\n\
+        "const test = require('node:test');\n\
 const assert = require('node:assert/strict');\n\
 const fs = require('node:fs');\n\
 const {{ value }} = require('../src/value.cjs');\n\
 test('value after release', async () => {{\n\
+    fs.writeFileSync(__dirname + '/{marker}', 'started');\n\
     const flag = {release_json};\n\
     const until = Date.now() + 15000;\n\
     while (!fs.existsSync(flag) && Date.now() < until) {{\n\
@@ -2169,45 +2193,7 @@ test('value equals three', () => assert.equal(value(), 3));\n";
             .unwrap()
     });
 
-    // Wait until older verification has frozen its snapshot containing `marker`
-    // (either in the persistent incremental snapshot slot or ephemeral tempdir fallback).
-    let tmp_dir = std::env::temp_dir();
-    let snaps_dir = olem_verify::olem_cache_root().join("snapshots");
-    let mut saw_snapshot = false;
-    for _ in 0..200 {
-        if let Ok(entries) = fs::read_dir(&snaps_dir) {
-            for ent in entries.flatten() {
-                let test_file = ent.path().join("worktree/tests/value.test.cjs");
-                if fs::read_to_string(&test_file)
-                    .map(|s| s.contains(&marker))
-                    .unwrap_or(false)
-                {
-                    saw_snapshot = true;
-                    break;
-                }
-            }
-        }
-        if !saw_snapshot && let Ok(entries) = fs::read_dir(&tmp_dir) {
-            for ent in entries.flatten() {
-                let name = ent.file_name();
-                if name.to_string_lossy().starts_with("olem-verify-snap-") {
-                    let test_file = ent.path().join("tests/value.test.cjs");
-                    if fs::read_to_string(&test_file)
-                        .map(|s| s.contains(&marker))
-                        .unwrap_or(false)
-                    {
-                        saw_snapshot = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if saw_snapshot {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert!(saw_snapshot, "older snapshot did not appear in time");
+    wait_for_node_verification(&marker).await;
 
     // Mutate test to fail fast and launch newer verification for the same op_id.
     fs::write(root.join("tests/value.test.cjs"), failing_test).unwrap();
@@ -2913,15 +2899,15 @@ async fn daemon_status_respects_live_direct_verification_and_refreshes_on_comple
         "exports.value = function value() { return 1; };\n",
     )
     .unwrap();
-    let marker = format!("olem-mixed-marker-{}", std::process::id());
+    let marker = olem_proto::next_unique_id("olem-mixed-marker");
     let release_json = serde_json::to_string(&release.to_string_lossy().to_string()).unwrap();
     let slow_test = format!(
-        "// {marker}\n\
-const test = require('node:test');\n\
+        "const test = require('node:test');\n\
 const assert = require('node:assert/strict');\n\
 const fs = require('node:fs');\n\
 const {{ value }} = require('../src/value.cjs');\n\
 test('value after release', async () => {{\n\
+    fs.writeFileSync(__dirname + '/{marker}', 'started');\n\
     const flag = {release_json};\n\
     const until = Date.now() + 15000;\n\
     while (!fs.existsSync(flag) && Date.now() < until) {{\n\
@@ -2970,45 +2956,7 @@ test('value after release', async () => {{\n\
     let direct_for_task = direct_engine.clone();
     let direct_task = tokio::spawn(async move { direct_for_task.apply(req).await.unwrap() });
 
-    let tmp_dir = std::env::temp_dir();
-    let snaps_dir = olem_verify::olem_cache_root().join("snapshots");
-    let mut saw_snapshot = false;
-    for _ in 0..200 {
-        if let Ok(entries) = fs::read_dir(&snaps_dir) {
-            for ent in entries.flatten() {
-                if fs::read_to_string(ent.path().join("worktree/tests/value.test.cjs"))
-                    .map(|s| s.contains(&marker))
-                    .unwrap_or(false)
-                {
-                    saw_snapshot = true;
-                    break;
-                }
-            }
-        }
-        if !saw_snapshot && let Ok(entries) = fs::read_dir(&tmp_dir) {
-            for ent in entries.flatten() {
-                if ent
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("olem-verify-snap-")
-                    && fs::read_to_string(ent.path().join("tests/value.test.cjs"))
-                        .map(|s| s.contains(&marker))
-                        .unwrap_or(false)
-                {
-                    saw_snapshot = true;
-                    break;
-                }
-            }
-        }
-        if saw_snapshot {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert!(
-        saw_snapshot,
-        "direct verification snapshot did not appear in time"
-    );
+    wait_for_node_verification(&marker).await;
 
     // While direct verification is alive, daemon status MUST show in_progress=true (NOT InfraError).
     match DaemonClient::send(
@@ -3522,8 +3470,17 @@ async fn cross_process_concurrent_verifications_under_sqlite_write_lock_preserve
 
     let make_report = |scope: VerifyScope, passed: bool| olem_proto::VerifyResponse {
         passed,
+        commands_succeeded: passed,
         exit_code: if passed { 0 } else { 1 },
         scope,
+        verified_scope: if passed {
+            match scope {
+                VerifyScope::Full => olem_proto::VerifiedCoverage::FullSuite,
+                VerifyScope::Affected => olem_proto::VerifiedCoverage::AffectedTargets,
+            }
+        } else {
+            olem_proto::VerifiedCoverage::Uncovered
+        },
         toolchain: "node".into(),
         executed_targets: vec!["node --test".into()],
         executed_test_count: Some(1),
@@ -3548,6 +3505,7 @@ async fn cross_process_concurrent_verifications_under_sqlite_write_lock_preserve
         diagnostic_snapshot: None,
         mutation_report: None,
         persistence_warning: None,
+        phase_timings: None,
     };
 
     // Later (`full`) finishes first with Failed, earlier (`affected`) finishes last with Passed.
@@ -4006,8 +3964,17 @@ async fn verify_start_sqlite_write_fault_returns_caller_outcome_without_overwrit
 
     let make_report = |scope: VerifyScope, passed: bool| olem_proto::VerifyResponse {
         passed,
+        commands_succeeded: passed,
         exit_code: if passed { 0 } else { 1 },
         scope,
+        verified_scope: if passed {
+            match scope {
+                VerifyScope::Full => olem_proto::VerifiedCoverage::FullSuite,
+                VerifyScope::Affected => olem_proto::VerifiedCoverage::AffectedTargets,
+            }
+        } else {
+            olem_proto::VerifiedCoverage::Uncovered
+        },
         toolchain: "node".into(),
         executed_targets: vec!["node --test".into()],
         executed_test_count: Some(1),
@@ -4032,6 +3999,7 @@ async fn verify_start_sqlite_write_fault_returns_caller_outcome_without_overwrit
         diagnostic_snapshot: None,
         mutation_report: None,
         persistence_warning: None,
+        phase_timings: None,
     };
 
     assert_eq!(

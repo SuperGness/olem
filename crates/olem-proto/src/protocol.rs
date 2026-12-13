@@ -859,11 +859,60 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifiedCoverage {
+    /// Complete automatic workspace test plan ran with no uncovered targets.
+    FullSuite,
+    /// Automatic targeted/affected test plan ran (or live shared dependencies reduced isolation).
+    AffectedTargets,
+    /// Only caller-specified `commands` executed; automatic workspace test suite was not run.
+    ExplicitCommands,
+    /// Verification failed, aborted, or executed 0 test cases on a test command.
+    #[default]
+    Uncovered,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyPhaseTimings {
+    pub queue_wait_ms: u64,
+    pub pre_scan_ms: u64,
+    pub dep_check_ms: u64,
+    #[serde(default)]
+    pub dep_sync_ms: u64,
+    /// Wall-clock duration of regular workspace snapshot sync (independent of `hash_ms`).
+    pub snapshot_sync_ms: u64,
+    /// Cumulative hashing CPU/thread time across snapshot workers (not subtracted from `snapshot_sync_ms`).
+    pub hash_ms: u64,
+    pub post_scan_ms: u64,
+    pub command_ms: u64,
+    pub log_process_ms: u64,
+    pub scanned_files: usize,
+    pub reused_files: usize,
+    #[serde(default)]
+    pub dep_scanned_files: usize,
+    #[serde(default)]
+    pub dep_reused_files: usize,
+    pub rehashed_bytes: u64,
+    /// Live resident set size (RSS) of this Olem process at verification end (excludes child test runners).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub self_current_rss_bytes: u64,
+    /// Process-lifetime high-water RSS (`RUSAGE_SELF`) of this Olem process (historical self peak, excludes child processes).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub peak_rss_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyResponse {
     pub passed: bool,
+    /// Raw command execution exit-0 status before zero-test coverage checks.
+    #[serde(default)]
+    pub commands_succeeded: bool,
     pub exit_code: i32,
     pub scope: VerifyScope,
+    /// Actual scope verified by this run (distinguishes `explicit_commands` and `uncovered` from `full_suite`).
+    #[serde(default)]
+    pub verified_scope: VerifiedCoverage,
     pub toolchain: String,
     pub executed_targets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -908,6 +957,9 @@ pub struct VerifyResponse {
     /// but persisting the terminal operation state to SQLite failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistence_warning: Option<String>,
+    /// Segmented local snapshot/execution phase timings and file/hash/memory counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_timings: Option<VerifyPhaseTimings>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

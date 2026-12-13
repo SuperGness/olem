@@ -1344,8 +1344,10 @@ mod tests {
             .to_string();
         let resp = VerifyResponse {
             passed: false,
+            commands_succeeded: false,
             exit_code: 101,
             scope: olem_proto::VerifyScope::Full,
+            verified_scope: olem_proto::VerifiedCoverage::Uncovered,
             toolchain: "cargo".into(),
             executed_targets: vec!["cargo test".into()],
             executed_test_count: Some(3),
@@ -1370,6 +1372,7 @@ mod tests {
             diagnostic_snapshot: None,
             mutation_report: None,
             persistence_warning: None,
+            phase_timings: None,
         };
 
         let specs = verify_failure_read_specs(root, &resp);
@@ -1462,8 +1465,10 @@ mod tests {
             error: None,
             verify_report: Some(VerifyResponse {
                 passed: false,
+                commands_succeeded: false,
                 exit_code: 101,
                 scope: olem_proto::VerifyScope::Affected,
+                verified_scope: olem_proto::VerifiedCoverage::Uncovered,
                 toolchain: "cargo".into(),
                 executed_targets: vec!["cargo test".into()],
                 executed_test_count: Some(1),
@@ -1488,6 +1493,7 @@ mod tests {
                 diagnostic_snapshot: None,
                 mutation_report: None,
                 persistence_warning: None,
+            phase_timings: None,
             }),
         };
         assert_eq!(
@@ -1536,8 +1542,10 @@ assertion `left == right` failed
 ";
         let resp = VerifyResponse {
             passed: false,
+            commands_succeeded: false,
             exit_code: 101,
             scope: olem_proto::VerifyScope::Full,
+            verified_scope: olem_proto::VerifiedCoverage::Uncovered,
             toolchain: "cargo".into(),
             executed_targets: vec!["cargo test".into()],
             executed_test_count: Some(2),
@@ -1562,6 +1570,7 @@ assertion `left == right` failed
             diagnostic_snapshot: None,
             mutation_report: None,
             persistence_warning: None,
+            phase_timings: None,
         };
         let specs = verify_failure_read_specs(root, &resp);
         assert!(
@@ -1679,8 +1688,10 @@ assertion `left == right` failed
             error: None,
             verify_report: Some(VerifyResponse {
                 passed: false,
+                commands_succeeded: false,
                 exit_code: 101,
                 scope: olem_proto::VerifyScope::Affected,
+                verified_scope: olem_proto::VerifiedCoverage::Uncovered,
                 toolchain: "cargo".into(),
                 executed_targets: vec!["cargo test".into()],
                 executed_test_count: Some(1),
@@ -1705,6 +1716,7 @@ assertion `left == right` failed
                 diagnostic_snapshot: None,
                 mutation_report: None,
                 persistence_warning: None,
+            phase_timings: None,
             }),
         };
         let specs = apply_failure_read_specs(root, &req, &resp);
@@ -1748,8 +1760,10 @@ assertion `left == right` failed
         .unwrap();
         let resp = VerifyResponse {
             passed: false,
+            commands_succeeded: false,
             exit_code: 101,
             scope: olem_proto::VerifyScope::Full,
+            verified_scope: olem_proto::VerifiedCoverage::Uncovered,
             toolchain: "cargo".into(),
             executed_targets: vec!["cargo test".into()],
             executed_test_count: Some(1),
@@ -1774,6 +1788,7 @@ assertion `left == right` failed
             diagnostic_snapshot: None,
             mutation_report: None,
             persistence_warning: None,
+            phase_timings: None,
         };
         let specs = verify_failure_read_specs(root, &resp);
         assert!(specs.iter().any(|s| s == "src/pipeline.rs"), "1-hop pipeline missing: {specs:?}");

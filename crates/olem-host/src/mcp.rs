@@ -6,7 +6,7 @@ use olem_proto::{
     ApplyRequest, ApplyResponse, CodeModeRequest, CodeModeStatus,
     DEFAULT_TOTAL_INLINE_CAP_BYTES, DaemonRequest, DaemonResponse, EditStatus, ExploreRequest,
     ExploreResponse, ExploreResultItem, FileSliceResult, HostKind, ImpactRequest, ImpactResponse, Lock, OlemMode,
-    VerifyRequest, VerifyResponse, VerifyStatus,
+    VerifyRequest, VerifyResponse, VerifyScope, VerifyStatus,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -681,10 +681,30 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
     } else if v.zero_tests_executed {
         let uncov = if v.uncovered_scope.is_empty() { "none listed".into() } else { v.uncovered_scope.join(", ") };
         lines.push(format!(
-            "[E_ZERO_TESTS_MATCHED] verify: ZERO tests executed (uncovered: {uncov}) — run scope=\"full\" or provide explicit test commands"
+            "[E_ZERO_TESTS_MATCHED] verify: ZERO tests executed for {cmds} (tests=0, uncovered: {uncov}) — run automatic scope=\"full\" or a filter matching >=1 test"
         ));
     } else if v.passed {
-        let cnt = v.executed_test_count.map_or_else(|| "passed".into(), |n| format!("{n} tests passed"));
+        let is_explicit = v.verified_scope == olem_proto::VerifiedCoverage::ExplicitCommands;
+        let cnt = match v.executed_test_count {
+            Some(n) => format!("{n} tests passed"),
+            None if is_explicit => "explicit command succeeded (no test count reported)".into(),
+            None => "passed".into(),
+        };
+        let scope_str = match v.scope {
+            VerifyScope::Affected => "affected",
+            VerifyScope::Full => "full",
+        };
+        let verified_str = match v.verified_scope {
+            olem_proto::VerifiedCoverage::FullSuite => "full_suite",
+            olem_proto::VerifiedCoverage::AffectedTargets => "affected_targets",
+            olem_proto::VerifiedCoverage::ExplicitCommands => "explicit_commands",
+            olem_proto::VerifiedCoverage::Uncovered => "uncovered",
+        };
+        let uncov_str = if v.uncovered_scope.is_empty() {
+            "uncovered=none".to_string()
+        } else {
+            format!("uncovered=[{}]", v.uncovered_scope.join(", "))
+        };
         let flags: Vec<&str> = [
             v.snapshot_isolated.then_some("isolated snapshot"),
             v.write_fenced.then_some("write-fenced"),
@@ -693,43 +713,79 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
         .flatten()
         .collect();
         let flag_str = if flags.is_empty() { String::new() } else { format!(", {}", flags.join(", ")) };
-        lines.push(format!("verify PASSED: {cmds} → {cnt} ({secs:.1}s{flag_str})"));
+        let (header_label, stop_note) = if is_explicit {
+            (
+                "verify PASSED (explicit commands only)",
+                " — only specified command(s) ran; workspace test suite was not verified",
+            )
+        } else if v.verified_scope == olem_proto::VerifiedCoverage::FullSuite
+            && v.uncovered_scope.is_empty()
+            && v.executed_test_count.is_some_and(|n| n > 0)
+        {
+            (
+                "verify PASSED",
+                " — full scope verified; do not re-run tests unless files change",
+            )
+        } else if v.uncovered_scope.is_empty() && v.executed_test_count.is_some_and(|n| n > 0) {
+            (
+                "verify PASSED",
+                " — stop repeating verification if affected scope satisfies task and files remain unchanged",
+            )
+        } else {
+            ("verify PASSED", "")
+        };
+        lines.push(format!(
+            "{header_label}: {cmds} [scope={scope_str}, verified={verified_str}, {uncov_str}] → {cnt} ({secs:.1}s{flag_str}){stop_note}"
+        ));
     } else {
         lines.push(format!("verify FAILED: {cmds} exit={} ({secs:.1}s)", v.exit_code));
-        let cleaned = strip_verify_internal_banners(&v.output);
-        if !cleaned.trim().is_empty() {
-            lines.push(olem_firewall::focus_failure_windows(cleaned.trim(), 3_000));
-        }
+        let cleaned = strip_zero_test_cargo_blocks(strip_verify_internal_banners(&v.output));
+        let focused = if !cleaned.trim().is_empty() {
+            let f = olem_firewall::focus_failure_windows(cleaned.trim(), 3_000);
+            lines.push(f.clone());
+            f
+        } else {
+            String::new()
+        };
         if let Some(ref diag) = v.diagnostic_snapshot {
-            let mut d = format!("diagnostic ({:?}): {}", diag.diagnostic_source, diag.reason);
-            if let Some(ref ft) = diag.failed_test {
-                d.push_str(&format!(" | test={ft}"));
-            }
-            lines.push(d);
-            for fr in diag.frames.iter().take(3) {
-                let loc = match (&fr.file, fr.line) {
-                    (Some(f), Some(l)) => format!(" {f}:{l}"),
-                    (Some(f), None) => format!(" {f}"),
-                    _ => String::new(),
-                };
-                lines.push(format!("  frame: {}{loc}", fr.function));
-                if !fr.locals.is_empty() {
-                    let vars: Vec<String> = fr
-                        .locals
-                        .iter()
-                        .take(5)
-                        .map(|v| format!("{}={}", v.name, v.value))
-                        .collect();
-                    lines.push(format!("    locals: {}", vars.join(", ")));
-                }
-            }
+            let has_locals = diag.frames.iter().any(|fr| !fr.locals.is_empty());
             let shown = diag
                 .source_slice
                 .iter()
                 .map(|s| s.trim())
                 .find(|s| !s.is_empty())
                 .is_some_and(|first| cleaned.contains(first));
-            if !diag.source_slice.is_empty() && !shown {
+            let need_slice = !diag.source_slice.is_empty() && !shown;
+            let reason_head = diag.reason.split('|').next().unwrap_or(&diag.reason).trim();
+            let redundant_fallback = diag.diagnostic_source == olem_proto::DiagnosticSource::FallbackBacktraceSlice
+                && !has_locals
+                && !need_slice
+                && (focused.contains("panicked at ") || (!reason_head.is_empty() && focused.contains(reason_head)));
+            if !redundant_fallback {
+                let mut d = format!("diagnostic ({:?}): {}", diag.diagnostic_source, diag.reason);
+                if let Some(ref ft) = diag.failed_test {
+                    d.push_str(&format!(" | test={ft}"));
+                }
+                lines.push(d);
+                for fr in diag.frames.iter().take(3) {
+                    let loc = match (&fr.file, fr.line) {
+                        (Some(f), Some(l)) => format!(" {f}:{l}"),
+                        (Some(f), None) => format!(" {f}"),
+                        _ => String::new(),
+                    };
+                    lines.push(format!("  frame: {}{loc}", fr.function));
+                    if !fr.locals.is_empty() {
+                        let vars: Vec<String> = fr
+                            .locals
+                            .iter()
+                            .take(5)
+                            .map(|v| format!("{}={}", v.name, v.value))
+                            .collect();
+                        lines.push(format!("    locals: {}", vars.join(", ")));
+                    }
+                }
+            }
+            if need_slice {
                 if let (Some(f), Some(s), Some(e), Some(rev)) = (
                     diag.source_file.as_deref(),
                     diag.source_start_line,
@@ -1239,6 +1295,30 @@ pub fn render_explore_mcp_text_for_root(resp: &ExploreResponse, root: Option<&Pa
     parts.extend(resp.results.iter().filter_map(render_explore_item_text));
     parts.extend(format_redacted_paths_section(&resp.redacted_paths, root));
     if parts.is_empty() { "[No explore results]".into() } else { parts.join("\n\n") }
+}
+
+fn strip_zero_test_cargo_blocks(raw: &str) -> String {
+    let src: Vec<&str> = raw.lines().collect();
+    let mut out: Vec<&str> = Vec::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < src.len() {
+        if src[i].trim() == "running 0 tests" {
+            let mut j = i + 1;
+            while j < src.len() && src[j].trim().is_empty() {
+                j += 1;
+            }
+            if j < src.len() && src[j].trim().starts_with("test result: ok. 0 passed; 0 failed;") {
+                i = j + 1;
+                while i < src.len() && src[i].trim().is_empty() {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        out.push(src[i]);
+        i += 1;
+    }
+    out.join("\n")
 }
 
 enum GroupedImpactEdge<'a> {
@@ -3597,4 +3677,40 @@ mod tests {
         assert!(std::fs::read_to_string(wt_b.join("src/lib.rs")).unwrap().contains("{ 1 }"));
         assert!(std::fs::read_to_string(main_repo.join("src/lib.rs")).unwrap().contains("{ 1 }"));
     }
+    #[tokio::test]
+    async fn mcp_verify_distinguishes_explicit_commands_and_zero_tests_from_full_suite() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("test_always_fail.py"),
+            "import unittest\nclass T(unittest.TestCase):\n    def test_fail(self): self.assertEqual(1, 2)\n",
+        )
+        .unwrap();
+        let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
+
+        let McpCallOutcome::Ok(ok_explicit) = srv
+            .handle_tool_call(
+                "olem_verify",
+                call_args(json!({ "scope": "full", "commands": ["python3 -c \"print('compile ok')\""] })),
+            )
+            .await
+        else {
+            panic!("explicit check command should succeed");
+        };
+        assert!(ok_explicit.contains("verify PASSED (explicit commands only)"), "{ok_explicit}");
+        assert!(ok_explicit.contains("verified=explicit_commands"), "{ok_explicit}");
+        assert!(!ok_explicit.contains("full scope verified"), "{ok_explicit}");
+
+        let zero_out = srv
+            .handle_tool_call(
+                "olem_verify",
+                call_args(json!({ "scope": "full", "commands": ["python3 -m unittest -k no_such_case_xyz"] })),
+            )
+            .await;
+        let McpCallOutcome::ToolError(zero_txt) = zero_out else {
+            panic!("0-test explicit test command must return ToolError, got {zero_out:?}");
+        };
+        assert!(zero_txt.contains("[E_ZERO_TESTS_MATCHED]") && zero_txt.contains("tests=0"), "{zero_txt}");
+    }
+
 }
