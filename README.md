@@ -326,6 +326,10 @@ olem verify --root . --scope affected --changed crates/olem-edit/src/lib.rs
 
 ---
 
+## 测试与评估
+
+[功能与性能测试方案](docs/benchmark.md) 包含四宿主配对实验、功能验收、引擎基准、随机排期和结果判定方法。
+
 ## 平台支持
 
 | 平台 | 守护进程通信 | 验证隔离 | 写围栏 |
