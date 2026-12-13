@@ -3624,7 +3624,7 @@ impl OlemMcpServer {
             if delivered || (dynamic && !repo.is_git_repo) {
                 return None;
             }
-            let l0 = olem_graph::build_l0_map_fast(&repo.worktree_root, 640, 6);
+            let l0 = olem_graph::build_l0_map_fast(&repo.worktree_root, 760, 6);
             if l0.total_files == 0 || l0.rendered.trim().is_empty() {
                 return None;
             }
@@ -5209,5 +5209,38 @@ mod tests {
             reqs.iter().any(|r| r.path == "tests/core_it.rs"),
             "affected external test must retain a candidate slot even with 6+ callers: {reqs:?}"
         );
+    }
+
+    #[test]
+    fn monorepo_l0_covers_all_9_packages_skipping_stubs_and_oversized_files() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        for idx in 0..9 {
+            let pkg = format!("pkg-{idx}");
+            let src = root.join("crates").join(&pkg).join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("lib.rs"), "pub mod core;\npub mod tiny;\n").unwrap();
+            std::fs::write(src.join("tiny.rs"), "pub fn helper() -> i32 { 1 }\n").unwrap();
+            let mut body = format!("pub const DEFAULT_LIMIT_{idx}: usize = {};\n", (idx + 1) * 64);
+            for line_no in 0..40 {
+                body.push_str(&format!("pub fn work_{idx}_{line_no}() -> usize {{ DEFAULT_LIMIT_{idx} }}\n"));
+            }
+            std::fs::write(src.join("core.rs"), body).unwrap();
+            if idx == 4 {
+                let huge = "pub fn giant() {}\n".repeat(9_000);
+                assert!(huge.len() > 128 * 1024);
+                std::fs::write(src.join("oversized.rs"), huge).unwrap();
+            }
+        }
+        let l0 = olem_graph::build_l0_map_fast(root, 760, 50);
+        for idx in 0..9 {
+            let expected_pkg = format!("crates/pkg-{idx}/src/core.rs");
+            assert!(
+                l0.rendered.contains(&expected_pkg),
+                "expected {expected_pkg} in 9-crate L0 map, got:\n{}",
+                l0.rendered
+            );
+        }
     }
 }

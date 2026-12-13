@@ -237,9 +237,13 @@ fn module_stem_for_rel(rel: &str) -> Option<String> {
 
 fn collect_import_identifiers(text: &str, out: &mut HashSet<String>) {
     for t in text.lines().take(120).map(str::trim_start) {
-        if !["use ", "pub use ", "mod ", "pub mod ", "import ", "from ", "#include"].iter().any(|p| t.starts_with(p)) { continue; }
+        let is_mod_decl = t.starts_with("mod ") || t.starts_with("pub mod ");
+        if !is_mod_decl && !["use ", "pub use ", "import ", "from ", "#include"].iter().any(|p| t.starts_with(p)) { continue; }
         for tok in t.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
-            if tok.len() >= 2 && !matches!(tok, "use" | "pub" | "crate" | "super" | "self" | "mod" | "import" | "from" | "as" | "std" | "core" | "include") {
+            if tok.len() >= 2
+                && !matches!(tok, "use" | "pub" | "crate" | "super" | "self" | "mod" | "import" | "from" | "as" | "std" | "include")
+                && (is_mod_decl || tok != "core")
+            {
                 out.insert(tok.into());
             }
         }
@@ -306,15 +310,36 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
         }
         for (idx, deg) in in_degrees.into_iter().enumerate() { scored_files[idx].0 += deg * 15; }
     }
+    let mut pkg_rep_count = 0usize;
     if total_files > 20 {
+        let file_lens: Vec<u64> = scored_files
+            .iter()
+            .map(|(score, _, path, _)| {
+                if *score < 0 {
+                    0
+                } else {
+                    std::fs::metadata(path).map_or(0, |m| m.len())
+                }
+            })
+            .collect();
         let mut order: Vec<usize> = (0..scored_files.len()).collect();
-        order.sort_by(|&ia, &ib| scored_files[ib].0.cmp(&scored_files[ia].0).then_with(|| scored_files[ia].1.cmp(&scored_files[ib].1)));
+        order.sort_by(|&ia, &ib| {
+            scored_files[ib]
+                .0
+                .cmp(&scored_files[ia].0)
+                .then_with(|| file_lens[ib].cmp(&file_lens[ia]))
+                .then_with(|| scored_files[ia].1.cmp(&scored_files[ib].1))
+        });
         let mut seen_pkgs: HashSet<String> = HashSet::new();
         for idx in order {
             if scored_files[idx].0 < 0 {
                 continue;
             }
-            let (rel, path) = (&scored_files[idx].1, &scored_files[idx].2);
+            let flen = file_lens[idx];
+            if flen == 0 || flen > MAX_L0_FAST_FILE_BYTES {
+                continue;
+            }
+            let rel = &scored_files[idx].1;
             let fname = rel.rsplit('/').next().unwrap_or(rel);
             let mut segs = rel.split('/');
             let Some((top, pkg)) = segs.next().zip(segs.next()).filter(|(t, _)| matches!(*t, "crates" | "packages" | "apps" | "libs")) else {
@@ -324,23 +349,21 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
             if seen_pkgs.contains(&pkg_key) {
                 continue;
             }
-            if is_module_entry_filename(fname)
-                && std::fs::metadata(path).is_ok_and(|m| m.len() <= 2_200)
-            {
+            if is_module_entry_filename(fname) && flen <= 2_200 {
                 continue;
             }
             seen_pkgs.insert(pkg_key);
-            if scored_files[idx].0 < 40 {
-                scored_files[idx].0 = 42;
-            }
+            scored_files[idx].0 = scored_files[idx].0.max(45) + 1_000;
         }
+        pkg_rep_count = seen_pkgs.len();
     }
     let cmp_scored = |a: &(i32, String, PathBuf, GrammarId), b: &(i32, String, PathBuf, GrammarId)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
     let (base_header, partial_suffix) = (format!("[olem L0 map] toolchain={toolchain} files={total_files}"), format!(" ({budget_ms}ms-partial)"));
     let has_primary = scored_files.iter().any(|(_, rel, _, g)| !is_test_or_meta_rel(rel) && g.is_primary_code() && !is_aux_or_archive_rel(rel));
 
     let (mut body_lines, mut tail_files, mut outlined_dirs, mut nested_leaf_counts) = (Vec::new(), Vec::new(), HashSet::new(), HashMap::new());
-    let (sym_cap, other_reserve, total_scored) = (if total_files <= 20 { 6 } else { 2 }, (max_bytes / 5).min(300), scored_files.len());
+    let sym_cap = if total_files <= 20 { 6 } else if pkg_rep_count >= 6 { 1 } else { 2 };
+    let (other_reserve, total_scored) = ((max_bytes / 6).min(240), scored_files.len());
     let (mut scanned, mut attempts, mut nested_skips, mut sorted_end, mut idx) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut scan_timed_out, mut partial) = (false, false);
     let mut est_bytes = base_header.len() + 1 + if walk_timed_out { partial_suffix.len() } else { 0 };
