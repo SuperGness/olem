@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use olem_proto::{CodeModeRequest, CodeModeResponse, CodeModeStatus};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -187,36 +188,53 @@ async fn rss_exceeded(pid: Option<u32>) -> u64 {
     }
 }
 
-fn resolve_olem_worker_bin() -> Result<PathBuf> {
-    if let Ok(explicit) = std::env::var("OLEM_WORKER_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Ok(p);
-        }
+static EXE_IS_WORKER_HOST: AtomicBool = AtomicBool::new(false);
+
+/// Declares that this process's executable handles `__code-mode-worker`, so code mode can
+/// re-spawn it even when the binary is not named `olem`.
+pub fn mark_current_exe_as_worker_host() {
+    EXE_IS_WORKER_HOST.store(true, Ordering::Relaxed);
+}
+
+fn pick_worker_bin(
+    env_override: Option<PathBuf>,
+    exe: &Path,
+    exe_is_worker_host: bool,
+) -> Option<PathBuf> {
+    if let Some(p) = env_override
+        && p.is_file()
+    {
+        return Some(p);
     }
-    let exe = std::env::current_exe().context("cannot determine current_exe")?;
+    if exe_is_worker_host {
+        return Some(exe.to_path_buf());
+    }
     let exe_name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if exe_name == "olem" || exe_name == "olem.exe" {
-        return Ok(exe);
+        return Some(exe.to_path_buf());
     }
     // Inside `cargo test`, `current_exe()` is `target/{debug,release}/deps/<test-bin>`.
     // Look for the compiled sibling `target/{debug,release}/olem`!
-    if let Some(parent) = exe.parent() {
-        let cand_same = parent.join("olem");
-        if cand_same.is_file() {
-            return Ok(cand_same);
-        }
-        if let Some(grandparent) = parent.parent() {
-            let cand_up = grandparent.join("olem");
-            if cand_up.is_file() {
-                return Ok(cand_up);
-            }
-        }
+    let sibling = format!("olem{}", std::env::consts::EXE_SUFFIX);
+    let parent = exe.parent()?;
+    let cand_same = parent.join(&sibling);
+    if cand_same.is_file() {
+        return Some(cand_same);
     }
-    anyhow::bail!(
-        "could not locate `olem` worker binary (current_exe={}); set OLEM_WORKER_BIN or run `cargo build -p olem-cli`",
-        exe.display()
-    )
+    let cand_up = parent.parent()?.join(&sibling);
+    cand_up.is_file().then_some(cand_up)
+}
+
+fn resolve_olem_worker_bin() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("cannot determine current_exe")?;
+    let env_override = std::env::var_os("OLEM_WORKER_BIN").map(PathBuf::from);
+    pick_worker_bin(env_override, &exe, EXE_IS_WORKER_HOST.load(Ordering::Relaxed)).with_context(|| {
+        let dir = exe.parent().unwrap_or(&exe).display();
+        format!(
+            "could not locate `olem` worker binary (current_exe={}; searched OLEM_WORKER_BIN, the executable itself, `olem` in {dir} and its parent); set OLEM_WORKER_BIN or run `cargo build -p olem-cli`",
+            exe.display()
+        )
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -817,6 +835,51 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context as TaskContext, Poll};
     use tokio::io::ReadBuf;
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("olem-pick-worker-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn pick_worker_bin_prefers_marked_exe_then_sibling_then_none() {
+        let dir = scratch_dir("a");
+        let renamed = dir.join("my-olem-fork");
+        std::fs::write(&renamed, b"").unwrap();
+        assert_eq!(pick_worker_bin(None, &renamed, true), Some(renamed.clone()));
+        assert_eq!(pick_worker_bin(None, &renamed, false), None);
+
+        let sibling = dir.join(format!("olem{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&sibling, b"").unwrap();
+        assert_eq!(pick_worker_bin(None, &renamed, false), Some(sibling.clone()));
+
+        let deps = dir.join("deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        let harness = deps.join("x-123");
+        std::fs::write(&harness, b"").unwrap();
+        assert_eq!(pick_worker_bin(None, &harness, false), Some(sibling.clone()));
+
+        let env_bin = dir.join("env-worker");
+        std::fs::write(&env_bin, b"").unwrap();
+        assert_eq!(pick_worker_bin(Some(env_bin.clone()), &harness, true), Some(env_bin));
+        assert_eq!(
+            pick_worker_bin(Some(dir.join("missing")), &harness, true),
+            Some(harness)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pick_worker_bin_returns_none_when_nothing_matches() {
+        let dir = scratch_dir("b");
+        let exe = dir.join("deps").join("x-1");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        assert_eq!(pick_worker_bin(None, &exe, false), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn invalid_policy_requests_are_responses_not_panics_or_spawns() {

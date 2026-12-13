@@ -403,6 +403,7 @@ fn main() -> Result<()> {
     if raw_args.get(1).map(String::as_str) == Some("__code-mode-worker") {
         return olem_sandbox::run_worker_stdio();
     }
+    olem_sandbox::mark_current_exe_as_worker_host();
     if raw_args.get(1).map(String::as_str) == Some("hook") {
         let event = raw_args.get(2).map(String::as_str).unwrap_or("");
         let mut host = "auto";
