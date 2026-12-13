@@ -232,31 +232,31 @@ fn codex_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
     let mut examples = Vec::new();
     if tools.contains(&"olem_verify") {
         examples.push(format!(
-            "- **Failing tests**: `await tools.mcp__olem__olem_verify({{scope:\"affected\"{cwd_kv}}})` ONLY for existing failures (skip before refactors)."
+            "- **Bugfix/tests**: `await tools.mcp__olem__olem_verify({{scope:\"affected\"{cwd_kv}}})` first on bugs/test failures (skip pre-refactor)."
         ));
     }
     if tools.contains(&"olem_explore") {
         examples.push(format!(
-            "- **Locate**: `await tools.mcp__olem__olem_explore({{queries:[{{kind:\"regex\",pattern:\"foo|bar\",path:\"pkg\"}}]{cwd_kv}}})` (`lexical`|`regex`|`files`|`git`; scope `path` to named crate/dir; smart-case; cite `Ldef`)."
+            "- **Locate**: `await tools.mcp__olem__olem_explore({{queries:[{{kind:\"regex\",pattern:\"const |DEFAULT_|foo\",path:\"pkg\"}}]{cwd_kv}}})` (`lexical`|`regex`|`files`|`git`; scope `path`; add `const |DEFAULT_` for defaults/limits; cite `Ldef`)."
         ));
     }
     if tools.contains(&"olem_impact") {
         examples.push(format!(
-            "- **Signature/schema**: `await tools.mcp__olem__olem_impact({{symbols:[\"sym\"],paths:[\"path\"]{cwd_kv}}})` first (1&2-hop callers + `rev` slices -> edit via `olem_apply`; co-edit `Git Co-Changes` if schema changed)."
+            "- **Impact**: `await tools.mcp__olem__olem_impact({{symbols:[\"sym\"],paths:[\"path\"]{cwd_kv}}})` first on signature/schema (1&2-hop + `rev` slices -> `olem_apply`; co-edit `Git Co-Changes` on schema change)."
         ));
     }
     if tools.contains(&"olem_code_mode") {
         examples.push(format!(
-            "- **TS batch**: `await tools.mcp__olem__olem_code_mode({{code:\"return olem.outline(['src/lib.rs']);\"{cwd_kv}}})`."
+            "- **TS**: `await tools.mcp__olem__olem_code_mode({{code:\"return olem.outline(['src/lib.rs']);\"{cwd_kv}}})`."
         ));
     }
     if tools.contains(&"olem_apply") {
         examples.push(format!(
-            "- **Edit**: `await tools.mcp__olem__olem_apply({{edits:[{{path:\"a.rs\",start_line:1,end_line:5,rev:\"a1b2c3\",replacement:\"fn f(){{}}\\n\"}}],verify:\"affected\"{cwd_kv}}})` (`\"full\"` for workspace `cargo test`; 1-3L `target`/`blocks`; atomic default, `best_effort:true` if independent). Stop on `verify PASSED`."
+            "- **Edit**: `await tools.mcp__olem__olem_apply({{edits:[{{path:\"a.rs\",start_line:1,end_line:5,rev:\"a1b2c3\",replacement:\"fn f(){{}}\\n\"}}],verify:\"affected\"{cwd_kv}}})` (`\"full\"` for workspace `cargo test`; 1-3L `target`/`blocks`; `best_effort:true` if independent). Stop on `verify PASSED`."
         ));
     }
     format!(
-        "{CLAUDE_BLOCK_START}\n## Olem (Codex, mode={}, v{})\n\nCall {} directly on Turn 1 (do not pre-list `tools`; skip shell `rg`/`git`/tests; `.env` -> `[Redacted sensitive paths]`).{global_cwd_hint} Only on `ReferenceError`, check `Object.keys(tools).filter(k=>k.startsWith(\"mcp__olem__\"))` once; on policy denial, use native tools.\n{}\n{CLAUDE_BLOCK_END}",
+        "{CLAUDE_BLOCK_START}\n## Olem (Codex, mode={}, v{})\n\nJS tools: {} — call ONLY the needed tool on Turn 1 (no `tools` listing; skip shell `rg`/`git`/tests; `.env`/`.env.example` -> `[Redacted sensitive paths]`).{global_cwd_hint} On `ReferenceError`, check `Object.keys(tools).filter(k=>k.startsWith(\"mcp__olem__\"))` once; on denial, use native.\n{}\n{CLAUDE_BLOCK_END}",
         mode.as_str(),
         env!("CARGO_PKG_VERSION"),
         full_names.join(", "),
