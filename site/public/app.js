@@ -61,42 +61,363 @@ async function copy(text, btn) {
   }
 }
 
-/* ---------------- Chrome: theme, nav, reveal, copy ---------------- */
+/* ---------------- Chrome: theme, nav, ribbon, copy ---------------- */
 function initChrome() {
-  $("#theme-toggle").addEventListener("click", () => {
-    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-    document.documentElement.dataset.theme = next;
-    localStorage.setItem("olem-theme", next);
-    dispatchEvent(new Event("themechange"));
-  });
-  // Bar: gains a rule once the page scrolls; nav highlights the current section.
-  const nav = $("#nav");
-  const links = $$(".nav-links a");
-  const GROUP = { hero: "", "race-sec": "bench", flow: "flow", bench: "bench", honest: "bench", features: "features", safety: "features", hosts: "hosts", evolution: "hosts", install: "install", method: "method" };
-  let ticking = false;
-  const onScroll = () => {
-    ticking = false;
-    nav.classList.toggle("is-scrolled", scrollY > 8);
-    let cur = null;
-    for (const s of $$(".section[id]")) if (s.getBoundingClientRect().top < 160) cur = s.id;
-    links.forEach((a) => a.classList.toggle("active", a.getAttribute("href") === "#" + GROUP[cur]));
-  };
-  addEventListener("scroll", () => { if (!ticking) (ticking = true), requestAnimationFrame(onScroll); }, { passive: true });
-  onScroll();
+  initTheme();
+  initNav();
+  initQr();
   $$("[data-copy]").forEach((b) => b.addEventListener("click", () => copy(b.dataset.copy, b)));
   initInstall();
   initPipeline();
   initFlow();
   initGraph();
+  initHeroParallax();
   initSpotlight();
+  initMagnetic();
+  initCursorField();
+  initTicker();
+  initTilt();
+  initCmdk();
   $$("[data-scramble]").forEach((el) => scrambleIO.observe(el));
 }
 
-const revealer = "IntersectionObserver" in window
-  ? new IntersectionObserver((es) => es.forEach((e) => e.isIntersecting && (e.target.classList.add("in"), revealer.unobserve(e.target))), { rootMargin: "0px 0px -8% 0px" })
+// One rAF-throttled scroll/resize pass shared by every scroll-linked effect.
+const onScrollFrame = (() => {
+  const fns = [];
+  let queued = false;
+  const run = () => {
+    queued = false;
+    const y = scrollY;
+    fns.forEach((f) => f(y));
+  };
+  const kick = () => queued || ((queued = true), requestAnimationFrame(run));
+  addEventListener("scroll", kick, { passive: true });
+  addEventListener("resize", kick, { passive: true });
+  return (fn) => (fns.push(fn), fn(scrollY));
+})();
+
+// The new theme grows out of the toggle as a circle where View Transitions exist.
+function initTheme() {
+  const btn = $("#theme-toggle");
+  const flip = () => {
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    localStorage.setItem("olem-theme", next);
+    dispatchEvent(new Event("themechange"));
+  };
+  btn.addEventListener("click", () => {
+    if (reduceMotion || !document.startViewTransition) return flip();
+    const r = btn.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+    const R = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y));
+    document.startViewTransition(flip).ready.then(() => document.documentElement.animate(
+      { clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${R}px at ${x}px ${y}px)`] },
+      { duration: 720, easing: "cubic-bezier(.65, 0, .35, 1)", pseudoElement: "::view-transition-new(root)" },
+    ));
+  });
+}
+
+// Bar folds the ribbon away once the page scrolls; a pill slides to the current section (or the hovered link).
+function initNav() {
+  const nav = $("#nav"), box = $(".nav-links"), ind = $(".nav-ind");
+  const links = $$("a", box), sections = $$(".section[id]");
+  const GROUP = { hero: "", "race-sec": "bench", flow: "flow", bench: "bench", honest: "bench", features: "features", safety: "features", hosts: "hosts", evolution: "hosts", install: "install", method: "method" };
+  let active = null, hover = null;
+  const place = () => {
+    const a = hover || active;
+    ind.classList.toggle("on", !!a);
+    if (!a) return;
+    ind.style.setProperty("--x", a.offsetLeft + "px");
+    ind.style.setProperty("--w", a.offsetWidth + "px");
+  };
+  links.forEach((a) => a.addEventListener("pointerenter", () => ((hover = a), place())));
+  box.addEventListener("pointerleave", () => ((hover = null), place()));
+  document.fonts?.ready.then(place);
+  onScrollFrame((y) => {
+    nav.classList.toggle("is-scrolled", y > 8);
+    const max = document.documentElement.scrollHeight - innerHeight;
+    nav.style.setProperty("--sp", max > 0 ? Math.min(1, y / max).toFixed(4) : 0);
+    let cur = null;
+    for (const s of sections) if (s.getBoundingClientRect().top < 160) cur = s.id;
+    const next = links.find((a) => a.getAttribute("href") === "#" + GROUP[cur]) || null;
+    if (next !== active) {
+      active?.classList.remove("active");
+      (active = next)?.classList.add("active");
+    }
+    place();
+  });
+}
+
+// WeChat group QR: stays hidden until the image actually loads, so a missing file never shows a broken entry.
+function initQr() {
+  const img = $("#qr-img"), box = $("#qr"), btn = $("#qr-btn");
+  if (!img) return;
+  const ok = () => img.naturalWidth > 0 && document.documentElement.classList.add("has-qr");
+  if (img.complete) ok();
+  else img.addEventListener("load", ok, { once: true });
+  let pinned = false, timer = 0;
+  const isOpen = () => box.classList.contains("open");
+  const set = (open) => {
+    clearTimeout(timer);
+    box.classList.toggle("open", open);
+    btn.setAttribute("aria-expanded", open);
+    pinned = open && pinned;
+  };
+  btn.addEventListener("click", () => {
+    const pin = !pinned;
+    pinned = pin;
+    set(pin);
+  });
+  if (matchMedia("(hover: hover)").matches) {
+    box.addEventListener("pointerenter", () => (clearTimeout(timer), (timer = setTimeout(() => set(true), 120))));
+    box.addEventListener("pointerleave", () => pinned || (clearTimeout(timer), (timer = setTimeout(() => set(false), 240))));
+  }
+  document.addEventListener("pointerdown", (e) => isOpen() && !box.contains(e.target) && set(false));
+  document.addEventListener("keydown", (e) => e.key === "Escape" && isOpen() && (set(false), btn.focus()));
+  onScrollFrame((y) => y > 8 && isOpen() && set(false));
+  addEventListener("qr:open", () => ((pinned = true), set(true), btn.focus()));
+}
+
+// Hero copy drifts up and fades while the graph sinks behind it.
+function initHeroParallax() {
+  const hero = $("#hero");
+  if (reduceMotion || !hero) return;
+  let last = -1;
+  onScrollFrame((y) => {
+    const p = Math.min(1, Math.max(0, y / hero.offsetHeight));
+    if (p !== last) hero.style.setProperty("--hp", (last = p).toFixed(4));
+  });
+}
+
+function initMagnetic() {
+  if (reduceMotion || !matchMedia("(hover: hover)").matches) return;
+  $$("[data-magnetic]").forEach((el) => {
+    el.addEventListener("pointermove", (e) => {
+      const r = el.getBoundingClientRect();
+      const x = (e.clientX - r.left - r.width / 2) * 0.1, y = (e.clientY - r.top - r.height / 2) * 0.28;
+      el.style.translate = `${x.toFixed(1)}px ${y.toFixed(1)}px`;
+    });
+    el.addEventListener("pointerleave", () => (el.style.translate = ""));
+  });
+}
+
+const fine = matchMedia("(hover: hover) and (pointer: fine)").matches;
+
+// Dot grid + footer wordmark light both follow the cursor; vars are scoped so only those subtrees restyle.
+function initCursorField() {
+  const grid = $(".cursor-grid"), mark = $(".wordmark");
+  if (reduceMotion || !fine || !grid) return;
+  let x = 0, y = 0, queued = false;
+  const paint = () => {
+    queued = false;
+    for (const el of [grid, mark]) {
+      el?.style.setProperty("--cx", x + "px");
+      el?.style.setProperty("--cy", y + "px");
+    }
+  };
+  document.addEventListener("pointermove", (e) => {
+    x = e.clientX; y = e.clientY;
+    grid.classList.add("on");
+    if (!queued) (queued = true), requestAnimationFrame(paint);
+  }, { passive: true });
+  document.documentElement.addEventListener("pointerleave", () => grid.classList.remove("on"));
+}
+
+// Fake-but-plausible tool log; scroll speed pushes it faster, scrolling up runs it backwards.
+const TICKER = [
+  ["olem_explore", "2 queries · 7 hits · 38 ms"],
+  ["olem_impact", "settle_batch → 3 callers · 2 hops"],
+  ["firewall", ".env.production", "已拦截", "bad"],
+  ["olem_apply", "4 files · AST gate ✓", "committed"],
+  ["redact", "OPENAI_API_KEY=sk-••••••••"],
+  ["olem_verify", "cargo test · snapshot · Seatbelt", "PASSED"],
+  ["cache", "lib.rs L1–40 未变化，不重复返回"],
+  ["fold", "log 39,371 B → 1,746 B"],
+  ["txn", "prepare · fsync · check · rename", "✓"],
+  ["code_mode", "QuickJS · 64 MB · 1 round trip"],
+  ["daemon", "3 worktrees · 1 index · WAL"],
+  ["olem_apply", "parser.rs:28 MISSING \"}\"", "aborted_ast", "bad"],
+];
+function initTicker() {
+  const track = $("#ticker");
+  if (!track) return;
+  const row = TICKER.map(([k, v, tag, cls]) => `<span class="tk"><b>${esc(k)}</b>${esc(v)}${tag ? `<em class="${cls || ""}">${esc(tag)}</em>` : ""}</span>`).join("");
+  track.innerHTML = row + row;
+  const anim = track.getAnimations?.()[0];
+  if (reduceMotion || !anim) return;
+  let lastY = scrollY, lastT = performance.now(), rate = 1, target = 1, raf = 0;
+  const step = () => {
+    target += (1 - target) * 0.04;
+    rate += (target - rate) * 0.12;
+    anim.playbackRate = rate;
+    raf = Math.abs(rate - 1) > 0.01 || Math.abs(target - 1) > 0.01 ? requestAnimationFrame(step) : ((anim.playbackRate = 1), 0);
+  };
+  onScrollFrame((y) => {
+    const now = performance.now(), v = (y - lastY) / Math.max(16, now - lastT);
+    lastY = y; lastT = now;
+    target = Math.max(-6, Math.min(10, 1 + v * 5));
+    if (!raf) raf = requestAnimationFrame(step);
+  });
+}
+
+function initTilt() {
+  if (reduceMotion || !fine) return;
+  $$(".host, .pipeline .tool").forEach((el) => {
+    el.addEventListener("pointermove", (e) => {
+      const r = el.getBoundingClientRect();
+      const x = (e.clientX - r.left) / r.width - 0.5, y = (e.clientY - r.top) / r.height - 0.5;
+      el.classList.add("tilting");
+      el.style.setProperty("--ry", (x * 9).toFixed(2) + "deg");
+      el.style.setProperty("--rx", (-y * 9).toFixed(2) + "deg");
+    });
+    el.addEventListener("pointerleave", () => {
+      el.classList.remove("tilting");
+      el.style.removeProperty("--rx");
+      el.style.removeProperty("--ry");
+    });
+  });
+}
+
+/* ---------------- Command palette ---------------- */
+const SECTION_CMDS = [
+  ["#flow", "执行流程", "一次调用是怎么走完的", "flow how runs liucheng"],
+  ["#race-sec", "回放", "同一个任务，两种做法", "replay race huifang"],
+  ["#bench", "实测结果", "360 次运行 · 288 格判定", "benchmark heatmap shice"],
+  ["#explorer", "按场景查看", "每个场景的区间和中位数", "explorer scenario changjing"],
+  ["#honest", "不利结果", "失分、超时与失败", "losses honest buli"],
+  ["#features", "五个 MCP 工具", "explore · impact · apply · verify · code_mode", "tools mcp gongju"],
+  ["#safety", "凭据与确定性检查", "S5 假凭据泄漏统计", "safety firewall anquan"],
+  ["#hosts", "支持的宿主", "Claude Code · Codex · Antigravity · DSH", "hosts suzhu"],
+  ["#arch", "代码结构", "九个 crate", "arch crate jiegou"],
+  ["#install", "安装", "npm · curl · PowerShell · Homebrew · Cargo", "install anzhuang"],
+  ["#method", "测试方法", "控制变量与报告结论", "method fangfa"],
+];
+function initCmdk() {
+  const dlg = $("#cmdk"), input = $("#cmdk-input"), list = $("#cmdk-list");
+  if (!dlg?.showModal) return;
+  const mac = /Mac|iP(hone|ad)/.test(navigator.platform || navigator.userAgent);
+  $$("[data-mod]").forEach((k) => (k.textContent = mac ? "⌘K" : "Ctrl K"));
+  const go = (hash) => $(hash)?.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth" });
+  const cmds = [
+    ...SECTION_CMDS.map(([hash, t, h, k]) => ({ g: "章节", ic: "#", t, h, k, run: () => go(hash) })),
+    { g: "操作", ic: "$", t: "复制安装命令", h: "npx -y @olemer/cli setup", k: "copy install npx fuzhi", run: () => copy("npx -y @olemer/cli setup") },
+    { g: "操作", ic: "$", t: "复制 olem doctor", h: "检查安装结果", k: "copy doctor fuzhi", run: () => copy("olem doctor") },
+    { g: "操作", ic: "◐", t: "切换明暗主题", h: "深色 / 浅色", k: "theme dark light zhuti", run: () => $("#theme-toggle").click() },
+    { g: "操作", ic: "↻", t: "重放对比回放", h: "原生工具 vs 接入 Olem", k: "replay race chongfang", run: () => (go("#race-sec"), setTimeout(() => $("#race-replay")?.click(), 700)) },
+    { g: "社区", ic: "◎", t: "微信交流群", h: "扫码加入", k: "wechat weixin qun qr", when: () => document.documentElement.classList.contains("has-qr"),
+      run: () => {
+        scrollTo({ top: 0, behavior: reduceMotion ? "auto" : "smooth" });
+        const t0 = performance.now();
+        const wait = () => (scrollY < 4 ? dispatchEvent(new Event("qr:open")) : performance.now() - t0 < 2000 && requestAnimationFrame(wait));
+        wait();
+      } },
+    { g: "链接", ic: "↗", t: "GitHub 仓库", h: "SuperGness/olem", k: "github repo", run: () => open("https://github.com/SuperGness/olem", "_blank", "noopener") },
+    { g: "链接", ic: "↗", t: "反馈问题", h: "GitHub Issues", k: "issue bug feedback fankui", run: () => open("https://github.com/SuperGness/olem/issues", "_blank", "noopener") },
+  ];
+  let shown = [], sel = 0;
+  // Subsequence match against the title or any single keyword; returns title indices to highlight, or null.
+  const sub = (str, q) => {
+    let i = 0;
+    for (const ch of q) if ((i = str.indexOf(ch, i) + 1) === 0) return false;
+    return true;
+  };
+  const match = (c, q) => {
+    if (!q) return [];
+    const words = (c.h + " " + c.k).toLowerCase().split(/[\s·/]+/);
+    if (!sub(c.t.toLowerCase(), q) && !words.some((w) => sub(w, q))) return null;
+    const hits = [];
+    let j = 0;
+    for (const ch of q) {
+      const at = c.t.toLowerCase().indexOf(ch, j);
+      if (at < 0) break;
+      hits.push(at); j = at + 1;
+    }
+    return hits;
+  };
+  const score = (c, q) => {
+    const t = c.t.toLowerCase(), all = (t + " " + c.h + " " + c.k).toLowerCase();
+    return t.startsWith(q) ? 0 : t.includes(q) ? 1 : all.includes(q) ? 2 : 3;
+  };
+  const render = () => {
+    const q = input.value.trim().toLowerCase().replace(/\s+/g, "");
+    shown = cmds.filter((c) => !c.when || c.when()).map((c) => ({ c, hits: match(c, q) })).filter((x) => x.hits);
+    if (q) shown.sort((a, b) => score(a.c, q) - score(b.c, q));
+    sel = Math.min(sel, Math.max(0, shown.length - 1));
+    let g = "";
+    list.innerHTML = shown.length ? shown.map(({ c, hits }, i) => {
+      const head = !q && c.g !== g ? `<li class="cmdk-group" role="presentation">${(g = c.g)}</li>` : "";
+      const t = [...c.t].map((ch, k) => (hits.includes(k) ? `<mark>${esc(ch)}</mark>` : esc(ch))).join("");
+      return `${head}<li class="cmdk-item" role="option" id="cmdk-${i}" data-i="${i}" aria-selected="${i === sel}"><span class="cmdk-ic" aria-hidden="true">${c.ic}</span><span class="cmdk-t">${t}</span><span class="cmdk-h">${esc(c.h)}</span></li>`;
+    }).join("") : `<li class="cmdk-empty" role="presentation">没有找到「${esc(input.value)}」</li>`;
+    input.setAttribute("aria-activedescendant", shown.length ? "cmdk-" + sel : "");
+  };
+  const select = (i) => {
+    if (!shown.length) return;
+    sel = (i + shown.length) % shown.length;
+    $$(".cmdk-item", list).forEach((li) => li.setAttribute("aria-selected", +li.dataset.i === sel));
+    input.setAttribute("aria-activedescendant", "cmdk-" + sel);
+    $("#cmdk-" + sel)?.scrollIntoView({ block: "nearest" });
+  };
+  const show = () => {
+    if (dlg.open) return;
+    input.value = "";
+    sel = 0;
+    render();
+    dlg.showModal();
+    input.focus();
+  };
+  const hide = (then) => {
+    if (!dlg.open || dlg.classList.contains("closing")) return;
+    if (reduceMotion) return dlg.close(), then?.();
+    dlg.classList.add("closing");
+    setTimeout(() => (dlg.classList.remove("closing"), dlg.close(), then?.()), 190);
+  };
+  const run = (i) => shown[i] && hide(shown[i].c.run);
+  $("#cmdk-open").addEventListener("click", show);
+  input.addEventListener("input", () => ((sel = 0), render()));
+  input.addEventListener("keydown", (e) => {
+    const d = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (d) return e.preventDefault(), select(sel + d);
+    if (e.key === "Enter") return e.preventDefault(), run(sel);
+  });
+  list.addEventListener("pointermove", (e) => {
+    const li = e.target.closest(".cmdk-item");
+    if (li && +li.dataset.i !== sel) select(+li.dataset.i);
+  });
+  list.addEventListener("click", (e) => {
+    const li = e.target.closest(".cmdk-item");
+    if (li) run(+li.dataset.i);
+  });
+  dlg.addEventListener("cancel", (e) => (e.preventDefault(), hide()));
+  dlg.addEventListener("click", (e) => e.target === dlg && hide());
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") return e.preventDefault(), dlg.open ? hide() : show();
+    if (e.key === "/" && !dlg.open && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName) && !document.activeElement?.isContentEditable) e.preventDefault(), show();
+  });
+}
+
+/* ---------------- Reveal ---------------- */
+// Splits a heading into per-glyph spans (latin runs stay whole so words never break apart).
+function splitText(el) {
+  if (el.querySelector(".ch")) return;
+  const text = el.textContent.trim();
+  let c = 0;
+  if (!el.hasAttribute("aria-hidden")) el.setAttribute("aria-label", text);
+  el.innerHTML = (text.match(/[\w.%+\-/]+|\s+|./gu) || []).map((t) =>
+    /^\s+$/.test(t) ? t : `<span class="ch" aria-hidden="true" style="--c:${c++}">${esc(t)}</span>`).join("");
+}
+const revealIO = "IntersectionObserver" in window
+  ? new IntersectionObserver((es) => es.filter((e) => e.isIntersecting).forEach((e, k) => {
+    const el = e.target;
+    revealIO.unobserve(el);
+    el.style.setProperty("--rd", Math.min(k, 6) * 80 + "ms");
+    el.classList.add("in");
+    // Hand the element back to its own transitions once the entrance has played.
+    if (el.hasAttribute("data-reveal")) setTimeout(() => el.removeAttribute("data-reveal"), 2400);
+  }), { rootMargin: "0px 0px -10% 0px" })
   : null;
 function reveal(root = document) {
-  $$(".reveal:not(.in)", root).forEach((n) => (revealer ? revealer.observe(n) : n.classList.add("in")));
+  $$('[data-reveal="split"]', root).forEach(splitText);
+  $$("[data-reveal]:not(.in), .reveal:not(.in)", root).forEach((n) => (revealIO ? revealIO.observe(n) : n.classList.add("in")));
 }
 
 /* ---------------- Hero race ---------------- */
@@ -390,7 +711,22 @@ function renderHeatmap(data) {
     tip.style.left = Math.max(10, Math.min(innerWidth - tw - 10, left)) + "px";
     tip.style.top = top + "px";
   };
-  $("#heatmap").addEventListener("mouseover", (e) => { const b = e.target.closest(".hm-cell"); if (b) show(b); });
+  // Hovering a cell sends a ripple through its neighbours, ring by ring.
+  const cols = keys.length;
+  let lastCell = null;
+  const ripple = (btn) => {
+    if (reduceMotion || btn === lastCell) return;
+    lastCell = btn;
+    const cells = $$(".hm-cell", btn.closest(".hm")), at = cells.indexOf(btn);
+    const r0 = Math.floor(at / cols), c0 = at % cols;
+    cells.forEach((c, i) => {
+      const d = Math.max(Math.abs(Math.floor(i / cols) - r0), Math.abs((i % cols) - c0));
+      if (d === 0 || d > 3) return;
+      c.animate([{ scale: 1, filter: "none" }, { scale: 1 - 0.1 * (4 - d) / 3, filter: "brightness(1.5)" }, { scale: 1, filter: "none" }],
+        { duration: 520, delay: d * 55, easing: "cubic-bezier(.34, 1.56, .64, 1)" });
+    });
+  };
+  $("#heatmap").addEventListener("mouseover", (e) => { const b = e.target.closest(".hm-cell"); if (b) show(b), ripple(b); });
   $("#heatmap").addEventListener("focusin", (e) => { const b = e.target.closest(".hm-cell"); if (b) show(b); });
   $("#heatmap").addEventListener("mouseleave", hide);
   $("#heatmap").addEventListener("focusout", hide);
@@ -585,6 +921,7 @@ function renderMethod(data) {
   if (ver) {
     setupVersion = ver;
     $("#hero-meta").textContent = `v${ver} · 开源`;
+    $("#ribbon-ver").textContent = `v${ver}`;
   }
 }
 
@@ -602,6 +939,7 @@ function renderKpis(data) {
   }
   $('[data-kpi="native"]').textContent = data.summary.native;
   $("#kpi-cells").textContent = `/${data.summary.cells}`;
+  $("#ribbon-text").textContent = `${data.hosts.length} 个宿主、${data.summary.cells} 格指标的 A/B 实测已公开，不利结果一并列出`;
   if (n) $("#kpi-note").textContent = `接入 Olem 前后对比。前三项是 ${n} 组「宿主 × 场景」中位数变化的中位数。`;
 }
 
@@ -876,27 +1214,25 @@ function initPipeline() {
 }
 
 /* ---------------- Motion helpers ---------------- */
-function countUp(el) {
-  const m = el.textContent.match(/^([^\d]*)([\d,.]+)(.*)$/);
-  if (!m || reduceMotion) return;
-  const [, pre, num, post] = m;
-  const target = parseFloat(num.replace(/,/g, ""));
-  if (!target) return;
-  const dec = (num.split(".")[1] || "").length, comma = num.includes(",");
-  const t0 = performance.now(), D = 1500;
-  const step = (now) => {
-    const p = Math.min(1, (now - t0) / D), e = 1 - Math.pow(1 - p, 4);
-    let v = (target * e).toFixed(dec);
-    if (comma) v = Number(v).toLocaleString("en-US");
-    el.textContent = pre + v + post;
-    if (p < 1) requestAnimationFrame(step);
-  };
-  requestAnimationFrame(step);
+// Digits roll into place like an odometer; each column spins once past its target, right to left.
+function odometer(el) {
+  const text = el.textContent.trim();
+  if (reduceMotion || !/\d/.test(text)) return;
+  const total = (text.match(/\d/g) || []).length;
+  const strip = [..."01234567890123456789"].map((d) => `<span>${d}</span>`).join("");
+  let n = 0;
+  el.setAttribute("aria-label", text);
+  el.innerHTML = [...text].map((c) => (/\d/.test(c)
+    ? `<span class="odo" aria-hidden="true"><span class="odo-s" style="--d:${c};--i:${total - 1 - n++}">${strip}</span></span>`
+    : `<span class="odo-c" aria-hidden="true">${esc(c)}</span>`)).join("");
+  // Hero KPIs fade in late; let their digits start rolling once they are visible.
+  if (el.closest(".kpis")) el.style.setProperty("--odo0", Math.max(0, 900 - performance.now()) + "ms");
+  requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add("odo-go")));
 }
 const once = (fn, opts) => ("IntersectionObserver" in window
   ? new IntersectionObserver((es, io) => es.forEach((e) => e.isIntersecting && (io.unobserve(e.target), fn(e.target))), opts)
   : { observe: fn });
-const counterIO = once(countUp, { threshold: 0.5 });
+const counterIO = once(odometer, { threshold: 0.5 });
 function counters(root = document) {
   $$("[data-count]:not([data-counted])", root).forEach((el) => ((el.dataset.counted = ""), counterIO.observe(el)));
 }
@@ -925,7 +1261,7 @@ function initSpotlight() {
     el.style.setProperty("--my", e.clientY - r.top + "px");
   }, { passive: true });
 }
-const spotify = () => $$(".stat, .hm, .host, .micro, .cite, .issue, .mode, .leak-card").forEach((n) => n.classList.add("spot"));
+const spotify = () => $$(".stat, .hm, .host, .micro, .cite, .issue, .mode, .leak-card, .tool-wide").forEach((n) => n.classList.add("spot"));
 
 /* ---------------- Install terminal ---------------- */
 let setupVersion = "0.1.5";
@@ -996,11 +1332,12 @@ function initGraph() {
   ];
   const DEPS = [[0, 1], [0, 2], [1, 2], [1, 3], [1, 4], [1, 5], [1, 6], [3, 2], [4, 5], [4, 7], [5, 7], [6, 5], [7, 8], [5, 8], [2, 8], [4, 8]];
   const nodes = [], edges = [];
+  const depthOf = (ci) => 0.35 + (ci % 3) * 0.32;
   CR.forEach(([, cx, cy, syms], ci) => {
     const n = syms.length + 8 + ((rnd() * 6) | 0);
     for (let i = 0; i < n; i++) {
       const a = rnd() * Math.PI * 2, r = 0.25 + Math.sqrt(rnd()) * 0.75;
-      nodes.push({ ci, cx, cy, ox: Math.cos(a) * r, oy: Math.sin(a) * r, label: syms[i] || null, ph: rnd() * 6.283, x: 0, y: 0, bx: 0, by: 0 });
+      nodes.push({ ci, z: depthOf(ci), dx: 0, dy: 0, vx: 0, vy: 0, cx, cy, ox: Math.cos(a) * r, oy: Math.sin(a) * r, label: syms[i] || null, ph: rnd() * 6.283, x: 0, y: 0, bx: 0, by: 0 });
     }
   });
   const byC = CR.map((_, ci) => nodes.map((n, i) => (n.ci === ci ? i : -1)).filter((i) => i >= 0));
@@ -1035,6 +1372,8 @@ function initGraph() {
     const s = getComputedStyle(document.documentElement);
     const v = (k) => s.getPropertyValue(k).trim();
     C = { node: v("--ink-4"), acc: v("--acc"), label: v("--ink-3") };
+    const hex = C.acc.replace("#", "");
+    C.rgb = hex.length === 6 ? [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(",") : "60,207,127";
     MONO = v("--mono") || "monospace";
   };
   const place = () => {
@@ -1055,6 +1394,34 @@ function initGraph() {
   const hud = { sym: $("#hud-sym"), crate: $("#hud-crate"), n: $("#hud-n"), d: $("#hud-d") };
   const STEP = 280, LIFE = 3800;
   let act = null, hoverI = -1, lastMove = -1e9;
+  // Pointer, eased: P chases T for depth parallax; `light` trails the cursor.
+  const P = { x: 0, y: 0 }, T = { x: 0, y: 0 }, light = { x: 0, y: 0, tx: 0, ty: 0, a: 0, ta: 0 };
+  // Click shockwaves: rings expand at WAVE px/ms and kick nodes outward on a damped spring.
+  const waves = [], WAVE = 0.75, WAVE_LIFE = 1500;
+  let energy = 0;
+  const shock = (x, y, now) => {
+    waves.push({ x, y, t0: now });
+    if (waves.length > 4) waves.shift();
+    let best = -1, bd = Infinity;
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i], ddx = n.x - x, ddy = n.y - y, d = Math.hypot(ddx, ddy) || 1;
+      if (d < bd && nodes[i].label) (bd = d), (best = i);
+      if (d > 320) continue;
+      const f = (1 - d / 320) ** 2 * 15;
+      n.vx += (ddx / d) * f; n.vy += (ddy / d) * f;
+    }
+    energy = 1;
+    if (best >= 0) trigger(best, now);
+  };
+  const physics = () => {
+    if (energy < 0.01) return;
+    energy = 0;
+    for (const n of nodes) {
+      n.vx = (n.vx - n.dx * 0.045) * 0.88; n.vy = (n.vy - n.dy * 0.045) * 0.88;
+      n.dx += n.vx; n.dy += n.vy;
+      energy = Math.max(energy, Math.abs(n.dx) + Math.abs(n.vx) + Math.abs(n.dy) + Math.abs(n.vy));
+    }
+  };
   const trigger = (i, now) => {
     const depth = bfs(i);
     act = { src: i, t0: now, depth };
@@ -1070,9 +1437,27 @@ function initGraph() {
   function draw(now) {
     ctx.clearRect(0, 0, W, H);
     const t = now * 0.001;
+    const px = P.x * 18, py = P.y * 12;
     for (const n of nodes) {
-      n.x = n.bx + Math.sin(t * 0.55 + n.ph) * 3.5;
-      n.y = n.by + Math.cos(t * 0.45 + n.ph * 1.3) * 3.5;
+      n.x = n.bx + Math.sin(t * 0.55 + n.ph) * 3.5 - px * n.z + n.dx;
+      n.y = n.by + Math.cos(t * 0.45 + n.ph * 1.3) * 3.5 - py * n.z + n.dy;
+    }
+    while (waves.length && now - waves[0].t0 > WAVE_LIFE) waves.shift();
+    // 0..1 brightness for a node the wave front is crossing right now
+    const crest = (n) => {
+      let c = 0;
+      for (const w of waves) {
+        const r = (now - w.t0) * WAVE, d = Math.abs(Math.hypot(n.x - w.x, n.y - w.y) - r);
+        if (d < 26) c = Math.max(c, (1 - d / 26) * (1 - (now - w.t0) / WAVE_LIFE));
+      }
+      return c;
+    };
+    if (light.a > 0.01) {
+      const { x, y } = light, g = ctx.createRadialGradient(x, y, 0, x, y, 280);
+      g.addColorStop(0, `rgba(${C.rgb},${0.09 * light.a})`);
+      g.addColorStop(1, `rgba(${C.rgb},0)`);
+      ctx.fillStyle = g;
+      ctx.fillRect(x - 280, y - 280, 560, 560);
     }
     const age = act ? now - act.t0 : 1e9;
     const fade = act ? Math.max(0, Math.min(1, (LIFE - age) / 700)) : 0;
@@ -1115,8 +1500,20 @@ function initGraph() {
       }
     }
 
+    for (const w of waves) {
+      const a = now - w.t0, k = a / WAVE_LIFE;
+      for (const [off, lw] of [[0, 1.6], [90, 0.8]]) {
+        const r = Math.max(0, (a - off) * WAVE);
+        ctx.globalAlpha = (1 - k) ** 2 * 0.75;
+        ctx.strokeStyle = C.acc; ctx.lineWidth = lw;
+        ctx.beginPath(); ctx.arc(w.x, w.y, r, 0, 6.283); ctx.stroke();
+      }
+      ctx.globalAlpha = Math.max(0, 1 - a / 260) * 0.5;
+      ctx.fillStyle = C.acc;
+      ctx.beginPath(); ctx.arc(w.x, w.y, 6 + a * 0.05, 0, 6.283); ctx.fill();
+    }
     for (let i = 0; i < nodes.length; i++) {
-      const n = nodes[i], L = lit(i), r = n.label ? 2.8 : 1.7;
+      const n = nodes[i], L = Math.max(lit(i), waves.length ? crest(n) : 0), r = n.label ? 2.8 : 1.7;
       ctx.globalAlpha = n.label ? 0.95 : 0.7;
       ctx.fillStyle = C.node;
       ctx.beginPath(); ctx.arc(n.x, n.y, r, 0, 6.283); ctx.fill();
@@ -1153,9 +1550,9 @@ function initGraph() {
     ctx.fillStyle = C.label;
     ctx.globalAlpha = 0.55;
     const narrow = W < 860;
-    CR.forEach(([name, cx, cy]) => {
-      const fx = narrow ? (cx - 0.47) / 0.53 : cx;
-      ctx.fillText(name.toUpperCase(), fx * W - spread * 0.6, (cy * 0.84 + 0.07) * H - spread - 14);
+    CR.forEach(([name, cx, cy], ci) => {
+      const fx = narrow ? (cx - 0.47) / 0.53 : cx, z = depthOf(ci);
+      ctx.fillText(name.toUpperCase(), fx * W - spread * 0.6 - px * z, (cy * 0.84 + 0.07) * H - spread - 14 - py * z);
     });
     ctx.globalAlpha = 1;
   }
@@ -1176,6 +1573,10 @@ function initGraph() {
     const x = e.clientX - r.left, y = e.clientY - r.top;
     const now = performance.now();
     lastMove = now;
+    T.x = (x / W - 0.5) * 2;
+    T.y = (y / H - 0.5) * 2;
+    if (!light.ta) (light.x = x), (light.y = y);
+    light.tx = x; light.ty = y; light.ta = 1;
     let best = -1, bd = 30 * 30;
     nodes.forEach((n, i) => {
       const d = (n.x - x) ** 2 + (n.y - y) ** 2;
@@ -1184,7 +1585,13 @@ function initGraph() {
     cv.style.cursor = best >= 0 ? "crosshair" : "";
     if (best >= 0 && best !== hoverI) (hoverI = best), trigger(best, now);
   }, { passive: true });
-  hero.addEventListener("pointerleave", () => (hoverI = -1));
+  hero.addEventListener("pointerleave", () => ((hoverI = -1), (T.x = T.y = light.ta = 0)));
+  hero.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest("a, button, .hud")) return;
+    const r = cv.getBoundingClientRect(), now = performance.now();
+    lastMove = now;
+    shock(e.clientX - r.left, e.clientY - r.top, now);
+  });
 
   let raf = 0, visible = true;
   const loop = (now) => {
@@ -1194,6 +1601,12 @@ function initGraph() {
       while (cands.length > 1 && act && i === act.src);
       trigger(i, now);
     }
+    P.x += (T.x - P.x) * 0.06;
+    P.y += (T.y - P.y) * 0.06;
+    light.x += (light.tx - light.x) * 0.12;
+    light.y += (light.ty - light.y) * 0.12;
+    light.a += (light.ta - light.a) * 0.06;
+    physics();
     draw(now);
     raf = visible ? requestAnimationFrame(loop) : 0;
   };

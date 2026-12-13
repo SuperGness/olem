@@ -14,5 +14,8 @@
 /data/*
   Cache-Control: public, max-age=300, must-revalidate
 
+/community/*
+  Cache-Control: public, max-age=300, must-revalidate
+
 /assets/*
   Cache-Control: public, max-age=86400
