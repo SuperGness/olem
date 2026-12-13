@@ -287,7 +287,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `serde` | `1.0.229` | `MIT OR Apache-2.0` | `MIT` |
 | `serde_core` | `1.0.229` | `MIT OR Apache-2.0` | `MIT` |
 | `serde_derive` | `1.0.229` | `MIT OR Apache-2.0` | `MIT` |
-| `serde_json` | `1.0.154` | `MIT OR Apache-2.0` | `MIT` |
+| `serde_json` | `1.0.157` | `MIT OR Apache-2.0` | `MIT` |
 | `sha1dc` | `0.1.5` | `MIT OR Apache-2.0` | `MIT` |
 | `shlex` | `2.0.1` | `MIT OR Apache-2.0` | `MIT` |
 | `signal-hook-registry` | `1.4.8` | `MIT OR Apache-2.0` | `MIT` |
