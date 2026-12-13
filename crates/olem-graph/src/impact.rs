@@ -570,6 +570,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             }
         }
     }
+    let tail_candidates_start = hop1_candidates.len();
     for tail in seed_queries
         .scoped_all
         .by_tail
@@ -582,6 +583,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             }
         }
     }
+    hop1_candidates[tail_candidates_start..].sort_unstable();
 
     for eid in hop1_candidates {
         let idx = eid as usize;
@@ -671,6 +673,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
                 }
             }
         }
+        hop2_candidates.sort_unstable();
         for eid in hop2_candidates {
             let idx = eid as usize;
             let ce = csr.edges[idx];
@@ -1432,6 +1435,59 @@ mod tests {
             .unwrap();
         assert!(resp.slice.is_none());
         assert!(resp.warnings.iter().any(|w| w.contains("not a regular file")), "{:?}", resp.warnings);
+    }
+
+    #[test]
+    fn impact_edge_order_is_stable_across_repeated_analysis() {
+        let dir = tempdir().unwrap();
+        let edge = |from_file: String, from_symbol: String, line: usize, to_file: String, to_symbol: String| SemanticEdge {
+            from_file,
+            from_symbol,
+            from_line: line,
+            to_file,
+            to_symbol,
+            to_line: 1,
+            kind: EdgeKind::Calls,
+            source: EdgeSource::SyntaxInferred,
+            detail: String::new(),
+        };
+        let mut edges = Vec::new();
+        for i in 0..8 {
+            edges.push(edge(format!("src/f{}.rs", i % 5), format!("c{i}"), 10 + i, "src/target.rs".into(), "target_fn".into()));
+        }
+        for j in 0..16 {
+            edges.push(edge(format!("src/g{}.rs", j % 6), format!("h{j}"), 20 + j, format!("src/f{}.rs", (j % 8) % 5), format!("c{}", j % 8)));
+        }
+        let snap = SemanticIndexSnapshot {
+            worktree_id: "wt".into(),
+            lang: "rust".into(),
+            config_hash: "cfg".into(),
+            tree_stamp: "tree".into(),
+            edges,
+            exports: Vec::new(),
+        };
+        let run = || {
+            let resp = analyze_impact_shared(
+                dir.path(),
+                &[Arc::new(snap.clone())],
+                &[],
+                &["target_fn".to_string()],
+                &[],
+                None,
+                None,
+            )
+            .unwrap();
+            resp.exact_edges
+                .iter()
+                .chain(resp.inferred_edges.iter())
+                .map(|e| (e.from_file.clone(), e.from_symbol.clone(), e.from_line, e.to_symbol.clone()))
+                .collect::<Vec<_>>()
+        };
+        let first = run();
+        assert!(first.len() >= 20, "expected 1-hop and 2-hop edges, got {}", first.len());
+        for _ in 0..25 {
+            assert_eq!(run(), first);
+        }
     }
 
     #[test]

@@ -219,7 +219,26 @@ pub(crate) fn impact_followup_read_specs(
     let mut specs: Vec<String> = Vec::new();
     let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    if let Some(target) = req.paths.iter().find(|p| is_safe_rel_workspace_file(root, p)) {
+    let inferred_target = if req.paths.is_empty() {
+        resp.exact_edges
+            .iter()
+            .chain(resp.inferred_edges.iter())
+            .find(|e| {
+                e.source != olem_proto::EdgeSource::GitCoChange
+                    && e.detail != "hop2"
+                    && !e.detail.starts_with("hop2|")
+                    && is_safe_rel_workspace_file(root, &e.to_file)
+            })
+            .map(|e| e.to_file.clone())
+    } else {
+        None
+    };
+    if let Some(target) = req
+        .paths
+        .iter()
+        .find(|p| is_safe_rel_workspace_file(root, p))
+        .or(inferred_target.as_ref())
+    {
         if is_small_whole_file(
             root,
             target,
@@ -479,7 +498,26 @@ pub(crate) fn impact_followup_slice_requests(
     let mut requests: Vec<SliceRequest> = Vec::new();
     let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    if let Some(target) = req.paths.iter().find(|p| is_safe_rel_workspace_file(root, p)) {
+    let inferred_target = if req.paths.is_empty() {
+        resp.exact_edges
+            .iter()
+            .chain(resp.inferred_edges.iter())
+            .find(|e| {
+                e.source != olem_proto::EdgeSource::GitCoChange
+                    && e.detail != "hop2"
+                    && !e.detail.starts_with("hop2|")
+                    && is_safe_rel_workspace_file(root, &e.to_file)
+            })
+            .map(|e| e.to_file.clone())
+    } else {
+        None
+    };
+    if let Some(target) = req
+        .paths
+        .iter()
+        .find(|p| is_safe_rel_workspace_file(root, p))
+        .or(inferred_target.as_ref())
+    {
         let mut target_lines = Vec::new();
         if let Some(l) = req.line.filter(|&l| l > 0) {
             target_lines.push(l);
