@@ -1,6 +1,6 @@
 use anyhow::Result;
 use olem_firewall::{
-    order_u_shaped, redact_json_strings, redact_secrets, redact_secrets_keep_lines,
+    order_u_shaped, redact_secrets, redact_secrets_keep_lines,
 };
 use olem_proto::{
     ApplyRequest, ApplyResponse, CodeModeRequest, CodeModeStatus,
@@ -643,7 +643,7 @@ pub fn tool_definitions_with_options(mode: OlemMode, sidecar_active: bool, dynam
         ));
         tools.push(McpToolDef::new(
             "olem_code_mode",
-            "TS sandbox: olem.search, olem.outline, readSlice, impact, map.",
+            "TS: olem.explore/search, olem.outline, callers, slice, ast.",
             json!({
                 "type": "object",
                 "required": ["code"],
@@ -1195,6 +1195,100 @@ pub(crate) fn effective_explore_budget(user: Option<usize>, host: HostKind) -> O
         (Some(u), Some(h)) => Some(u.min(h)),
         (u, h) => u.or(h),
     }
+}
+
+fn json_escaped_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+fn truncate_str_by_json_escaped_bytes(s: &str, max_escaped_bytes: usize) -> (&str, bool) {
+    let mut used = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        let w = json_escaped_char_len(ch);
+        if used + w > max_escaped_bytes {
+            return (&s[..byte_idx], true);
+        }
+        used += w;
+    }
+    (s, false)
+}
+
+/// Minimum serialized JSON envelope budget when `host_cap` bounds the full `CodeModeResponse` packet.
+pub(crate) const MIN_CODE_MODE_ENVELOPE_BYTES: usize = 192;
+
+/// Serializes `CodeModeResponse` while cleanly separating:
+/// - `user_output_max_bytes`: caps script `resp.output` content (JSON-escaped bytes, defaulting to
+///   `DEFAULT_MAX_OUTPUT_BYTES` = 6,144 B), preserving small content budgets (e.g. 64 B, 200 B)
+///   without wiping `output` against fixed JSON envelope fields;
+/// - `host_envelope_cap`: caps the total serialized JSON packet length to fit host inline limits
+///   (e.g. 7,700 B on DSH, 9,500 B on Antigravity, 46,000 B on Claude).
+pub(crate) fn serialize_code_mode_bounded(
+    mut resp: olem_proto::CodeModeResponse,
+    user_output_max_bytes: Option<usize>,
+    host_envelope_cap: Option<usize>,
+) -> Result<(String, bool)> {
+    let is_err = resp.status != CodeModeStatus::Ok;
+    resp.output = redact_secrets(&resp.output).0;
+    if let Some(err) = resp.error.take() {
+        resp.error = Some(redact_secrets(&err).0);
+    }
+
+    // 1. Apply script output content cap (`max_output_bytes`, in JSON-escaped bytes).
+    let content_cap = user_output_max_bytes.unwrap_or(olem_sandbox::DEFAULT_MAX_OUTPUT_BYTES);
+    let (bounded_out, out_trimmed) = truncate_str_by_json_escaped_bytes(&resp.output, content_cap);
+    if out_trimmed {
+        resp.output = bounded_out.to_string();
+        resp.truncated = true;
+    }
+
+    // 2. Apply host whole-packet serialized JSON cap (`host_envelope_cap`).
+    let mut serialized = serde_json::to_string(&resp)?;
+    if let Some(raw_cap) = host_envelope_cap {
+        let cap = raw_cap.max(MIN_CODE_MODE_ENVELOPE_BYTES);
+        if serialized.len() > cap {
+            resp.truncated = true;
+            let full_output = std::mem::take(&mut resp.output);
+            let mut base_without_output = serde_json::to_string(&resp)?.len();
+
+            if base_without_output > cap
+                && let Some(full_err) = resp.error.take()
+            {
+                let empty_both_len = serde_json::to_string(&resp)?.len() + "\"error\":\"\",".len();
+                let err_budget = cap.saturating_sub(empty_both_len);
+                let (short_err, _) = truncate_str_by_json_escaped_bytes(&full_err, err_budget);
+                resp.error = Some(short_err.to_string());
+                base_without_output = serde_json::to_string(&resp)?.len();
+            }
+
+            let output_escaped_budget = cap.saturating_sub(base_without_output);
+            let (short_out, _) = truncate_str_by_json_escaped_bytes(&full_output, output_escaped_budget);
+            resp.output = short_out.to_string();
+            serialized = serde_json::to_string(&resp)?;
+
+            while serialized.len() > cap && !resp.output.is_empty() {
+                resp.output.pop();
+                serialized = serde_json::to_string(&resp)?;
+            }
+            while serialized.len() > cap
+                && let Some(ref mut err_s) = resp.error
+                && !err_s.is_empty()
+            {
+                err_s.pop();
+                serialized = serde_json::to_string(&resp)?;
+            }
+        }
+        anyhow::ensure!(
+            serialized.len() <= cap,
+            "code_mode serialized envelope ({} B) exceeds effective cap ({cap} B)",
+            serialized.len()
+        );
+    }
+
+    Ok((serialized, is_err))
 }
 
 fn extract_safe_dotenv_keys(root: &Path, rel_path: &str) -> Option<Vec<String>> {
@@ -2908,6 +3002,14 @@ impl OlemMcpServer {
             "olem_code_mode" => {
                 let mut req: CodeModeRequest = serde_json::from_value(args_val)
                     .map_err(|e| anyhow::anyhow!("[E_INVALID_ARGS] invalid olem_code_mode arguments: {e}"))?;
+                let user_max_bytes = req.max_output_bytes;
+                if user_max_bytes.is_none_or(|u| u <= olem_sandbox::worker::MAX_OUTPUT_BYTES) {
+                    let base_gen = user_max_bytes.unwrap_or(olem_sandbox::DEFAULT_MAX_OUTPUT_BYTES);
+                    req.max_output_bytes = Some(match host_cap {
+                        Some(h) => base_gen.min(h),
+                        None => base_gen,
+                    });
+                }
                 req.worktree_root = Some(effective_root.clone());
                 let req_d = req.clone();
                 let resp = self
@@ -2918,10 +3020,7 @@ impl OlemMcpServer {
                         |r| match r { DaemonResponse::CodeMode { result } => Ok(result), o => anyhow::bail!("unexpected daemon response: {o:?}") },
                     )
                     .await?;
-                let is_err = resp.status != CodeModeStatus::Ok;
-                let mut val = serde_json::to_value(resp)?;
-                redact_json_strings(&mut val);
-                Ok((serde_json::to_string(&val)?, is_err))
+                serialize_code_mode_bounded(resp, user_max_bytes, host_cap)
             }
             other => anyhow::bail!("[E_UNKNOWN_TOOL] unknown tool '{other}'"),
         }
@@ -3202,7 +3301,11 @@ mod tests {
                 assert_eq!(has_cwd, dynamic_root, "tool {} cwd schema mismatch", t.name);
             }
             let cm = tools.iter().find(|t| t.name == "olem_code_mode").unwrap();
-            assert!(cm.description.contains("olem.search") && cm.description.contains("olem.outline"));
+            assert!(
+                cm.description.contains("olem.explore")
+                    && cm.description.contains("search")
+                    && cm.description.contains("olem.outline")
+            );
         }
     }
 
@@ -3677,6 +3780,99 @@ mod tests {
         assert!(std::fs::read_to_string(wt_b.join("src/lib.rs")).unwrap().contains("{ 1 }"));
         assert!(std::fs::read_to_string(main_repo.join("src/lib.rs")).unwrap().contains("{ 1 }"));
     }
+    #[test]
+    fn code_mode_post_serialization_enforces_host_and_user_budgets_with_valid_json() {
+        let mk_resp = |output: String, error: Option<String>| olem_proto::CodeModeResponse {
+            status: if error.is_some() { CodeModeStatus::RuntimeError } else { CodeModeStatus::Ok },
+            output,
+            truncated: false,
+            js_heap_peak_bytes: 12_345,
+            managed_heap_peak_bytes: 23_456,
+            rss_bytes: 10_000_000,
+            duration_ms: 4,
+            sdk_calls: 2,
+            error,
+        };
+
+        // 1. DSH (7,700 B): user requests 20,000 B with 12,000 'x' -> final JSON <= 7,700 B
+        let (s1, err1) = serialize_code_mode_bounded(
+            mk_resp("x".repeat(12_000), None),
+            Some(20_000),
+            HostKind::Dsh.total_inline_cap_bytes(),
+        )
+        .unwrap();
+        assert!(!err1 && s1.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES, "len={}", s1.len());
+        let p1: olem_proto::CodeModeResponse = serde_json::from_str(&s1).unwrap();
+        assert!(p1.truncated && !p1.output.is_empty());
+
+        // 2. 10,000 double quotes '"' (2x JSON escape inflation) with default 6,144 B content cap on DSH -> output <= 6,144 escaped B & packet <= 7,700 B
+        let (s2, _) = serialize_code_mode_bounded(
+            mk_resp("\"".repeat(10_000), None),
+            None,
+            HostKind::Dsh.total_inline_cap_bytes(),
+        )
+        .unwrap();
+        assert!(s2.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES, "escaped quotes exceeded host budget: len={}", s2.len());
+        let p2: olem_proto::CodeModeResponse = serde_json::from_str(&s2).unwrap();
+        assert!(p2.truncated && p2.output.len() * 2 <= olem_sandbox::DEFAULT_MAX_OUTPUT_BYTES && p2.output.chars().all(|c| c == '"'));
+
+        // 3. Multi-byte Chinese UTF-8 + newlines + tabs on Antigravity (9,500 B) and Claude (46,000 B)
+        let mixed = "中文行测试\t\"引用\"\n".repeat(2_000);
+        for (host, expected_cap) in [
+            (HostKind::Agy, olem_proto::AGY_TOTAL_INLINE_CAP_BYTES),
+            (HostKind::Claude, olem_proto::CLAUDE_TOTAL_INLINE_CAP_BYTES),
+        ] {
+            let (s, _) = serialize_code_mode_bounded(
+                mk_resp(mixed.clone(), None),
+                Some(60_000),
+                host.total_inline_cap_bytes(),
+            )
+            .unwrap();
+            assert!(s.len() <= expected_cap, "{host:?} len={} > {expected_cap}", s.len());
+            let parsed: olem_proto::CodeModeResponse = serde_json::from_str(&s).unwrap();
+            assert!(parsed.truncated);
+        }
+
+        // 4. Small script content budgets (64 B, 200 B with error) preserve requested content without wiping output, while small host_cap (400 B) bounds full JSON packet
+        let (s_small64, err64) = serialize_code_mode_bounded(
+            mk_resp("a".repeat(200), None),
+            Some(64),
+            HostKind::Dsh.total_inline_cap_bytes(),
+        )
+        .unwrap();
+        let p_small64: olem_proto::CodeModeResponse = serde_json::from_str(&s_small64).unwrap();
+        assert!(!err64 && p_small64.truncated && p_small64.output.len() == 64);
+        assert!(s_small64.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES);
+
+        let secret_err = format!(
+            "TypeError: invalid argument token=ghp_1234567890abcdefghijklmnopqrstuv1234 {}",
+            "stack_frame\n".repeat(400)
+        );
+        let (s_small200, err200) = serialize_code_mode_bounded(
+            mk_resp("b".repeat(500), Some(secret_err.clone())),
+            Some(200),
+            HostKind::Dsh.total_inline_cap_bytes(),
+        )
+        .unwrap();
+        let p_small200: olem_proto::CodeModeResponse = serde_json::from_str(&s_small200).unwrap();
+        assert!(err200 && p_small200.truncated && p_small200.output.len() == 200);
+        assert!(!s_small200.contains("ghp_1234567890"));
+        assert!(s_small200.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES);
+
+        let (s4, err4) = serialize_code_mode_bounded(
+            mk_resp("output_body".repeat(200), Some(secret_err)),
+            Some(400),
+            Some(400),
+        )
+        .unwrap();
+        assert!(err4 && s4.len() <= 400, "small host envelope cap exceeded: len={} json={s4}", s4.len());
+        assert!(!s4.contains("ghp_1234567890"), "secret leaked in code_mode error: {s4}");
+        let p4: olem_proto::CodeModeResponse = serde_json::from_str(&s4).unwrap();
+        assert_eq!(p4.status, CodeModeStatus::RuntimeError);
+        assert!(p4.truncated);
+        assert!(p4.error.as_deref().is_some_and(|e| e.contains("TypeError:")));
+    }
+
     #[tokio::test]
     async fn mcp_verify_distinguishes_explicit_commands_and_zero_tests_from_full_suite() {
         let dir = tempdir().unwrap();

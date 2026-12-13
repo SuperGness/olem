@@ -52,6 +52,16 @@ pub fn transpile_typescript(source: &str) -> Result<String> {
     if trimmed.is_empty() {
         return Ok("undefined;".to_string());
     }
+    // Reject top-level `await` upfront with a clear actionable error (QuickJS eval is synchronous).
+    if source.contains("await") {
+        let sync_iife = format!("(function() {{\n{source}\n}})();");
+        let async_iife = format!("(async function() {{\n{source}\n}})();");
+        if transpile_one(&sync_iife).is_err() && transpile_one(&async_iife).is_ok() {
+            anyhow::bail!(
+                "olem_code_mode is synchronous (remove 'await'); all olem.* methods return results directly"
+            );
+        }
+    }
     match transpile_one(source) {
         Ok(js) => Ok(js),
         Err(first_err) => {
@@ -88,5 +98,14 @@ mod tests {
         assert!(js_ret.contains("return base * 2"));
 
         assert!(transpile_typescript("const broken: = ;;;").is_err());
+
+        let await_err = transpile_typescript("const r = await olem.search('foo'); return r;")
+            .unwrap_err()
+            .to_string();
+        assert!(await_err.contains("synchronous") && await_err.contains("await"), "{await_err}");
+        let await_expr_err = transpile_typescript("const r = await olem.explore({queries:[]}); r;")
+            .unwrap_err()
+            .to_string();
+        assert!(await_expr_err.contains("synchronous"), "{await_expr_err}");
     }
 }

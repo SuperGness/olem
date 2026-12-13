@@ -916,6 +916,39 @@ fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Re
     {
         let b = bridge.clone();
         olem.set(
+            "search",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, arg: Value<'js>| -> rquickjs::Result<Value<'js>> {
+                    let raw = value_to_json_string(&ctx, arg)?;
+                    let normalized = match serde_json::from_str::<serde_json::Value>(&raw) {
+                        Ok(serde_json::Value::String(pat)) => serde_json::json!({
+                            "queries": [{ "kind": "lexical", "pattern": pat }]
+                        })
+                        .to_string(),
+                        Ok(serde_json::Value::Object(mut obj)) => {
+                            if obj.contains_key("queries") {
+                                serde_json::Value::Object(obj).to_string()
+                            } else {
+                                if !obj.contains_key("kind") {
+                                    obj.insert("kind".into(), serde_json::Value::String("lexical".into()));
+                                }
+                                serde_json::json!({ "queries": [serde_json::Value::Object(obj)] }).to_string()
+                            }
+                        }
+                        _ => raw,
+                    };
+                    match b.explore_json(&normalized) {
+                        Ok(resp) => json_string_to_value(&ctx, &resp),
+                        Err(e) => Err(throw_js_error(&ctx, e)),
+                    }
+                },
+            )?,
+        )?;
+    }
+    {
+        let b = bridge.clone();
+        olem.set(
             "astSearch",
             Function::new(
                 ctx.clone(),
@@ -1278,5 +1311,38 @@ mod tests {
         let second =
             execute_worker_envelope(envelope("typeof globalThis.privateValue"), false, None);
         assert_eq!(second.output, "undefined");
+    }
+
+    #[test]
+    fn olem_search_alias_works_for_string_and_object_queries() {
+        let dir = std::env::temp_dir().join(format!(
+            "olem-search-alias-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        std::fs::write(dir.join("demo.py"), "BONUS_RATE = 2\n").unwrap();
+        let make = |code: &str| WorkerEnvelope {
+            worktree_root: dir.clone(),
+            daemon_socket: None,
+            db_path: None,
+            request: CodeModeRequest {
+                code: code.to_owned(),
+                coop_timeout_ms: Some(15_000),
+                kill_timeout_ms: Some(16_000),
+                ..Default::default()
+            },
+        };
+        let r1 = execute_worker_envelope(make("olem.search('BONUS_RATE')"), false, None);
+        assert_eq!(r1.status, CodeModeStatus::Ok, "{r1:?}");
+        assert!(r1.output.contains("demo.py"), "{}", r1.output);
+        let r2 = execute_worker_envelope(make("return olem.search({ pattern: 'BONUS_RATE' });"), false, None);
+        assert_eq!(r2.status, CodeModeStatus::Ok, "{r2:?}");
+        assert!(r2.output.contains("demo.py"), "{}", r2.output);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
