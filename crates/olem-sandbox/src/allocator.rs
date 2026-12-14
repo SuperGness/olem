@@ -149,9 +149,21 @@ impl QuotaRustAllocator {
     }
 }
 
+const JS_ALLOC_ALIGN: usize = std::mem::align_of::<u64>();
+
+#[inline]
+fn charged_js_size(size: usize) -> Option<usize> {
+    let rem = size % JS_ALLOC_ALIGN;
+    if rem == 0 {
+        Some(size)
+    } else {
+        size.checked_add(JS_ALLOC_ALIGN - rem)
+    }
+}
+
 unsafe impl JsAllocator for QuotaRustAllocator {
     fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
-        let Some(total) = count.checked_mul(size) else {
+        let Some(total) = count.checked_mul(size).and_then(charged_js_size) else {
             self.counters.js_tripped.store(true, Ordering::Release);
             return std::ptr::null_mut();
         };
@@ -164,17 +176,25 @@ unsafe impl JsAllocator for QuotaRustAllocator {
         let ptr = self.inner.calloc(count, size);
         if ptr.is_null() {
             self.release_js(total);
+        } else {
+            debug_assert_eq!(unsafe { RustAllocator::usable_size(ptr) }, total);
         }
         ptr
     }
 
     fn alloc(&mut self, size: usize) -> *mut u8 {
-        if !self.try_reserve_js(size) {
+        let Some(charged) = charged_js_size(size) else {
+            self.counters.js_tripped.store(true, Ordering::Release);
+            return std::ptr::null_mut();
+        };
+        if !self.try_reserve_js(charged) {
             return std::ptr::null_mut();
         }
         let ptr = self.inner.alloc(size);
         if ptr.is_null() {
-            self.release_js(size);
+            self.release_js(charged);
+        } else {
+            debug_assert_eq!(unsafe { RustAllocator::usable_size(ptr) }, charged);
         }
         ptr
     }
@@ -189,12 +209,15 @@ unsafe impl JsAllocator for QuotaRustAllocator {
     }
 
     unsafe fn realloc(&mut self, ptr: *mut u8, new_size: usize) -> *mut u8 {
-        let old = if ptr.is_null() {
-            0
-        } else {
-            unsafe { RustAllocator::usable_size(ptr) }
+        if ptr.is_null() {
+            return self.alloc(new_size);
+        }
+        let Some(charged_new) = charged_js_size(new_size) else {
+            self.counters.js_tripped.store(true, Ordering::Release);
+            return std::ptr::null_mut();
         };
-        let added = new_size.saturating_sub(old);
+        let old = unsafe { RustAllocator::usable_size(ptr) };
+        let added = charged_new.saturating_sub(old);
         if added > 0 && !self.try_reserve_js(added) {
             return std::ptr::null_mut();
         }
@@ -205,8 +228,9 @@ unsafe impl JsAllocator for QuotaRustAllocator {
             }
             return std::ptr::null_mut();
         }
-        if old > new_size {
-            self.release_js(old - new_size);
+        debug_assert_eq!(unsafe { RustAllocator::usable_size(new_ptr) }, charged_new);
+        if old > charged_new {
+            self.release_js(old - charged_new);
         }
         new_ptr
     }
@@ -266,15 +290,14 @@ pub fn current_process_rss_bytes() -> u64 {
     }
     #[cfg(target_os = "linux")]
     {
-        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
-            if let Some(res_pages) = statm
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
+            && let Some(res_pages) = statm
                 .split_whitespace()
                 .nth(1)
                 .and_then(|s| s.parse::<u64>().ok())
-            {
-                let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-                return res_pages.saturating_mul(page);
-            }
+        {
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+            return res_pages.saturating_mul(page);
         }
         0
     }
@@ -297,5 +320,50 @@ pub fn current_process_rss_bytes() -> u64 {
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_accounting_stays_exact_under_odd_size_churn_and_trips_at_limit() {
+        let limit = 64 * 1024;
+        let counters = JsQuotaCounters::new(limit, limit * 2);
+        let mut alloc = QuotaRustAllocator::new(Arc::clone(&counters));
+
+        // 50,000 rounds of odd-sized alloc / realloc / dealloc must never drift `js_current` down.
+        for i in 0..50_000usize {
+            let sz = (i % 23) + 1;
+            let p = alloc.alloc(sz);
+            assert!(!p.is_null());
+            let p2 = unsafe { alloc.realloc(p, sz + 5) };
+            assert!(!p2.is_null());
+            let p3 = unsafe { alloc.realloc(p2, sz) };
+            assert!(!p3.is_null());
+            unsafe { alloc.dealloc(p3) };
+        }
+        assert_eq!(counters.js_current_bytes(), 0, "odd-size churn leaked or drifted js_current");
+
+        // Now allocate live odd-sized chunks up to `limit`: must trip instead of exceeding `limit`.
+        let mut live = Vec::new();
+        for _ in 0..20_000 {
+            let p = alloc.alloc(17); // charged as 24B
+            if p.is_null() {
+                break;
+            }
+            live.push(p);
+        }
+        assert!(counters.is_js_tripped());
+        assert!(
+            live.len() * 24 <= limit,
+            "live bytes {} exceeded limit {limit}",
+            live.len() * 24
+        );
+        for p in live {
+            unsafe { alloc.dealloc(p) };
+        }
+        assert_eq!(counters.js_current_bytes(), 0);
     }
 }

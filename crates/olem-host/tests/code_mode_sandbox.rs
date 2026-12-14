@@ -55,6 +55,9 @@ async fn dual_tier_quotas_js_64mb_and_combined_128mb_with_separate_rss() {
     );
 
     // 2. Combined JS (~32 MB, under 64 MB JS sub-quota!) + native parse (~105 MB) hits 128 MB managed cap!
+    unsafe {
+        std::env::set_var("OLEM_SANDBOX_TEST_HOOKS", "1");
+    }
     let combined_oom = olem_sandbox::run_code_mode(
         root,
         None,
@@ -446,9 +449,6 @@ async fn timeouts_500ms_coop_650ms_sigkill_under_700ms_and_daemon_scan_cancel() 
     .await
     .unwrap();
     let kill_wall_ms = t_kill.elapsed().as_millis();
-    unsafe {
-        std::env::remove_var("OLEM_SANDBOX_TEST_HOOKS");
-    }
     assert_eq!(
         killed.status,
         CodeModeStatus::TimedOutKilled,

@@ -63,13 +63,9 @@ pub(crate) fn validate_request(req: &CodeModeRequest) -> Result<()> {
 }
 
 pub(crate) fn limit_response(resp: &mut CodeModeResponse, max_output: usize) {
-    let (output, truncated) = truncate_utf8(&resp.output, max_output.min(MAX_OUTPUT_BYTES));
-    resp.output = output;
-    resp.truncated |= truncated;
+    resp.truncated |= truncate_utf8_in_place(&mut resp.output, max_output.min(MAX_OUTPUT_BYTES));
     if let Some(error) = &mut resp.error {
-        let (text, truncated) = truncate_utf8(error, MAX_ERROR_BYTES);
-        *error = text;
-        resp.truncated |= truncated;
+        resp.truncated |= truncate_utf8_in_place(error, MAX_ERROR_BYTES);
     }
 }
 
@@ -154,8 +150,6 @@ struct SdkBridge {
     cancel_flag: Arc<AtomicBool>,
     sdk_calls: Arc<AtomicUsize>,
     retained_native: Arc<Mutex<Vec<Vec<u8>>>>,
-    /// Fallback native byte counter used when `ManagedTrackingAllocator` is not the active global allocator (e.g. direct unit tests).
-    native_retained_bytes: Arc<AtomicUsize>,
     counters: Arc<JsQuotaCounters>,
 }
 
@@ -183,9 +177,13 @@ impl SdkBridge {
     }
 
     fn explore_json(&self, req_json: &str) -> Result<String> {
-        self.bump_call()?;
-        let mut req: ExploreRequest = serde_json::from_str(req_json)
+        let req: ExploreRequest = serde_json::from_str(req_json)
             .context("olem.explore expects a valid ExploreRequest JSON/object")?;
+        self.explore_req(req)
+    }
+
+    fn explore_req(&self, mut req: ExploreRequest) -> Result<String> {
+        self.bump_call()?;
         req.worktree_root = Some(self.worktree_root.clone());
         if self.daemon_socket.is_some() {
             match self.send_daemon(&DaemonRequest::Explore(req))? {
@@ -303,8 +301,7 @@ impl SdkBridge {
             }],
             ..Default::default()
         };
-        let raw = serde_json::to_string(&req)?;
-        self.explore_json(&raw)
+        self.explore_req(req)
     }
 
     fn outline_json(&self, paths_json: &str) -> Result<String> {
@@ -315,8 +312,7 @@ impl SdkBridge {
             outline_paths: paths,
             ..Default::default()
         };
-        let raw = serde_json::to_string(&req)?;
-        self.explore_json(&raw)
+        self.explore_req(req)
     }
 
     fn callers_json(&self, arg_json: &str) -> Result<String> {
@@ -345,25 +341,30 @@ impl SdkBridge {
 
         let wt = discover_repo(&self.worktree_root);
         let mut snaps = Vec::new();
-        for res in [
-            index_rust_worktree(&self.worktree_root, &wt.worktree_id),
-            index_typescript_worktree(&self.worktree_root, &wt.worktree_id),
-            index_go_worktree(&self.worktree_root, &wt.worktree_id),
-            index_java_worktree(&self.worktree_root, &wt.worktree_id),
-            index_python_worktree(&self.worktree_root, &wt.worktree_id),
-            index_cpp_worktree(&self.worktree_root, &wt.worktree_id),
-        ] {
-            if let Ok(snap) = res
+        type WorktreeIndexer = fn(&std::path::Path, &str) -> Result<olem_proto::SemanticIndexSnapshot>;
+        let indexers: [WorktreeIndexer; 6] = [
+            index_rust_worktree,
+            index_typescript_worktree,
+            index_go_worktree,
+            index_java_worktree,
+            index_python_worktree,
+            index_cpp_worktree,
+        ];
+        for indexer in indexers {
+            self.remaining_timeout()?;
+            if let Ok(snap) = indexer(&self.worktree_root, &wt.worktree_id)
                 && (!snap.edges.is_empty() || !snap.exports.is_empty())
             {
                 snaps.push(snap);
             }
         }
+        self.remaining_timeout()?;
         if let Ok(Some(scip)) = index_external_scip_worktree(&self.worktree_root, &wt.worktree_id)
             && !scip.edges.is_empty()
         {
             snaps.push(scip);
         }
+        self.remaining_timeout()?;
         let resp = analyze_impact(ImpactInput {
             worktree_root: &self.worktree_root,
             snapshots: &snaps,
@@ -480,8 +481,6 @@ impl SdkBridge {
             let src_b = source.as_bytes();
             let fill = if src_b.is_empty() { 0x5Au8 } else { src_b[0] };
             buf.resize(chunk_bytes, fill);
-            self.native_retained_bytes
-                .fetch_add(chunk_bytes, Ordering::Relaxed);
             guard.push(buf);
         }
         Ok(guard.len())
@@ -500,8 +499,9 @@ fn value_to_json_string<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> rquickjs::Resul
     if let Some(s) = val.as_string() {
         let raw = s.to_string()?;
         let trimmed = raw.trim();
-        if (trimmed.starts_with('{') && trimmed.ends_with('}'))
-            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+            && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
         {
             return Ok(raw);
         }
@@ -513,10 +513,6 @@ fn value_to_json_string<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> rquickjs::Resul
     }
 }
 
-fn json_string_to_value<'js>(ctx: &Ctx<'js>, raw: &str) -> rquickjs::Result<Value<'js>> {
-    ctx.json_parse(raw)
-}
-
 fn throw_js_error<'js>(ctx: &Ctx<'js>, msg: impl std::fmt::Display) -> JsError {
     ctx.throw(
         rquickjs::String::from_str(ctx.clone(), &msg.to_string())
@@ -525,15 +521,29 @@ fn throw_js_error<'js>(ctx: &Ctx<'js>, msg: impl std::fmt::Display) -> JsError {
     )
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
+#[inline]
+fn utf8_cut_len(s: &str, max_bytes: usize) -> (usize, bool) {
     if s.len() <= max_bytes {
-        return (s.to_string(), false);
+        return (s.len(), false);
     }
     let mut cut = max_bytes;
     while cut > 0 && !s.is_char_boundary(cut) {
         cut -= 1;
     }
-    (s[..cut].to_string(), true)
+    (cut, true)
+}
+
+fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) -> bool {
+    let (cut, truncated) = utf8_cut_len(s, max_bytes);
+    if truncated {
+        s.truncate(cut);
+    }
+    truncated
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
+    let (cut, truncated) = utf8_cut_len(s, max_bytes);
+    (s[..cut].to_string(), truncated)
 }
 
 // A private, captured-intrinsics serializer: never materialize the full JSON result.
@@ -640,43 +650,36 @@ fn serialize_bounded<'js>(
     limit: usize,
     error_mode: bool,
 ) -> rquickjs::Result<(String, bool)> {
-    let output = Arc::new(Mutex::new((String::new(), false)));
-    let target = Arc::clone(&output);
+    let output = std::rc::Rc::new(std::cell::RefCell::new((String::new(), false)));
+    let target = std::rc::Rc::clone(&output);
     let emit = Function::new(
         ctx.clone(),
         move |chunk: rquickjs::String<'js>| -> rquickjs::Result<bool> {
             let raw = chunk.to_string_lossy()?;
-            let mut out = target.lock();
-            let (part, truncated) = truncate_utf8(&raw, limit.saturating_sub(out.0.len()));
-            out.0.push_str(&part);
+            let mut out = target.borrow_mut();
+            let (cut, truncated) = utf8_cut_len(&raw, limit.saturating_sub(out.0.len()));
+            out.0.push_str(&raw[..cut]);
             out.1 |= truncated;
             Ok(!truncated)
         },
     )?;
     serializer.call::<_, ()>((value, emit, error_mode))?;
-    let mut output = output.lock();
+    let mut output = output.borrow_mut();
     Ok((std::mem::take(&mut output.0), output.1))
 }
 
-/// Runs one isolated Code Mode execution inside the current process.
-/// When called from `olem __code-mode-worker`, `arm_global_allocator` should be `true` so
-/// `ManagedTrackingAllocator` tracks both QuickJS (`RustAllocator`) and native Rust allocations.
+/// Runs one isolated Code Mode execution inside the current process, enforcing per-runtime
+/// `QuotaRustAllocator` JS + managed native memory ceilings and cooperative deadlines.
 pub fn execute_worker_envelope(
     envelope: WorkerEnvelope,
-    arm_global_allocator: bool,
+    _arm_global_allocator: bool,
     external_cancel: Option<Arc<AtomicBool>>,
 ) -> CodeModeResponse {
-    execute_worker_envelope_at(
-        envelope,
-        arm_global_allocator,
-        external_cancel,
-        Instant::now(),
-    )
+    execute_worker_envelope_at(envelope, external_cancel, Instant::now())
 }
 
 fn execute_worker_envelope_at(
     envelope: WorkerEnvelope,
-    arm_global_allocator: bool,
     external_cancel: Option<Arc<AtomicBool>>,
     started: Instant,
 ) -> CodeModeResponse {
@@ -687,8 +690,7 @@ fn execute_worker_envelope_at(
     let js_quota = req.js_quota_bytes.unwrap_or(DEFAULT_JS_QUOTA_BYTES);
     let managed_quota = req
         .managed_quota_bytes
-        .unwrap_or(DEFAULT_MANAGED_QUOTA_BYTES)
-        .max(js_quota);
+        .unwrap_or(DEFAULT_MANAGED_QUOTA_BYTES);
     let coop_timeout_ms = req.coop_timeout_ms.unwrap_or(DEFAULT_COOP_TIMEOUT_MS);
     let max_output_bytes = req.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
 
@@ -718,14 +720,11 @@ fn execute_worker_envelope_at(
         Err(e) => return failure_response(started, CodeModeStatus::TranspileError, &e.to_string()),
     };
 
-    let _ = arm_global_allocator;
-
     let counters = JsQuotaCounters::new(js_quota, managed_quota);
     let eval_armed = Arc::new(AtomicBool::new(false));
     let coop_triggered = Arc::new(AtomicBool::new(false));
     let sdk_calls = Arc::new(AtomicUsize::new(0));
     let retained_native = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
-    let native_retained_bytes = Arc::new(AtomicUsize::new(0));
 
     let (status, output, truncated, error) = {
         let rt_res = Runtime::new_with_alloc(QuotaRustAllocator::new(Arc::clone(&counters)));
@@ -770,7 +769,6 @@ fn execute_worker_envelope_at(
                             cancel_flag: Arc::clone(&cancel_flag),
                             sdk_calls: Arc::clone(&sdk_calls),
                             retained_native: Arc::clone(&retained_native),
-                            native_retained_bytes: Arc::clone(&native_retained_bytes),
                             counters: Arc::clone(&counters),
                         };
 
@@ -858,9 +856,7 @@ fn execute_worker_envelope_at(
 
     // Sample peak metrics and OS RSS BEFORE releasing buffers so JSON serialization succeeds cleanly!
     let js_heap_peak_bytes = counters.js_peak_bytes();
-    let managed_heap_peak_bytes = counters
-        .managed_peak_bytes()
-        .max(js_heap_peak_bytes.saturating_add(native_retained_bytes.load(Ordering::Relaxed)));
+    let managed_heap_peak_bytes = counters.managed_peak_bytes();
     let rss_bytes = current_process_rss_bytes();
 
     retained_native.lock().clear();
@@ -906,7 +902,7 @@ fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Re
                 move |ctx: Ctx<'js>, arg: Value<'js>| -> rquickjs::Result<Value<'js>> {
                     let raw = value_to_json_string(&ctx, arg)?;
                     match b.explore_json(&raw) {
-                        Ok(resp) => json_string_to_value(&ctx, &resp),
+                        Ok(resp) => ctx.json_parse(resp.as_str()),
                         Err(e) => Err(throw_js_error(&ctx, e)),
                     }
                 },
@@ -920,6 +916,25 @@ fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Re
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, arg: Value<'js>| -> rquickjs::Result<Value<'js>> {
+                    if let Some(s) = arg.as_string() {
+                        let pat = s.to_string()?;
+                        let req = ExploreRequest {
+                            queries: vec![ExploreQuery::Lexical {
+                                pattern: pat,
+                                path: None,
+                                glob: None,
+                                case_sensitive: None,
+                                word: None,
+                                output_mode: None,
+                                max_results: None,
+                            }],
+                            ..Default::default()
+                        };
+                        return match b.explore_req(req) {
+                            Ok(resp) => ctx.json_parse(resp.as_str()),
+                            Err(e) => Err(throw_js_error(&ctx, e)),
+                        };
+                    }
                     let raw = value_to_json_string(&ctx, arg)?;
                     let normalized = match serde_json::from_str::<serde_json::Value>(&raw) {
                         Ok(serde_json::Value::String(pat)) => serde_json::json!({
@@ -939,7 +954,7 @@ fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Re
                         _ => raw,
                     };
                     match b.explore_json(&normalized) {
-                        Ok(resp) => json_string_to_value(&ctx, &resp),
+                        Ok(resp) => ctx.json_parse(resp.as_str()),
                         Err(e) => Err(throw_js_error(&ctx, e)),
                     }
                 },
@@ -958,7 +973,7 @@ fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Re
                       path: Opt<String>|
                       -> rquickjs::Result<Value<'js>> {
                     match b.ast_search_json(&pattern, lang.0, path.0) {
-                        Ok(resp) => json_string_to_value(&ctx, &resp),
+                        Ok(resp) => ctx.json_parse(resp.as_str()),
                         Err(e) => Err(throw_js_error(&ctx, e)),
                     }
                 },
@@ -974,7 +989,7 @@ fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Re
                 move |ctx: Ctx<'js>, paths: Value<'js>| -> rquickjs::Result<Value<'js>> {
                     let raw = value_to_json_string(&ctx, paths)?;
                     match b.outline_json(&raw) {
-                        Ok(resp) => json_string_to_value(&ctx, &resp),
+                        Ok(resp) => ctx.json_parse(resp.as_str()),
                         Err(e) => Err(throw_js_error(&ctx, e)),
                     }
                 },
@@ -990,7 +1005,7 @@ fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Re
                 move |ctx: Ctx<'js>, arg: Value<'js>| -> rquickjs::Result<Value<'js>> {
                     let raw = value_to_json_string(&ctx, arg)?;
                     match b.callers_json(&raw) {
-                        Ok(resp) => json_string_to_value(&ctx, &resp),
+                        Ok(resp) => ctx.json_parse(resp.as_str()),
                         Err(e) => Err(throw_js_error(&ctx, e)),
                     }
                 },
@@ -1009,7 +1024,7 @@ fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Re
                       var: Opt<String>|
                       -> rquickjs::Result<Value<'js>> {
                     match b.slice_json(&path, line, var.0) {
-                        Ok(resp) => json_string_to_value(&ctx, &resp),
+                        Ok(resp) => ctx.json_parse(resp.as_str()),
                         Err(e) => Err(throw_js_error(&ctx, e)),
                     }
                 },
@@ -1025,7 +1040,7 @@ fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Re
                 move |ctx: Ctx<'js>, arg: Value<'js>| -> rquickjs::Result<Value<'js>> {
                     let raw = value_to_json_string(&ctx, arg)?;
                     match b.cochange_json(&raw) {
-                        Ok(resp) => json_string_to_value(&ctx, &resp),
+                        Ok(resp) => ctx.json_parse(resp.as_str()),
                         Err(e) => Err(throw_js_error(&ctx, e)),
                     }
                 },
@@ -1045,14 +1060,16 @@ fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Re
                       limit: Opt<usize>|
                       -> rquickjs::Result<Value<'js>> {
                     match b.query_spill_json(&spill_id, query.0, offset.0, limit.0) {
-                        Ok(resp) => json_string_to_value(&ctx, &resp),
+                        Ok(resp) => ctx.json_parse(resp.as_str()),
                         Err(e) => Err(throw_js_error(&ctx, e)),
                     }
                 },
             )?,
         )?;
     }
-    {
+
+    // Env-gated test hooks for managed-quota and 650ms hard-SIGKILL verification (not exposed to normal scripts)
+    if std::env::var("OLEM_SANDBOX_TEST_HOOKS").ok().as_deref() == Some("1") {
         let b = bridge.clone();
         olem.set(
             "retainNativeParse",
@@ -1069,10 +1086,6 @@ fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Re
                 },
             )?,
         )?;
-    }
-
-    // Env-gated test hook to simulate a non-cooperative native stall for 650ms SIGKILL verification
-    if std::env::var("OLEM_SANDBOX_TEST_HOOKS").ok().as_deref() == Some("1") {
         olem.set(
             "__testNativeBlock",
             Function::new(ctx.clone(), move |ms: u64| -> rquickjs::Result<()> {
@@ -1128,7 +1141,7 @@ pub fn run_worker_stdio() -> Result<()> {
         cancel_watcher.store(true, Ordering::Release);
     });
 
-    let resp = execute_worker_envelope_at(envelope, true, Some(cancel_flag), started);
+    let resp = execute_worker_envelope_at(envelope, Some(cancel_flag), started);
     write_worker_response(&resp)
 }
 
@@ -1303,7 +1316,7 @@ mod tests {
     fn deadline_includes_time_before_worker_execution_and_runtime_is_fresh() {
         let started = Instant::now() - Duration::from_secs(4);
         let response =
-            execute_worker_envelope_at(envelope("not valid ! typescript"), false, None, started);
+            execute_worker_envelope_at(envelope("not valid ! typescript"), None, started);
         assert_eq!(response.status, CodeModeStatus::TimedOutCooperative);
         let first =
             execute_worker_envelope(envelope("globalThis.privateValue = 42; 1"), false, None);
@@ -1343,6 +1356,19 @@ mod tests {
         let r2 = execute_worker_envelope(make("return olem.search({ pattern: 'BONUS_RATE' });"), false, None);
         assert_eq!(r2.status, CodeModeStatus::Ok, "{r2:?}");
         assert!(r2.output.contains("demo.py"), "{}", r2.output);
+
+        // Strings delimited by `[...]` or `{...}` (e.g. character classes or JSON-like literals)
+        // must be searched literally rather than misparsed as raw ExploreRequest JSON!
+        std::fs::write(dir.join("brackets.txt"), "pattern [A-Z]+ and [1,2] and {tag}\n").unwrap();
+        for q in ["'[A-Z]+'", "'[1,2]'", "'{tag}'"] {
+            let rq = execute_worker_envelope(make(&format!("return olem.search({q});")), false, None);
+            assert_eq!(rq.status, CodeModeStatus::Ok, "failed for {q}: {rq:?}");
+            assert!(rq.output.contains("brackets.txt"), "missing hit for {q}: {}", rq.output);
+        }
+        // Test hook `retainNativeParse` is hidden unless `OLEM_SANDBOX_TEST_HOOKS=1`
+        let hook_type = execute_worker_envelope(make("typeof (olem as any).retainNativeParse"), false, None);
+        assert_eq!(hook_type.output, "undefined");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

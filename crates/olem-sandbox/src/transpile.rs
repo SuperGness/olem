@@ -7,10 +7,33 @@ use oxc::span::SourceType;
 use oxc::transformer::{TransformOptions, Transformer};
 use std::path::Path;
 
-fn transpile_one(source: &str) -> Result<String> {
-    let allocator = Allocator::default();
+fn parse_has_no_errors(allocator: &Allocator, source: &str) -> bool {
+    Parser::new(allocator, source, SourceType::ts())
+        .parse()
+        .diagnostics
+        .is_empty()
+}
+
+fn contains_await_token(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut pos = 0usize;
+    while let Some(rel) = source[pos..].find("await") {
+        let idx = pos + rel;
+        let before_ok = idx == 0 || !is_ident(bytes[idx - 1]);
+        let after_idx = idx + 5;
+        let after_ok = after_idx >= bytes.len() || !is_ident(bytes[after_idx]);
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = after_idx;
+    }
+    false
+}
+
+fn transpile_with_allocator(allocator: &Allocator, source: &str) -> Result<String> {
     let source_type = SourceType::ts();
-    let ret = Parser::new(&allocator, source, source_type).parse();
+    let ret = Parser::new(allocator, source, source_type).parse();
     if !ret.diagnostics.is_empty() {
         let msgs: Vec<String> = ret.diagnostics.iter().map(|e| e.to_string()).collect();
         anyhow::bail!("TypeScript parse error: {}", msgs.join("; "));
@@ -29,7 +52,7 @@ fn transpile_one(source: &str) -> Result<String> {
 
     let scoping = semantic_ret.semantic.into_scoping();
     let options = TransformOptions::default();
-    let transform_ret = Transformer::new(&allocator, Path::new("code_mode.ts"), &options)
+    let transform_ret = Transformer::new(allocator, Path::new("code_mode.ts"), &options)
         .build_with_scoping(scoping, &mut program);
     if !transform_ret.diagnostics.is_empty() {
         let msgs: Vec<String> = transform_ret
@@ -52,22 +75,31 @@ pub fn transpile_typescript(source: &str) -> Result<String> {
     if trimmed.is_empty() {
         return Ok("undefined;".to_string());
     }
-    // Reject top-level `await` upfront with a clear actionable error (QuickJS eval is synchronous).
-    if source.contains("await") {
+    let mut allocator = Allocator::default();
+    // Reject top-level `await` upfront with a clear actionable error (QuickJS eval is synchronous),
+    // using parse-only probes on standalone `await` tokens and reusing one arena allocator.
+    if contains_await_token(source) {
         let sync_iife = format!("(function() {{\n{source}\n}})();");
-        let async_iife = format!("(async function() {{\n{source}\n}})();");
-        if transpile_one(&sync_iife).is_err() && transpile_one(&async_iife).is_ok() {
-            anyhow::bail!(
-                "olem_code_mode is synchronous (remove 'await'); all olem.* methods return results directly"
-            );
+        let sync_ok = parse_has_no_errors(&allocator, &sync_iife);
+        allocator.reset();
+        if !sync_ok {
+            let async_iife = format!("(async function() {{\n{source}\n}})();");
+            let async_ok = parse_has_no_errors(&allocator, &async_iife);
+            allocator.reset();
+            if async_ok {
+                anyhow::bail!(
+                    "olem_code_mode is synchronous (remove 'await'); all olem.* methods return results directly"
+                );
+            }
         }
     }
-    match transpile_one(source) {
+    match transpile_with_allocator(&allocator, source) {
         Ok(js) => Ok(js),
         Err(first_err) => {
-            // If script uses top-level `return`, retry wrapped in an IIFE so agents can write `return ...;`!
+            // If script uses top-level `return`, retry wrapped in an IIFE reusing the same arena.
+            allocator.reset();
             let wrapped = format!("(function() {{\n{source}\n}})();");
-            if let Ok(js) = transpile_one(&wrapped) {
+            if let Ok(js) = transpile_with_allocator(&allocator, &wrapped) {
                 return Ok(js);
             }
             Err(first_err)
@@ -107,5 +139,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(await_expr_err.contains("synchronous"), "{await_expr_err}");
+
+        // Identifiers containing `await` as a substring must not trigger extra pre-passes or fail
+        assert!(!contains_await_token("const awaitingResult: number = 7; awaitingResult + 1"));
+        let ident_js =
+            transpile_typescript("const awaitingResult: number = 7; awaitingResult + 1").unwrap();
+        assert!(ident_js.contains("awaitingResult"));
     }
 }

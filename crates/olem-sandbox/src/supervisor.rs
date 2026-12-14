@@ -131,8 +131,19 @@ async fn transfer_and_wait(
     coop: Instant,
 ) -> std::io::Result<std::process::ExitStatus> {
     let first_stage = tokio::time::timeout_at(coop.into(), async {
-        stdin.write_all(payload).await?;
-        stdin.flush().await?;
+        match stdin.write_all(payload).await {
+            Ok(()) => {
+                if let Err(err) = stdin.flush().await
+                    && err.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(err);
+                }
+            }
+            // If the worker exited early before consuming stdin, preserve its exit status and
+            // captured stderr instead of masking them behind a bare `Broken pipe` error.
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(err) => return Err(err),
+        }
         child.wait().await
     })
     .await;
@@ -416,15 +427,64 @@ fn build_worker_seatbelt_profile(
 }
 
 #[cfg(target_os = "linux")]
-fn apply_linux_worker_sandbox(
+const LINUX_LANDLOCK_ACCESS_FS_READ_EXEC: u64 = (1 << 0) | (1 << 2) | (1 << 3);
+#[cfg(target_os = "linux")]
+const LINUX_LANDLOCK_ACCESS_FS_WRITE_ALL: u64 = (1 << 1)
+    | (1 << 4)
+    | (1 << 5)
+    | (1 << 6)
+    | (1 << 7)
+    | (1 << 8)
+    | (1 << 9)
+    | (1 << 10)
+    | (1 << 11)
+    | (1 << 12);
+#[cfg(target_os = "linux")]
+const LINUX_LANDLOCK_HANDLED_FS_ALL: u64 =
+    LINUX_LANDLOCK_ACCESS_FS_READ_EXEC | LINUX_LANDLOCK_ACCESS_FS_WRITE_ALL;
+
+#[cfg(target_os = "linux")]
+fn prepare_linux_landlock_rules(
     worktree_root: &Path,
     olem_bin: &Path,
     standalone_db_dir: Option<&Path>,
     git_dirs: &[PathBuf],
-) -> std::io::Result<()> {
+) -> Vec<(std::ffi::CString, u64)> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
+    let mut rules = Vec::with_capacity(24);
+    let mut push = |p: &Path, access: u64| {
+        if let Ok(cp) = CString::new(p.as_os_str().as_bytes()) {
+            rules.push((cp, access));
+        }
+    };
+    for sys in [
+        "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libexec", "/etc", "/opt", "/proc",
+        "/sys", "/run", "/var", "/tmp", "/nix",
+    ] {
+        let p = Path::new(sys);
+        if p.exists() {
+            push(p, LINUX_LANDLOCK_ACCESS_FS_READ_EXEC);
+        }
+    }
+    push(Path::new("/dev"), LINUX_LANDLOCK_HANDLED_FS_ALL);
+    push(worktree_root, LINUX_LANDLOCK_ACCESS_FS_READ_EXEC);
+    if let Some(bin_dir) = olem_bin.parent() {
+        push(bin_dir, LINUX_LANDLOCK_ACCESS_FS_READ_EXEC);
+    }
+    if let Some(db_dir) = standalone_db_dir {
+        push(db_dir, LINUX_LANDLOCK_HANDLED_FS_ALL);
+    }
+    for gd in git_dirs {
+        push(gd, LINUX_LANDLOCK_ACCESS_FS_READ_EXEC);
+    }
+    rules
+}
+
+/// Async-signal-safe post-`fork` Linux worker sandbox hook (zero heap allocations).
+#[cfg(target_os = "linux")]
+fn apply_linux_worker_sandbox(rules: &[(std::ffi::CString, u64)]) -> std::io::Result<()> {
     unsafe {
         let cpu_lim = libc::rlimit {
             rlim_cur: 5,
@@ -471,24 +531,12 @@ fn apply_linux_worker_sandbox(
         parent_fd: i32,
     }
 
-    const ACCESS_FS_READ_EXEC: u64 = (1 << 0) | (1 << 2) | (1 << 3);
-    const ACCESS_FS_WRITE_ALL: u64 = (1 << 1)
-        | (1 << 4)
-        | (1 << 5)
-        | (1 << 6)
-        | (1 << 7)
-        | (1 << 8)
-        | (1 << 9)
-        | (1 << 10)
-        | (1 << 11)
-        | (1 << 12);
-    const HANDLED_FS_ALL: u64 = ACCESS_FS_READ_EXEC | ACCESS_FS_WRITE_ALL;
     const HANDLED_NET_ALL: u64 = (1 << 0) | (1 << 1); // BIND_TCP | CONNECT_TCP
 
     unsafe {
         let ruleset_fd = if abi >= 4 {
             let attr = RulesetV4 {
-                handled_access_fs: HANDLED_FS_ALL,
+                handled_access_fs: LINUX_LANDLOCK_HANDLED_FS_ALL,
                 handled_access_net: HANDLED_NET_ALL,
             };
             libc::syscall(
@@ -499,7 +547,7 @@ fn apply_linux_worker_sandbox(
             ) as i32
         } else {
             let attr = RulesetV1 {
-                handled_access_fs: HANDLED_FS_ALL,
+                handled_access_fs: LINUX_LANDLOCK_HANDLED_FS_ALL,
             };
             libc::syscall(
                 libc::SYS_landlock_create_ruleset,
@@ -512,45 +560,22 @@ fn apply_linux_worker_sandbox(
             return Ok(());
         }
 
-        let add_rule = |p: &Path, access: u64| {
-            if let Ok(cp) = CString::new(p.as_os_str().as_bytes()) {
-                let fd = libc::open(cp.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
-                if fd >= 0 {
-                    let pb = PathBeneath {
-                        allowed_access: access,
-                        parent_fd: fd,
-                    };
-                    let _ = libc::syscall(
-                        libc::SYS_landlock_add_rule,
-                        ruleset_fd,
-                        1u32,
-                        &pb as *const PathBeneath,
-                        0u32,
-                    );
-                    let _ = libc::close(fd);
-                }
+        for (cp, access) in rules {
+            let fd = libc::open(cp.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+            if fd >= 0 {
+                let pb = PathBeneath {
+                    allowed_access: *access,
+                    parent_fd: fd,
+                };
+                let _ = libc::syscall(
+                    libc::SYS_landlock_add_rule,
+                    ruleset_fd,
+                    1u32,
+                    &pb as *const PathBeneath,
+                    0u32,
+                );
+                let _ = libc::close(fd);
             }
-        };
-
-        for sys in [
-            "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libexec", "/etc", "/opt",
-            "/proc", "/sys", "/run", "/var", "/tmp", "/nix",
-        ] {
-            let p = Path::new(sys);
-            if p.exists() {
-                add_rule(p, ACCESS_FS_READ_EXEC);
-            }
-        }
-        add_rule(Path::new("/dev"), HANDLED_FS_ALL);
-        add_rule(worktree_root, ACCESS_FS_READ_EXEC);
-        if let Some(bin_dir) = olem_bin.parent() {
-            add_rule(bin_dir, ACCESS_FS_READ_EXEC);
-        }
-        if let Some(db_dir) = standalone_db_dir {
-            add_rule(db_dir, HANDLED_FS_ALL);
-        }
-        for gd in git_dirs {
-            add_rule(gd, ACCESS_FS_READ_EXEC);
         }
 
         let _ = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
@@ -673,8 +698,6 @@ pub async fn run_code_mode(
 
     #[cfg(target_os = "linux")]
     if !disable_os_sandbox {
-        let wt_for_sb = worktree_root.to_path_buf();
-        let bin_for_sb = olem_bin.clone();
         let db_dir_for_sb = if daemon_socket.is_none() {
             db_path.and_then(Path::parent).map(Path::to_path_buf)
         } else {
@@ -686,15 +709,14 @@ pub async fn run_code_mode(
         } else {
             Vec::new()
         };
+        let landlock_rules = prepare_linux_landlock_rules(
+            worktree_root,
+            &olem_bin,
+            db_dir_for_sb.as_deref(),
+            &git_dirs_for_sb,
+        );
         unsafe {
-            cmd.pre_exec(move || {
-                apply_linux_worker_sandbox(
-                    &wt_for_sb,
-                    &bin_for_sb,
-                    db_dir_for_sb.as_deref(),
-                    &git_dirs_for_sb,
-                )
-            });
+            cmd.pre_exec(move || apply_linux_worker_sandbox(&landlock_rules));
         }
     }
 
@@ -796,21 +818,25 @@ async fn supervise_child(
                 response.truncated = true;
                 response
             } else {
-                let out_str = String::from_utf8_lossy(&out.bytes);
-                let parsed = out_str
-                    .lines()
-                    .find(|line| !line.trim().is_empty())
-                    .and_then(|line| serde_json::from_str::<CodeModeResponse>(line.trim()).ok());
+                let parsed = out
+                    .bytes
+                    .split(|&b| b == b'\n')
+                    .map(|line| line.trim_ascii())
+                    .find(|line| !line.is_empty())
+                    .and_then(|line| serde_json::from_slice::<CodeModeResponse>(line).ok());
                 match parsed {
                     Some(response) if status.success() => response,
-                    _ => failure_response(
-                        started,
-                        CodeModeStatus::RuntimeError,
-                        &format!(
-                            "code_mode worker exited ({status}) without valid JSON payload: {}",
-                            String::from_utf8_lossy(&err.bytes).trim()
-                        ),
-                    ),
+                    _ => {
+                        let raw_err = String::from_utf8_lossy(&err.bytes);
+                        let (safe_err, _) = olem_firewall::redact_secrets(raw_err.trim());
+                        failure_response(
+                            started,
+                            CodeModeStatus::RuntimeError,
+                            &format!(
+                                "code_mode worker exited ({status}) without valid JSON payload: {safe_err}"
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -1118,6 +1144,27 @@ mod tests {
                 assert!(response.error.unwrap().contains("code_mode worker exited"));
             }
         }
+
+        // Early worker exit closing stdin before consuming a large payload must preserve stderr
+        // and redact secrets instead of failing with a bare `Broken pipe`.
+        let started = Instant::now();
+        let deadlines = Deadlines::new(started, 1000, 1500);
+        let big_payload = vec![b'x'; 512 * 1024];
+        let secret = format!("ghp_{}", "A1b2C3d4E5f6".repeat(3));
+        let script = format!("exec 0<&-; echo 'fatal token={secret}' >&2; exit 2");
+        let response = supervise_child(shell(&script), &big_payload, started, deadlines, 256)
+            .await
+            .unwrap();
+        assert_eq!(response.status, CodeModeStatus::RuntimeError);
+        let err_msg = response.error.unwrap();
+        assert!(
+            err_msg.contains("code_mode worker exited") && err_msg.contains("fatal"),
+            "lost worker stderr on EPIPE: {err_msg}"
+        );
+        assert!(
+            !err_msg.contains(&secret),
+            "unredacted secret leaked from worker stderr: {err_msg}"
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
