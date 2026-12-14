@@ -4,6 +4,7 @@ use ast_grep_core::tree_sitter::{LanguageExt, StrDoc, TSLanguage};
 use ast_grep_core::{Pattern, PatternError};
 use olem_proto::{GrammarId, Lock};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -130,12 +131,70 @@ pub fn ts_language(grammar: GrammarId) -> Option<TSLanguage> {
     Some(lang)
 }
 
-/// Parses source text with the selected tree-sitter grammar.
+fn grammar_pool_slot(grammar: GrammarId) -> Option<usize> {
+    match grammar {
+        GrammarId::Rust => Some(0),
+        GrammarId::TypeScript => Some(1),
+        GrammarId::Tsx => Some(2),
+        GrammarId::JavaScript => Some(3),
+        GrammarId::Python => Some(4),
+        GrammarId::Go => Some(5),
+        GrammarId::Java => Some(6),
+        GrammarId::C => Some(7),
+        GrammarId::Cpp => Some(8),
+        GrammarId::Bash => Some(9),
+        GrammarId::CSharp => Some(10),
+        GrammarId::Kotlin => Some(11),
+        GrammarId::Swift => Some(12),
+        GrammarId::Ruby => Some(13),
+        GrammarId::Php => Some(14),
+        GrammarId::Vue
+        | GrammarId::Svelte
+        | GrammarId::Markdown
+        | GrammarId::Json
+        | GrammarId::Yaml
+        | GrammarId::Toml
+        | GrammarId::Sql
+        | GrammarId::PlainText => None,
+    }
+}
+
+const GRAMMAR_POOL_SLOTS: usize = 15;
+
+thread_local! {
+    static TLS_PARSER_POOL: RefCell<[Option<Parser>; GRAMMAR_POOL_SLOTS]> =
+        RefCell::new(std::array::from_fn(|_| None));
+}
+
+/// Parses source text with the selected tree-sitter grammar, reusing a direct-indexed
+/// thread-local `Parser` slot per `GrammarId` (avoiding `Parser::new()`, `set_language()`,
+/// and `HashMap` hashing on every parse, with re-entrancy fallback).
 pub fn parse_tree(grammar: GrammarId, source: &str) -> Option<Tree> {
-    let lang = ts_language(grammar)?;
-    let mut parser = Parser::new();
-    parser.set_language(&lang).ok()?;
-    parser.parse(source, None)
+    let slot = grammar_pool_slot(grammar)?;
+    TLS_PARSER_POOL.with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut() {
+            if let Some(parser) = pool[slot].as_mut() {
+                let tree = parser.parse(source, None);
+                if tree.is_none() {
+                    parser.reset();
+                }
+                return tree;
+            }
+            let lang = ts_language(grammar)?;
+            let mut parser = Parser::new();
+            parser.set_language(&lang).ok()?;
+            let tree = parser.parse(source, None);
+            if tree.is_none() {
+                parser.reset();
+            }
+            pool[slot] = Some(parser);
+            return tree;
+        }
+        let lang = ts_language(grammar)?;
+        let mut parser = Parser::new();
+        parser.set_language(&lang).ok()?;
+        parser.parse(source, None)
+    })
 }
 
 /// Wrapper implementing `ast-grep-core` `Language` + `LanguageExt` for all 10 Olem grammars.
@@ -204,12 +263,55 @@ impl Language for AstLang {
     }
 
     fn build_pattern(&self, builder: &PatternBuilder) -> Result<Pattern, PatternError> {
-        builder.build(|src| StrDoc::try_new(src, *self))
+        let lang = *self;
+        builder.build(|src| {
+            let tree = parse_tree(lang.0, src)
+                .ok_or_else(|| "failed to parse AST pattern".to_string())?;
+            Ok(StrDoc {
+                src: src.to_string(),
+                lang,
+                tree,
+            })
+        })
     }
 }
 
 impl LanguageExt for AstLang {
     fn get_ts_language(&self) -> TSLanguage {
         ts_language(self.0).expect("AstLang only constructed for supported grammars")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh_parse_sexp(grammar: GrammarId, src: &str) -> String {
+        let lang = ts_language(grammar).unwrap();
+        let mut p = Parser::new();
+        p.set_language(&lang).unwrap();
+        p.parse(src, None).unwrap().root_node().to_sexp()
+    }
+
+    #[test]
+    fn pooled_parse_tree_matches_fresh_parser_across_all_grammars_and_after_errors() {
+        let cases = [
+            (GrammarId::Rust, "fn broken( { {", "pub fn add(a: i32, b: i32) -> i32 { a + b }"),
+            (GrammarId::TypeScript, "function ( {", "export function greet(s: string): string { return s; }"),
+            (GrammarId::Tsx, "const x = <div", "export const App = () => <span>ok</span>;"),
+            (GrammarId::JavaScript, "function ( {", "export function run(x) { return x + 1; }"),
+            (GrammarId::Python, "def broken(:", "def calc(x):\n    return x * 2\n"),
+            (GrammarId::Go, "package main\nfunc (", "package main\nfunc Add(a int) int { return a }\n"),
+            (GrammarId::Java, "class {", "class Box { int get() { return 1; } }"),
+            (GrammarId::C, "int f( {", "int add(int a, int b) { return a + b; }"),
+            (GrammarId::Cpp, "namespace {", "namespace demo { int f(int x) { return x; } }"),
+            (GrammarId::Bash, "if [[", "run_task() {\n  echo ok\n}\n"),
+        ];
+        for (grammar, broken_src, valid_src) in cases {
+            let _ = parse_tree(grammar, broken_src).unwrap();
+            let pooled = parse_tree(grammar, valid_src).unwrap().root_node().to_sexp();
+            let fresh = fresh_parse_sexp(grammar, valid_src);
+            assert_eq!(pooled, fresh, "sexp mismatch after error recovery for {grammar:?}");
+        }
     }
 }

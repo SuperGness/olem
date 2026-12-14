@@ -264,6 +264,17 @@ pub struct L0RepoMap {
     pub rendered: String,
 }
 
+#[inline]
+fn rel_slash_string(root: &Path, path: &Path) -> String {
+    let stripped = path.strip_prefix(root).unwrap_or(path);
+    let lossy = stripped.to_string_lossy();
+    if lossy.contains('\\') {
+        lossy.replace('\\', "/")
+    } else {
+        lossy.into_owned()
+    }
+}
+
 pub fn build_l0_map(root: &Path, max_bytes: usize, budget_ms: u64) -> L0RepoMap {
     build_l0_map_fast(root, max_bytes, budget_ms.max(10))
 }
@@ -282,7 +293,7 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
     let (walk_timed_out, total_files) = (timed_out, files.len());
 
     let mut scored_files: Vec<(i32, String, PathBuf, GrammarId)> = files.into_iter().map(|path| {
-        let rel = path.strip_prefix(&canon_root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        let rel = rel_slash_string(&canon_root, &path);
         let grammar = GrammarId::from_path(&path);
         let score = if is_test_or_meta_rel(&rel) || !grammar.is_primary_code() { -10 } else { path_role_score(&rel) };
         (score, rel, path, grammar)
@@ -429,7 +440,7 @@ fn collect_files_fast(root: &Path, deadline: &Instant, out: &mut Vec<PathBuf>, r
             if entry.file_type().is_ok_and(|ft| ft.is_file()) {
                 let p = entry.path();
                 if is_sensitive_path(&p) {
-                    let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                    let rel = rel_slash_string(root, &p);
                     redacted_out.push(rel);
                 }
             }
@@ -444,8 +455,9 @@ fn collect_files_fast(root: &Path, deadline: &Instant, out: &mut Vec<PathBuf>, r
         walker.max_depth(Some(5)).filter_entry(move |entry| {
             if skip_fast_dir(&entry.file_name().to_string_lossy()) { return false; }
             if !aux_pass && entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                let rel = entry.path().strip_prefix(&walk_root).unwrap_or(entry.path());
-                if is_aux_or_archive_rel(&format!("{}/", rel.to_string_lossy().replace('\\', "/"))) {
+                let mut rel_dir = rel_slash_string(&walk_root, entry.path());
+                rel_dir.push('/');
+                if is_aux_or_archive_rel(&rel_dir) {
                     saw_aux_c.store(true, std::sync::atomic::Ordering::Relaxed);
                     return false;
                 }
@@ -461,7 +473,7 @@ fn collect_files_fast(root: &Path, deadline: &Instant, out: &mut Vec<PathBuf>, r
             let Ok(entry) = entry else { continue };
             if entry.file_type().is_some_and(|ft| ft.is_file()) {
                 let path = entry.into_path();
-                let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+                let rel = rel_slash_string(root, &path);
                 if is_sensitive_path(&path) {
                     if !aux_pass { redacted_out.push(rel); }
                 } else if aux_pass == is_aux_or_archive_rel(&rel) {

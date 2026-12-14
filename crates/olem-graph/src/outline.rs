@@ -77,15 +77,25 @@ pub fn extract_sfc_script_blocks(source: &str) -> Vec<EmbeddedScriptBlock> {
     blocks
 }
 
+#[inline]
+fn count_source_lines(source: &str) -> usize {
+    let bytes = source.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    let nl = memchr::memchr_iter(b'\n', bytes).count();
+    if *bytes.last().unwrap() == b'\n' {
+        nl
+    } else {
+        nl + 1
+    }
+}
+
 /// Extracts a flat symbol outline for a source file using its language grammar.
 pub fn extract_outline(path: &str, grammar: GrammarId, source: &str) -> FileOutline {
-    let total_lines = if source.is_empty() {
-        0
-    } else {
-        source.lines().count()
-    };
+    let total_lines = count_source_lines(source);
     let spans = collect_symbol_spans(grammar, source);
-    extract_outline_from_spans(path, grammar, total_lines, &spans)
+    extract_outline_from_spans_owned(path, grammar, total_lines, spans)
 }
 
 /// Extracts a flat symbol outline reusing a pre-parsed Tree-sitter `Tree`.
@@ -95,16 +105,37 @@ pub fn extract_outline_with_tree(
     source: &str,
     tree: Option<&Tree>,
 ) -> FileOutline {
-    let total_lines = if source.is_empty() {
-        0
-    } else {
-        source.lines().count()
-    };
+    let total_lines = count_source_lines(source);
     let spans = match tree {
         Some(t) => collect_symbol_spans_with_tree(grammar, source, t),
         None => collect_symbol_spans(grammar, source),
     };
-    extract_outline_from_spans(path, grammar, total_lines, &spans)
+    extract_outline_from_spans_owned(path, grammar, total_lines, spans)
+}
+
+fn extract_outline_from_spans_owned(
+    path: &str,
+    grammar: GrammarId,
+    total_lines: usize,
+    spans: Vec<SymbolSpan>,
+) -> FileOutline {
+    let symbols = spans
+        .into_iter()
+        .map(|s| SymbolEntry {
+            name: s.qualified_name,
+            kind: s.kind,
+            start_line: s.start_line,
+            end_line: s.end_line,
+            signature: s.signature,
+        })
+        .collect();
+
+    FileOutline {
+        path: path.to_string(),
+        grammar,
+        total_lines,
+        symbols,
+    }
 }
 
 /// Builds a `FileOutline` from pre-collected `SymbolSpan`s and pre-computed `total_lines`.
@@ -571,9 +602,11 @@ fn collect_generic_code_spans(source: &str) -> Vec<SymbolSpan> {
 }
 
 fn line_starts_table(source: &str) -> Vec<usize> {
-    let mut starts = vec![0usize];
-    for (i, b) in source.bytes().enumerate() {
-        if b == b'\n' && i + 1 < source.len() {
+    let bytes = source.as_bytes();
+    let mut starts = Vec::with_capacity(bytes.len() / 40 + 2);
+    starts.push(0);
+    for i in memchr::memchr_iter(b'\n', bytes) {
+        if i + 1 < bytes.len() {
             starts.push(i + 1);
         }
     }
@@ -976,7 +1009,11 @@ fn collect_sql_spans(source: &str) -> Vec<SymbolSpan> {
 
 fn first_line_signature(source: &str, node: Node<'_>) -> String {
     let slice = &source[node.start_byte()..node.end_byte()];
-    let first = slice.lines().next().unwrap_or("").trim();
+    let raw_first = match memchr::memchr(b'\n', slice.as_bytes()) {
+        Some(nl) => &slice[..nl],
+        None => slice,
+    };
+    let first = raw_first.trim();
     if first.len() > 120 {
         let mut end = 120;
         while end > 0 && !first.is_char_boundary(end) {

@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use ast_grep_core::Pattern;
-use ast_grep_core::tree_sitter::LanguageExt;
 use grep_matcher::{LineTerminator, Matcher};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::sinks::UTF8;
@@ -19,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 
-use crate::grammars::AstLang;
-use crate::outline::extract_outline;
+use crate::grammars::{AstLang, parse_tree};
+use crate::outline::{extract_outline, extract_outline_with_tree};
 use crate::rank::select_ranked_matches_with_inline_tests;
 
 const DEFAULT_MAX_RESULTS: usize = 50;
@@ -32,6 +31,9 @@ const WALK_CACHE_MAX_ENTRIES: usize = 64;
 const WALK_CACHE_MAX_WATCHED_DIRS: usize = 65_536;
 const WALK_WATCH_MIN_DIRS: usize = 128;
 const TEXT_MATCHER_CACHE_MAX_ENTRIES: usize = 512;
+const AST_MATCHER_CACHE_MAX_ENTRIES: usize = 256;
+const OUTLINE_CACHE_MAX_PER_SHARD: usize = 32;
+const TREE_CACHE_MAX_PER_SHARD: usize = 4;
 pub(crate) const STAT_COHERENCE_LEASE_MS: u64 = 250;
 
 static WALK_INVALIDATION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -213,10 +215,8 @@ fn build_line_ends(bytes: &[u8]) -> Arc<[u32]> {
         return Arc::from(&[][..]);
     }
     let mut ends = Vec::with_capacity(bytes.len() / 40 + 2);
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            ends.push(i as u32);
-        }
+    for i in memchr::memchr_iter(b'\n', bytes) {
+        ends.push(i as u32);
     }
     if *bytes.last().unwrap() != b'\n' {
         ends.push(bytes.len() as u32);
@@ -224,8 +224,82 @@ fn build_line_ends(bytes: &[u8]) -> Arc<[u32]> {
     Arc::from(ends)
 }
 
+struct CachedOutlineEntry {
+    stamp: FileStamp,
+    outline: Arc<FileOutline>,
+    last_access: std::sync::atomic::AtomicU64,
+}
+
+struct CachedTreeEntry {
+    stamp: FileStamp,
+    grammar: GrammarId,
+    tree: tree_sitter::Tree,
+    last_access: std::sync::atomic::AtomicU64,
+}
+
+type OutlineShardMap = HashMap<PathBuf, CachedOutlineEntry>;
+type TreeShardMap = HashMap<PathBuf, CachedTreeEntry>;
+
+fn file_outline_cache() -> &'static [RwLock<OutlineShardMap>; FILE_CACHE_SHARDS] {
+    static CACHE: OnceLock<[RwLock<OutlineShardMap>; FILE_CACHE_SHARDS]> = OnceLock::new();
+    CACHE.get_or_init(|| std::array::from_fn(|_| RwLock::new(HashMap::new())))
+}
+
+fn file_tree_cache() -> &'static [RwLock<TreeShardMap>; FILE_CACHE_SHARDS] {
+    static CACHE: OnceLock<[RwLock<TreeShardMap>; FILE_CACHE_SHARDS]> = OnceLock::new();
+    CACHE.get_or_init(|| std::array::from_fn(|_| RwLock::new(HashMap::new())))
+}
+
+fn load_cached_parsed_tree(
+    abs_path: &Path,
+    stamp: Option<FileStamp>,
+    grammar: GrammarId,
+    source: &str,
+) -> Option<tree_sitter::Tree> {
+    if let Some(st) = stamp
+        && source.len() as u64 <= FILE_CACHE_MAX_FILE_BYTES
+    {
+        let shard = &file_tree_cache()[path_shard_index(abs_path)];
+        if let Ok(guard) = shard.read()
+            && let Some(entry) = guard.get(abs_path)
+            && entry.stamp == st
+            && entry.grammar == grammar
+        {
+            entry
+                .last_access
+                .store(next_cache_access_tick(), Ordering::Relaxed);
+            // `tree_sitter::Tree::clone` is an O(1) atomic refcount bump (`ts_tree_copy`).
+            return Some(entry.tree.clone());
+        }
+        let parsed = parse_tree(grammar, source)?;
+        if let Ok(mut guard) = shard.write() {
+            if !guard.contains_key(abs_path)
+                && guard.len() >= TREE_CACHE_MAX_PER_SHARD
+                && let Some(victim) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_access.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&victim);
+            }
+            guard.insert(
+                abs_path.to_path_buf(),
+                CachedTreeEntry {
+                    stamp: st,
+                    grammar,
+                    tree: parsed.clone(),
+                    last_access: std::sync::atomic::AtomicU64::new(next_cache_access_tick()),
+                },
+            );
+        }
+        return Some(parsed);
+    }
+    parse_tree(grammar, source)
+}
+
 type FileHashShardMap = HashMap<PathBuf, CachedHashEntry>;
 type SearchEntryPair = (Arc<str>, Arc<[u32]>);
+type SearchEntryTriple = (Arc<str>, Arc<[u32]>, Option<FileStamp>);
 type TextMatcherCacheKey = (String, bool, bool, bool);
 
 fn file_hash_cache() -> &'static [RwLock<FileHashShardMap>; FILE_CACHE_SHARDS] {
@@ -265,24 +339,64 @@ fn clip_match_line(line: &str, col_1based: usize) -> String {
     out
 }
 
-pub(crate) fn decode_file_bytes_for_search(bytes: &[u8]) -> Option<String> {
+pub(crate) fn decode_file_bytes_cow(bytes: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
     if bytes.len() > MAX_SEARCHABLE_FILE_BYTES {
         return None;
     }
     let utf16_bom = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
     let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
     if !utf16_bom {
-        if body.contains(&0) {
+        if memchr::memchr(0, body).is_some() {
             return None;
         }
         if let Ok(s) = std::str::from_utf8(body) {
-            return Some(s.to_string());
+            return Some(std::borrow::Cow::Borrowed(s));
         }
         let dec = DecodedFile::from_bytes(bytes);
-        return (!dec.text.contains('\0')).then_some(dec.text);
+        return (memchr::memchr(0, dec.text.as_bytes()).is_none())
+            .then_some(std::borrow::Cow::Owned(dec.text));
     }
     let dec = DecodedFile::from_bytes(bytes);
-    (!dec.had_decode_errors && !dec.text.contains('\0')).then_some(dec.text)
+    (!dec.had_decode_errors && memchr::memchr(0, dec.text.as_bytes()).is_none())
+        .then_some(std::borrow::Cow::Owned(dec.text))
+}
+
+fn decode_file_bytes_owned(mut bytes: Vec<u8>) -> Option<String> {
+    if bytes.len() > MAX_SEARCHABLE_FILE_BYTES {
+        return None;
+    }
+    let utf16_bom = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+    let has_utf8_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+    if !utf16_bom {
+        let body = if has_utf8_bom { &bytes[3..] } else { &bytes[..] };
+        if memchr::memchr(0, body).is_some() {
+            return None;
+        }
+        if !has_utf8_bom {
+            return match String::from_utf8(bytes) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    let raw = err.into_bytes();
+                    let dec = DecodedFile::from_bytes(&raw);
+                    (memchr::memchr(0, dec.text.as_bytes()).is_none()).then_some(dec.text)
+                }
+            };
+        }
+        if std::str::from_utf8(&bytes[3..]).is_ok() {
+            bytes.drain(..3);
+            return String::from_utf8(bytes).ok();
+        }
+        let dec = DecodedFile::from_bytes(&bytes);
+        return (memchr::memchr(0, dec.text.as_bytes()).is_none()).then_some(dec.text);
+    }
+    let dec = DecodedFile::from_bytes(&bytes);
+    (!dec.had_decode_errors && memchr::memchr(0, dec.text.as_bytes()).is_none())
+        .then_some(dec.text)
+}
+
+#[allow(dead_code)]
+pub(crate) fn decode_file_bytes_for_search(bytes: &[u8]) -> Option<String> {
+    decode_file_bytes_cow(bytes).map(std::borrow::Cow::into_owned)
 }
 
 /// Loads a text file's decoded contents, reusing a 16-shard memory cache ONLY when live
@@ -292,6 +406,10 @@ pub(crate) fn load_cached_search_text(abs_path: &Path) -> Option<Arc<str>> {
 }
 
 fn load_cached_search_entry(abs_path: &Path) -> Option<SearchEntryPair> {
+    load_cached_search_entry_with_stamp(abs_path).map(|(text, lines, _)| (text, lines))
+}
+
+fn load_cached_search_entry_with_stamp(abs_path: &Path) -> Option<SearchEntryTriple> {
     let meta = std::fs::metadata(abs_path).ok()?;
     let stamp = file_stamp_from_meta(&meta);
     let cacheable = meta.len() <= FILE_CACHE_MAX_FILE_BYTES && stamp.is_some();
@@ -308,13 +426,13 @@ fn load_cached_search_entry(abs_path: &Path) -> Option<SearchEntryPair> {
                 .store(next_cache_access_tick(), Ordering::Relaxed);
             return match &entry.content {
                 CachedFileContent::Text(arc, line_ends) => {
-                    Some((Arc::clone(arc), Arc::clone(line_ends)))
+                    Some((Arc::clone(arc), Arc::clone(line_ends), Some(st)))
                 }
                 CachedFileContent::Binary => None,
             };
         }
         let bytes = std::fs::read(abs_path).ok()?;
-        let decoded = decode_file_bytes_for_search(&bytes);
+        let decoded = decode_file_bytes_owned(bytes);
         let tick = next_cache_access_tick();
         let (ret, cached) = match decoded {
             Some(text) => {
@@ -322,7 +440,7 @@ fn load_cached_search_entry(abs_path: &Path) -> Option<SearchEntryPair> {
                 let byte_len = text.len() + line_ends.len() * std::mem::size_of::<u32>();
                 let arc: Arc<str> = Arc::from(text);
                 (
-                    Some((Arc::clone(&arc), Arc::clone(&line_ends))),
+                    Some((Arc::clone(&arc), Arc::clone(&line_ends), Some(st))),
                     CachedDecodedFile {
                         stamp: st,
                         byte_len,
@@ -369,9 +487,9 @@ fn load_cached_search_entry(abs_path: &Path) -> Option<SearchEntryPair> {
         ret
     } else {
         let bytes = std::fs::read(abs_path).ok()?;
-        decode_file_bytes_for_search(&bytes).map(|text| {
+        decode_file_bytes_owned(bytes).map(|text| {
             let line_ends = build_line_ends(text.as_bytes());
-            (Arc::from(text), line_ends)
+            (Arc::from(text), line_ends, stamp)
         })
     }
 }
@@ -549,7 +667,7 @@ fn run_single_plain_literal_with_lines(
     let mut cur_line = 0usize;
     let mut next_allowed_byte = 0usize;
 
-    for (hit, _) in search_str.match_indices(pattern) {
+    for hit in memchr::memmem::find_iter(bytes, pattern.as_bytes()) {
         if hit < next_allowed_byte {
             continue;
         }
@@ -678,8 +796,25 @@ pub fn execute_explore(root: &Path, request: &ExploreRequest) -> Result<ExploreR
                     }
                     return None;
                 }
-                let bytes = match olem_proto::read_regular_file(&full) {
-                    Ok(bytes) => bytes,
+                let shard = &file_outline_cache()[path_shard_index(&full)];
+                if let Ok(meta) = std::fs::metadata(&full)
+                    && meta.is_file()
+                    && let Some(st) = file_stamp_from_meta(&meta)
+                    && let Ok(guard) = shard.read()
+                    && let Some(entry) = guard.get(&full)
+                    && entry.stamp == st
+                {
+                    entry
+                        .last_access
+                        .store(next_cache_access_tick(), Ordering::Relaxed);
+                    let mut cached = (*entry.outline).clone();
+                    if cached.path != *rel {
+                        cached.path = rel.clone();
+                    }
+                    return Some(cached);
+                }
+                let (bytes, meta) = match olem_proto::read_regular_file_with_metadata(&full) {
+                    Ok(pair) => pair,
                     Err(err) => {
                         if err.kind() == std::io::ErrorKind::InvalidInput
                             && let Ok(mut guard) = irregular_paths.lock()
@@ -689,9 +824,40 @@ pub fn execute_explore(root: &Path, request: &ExploreRequest) -> Result<ExploreR
                         return None;
                     }
                 };
+                let stamp = file_stamp_from_meta(&meta);
                 let decoded_text = DecodedFile::decode_text(&bytes);
                 let grammar = GrammarId::from_path(&full);
-                Some(extract_outline(rel, grammar, &decoded_text))
+                let outline = if let Some(tree) =
+                    load_cached_parsed_tree(&full, stamp, grammar, &decoded_text)
+                {
+                    extract_outline_with_tree(rel, grammar, &decoded_text, Some(&tree))
+                } else {
+                    extract_outline(rel, grammar, &decoded_text)
+                };
+                if let Some(st) = stamp
+                    && let Ok(mut guard) = shard.write()
+                {
+                    if !guard.contains_key(&full)
+                        && guard.len() >= OUTLINE_CACHE_MAX_PER_SHARD
+                        && let Some(victim) = guard
+                            .iter()
+                            .min_by_key(|(_, v)| v.last_access.load(Ordering::Relaxed))
+                            .map(|(k, _)| k.clone())
+                    {
+                        guard.remove(&victim);
+                    }
+                    guard.insert(
+                        full,
+                        CachedOutlineEntry {
+                            stamp: st,
+                            outline: Arc::new(outline.clone()),
+                            last_access: std::sync::atomic::AtomicU64::new(
+                                next_cache_access_tick(),
+                            ),
+                        },
+                    );
+                }
+                Some(outline)
             })
             .collect();
         resp.results.push(ExploreResultItem::Outlines { outlines });
@@ -778,6 +944,9 @@ pub fn execute_explore_indexed_cancellable(
         Vec::with_capacity(indexed_queries.len());
     let mut groups: BTreeMap<(Option<String>, Option<String>), Vec<CompiledQuery>> =
         BTreeMap::new();
+    let mut git_queries: Vec<(usize, String)> = Vec::new();
+    type DeferredFilesQuery = (usize, String, Option<String>, Option<String>, Option<usize>);
+    let mut files_queries: Vec<DeferredFilesQuery> = Vec::new();
 
     for (orig_idx, query) in indexed_queries {
         let idx = *orig_idx;
@@ -913,23 +1082,7 @@ pub fn execute_explore_indexed_cancellable(
                 )),
             },
             ExploreQuery::Git { args } => {
-                match execute_readonly_git(&canon_root, args, &redacted_paths) {
-                    Ok(output) => ordered_results.push((
-                        idx,
-                        ExploreResultItem::Git {
-                            query_index: idx,
-                            args: args.clone(),
-                            output,
-                        },
-                    )),
-                    Err(msg) => ordered_results.push((
-                        idx,
-                        ExploreResultItem::Error {
-                            query_index: idx,
-                            message: msg,
-                        },
-                    )),
-                }
+                git_queries.push((idx, args.clone()));
             }
             ExploreQuery::Files {
                 pattern,
@@ -937,80 +1090,139 @@ pub fn execute_explore_indexed_cancellable(
                 glob,
                 max_results,
             } => {
-                match execute_files_query(
-                    &canon_root,
-                    pattern,
-                    path.as_deref(),
-                    glob.as_deref(),
+                files_queries.push((
+                    idx,
+                    pattern.clone(),
+                    path.clone(),
+                    glob.clone(),
                     *max_results,
-                    &redacted_paths,
-                    cancel,
-                ) {
-                    Ok((total_matches, files)) => ordered_results.push((
-                        idx,
-                        ExploreResultItem::Matches {
-                            query_index: idx,
-                            pattern: pattern.clone(),
-                            total_matches,
-                            count_truncated: false,
-                            matches: Vec::new(),
-                            files,
-                            not_shown: Vec::new(),
-                        },
-                    )),
-                    Err(msg) => ordered_results.push((
-                        idx,
-                        ExploreResultItem::Error {
-                            query_index: idx,
-                            message: msg,
-                        },
-                    )),
-                }
+                ));
             }
             ExploreQuery::Outline { .. } | ExploreQuery::Spill { .. } => {}
         }
     }
 
-    for ((sub_path, glob), group_queries) in groups {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            anyhow::bail!("explore scan cancelled");
+    let run_one_git = |idx: usize, args: String| -> (usize, ExploreResultItem) {
+        match execute_readonly_git(&canon_root, &args, &redacted_paths) {
+            Ok(output) => (
+                idx,
+                ExploreResultItem::Git {
+                    query_index: idx,
+                    args,
+                    output,
+                },
+            ),
+            Err(msg) => (
+                idx,
+                ExploreResultItem::Error {
+                    query_index: idx,
+                    message: msg,
+                },
+            ),
         }
-        let files = match collect_walk_files(
-            &canon_root,
-            sub_path.as_deref(),
-            glob.as_deref(),
-            &redacted_paths,
-            cancel,
-        ) {
-            Ok(f) => f,
-            Err(e) => {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    return Err(e);
-                }
-                let err_str = e.to_string();
-                for gq in group_queries {
-                    ordered_results.push((
-                        gq.query_index,
-                        ExploreResultItem::Error {
-                            query_index: gq.query_index,
-                            message: err_str.clone(),
-                        },
-                    ));
-                }
-                continue;
-            }
-        };
+    };
 
-        let group_items =
-            execute_query_group_single_pass(&canon_root, &files, &group_queries, cancel)?;
-        for item in group_items {
-            let qi = match &item {
-                ExploreResultItem::Matches { query_index, .. } => *query_index,
-                ExploreResultItem::Error { query_index, .. } => *query_index,
-                _ => 0,
-            };
-            ordered_results.push((qi, item));
+    let has_non_git = !groups.is_empty() || !files_queries.is_empty();
+    let run_non_git_work = |ordered_out: &mut Vec<(usize, ExploreResultItem)>| -> Result<()> {
+        for (idx, pattern, path, glob, max_results) in files_queries {
+            match execute_files_query(
+                &canon_root,
+                &pattern,
+                path.as_deref(),
+                glob.as_deref(),
+                max_results,
+                &redacted_paths,
+                cancel,
+            ) {
+                Ok((total_matches, files)) => ordered_out.push((
+                    idx,
+                    ExploreResultItem::Matches {
+                        query_index: idx,
+                        pattern,
+                        total_matches,
+                        count_truncated: false,
+                        matches: Vec::new(),
+                        files,
+                        not_shown: Vec::new(),
+                    },
+                )),
+                Err(msg) => ordered_out.push((
+                    idx,
+                    ExploreResultItem::Error {
+                        query_index: idx,
+                        message: msg,
+                    },
+                )),
+            }
         }
+
+        for ((sub_path, glob), group_queries) in groups {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                anyhow::bail!("explore scan cancelled");
+            }
+            let files = match collect_walk_files(
+                &canon_root,
+                sub_path.as_deref(),
+                glob.as_deref(),
+                &redacted_paths,
+                cancel,
+            ) {
+                Ok(f) => f,
+                Err(e) => {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(e);
+                    }
+                    let err_str = e.to_string();
+                    for gq in group_queries {
+                        ordered_out.push((
+                            gq.query_index,
+                            ExploreResultItem::Error {
+                                query_index: gq.query_index,
+                                message: err_str.clone(),
+                            },
+                        ));
+                    }
+                    continue;
+                }
+            };
+
+            let group_items =
+                execute_query_group_single_pass(&canon_root, &files, &group_queries, cancel)?;
+            for item in group_items {
+                let qi = match &item {
+                    ExploreResultItem::Matches { query_index, .. } => *query_index,
+                    ExploreResultItem::Error { query_index, .. } => *query_index,
+                    _ => 0,
+                };
+                ordered_out.push((qi, item));
+            }
+        }
+        Ok(())
+    };
+
+    if git_queries.is_empty() {
+        run_non_git_work(&mut ordered_results)?;
+    } else if !has_non_git && git_queries.len() == 1 {
+        let (idx, args) = git_queries.pop().unwrap();
+        ordered_results.push(run_one_git(idx, args));
+    } else {
+        // Overlap external `git` subprocess wait (~29ms) with Rayon directory walk & lexical/regex/AST scanning!
+        let mut git_out = Vec::with_capacity(git_queries.len());
+        let non_git_res = std::thread::scope(|scope| {
+            let handles: Vec<_> = git_queries
+                .into_iter()
+                .map(|(idx, args)| scope.spawn(move || run_one_git(idx, args)))
+                .collect();
+            let scan_res = run_non_git_work(&mut ordered_results);
+            for h in handles {
+                if let Ok(item) = h.join() {
+                    git_out.push(item);
+                }
+            }
+            scan_res
+        });
+        non_git_res?;
+        ordered_results.extend(git_out);
     }
 
     ordered_results.sort_by_key(|(qi, _)| *qi);
@@ -1070,6 +1282,17 @@ fn compile_text_matcher(
     Ok(compiled)
 }
 
+thread_local! {
+    static TLS_SEARCHER: std::cell::RefCell<grep_searcher::Searcher> = std::cell::RefCell::new(
+        SearcherBuilder::new()
+            .binary_detection(BinaryDetection::quit(b'\x00'))
+            .line_terminator(LineTerminator::crlf())
+            .line_number(true)
+            .multi_line(true)
+            .build()
+    );
+}
+
 fn run_single_text_query_on_slice(
     matcher: &RegexMatcher,
     safe_whole_file_prefilter: bool,
@@ -1108,47 +1331,56 @@ fn run_single_text_query_on_slice(
         return;
     }
 
-    let mut searcher = SearcherBuilder::new()
-        .binary_detection(BinaryDetection::quit(b'\x00'))
-        .line_terminator(LineTerminator::crlf())
-        .line_number(true)
-        .multi_line(true)
-        .build();
-    let search_res = searcher.search_slice(
-        matcher,
-        search_str.as_bytes(),
-        UTF8(|line_num, line| {
-            slot_out.count += 1;
-            if collect_lines && slot_out.matches.len() < cap {
-                let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                let first_line = trimmed
-                    .split('\n')
-                    .next()
-                    .unwrap_or(trimmed)
-                    .trim_end_matches('\r');
-                let col = matcher
-                    .find(trimmed.as_bytes())
-                    .ok()
-                    .flatten()
-                    .map(|m| {
-                        let mut safe = m.start().min(first_line.len());
-                        while safe > 0 && !first_line.is_char_boundary(safe) {
-                            safe -= 1;
-                        }
-                        first_line[..safe].chars().count() + 1
-                    })
-                    .unwrap_or(1);
-                slot_out.matches.push(SearchMatch {
-                    scope: None,
-                    path: rel_path.to_string(),
-                    line: line_num as usize,
-                    column: col,
-                    text: clip_match_line(first_line, col),
-                });
-            }
-            Ok(true)
-        }),
-    );
+    let mut run_with_searcher = |searcher: &mut grep_searcher::Searcher| {
+        searcher.search_slice(
+            matcher,
+            search_str.as_bytes(),
+            UTF8(|line_num, line| {
+                slot_out.count += 1;
+                if collect_lines && slot_out.matches.len() < cap {
+                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                    let first_line = trimmed
+                        .split('\n')
+                        .next()
+                        .unwrap_or(trimmed)
+                        .trim_end_matches('\r');
+                    let col = matcher
+                        .find(trimmed.as_bytes())
+                        .ok()
+                        .flatten()
+                        .map(|m| {
+                            let mut safe = m.start().min(first_line.len());
+                            while safe > 0 && !first_line.is_char_boundary(safe) {
+                                safe -= 1;
+                            }
+                            first_line[..safe].chars().count() + 1
+                        })
+                        .unwrap_or(1);
+                    slot_out.matches.push(SearchMatch {
+                        scope: None,
+                        path: rel_path.to_string(),
+                        line: line_num as usize,
+                        column: col,
+                        text: clip_match_line(first_line, col),
+                    });
+                }
+                Ok(true)
+            }),
+        )
+    };
+    let search_res = TLS_SEARCHER.with(|cell| {
+        if let Ok(mut searcher) = cell.try_borrow_mut() {
+            run_with_searcher(&mut searcher)
+        } else {
+            let mut fallback = SearcherBuilder::new()
+                .binary_detection(BinaryDetection::quit(b'\x00'))
+                .line_terminator(LineTerminator::crlf())
+                .line_number(true)
+                .multi_line(true)
+                .build();
+            run_with_searcher(&mut fallback)
+        }
+    });
     if search_res.is_err() {
         slot_out.count = 0;
         slot_out.matches.clear();
@@ -2356,6 +2588,9 @@ fn extract_ast_required_literals(pattern_src: &str) -> Vec<String> {
     tokens
 }
 
+type AstMatcherCacheKey = (String, Option<GrammarId>);
+type AstMatcherCacheVal = ([Option<Pattern>; 10], Vec<String>);
+
 fn compile_ast_matcher(
     pattern_src: &str,
     lang_hint: Option<&str>,
@@ -2367,6 +2602,20 @@ fn compile_ast_matcher(
         },
         None => None,
     };
+
+    static AST_CACHE: OnceLock<Mutex<HashMap<AstMatcherCacheKey, AstMatcherCacheVal>>> =
+        OnceLock::new();
+    let cache = AST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (pattern_src.to_string(), target_grammar);
+    if let Ok(guard) = cache.lock()
+        && let Some((patterns, req_lits)) = guard.get(&key)
+    {
+        return Ok(CompiledMatcher::Ast {
+            target_grammar,
+            patterns_by_slot: patterns.clone(),
+            required_literals: req_lits.clone(),
+        });
+    }
 
     let mut patterns_by_slot: [Option<Pattern>; 10] = std::array::from_fn(|_| None);
 
@@ -2390,10 +2639,18 @@ fn compile_ast_matcher(
         }
     }
 
+    let required_literals = extract_ast_required_literals(pattern_src);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= AST_MATCHER_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, (patterns_by_slot.clone(), required_literals.clone()));
+    }
+
     Ok(CompiledMatcher::Ast {
         target_grammar,
         patterns_by_slot,
-        required_literals: extract_ast_required_literals(pattern_src),
+        required_literals,
     })
 }
 
@@ -2500,147 +2757,186 @@ fn execute_query_group_single_pass(
         .any(|q| matches!(q.matcher, CompiledMatcher::Ast { .. }));
 
     type ScannedFileBatchItem = (usize, Option<Arc<str>>, Vec<(usize, usize)>, Vec<PerQueryFileHits>);
-    let scan_one = |(file_idx, q_mask): (usize, u64), active: &[bool]| -> ScannedFileBatchItem {
-        let f_entry = &files[file_idx];
-        let mut hits_for_file = vec![PerQueryFileHits::default(); q_len];
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return (file_idx, None, Vec::new(), hits_for_file);
-        }
-        let Some((text_arc, line_ends)) = load_cached_search_entry(&f_entry.abs_path) else {
-            return (file_idx, None, Vec::new(), hits_for_file);
-        };
-        let search_str: &str = text_arc.as_ref();
-        let query_enabled =
-            |qi: usize| -> bool { active[qi] && (qi >= 64 || (q_mask & (1u64 << qi)) != 0) };
+    let scan_one =
+        |(file_idx, q_mask): (usize, u64), active: &[bool]| -> Option<ScannedFileBatchItem> {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
+            let f_entry = &files[file_idx];
+            let (text_arc, line_ends, file_stamp) =
+                load_cached_search_entry_with_stamp(&f_entry.abs_path)?;
+            let search_str: &str = text_arc.as_ref();
+            let query_enabled =
+                |qi: usize| -> bool { active[qi] && (qi >= 64 || (q_mask & (1u64 << qi)) != 0) };
 
-        let search_bytes = search_str.as_bytes();
-        let file_slot = grammar_slot(f_entry.grammar);
-        let ast_grep_doc = if has_any_ast {
-            let needs_ast_for_this_file = file_slot.is_some_and(|slot| {
-                queries.iter().enumerate().any(|(qi, q)| {
-                    query_enabled(qi)
-                        && match &q.matcher {
-                            CompiledMatcher::Ast {
-                                target_grammar,
-                                patterns_by_slot,
-                                required_literals,
-                            } => {
-                                target_grammar.is_none_or(|tg| tg == f_entry.grammar)
-                                    && patterns_by_slot[slot].is_some()
-                                    && required_literals
-                                        .iter()
-                                        .all(|lit| search_str.contains(lit.as_str()))
-                            }
-                            _ => false,
+            let search_bytes = search_str.as_bytes();
+            let file_slot = grammar_slot(f_entry.grammar);
+            let mut ast_ready_mask: u64 = 0;
+            let mut ast_ready_any = false;
+            if has_any_ast
+                && let Some(slot) = file_slot
+            {
+                for (qi, q) in queries.iter().enumerate() {
+                    if !query_enabled(qi) {
+                        continue;
+                    }
+                    if let CompiledMatcher::Ast {
+                        target_grammar,
+                        patterns_by_slot,
+                        required_literals,
+                    } = &q.matcher
+                        && target_grammar.is_none_or(|tg| tg == f_entry.grammar)
+                        && patterns_by_slot[slot].is_some()
+                        && required_literals
+                            .iter()
+                            .all(|lit| memchr::memmem::find(search_bytes, lit.as_bytes()).is_some())
+                    {
+                        ast_ready_any = true;
+                        if qi < 64 {
+                            ast_ready_mask |= 1u64 << qi;
                         }
+                    }
+                }
+            }
+            let ast_grep_doc = if ast_ready_any {
+                AstLang::from_grammar(f_entry.grammar).and_then(|al| {
+                    let tree = load_cached_parsed_tree(
+                        &f_entry.abs_path,
+                        file_stamp,
+                        f_entry.grammar,
+                        search_str,
+                    )?;
+                    Some(ast_grep_core::AstGrep::doc(
+                        ast_grep_core::tree_sitter::StrDoc {
+                            src: search_str.to_string(),
+                            lang: al,
+                            tree,
+                        },
+                    ))
                 })
-            });
-            if needs_ast_for_this_file {
-                AstLang::from_grammar(f_entry.grammar).map(|al| al.ast_grep(search_str))
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
 
-        // Run every active query through the same per-query engine as solo execution so batched
-        // queries NEVER diverge from solo execution (including multiline `\n`/`\s` regexes).
-        for (qi, q) in queries.iter().enumerate() {
-            if !query_enabled(qi) {
-                continue;
-            }
-            let slot_out = &mut hits_for_file[qi];
-            let cap = q.max_results;
-            match &q.matcher {
-                CompiledMatcher::PlainLiteral => {
-                    run_single_plain_literal_with_lines(
-                        &q.pattern_raw,
-                        search_str,
-                        &line_ends,
-                        q.output_mode,
-                        cap,
-                        slot_out,
-                    );
+            let mut hits_opt: Option<Vec<PerQueryFileHits>> = None;
+
+            // Run every active query through the same per-query engine as solo execution so batched
+            // queries NEVER diverge from solo execution (including multiline `\n`/`\s` regexes).
+            for (qi, q) in queries.iter().enumerate() {
+                if !query_enabled(qi) {
+                    continue;
                 }
-                CompiledMatcher::Text {
-                    matcher,
-                    safe_whole_file_prefilter,
-                    ..
-                } => {
-                    if *safe_whole_file_prefilter
-                        && !matcher.is_match(search_bytes).unwrap_or(false)
-                    {
-                        continue;
+                let cap = q.max_results;
+                match &q.matcher {
+                    CompiledMatcher::PlainLiteral => {
+                        if memchr::memmem::find(search_bytes, q.pattern_raw.as_bytes()).is_none() {
+                            continue;
+                        }
+                        let hits =
+                            hits_opt.get_or_insert_with(|| vec![PerQueryFileHits::default(); q_len]);
+                        run_single_plain_literal_with_lines(
+                            &q.pattern_raw,
+                            search_str,
+                            &line_ends,
+                            q.output_mode,
+                            cap,
+                            &mut hits[qi],
+                        );
                     }
-                    run_single_text_query_on_slice(
+                    CompiledMatcher::Text {
                         matcher,
-                        *safe_whole_file_prefilter,
-                        search_str,
-                        &f_entry.rel_path,
-                        q.output_mode,
-                        cap,
-                        slot_out,
-                    );
-                }
-                CompiledMatcher::Ast {
-                    target_grammar,
-                    patterns_by_slot,
-                    required_literals,
-                } => {
-                    if let Some(req_g) = target_grammar
-                        && *req_g != f_entry.grammar
-                    {
-                        continue;
-                    }
-                    if !required_literals
-                        .iter()
-                        .all(|lit| search_str.contains(lit.as_str()))
-                    {
-                        continue;
-                    }
-                    let Some(slot) = file_slot else {
-                        continue;
-                    };
-                    let Some(ref pattern) = patterns_by_slot[slot] else {
-                        continue;
-                    };
-                    let Some(ref grep) = ast_grep_doc else {
-                        continue;
-                    };
-                    for m in grep.root().find_all(pattern) {
-                        slot_out.count += 1;
-                        if q.output_mode == SearchOutputMode::Content
-                            && slot_out.matches.len() < cap
+                        safe_whole_file_prefilter,
+                        ..
+                    } => {
+                        if *safe_whole_file_prefilter
+                            && !matcher.is_match(search_bytes).unwrap_or(false)
                         {
-                            let pos = m.start_pos();
-                            let snippet = m.text().lines().next().unwrap_or("").trim().to_string();
-                            slot_out.matches.push(SearchMatch {
-                                scope: None,
-                                path: f_entry.rel_path.clone(),
-                                line: pos.line() + 1,
-                                column: pos.column(m.get_node()) + 1,
-                                text: snippet,
-                            });
+                            continue;
+                        }
+                        let mut local_hits = PerQueryFileHits::default();
+                        run_single_text_query_on_slice(
+                            matcher,
+                            *safe_whole_file_prefilter,
+                            search_str,
+                            &f_entry.rel_path,
+                            q.output_mode,
+                            cap,
+                            &mut local_hits,
+                        );
+                        if local_hits.count > 0 {
+                            let hits = hits_opt
+                                .get_or_insert_with(|| vec![PerQueryFileHits::default(); q_len]);
+                            hits[qi] = local_hits;
+                        }
+                    }
+                    CompiledMatcher::Ast {
+                        target_grammar,
+                        patterns_by_slot,
+                        required_literals,
+                    } => {
+                        let eligible = if qi < 64 {
+                            (ast_ready_mask & (1u64 << qi)) != 0
+                        } else {
+                            target_grammar.is_none_or(|tg| tg == f_entry.grammar)
+                                && required_literals.iter().all(|lit| {
+                                    memchr::memmem::find(search_bytes, lit.as_bytes()).is_some()
+                                })
+                        };
+                        if !eligible {
+                            continue;
+                        }
+                        let Some(slot) = file_slot else {
+                            continue;
+                        };
+                        let Some(ref pattern) = patterns_by_slot[slot] else {
+                            continue;
+                        };
+                        let Some(ref grep) = ast_grep_doc else {
+                            continue;
+                        };
+                        for m in grep.root().find_all(pattern) {
+                            let hits = hits_opt
+                                .get_or_insert_with(|| vec![PerQueryFileHits::default(); q_len]);
+                            let slot_out = &mut hits[qi];
+                            slot_out.count += 1;
+                            if q.output_mode == SearchOutputMode::Content
+                                && slot_out.matches.len() < cap
+                            {
+                                let pos = m.start_pos();
+                                let snippet =
+                                    m.text().lines().next().unwrap_or("").trim().to_string();
+                                slot_out.matches.push(SearchMatch {
+                                    scope: None,
+                                    path: f_entry.rel_path.clone(),
+                                    line: pos.line() + 1,
+                                    column: pos.column(m.get_node()) + 1,
+                                    text: snippet,
+                                });
+                            }
                         }
                     }
                 }
             }
-        }
 
-        let has_lines = hits_for_file.iter().any(|h| h.first_span.is_some() || !h.matches.is_empty());
-        let inline_test_ranges = if has_lines && f_entry.grammar == GrammarId::Rust {
-            rust_cfg_test_line_ranges(search_str)
-        } else {
-            Vec::new()
+            let hits_for_file = hits_opt?;
+            if hits_for_file.iter().all(|h| h.count == 0) {
+                return None;
+            }
+            let has_lines = hits_for_file
+                .iter()
+                .any(|h| h.first_span.is_some() || !h.matches.is_empty());
+            let inline_test_ranges = if has_lines && f_entry.grammar == GrammarId::Rust {
+                rust_cfg_test_line_ranges(search_str)
+            } else {
+                Vec::new()
+            };
+            let retain_text = if should_retain_chunk_text(&hits_for_file, queries, query_enabled) {
+                Some(text_arc)
+            } else {
+                None
+            };
+            Some((file_idx, retain_text, inline_test_ranges, hits_for_file))
         };
-        let retain_text = if should_retain_chunk_text(&hits_for_file, queries, query_enabled) {
-            Some(text_arc)
-        } else {
-            None
-        };
-        (file_idx, retain_text, inline_test_ranges, hits_for_file)
-    };
 
     let mut total_matches_by_q = vec![0usize; q_len];
     let mut count_truncated_by_q = vec![false; q_len];
@@ -2772,13 +3068,17 @@ fn execute_query_group_single_pass(
                 .par_iter()
                 .filter_map(|&(fi, cmask)| {
                     let m = cmask & mask_now;
-                    (m != 0 || high_queries_active).then(|| scan_one((fi, m), &active))
+                    if m != 0 || high_queries_active {
+                        scan_one((fi, m), &active)
+                    } else {
+                        None
+                    }
                 })
                 .collect()
         } else {
             (cursor..end)
                 .into_par_iter()
-                .map(|fi| scan_one((fi, mask_now), &active))
+                .filter_map(|fi| scan_one((fi, mask_now), &active))
                 .collect()
         };
         merge_batch_results(
@@ -3942,10 +4242,13 @@ fn collect_walk_files(
 }
 
 fn rel_display_with_canon(canon_root: &Path, full: &Path) -> String {
-    full.strip_prefix(canon_root)
-        .unwrap_or(full)
-        .to_string_lossy()
-        .replace('\\', "/")
+    let stripped = full.strip_prefix(canon_root).unwrap_or(full);
+    let lossy = stripped.to_string_lossy();
+    if lossy.contains('\\') {
+        lossy.replace('\\', "/")
+    } else {
+        lossy.into_owned()
+    }
 }
 
 #[cfg(test)]
@@ -4536,5 +4839,123 @@ pub fn after_tests_dedup() {}
             matches[0].path, "src/z_engine.rs",
             "production def must beat inline #[cfg(test)] fn even when test file sorts earlier"
         );
+    }
+
+    #[test]
+    fn owned_and_cow_decode_match_across_bom_utf16_nul_and_invalid_utf8() {
+        for sample in [
+            &b"plain ascii\nline 2\n"[..],
+            &b"\xEF\xBB\xBFutf8 bom\r\nsecond\r\n"[..],
+            &b"\xFF\xFEh\x00i\x00\n\x00"[..],
+            &b"\xFE\xFF\x00h\x00i\x00\n"[..],
+            &b"binary\x00nul"[..],
+            &b"\xEF\xBB\xBFbom_with\x00nul"[..],
+            &b"non-utf8 \xC4\xE3\xBA\xC3 line\n"[..],
+        ] {
+            let cow = decode_file_bytes_cow(sample).map(std::borrow::Cow::into_owned);
+            let owned = decode_file_bytes_owned(sample.to_vec());
+            assert_eq!(owned, cow, "owned vs cow mismatch for {sample:?}");
+        }
+    }
+
+    #[test]
+    fn outline_cache_invalidates_on_same_size_file_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("lib.rs");
+        let v1 = "pub fn alpha_one() -> i32 { 1 }\n";
+        let v2 = "pub fn bravo_two() -> i32 { 2 }\n";
+        assert_eq!(v1.len(), v2.len(), "must be identical byte length");
+        std::fs::write(&p, v1).unwrap();
+
+        let req = ExploreRequest {
+            outline_paths: vec!["lib.rs".into()],
+            ..Default::default()
+        };
+        let r1 = execute_explore(dir.path(), &req).unwrap();
+        let ExploreResultItem::Outlines { outlines: o1 } = &r1.results[0] else {
+            panic!("expected Outlines");
+        };
+        assert_eq!(o1[0].symbols[0].name, "alpha_one");
+
+        // Warm cache hit
+        let r1_warm = execute_explore(dir.path(), &req).unwrap();
+        let ExploreResultItem::Outlines { outlines: o1w } = &r1_warm.results[0] else {
+            panic!("expected Outlines");
+        };
+        assert_eq!(o1w[0].symbols[0].name, "alpha_one");
+
+        // Atomic rename replacement with identical byte length
+        let tmp = dir.path().join("lib.rs.tmp");
+        std::fs::write(&tmp, v2).unwrap();
+        std::fs::rename(&tmp, &p).unwrap();
+
+        let r2 = execute_explore(dir.path(), &req).unwrap();
+        let ExploreResultItem::Outlines { outlines: o2 } = &r2.results[0] else {
+            panic!("expected Outlines");
+        };
+        assert_eq!(o2[0].symbols[0].name, "bravo_two");
+    }
+
+    #[test]
+    fn concurrent_git_and_search_batch_preserves_query_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let st = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        std::fs::write(
+            root.join("lib.rs"),
+            "pub fn parallel_probe(v: i32) -> i32 { v + 7 }\n",
+        )
+        .unwrap();
+
+        let req = ExploreRequest {
+            queries: vec![
+                ExploreQuery::Git {
+                    args: "status --short".into(),
+                },
+                ExploreQuery::Lexical {
+                    pattern: "parallel_probe".into(),
+                    path: None,
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: None,
+                    output_mode: None,
+                    max_results: Some(10),
+                },
+                ExploreQuery::Ast {
+                    pattern: "pub fn parallel_probe($V: i32) -> i32 { $$$B }".into(),
+                    lang: Some("rust".into()),
+                    path: None,
+                    glob: None,
+                    max_results: Some(10),
+                },
+                ExploreQuery::Regex {
+                    pattern: r"v \+ \d+".into(),
+                    path: None,
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: None,
+                    output_mode: None,
+                    max_results: Some(10),
+                },
+            ],
+            ..Default::default()
+        };
+        let resp = execute_explore(root, &req).unwrap();
+        assert_eq!(resp.results.len(), 4);
+        assert!(matches!(
+            &resp.results[0],
+            ExploreResultItem::Git { query_index: 0, output, .. } if output.contains("lib.rs")
+        ));
+        for expected_qi in 1..=3 {
+            assert!(matches!(
+                &resp.results[expected_qi],
+                ExploreResultItem::Matches { query_index, total_matches: 1, .. } if *query_index == expected_qi
+            ));
+        }
     }
 }

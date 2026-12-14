@@ -2,7 +2,8 @@ use olem_proto::{Lock, RwLock};
 use rayon::prelude::*;
 use regex_syntax::ParserBuilder;
 use regex_syntax::hir::{Class, ClassBytes, ClassUnicode, Hir, HirKind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -10,9 +11,37 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::search::{
     FILE_CACHE_MAX_FILE_BYTES, FileStamp, STAT_COHERENCE_LEASE_MS, WalkedFileEntry,
-    collect_walk_files_cached, current_walk_invalidation_epoch, decode_file_bytes_for_search,
+    collect_walk_files_cached, current_walk_invalidation_epoch, decode_file_bytes_cow,
     file_stamp_from_meta, now_monotonic_ms, path_stamp,
 };
+
+#[derive(Default)]
+struct FxHasher32(u64);
+
+impl Hasher for FxHasher32 {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0 ^ (i as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type FxBuildHasher32 = BuildHasherDefault<FxHasher32>;
+type FxHashMap32<K, V> = HashMap<K, V, FxBuildHasher32>;
+type FxHashSet32<K> = HashSet<K, FxBuildHasher32>;
 
 pub const TRIGRAM_MIN_FILES: usize = 512;
 const TRIGRAM_MAX_DIRTY_FILES: usize = 512;
@@ -329,6 +358,46 @@ enum FileExtractOutcome {
     },
 }
 
+fn extract_unique_trigrams_from_bytes(tb: &[u8]) -> Vec<u32> {
+    if tb.len() < 3 {
+        return Vec::new();
+    }
+    // L1-resident 16 KiB direct-mapped filter (`u32::MAX` sentinel; valid packed trigrams are <= 0xFF_FFFF)
+    // eliminates ~90%+ of duplicate pushes before sorting while adding 0 bytes of persistent RSS.
+    const DEDUP_SLOTS: usize = 4096;
+    let mut recent = [u32::MAX; DEDUP_SLOTS];
+    let mut tris = Vec::with_capacity((tb.len() / 2).clamp(16, 4096));
+    let last_start = tb.len() - 3;
+    let mut i = 0usize;
+    while i <= last_start {
+        let b2 = tb[i + 2];
+        if b2 == b'\n' || b2 == b'\r' {
+            i += 3;
+            continue;
+        }
+        let b1 = tb[i + 1];
+        if b1 == b'\n' || b1 == b'\r' {
+            i += 2;
+            continue;
+        }
+        let b0 = tb[i];
+        if b0 == b'\n' || b0 == b'\r' {
+            i += 1;
+            continue;
+        }
+        let tri = pack_trigram_lower(b0, b1, b2);
+        let slot = (tri.wrapping_mul(0x9E37_79B9) >> 20) as usize;
+        if recent[slot] != tri {
+            recent[slot] = tri;
+            tris.push(tri);
+        }
+        i += 1;
+    }
+    tris.sort_unstable();
+    tris.dedup();
+    tris
+}
+
 fn extract_file_trigrams(abs_path: &Path) -> FileExtractOutcome {
     let Ok(meta) = std::fs::metadata(abs_path) else {
         return FileExtractOutcome::BinaryOrMissing { stamp: None };
@@ -336,35 +405,14 @@ fn extract_file_trigrams(abs_path: &Path) -> FileExtractOutcome {
     let stamp = file_stamp_from_meta(&meta);
     if meta.len() > FILE_CACHE_MAX_FILE_BYTES {
         return FileExtractOutcome::Oversize { stamp };
-    }
+    };
     let Ok(bytes) = std::fs::read(abs_path) else {
         return FileExtractOutcome::BinaryOrMissing { stamp };
     };
-    let Some(text) = decode_file_bytes_for_search(&bytes) else {
+    let Some(text) = decode_file_bytes_cow(&bytes) else {
         return FileExtractOutcome::BinaryOrMissing { stamp };
     };
-    let tb = text.as_bytes();
-    if tb.len() < 3 {
-        return FileExtractOutcome::Indexed {
-            stamp,
-            trigrams: Vec::new(),
-        };
-    }
-    let mut tris = Vec::with_capacity(tb.len().min(4096));
-    for w in tb.windows(3) {
-        if w[0] == b'\n'
-            || w[0] == b'\r'
-            || w[1] == b'\n'
-            || w[1] == b'\r'
-            || w[2] == b'\n'
-            || w[2] == b'\r'
-        {
-            continue;
-        }
-        tris.push(pack_trigram_lower(w[0], w[1], w[2]));
-    }
-    tris.sort_unstable();
-    tris.dedup();
+    let tris = extract_unique_trigrams_from_bytes(text.as_bytes());
     FileExtractOutcome::Indexed {
         stamp,
         trigrams: tris,
@@ -392,8 +440,8 @@ impl RootTrigramIndex {
         let stop_df = ((n_files / 2) as u32).max(64);
         let mut stamps: Vec<Option<FileStamp>> = Vec::with_capacity(n_files);
         let mut oversize_fids: Vec<u32> = Vec::new();
-        let mut shard_maps: Vec<HashMap<u32, PostingBuilder>> =
-            (0..TRIGRAM_BUILD_SHARDS).map(|_| HashMap::new()).collect();
+        let mut shard_maps: Vec<FxHashMap32<u32, PostingBuilder>> =
+            (0..TRIGRAM_BUILD_SHARDS).map(|_| FxHashMap32::default()).collect();
 
         for (batch_idx, chunk) in files.chunks(TRIGRAM_BUILD_FILE_BATCH).enumerate() {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -480,7 +528,7 @@ impl RootTrigramIndex {
             }
         }
 
-        let total_dict_entries: usize = shard_maps.iter().map(HashMap::len).sum();
+        let total_dict_entries: usize = shard_maps.iter().map(FxHashMap32::len).sum();
         let total_arena_bytes: usize = shard_maps
             .iter()
             .flat_map(|m| m.values())
@@ -583,10 +631,15 @@ fn try_reconcile_existing(
                 crate::fswatch::WatchDelta::Events { latest_seq, events } => {
                     for ev in events {
                         if let Ok(rel) = ev.abs_path.strip_prefix(canon_root) {
-                            let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                            let lossy = rel.to_string_lossy();
+                            let rel_norm: std::borrow::Cow<'_, str> = if lossy.contains('\\') {
+                                std::borrow::Cow::Owned(lossy.replace('\\', "/"))
+                            } else {
+                                lossy
+                            };
                             if let Ok(pos) = sync
                                 .synced_files
-                                .binary_search_by(|fe| fe.rel_path.as_str().cmp(&rel_norm))
+                                .binary_search_by(|fe| fe.rel_path.as_str().cmp(rel_norm.as_ref()))
                             {
                                 let (st, spec) =
                                     classify_dirty_file(&sync.synced_files[pos].abs_path);
@@ -755,7 +808,13 @@ fn try_reconcile_existing(
         crate::fswatch::WatchDelta::Events { latest_seq, events } => {
             for ev in events {
                 if let Ok(rel) = ev.abs_path.strip_prefix(canon_root) {
-                    watch_dirty_rels.insert(rel.to_string_lossy().replace('\\', "/"));
+                    let lossy = rel.to_string_lossy();
+                    let norm = if lossy.contains('\\') {
+                        lossy.replace('\\', "/")
+                    } else {
+                        lossy.into_owned()
+                    };
+                    watch_dirty_rels.insert(norm);
                 }
             }
             latest_seq
@@ -1378,8 +1437,8 @@ pub(crate) fn query_candidate_files(
         (1u64 << per_query_trigrams.len()) - 1
     };
 
-    let mut root_mask_map: HashMap<usize, u64> = HashMap::new();
-    let dirty_indices: std::collections::HashSet<usize> =
+    let mut root_mask_map: FxHashMap32<usize, u64> = FxHashMap32::default();
+    let dirty_indices: FxHashSet32<usize> =
         rec.dirty_entries.iter().map(|&(ri, _)| ri).collect();
 
     // Evaluate overlay dirty/added/oversize files using their exact extracted trigram sets!
@@ -1667,4 +1726,62 @@ pub fn extract_regex_trigrams(pattern: &str, case_sensitive: bool, out: &mut Vec
     flush_run_trigrams(&run, out);
     out.sort_unstable();
     out.dedup();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extract_trigrams_reference(tb: &[u8]) -> Vec<u32> {
+        if tb.len() < 3 {
+            return Vec::new();
+        }
+        let mut tris: Vec<u32> = tb
+            .windows(3)
+            .filter(|w| {
+                !w.iter().any(|&b| b == b'\n' || b == b'\r')
+            })
+            .map(|w| pack_trigram_lower(w[0], w[1], w[2]))
+            .collect();
+        tris.sort_unstable();
+        tris.dedup();
+        tris
+    }
+
+    #[test]
+    fn fast_trigram_extractor_matches_reference_across_newlines_case_and_collisions() {
+        for sample in [
+            &b""[..],
+            &b"ab"[..],
+            &b"abc"[..],
+            &b"AbC\r\ndEf\nGhI\rjKl\n\n\r\rMnO"[..],
+            &b"aaaaAAAAaaaa\nbbbbBBBB\r\ncccc\rdddd"[..],
+        ] {
+            assert_eq!(
+                extract_unique_trigrams_from_bytes(sample),
+                extract_trigrams_reference(sample)
+            );
+        }
+
+        // Deterministic PRNG corpus exceeding 4096 unique trigrams to force direct-mapped slot collisions.
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut buf = Vec::with_capacity(32_768);
+        for _ in 0..32_768 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let b = match (state & 0x3F) as u8 {
+                0 => b'\n',
+                1 => b'\r',
+                2..=27 => b'A' + ((state >> 8) as u8 % 26),
+                28..=53 => b'a' + ((state >> 8) as u8 % 26),
+                _ => b'0' + ((state >> 8) as u8 % 10),
+            };
+            buf.push(b);
+        }
+        let fast = extract_unique_trigrams_from_bytes(&buf);
+        let reference = extract_trigrams_reference(&buf);
+        assert!(fast.len() > 6_000, "must exercise >4096 slot collisions");
+        assert_eq!(fast, reference);
+    }
 }
