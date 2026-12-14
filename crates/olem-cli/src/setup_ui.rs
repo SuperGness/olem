@@ -21,7 +21,8 @@ impl ConflictCheckboxState {
         self.conflicts
             .iter()
             .zip(self.checked.iter())
-            .filter_map(|(c, &on)| on.then(|| c.clone()))
+            .filter(|(_, on)| **on)
+            .map(|(c, _)| c.clone())
             .collect()
     }
 }

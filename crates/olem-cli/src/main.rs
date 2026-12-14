@@ -379,9 +379,9 @@ fn needs_malloc_reexec(first_arg: Option<&str>, env_value: Option<&std::ffi::OsS
 #[cfg(target_os = "macos")]
 fn reexec_with_malloc_large_cache_disabled() {
     use std::os::unix::process::CommandExt;
-    let first = std::env::args().nth(1);
+    let first = std::env::args_os().nth(1);
     if !needs_malloc_reexec(
-        first.as_deref(),
+        first.as_deref().and_then(|s| s.to_str()),
         std::env::var_os("MallocLargeCache").as_deref(),
     ) {
         return;
@@ -399,23 +399,25 @@ fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     reexec_with_malloc_large_cache_disabled();
     // Zero-Clap, zero-Tokio fast path for isolated Code Mode worker, mock DAP adapter & lifecycle hooks
-    let raw_args: Vec<String> = std::env::args().collect();
-    if raw_args.get(1).map(String::as_str) == Some("__code-mode-worker") {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw_args.get(1).and_then(|s| s.to_str()) == Some("__code-mode-worker") {
         return olem_sandbox::run_worker_stdio();
     }
     olem_sandbox::mark_current_exe_as_worker_host();
-    if raw_args.get(1).map(String::as_str) == Some("hook") {
-        let event = raw_args.get(2).map(String::as_str).unwrap_or("");
+    if raw_args.get(1).and_then(|s| s.to_str()) == Some("hook") {
+        let event = raw_args.get(2).and_then(|s| s.to_str()).unwrap_or("");
         let mut host = "auto";
         let mut root: Option<PathBuf> = None;
         let mut i = 3;
         while i < raw_args.len() {
-            match raw_args[i].as_str() {
-                "--host" if i + 1 < raw_args.len() => {
-                    host = &raw_args[i + 1];
+            match raw_args[i].to_str() {
+                Some("--host") if i + 1 < raw_args.len() => {
+                    if let Some(h) = raw_args[i + 1].to_str() {
+                        host = h;
+                    }
                     i += 2;
                 }
-                "--root" if i + 1 < raw_args.len() => {
+                Some("--root") if i + 1 < raw_args.len() => {
                     root = Some(PathBuf::from(&raw_args[i + 1]));
                     i += 2;
                 }
@@ -2829,10 +2831,6 @@ fn atty_stdin() -> bool {
     use std::io::IsTerminal;
     std::io::stdin().is_terminal()
 }
-
-// Keep unused import check happy if DaemonResponse is used in future subcommands
-#[allow(dead_code)]
-fn _assert_daemon_response(_r: DaemonResponse) {}
 
 #[cfg(test)]
 mod tests {

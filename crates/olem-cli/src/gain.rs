@@ -1524,12 +1524,11 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     None
 }
 
-#[allow(dead_code)]
 enum WireVal<'a> {
     Varint(u64),
     Bytes(&'a [u8]),
-    Fixed64(u64),
-    Fixed32(u32),
+    Fixed64,
+    Fixed32,
 }
 
 fn decode_proto_fields(buf: &[u8]) -> Vec<(u32, WireVal<'_>)> {
@@ -1555,9 +1554,8 @@ fn decode_proto_fields(buf: &[u8]) -> Vec<(u32, WireVal<'_>)> {
                 if pos + 8 > buf.len() {
                     break;
                 }
-                let v = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
                 pos += 8;
-                out.push((field_num, WireVal::Fixed64(v)));
+                out.push((field_num, WireVal::Fixed64));
             }
             2 => {
                 let Some(len) = read_varint(buf, &mut pos) else {
@@ -1575,9 +1573,8 @@ fn decode_proto_fields(buf: &[u8]) -> Vec<(u32, WireVal<'_>)> {
                 if pos + 4 > buf.len() {
                     break;
                 }
-                let v = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
                 pos += 4;
-                out.push((field_num, WireVal::Fixed32(v)));
+                out.push((field_num, WireVal::Fixed32));
             }
             _ => break,
         }
