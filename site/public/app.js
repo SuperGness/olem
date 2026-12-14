@@ -61,7 +61,7 @@ async function copy(text, btn) {
   }
 }
 
-/* ---------------- Chrome: theme, nav, ribbon, copy ---------------- */
+/* ---------------- Chrome: theme, nav, feedback QR, copy ---------------- */
 function initChrome() {
   initTheme();
   initNav();
@@ -116,7 +116,7 @@ function initTheme() {
   });
 }
 
-// Bar folds the ribbon away once the page scrolls; a pill slides to the current section (or the hovered link).
+// Bar frosts over once the page scrolls; a pill slides to the current section (or the hovered link).
 function initNav() {
   const nav = $("#nav"), box = $(".nav-links"), ind = $(".nav-ind");
   const links = $$("a", box), sections = $$(".section[id]");
@@ -147,13 +147,14 @@ function initNav() {
   });
 }
 
-// WeChat group QR: stays hidden until the image actually loads, so a missing file never shows a broken entry.
+// Feedback group QR lives on the CDN and rotates; a daily ?v= busts caches, and a failed load hides every entry.
+const QR_SRC = "https://oss.olemer.com/olem-qr.png";
 function initQr() {
   const img = $("#qr-img"), box = $("#qr"), btn = $("#qr-btn");
   if (!img) return;
-  const ok = () => img.naturalWidth > 0 && document.documentElement.classList.add("has-qr");
-  if (img.complete) ok();
-  else img.addEventListener("load", ok, { once: true });
+  const src = `${QR_SRC}?v=${new Date().toLocaleDateString("sv-SE").replaceAll("-", "")}`;
+  img.addEventListener("error", () => document.documentElement.classList.add("no-qr"), { once: true });
+  $$("[data-qr]").forEach((el) => (el.src = src));
   let pinned = false, timer = 0;
   const isOpen = () => box.classList.contains("open");
   const set = (open) => {
@@ -173,7 +174,6 @@ function initQr() {
   }
   document.addEventListener("pointerdown", (e) => isOpen() && !box.contains(e.target) && set(false));
   document.addEventListener("keydown", (e) => e.key === "Escape" && isOpen() && (set(false), btn.focus()));
-  onScrollFrame((y) => y > 8 && isOpen() && set(false));
   addEventListener("qr:open", () => ((pinned = true), set(true), btn.focus()));
 }
 
@@ -303,15 +303,10 @@ function initCmdk() {
     { g: "操作", ic: "$", t: "复制 olem doctor", h: "检查安装结果", k: "copy doctor fuzhi", run: () => copy("olem doctor") },
     { g: "操作", ic: "◐", t: "切换明暗主题", h: "深色 / 浅色", k: "theme dark light zhuti", run: () => $("#theme-toggle").click() },
     { g: "操作", ic: "↻", t: "重放对比回放", h: "原生工具 vs 接入 Olem", k: "replay race chongfang", run: () => (go("#race-sec"), setTimeout(() => $("#race-replay")?.click(), 700)) },
-    { g: "社区", ic: "◎", t: "微信交流群", h: "扫码加入", k: "wechat weixin qun qr", when: () => document.documentElement.classList.contains("has-qr"),
-      run: () => {
-        scrollTo({ top: 0, behavior: reduceMotion ? "auto" : "smooth" });
-        const t0 = performance.now();
-        const wait = () => (scrollY < 4 ? dispatchEvent(new Event("qr:open")) : performance.now() - t0 < 2000 && requestAnimationFrame(wait));
-        wait();
-      } },
+    { g: "社区", ic: "◎", t: "问题反馈", h: "微信扫码进群", k: "feedback wenti fankui wechat weixin qun qr", when: () => !document.documentElement.classList.contains("no-qr"),
+      run: () => dispatchEvent(new Event("qr:open")) },
     { g: "链接", ic: "↗", t: "GitHub 仓库", h: "SuperGness/olem", k: "github repo", run: () => open("https://github.com/SuperGness/olem", "_blank", "noopener") },
-    { g: "链接", ic: "↗", t: "反馈问题", h: "GitHub Issues", k: "issue bug feedback fankui", run: () => open("https://github.com/SuperGness/olem/issues", "_blank", "noopener") },
+    { g: "链接", ic: "↗", t: "提交 Issue", h: "GitHub Issues", k: "issue bug feedback fankui", run: () => open("https://github.com/SuperGness/olem/issues", "_blank", "noopener") },
   ];
   let shown = [], sel = 0;
   // Subsequence match against the title or any single keyword; returns title indices to highlight, or null.
@@ -921,7 +916,6 @@ function renderMethod(data) {
   if (ver) {
     setupVersion = ver;
     $("#hero-meta").textContent = `v${ver} · 开源`;
-    $("#ribbon-ver").textContent = `v${ver}`;
   }
 }
 
@@ -939,7 +933,6 @@ function renderKpis(data) {
   }
   $('[data-kpi="native"]').textContent = data.summary.native;
   $("#kpi-cells").textContent = `/${data.summary.cells}`;
-  $("#ribbon-text").textContent = `${data.hosts.length} 个宿主、${data.summary.cells} 格指标的 A/B 实测已公开，不利结果一并列出`;
   if (n) $("#kpi-note").textContent = `接入 Olem 前后对比。前三项是 ${n} 组「宿主 × 场景」中位数变化的中位数。`;
 }
 

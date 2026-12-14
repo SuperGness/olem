@@ -22,23 +22,6 @@
 <body>
   <div class="cursor-grid" aria-hidden="true"></div>
   <header class="bar" id="nav">
-    <div class="ribbon">
-      <div class="ribbon-inner">
-        <a class="ribbon-news" href="#bench"><i aria-hidden="true"></i><b id="ribbon-ver">v0.1.5</b><span id="ribbon-text">A/B 实测报告已公开，不利结果也一并列出</span><em aria-hidden="true">→</em></a>
-        <div class="qr" id="qr">
-          <button class="qr-btn" id="qr-btn" type="button" aria-expanded="false" aria-controls="qr-pop">
-            <svg class="i-wx" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M16.4 9.3C15.8 6.3 12.9 4 9.3 4 5.3 4 2.2 6.8 2.2 10.2c0 1.9 1 3.6 2.6 4.7l-.6 2.1 2.5-1.3c.8.3 1.7.4 2.6.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M16.9 9.9c-3 0-5.4 2-5.4 4.6s2.4 4.6 5.4 4.6c.6 0 1.2-.1 1.8-.3l1.9 1-.5-1.7c1.3-.8 2.2-2.1 2.2-3.6 0-2.6-2.4-4.6-5.4-4.6z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="6.6" cy="8.7" r=".95" fill="currentColor"/><circle cx="11.6" cy="8.7" r=".95" fill="currentColor"/><circle cx="15.1" cy="13.9" r=".8" fill="currentColor"/><circle cx="18.7" cy="13.9" r=".8" fill="currentColor"/></svg>
-            <span>微信交流群</span>
-            <svg class="i-chev" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><path d="m3 4.5 3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          </button>
-          <div class="qr-pop" id="qr-pop" role="dialog" aria-label="Olem 微信交流群二维码">
-            <div class="qr-code"><img id="qr-img" src="/community/wechat-qr.png" alt="Olem 微信交流群二维码" width="168" height="168" decoding="async"><i class="qr-scan" aria-hidden="true"></i></div>
-            <b>Olem 用户交流群</b>
-            <p>微信扫码加入。安装接入、实测数据、新版本预告，都可以在群里聊。</p>
-          </div>
-        </div>
-      </div>
-    </div>
     <div class="bar-inner">
       <a class="brand" href="#top" aria-label="Olem 首页">
         <svg class="mark" viewBox="0 0 64 64" width="20" height="20" aria-hidden="true"><path d="M32 5 55.5 18.5v27L32 59 8.5 45.5v-27z" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round"/><path d="M32 19 43.5 25.5v13L32 45l-11.5-6.5v-13z" fill="currentColor"/></svg>
@@ -62,6 +45,17 @@
           <svg class="i-moon" viewBox="0 0 24 24" width="16" height="16"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
           <svg class="i-sun" viewBox="0 0 24 24" width="16" height="16"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
         </button>
+        <div class="qr" id="qr">
+          <button class="icon-btn qr-btn" id="qr-btn" type="button" aria-label="问题反馈" aria-expanded="false" aria-controls="qr-pop">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M20 12.4a7.6 7.6 0 0 1-11.1 6.7L4 20.4l1.3-4.5A7.6 7.6 0 1 1 20 12.4z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M12.4 8.6v4.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="12.4" cy="15.7" r="1" fill="currentColor"/></svg>
+          </button>
+          <div class="qr-pop" id="qr-pop" role="dialog" aria-label="Olem 问题反馈群二维码">
+            <div class="qr-code"><img id="qr-img" data-qr alt="Olem 问题反馈群二维码" width="568" height="620" decoding="async"><i class="qr-scan" aria-hidden="true"></i></div>
+            <b>问题反馈</b>
+            <p>微信扫码进群，遇到问题、有建议都可以直接说。</p>
+            <a class="qr-alt" href="https://github.com/SuperGness/olem/issues" target="_blank" rel="noopener">也可以在 GitHub 提交 Issue<em aria-hidden="true">→</em></a>
+          </div>
+        </div>
         <a class="gh-link" href="https://github.com/SuperGness/olem" target="_blank" rel="noopener">
           <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.34 1.08 2.91.83.09-.65.35-1.08.63-1.33-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02a9.5 9.5 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10 10 0 0 0 12 2z"/></svg>
           <span>GitHub</span>
@@ -577,8 +571,8 @@ args = ["mcp"]
           <a href="#method">测试方法</a>
         </nav>
         <div class="foot-qr">
-          <div class="qr-code"><img src="/community/wechat-qr.png" alt="Olem 微信交流群二维码" width="84" height="84" loading="lazy" decoding="async"></div>
-          <p><b>微信交流群</b><span>扫码加入，和其他用户一起交流</span></p>
+          <div class="qr-code"><img data-qr alt="Olem 问题反馈群二维码" width="568" height="620" loading="lazy" decoding="async"></div>
+          <p><b>问题反馈</b><span>微信扫码进群，遇到问题直接说</span></p>
         </div>
       </div>
       <div class="foot-sign">
