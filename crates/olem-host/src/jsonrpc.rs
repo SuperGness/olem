@@ -169,25 +169,36 @@ async fn read_jsonrpc_message<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
-async fn write_jsonrpc_message<W: tokio::io::AsyncWrite + Unpin>(
-    writer: &mut W,
-    msg: &Value,
-    framing: Framing,
-) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(msg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+fn encode_jsonrpc_frame(msg: &Value, framing: Framing) -> std::io::Result<Vec<u8>> {
     match framing {
         Framing::Newline => {
-            writer.write_all(&bytes).await?;
-            writer.write_all(b"\n").await?;
+            let mut buf = Vec::with_capacity(256);
+            serde_json::to_writer(&mut buf, msg)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            buf.push(b'\n');
+            Ok(buf)
         }
         Framing::ContentLength => {
-            let hdr = format!("Content-Length: {}\r\n\r\n", bytes.len());
-            writer.write_all(hdr.as_bytes()).await?;
-            writer.write_all(&bytes).await?;
+            use std::io::Write as _;
+            let body = serde_json::to_vec(msg)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let mut buf = Vec::with_capacity(32 + body.len());
+            write!(&mut buf, "Content-Length: {}\r\n\r\n", body.len())?;
+            buf.extend_from_slice(&body);
+            Ok(buf)
         }
     }
-    writer.flush().await
+}
+
+async fn send_encoded_jsonrpc(
+    tx: &mpsc::Sender<Vec<u8>>,
+    msg: &Value,
+    framing: Framing,
+) -> bool {
+    match encode_jsonrpc_frame(msg, framing) {
+        Ok(frame) => tx.send(frame).await.is_ok(),
+        Err(_) => false,
+    }
 }
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {
@@ -239,13 +250,19 @@ where
 {
     let mut reader = BufReader::new(input);
 
-    let (out_tx, mut out_rx) = mpsc::channel::<(Value, Framing)>(64);
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
     let mut writer_task = tokio::spawn(async move {
         let mut out = output;
-        while let Some((msg, framing)) = out_rx.recv().await {
-            write_jsonrpc_message(&mut out, &msg, framing)
+        while let Some(first_frame) = out_rx.recv().await {
+            out.write_all(&first_frame)
                 .await
                 .context("write MCP stdio response")?;
+            while let Ok(next_frame) = out_rx.try_recv() {
+                out.write_all(&next_frame)
+                    .await
+                    .context("write MCP stdio response")?;
+            }
+            out.flush().await.context("flush MCP stdio response")?;
         }
         anyhow::Ok(())
     });
@@ -277,7 +294,7 @@ where
                 "id": req_id,
                 "method": "roots/list"
             });
-            let sent = out_tx_c.send((req, framing)).await.is_ok();
+            let sent = send_encoded_jsonrpc(&out_tx_c, &req, framing).await;
             drop(out_tx_c);
             if !sent {
                 pending_c.lock().remove(&req_id);
@@ -341,22 +358,14 @@ where
         let parsed: Value = match serde_json::from_str(&raw) {
             Ok(v) => v,
             Err(err) => {
-                let _ = out_tx
-                    .send((
-                        jsonrpc_err(Value::Null, -32700, format!("parse error: {err}")),
-                        framing,
-                    ))
-                    .await;
+                let err_msg = jsonrpc_err(Value::Null, -32700, format!("parse error: {err}"));
+                let _ = send_encoded_jsonrpc(&out_tx, &err_msg, framing).await;
                 continue;
             }
         };
-        let Some(obj) = parsed.as_object() else {
-            let _ = out_tx
-                .send((
-                    jsonrpc_err(Value::Null, -32600, "invalid JSON-RPC request object"),
-                    framing,
-                ))
-                .await;
+        let Value::Object(mut obj) = parsed else {
+            let err_msg = jsonrpc_err(Value::Null, -32600, "invalid JSON-RPC request object");
+            let _ = send_encoded_jsonrpc(&out_tx, &err_msg, framing).await;
             continue;
         };
         if obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
@@ -369,28 +378,37 @@ where
                     .map(str::to_string)
                     .unwrap_or_else(|| id_val.to_string());
                 if let Some(tx) = pending_client_reqs.lock().remove(&key) {
-                    let _ = tx.send(parsed);
+                    let _ = tx.send(Value::Object(obj));
                 }
             }
             continue;
         }
-        let method = obj.get("method").and_then(Value::as_str).unwrap_or("");
-        let id_opt = obj.get("id").cloned();
+        let is_v2 = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+        let method = match obj.remove("method") {
+            Some(Value::String(m)) => m,
+            _ => String::new(),
+        };
+        let id_opt = obj.remove("id");
 
-        if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        if !is_v2
             || method.is_empty()
             || id_opt
                 .as_ref()
                 .is_some_and(|v| !(v.is_string() || v.is_i64() || v.is_u64()))
         {
-            let _ = out_tx.send((jsonrpc_err(Value::Null, -32600,
-                "expected jsonrpc 2.0, a nonempty method, and an optional string or integer id"), framing)).await;
+            let err_msg = jsonrpc_err(
+                Value::Null,
+                -32600,
+                "expected jsonrpc 2.0, a nonempty method, and an optional string or integer id",
+            );
+            let _ = send_encoded_jsonrpc(&out_tx, &err_msg, framing).await;
             continue;
         }
+        let params = obj.remove("params").unwrap_or(Value::Null);
         // Notifications have no `id` and MUST NOT produce a response.
         let Some(id) = id_opt else {
             if method == "notifications/cancelled"
-                && let Some(req_id) = obj.get("params").and_then(|p| p.get("requestId"))
+                && let Some(req_id) = params.get("requestId")
             {
                 let key = req_id.to_string();
                 if let Some(handle) = active_tasks.lock().await.remove(&key) {
@@ -407,17 +425,13 @@ where
             continue;
         };
 
-        if active_tasks.lock().await.contains_key(&id.to_string()) {
-            let _ = out_tx
-                .send((
-                    jsonrpc_err(id, -32600, "request id is already in use"),
-                    framing,
-                ))
-                .await;
+        let id_key = id.to_string();
+        if active_tasks.lock().await.contains_key(&id_key) {
+            let err_msg = jsonrpc_err(id, -32600, "request id is already in use");
+            let _ = send_encoded_jsonrpc(&out_tx, &err_msg, framing).await;
             continue;
         }
-        let params = obj.get("params").cloned().unwrap_or(Value::Null);
-        match method {
+        match method.as_str() {
             "initialize" => {
                 let requested_ver = params.get("protocolVersion").and_then(Value::as_str);
                 let negotiated_ver = negotiate_protocol_version(requested_ver);
@@ -445,48 +459,46 @@ where
                         "instructions": instructions
                     }),
                 );
-                let _ = out_tx.send((resp, framing)).await;
+                let _ = send_encoded_jsonrpc(&out_tx, &resp, framing).await;
             }
             "ping" => {
-                let _ = out_tx.send((jsonrpc_ok(id, json!({})), framing)).await;
+                let resp = jsonrpc_ok(id, json!({}));
+                let _ = send_encoded_jsonrpc(&out_tx, &resp, framing).await;
             }
             "tools/list" => {
                 let resp = jsonrpc_ok(id, json!({ "tools": server.tools() }));
-                let _ = out_tx.send((resp, framing)).await;
+                let _ = send_encoded_jsonrpc(&out_tx, &resp, framing).await;
             }
             "tools/call" => {
-                let Some(tool_name) = params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
+                let mut params_map = match params {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                };
+                let Some(tool_name) = params_map
+                    .remove("name")
+                    .and_then(|v| match v {
+                        Value::String(s) if !s.trim().is_empty() => Some(s),
+                        _ => None,
+                    })
                 else {
-                    let _ = out_tx
-                        .send((
-                            jsonrpc_err(
-                                id,
-                                -32602,
-                                "tools/call params.name must be a nonempty string",
-                            ),
-                            framing,
-                        ))
-                        .await;
+                    let err_msg = jsonrpc_err(
+                        id,
+                        -32602,
+                        "tools/call params.name must be a nonempty string",
+                    );
+                    let _ = send_encoded_jsonrpc(&out_tx, &err_msg, framing).await;
                     continue;
                 };
-                let tool_name = tool_name.to_owned();
-                let args: Map<String, Value> = match params.get("arguments") {
-                    Some(Value::Object(map)) => map.clone(),
+                let args: Map<String, Value> = match params_map.remove("arguments") {
+                    Some(Value::Object(map)) => map,
                     Some(Value::Null) | None => Map::new(),
                     Some(_) => {
-                        let _ = out_tx
-                            .send((
-                                jsonrpc_err(
-                                    id,
-                                    -32602,
-                                    "tools/call params.arguments must be a JSON object",
-                                ),
-                                framing,
-                            ))
-                            .await;
+                        let err_msg = jsonrpc_err(
+                            id,
+                            -32602,
+                            "tools/call params.arguments must be a JSON object",
+                        );
+                        let _ = send_encoded_jsonrpc(&out_tx, &err_msg, framing).await;
                         continue;
                     }
                 };
@@ -497,7 +509,6 @@ where
                 let outer_in_flight = server.acquire_in_flight();
                 let tx = out_tx.clone();
                 let tasks_ref = Arc::clone(&active_tasks);
-                let id_key = id.to_string();
                 let id_for_cleanup = id_key.clone();
                 let mut tasks = active_tasks.lock().await;
                 let join = tokio::spawn(async move {
@@ -520,6 +531,10 @@ where
                         ),
                         McpCallOutcome::InvalidParams(msg) => jsonrpc_err(id, -32602, msg),
                     };
+                    let Ok(encoded_frame) = encode_jsonrpc_frame(&resp, framing) else {
+                        tasks_ref.lock().await.remove(&id_for_cleanup);
+                        return;
+                    };
                     let permit = tx.reserve().await;
                     let mut tasks = tasks_ref.lock().await;
                     if tasks
@@ -528,19 +543,15 @@ where
                     {
                         tasks.remove(&id_for_cleanup);
                         if let Ok(permit) = permit {
-                            permit.send((resp, framing));
+                            permit.send(encoded_frame);
                         }
                     }
                 });
                 tasks.insert(id_key, join.abort_handle());
             }
             other => {
-                let _ = out_tx
-                    .send((
-                        jsonrpc_err(id, -32601, format!("method not found: {other}")),
-                        framing,
-                    ))
-                    .await;
+                let err_msg = jsonrpc_err(id, -32601, format!("method not found: {other}"));
+                let _ = send_encoded_jsonrpc(&out_tx, &err_msg, framing).await;
             }
         }
     };
@@ -918,5 +929,87 @@ mod tests {
 
         drop(writer);
         srv_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn encode_and_writer_emit_one_write_per_jsonrpc_frame_for_both_framings() {
+        use std::pin::Pin;
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Poll};
+
+        struct CountingWriter {
+            buf: Arc<olem_proto::Lock<Vec<u8>>>,
+            writes: Arc<AtomicUsize>,
+            flushes: Arc<AtomicUsize>,
+        }
+
+        impl tokio::io::AsyncWrite for CountingWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                self.buf.lock().extend_from_slice(data);
+                Poll::Ready(Ok(data.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let server = Arc::new(OlemMcpServer::direct(OlemEngine::open(&root).unwrap()));
+
+        // 1. Newline framing: 1 ping -> 1 write_all + 1 flush
+        let nl_buf = Arc::new(olem_proto::Lock::new(Vec::new()));
+        let nl_writes = Arc::new(AtomicUsize::new(0));
+        let nl_flushes = Arc::new(AtomicUsize::new(0));
+        serve_io_jsonrpc(
+            Arc::clone(&server),
+            &b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"[..],
+            CountingWriter {
+                buf: Arc::clone(&nl_buf),
+                writes: Arc::clone(&nl_writes),
+                flushes: Arc::clone(&nl_flushes),
+            },
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(nl_writes.load(Ordering::Relaxed), 1, "newline response must emit 1 write");
+        assert_eq!(nl_flushes.load(Ordering::Relaxed), 1, "newline response must flush once");
+        assert!(nl_buf.lock().ends_with(b"\n"));
+
+        // 2. Content-Length framing: 1 ping -> 1 write_all (header+body combined) + 1 flush
+        let cl_req = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}";
+        let cl_wire = format!("Content-Length: {}\r\n\r\n{}", cl_req.len(), std::str::from_utf8(cl_req).unwrap());
+        let cl_buf = Arc::new(olem_proto::Lock::new(Vec::new()));
+        let cl_writes = Arc::new(AtomicUsize::new(0));
+        let cl_flushes = Arc::new(AtomicUsize::new(0));
+        serve_io_jsonrpc(
+            server,
+            cl_wire.as_bytes(),
+            CountingWriter {
+                buf: Arc::clone(&cl_buf),
+                writes: Arc::clone(&cl_writes),
+                flushes: Arc::clone(&cl_flushes),
+            },
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cl_writes.load(Ordering::Relaxed), 1, "Content-Length response must emit 1 combined write");
+        assert_eq!(cl_flushes.load(Ordering::Relaxed), 1);
+        assert!(std::str::from_utf8(&cl_buf.lock()).unwrap().starts_with("Content-Length: "));
     }
 }

@@ -10,6 +10,8 @@ use crate::protocol::{DaemonRequest, DaemonResponse};
 
 pub const MAX_IPC_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_IPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const STACK_IPC_FRAME_BYTES: usize = 4096;
+const EAGER_IPC_ALLOC_CAP: usize = 64 * 1024;
 
 #[cfg(unix)]
 fn endpoint_lock_path(endpoint: &Path) -> PathBuf {
@@ -24,7 +26,7 @@ fn try_flock_exclusive(file: &std::fs::File) -> bool {
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
 }
 
-/// Writes a length-prefixed `[u32_le_len][payload]` frame synchronously.
+/// Writes a length-prefixed `[u32_le_len][payload]` frame synchronously in a single `write_all`.
 pub fn write_ipc_frame_sync(
     writer: &mut impl Write,
     payload: &[u8],
@@ -37,8 +39,18 @@ pub fn write_ipc_frame_sync(
         ));
     }
     let header = (payload.len() as u32).to_le_bytes();
-    writer.write_all(&header)?;
-    writer.write_all(payload)?;
+    let total = 4 + payload.len();
+    if total <= STACK_IPC_FRAME_BYTES {
+        let mut buf = [0u8; STACK_IPC_FRAME_BYTES];
+        buf[..4].copy_from_slice(&header);
+        buf[4..total].copy_from_slice(payload);
+        writer.write_all(&buf[..total])?;
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(&header);
+        buf.extend_from_slice(payload);
+        writer.write_all(&buf)?;
+    }
     writer.flush()
 }
 
@@ -71,12 +83,23 @@ pub fn read_ipc_frame_sync(
             format!("IPC frame length {len} out of bounds (1..={max_bytes})"),
         ));
     }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload)?;
+    if len <= EAGER_IPC_ALLOC_CAP {
+        let mut payload = vec![0u8; len];
+        reader.read_exact(&mut payload)?;
+        return Ok(Some(payload));
+    }
+    let mut payload = Vec::with_capacity(EAGER_IPC_ALLOC_CAP);
+    reader.take(len as u64).read_to_end(&mut payload)?;
+    if payload.len() < len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "truncated IPC frame payload",
+        ));
+    }
     Ok(Some(payload))
 }
 
-/// Writes a length-prefixed `[u32_le_len][payload]` frame asynchronously.
+/// Writes a length-prefixed `[u32_le_len][payload]` frame asynchronously in a single `write_all`.
 pub async fn write_ipc_frame_async<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
@@ -89,8 +112,18 @@ pub async fn write_ipc_frame_async<W: AsyncWrite + Unpin>(
         ));
     }
     let header = (payload.len() as u32).to_le_bytes();
-    writer.write_all(&header).await?;
-    writer.write_all(payload).await?;
+    let total = 4 + payload.len();
+    if total <= STACK_IPC_FRAME_BYTES {
+        let mut buf = [0u8; STACK_IPC_FRAME_BYTES];
+        buf[..4].copy_from_slice(&header);
+        buf[4..total].copy_from_slice(payload);
+        writer.write_all(&buf[..total]).await?;
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(&header);
+        buf.extend_from_slice(payload);
+        writer.write_all(&buf).await?;
+    }
     writer.flush().await
 }
 
@@ -123,8 +156,19 @@ pub async fn read_ipc_frame_async<R: AsyncRead + Unpin>(
             format!("IPC frame length {len} out of bounds (1..={max_bytes})"),
         ));
     }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
+    if len <= EAGER_IPC_ALLOC_CAP {
+        let mut payload = vec![0u8; len];
+        reader.read_exact(&mut payload).await?;
+        return Ok(Some(payload));
+    }
+    let mut payload = Vec::with_capacity(EAGER_IPC_ALLOC_CAP);
+    reader.take(len as u64).read_to_end(&mut payload).await?;
+    if payload.len() < len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "truncated IPC frame payload",
+        ));
+    }
     Ok(Some(payload))
 }
 
@@ -417,13 +461,34 @@ pub fn sweep_stale_ipc_endpoints() -> usize {
     }
 }
 
+fn encode_framed_ipc_request(req: &DaemonRequest) -> Result<Vec<u8>> {
+    let mut framed = Vec::with_capacity(256);
+    framed.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut framed, req)?;
+    let payload_len = framed.len() - 4;
+    if payload_len == 0
+        || payload_len > MAX_IPC_REQUEST_BYTES
+        || payload_len > u32::MAX as usize
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "IPC frame length {payload_len} out of bounds (1..={MAX_IPC_REQUEST_BYTES})"
+            ),
+        )
+        .into());
+    }
+    framed[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    Ok(framed)
+}
+
 /// Synchronous single-request IPC helper used inside QuickJS `olem-sandbox` worker and sync CLI hooks.
 pub fn send_daemon_sync(
     endpoint: &Path,
     req: &DaemonRequest,
     timeout: Duration,
 ) -> Result<DaemonResponse> {
-    let encoded = serde_json::to_vec(req)?;
+    let framed = encode_framed_ipc_request(req)?;
     #[cfg(unix)]
     {
         let mut stream = std::os::unix::net::UnixStream::connect(endpoint)
@@ -431,7 +496,8 @@ pub fn send_daemon_sync(
         let _ = stream.set_write_timeout(Some(timeout));
         let _ = stream.set_read_timeout(Some(timeout));
 
-        write_ipc_frame_sync(&mut stream, &encoded, MAX_IPC_REQUEST_BYTES)?;
+        stream.write_all(&framed)?;
+        stream.flush()?;
         let Some(resp_bytes) = read_ipc_frame_sync(&mut stream, MAX_IPC_RESPONSE_BYTES)? else {
             anyhow::bail!("daemon closed connection");
         };
@@ -441,7 +507,8 @@ pub fn send_daemon_sync(
     #[cfg(windows)]
     {
         let mut file = open_windows_pipe_sync(endpoint, timeout)?;
-        write_ipc_frame_sync(&mut file, &encoded, MAX_IPC_REQUEST_BYTES)?;
+        file.write_all(&framed)?;
+        file.flush()?;
         let Some(resp_bytes) = read_ipc_frame_sync(&mut file, MAX_IPC_RESPONSE_BYTES)? else {
             anyhow::bail!("daemon closed connection");
         };
@@ -452,20 +519,22 @@ pub fn send_daemon_sync(
 
 /// Fire-and-forget synchronous IPC notification used by `<12ms` PreCompact hooks.
 pub fn send_daemon_oneway_sync(endpoint: &Path, req: &DaemonRequest, timeout: Duration) {
-    let Ok(encoded) = serde_json::to_vec(req) else {
+    let Ok(framed) = encode_framed_ipc_request(req) else {
         return;
     };
     #[cfg(unix)]
     {
         if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(endpoint) {
             let _ = stream.set_write_timeout(Some(timeout));
-            let _ = write_ipc_frame_sync(&mut stream, &encoded, MAX_IPC_REQUEST_BYTES);
+            let _ = stream.write_all(&framed);
+            let _ = stream.flush();
         }
     }
     #[cfg(windows)]
     {
         if let Ok(mut file) = open_windows_pipe_sync(endpoint, timeout) {
-            let _ = write_ipc_frame_sync(&mut file, &encoded, MAX_IPC_REQUEST_BYTES);
+            let _ = file.write_all(&framed);
+            let _ = file.flush();
         }
     }
 }
@@ -503,5 +572,138 @@ fn open_windows_pipe_sync(endpoint: &Path, timeout: Duration) -> Result<std::fs:
                     .with_context(|| format!("failed to connect daemon pipe {pipe_name}"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::Waker;
+
+    #[derive(Default)]
+    struct CountingWriter {
+        buf: Vec<u8>,
+        write_calls: usize,
+        flush_calls: usize,
+    }
+
+    impl Write for CountingWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.write_calls += 1;
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flush_calls += 1;
+            Ok(())
+        }
+    }
+
+    impl AsyncWrite for CountingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            data: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.write_calls += 1;
+            self.buf.extend_from_slice(data);
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.flush_calls += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn block_on_ready<F: Future>(fut: F) -> F::Output {
+        let waker = Waker::noop();
+        let mut cx = TaskContext::from_waker(waker);
+        let mut pinned = Box::pin(fut);
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("in-memory IPC test future unexpectedly returned Pending"),
+        }
+    }
+
+    #[test]
+    fn ipc_frame_sync_and_async_use_single_write_and_roundtrip_large_and_small() {
+        for len in [1usize, 128, 4092, 4093, 96 * 1024] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut expected = Vec::with_capacity(4 + len);
+            expected.extend_from_slice(&(len as u32).to_le_bytes());
+            expected.extend_from_slice(&payload);
+
+            let mut sync_w = CountingWriter::default();
+            write_ipc_frame_sync(&mut sync_w, &payload, MAX_IPC_RESPONSE_BYTES).unwrap();
+            assert_eq!(sync_w.write_calls, 1, "sync write_calls for len={len}");
+            assert_eq!(sync_w.flush_calls, 1);
+            assert_eq!(sync_w.buf, expected);
+            let mut sync_cursor = std::io::Cursor::new(&sync_w.buf);
+            assert_eq!(
+                read_ipc_frame_sync(&mut sync_cursor, MAX_IPC_RESPONSE_BYTES).unwrap(),
+                Some(payload.clone())
+            );
+            assert_eq!(
+                read_ipc_frame_sync(&mut sync_cursor, MAX_IPC_RESPONSE_BYTES).unwrap(),
+                None
+            );
+
+            let mut async_w = CountingWriter::default();
+            block_on_ready(write_ipc_frame_async(
+                &mut async_w,
+                &payload,
+                MAX_IPC_RESPONSE_BYTES,
+            ))
+            .unwrap();
+            assert_eq!(async_w.write_calls, 1, "async write_calls for len={len}");
+            assert_eq!(async_w.flush_calls, 1);
+            assert_eq!(async_w.buf, expected);
+            let mut async_slice: &[u8] = &async_w.buf;
+            assert_eq!(
+                block_on_ready(read_ipc_frame_async(
+                    &mut async_slice,
+                    MAX_IPC_RESPONSE_BYTES
+                ))
+                .unwrap(),
+                Some(payload)
+            );
+            assert_eq!(
+                block_on_ready(read_ipc_frame_async(
+                    &mut async_slice,
+                    MAX_IPC_RESPONSE_BYTES
+                ))
+                .unwrap(),
+                None
+            );
+        }
+
+        // Truncated large payload (> 64 KiB) returns UnexpectedEof without allocating full claimed 8 MiB
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&(8u32 * 1024 * 1024).to_le_bytes());
+        truncated.extend_from_slice(&[b'x'; 32]);
+        let err =
+            read_ipc_frame_sync(&mut std::io::Cursor::new(&truncated), MAX_IPC_RESPONSE_BYTES)
+                .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        let mut async_trunc: &[u8] = &truncated;
+        let aerr = block_on_ready(read_ipc_frame_async(
+            &mut async_trunc,
+            MAX_IPC_RESPONSE_BYTES,
+        ))
+        .unwrap_err();
+        assert_eq!(aerr.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }
