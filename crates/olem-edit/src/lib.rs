@@ -13,11 +13,47 @@ use olem_proto::{
 use position_map::PositionMap;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
+
+thread_local! {
+    static EDIT_PARSERS: RefCell<HashMap<GrammarId, Parser>> = RefCell::new(HashMap::new());
+    #[cfg(test)]
+    static PARSE_CALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn parse_with_pooled_parser(
+    grammar: GrammarId,
+    text: &str,
+    old_tree: Option<&Tree>,
+) -> Option<Tree> {
+    #[cfg(test)]
+    PARSE_CALL_COUNT.with(|c| c.set(c.get() + 1));
+
+    EDIT_PARSERS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            if let std::collections::hash_map::Entry::Vacant(v) = map.entry(grammar) {
+                let lang = ts_language(grammar)?;
+                let mut p = Parser::new();
+                p.set_language(&lang).ok()?;
+                v.insert(p);
+            }
+            let parser = map.get_mut(&grammar)?;
+            parser.reset();
+            let tree = parser.parse(text, old_tree);
+            parser.reset();
+            return tree;
+        }
+        let lang = ts_language(grammar)?;
+        let mut p = Parser::new();
+        p.set_language(&lang).ok()?;
+        p.parse(text, old_tree)
+    })
+}
 
 struct Replacement<'a> {
     start: usize,
@@ -51,47 +87,137 @@ struct StagedFile {
     syntax: StagedSyntax,
 }
 
+struct CachedSymbols {
+    spans: Vec<SymbolSpan>,
+    synced_tree: Tree,
+    synced_text_len: usize,
+    synced_line_offsets_len: usize,
+    dirty_window: Option<(usize, usize)>,
+}
+
 struct StagedSyntax {
+    grammar: GrammarId,
     grammar_supported: bool,
-    parser: Option<Parser>,
+    baseline_parsed: bool,
     baseline: Option<Tree>,
     current: Option<Tree>,
     dirty: bool,
-    symbols: Option<Vec<SymbolSpan>>,
+    cached_symbols: Option<CachedSymbols>,
+    fallback_symbols: Option<Vec<SymbolSpan>>,
 }
 
 impl StagedSyntax {
+    #[cfg(test)]
     fn new(grammar: GrammarId, text: &str) -> Self {
-        let lang = ts_language(grammar);
-        let grammar_supported = lang.is_some();
-        let mut parser = lang.and_then(|lang| {
-            let mut p = Parser::new();
-            p.set_language(&lang).ok()?;
-            Some(p)
-        });
-        let baseline = parser.as_mut().and_then(|p| p.parse(text, None));
+        let grammar_supported = ts_language(grammar).is_some();
+        let baseline = if grammar_supported {
+            parse_with_pooled_parser(grammar, text, None)
+        } else {
+            None
+        };
         Self {
+            grammar,
             grammar_supported,
-            parser,
+            baseline_parsed: true,
             current: baseline.clone(),
             baseline,
             dirty: false,
-            symbols: None,
+            cached_symbols: None,
+            fallback_symbols: None,
+        }
+    }
+
+    fn new_lazy(grammar: GrammarId) -> Self {
+        let grammar_supported = ts_language(grammar).is_some();
+        Self {
+            grammar,
+            grammar_supported,
+            baseline_parsed: false,
+            baseline: None,
+            current: None,
+            dirty: true,
+            cached_symbols: None,
+            fallback_symbols: None,
         }
     }
 
     fn refresh(&mut self, text: &str) {
         if self.dirty {
-            self.current = self.parser.as_mut().and_then(|p| p.parse(text, self.current.as_ref()));
+            let next = if self.grammar_supported {
+                parse_with_pooled_parser(self.grammar, text, self.current.as_ref())
+            } else {
+                None
+            };
+            if let (Some(old_edited), Some(new_tree), Some(cache)) = (
+                self.current.as_ref(),
+                next.as_ref(),
+                self.cached_symbols.as_mut(),
+            ) {
+                for r in old_edited.changed_ranges(new_tree) {
+                    cache.dirty_window = Some(match cache.dirty_window {
+                        None => (r.start_byte, r.end_byte),
+                        Some((lo, hi)) => (lo.min(r.start_byte), hi.max(r.end_byte)),
+                    });
+                }
+            }
+            self.current = next;
             self.dirty = false;
         }
     }
 
-    fn reset_to_baseline(&mut self) {
+    fn ensure_baseline(&mut self, original_text: &str) {
+        if !self.baseline_parsed {
+            self.baseline = if self.grammar_supported {
+                parse_with_pooled_parser(self.grammar, original_text, None)
+            } else {
+                None
+            };
+            self.baseline_parsed = true;
+        }
+    }
+
+    fn reset_to_baseline(&mut self, original_text: &str) {
+        self.ensure_baseline(original_text);
         self.current = self.baseline.clone();
         self.dirty = false;
-        self.symbols = None;
+        self.cached_symbols = None;
+        self.fallback_symbols = None;
     }
+
+    #[inline]
+    fn record_symbol_dirty_edit(&mut self, start: usize, old_end: usize, new_end: usize) {
+        self.fallback_symbols = None;
+        if let Some(cache) = self.cached_symbols.as_mut() {
+            let delta = new_end as isize - old_end as isize;
+            cache.dirty_window = Some(match cache.dirty_window {
+                None => (start, new_end),
+                Some((lo, hi)) => (lo.min(start), hi.max(old_end).wrapping_add_signed(delta)),
+            });
+        }
+    }
+}
+
+fn expand_root_child_bounds(tree: &Tree, mut lo: usize, mut hi: usize) -> (usize, usize) {
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    if cursor.goto_first_child_for_byte(lo).is_some() {
+        loop {
+            let node = cursor.node();
+            let ns = node.start_byte();
+            let ne = node.end_byte();
+            if ns >= hi && (lo < hi || ns > lo) {
+                break;
+            }
+            if ns < hi && ne > lo {
+                lo = lo.min(ns);
+                hi = hi.max(ne);
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    (lo, hi)
 }
 
 impl StagedFile {
@@ -126,10 +252,11 @@ impl StagedFile {
 
     fn replace_range(&mut self, start: usize, end: usize, replacement: &str) {
         self.record_tree_edit(start, end, replacement);
+        self.syntax
+            .record_symbol_dirty_edit(start, end, start + replacement.len());
         self.current_text.replace_range(start..end, replacement);
         update_line_offsets_for_replace(&mut self.line_offsets, start, end, replacement);
         self.syntax.dirty = true;
-        self.syntax.symbols = None;
     }
 
     // Both callers pass a borrowed slice iterator. Replay it in reverse for
@@ -166,29 +293,39 @@ impl StagedFile {
                     .map(|edit| (edit.start, edit.end, edit.text.len() + usize::from(edit.append_lf))),
             );
         }
-        if edits.len() <= 256
-            && changed_bytes < orig_len / 2
-            && let Some(tree) = self.syntax.current.as_mut()
-        {
-            for edit in edits.clone().rev() {
-                let sp = point_from_line_offsets(&self.line_offsets, edit.start.min(orig_len));
-                let oep = point_from_line_offsets(&self.line_offsets, edit.end.min(orig_len));
-                let inserted_len = edit.text.len() + usize::from(edit.append_lf);
-                let mut nep = advance_point(sp, edit.text);
-                if edit.append_lf {
-                    nep = Point::new(nep.row + 1, 0);
+        if edits.len() <= 256 && changed_bytes < orig_len / 2 {
+            if let Some(tree) = self.syntax.current.as_mut() {
+                for edit in edits.clone().rev() {
+                    let sp = point_from_line_offsets(&self.line_offsets, edit.start.min(orig_len));
+                    let oep = point_from_line_offsets(&self.line_offsets, edit.end.min(orig_len));
+                    let inserted_len = edit.text.len() + usize::from(edit.append_lf);
+                    let mut nep = advance_point(sp, edit.text);
+                    if edit.append_lf {
+                        nep = Point::new(nep.row + 1, 0);
+                    }
+                    tree.edit(&InputEdit {
+                        start_byte: edit.start,
+                        old_end_byte: edit.end,
+                        new_end_byte: edit.start + inserted_len,
+                        start_position: sp,
+                        old_end_position: oep,
+                        new_end_position: nep,
+                    });
                 }
-                tree.edit(&InputEdit {
-                    start_byte: edit.start,
-                    old_end_byte: edit.end,
-                    new_end_byte: edit.start + inserted_len,
-                    start_position: sp,
-                    old_end_position: oep,
-                    new_end_position: nep,
-                });
+            }
+            if self.syntax.cached_symbols.is_some() {
+                for edit in edits.clone().rev() {
+                    let inserted_len = edit.text.len() + usize::from(edit.append_lf);
+                    self.syntax
+                        .record_symbol_dirty_edit(edit.start, edit.end, edit.start + inserted_len);
+                }
+            } else {
+                self.syntax.fallback_symbols = None;
             }
         } else {
             self.syntax.current = None;
+            self.syntax.cached_symbols = None;
+            self.syntax.fallback_symbols = None;
         }
 
         if edits.len() <= 256 && edits.len().saturating_mul(64) <= self.line_offsets.len() {
@@ -257,18 +394,174 @@ impl StagedFile {
             rebuild_line_offsets_in_place(&mut self.line_offsets, &self.current_text);
         }
         self.syntax.dirty = true;
-        self.syntax.symbols = None;
     }
 
     fn symbols(&mut self) -> &[SymbolSpan] {
         self.syntax.refresh(&self.current_text);
-        self.syntax.symbols.get_or_insert_with(|| {
-            if let Some(t) = self.syntax.current.as_ref() {
-                olem_graph::outline::collect_symbol_spans_with_tree(self.grammar, &self.current_text, t)
-            } else {
-                olem_graph::collect_symbol_spans(self.grammar, &self.current_text)
+        let Some(new_tree) = self.syntax.current.as_ref() else {
+            let grammar = self.grammar;
+            let text = &self.current_text;
+            return self
+                .syntax
+                .fallback_symbols
+                .get_or_insert_with(|| olem_graph::collect_symbol_spans(grammar, text));
+        };
+
+        let text_len = self.current_text.len();
+        let line_offsets_len = self.line_offsets.len();
+
+        if let Some(cache) = self.syntax.cached_symbols.as_mut() {
+            if let Some((mut lo, mut hi)) = cache.dirty_window {
+                let mut rebuild_all = new_tree.root_node().has_error();
+                if !rebuild_all {
+                    hi = hi.min(text_len);
+                    lo = lo.min(hi);
+                    let byte_delta = text_len as isize - cache.synced_text_len as isize;
+                    let line_delta =
+                        line_offsets_len as isize - cache.synced_line_offsets_len as isize;
+
+                    let mut win_new_start = lo;
+                    let mut win_new_end = hi;
+                    let mut start_row;
+                    loop {
+                        start_row = self
+                            .line_offsets
+                            .partition_point(|&o| o <= win_new_start)
+                            .saturating_sub(1);
+                        let snapped_start = self.line_offsets[start_row];
+                        let (ns1, ne1) =
+                            expand_root_child_bounds(new_tree, snapped_start, win_new_end);
+                        let old_s = ns1;
+                        let old_e = ne1.wrapping_add_signed(-byte_delta);
+                        let (os2, oe2) =
+                            expand_root_child_bounds(&cache.synced_tree, old_s, old_e);
+                        let next_new_start = os2;
+                        let next_new_end = oe2.wrapping_add_signed(byte_delta).min(text_len);
+                        let next_row = self
+                            .line_offsets
+                            .partition_point(|&o| o <= next_new_start)
+                            .saturating_sub(1);
+                        let final_start = self.line_offsets[next_row];
+                        if final_start == win_new_start && next_new_end == win_new_end {
+                            start_row = next_row;
+                            break;
+                        }
+                        win_new_start = final_start;
+                        win_new_end = next_new_end;
+                    }
+
+                    if win_new_end.saturating_sub(win_new_start) <= text_len / 2 {
+                        let sub_src = &self.current_text[win_new_start..win_new_end];
+                        let sub_spans_opt = if sub_src.is_empty() {
+                            Some(Vec::new())
+                        } else {
+                            parse_with_pooled_parser(self.grammar, sub_src, None).map(|sub_tree| {
+                                let mut s = olem_graph::outline::collect_symbol_spans_with_tree(
+                                    self.grammar,
+                                    sub_src,
+                                    &sub_tree,
+                                );
+                                for sym in &mut s {
+                                    sym.start_byte += win_new_start;
+                                    sym.end_byte += win_new_start;
+                                    sym.start_line += start_row;
+                                    sym.end_line += start_row;
+                                }
+                                s
+                            })
+                        };
+                        if let Some(sub_spans) = sub_spans_opt {
+                            let win_old_start = win_new_start;
+                            let win_old_end = win_new_end.wrapping_add_signed(-byte_delta);
+                            let keep_prefix_end = cache
+                                .spans
+                                .partition_point(|s| s.start_byte < win_old_start);
+                            let keep_suffix_start = keep_prefix_end
+                                + cache.spans[keep_prefix_end..]
+                                    .partition_point(|s| s.start_byte < win_old_end);
+                            for sym in &mut cache.spans[keep_suffix_start..] {
+                                sym.start_byte = sym.start_byte.wrapping_add_signed(byte_delta);
+                                sym.end_byte = sym.end_byte.wrapping_add_signed(byte_delta);
+                                sym.start_line = sym.start_line.wrapping_add_signed(line_delta);
+                                sym.end_line = sym.end_line.wrapping_add_signed(line_delta);
+                            }
+                            cache
+                                .spans
+                                .splice(keep_prefix_end..keep_suffix_start, sub_spans);
+                            cache.synced_tree = new_tree.clone();
+                            cache.synced_text_len = text_len;
+                            cache.synced_line_offsets_len = line_offsets_len;
+                            cache.dirty_window = None;
+
+                            #[cfg(debug_assertions)]
+                            if text_len <= 16_384 {
+                                let expected =
+                                    olem_graph::outline::collect_symbol_spans_with_tree(
+                                        self.grammar,
+                                        &self.current_text,
+                                        new_tree,
+                                    );
+                                debug_assert_eq!(cache.spans.len(), expected.len());
+                                for (a, b) in cache.spans.iter().zip(expected.iter()) {
+                                    debug_assert_eq!(
+                                        (
+                                            &a.name,
+                                            &a.qualified_name,
+                                            &a.kind,
+                                            a.start_byte,
+                                            a.end_byte,
+                                            a.start_line,
+                                            a.end_line,
+                                            &a.signature,
+                                        ),
+                                        (
+                                            &b.name,
+                                            &b.qualified_name,
+                                            &b.kind,
+                                            b.start_byte,
+                                            b.end_byte,
+                                            b.start_line,
+                                            b.end_line,
+                                            &b.signature,
+                                        )
+                                    );
+                                }
+                            }
+                        } else {
+                            rebuild_all = true;
+                        }
+                    } else {
+                        rebuild_all = true;
+                    }
+                }
+                if rebuild_all {
+                    cache.spans = olem_graph::outline::collect_symbol_spans_with_tree(
+                        self.grammar,
+                        &self.current_text,
+                        new_tree,
+                    );
+                    cache.synced_tree = new_tree.clone();
+                    cache.synced_text_len = text_len;
+                    cache.synced_line_offsets_len = line_offsets_len;
+                    cache.dirty_window = None;
+                }
             }
-        })
+            return &self.syntax.cached_symbols.as_ref().unwrap().spans;
+        }
+
+        let spans = olem_graph::outline::collect_symbol_spans_with_tree(
+            self.grammar,
+            &self.current_text,
+            new_tree,
+        );
+        let cache = self.syntax.cached_symbols.insert(CachedSymbols {
+            spans,
+            synced_tree: new_tree.clone(),
+            synced_text_len: text_len,
+            synced_line_offsets_len: line_offsets_len,
+            dirty_window: None,
+        });
+        &cache.spans
     }
     fn find_symbols(&mut self, symbol: &str) -> Vec<SymbolSpan> { find_symbol_spans_in(self.symbols(), symbol) }
     fn import_span(&mut self) -> Option<SymbolSpan> {
@@ -546,16 +839,159 @@ fn op_journal_key(op_id: &str) -> String { blake3::hash(op_id.as_bytes()).to_hex
 fn prepared_journal_path_for_op(tx_dir: &Path, op_id: &str) -> PathBuf { tx_dir.join(format!("prepared-{}.journal", op_journal_key(op_id))) }
 pub fn committed_journal_path_for_op(tx_dir: &Path, op_id: &str) -> PathBuf { tx_dir.join(format!("committed-{}.journal", op_journal_key(op_id))) }
 
-fn read_journal_file(path: &Path) -> Result<Option<TxJournal>> {
-    let raw = match fs::read(path) {
-        Ok(raw) => raw,
+fn read_journal_header_only(path: &Path) -> Result<Option<TxJournal>> {
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => anyhow::bail!("failed to read transaction journal '{}': {err}", path.display()),
     };
-    let journal = decode_journal_bytes(&raw).map_err(|err| {
+    let decode_res = (|| -> Result<TxJournal> {
+        let mut prefix = [0u8; 40];
+        let mut filled = 0usize;
+        while filled < 40 {
+            match file.read(&mut prefix[filled..])? {
+                0 => break,
+                n => filled += n,
+            }
+        }
+        if filled < 40 || &prefix[..8] != JOURNAL_BIN_MAGIC {
+            let mut raw = prefix[..filled].to_vec();
+            file.read_to_end(&mut raw)?;
+            return decode_journal_bytes(&raw);
+        }
+        let file_len = file.metadata()?.len();
+        let expected_checksum = &prefix[8..40];
+        let mut hasher = blake3::Hasher::new();
+        let read_exact_hashed =
+            |f: &mut fs::File, h: &mut blake3::Hasher, buf: &mut [u8], msg: &'static str| -> Result<()> {
+                f.read_exact(buf).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                        anyhow::anyhow!("{msg}")
+                    } else {
+                        anyhow::Error::new(e)
+                    }
+                })?;
+                h.update(buf);
+                Ok(())
+            };
+        let mut u32_buf = [0u8; 4];
+        read_exact_hashed(&mut file, &mut hasher, &mut u32_buf, "truncated binary journal")?;
+        let hdr_len = u32::from_le_bytes(u32_buf) as usize;
+        anyhow::ensure!(
+            44u64.saturating_add(hdr_len as u64) <= file_len,
+            "truncated binary journal header"
+        );
+        let mut hdr_buf = vec![0u8; hdr_len];
+        read_exact_hashed(
+            &mut file,
+            &mut hasher,
+            &mut hdr_buf,
+            "truncated binary journal header",
+        )?;
+        let journal: TxJournal = serde_json::from_slice(&hdr_buf)?;
+        read_exact_hashed(&mut file, &mut hasher, &mut u32_buf, "truncated binary journal")?;
+        let entry_count = u32::from_le_bytes(u32_buf) as usize;
+        anyhow::ensure!(
+            entry_count == journal.entries.len(),
+            "binary journal payload count mismatch"
+        );
+        let mut scratch = [0u8; 64 * 1024];
+        for _ in 0..entry_count {
+            read_exact_hashed(&mut file, &mut hasher, &mut u32_buf, "truncated binary journal")?;
+            let mut rem = u32::from_le_bytes(u32_buf) as usize;
+            while rem > 0 {
+                let step = rem.min(scratch.len());
+                read_exact_hashed(
+                    &mut file,
+                    &mut hasher,
+                    &mut scratch[..step],
+                    "truncated binary journal payload",
+                )?;
+                rem -= step;
+            }
+        }
+        let mut extra = [0u8; 1];
+        anyhow::ensure!(
+            file.read(&mut extra)? == 0,
+            "unexpected trailing bytes in binary journal"
+        );
+        anyhow::ensure!(
+            hasher.finalize().as_bytes() == expected_checksum,
+            "corrupt binary journal checksum mismatch"
+        );
+        Ok(journal)
+    })();
+    let journal = decode_res.map_err(|err| {
         anyhow::anyhow!("failed to decode transaction journal '{}': {err}", path.display())
     })?;
     Ok(Some(journal))
+}
+
+fn read_journal_for_recovery(path: &Path) -> Result<(TxJournal, bool)> {
+    let mut file = fs::File::open(path)?;
+    let mut prefix = [0u8; 40];
+    let mut filled = 0usize;
+    while filled < 40 {
+        match file.read(&mut prefix[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    if filled < 40 || &prefix[..8] != JOURNAL_BIN_MAGIC {
+        let mut raw = prefix[..filled].to_vec();
+        file.read_to_end(&mut raw)?;
+        return Ok((decode_journal_bytes(&raw)?, false));
+    }
+    let expected_checksum = &prefix[8..40];
+    let mut hasher = blake3::Hasher::new();
+    let mut scratch = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut scratch)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&scratch[..n]);
+    }
+    if hasher.finalize().as_bytes() != expected_checksum {
+        anyhow::bail!("corrupt binary journal checksum mismatch");
+    }
+    let body_len = file.metadata()?.len().saturating_sub(40);
+    file.seek(SeekFrom::Start(40))?;
+    let mut consumed = 0u64;
+    let read_u32 = |f: &mut fs::File, used: &mut u64| -> Result<usize> {
+        anyhow::ensure!(*used + 4 <= body_len, "truncated binary journal");
+        let mut b = [0u8; 4];
+        f.read_exact(&mut b)?;
+        *used += 4;
+        Ok(u32::from_le_bytes(b) as usize)
+    };
+    let hdr_len = read_u32(&mut file, &mut consumed)?;
+    anyhow::ensure!(
+        consumed + hdr_len as u64 <= body_len,
+        "truncated binary journal header"
+    );
+    let mut hdr_buf = vec![0u8; hdr_len];
+    file.read_exact(&mut hdr_buf)?;
+    consumed += hdr_len as u64;
+    let mut journal: TxJournal = serde_json::from_slice(&hdr_buf)?;
+    let count = read_u32(&mut file, &mut consumed)?;
+    anyhow::ensure!(
+        count == journal.entries.len(),
+        "binary journal payload count mismatch"
+    );
+    for entry in &mut journal.entries {
+        let blen = read_u32(&mut file, &mut consumed)?;
+        anyhow::ensure!(
+            consumed + blen as u64 <= body_len,
+            "truncated binary journal payload"
+        );
+        let mut buf = vec![0u8; blen];
+        file.read_exact(&mut buf)?;
+        consumed += blen as u64;
+        entry.original_bytes = buf;
+    }
+    anyhow::ensure!(consumed == body_len, "unexpected trailing bytes in binary journal");
+    Ok((journal, true))
 }
 
 fn validate_committed_receipt(
@@ -577,7 +1013,7 @@ pub fn read_committed_journal(
     op_id: &str,
 ) -> Result<Option<(PathBuf, TxCommittedReceipt)>> {
     let path = committed_journal_path_for_op(tx_dir, op_id);
-    let Some(journal) = read_journal_file(&path)? else {
+    let Some(journal) = read_journal_header_only(&path)? else {
         return Ok(None);
     };
     let receipt = journal.receipt.with_context(|| {
@@ -609,7 +1045,7 @@ pub fn list_committed_journals(tx_dir: &Path) -> Result<Vec<(PathBuf, TxCommitte
         }
         let committed_name = path.file_name().and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("committed-"));
-        let Some(journal) = read_journal_file(&path)? else {
+        let Some(journal) = read_journal_header_only(&path)? else {
             // A concurrent backfill may have already unlinked the journal.
             continue;
         };
@@ -706,13 +1142,9 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
             continue;
         }
         let (original_bytes, original_mode, decoded, original_hash) = if existed_before {
-            let bytes = match olem_proto::read_regular_file(&abs_path) {
-                Ok(b) => b,
+            let (bytes, meta) = match olem_proto::read_regular_file_with_metadata(&abs_path) {
+                Ok(pair) => pair,
                 Err(e) => { fail_err(&mut failed_files, format!("failed to read '{rel_path}': {e}")); continue; }
-            };
-            let meta = match fs::metadata(&abs_path) {
-                Ok(m) => m,
-                Err(e) => { fail_err(&mut failed_files, format!("failed to stat '{}': {e}", abs_path.display())); continue; }
             };
             let dec = DecodedFile::from_bytes(&bytes);
             if dec.had_decode_errors {
@@ -740,7 +1172,7 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
         let position_map = PositionMap::new(current_text.len());
         let original_line_offsets = build_line_offsets(&current_text);
         let grammar = GrammarId::from_path(&abs_path);
-        let syntax = StagedSyntax::new(grammar, &current_text);
+        let syntax = StagedSyntax::new_lazy(grammar);
         let needs_ast_gate =
             syntax.grammar_supported || matches!(grammar, GrammarId::Vue | GrammarId::Svelte);
         let mut staged_file = StagedFile {
@@ -1052,18 +1484,22 @@ pub fn recover_pending_journals(tx_dir: &Path) -> Result<Vec<String>> {
             continue;
         }
         if ext != Some("journal") || fname.starts_with("committed-") { continue; }
-        let raw = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) => { errors.push(format!("failed to read journal '{}': {e}", path.display())); continue; }
-        };
-        let mut journal = match decode_journal_bytes(&raw) {
-            Ok(j) => j,
-            Err(e) => { errors.push(format!("corrupt journal '{}': {e}", path.display())); continue; }
+        let (mut journal, is_binary) = match read_journal_for_recovery(&path) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let msg = if e.downcast_ref::<std::io::Error>().is_some() {
+                    format!("failed to read journal '{}': {e}", path.display())
+                } else {
+                    format!("corrupt journal '{}': {e}", path.display())
+                };
+                errors.push(msg);
+                continue;
+            }
         };
         if journal.state.as_deref() == Some("committed") { continue; }
         // Legacy JSON journals may use a workspace alias such as /var on macOS.
         // Normalize only the root, never follow a redirected directory below it.
-        if !raw.starts_with(JOURNAL_BIN_MAGIC) {
+        if !is_binary {
             let root = &journal.worktree_root;
             let canon = fs::canonicalize(root)
                 .with_context(|| format!("stage=recover cannot resolve workspace for '{}'", path.display()))?;
@@ -1175,20 +1611,69 @@ fn indexed_lines<'a>(text: &'a str, offsets: &'a [usize]) -> impl DoubleEndedIte
 }
 
 fn compute_post_edit_locations(file: &mut StagedFile) -> (Vec<String>, Vec<String>) {
-    let new_count = line_count_from_offsets(&file.line_offsets, file.current_text.len());
-    if new_count == 0 || file.current_text == file.decoded.text { return (vec![], vec![]); }
-    let old = indexed_lines(&file.decoded.text, &file.original_line_offsets);
-    let new = indexed_lines(&file.current_text, &file.line_offsets);
-    let prefix = old.clone().zip(new.clone()).take_while(|(a, b)| a == b).count();
-    let suffix = old.rev().zip(new.rev())
-        .take(file.original_line_count().min(new_count) - prefix)
-        .take_while(|(a, b)| a == b).count();
+    let old_text = &file.decoded.text;
+    let new_text = &file.current_text;
+    let new_count = line_count_from_offsets(&file.line_offsets, new_text.len());
+    if new_count == 0 || new_text == old_text {
+        return (vec![], vec![]);
+    }
+    let old_count = file.original_line_count();
+    let common_byte_prefix = old_text
+        .as_bytes()
+        .iter()
+        .zip(new_text.as_bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut prefix = file
+        .original_line_offsets
+        .partition_point(|&o| o <= common_byte_prefix)
+        .saturating_sub(1)
+        .min(old_count.min(new_count));
+    while prefix < old_count.min(new_count)
+        && line_slice_indexed(old_text, &file.original_line_offsets, prefix)
+            == line_slice_indexed(new_text, &file.line_offsets, prefix)
+    {
+        prefix += 1;
+    }
+
+    let max_suffix = old_count.min(new_count) - prefix;
+    let common_byte_suffix = old_text.as_bytes()[common_byte_prefix..]
+        .iter()
+        .rev()
+        .zip(new_text.as_bytes()[common_byte_prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let new_suffix_start_byte = new_text.len() - common_byte_suffix;
+    let first_full_suffix_line = file
+        .line_offsets
+        .partition_point(|&o| o < new_suffix_start_byte);
+    let mut suffix = new_count
+        .saturating_sub(first_full_suffix_line)
+        .min(max_suffix);
+    while suffix < max_suffix
+        && line_slice_indexed(
+            old_text,
+            &file.original_line_offsets,
+            old_count - 1 - suffix,
+        ) == line_slice_indexed(new_text, &file.line_offsets, new_count - 1 - suffix)
+    {
+        suffix += 1;
+    }
+
     let start_line = (prefix + 1).min(new_count);
     let end_line = (new_count - suffix).max(start_line);
-    let range = if start_line == end_line { format!("L{start_line}") } else { format!("L{start_line}-L{end_line}") };
-    let syms = file.symbols().iter()
+    let range = if start_line == end_line {
+        format!("L{start_line}")
+    } else {
+        format!("L{start_line}-L{end_line}")
+    };
+    let syms = file
+        .symbols()
+        .iter()
         .filter(|s| s.kind != "impl" && s.start_line <= end_line && s.end_line >= start_line)
-        .take(8).map(|s| format!("{} (L{}-L{})", s.qualified_name, s.start_line, s.end_line)).collect();
+        .take(8)
+        .map(|s| format!("{} (L{}-L{})", s.qualified_name, s.start_line, s.end_line))
+        .collect();
     (vec![range], syms)
 }
 
@@ -1536,7 +2021,7 @@ fn try_snap_trailing_closers(file: &mut StagedFile, file_edits: &[&FileEdit]) ->
     file.line_offsets = file.original_line_offsets.clone();
     file.position_map.reset();
     file.track_position_map = true;
-    file.syntax.reset_to_baseline();
+    file.syntax.reset_to_baseline(&file.decoded.text);
     let refs: Vec<&FileEdit> = owned.iter().collect();
     (apply_line_replacements_batch(file, &refs).is_ok() && check_ast_regression(file).is_none()).then_some(notes)
 }
@@ -1623,18 +2108,35 @@ fn collect_syntax_errors(root: Node<'_>, text: &str, line_offsets: &[usize], out
     });
 }
 
-fn delimiter_imbalance(tree: &Tree, text: &str) -> [usize; 3] {
+fn delimiter_imbalance(grammar: GrammarId, tree: &Tree, text: &str) -> [usize; 3] {
     let mut bal = [0i64; 3];
     walk_preorder(tree.root_node(), |node, _| {
         let kind = node.kind();
         if kind.contains("comment") || kind.contains("string") || kind == "char_literal" {
             return false;
         }
-        if node.child_count() > 0 { return true; }
+        if node.child_count() > 0 {
+            return true;
+        }
         match &text[node.byte_range()] {
-            "{" => bal[0] += 1, "}" => bal[0] -= 1,
-            "(" => bal[1] += 1, ")" => bal[1] -= 1,
-            "[" => bal[2] += 1, "]" => bal[2] -= 1,
+            "{" | "${" => bal[0] += 1,
+            "}" => bal[0] -= 1,
+            "(" | "$(" => {
+                if !(grammar == GrammarId::Bash
+                    && node.parent().is_some_and(|p| p.kind() == "case_item"))
+                {
+                    bal[1] += 1;
+                }
+            }
+            ")" => {
+                if !(grammar == GrammarId::Bash
+                    && node.parent().is_some_and(|p| p.kind() == "case_item"))
+                {
+                    bal[1] -= 1;
+                }
+            }
+            "[" => bal[2] += 1,
+            "]" => bal[2] -= 1,
             _ => {}
         }
         false
@@ -1649,9 +2151,12 @@ fn script_errors(text: &str) -> std::result::Result<Vec<SyntaxErrorSite>, usize>
             continue;
         }
         let body = &text[block.body_start_byte..block.body_end_byte];
-        let Some(tree) = olem_graph::parse_tree(block.grammar, body) else {
+        let Some(tree) = parse_with_pooled_parser(block.grammar, body, None) else {
             return Err(block.start_line_offset + 1);
         };
+        if !tree.root_node().has_error() {
+            continue;
+        }
         let first = sites.len();
         collect_syntax_errors(tree.root_node(), body, &build_line_offsets(body), &mut sites);
         for site in &mut sites[first..] {
@@ -1689,6 +2194,9 @@ fn check_ast_regression(file: &mut StagedFile) -> Option<AstDiagnostic> {
             Ok(sites) => sites,
             Err(line) => return Some(parser_error_diagnostic(file, line)),
         };
+        if current.is_empty() {
+            return None;
+        }
         let baseline = match script_errors(&file.decoded.text) {
             Ok(sites) => sites,
             Err(line) => return Some(parser_error_diagnostic(file, line)),
@@ -1699,14 +2207,30 @@ fn check_ast_regression(file: &mut StagedFile) -> Option<AstDiagnostic> {
             return None;
         }
         file.syntax.refresh(&file.current_text);
-        let (Some(old_tree), Some(new_tree)) = (file.syntax.baseline.as_ref(), file.syntax.current.as_ref()) else {
+        let Some(new_tree) = file.syntax.current.as_ref() else {
+            let first = file.position_map.first_edit_current_offset();
+            let line = file.byte_offset_to_line(first).max(1);
+            return Some(parser_error_diagnostic(file, line));
+        };
+        if file.syntax.baseline_parsed && file.syntax.baseline.is_none() {
+            let first = file.position_map.first_edit_current_offset();
+            let line = file.byte_offset_to_line(first).max(1);
+            return Some(parser_error_diagnostic(file, line));
+        }
+        if !new_tree.root_node().has_error() {
+            return None;
+        }
+        file.syntax.ensure_baseline(&file.decoded.text);
+        let (Some(old_tree), Some(new_tree)) =
+            (file.syntax.baseline.as_ref(), file.syntax.current.as_ref())
+        else {
             let first = file.position_map.first_edit_current_offset();
             let line = file.byte_offset_to_line(first).max(1);
             return Some(parser_error_diagnostic(file, line));
         };
         let mut current = Vec::new();
         collect_syntax_errors(new_tree.root_node(), &file.current_text, &file.line_offsets, &mut current);
-        let new_imbalance = delimiter_imbalance(new_tree, &file.current_text);
+        let new_imbalance = delimiter_imbalance(file.grammar, new_tree, &file.current_text);
         if current.is_empty() && new_imbalance == [0, 0, 0] {
             return None;
         }
@@ -1714,7 +2238,7 @@ fn check_ast_regression(file: &mut StagedFile) -> Option<AstDiagnostic> {
         collect_syntax_errors(old_tree.root_node(), &file.decoded.text, &file.original_line_offsets, &mut baseline);
         let regressed = new_imbalance
             .iter()
-            .zip(delimiter_imbalance(old_tree, &file.decoded.text))
+            .zip(delimiter_imbalance(file.grammar, old_tree, &file.decoded.text))
             .any(|(&new, old)| new > old);
         (baseline, current, regressed)
     };
@@ -2893,5 +3417,154 @@ mod tests {
             fs::read_to_string(&rs_path).unwrap(),
             "pub fn one() {}\npub fn two() { let _ = 2; }\npub fn three() { let _ = 3; }\npub fn four() {}\n"
         );
+    }
+
+    #[test]
+    fn ast_gate_accepts_valid_bash_expansions_and_case_arms_even_with_existing_errors() {
+        let dir = tempdir().unwrap();
+        let sh_path = dir.path().join("deploy.sh");
+        fs::write(&sh_path, "#!/usr/bin/env bash\necho start\n").unwrap();
+
+        let clean_resp = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "deploy.sh".into(),
+                blocks: vec![blk(
+                    "echo start",
+                    "CUR=$(pwd)\nTARGET=${DEPLOY_ENV}\ncase \"$TARGET\" in\n  prod|staging)\n    echo \"$CUR -> $TARGET\"\n    ;;\n  *)\n    echo default\n    ;;\nesac",
+                    None,
+                    None,
+                )],
+                rev: None,
+            }],
+        );
+        assert_eq!(clean_resp.edit_status, EditStatus::Committed, "{clean_resp:?}");
+
+        // Even when a Bash script has a pre-existing localized syntax error (`has_error() == true`),
+        // adding valid `$(...)`, `${...}`, and `case` arms must not trip DELIMITER_IMBALANCE.
+        let broken_sh = dir.path().join("partial.sh");
+        let broken_src = "#!/usr/bin/env bash\nbroken() { for in a; do :; done; }\n\nrun_ok() {\n  echo hi\n}\n";
+        fs::write(&broken_sh, broken_src).unwrap();
+        let partial_ok = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "partial.sh".into(),
+                blocks: vec![blk(
+                    "  echo hi",
+                    "  local d=$(pwd)\n  local v=${HOME}\n  case \"$v\" in\n    /*) echo \"$d\" ;;\n  esac",
+                    None,
+                    None,
+                )],
+                rev: None,
+            }],
+        );
+        assert_eq!(partial_ok.edit_status, EditStatus::Committed, "{partial_ok:?}");
+    }
+
+    #[test]
+    fn stale_or_blank_rev_and_failed_lookup_skip_tree_sitter_parsing_completely() {
+        let dir = tempdir().unwrap();
+        let rs_path = dir.path().join("fast_fail.rs");
+        let src = "pub fn compute(x: i32) -> i32 {\n    x + 1\n}\n";
+        fs::write(&rs_path, src).unwrap();
+
+        PARSE_CALL_COUNT.with(|c| c.set(0));
+        let stale = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "fast_fail.rs".into(),
+                blocks: vec![blk("x + 1", "x + 2", None, None)],
+                rev: Some("000000".into()),
+            }],
+        );
+        assert_eq!(stale.edit_status, EditStatus::AbortedConflict);
+        assert_eq!(PARSE_CALL_COUNT.with(|c| c.get()), 0, "stale rev must not invoke parser");
+
+        let blank_json: FileEdit = serde_json::from_str(
+            r#"{"path":"fast_fail.rs","target":"x + 1","replacement":"x + 2","rev":"   "}"#,
+        )
+        .unwrap();
+        let blank = run_edits(dir.path(), vec![blank_json]);
+        assert_eq!(blank.edit_status, EditStatus::AbortedConflict);
+        assert_eq!(PARSE_CALL_COUNT.with(|c| c.get()), 0, "blank rev must not invoke parser");
+
+        let missing_block = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "fast_fail.rs".into(),
+                blocks: vec![blk("nonexistent_snippet()", "x + 2", None, None)],
+                rev: None,
+            }],
+        );
+        assert_eq!(missing_block.edit_status, EditStatus::AbortedConflict);
+        assert_eq!(
+            PARSE_CALL_COUNT.with(|c| c.get()),
+            0,
+            "failed block lookup must not eagerly parse baseline AST"
+        );
+
+        let clean = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "fast_fail.rs".into(),
+                blocks: vec![blk("x + 1", "x + 2", None, None)],
+                rev: None,
+            }],
+        );
+        assert_eq!(clean.edit_status, EditStatus::Committed);
+        assert_eq!(
+            PARSE_CALL_COUNT.with(|c| c.get()),
+            1,
+            "clean block edit should parse post-edit AST once without parsing baseline"
+        );
+    }
+
+    #[test]
+    fn committed_journal_header_reader_validates_payload_checksum_without_loading_entries() {
+        let dir = tempdir().unwrap();
+        let (root, tx_dir) = (dir.path(), dir.path().join(".tx"));
+        let target = root.join("large.txt");
+        let mut payload = String::from("UNIQUE_HEADER_MARKER\n");
+        payload.push_str(&"0123456789abcdef\n".repeat(64 * 1024)); // > 1 MiB
+        fs::write(&target, &payload).unwrap();
+
+        let meta = TxCommitMeta {
+            op_id: "op-stream-hdr-1".into(),
+            edits_fingerprint: "fp-stream-1".into(),
+            active_verify_instance: String::new(),
+            active_verify_pid: 0,
+            updated_at_secs: 100,
+        };
+        let req = ApplyRequest {
+            op_id: Some("op-stream-hdr-1".into()),
+            edits: vec![FileEdit::ReplaceBlocks {
+                path: "large.txt".into(),
+                blocks: vec![blk("UNIQUE_HEADER_MARKER", "UPDATED_HEADER_MARKER", Some(1), Some(1))],
+                rev: None,
+            }],
+            ..Default::default()
+        };
+        let outcome =
+            apply_edits_with_tx_receipt_and_hooks(root, Some(&tx_dir), &req, Some(&meta), None, None)
+                .unwrap();
+        assert_eq!(outcome.response.edit_status, EditStatus::Committed);
+        let cpath = outcome.committed_journal_path.unwrap();
+
+        let (read_path, receipt) = read_committed_journal(&tx_dir, "op-stream-hdr-1")
+            .unwrap()
+            .expect("committed journal must exist");
+        assert_eq!(read_path, cpath);
+        assert_eq!(receipt.op_id, "op-stream-hdr-1");
+        assert_eq!(list_committed_journals(&tx_dir).unwrap().len(), 1);
+
+        // Flip 1 bit near the end of the streamed 1 MiB payload: streaming reader MUST still reject!
+        let mut raw = fs::read(&cpath).unwrap();
+        let tail_idx = raw.len() - 17;
+        raw[tail_idx] ^= 0x04;
+        fs::write(&cpath, &raw).unwrap();
+        let err = read_committed_journal(&tx_dir, "op-stream-hdr-1")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("checksum mismatch"), "unexpected error: {err}");
     }
 }

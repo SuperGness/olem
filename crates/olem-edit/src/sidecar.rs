@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use olem_proto::SidecarBackend;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -12,12 +11,11 @@ const PROBE_TIMEOUT_MS: u64 = 150;
 const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 5_000;
 const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SidecarConfig {
     pub endpoint: String,
     pub backend: SidecarBackend,
     pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     pub timeout_ms: u64,
 }
