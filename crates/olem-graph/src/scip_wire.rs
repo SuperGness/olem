@@ -1,6 +1,8 @@
-use olem_proto::{EdgeKind, EdgeSource, GrammarId, SemanticEdge};
+use olem_proto::{EdgeKind, EdgeSource, GrammarId, Lock, SemanticEdge};
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use crate::outline::extract_outline;
 
@@ -508,22 +510,46 @@ pub fn extract_edges_from_scip(
 
     // Map SCIP symbol -> (rel_path, def_line, short_name)
     let mut defs: HashMap<String, (String, usize, String)> = HashMap::new();
-    let mut file_enclosing: HashMap<String, Vec<(usize, usize, String)>> = HashMap::new();
+    let doc_rels: Vec<String> = matching_docs
+        .iter()
+        .map(|doc| {
+            if doc.relative_path.contains('\\') {
+                doc.relative_path.replace('\\', "/")
+            } else {
+                doc.relative_path.clone()
+            }
+        })
+        .collect();
 
-    for doc in &matching_docs {
-        let rel = doc.relative_path.replace('\\', "/");
-        if let Ok(src) = std::fs::read_to_string(worktree_root.join(&rel)) {
-            let grammar = GrammarId::from_path(Path::new(&rel));
-            let outline = extract_outline(&rel, grammar, &src);
+    type DocEnclosingSpans = (String, Vec<(usize, usize, String)>);
+    let extracted_spans: Vec<DocEnclosingSpans> = doc_rels
+        .par_iter()
+        .filter_map(|rel| {
+            let full = worktree_root.join(rel);
+            let src_arc = crate::search::load_cached_search_text(&full).or_else(|| {
+                std::fs::read_to_string(&full)
+                    .ok()
+                    .map(Arc::<str>::from)
+            })?;
+            let grammar = GrammarId::from_path(Path::new(rel));
+            let outline = extract_outline(rel, grammar, &src_arc);
             let mut spans: Vec<(usize, usize, String)> = outline
                 .symbols
                 .into_iter()
                 .map(|s| (s.start_line, s.end_line, s.name))
                 .collect();
             spans.sort_by_key(|(s, e, _)| (*s, std::cmp::Reverse(*e)));
-            file_enclosing.insert(rel.clone(), spans);
-        }
+            Some((rel.clone(), spans))
+        })
+        .collect();
 
+    let mut file_enclosing: HashMap<String, Vec<(usize, usize, String)>> =
+        HashMap::with_capacity(matching_docs.len());
+    for (rel, spans) in extracted_spans {
+        file_enclosing.insert(rel, spans);
+    }
+
+    for (doc, rel) in matching_docs.iter().zip(&doc_rels) {
         for occ in &doc.occurrences {
             if occ.is_definition() && !occ.symbol.is_empty() && !occ.symbol.starts_with("local ") {
                 let short = short_scip_symbol_name(&occ.symbol);
@@ -676,6 +702,40 @@ pub fn compute_scip_stamps(root: &Path) -> (String, String) {
     (cfg.finalize().to_hex().to_string(), stamp)
 }
 
+const SCIP_MEMO_CAP: usize = 4;
+
+/// Loads and protobuf-decodes `scip_path`, reusing a BLAKE3-validated in-memory `Arc<ScipIndex>`
+/// so Rust, TypeScript, and multi-language SCIP passes share one decode per index cycle.
+pub(crate) fn load_scip_index_memoized(scip_path: &Path) -> Option<Arc<ScipIndex>> {
+    type ScipMemoEntry = (PathBuf, [u8; 32], Arc<ScipIndex>);
+    static MEMO: OnceLock<Lock<Vec<ScipMemoEntry>>> = OnceLock::new();
+    let hash = crate::search::cached_file_blake3(scip_path)?;
+    let memo = MEMO.get_or_init(|| Lock::new(Vec::new()));
+    {
+        let mut guard = memo.lock();
+        if let Some(pos) = guard
+            .iter()
+            .position(|(p, h, _)| p == scip_path && *h == hash)
+        {
+            let entry = guard.remove(pos);
+            let idx = Arc::clone(&entry.2);
+            guard.push(entry);
+            return Some(idx);
+        }
+    }
+    let bytes = std::fs::read(scip_path).ok()?;
+    let decoded = Arc::new(decode_scip_index(&bytes));
+    {
+        let mut guard = memo.lock();
+        guard.retain(|(p, _, _)| p != scip_path);
+        if guard.len() >= SCIP_MEMO_CAP {
+            guard.remove(0);
+        }
+        guard.push((scip_path.to_path_buf(), hash, Arc::clone(&decoded)));
+    }
+    Some(decoded)
+}
+
 /// Loads `EdgeSource::Scip` exact edges from an external SCIP index across ALL languages in the worktree
 /// (Go, Java, Python, C/C++, Rust, TypeScript/JS).
 pub fn index_external_scip_worktree(
@@ -690,10 +750,9 @@ pub fn index_external_scip_worktree(
     let Some(scip_path) = resolve_scip_index_path(&canon_root) else {
         return Ok(None);
     };
-    let Ok(bytes) = std::fs::read(&scip_path) else {
+    let Some(idx) = load_scip_index_memoized(&scip_path) else {
         return Ok(None);
     };
-    let idx = decode_scip_index(&bytes);
     let Some(edges) = extract_edges_from_scip(&canon_root, &idx, "all", EdgeSource::Scip) else {
         return Ok(None);
     };
@@ -708,4 +767,48 @@ pub fn index_external_scip_worktree(
         edges,
         exports: Vec::new(),
     }))
+}
+
+#[cfg(test)]
+mod scip_memo_tests {
+    use super::*;
+
+    #[test]
+    fn scip_memo_reuses_arc_and_invalidates_when_index_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let scip_file = dir.path().join("index.scip");
+        let raw1 = encode_scip_index(&ScipIndex {
+            documents: vec![ScipDocument {
+                relative_path: "src/a.rs".into(),
+                language: "rust".into(),
+                occurrences: vec![],
+                symbols: vec![],
+            }],
+        });
+        std::fs::write(&scip_file, &raw1).unwrap();
+        let a1 = load_scip_index_memoized(&scip_file).unwrap();
+        let a2 = load_scip_index_memoized(&scip_file).unwrap();
+        assert!(Arc::ptr_eq(&a1, &a2), "unchanged index.scip must reuse memoized Arc");
+
+        let raw2 = encode_scip_index(&ScipIndex {
+            documents: vec![
+                ScipDocument {
+                    relative_path: "src/a.rs".into(),
+                    language: "rust".into(),
+                    occurrences: vec![],
+                    symbols: vec![],
+                },
+                ScipDocument {
+                    relative_path: "src/b.rs".into(),
+                    language: "rust".into(),
+                    occurrences: vec![],
+                    symbols: vec![],
+                },
+            ],
+        });
+        std::fs::write(&scip_file, &raw2).unwrap();
+        let a3 = load_scip_index_memoized(&scip_file).unwrap();
+        assert!(!Arc::ptr_eq(&a1, &a3));
+        assert_eq!(a3.documents.len(), 2);
+    }
 }

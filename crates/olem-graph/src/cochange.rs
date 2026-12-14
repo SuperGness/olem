@@ -2,6 +2,7 @@ use anyhow::Result;
 use gix::diff::tree::{Recorder, State, Visit, visit};
 use gix::objs::TreeRefIter;
 use olem_proto::{CoChangeExample, CoChangeMatch};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -41,9 +42,16 @@ impl Visit for BoundedChanges {
 
     fn visit(&mut self, change: visit::Change) -> visit::Action {
         if !change.entry_mode().is_tree() {
-            let path = normalize_rel(&String::from_utf8_lossy(self.paths.path().as_ref()));
-            if !path.is_empty() {
-                self.touched.insert(path);
+            let raw_bytes: &[u8] = self.paths.path().as_ref();
+            let lossy = match std::str::from_utf8(raw_bytes) {
+                Ok(s) => Cow::Borrowed(s),
+                Err(_) => String::from_utf8_lossy(raw_bytes),
+            };
+            let norm = normalize_rel_cow(lossy.as_ref());
+            if !norm.is_empty() {
+                if !self.touched.contains(norm.as_ref()) {
+                    self.touched.insert(norm.into_owned());
+                }
                 if self.touched.len() > COCHANGE_MAX_FILES_PER_COMMIT {
                     return std::ops::ControlFlow::Break(());
                 }
@@ -53,26 +61,57 @@ impl Visit for BoundedChanges {
     }
 }
 
+#[inline]
+fn normalize_rel_cow(p: &str) -> Cow<'_, str> {
+    if p.contains('\\') {
+        let mut s = p.replace('\\', "/");
+        let trimmed_len = s.trim_start_matches("./").len();
+        if trimmed_len < s.len() {
+            s.drain(..s.len() - trimmed_len);
+        }
+        Cow::Owned(s)
+    } else {
+        Cow::Borrowed(p.trim_start_matches("./"))
+    }
+}
+
 fn normalize_rel(p: &str) -> String {
-    p.replace('\\', "/").trim_start_matches("./").to_string()
+    normalize_rel_cow(p).into_owned()
+}
+
+fn split_target_components(rel: &str) -> Vec<&[u8]> {
+    Path::new(rel)
+        .components()
+        .map(|c| c.as_os_str().as_encoded_bytes())
+        .collect()
 }
 
 /// Walks each target path down both trees in lockstep and compares `(oid, mode)` per component:
 /// an identical entry means an identical rest of the path, so unrelated commits decode no
 /// objects beyond the already-loaded root trees.
+#[cfg(test)]
 fn any_target_oid_changed(
     repo: &gix::Repository,
     old_tree: &gix::Tree<'_>,
     new_tree: &gix::Tree<'_>,
     target_paths: &[String],
 ) -> bool {
-    target_paths.iter().any(|rel| {
-        let comps: Vec<&[u8]> = Path::new(rel)
-            .components()
-            .map(|c| c.as_os_str().as_encoded_bytes())
-            .collect();
-        target_changed_on_spine(repo, Some(old_tree), Some(new_tree), &comps)
-    })
+    let precomputed: Vec<Vec<&[u8]>> = target_paths
+        .iter()
+        .map(|rel| split_target_components(rel))
+        .collect();
+    any_target_oid_changed_precomputed(repo, old_tree, new_tree, &precomputed)
+}
+
+fn any_target_oid_changed_precomputed(
+    repo: &gix::Repository,
+    old_tree: &gix::Tree<'_>,
+    new_tree: &gix::Tree<'_>,
+    target_comps: &[Vec<&[u8]>],
+) -> bool {
+    target_comps
+        .iter()
+        .any(|comps| target_changed_on_spine(repo, Some(old_tree), Some(new_tree), comps))
 }
 
 fn target_changed_on_spine(
@@ -137,9 +176,10 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
         return Ok(Vec::new());
     }
 
-    let Some(repo) = olem_proto::discover_gix_repo_isolated(root) else {
+    let Some(mut repo) = olem_proto::discover_gix_repo_isolated(root) else {
         return Ok(Vec::new());
     };
+    repo.object_cache_size_if_unset(4 * 1024 * 1024);
     let Ok(head_id) = repo.head_id() else {
         return Ok(Vec::new());
     };
@@ -152,24 +192,31 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
 
     let mut path_to_id: HashMap<String, u32> = HashMap::new();
     let mut id_to_path: Vec<String> = Vec::new();
-    let mut intern = |p: String| -> u32 {
-        if let Some(&id) = path_to_id.get(&p) {
+    let mut intern_str = |p: &str| -> u32 {
+        if let Some(&id) = path_to_id.get(p) {
             return id;
         }
         let id = id_to_path.len() as u32;
-        id_to_path.push(p.clone());
-        path_to_id.insert(p, id);
+        let owned = p.to_string();
+        id_to_path.push(owned.clone());
+        path_to_id.insert(owned, id);
         id
     };
 
-    let mut target_ids: HashSet<u32> = HashSet::with_capacity(target_list.len());
     for t in &target_list {
-        target_ids.insert(intern(t.clone()));
+        let _ = intern_str(t);
     }
+    let target_count = target_list.len() as u32;
+    let target_comps: Vec<Vec<&[u8]>> = target_list
+        .iter()
+        .map(|s| split_target_components(s))
+        .collect();
 
-    let mut target_commit_counts: HashMap<u32, usize> = HashMap::new();
-    let mut co_counts: HashMap<(u32, u32), usize> = HashMap::new();
-    let mut pair_commits: HashMap<(u32, u32), Vec<gix::ObjectId>> = HashMap::new();
+    let mut target_commit_counts: Vec<usize> = vec![0; target_list.len()];
+    type PairAccum = (usize, [Option<gix::ObjectId>; COCHANGE_EXAMPLES_PER_MATCH]);
+    let mut pair_stats: HashMap<(u32, u32), PairAccum> = HashMap::new();
+    let mut changes = BoundedChanges::default();
+    let mut touched_ids: Vec<u32> = Vec::with_capacity(COCHANGE_MAX_FILES_PER_COMMIT);
 
     // `(commit id, its tree)` of the previous commit's first parent, so the next walked commit
     // does not decode the same tree again.
@@ -212,13 +259,14 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
             .and_then(|pid| repo.find_object(pid).ok())
             .and_then(|o| o.peel_to_tree().ok());
 
-        let touched = {
+        let diff_ok = {
             let old_tree = old_tree_owned.as_ref().unwrap_or(&empty_tree);
             // Spine check skips ~95% of unrelated commits without decoding any subtree.
-            if !any_target_oid_changed(&repo, old_tree, &new_tree, &target_list) {
-                None
+            if !any_target_oid_changed_precomputed(&repo, old_tree, &new_tree, &target_comps) {
+                false
             } else {
-                let mut changes = BoundedChanges::default();
+                changes.paths = Recorder::default();
+                changes.touched.clear();
                 gix::diff::tree(
                     TreeRefIter::from_bytes(&old_tree.data, old_tree.id.kind()),
                     TreeRefIter::from_bytes(&new_tree.data, new_tree.id.kind()),
@@ -226,28 +274,34 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
                     &repo.objects,
                     &mut changes,
                 )
-                .ok()
-                .map(|_| changes.touched)
+                .is_ok()
             }
         };
         kept = old_tree_owned.zip(first_parent).map(|(tree, pid)| (pid, tree));
-        let Some(touched) = touched else {
-            continue;
-        };
-        if touched.is_empty() || touched.len() > COCHANGE_MAX_FILES_PER_COMMIT {
+        if !diff_ok
+            || changes.touched.is_empty()
+            || changes.touched.len() > COCHANGE_MAX_FILES_PER_COMMIT
+        {
             continue;
         }
 
-        let touched_ids: Vec<u32> = touched.into_iter().map(&mut intern).collect();
+        touched_ids.clear();
+        for p in &changes.touched {
+            touched_ids.push(intern_str(p));
+        }
         for &fid in &touched_ids {
-            if target_ids.contains(&fid) {
-                *target_commit_counts.entry(fid).or_insert(0) += 1;
+            if fid < target_count {
+                target_commit_counts[fid as usize] += 1;
                 for &other in &touched_ids {
                     if other != fid {
-                        *co_counts.entry((fid, other)).or_insert(0) += 1;
-                        let list = pair_commits.entry((fid, other)).or_default();
-                        if list.len() < COCHANGE_EXAMPLES_PER_MATCH {
-                            list.push(info.id);
+                        let entry = pair_stats
+                            .entry((fid, other))
+                            .or_insert((0, [None; COCHANGE_EXAMPLES_PER_MATCH]));
+                        entry.0 += 1;
+                        if entry.1[0].is_none() {
+                            entry.1[0] = Some(info.id);
+                        } else if COCHANGE_EXAMPLES_PER_MATCH > 1 && entry.1[1].is_none() {
+                            entry.1[1] = Some(info.id);
                         }
                     }
                 }
@@ -255,20 +309,23 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
         }
     }
 
-    let mut matches: Vec<(u32, u32, CoChangeMatch)> = Vec::new();
-    for ((tid, cid), support) in co_counts {
+    let mut matches: Vec<([Option<gix::ObjectId>; COCHANGE_EXAMPLES_PER_MATCH], CoChangeMatch)> =
+        Vec::new();
+    for ((tid, cid), (support, ex_oids)) in pair_stats {
         if support < COCHANGE_MIN_SUPPORT {
             continue;
         }
-        let total_target_commits = target_commit_counts.get(&tid).copied().unwrap_or(support);
+        let total_target_commits = target_commit_counts
+            .get(tid as usize)
+            .copied()
+            .unwrap_or(support);
         if total_target_commits == 0 {
             continue;
         }
         let confidence = support as f64 / total_target_commits as f64;
         if confidence + 1e-9 >= COCHANGE_MIN_CONFIDENCE {
             matches.push((
-                tid,
-                cid,
+                ex_oids,
                 CoChangeMatch {
                     target_file: id_to_path[tid as usize].clone(),
                     co_file: id_to_path[cid as usize].clone(),
@@ -282,27 +339,26 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
     }
 
     matches.sort_by(|a, b| {
-        b.2.confidence
-            .partial_cmp(&a.2.confidence)
+        b.1.confidence
+            .partial_cmp(&a.1.confidence)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.2.support.cmp(&a.2.support))
-            .then_with(|| a.2.co_file.cmp(&b.2.co_file))
-            .then_with(|| a.2.target_file.cmp(&b.2.target_file))
+            .then_with(|| b.1.support.cmp(&a.1.support))
+            .then_with(|| a.1.co_file.cmp(&b.1.co_file))
+            .then_with(|| a.1.target_file.cmp(&b.1.target_file))
     });
 
-    for (tid, cid, m) in matches.iter_mut().take(COCHANGE_EXAMPLE_MATCHES) {
+    for (oids, m) in matches.iter_mut().take(COCHANGE_EXAMPLE_MATCHES) {
         if olem_proto::is_sensitive_path(Path::new(&m.co_file)) {
             continue;
         }
-        if let Some(oids) = pair_commits.get(&(*tid, *cid)) {
-            m.examples = oids
-                .iter()
-                .filter_map(|&oid| cochange_example_in_repo(&repo, oid, &m.co_file))
-                .collect();
-        }
+        m.examples = oids
+            .iter()
+            .flatten()
+            .filter_map(|&oid| cochange_example_in_repo(&repo, oid, &m.co_file))
+            .collect();
     }
 
-    Ok(matches.into_iter().map(|(_, _, m)| m).collect())
+    Ok(matches.into_iter().map(|(_, m)| m).collect())
 }
 
 fn cochange_example_in_repo(
@@ -579,5 +635,35 @@ mod tests {
         assert_eq!(pair.support, 5);
         assert_eq!(pair.total_target_commits, 5);
         assert!((pair.confidence - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn shared_prefix_multi_target_and_input_normalization_produce_identical_matches() {
+        let (_dir, root) = init_repo();
+        for i in 0..4 {
+            write(&root, "a/b/t.rs", &format!("pub fn t() {{ {i} }}\n"));
+            write(&root, "a/b/u.rs", &format!("pub fn u() {{ {i} }}\n"));
+            write(&root, "a/x.rs", &format!("pub fn x() {{ {i} }}\n"));
+            commit_all(&root, &format!("sync {i}"));
+        }
+        let clean = compute_cochanges(
+            &root,
+            &["a/b/t.rs".to_string(), "a/b/u.rs".to_string()],
+        )
+        .unwrap();
+        let messy = compute_cochanges(
+            &root,
+            &["./a\\b\\t.rs".to_string(), "././a/b\\u.rs".to_string()],
+        )
+        .unwrap();
+        assert_eq!(clean.len(), messy.len());
+        for (a, b) in clean.iter().zip(&messy) {
+            assert_eq!(a.target_file, b.target_file);
+            assert_eq!(a.co_file, b.co_file);
+            assert_eq!(a.support, b.support);
+            assert_eq!(a.total_target_commits, b.total_target_commits);
+        }
+        assert!(clean.iter().any(|m| m.target_file == "a/b/t.rs" && m.co_file == "a/x.rs"));
+        assert!(clean.iter().any(|m| m.target_file == "a/b/u.rs" && m.co_file == "a/x.rs"));
     }
 }

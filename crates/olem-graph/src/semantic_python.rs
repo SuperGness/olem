@@ -1,14 +1,14 @@
 use anyhow::Result;
 use olem_proto::{EdgeKind, EdgeSource, GrammarId, SemanticEdge, SemanticIndexSnapshot};
-use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
 use tree_sitter::Node;
 
 use crate::grammars::parse_tree;
 use crate::semantic_common::{
-    StampLookupMode, dedup_edges, dedup_exports, first_line_header, get_or_compute_lang_stamps,
-    load_matching_sources, make_export_sig,
+    SemanticParsedFileCache, StampLookupMode, dedup_edges, dedup_exports, first_line_header,
+    get_or_compute_lang_stamps, load_or_parse_sources, make_export_sig,
 };
 
 pub const PYTHON_SEMANTIC_ANALYZER_VERSION: &str = "py-sem-v1";
@@ -282,13 +282,17 @@ pub fn index_python_worktree(root: &Path, worktree_id: &str) -> Result<SemanticI
     crate::semantic_rust::run_on_semantic_pool(|| index_python_worktree_inner(root, worktree_id))
 }
 
+fn py_parsed_file_cache() -> &'static SemanticParsedFileCache<ParsedPyFile> {
+    static CACHE: OnceLock<SemanticParsedFileCache<ParsedPyFile>> = OnceLock::new();
+    CACHE.get_or_init(SemanticParsedFileCache::default)
+}
+
 fn index_python_worktree_inner(root: &Path, worktree_id: &str) -> Result<SemanticIndexSnapshot> {
-    let (_, walked, config_hash, tree_stamp) = get_or_compute_lang_stamps(root, PYTHON_SEMANTIC_ANALYZER_VERSION, StampLookupMode::FullIndex, is_python_source, is_python_config);
-    let sources = load_matching_sources(&walked, is_python_source);
-    if sources.is_empty() {
+    let (canon_root, walked, config_hash, tree_stamp) = get_or_compute_lang_stamps(root, PYTHON_SEMANTIC_ANALYZER_VERSION, StampLookupMode::FullIndex, is_python_source, is_python_config);
+    let parsed_files = load_or_parse_sources(py_parsed_file_cache(), &canon_root, &walked, is_python_source, parse_py_file);
+    if parsed_files.is_empty() {
         return Ok(SemanticIndexSnapshot { worktree_id: worktree_id.into(), lang: "python".into(), config_hash, tree_stamp, edges: vec![], exports: vec![] });
     }
-    let parsed_files: Vec<ParsedPyFile> = sources.par_iter().map(|(rel, src)| parse_py_file(rel, src)).collect();
 
     let (mut mod_to_file, mut file_defs, mut file_classes, mut class_methods, mut exports) = (
         HashMap::<String, String>::new(), HashMap::<(String, String), &PyDef>::new(),

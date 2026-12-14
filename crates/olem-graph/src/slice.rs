@@ -1754,12 +1754,16 @@ pub fn backward_slice(
             q.push_back(id);
         }
     };
+    let mut uncertainty_recorded = vec![false; stmts.len()];
     loop {
         let mut progressed = false;
         while let Some(sid) = stmt_queue.pop_front() {
             progressed = true;
             let st = &stmts[sid];
-            collected_uncertainties.extend(st.uncertainties.clone());
+            if !uncertainty_recorded[sid] {
+                uncertainty_recorded[sid] = true;
+                collected_uncertainties.extend(st.uncertainties.iter().cloned());
+            }
             for u in &st.uses {
                 if seen_var_queries.insert((sid, u.clone())) {
                     var_queue.push_back((sid, u.clone()));

@@ -1,15 +1,15 @@
 use anyhow::Result;
 use olem_proto::{EdgeKind, EdgeSource, GrammarId, SemanticEdge, SemanticIndexSnapshot};
-use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::OnceLock;
 use tree_sitter::Node;
 
 use crate::grammars::parse_tree;
 use crate::outline::extract_go_receiver_type;
 use crate::semantic_common::{
-    StampLookupMode, dedup_edges, dedup_exports, first_line_header, get_or_compute_lang_stamps,
-    load_matching_sources, make_export_sig,
+    SemanticParsedFileCache, StampLookupMode, dedup_edges, dedup_exports, first_line_header,
+    get_or_compute_lang_stamps, load_or_parse_sources, make_export_sig,
 };
 
 pub const GO_SEMANTIC_ANALYZER_VERSION: &str = "go-sem-v1";
@@ -331,14 +331,18 @@ pub fn index_go_worktree(root: &Path, worktree_id: &str) -> Result<SemanticIndex
     crate::semantic_rust::run_on_semantic_pool(|| index_go_worktree_inner(root, worktree_id))
 }
 
+fn go_parsed_file_cache() -> &'static SemanticParsedFileCache<ParsedGoFile> {
+    static CACHE: OnceLock<SemanticParsedFileCache<ParsedGoFile>> = OnceLock::new();
+    CACHE.get_or_init(SemanticParsedFileCache::default)
+}
+
 fn index_go_worktree_inner(root: &Path, worktree_id: &str) -> Result<SemanticIndexSnapshot> {
     let (canon_root, walked, config_hash, tree_stamp) = get_or_compute_lang_stamps(root, GO_SEMANTIC_ANALYZER_VERSION, StampLookupMode::FullIndex, is_go_source, is_go_config);
-    let sources = load_matching_sources(&walked, is_go_source);
-    if sources.is_empty() {
+    let parsed_files = load_or_parse_sources(go_parsed_file_cache(), &canon_root, &walked, is_go_source, parse_go_file);
+    if parsed_files.is_empty() {
         return Ok(SemanticIndexSnapshot { worktree_id: worktree_id.into(), lang: "go".into(), config_hash, tree_stamp, edges: vec![], exports: vec![] });
     }
     let mods = parse_go_modules(&canon_root, &walked);
-    let parsed_files: Vec<ParsedGoFile> = sources.par_iter().map(|(rel, src)| parse_go_file(rel, src)).collect();
 
     let (mut pkg_dirs, mut pkg_dir_name, mut pkg_rep_file) = (HashSet::new(), HashMap::new(), HashMap::new());
     type FieldMap = HashMap<String, (String, String)>;

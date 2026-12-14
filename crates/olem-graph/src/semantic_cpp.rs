@@ -1,14 +1,14 @@
 use anyhow::Result;
 use olem_proto::{EdgeKind, EdgeSource, GrammarId, SemanticEdge, SemanticIndexSnapshot};
-use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::OnceLock;
 use tree_sitter::Node;
 
 use crate::grammars::parse_tree;
 use crate::semantic_common::{
-    StampLookupMode, dedup_edges, dedup_exports, first_line_header, get_or_compute_lang_stamps,
-    load_matching_sources, make_export_sig,
+    SemanticParsedFileCache, StampLookupMode, dedup_edges, dedup_exports, first_line_header,
+    get_or_compute_lang_stamps, load_or_parse_sources, make_export_sig,
 };
 
 pub const CPP_SEMANTIC_ANALYZER_VERSION: &str = "cpp-sem-v1";
@@ -279,13 +279,17 @@ pub fn index_cpp_worktree(root: &Path, worktree_id: &str) -> Result<SemanticInde
     crate::semantic_rust::run_on_semantic_pool(|| index_cpp_worktree_inner(root, worktree_id))
 }
 
+fn cpp_parsed_file_cache() -> &'static SemanticParsedFileCache<ParsedCppFile> {
+    static CACHE: OnceLock<SemanticParsedFileCache<ParsedCppFile>> = OnceLock::new();
+    CACHE.get_or_init(SemanticParsedFileCache::default)
+}
+
 fn index_cpp_worktree_inner(root: &Path, worktree_id: &str) -> Result<SemanticIndexSnapshot> {
-    let (_, walked, config_hash, tree_stamp) = get_or_compute_lang_stamps(root, CPP_SEMANTIC_ANALYZER_VERSION, StampLookupMode::FullIndex, is_cpp_source, is_cpp_config);
-    let sources = load_matching_sources(&walked, is_cpp_source);
-    if sources.is_empty() {
+    let (canon_root, walked, config_hash, tree_stamp) = get_or_compute_lang_stamps(root, CPP_SEMANTIC_ANALYZER_VERSION, StampLookupMode::FullIndex, is_cpp_source, is_cpp_config);
+    let parsed_files = load_or_parse_sources(cpp_parsed_file_cache(), &canon_root, &walked, is_cpp_source, parse_cpp_file);
+    if parsed_files.is_empty() {
         return Ok(SemanticIndexSnapshot { worktree_id: worktree_id.into(), lang: "cpp".into(), config_hash, tree_stamp, edges: vec![], exports: vec![] });
     }
-    let parsed_files: Vec<ParsedCppFile> = sources.par_iter().map(|(rel, src)| parse_cpp_file(rel, src)).collect();
     let known_files: HashSet<String> = parsed_files.iter().map(|p| p.rel.clone()).collect();
 
     let (mut sym_defs, mut header_decls) = (HashMap::<String, &CppDecl>::new(), Vec::new());

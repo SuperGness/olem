@@ -1,14 +1,14 @@
 use anyhow::Result;
 use olem_proto::{EdgeKind, EdgeSource, GrammarId, SemanticEdge, SemanticIndexSnapshot};
-use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::OnceLock;
 use tree_sitter::Node;
 
 use crate::grammars::parse_tree;
 use crate::semantic_common::{
-    StampLookupMode, dedup_edges, dedup_exports, first_line_header, get_or_compute_lang_stamps,
-    load_matching_sources, make_export_sig,
+    SemanticParsedFileCache, StampLookupMode, dedup_edges, dedup_exports, first_line_header,
+    get_or_compute_lang_stamps, load_or_parse_sources, make_export_sig,
 };
 
 pub const JAVA_SEMANTIC_ANALYZER_VERSION: &str = "java-sem-v1";
@@ -248,13 +248,17 @@ pub fn index_java_worktree(root: &Path, worktree_id: &str) -> Result<SemanticInd
     crate::semantic_rust::run_on_semantic_pool(|| index_java_worktree_inner(root, worktree_id))
 }
 
+fn java_parsed_file_cache() -> &'static SemanticParsedFileCache<ParsedJavaFile> {
+    static CACHE: OnceLock<SemanticParsedFileCache<ParsedJavaFile>> = OnceLock::new();
+    CACHE.get_or_init(SemanticParsedFileCache::default)
+}
+
 fn index_java_worktree_inner(root: &Path, worktree_id: &str) -> Result<SemanticIndexSnapshot> {
-    let (_, walked, config_hash, tree_stamp) = get_or_compute_lang_stamps(root, JAVA_SEMANTIC_ANALYZER_VERSION, StampLookupMode::FullIndex, is_java_source, is_java_config);
-    let sources = load_matching_sources(&walked, is_java_source);
-    if sources.is_empty() {
+    let (canon_root, walked, config_hash, tree_stamp) = get_or_compute_lang_stamps(root, JAVA_SEMANTIC_ANALYZER_VERSION, StampLookupMode::FullIndex, is_java_source, is_java_config);
+    let parsed_files = load_or_parse_sources(java_parsed_file_cache(), &canon_root, &walked, is_java_source, parse_java_file);
+    if parsed_files.is_empty() {
         return Ok(SemanticIndexSnapshot { worktree_id: worktree_id.into(), lang: "java".into(), config_hash, tree_stamp, edges: vec![], exports: vec![] });
     }
-    let parsed_files: Vec<ParsedJavaFile> = sources.par_iter().map(|(rel, src)| parse_java_file(rel, src)).collect();
     let (mut by_fqn, mut by_pkg_simple, mut by_simple) = (HashMap::<String, &JavaTypeInfo>::new(), HashMap::<(String, String), String>::new(), HashMap::<String, Vec<String>>::new());
     let mut exports = Vec::new();
     for pf in &parsed_files {

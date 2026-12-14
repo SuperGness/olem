@@ -172,82 +172,121 @@ impl<'a> ScopedSymbolQueries<'a> {
     }
 }
 
+#[inline]
+fn ends_with_ci(s: &str, suffix_lower: &str) -> bool {
+    s.len() >= suffix_lower.len()
+        && s.as_bytes()[s.len() - suffix_lower.len()..]
+            .eq_ignore_ascii_case(suffix_lower.as_bytes())
+}
+
+#[inline]
+fn starts_with_ci(s: &str, prefix_lower: &str) -> bool {
+    s.len() >= prefix_lower.len()
+        && s.as_bytes()[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower.as_bytes())
+}
+
+#[inline]
+fn contains_ci(s: &str, needle_lower: &str) -> bool {
+    let sb = s.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if sb.len() < nb.len() {
+        return false;
+    }
+    sb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
 fn is_test_path(rel: &str) -> bool {
-    let lower = rel.to_ascii_lowercase();
-    let basename = Path::new(rel)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(rel);
-    let base_lower = basename.to_ascii_lowercase();
-    let is_java_test = lower.starts_with("src/test/")
-        || lower.contains("/src/test/")
+    let basename = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+    let is_java_test = starts_with_ci(rel, "src/test/")
+        || contains_ci(rel, "/src/test/")
         || basename.ends_with("Test.java")
         || basename.ends_with("Tests.java")
         || basename.ends_with("IT.java")
         || (basename.starts_with("Test") && basename.ends_with(".java"));
-    let is_py_test = lower.ends_with("_test.py")
-        || (base_lower.starts_with("test_") && base_lower.ends_with(".py"));
-    let is_cpp_test = lower.ends_with("_test.c")
-        || lower.ends_with("_test.cc")
-        || lower.ends_with("_test.cpp")
-        || lower.ends_with("_test.cxx")
-        || lower.ends_with("_unittest.cc")
-        || lower.ends_with("_unittest.cpp")
-        || (base_lower.starts_with("test_")
-            && (base_lower.ends_with(".c")
-                || base_lower.ends_with(".cc")
-                || base_lower.ends_with(".cpp")
-                || base_lower.ends_with(".cxx")));
-    lower.starts_with("tests/")
-        || lower.contains("/tests/")
-        || lower.contains("/__tests__/")
-        || lower.ends_with("_test.rs")
-        || lower.ends_with("_tests.rs")
-        || lower.ends_with(".test.ts")
-        || lower.ends_with(".test.tsx")
-        || lower.ends_with(".spec.ts")
-        || lower.ends_with(".spec.tsx")
-        || lower.ends_with(".test.js")
-        || lower.ends_with(".spec.js")
-        || lower.ends_with("_test.go")
-        || lower.starts_with("test_")
+    let is_py_test = ends_with_ci(rel, "_test.py")
+        || (starts_with_ci(basename, "test_") && ends_with_ci(basename, ".py"));
+    let is_cpp_test = ends_with_ci(rel, "_test.c")
+        || ends_with_ci(rel, "_test.cc")
+        || ends_with_ci(rel, "_test.cpp")
+        || ends_with_ci(rel, "_test.cxx")
+        || ends_with_ci(rel, "_unittest.cc")
+        || ends_with_ci(rel, "_unittest.cpp")
+        || (starts_with_ci(basename, "test_")
+            && (ends_with_ci(basename, ".c")
+                || ends_with_ci(basename, ".cc")
+                || ends_with_ci(basename, ".cpp")
+                || ends_with_ci(basename, ".cxx")));
+    starts_with_ci(rel, "tests/")
+        || contains_ci(rel, "/tests/")
+        || contains_ci(rel, "/__tests__/")
+        || ends_with_ci(rel, "_test.rs")
+        || ends_with_ci(rel, "_tests.rs")
+        || ends_with_ci(rel, ".test.ts")
+        || ends_with_ci(rel, ".test.tsx")
+        || ends_with_ci(rel, ".spec.ts")
+        || ends_with_ci(rel, ".spec.tsx")
+        || ends_with_ci(rel, ".test.js")
+        || ends_with_ci(rel, ".spec.js")
+        || ends_with_ci(rel, "_test.go")
+        || starts_with_ci(rel, "test_")
         || is_java_test
         || is_py_test
         || is_cpp_test
 }
 
 fn is_schema_or_migration_path(rel: &str) -> bool {
-    let lower = rel.to_ascii_lowercase();
-    lower.ends_with(".sql")
-        || lower.ends_with(".prisma")
-        || lower.ends_with(".proto")
-        || lower.ends_with(".graphql")
-        || lower.contains("migration")
-        || lower.contains("schema")
+    ends_with_ci(rel, ".sql")
+        || ends_with_ci(rel, ".prisma")
+        || ends_with_ci(rel, ".proto")
+        || ends_with_ci(rel, ".graphql")
+        || contains_ci(rel, "migration")
+        || contains_ci(rel, "schema")
+}
+
+fn has_rust_inline_tests(abs_path: &Path) -> bool {
+    olem_proto::read_regular_file(abs_path)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|text| {
+            text.contains("#[test]")
+                || text.contains("#[tokio::test]")
+                || text.contains("#[cfg(test)]")
+        })
 }
 
 fn discover_affected_tests(
-    root: &Path,
+    canon_root: &Path,
     touched_files: &BTreeSet<String>,
     touched_symbols: &BTreeSet<String>,
 ) -> Vec<String> {
     let mut found: BTreeSet<String> = BTreeSet::new();
 
     // 1. Any directly touched file that is itself a test file or contains Rust `#[test]`
+    let mut rs_candidates: Vec<&String> = Vec::new();
     for rel in touched_files {
         if is_test_path(rel) {
             found.insert(rel.clone());
-            continue;
+        } else if rel.ends_with(".rs") {
+            rs_candidates.push(rel);
         }
-        if rel.ends_with(".rs")
-            && let Some(text) = olem_proto::read_regular_file(&root.join(rel))
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-            && (text.contains("#[test]")
-                || text.contains("#[tokio::test]")
-                || text.contains("#[cfg(test)]"))
-        {
-            found.insert(format!("{rel} (inline unit tests)"));
+    }
+    if rs_candidates.len() >= 16 {
+        let inline_hits: Vec<String> = rs_candidates
+            .par_iter()
+            .filter_map(|rel| {
+                has_rust_inline_tests(&canon_root.join(rel))
+                    .then(|| format!("{rel} (inline unit tests)"))
+            })
+            .collect();
+        found.extend(inline_hits);
+    } else {
+        for rel in rs_candidates {
+            if has_rust_inline_tests(&canon_root.join(rel)) {
+                found.insert(format!("{rel} (inline unit tests)"));
+            }
         }
     }
 
@@ -273,8 +312,7 @@ fn discover_affected_tests(
         return found.into_iter().collect();
     }
 
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let walked = collect_walk_files_cached(&canon_root).unwrap_or_default();
+    let walked = collect_walk_files_cached(canon_root).unwrap_or_default();
 
     let trigram_cands: Option<Vec<(usize, u64)>> =
         if walked.len() >= crate::trigram::TRIGRAM_MIN_FILES && needles.len() <= 64 {
@@ -287,7 +325,7 @@ fn discover_affected_tests(
                 })
                 .collect();
             if per_q.iter().all(|v| !v.is_empty()) {
-                crate::trigram::query_candidate_files(&canon_root, &walked, &per_q, None)
+                crate::trigram::query_candidate_files(canon_root, &walked, &per_q, None)
             } else {
                 None
             }
@@ -408,6 +446,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     var: Option<&str>,
 ) -> Result<ImpactResponse> {
     let t0 = Instant::now();
+    let canon_root = fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
     let mut target_paths: Vec<String> = Vec::new();
     let mut seen_target_paths: HashSet<String> = HashSet::new();
     for p in paths {
@@ -758,8 +797,6 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             .cloned()
             .or_else(|| seed_files.iter().next().cloned());
         if let Some(rel_p) = slice_path {
-            let canon_root = fs::canonicalize(worktree_root)
-                .unwrap_or_else(|_| worktree_root.to_path_buf());
             let cand = canon_root.join(&rel_p);
             if let Ok(canon) = fs::canonicalize(&cand)
                 && canon.starts_with(&canon_root)
@@ -776,13 +813,14 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             {
                 let rev = blake3::hash(&bytes).to_hex()[..6].to_string();
                 let text = DecodedFile::decode_text(&bytes);
-                let total_lines = text.lines().count();
                 let grammar = GrammarId::from_path(&canon);
                 backward_slice(&rel_p, grammar, &text, line_no, var)
                     .ok()
                     .map(|mut sl| {
                         sl.rev = Some(rev);
-                        sl.total_lines = Some(total_lines);
+                        if sl.total_lines.is_none() {
+                            sl.total_lines = Some(text.lines().count());
+                        }
                         sl
                     })
             } else {
@@ -808,7 +846,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     }
 
     let affected_tests =
-        discover_affected_tests(worktree_root, &all_touched_files, &all_touched_symbols);
+        discover_affected_tests(&canon_root, &all_touched_files, &all_touched_symbols);
 
     let mut suggested_checks = build_offline_suggested_checks(
         worktree_root,
@@ -911,73 +949,125 @@ fn ancestor_rel_dirs(rel_file: &str) -> Vec<String> {
     out
 }
 
-fn find_nearest_config(
-    worktree_root: &Path,
-    rel_file: &str,
-    candidates: &[&str],
-) -> Option<(String, String)> {
-    for dir in ancestor_rel_dirs(rel_file) {
-        let base = if dir.is_empty() {
-            worktree_root.to_path_buf()
-        } else {
-            worktree_root.join(&dir)
-        };
-        for cand in candidates {
-            if base.join(cand).is_file() {
-                let rel_cfg = if dir.is_empty() {
-                    (*cand).to_string()
-                } else {
-                    format!("{dir}/{cand}")
-                };
-                return Some((dir, rel_cfg));
-            }
-        }
-    }
-    None
+#[derive(Default)]
+struct ProbeCache {
+    is_file: HashMap<std::path::PathBuf, bool>,
+    pkg_json: HashMap<String, Option<std::rc::Rc<serde_json::Value>>>,
+    node_bins: HashMap<(String, String), Option<String>>,
 }
 
-fn find_local_node_bin(worktree_root: &Path, proj_dir: &str, bin_name: &str) -> Option<String> {
-    let mut dirs = Vec::new();
-    if !proj_dir.is_empty() && proj_dir != "." {
-        let mut cur = Some(Path::new(proj_dir));
-        while let Some(p) = cur {
-            let s = p.to_string_lossy().replace('\\', "/");
-            if s.is_empty() || s == "." {
+impl ProbeCache {
+    fn check_file(&mut self, path: std::path::PathBuf) -> bool {
+        if let Some(&hit) = self.is_file.get(&path) {
+            return hit;
+        }
+        let ok = path.is_file();
+        self.is_file.insert(path, ok);
+        ok
+    }
+
+    fn nearest_config(
+        &mut self,
+        worktree_root: &Path,
+        rel_file: &str,
+        candidates: &[&str],
+    ) -> Option<(String, String)> {
+        for dir in ancestor_rel_dirs(rel_file) {
+            let base = if dir.is_empty() {
+                worktree_root.to_path_buf()
+            } else {
+                worktree_root.join(&dir)
+            };
+            for cand in candidates {
+                if self.check_file(base.join(cand)) {
+                    let rel_cfg = if dir.is_empty() {
+                        (*cand).to_string()
+                    } else {
+                        format!("{dir}/{cand}")
+                    };
+                    return Some((dir, rel_cfg));
+                }
+            }
+        }
+        None
+    }
+
+    fn local_node_bin(
+        &mut self,
+        worktree_root: &Path,
+        proj_dir: &str,
+        bin_name: &str,
+    ) -> Option<String> {
+        let key = (proj_dir.to_string(), bin_name.to_string());
+        if let Some(hit) = self.node_bins.get(&key) {
+            return hit.clone();
+        }
+        let mut dirs = Vec::new();
+        if !proj_dir.is_empty() && proj_dir != "." {
+            let mut cur = Some(Path::new(proj_dir));
+            while let Some(p) = cur {
+                let lossy = p.to_string_lossy();
+                let s = if lossy.contains('\\') {
+                    lossy.replace('\\', "/")
+                } else {
+                    lossy.into_owned()
+                };
+                if s.is_empty() || s == "." {
+                    break;
+                }
+                dirs.push(s);
+                cur = p.parent();
+            }
+        }
+        dirs.push(String::new());
+
+        let mut found_bin = None;
+        for (up_hops, anc) in dirs.into_iter().enumerate() {
+            let bin_dir = if anc.is_empty() {
+                worktree_root.join("node_modules/.bin")
+            } else {
+                worktree_root.join(&anc).join("node_modules/.bin")
+            };
+            let has_bin = self.check_file(bin_dir.join(bin_name))
+                || (cfg!(windows) && self.check_file(bin_dir.join(format!("{bin_name}.cmd"))));
+            if has_bin {
+                found_bin = Some(if up_hops == 0 {
+                    format!("./node_modules/.bin/{bin_name}")
+                } else {
+                    let ups = std::iter::repeat_n("..", up_hops)
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    format!("{ups}/node_modules/.bin/{bin_name}")
+                });
                 break;
             }
-            dirs.push(s);
-            cur = p.parent();
         }
+        self.node_bins.insert(key, found_bin.clone());
+        found_bin
     }
-    dirs.push(String::new());
 
-    for (up_hops, anc) in dirs.into_iter().enumerate() {
-        let bin_dir = if anc.is_empty() {
-            worktree_root.join("node_modules/.bin")
+    fn package_json(
+        &mut self,
+        worktree_root: &Path,
+        proj_dir: &str,
+    ) -> Option<std::rc::Rc<serde_json::Value>> {
+        if let Some(cached) = self.pkg_json.get(proj_dir) {
+            return cached.clone();
+        }
+        let path = if proj_dir.is_empty() {
+            worktree_root.join("package.json")
         } else {
-            worktree_root.join(&anc).join("node_modules/.bin")
+            worktree_root.join(proj_dir).join("package.json")
         };
-        let has_bin = bin_dir.join(bin_name).is_file()
-            || (cfg!(windows) && bin_dir.join(format!("{bin_name}.cmd")).is_file());
-        if has_bin {
-            if up_hops == 0 {
-                return Some(format!("./node_modules/.bin/{bin_name}"));
-            }
-            let ups = std::iter::repeat_n("..", up_hops).collect::<Vec<_>>().join("/");
-            return Some(format!("{ups}/node_modules/.bin/{bin_name}"));
-        }
+        let parsed = self
+            .check_file(path.clone())
+            .then(|| fs::read_to_string(path).ok())
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .map(std::rc::Rc::new);
+        self.pkg_json.insert(proj_dir.to_string(), parsed.clone());
+        parsed
     }
-    None
-}
-
-fn read_package_json(worktree_root: &Path, proj_dir: &str) -> Option<serde_json::Value> {
-    let path = if proj_dir.is_empty() {
-        worktree_root.join("package.json")
-    } else {
-        worktree_root.join(proj_dir).join("package.json")
-    };
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
 }
 
 fn pkg_mentions_tool(pkg: &serde_json::Value, tool: &str) -> bool {
@@ -1009,12 +1099,14 @@ fn build_offline_suggested_checks(
     co_changes: &[olem_proto::CoChangeMatch],
 ) -> Vec<SuggestedCheck> {
     let mut checks: Vec<SuggestedCheck> = Vec::new();
+    let mut probe = ProbeCache::default();
     let fallback_root_probe = all_touched_files.is_empty();
+    let root_has_cargo = probe.check_file(worktree_root.join("Cargo.toml"));
 
     // 1. Rust checks (root workspace or subdirectory Cargo manifests)
     let touched_rs: Vec<&String> = all_touched_files.iter().filter(|f| f.ends_with(".rs")).collect();
-    if !touched_rs.is_empty() || (fallback_root_probe && worktree_root.join("Cargo.toml").is_file()) {
-        if worktree_root.join("Cargo.toml").is_file() {
+    if !touched_rs.is_empty() || (fallback_root_probe && root_has_cargo) {
+        if root_has_cargo {
             checks.push(SuggestedCheck {
                 kind: "typecheck".to_string(),
                 target: "workspace".to_string(),
@@ -1031,7 +1123,7 @@ fn build_offline_suggested_checks(
             let mut cargo_dirs: BTreeSet<(String, String)> = BTreeSet::new();
             let mut unconfigured_rs: Vec<String> = Vec::new();
             for f in &touched_rs {
-                if let Some(found) = find_nearest_config(worktree_root, f, &["Cargo.toml"]) {
+                if let Some(found) = probe.nearest_config(worktree_root, f, &["Cargo.toml"]) {
                     cargo_dirs.insert(found);
                 } else {
                     unconfigured_rs.push((*f).clone());
@@ -1071,7 +1163,7 @@ fn build_offline_suggested_checks(
     let mut unconfigured_ts: Vec<String> = Vec::new();
     if !touched_ts.is_empty() {
         for f in &touched_ts {
-            if let Some(found) = find_nearest_config(
+            if let Some(found) = probe.nearest_config(
                 worktree_root,
                 f,
                 &["tsconfig.json", "tsconfig.app.json", "tsconfig.build.json"],
@@ -1081,7 +1173,7 @@ fn build_offline_suggested_checks(
                 unconfigured_ts.push((*f).clone());
             }
         }
-    } else if fallback_root_probe && worktree_root.join("tsconfig.json").is_file() {
+    } else if fallback_root_probe && probe.check_file(worktree_root.join("tsconfig.json")) {
         ts_projects.insert((String::new(), "tsconfig.json".to_string()));
     }
 
@@ -1090,7 +1182,7 @@ fn build_offline_suggested_checks(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("tsconfig.json");
-        if let Some(tsc_bin) = find_local_node_bin(worktree_root, proj_dir, "tsc") {
+        if let Some(tsc_bin) = probe.local_node_bin(worktree_root, proj_dir, "tsc") {
             let cmd = if cfg_name == "tsconfig.json" {
                 prefix_workdir(proj_dir, &format!("{tsc_bin} --noEmit"))
             } else {
@@ -1139,10 +1231,10 @@ fn build_offline_suggested_checks(
         .collect();
     let mut eslint_projects: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     for f in &touched_jsts {
-        if let Some(found) = find_nearest_config(worktree_root, f, ESLINT_CONFIG_FILES) {
+        if let Some(found) = probe.nearest_config(worktree_root, f, ESLINT_CONFIG_FILES) {
             eslint_projects.entry(found).or_default().insert((*f).clone());
-        } else if let Some((pkg_dir, pkg_rel)) = find_nearest_config(worktree_root, f, &["package.json"])
-            && let Some(pkg) = read_package_json(worktree_root, &pkg_dir)
+        } else if let Some((pkg_dir, pkg_rel)) = probe.nearest_config(worktree_root, f, &["package.json"])
+            && let Some(pkg) = probe.package_json(worktree_root, &pkg_dir)
             && (pkg.get("eslintConfig").is_some() || pkg_mentions_tool(&pkg, "eslint"))
         {
             eslint_projects.entry((pkg_dir, pkg_rel)).or_default().insert((*f).clone());
@@ -1161,14 +1253,14 @@ fn build_offline_suggested_checks(
     }
     if eslint_projects.is_empty() && fallback_root_probe {
         for cand in ESLINT_CONFIG_FILES {
-            if worktree_root.join(cand).is_file() {
+            if probe.check_file(worktree_root.join(cand)) {
                 eslint_projects.entry((String::new(), (*cand).to_string())).or_default();
                 break;
             }
         }
     }
     for ((eslint_dir, cfg_target), proj_files) in eslint_projects {
-        if let Some(eslint_bin) = find_local_node_bin(worktree_root, &eslint_dir, "eslint") {
+        if let Some(eslint_bin) = probe.local_node_bin(worktree_root, &eslint_dir, "eslint") {
             let config_changed = all_touched_files.contains(&cfg_target)
                 || ESLINT_CONFIG_FILES.iter().any(|cfg| {
                     let rel = if eslint_dir.is_empty() {
@@ -1178,7 +1270,8 @@ fn build_offline_suggested_checks(
                     };
                     all_touched_files.contains(&rel)
                 });
-            let pkg_requires_full = read_package_json(worktree_root, &eslint_dir)
+            let pkg_requires_full = probe
+                .package_json(worktree_root, &eslint_dir)
                 .and_then(|pkg| {
                     pkg.get("scripts")?
                         .get("lint")?
@@ -1253,8 +1346,16 @@ fn build_offline_suggested_checks(
         });
     }
 
-    let has_cmake = worktree_root.join("CMakeLists.txt").is_file();
-    let root_has_cargo = worktree_root.join("Cargo.toml").is_file();
+    let has_cmake = probe.check_file(worktree_root.join("CMakeLists.txt"));
+    let pytest_bin = if probe.check_file(worktree_root.join(".venv/bin/pytest")) {
+        "./.venv/bin/pytest"
+    } else if probe.check_file(worktree_root.join("venv/bin/pytest")) {
+        "./venv/bin/pytest"
+    } else if cfg!(windows) && probe.check_file(worktree_root.join(".venv/Scripts/pytest.exe")) {
+        ".venv/Scripts/pytest.exe"
+    } else {
+        "pytest"
+    };
 
     // 5. Affected tests (offline local runners only, deduplicated downstream)
     for test_target in affected_tests {
@@ -1263,7 +1364,7 @@ fn build_offline_suggested_checks(
             let src_file = test_target.split(" (inline unit tests)").next().unwrap_or(test_target);
             if root_has_cargo {
                 Some("cargo test --lib".to_string())
-            } else if let Some((cdir, _)) = find_nearest_config(worktree_root, src_file, &["Cargo.toml"]) {
+            } else if let Some((cdir, _)) = probe.nearest_config(worktree_root, src_file, &["Cargo.toml"]) {
                 Some(prefix_workdir(&cdir, "cargo test --lib"))
             } else {
                 reason = "not run: no Cargo.toml manifest found for affected inline unit tests".to_string();
@@ -1274,7 +1375,7 @@ fn build_offline_suggested_checks(
             if let Some(stem) = stem {
                 if root_has_cargo {
                     Some(format!("cargo test --test {stem}"))
-                } else if let Some((cdir, _)) = find_nearest_config(worktree_root, test_target, &["Cargo.toml"]) {
+                } else if let Some((cdir, _)) = probe.nearest_config(worktree_root, test_target, &["Cargo.toml"]) {
                     Some(prefix_workdir(&cdir, &format!("cargo test --test {stem}")))
                 } else {
                     reason = "not run: no Cargo.toml manifest found for affected Rust test".to_string();
@@ -1284,21 +1385,23 @@ fn build_offline_suggested_checks(
                 None
             }
         } else if has_any_ext(test_target, JS_TS_EXTENSIONS) {
-            let proj_dir = find_nearest_config(worktree_root, test_target, VITEST_CONFIG_FILES)
-                .or_else(|| find_nearest_config(worktree_root, test_target, JEST_CONFIG_FILES))
-                .or_else(|| find_nearest_config(worktree_root, test_target, &["package.json", "tsconfig.json"]))
+            let vitest_cfg = probe.nearest_config(worktree_root, test_target, VITEST_CONFIG_FILES);
+            let jest_cfg = probe.nearest_config(worktree_root, test_target, JEST_CONFIG_FILES);
+            let proj_dir = vitest_cfg
+                .or_else(|| jest_cfg.clone())
+                .or_else(|| probe.nearest_config(worktree_root, test_target, &["package.json", "tsconfig.json"]))
                 .map(|(d, _)| d)
                 .unwrap_or_default();
             let rel_test = strip_proj_prefix(test_target, &proj_dir);
-            let pkg = read_package_json(worktree_root, &proj_dir);
-            let prefers_jest = find_nearest_config(worktree_root, test_target, JEST_CONFIG_FILES).is_some()
+            let pkg = probe.package_json(worktree_root, &proj_dir);
+            let prefers_jest = jest_cfg.is_some()
                 || pkg.as_ref().is_some_and(|p| pkg_mentions_tool(p, "jest") && !pkg_mentions_tool(p, "vitest"));
-            if !prefers_jest && let Some(vitest_bin) = find_local_node_bin(worktree_root, &proj_dir, "vitest") {
+            if !prefers_jest && let Some(vitest_bin) = probe.local_node_bin(worktree_root, &proj_dir, "vitest") {
                 Some(prefix_workdir(
                     &proj_dir,
                     &format!("{vitest_bin} run {}", shell_quote_simple(&rel_test)),
                 ))
-            } else if let Some(jest_bin) = find_local_node_bin(worktree_root, &proj_dir, "jest") {
+            } else if let Some(jest_bin) = probe.local_node_bin(worktree_root, &proj_dir, "jest") {
                 Some(prefix_workdir(
                     &proj_dir,
                     &format!("{jest_bin} --runTestsByPath {}", shell_quote_simple(&rel_test)),
@@ -1322,7 +1425,7 @@ fn build_offline_suggested_checks(
             if dir.is_empty() || dir == "." {
                 Some("go test .".to_string())
             } else {
-                Some(format!("go test ./{dir}"))
+                Some(format!("go test {}", shell_quote_simple(&format!("./{dir}"))))
             }
         } else if test_target.ends_with(".java") {
             let stem = Path::new(test_target)
@@ -1337,7 +1440,7 @@ fn build_offline_suggested_checks(
                 None
             }
         } else if test_target.ends_with(".py") {
-            Some(format!("pytest -q {}", shell_quote_simple(test_target)))
+            Some(format!("{pytest_bin} -q {}", shell_quote_simple(test_target)))
         } else if has_cmake
             && (test_target.ends_with(".c")
                 || test_target.ends_with(".cc")
@@ -1749,5 +1852,48 @@ mod tests {
         let sl = resp.slice.expect("expected backward slice");
         assert_eq!(sl.rev.as_deref(), Some(expected_rev.as_str()));
         assert_eq!(sl.total_lines, Some(4));
+    }
+
+    #[test]
+    fn suggested_checks_quote_go_dir_prefer_local_venv_pytest_and_skip_non_utf8_rs() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("pkg/my svc")).unwrap();
+        fs::write(root.join("go.mod"), "module example.com/m\n").unwrap();
+        fs::write(root.join("pkg/my svc/handler_test.go"), "package mysvc\n").unwrap();
+
+        fs::create_dir_all(root.join(".venv/bin")).unwrap();
+        fs::write(root.join(".venv/bin/pytest"), "#!/bin/sh\n").unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests/test_worker.py"), "def test_ok(): pass\n").unwrap();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/bad.rs"), b"\xFF\xFE#[test]\nfn fake() {}\n").unwrap();
+
+        let resp = analyze_impact(ImpactInput {
+            worktree_root: root,
+            snapshots: &[],
+            prev_exports: &[],
+            symbols: &[],
+            paths: &[
+                "pkg/my svc/handler_test.go".into(),
+                "tests/test_worker.py".into(),
+                "src/bad.rs".into(),
+            ],
+            line: None,
+            var: None,
+        })
+        .unwrap();
+
+        assert!(
+            !resp.affected_tests.iter().any(|t| t.contains("bad.rs")),
+            "non-UTF8 .rs file must not be treated as inline unit tests"
+        );
+        assert!(resp.suggested_checks.iter().any(|c| {
+            c.command.as_deref() == Some("go test './pkg/my svc'")
+        }));
+        assert!(resp.suggested_checks.iter().any(|c| {
+            c.command.as_deref() == Some("./.venv/bin/pytest -q tests/test_worker.py")
+        }));
     }
 }

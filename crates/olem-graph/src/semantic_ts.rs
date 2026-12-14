@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use tree_sitter::Node;
 
 use crate::grammars::parse_tree;
-use crate::scip_wire::{decode_scip_index, extract_edges_from_scip};
+use crate::scip_wire::extract_edges_from_scip;
 use crate::search::{cached_file_blake3, collect_walk_files_cached, load_cached_search_text};
 
 #[derive(Debug, Clone, Default)]
@@ -1528,22 +1528,19 @@ fn index_typescript_worktree_inner(
         .map(PathBuf::from)
         .unwrap_or_else(|| canon_root.join("index.scip"));
     if scip_path.is_file()
-        && let Ok(bytes) = fs::read(&scip_path)
-    {
-        let idx = decode_scip_index(&bytes);
-        if let Some(edges) =
+        && let Some(idx) = crate::scip_wire::load_scip_index_memoized(&scip_path)
+        && let Some(edges) =
             extract_edges_from_scip(&canon_root, &idx, "typescript", EdgeSource::Scip)
-            && !edges.is_empty()
-        {
-            return Ok(SemanticIndexSnapshot {
-                worktree_id: worktree_id.to_string(),
-                lang: "typescript".to_string(),
-                config_hash,
-                tree_stamp,
-                edges,
-                exports,
-            });
-        }
+        && !edges.is_empty()
+    {
+        return Ok(SemanticIndexSnapshot {
+            worktree_id: worktree_id.to_string(),
+            lang: "typescript".to_string(),
+            config_hash,
+            tree_stamp,
+            edges,
+            exports,
+        });
     }
 
     let mut resolver = TsExportResolver {

@@ -746,6 +746,10 @@ impl OlemEngine {
             for (line, text) in sl.lines.iter_mut().zip(safe) {
                 line.text = text;
             }
+            debug_assert!(
+                sl.rev.is_some() && sl.total_lines.is_some(),
+                "olem-graph backward_slice must populate ProgramSlice.rev and total_lines from its single read"
+            );
             if sl.rev.is_none() || sl.total_lines.is_none() {
                 let cand = root.join(&sl.path);
                 if let Ok(canon) = fs::canonicalize(&cand)
