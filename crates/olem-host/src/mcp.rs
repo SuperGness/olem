@@ -208,7 +208,7 @@ fn expand_rev_guarded_line_blocks(edits: &mut Vec<Value>) {
             .all(|k| matches!(k.as_str(), "mode" | "path" | "blocks" | "rev"));
         let outer_rev_invalid = obj
             .get("rev")
-            .is_some_and(|v| !v.is_null() && !v.as_str().is_some_and(|s| !s.trim().is_empty()));
+            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| s.trim().is_empty()));
         let Some(blocks_arr) = obj
             .get("blocks")
             .and_then(Value::as_array)
@@ -342,11 +342,11 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                                         }
                                         applied = true;
                                     }
-                                    "outline" => {
-                                        if !qobj.contains_key("paths") && !qobj.contains_key("path") {
-                                            qobj.insert("paths".into(), json!([top_path.clone()]));
-                                            applied = true;
-                                        }
+                                    "outline"
+                                        if !qobj.contains_key("paths") && !qobj.contains_key("path") =>
+                                    {
+                                        qobj.insert("paths".into(), json!([top_path.clone()]));
+                                        applied = true;
                                     }
                                     _ => {}
                                 }
@@ -505,7 +505,7 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                 if obj.get("rev").is_some_and(Value::is_null) {
                     obj.remove("rev");
                 } else if let Some(rev_val) = obj.get("rev")
-                    && !rev_val.as_str().is_some_and(|s| !s.trim().is_empty())
+                    && rev_val.as_str().is_none_or(|s| s.trim().is_empty())
                 {
                     return Err(fail_fast_err(
                         "E_INVALID_REV",
@@ -1112,15 +1112,33 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
         }
     }
     lines.push(verify_line);
+    if let Some(det) = details_line {
+        lines.push(det);
+    }
 
+    let format_ast_snippet = |snippet: &str| -> String {
+        if max_bytes.is_some() && snippet.len() > 420 {
+            format!("{}…", truncate_utf8_bytes_clean(snippet, 420))
+        } else {
+            snippet.to_string()
+        }
+    };
+
+    let mut failed_entries: Vec<String> = Vec::new();
     for ff in &resp.failed_files {
-        lines.push(format!("FAILED {}: {}", ff.path, ff.error));
+        let mut entry = format!("FAILED {}: {}", ff.path, ff.error);
         if let Some(ref ad) = ff.ast_diagnostic {
-            lines.push(format!(
-                "  ast {}:{}:{} {} (+{} err)\n{}",
-                ad.path, ad.line, ad.column, ad.kind, ad.new_errors, ad.context_snippet
+            entry.push_str(&format!(
+                "\n  ast {}:{}:{} {} (+{} err)\n{}",
+                ad.path,
+                ad.line,
+                ad.column,
+                ad.kind,
+                ad.new_errors,
+                format_ast_snippet(&ad.context_snippet)
             ));
         }
+        failed_entries.push(entry);
     }
     for ad in &resp.ast_diagnostics {
         let shown = resp.failed_files.iter().any(|ff| {
@@ -1129,19 +1147,21 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
                 .is_some_and(|d| d.path == ad.path && d.line == ad.line && d.column == ad.column)
         });
         if !shown {
-            lines.push(format!(
+            failed_entries.push(format!(
                 "ast {}:{}:{} {} (+{} err)\n{}",
-                ad.path, ad.line, ad.column, ad.kind, ad.new_errors, ad.context_snippet
+                ad.path,
+                ad.line,
+                ad.column,
+                ad.kind,
+                ad.new_errors,
+                format_ast_snippet(&ad.context_snippet)
             ));
         }
     }
     if let Some(ref err) = resp.error
         && !resp.failed_files.iter().any(|ff| &ff.error == err)
     {
-        lines.push(format!("error: {err}"));
-    }
-    if let Some(det) = details_line {
-        lines.push(det);
+        failed_entries.push(format!("error: {err}"));
     }
 
     // Format committed file entries, budgeting within remaining `max_bytes` when set.
@@ -1181,44 +1201,97 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
 
     if let Some(cap) = max_bytes {
         let mut out = lines.join("\n");
+        let op_hint = resp
+            .op_id
+            .as_deref()
+            .map_or_else(String::new, |id| format!("; run `olem status --op {id}` for full receipt"));
+
+        if !failed_entries.is_empty() {
+            let committed_reserve = if file_entries.is_empty() {
+                0
+            } else {
+                format!(
+                    "\n  ... (+{} more committed file(s) omitted to fit {cap} B budget{op_hint})",
+                    file_entries.len()
+                )
+                .len()
+            };
+            let fail_cap = cap.saturating_sub(committed_reserve);
+            let total_failed_bytes: usize = failed_entries.iter().map(|e| 1 + e.len()).sum();
+            if out.len() + total_failed_bytes <= fail_cap {
+                for e in &failed_entries {
+                    out.push('\n');
+                    out.push_str(e);
+                }
+            } else {
+                let mut shown_failed = 0usize;
+                for (idx, e) in failed_entries.iter().enumerate() {
+                    let rem_count = failed_entries.len() - (idx + 1);
+                    let footer_len = if rem_count > 0 {
+                        format!(
+                            "\n  ... (+{rem_count} more failure diagnostic(s) omitted to fit {cap} B budget{op_hint})"
+                        )
+                        .len()
+                    } else {
+                        0
+                    };
+                    if out.len() + 1 + e.len() + footer_len <= fail_cap {
+                        out.push('\n');
+                        out.push_str(e);
+                        shown_failed += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let omitted_failed = failed_entries.len().saturating_sub(shown_failed);
+                if omitted_failed > 0 {
+                    let footer = format!(
+                        "\n  ... (+{omitted_failed} more failure diagnostic(s) omitted to fit {cap} B budget{op_hint})"
+                    );
+                    if out.len() + footer.len() <= cap {
+                        out.push_str(&footer);
+                    }
+                }
+            }
+        }
+
         let total_files_bytes: usize = file_entries.iter().map(|e| 1 + e.len()).sum();
         if out.len() + total_files_bytes <= cap {
             for e in file_entries {
                 out.push('\n');
                 out.push_str(&e);
             }
-            return out;
-        }
-        let op_hint = resp
-            .op_id
-            .as_deref()
-            .map_or_else(String::new, |id| format!("; run `olem status --op {id}` for full receipt"));
-        let mut shown = 0usize;
-        for (idx, e) in file_entries.iter().enumerate() {
-            let rem_count = file_entries.len() - (idx + 1);
-            let footer_len = if rem_count > 0 {
-                format!(
-                    "\n  ... (+{rem_count} more committed file(s) omitted to fit {cap} B budget{op_hint})"
-                )
-                .len()
-            } else {
-                0
-            };
-            if out.len() + 1 + e.len() + footer_len <= cap {
-                out.push('\n');
-                out.push_str(e);
-                shown += 1;
-            } else {
-                break;
+            if out.len() <= cap {
+                return out;
             }
-        }
-        let omitted = file_entries.len().saturating_sub(shown);
-        if omitted > 0 {
-            let footer = format!(
-                "\n  ... (+{omitted} more committed file(s) omitted to fit {cap} B budget{op_hint})"
-            );
-            if out.len() + footer.len() <= cap {
-                out.push_str(&footer);
+        } else {
+            let mut shown = 0usize;
+            for (idx, e) in file_entries.iter().enumerate() {
+                let rem_count = file_entries.len() - (idx + 1);
+                let footer_len = if rem_count > 0 {
+                    format!(
+                        "\n  ... (+{rem_count} more committed file(s) omitted to fit {cap} B budget{op_hint})"
+                    )
+                    .len()
+                } else {
+                    0
+                };
+                if out.len() + 1 + e.len() + footer_len <= cap {
+                    out.push('\n');
+                    out.push_str(e);
+                    shown += 1;
+                } else {
+                    break;
+                }
+            }
+            let omitted = file_entries.len().saturating_sub(shown);
+            if omitted > 0 {
+                let footer = format!(
+                    "\n  ... (+{omitted} more committed file(s) omitted to fit {cap} B budget{op_hint})"
+                );
+                if out.len() + footer.len() <= cap {
+                    out.push_str(&footer);
+                }
             }
         }
         if out.len() > cap {
@@ -1227,6 +1300,7 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
         }
         out
     } else {
+        lines.extend(failed_entries);
         lines.extend(file_entries);
         lines.join("\n")
     }
@@ -1539,6 +1613,10 @@ fn json_escaped_char_len(c: char) -> usize {
     }
 }
 
+fn json_escaped_str_len(s: &str) -> usize {
+    s.chars().map(json_escaped_char_len).sum()
+}
+
 fn truncate_str_by_json_escaped_bytes(s: &str, max_escaped_bytes: usize) -> (&str, bool) {
     let mut used = 0usize;
     for (byte_idx, ch) in s.char_indices() {
@@ -1603,15 +1681,23 @@ pub(crate) fn serialize_code_mode_bounded(
             resp.output = short_out.to_string();
             serialized = serde_json::to_string(&resp)?;
 
-            while serialized.len() > cap && !resp.output.is_empty() {
-                resp.output.pop();
+            if serialized.len() > cap && !resp.output.is_empty() {
+                let deficit = serialized.len() - cap;
+                let cur_esc = json_escaped_str_len(&resp.output);
+                let (trimmed, _) =
+                    truncate_str_by_json_escaped_bytes(&resp.output, cur_esc.saturating_sub(deficit));
+                resp.output = trimmed.to_string();
                 serialized = serde_json::to_string(&resp)?;
             }
-            while serialized.len() > cap
-                && let Some(ref mut err_s) = resp.error
+            if serialized.len() > cap
+                && let Some(err_s) = resp.error.take()
                 && !err_s.is_empty()
             {
-                err_s.pop();
+                let deficit = serialized.len() - cap;
+                let cur_esc = json_escaped_str_len(&err_s);
+                let (trimmed, _) =
+                    truncate_str_by_json_escaped_bytes(&err_s, cur_esc.saturating_sub(deficit));
+                resp.error = Some(trimmed.to_string());
                 serialized = serde_json::to_string(&resp)?;
             }
         }
@@ -1691,42 +1777,51 @@ fn batch_git_dotenv_statuses(root: &Path, rels: &[String]) -> HashMap<String, St
     if norm_rels.is_empty() {
         return HashMap::new();
     }
-    let run_git = |prefix_args: &[&str], stdin_bytes: Option<&[u8]>| -> Option<(Option<i32>, Vec<u8>)> {
-        use std::io::Write as _;
+    let spawn_git = |prefix_args: &[&str], with_stdin: bool| -> Option<std::process::Child> {
         let mut cmd = std::process::Command::new("git");
         cmd.args(prefix_args)
             .current_dir(root)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
-        if stdin_bytes.is_some() {
+        if with_stdin {
             cmd.stdin(std::process::Stdio::piped());
         } else {
             cmd.arg("--").args(&norm_rels).stdin(std::process::Stdio::null());
         }
-        let mut child = cmd.spawn().ok()?;
-        if let Some(input) = stdin_bytes
-            && let Some(mut sin) = child.stdin.take()
-        {
-            let _ = sin.write_all(input);
-        }
-        child.wait_with_output().ok().map(|o| (o.status.code(), o.stdout))
+        cmd.spawn().ok()
     };
 
-    let in_index_set = run_git(&["ls-files", "-z"], None)
-        .filter(|(c, _)| *c == Some(0))
-        .map(|(_, out)| parse_nul_git_paths(&out))
-        .unwrap_or_default();
-    let in_head_set = run_git(&["ls-tree", "-r", "--name-only", "-z", "HEAD"], None)
-        .filter(|(c, _)| *c == Some(0))
-        .map(|(_, out)| parse_nul_git_paths(&out))
-        .unwrap_or_default();
     let mut nul_stdin = Vec::new();
     for r in &norm_rels {
         nul_stdin.extend_from_slice(r.as_bytes());
         nul_stdin.push(0);
     }
-    let (ignore_checked, ignored_set) = match run_git(&["check-ignore", "--no-index", "-z", "--stdin"], Some(&nul_stdin)) {
+
+    // Spawn all 3 Git queries concurrently and collect outputs after parallel execution.
+    let index_child = spawn_git(&["ls-files", "-z"], false);
+    let head_child = spawn_git(&["ls-tree", "-r", "--name-only", "-z", "HEAD"], false);
+    let mut ignore_child = spawn_git(&["check-ignore", "--no-index", "-z", "--stdin"], true);
+    if let Some(ref mut child) = ignore_child
+        && let Some(mut sin) = child.stdin.take()
+    {
+        use std::io::Write as _;
+        let _ = sin.write_all(&nul_stdin);
+    }
+
+    let wait_git = |c: Option<std::process::Child>| -> Option<(Option<i32>, Vec<u8>)> {
+        c?.wait_with_output().ok().map(|o| (o.status.code(), o.stdout))
+    };
+
+    let in_index_set = wait_git(index_child)
+        .filter(|(c, _)| *c == Some(0))
+        .map(|(_, out)| parse_nul_git_paths(&out))
+        .unwrap_or_default();
+    let in_head_set = wait_git(head_child)
+        .filter(|(c, _)| *c == Some(0))
+        .map(|(_, out)| parse_nul_git_paths(&out))
+        .unwrap_or_default();
+    let (ignore_checked, ignored_set) = match wait_git(ignore_child) {
         Some((Some(0), out)) => (true, parse_nul_git_paths(&out)),
         Some((Some(1), _)) => (true, HashSet::new()),
         _ => (false, HashSet::new()),
@@ -1825,7 +1920,8 @@ pub(crate) fn format_redacted_paths_section(redacted_paths: &[String], root: Opt
         .collect();
     let status_targets: Vec<String> = dotenv_entries
         .iter()
-        .filter_map(|(rp, keys)| keys.is_some().then(|| rp.clone()))
+        .filter(|(_, keys)| keys.is_some())
+        .map(|(rp, _)| rp.clone())
         .take(16)
         .collect();
     let statuses = root
@@ -2243,6 +2339,60 @@ fn impact_more_lines_note(n: usize) -> String {
     format!("  … +{n} more lines (budget) — narrow with symbols=[…] or a single path")
 }
 
+fn parse_numbered_slice_line(line: &str) -> Option<usize> {
+    let (lhs, _) = line.split_once('|')?;
+    let trimmed = lhs.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<usize>().ok()
+}
+
+fn extract_delivered_slice_spans_from_prefix(prefix: &str) -> Vec<(String, usize, usize)> {
+    let mut out: Vec<(String, usize, usize)> = Vec::new();
+    let mut cur_path: Option<String> = None;
+    let mut first_l: Option<usize> = None;
+    let mut last_l: Option<usize> = None;
+
+    let flush_cur = |out: &mut Vec<(String, usize, usize)>,
+                     cur_path: &mut Option<String>,
+                     first_l: &mut Option<usize>,
+                     last_l: &mut Option<usize>| {
+        if let (Some(p), Some(s), Some(e)) = (cur_path.take(), first_l.take(), last_l.take()) {
+            out.push((p, s, e));
+        } else {
+            *cur_path = None;
+            *first_l = None;
+            *last_l = None;
+        }
+    };
+
+    for line in prefix.split('\n') {
+        if let Some(rest) = line.strip_prefix("=== Slice ") {
+            flush_cur(&mut out, &mut cur_path, &mut first_l, &mut last_l);
+            if !line.contains("cache_hit=true") {
+                let path = rest
+                    .split(":L")
+                    .next()
+                    .unwrap_or_else(|| rest.split(':').next().unwrap_or(""))
+                    .trim();
+                if !path.is_empty() {
+                    cur_path = Some(path.to_string());
+                }
+            }
+        } else if line.starts_with("=== ") {
+            flush_cur(&mut out, &mut cur_path, &mut first_l, &mut last_l);
+        } else if cur_path.is_some()
+            && let Some(lineno) = parse_numbered_slice_line(line)
+        {
+            first_l.get_or_insert(lineno);
+            last_l = Some(lineno);
+        }
+    }
+    flush_cur(&mut out, &mut cur_path, &mut first_l, &mut last_l);
+    out
+}
+
 pub fn render_impact_u_shaped_capped(resp: &ImpactResponse, cap: usize) -> String {
     render_impact_u_shaped_capped_with_delivered(resp, cap).0
 }
@@ -2256,7 +2406,7 @@ fn render_impact_u_shaped_capped_with_delivered(
         let all_delivered = resp
             .caller_slices
             .iter()
-            .filter(|s| !s.content.is_empty())
+            .filter(|s| !s.content.is_empty() && !s.cache_hit)
             .map(|s| (s.path.clone(), s.start_line, s.end_line))
             .collect();
         return (rendered, all_delivered);
@@ -2284,15 +2434,17 @@ fn render_impact_u_shaped_capped_with_delivered(
         order.extend((0..sections.len()).filter(|&i| sections[i].0.starts_with(p)));
     }
     order.extend((0..sections.len()).filter(|&i| !IMPACT_SACRIFICE_ORDER.iter().any(|p| sections[i].0.starts_with(p))));
+    // Reserve small slack for `(full ...)` -> `(partial Lx-Ly/NL)` header & prelude rewrites.
     let mut total = rendered.len();
-    for i in order {
+    for &i in &order {
         if total <= cap || sections[i].1.is_empty() {
             continue;
         }
-        let note_cost = impact_more_lines_note(sections[i].1.len()).len() + 1;
+        let rewrite_slack = if sections[i].0.starts_with("=== Slice ") { 24 } else { 0 };
+        let note_cost = impact_more_lines_note(sections[i].1.len()).len() + 1 + rewrite_slack;
         let mut dropped = 0usize;
         while total + note_cost * usize::from(dropped == 0) > cap && !sections[i].1.is_empty() {
-            total -= sections[i].1.pop().unwrap_or_default().len() + 1;
+            total = total.saturating_sub(sections[i].1.pop().unwrap_or_default().len() + 1);
             dropped += 1;
             if dropped == 1 {
                 total += note_cost;
@@ -2306,7 +2458,15 @@ fn render_impact_u_shaped_capped_with_delivered(
     let mut delivered_spans: Vec<(String, usize, usize)> = Vec::new();
     for ((header, body, _), note) in sections.iter_mut().zip(notes.iter()) {
         if let Some(rest) = header.strip_prefix("=== Slice ") {
-            let path = rest.split(':').next().unwrap_or("").trim().to_string();
+            if header.contains("cache_hit=true") {
+                continue;
+            }
+            let path = rest
+                .split(":L")
+                .next()
+                .unwrap_or_else(|| rest.split(':').next().unwrap_or(""))
+                .trim()
+                .to_string();
             let rev_opt = header
                 .split("rev=")
                 .nth(1)
@@ -2318,14 +2478,8 @@ fn render_impact_u_shaped_capped_with_delivered(
                 .rsplit_once('/')
                 .and_then(|(_, rhs)| rhs.split('L').next())
                 .and_then(|s| s.trim().parse::<usize>().ok());
-            let first_l = body
-                .first()
-                .and_then(|l| l.split('|').next())
-                .and_then(|n| n.trim().parse::<usize>().ok());
-            let last_l = body
-                .last()
-                .and_then(|l| l.split('|').next())
-                .and_then(|n| n.trim().parse::<usize>().ok());
+            let first_l = body.iter().find_map(|l| parse_numbered_slice_line(l));
+            let last_l = body.iter().rev().find_map(|l| parse_numbered_slice_line(l));
             if let (Some(s_l), Some(e_l), Some(tot_l)) = (first_l, last_l, total_l) {
                 let is_full = note.is_none() && s_l == 1 && e_l >= tot_l;
                 let cov = if is_full { "full" } else { "partial" };
@@ -2371,12 +2525,23 @@ fn render_impact_u_shaped_capped_with_delivered(
     let mut out = lines.join("\n");
     if out.len() > cap {
         const SUFFIX: &str = "\n… [truncated (budget)]";
-        let mut cut = cap.saturating_sub(SUFFIX.len()).min(out.len());
-        while !out.is_char_boundary(cut) {
-            cut -= 1;
+        if cap <= SUFFIX.len() {
+            out = truncate_utf8_bytes_clean(&out, cap).to_string();
+            delivered_spans.clear();
+        } else {
+            let mut cut = (cap - SUFFIX.len()).min(out.len());
+            while cut > 0 && !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if let Some(nl) = out[..cut].rfind('\n')
+                && nl > 0
+            {
+                cut = nl;
+            }
+            delivered_spans = extract_delivered_slice_spans_from_prefix(&out[..cut]);
+            out.truncate(cut);
+            out.push_str(SUFFIX);
         }
-        out.truncate(cut);
-        out.push_str(SUFFIX);
     }
     (out, delivered_spans)
 }
@@ -2578,10 +2743,20 @@ impl DynamicDaemonClient {
         let mut request = request.clone();
         self.router
             .execute(self.root.clone(), move |runtime| async move {
-                if let (WorkspaceBackend::Managed(client), DaemonRequest::ExploreSession { session_id, .. }) =
-                    (&runtime.backend, &mut request)
-                {
-                    session_id.clone_from(&client.session_id);
+                if let WorkspaceBackend::Managed(client) = &runtime.backend {
+                    match &mut request {
+                        DaemonRequest::ExploreSession { session_id, .. } => {
+                            session_id.clone_from(&client.session_id);
+                        }
+                        DaemonRequest::ClearSessionReads {
+                            session_id: Some(session_id),
+                            drop_spans,
+                            ..
+                        } if !drop_spans.is_empty() => {
+                            session_id.clone_from(&client.session_id);
+                        }
+                        _ => {}
+                    }
                 }
                 runtime.send(&request).await
             })
@@ -2685,10 +2860,11 @@ impl DynamicDaemonRouter {
                 let notified = self.roots_settled.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if {
+                let roots_ready = {
                     let s = self.roots_sync.lock();
                     s.settled_gen >= s.pending_gen
-                } {
+                };
+                if roots_ready {
                     break;
                 }
                 notified.await;
@@ -3218,6 +3394,8 @@ pub struct OlemMcpServer {
     in_flight: Arc<AtomicUsize>,
     started_at_secs: u64,
     l0_checked_roots: Arc<Lock<HashSet<PathBuf>>>,
+    followup_batch1_calls: Arc<AtomicU64>,
+    followup_batch2_calls: Arc<AtomicU64>,
 }
 
 fn now_unix_secs() -> u64 {
@@ -3240,6 +3418,8 @@ impl OlemMcpServer {
             in_flight: Arc::new(AtomicUsize::new(0)),
             started_at_secs: now_unix_secs(),
             l0_checked_roots: Arc::new(Lock::new(HashSet::new())),
+            followup_batch1_calls: Arc::new(AtomicU64::new(0)),
+            followup_batch2_calls: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -3284,6 +3464,8 @@ impl OlemMcpServer {
             in_flight: Arc::new(AtomicUsize::new(0)),
             started_at_secs: now_unix_secs(),
             l0_checked_roots: Arc::new(Lock::new(HashSet::new())),
+            followup_batch1_calls: Arc::new(AtomicU64::new(0)),
+            followup_batch2_calls: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -3311,6 +3493,8 @@ impl OlemMcpServer {
             in_flight,
             started_at_secs: now_unix_secs(),
             l0_checked_roots: Arc::new(Lock::new(HashSet::new())),
+            followup_batch1_calls: Arc::new(AtomicU64::new(0)),
+            followup_batch2_calls: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -3493,22 +3677,41 @@ impl OlemMcpServer {
         .await
     }
 
+    pub fn session_followup_batch_calls(&self) -> (u64, u64) {
+        (
+            self.followup_batch1_calls.load(Ordering::Relaxed),
+            self.followup_batch2_calls.load(Ordering::Relaxed),
+        )
+    }
+
+    fn partition_followup_slice_batches(mut requests: Vec<SliceRequest>) -> [Vec<SliceRequest>; 2] {
+        if requests.is_empty() {
+            return [Vec::new(), Vec::new()];
+        }
+        let split_at = requests
+            .iter()
+            .position(|r| r.path != requests[0].path)
+            .unwrap_or(requests.len());
+        let rest = requests.split_off(split_at);
+        [requests, rest]
+    }
+
     /// Session-aware 2-batch slice reads for auto-attachment (preserves Batch 1 primary-file
     /// priority + remaining budget for Batch 2, registers dedup, returns `rev` headers, and
     /// measures Batch 1 vs Batch 2 RPC overhead separately).
     async fn read_followup_slice_requests(
         &self,
         root: &Path,
-        mut requests: Vec<SliceRequest>,
+        requests: Vec<SliceRequest>,
         budget: usize,
     ) -> Vec<FileSliceResult> {
         if requests.is_empty() || budget < 600 {
             return Vec::new();
         }
-        let rest = requests.split_off(1);
+        let batches = Self::partition_followup_slice_batches(requests);
         let mut left = budget.min(AUTO_ATTACH_SLICE_BUDGET_CAP_BYTES);
         let mut out = Vec::new();
-        for (batch_idx, batch) in [requests, rest].into_iter().enumerate() {
+        for (batch_idx, batch) in batches.into_iter().enumerate() {
             if batch.is_empty() || left < 600 {
                 continue;
             }
@@ -3526,9 +3729,11 @@ impl OlemMcpServer {
                 .unwrap_or_default();
             let elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
             if batch_idx == 0 {
+                self.followup_batch1_calls.fetch_add(1, Ordering::Relaxed);
                 FOLLOWUP_BATCH1_CALLS.fetch_add(1, Ordering::Relaxed);
                 FOLLOWUP_BATCH1_MICROS.fetch_add(elapsed_us, Ordering::Relaxed);
             } else {
+                self.followup_batch2_calls.fetch_add(1, Ordering::Relaxed);
                 FOLLOWUP_BATCH2_CALLS.fetch_add(1, Ordering::Relaxed);
                 FOLLOWUP_BATCH2_MICROS.fetch_add(elapsed_us, Ordering::Relaxed);
             }
@@ -3540,14 +3745,39 @@ impl OlemMcpServer {
         out
     }
 
-    fn reconcile_direct_session_slices(
+    async fn reconcile_session_slices(
         &self,
         root: &Path,
         fetched: &[FileSliceResult],
         delivered: &[(String, usize, usize)],
     ) {
-        if let ExecutionBackend::Direct(ref engine) = self.backend {
-            engine.reconcile_delivered_slice_spans(root, &self.session_id, fetched, delivered);
+        let drop_spans = OlemEngine::compute_dropped_slice_spans(fetched, delivered);
+        if drop_spans.is_empty() {
+            return;
+        }
+        match &self.backend {
+            ExecutionBackend::Direct(engine) => {
+                engine.drop_session_read_spans(root, &self.session_id, &drop_spans);
+            }
+            ExecutionBackend::DynamicDaemon(_) if self.uses_direct() => {
+                let root_c = root.to_path_buf();
+                let sid = self.session_id.clone();
+                let _ = self
+                    .run_direct(root.to_path_buf(), move |e| async move {
+                        e.drop_session_read_spans(&root_c, &sid, &drop_spans);
+                        Ok(())
+                    })
+                    .await;
+            }
+            ExecutionBackend::Daemon(_) | ExecutionBackend::DynamicDaemon(_) => {
+                let req = DaemonRequest::ClearSessionReads {
+                    session_id: Some(self.session_id.clone()),
+                    worktree_root: Some(root.to_path_buf()),
+                    caller_parent_pid: None,
+                    drop_spans,
+                };
+                let _ = self.send_daemon_request(root.to_path_buf(), req).await;
+            }
         }
     }
 
@@ -3615,7 +3845,16 @@ impl OlemMcpServer {
                 req.max_inline_bytes = effective_explore_budget(req.max_inline_bytes, self.host);
                 let resp = self.explore_session(effective_root.clone(), req).await?;
                 let is_err = !resp.results.is_empty() && resp.results.iter().all(|it| matches!(it, ExploreResultItem::Error { .. }));
-                Ok((redact_secrets_keep_lines(&render_explore_mcp_text_for_root(&resp, Some(&effective_root))).0, is_err))
+                let rendered = render_explore_mcp_text_for_root(&resp, Some(&effective_root));
+                let already_redacted_slices_only = resp.summary.is_none()
+                    && !resp.results.is_empty()
+                    && resp.results.iter().all(|it| matches!(it, ExploreResultItem::Slices { .. }));
+                let safe_text = if already_redacted_slices_only {
+                    rendered
+                } else {
+                    redact_secrets_keep_lines(&rendered).0
+                };
+                Ok((safe_text, is_err))
             }
             "olem_apply" => {
                 let req: ApplyRequest = serde_json::from_value(args_val)
@@ -3633,7 +3872,7 @@ impl OlemMcpServer {
                     let rem = cap.saturating_sub(text.len() + 4);
                     let slices = self.read_followup_slice_requests(&effective_root, requests, rem).await;
                     let delivered = append_slices_within_cap(&mut text, &slices, cap);
-                    self.reconcile_direct_session_slices(&effective_root, &slices, &delivered);
+                    self.reconcile_session_slices(&effective_root, &slices, &delivered).await;
                 }
                 let verify_failed = matches!(
                     resp.verify_status,
@@ -3684,7 +3923,7 @@ impl OlemMcpServer {
                         text = redact_secrets_keep_lines(&render_verify_mcp_text(&resp)).0;
                     }
                     let delivered = append_slices_within_cap(&mut text, &slices, cap);
-                    self.reconcile_direct_session_slices(&effective_root, &slices, &delivered);
+                    self.reconcile_session_slices(&effective_root, &slices, &delivered).await;
                 }
                 Ok((text, !resp.passed))
             }
@@ -3698,7 +3937,7 @@ impl OlemMcpServer {
                         effective_root.clone(),
                         move |e| async move { e.impact(req_d).await },
                         move || DaemonRequest::Impact(req),
-                        |r| match r { DaemonResponse::Impact(v) => Ok(v), o => anyhow::bail!("unexpected daemon response: {o:?}") },
+                        |r| match r { DaemonResponse::Impact(v) => Ok(*v), o => anyhow::bail!("unexpected daemon response: {o:?}") },
                     )
                     .await?;
                 let cap = host_cap.unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
@@ -3715,7 +3954,7 @@ impl OlemMcpServer {
                     resp.caller_slices.push(sl.clone());
                 }
                 let (rendered_impact, delivered) = render_impact_u_shaped_capped_with_delivered(&resp, cap);
-                self.reconcile_direct_session_slices(&effective_root, &fetched, &delivered);
+                self.reconcile_session_slices(&effective_root, &fetched, &delivered).await;
                 Ok((redact_secrets_keep_lines(&rendered_impact).0, false))
             }
             "olem_code_mode" => {
@@ -5155,6 +5394,30 @@ mod tests {
 
     #[test]
     fn codex_installed_rules_evaluate_cleanly_in_js_and_stay_compact() {
+        let eval_with_rquickjs = |js_body: &str| -> Vec<(String, Value)> {
+            let rt = rquickjs::Runtime::new().expect("rquickjs runtime");
+            let ctx = rquickjs::Context::full(&rt).expect("rquickjs context");
+            let script = format!(
+                "globalThis.__calls = [];\n\
+                 globalThis.__err = null;\n\
+                 const tools = new Proxy({{}}, {{ get: (_, k) => async (arg) => {{ globalThis.__calls.push([k, arg]); return {{}}; }} }});\n\
+                 (async () => {{\n{js_body};\n}})().catch(e => {{ globalThis.__err = String(e && e.stack ? e.stack : e); }});"
+            );
+            ctx.with(|ctx| {
+                ctx.eval::<(), _>(script.as_bytes()).expect("rquickjs eval");
+                ctx.drain_jobs().map_err(|_| "drain_jobs error").unwrap();
+            });
+            let json_out: String = ctx.with(|ctx| {
+                let err: Option<String> = ctx.globals().get("__err").expect("read __err");
+                if let Some(e) = err {
+                    panic!("QuickJS Codex rule evaluation failed: {e}");
+                }
+                ctx.eval::<String, _>("JSON.stringify(globalThis.__calls)")
+                    .expect("stringify __calls")
+            });
+            serde_json::from_str(&json_out).expect("parse QuickJS calls")
+        };
+
         let has_node = std::process::Command::new("node")
             .arg("--version")
             .stdout(std::process::Stdio::null())
@@ -5182,11 +5445,25 @@ mod tests {
                     crate::installer::install_codex(&opts).unwrap();
                     std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap()
                 };
-                if !is_global && mode == OlemMode::Full {
-                    assert!(
-                        md.len() <= 1_450,
-                        "project AGENTS.md should stay compact (<= 1,450 B), got {} B:\n{md}",
-                        md.len()
+                let byte_cap = match (mode, is_global) {
+                    (OlemMode::Lite, false) => 1_020,
+                    (OlemMode::Lite, true) => 1_130,
+                    (OlemMode::Full | OlemMode::Ultra, false) => 1_320,
+                    (OlemMode::Full | OlemMode::Ultra, true) => 1_470,
+                };
+                assert!(
+                    md.len() <= byte_cap,
+                    "Codex AGENTS.md ({mode:?}, global={is_global}) exceeded {byte_cap} B cap: {} B:\n{md}",
+                    md.len()
+                );
+
+                let expected_tools = crate::installer::active_tool_names(mode);
+                for tool in expected_tools {
+                    let token = format!("tools.mcp__olem__{tool}");
+                    assert_eq!(
+                        md.matches(&token).count(),
+                        1,
+                        "expected {token} exactly once (deduped) in {mode:?} global={is_global}:\n{md}"
                     );
                 }
 
@@ -5203,12 +5480,13 @@ mod tests {
                 }
                 assert_eq!(
                     snippets.len(),
-                    match mode { OlemMode::Lite => 3, OlemMode::Full | OlemMode::Ultra => 5 },
+                    expected_tools.len(),
                     "unexpected snippet count for {mode:?} global={is_global}: {snippets:?}"
                 );
 
+                let js_body = snippets.join(";\n");
+                let mut call_sets = vec![("rquickjs", eval_with_rquickjs(&js_body))];
                 if has_node {
-                    let js_body = snippets.join(";\n");
                     let script = format!(
                         "const calls = [];\nconst tools = new Proxy({{}}, {{ get: (_, k) => async (arg) => {{ calls.push([k, arg]); return {{}}; }} }});\n(async () => {{\n{js_body};\nconsole.log(JSON.stringify(calls));\n}})().catch(e => {{ console.error(e); process.exit(1); }});"
                     );
@@ -5218,15 +5496,42 @@ mod tests {
                         .expect("node execution");
                     assert!(
                         out.status.success(),
-                        "Codex rule JS evaluation failed ({mode:?}, global={is_global}): {}",
+                        "Codex rule Node JS evaluation failed ({mode:?}, global={is_global}): {}",
                         String::from_utf8_lossy(&out.stderr)
                     );
-                    let calls: Vec<(String, Value)> = serde_json::from_slice(&out.stdout).unwrap();
+                    call_sets.push(("node", serde_json::from_slice(&out.stdout).unwrap()));
+                }
+
+                for (engine_label, calls) in call_sets {
+                    assert_eq!(calls.len(), snippets.len(), "{engine_label} call count mismatch");
+                    let mut called_short_names: Vec<String> = Vec::new();
                     for (full_name, arg_val) in calls {
                         let short = full_name.strip_prefix("mcp__olem__").expect("mcp__olem__ prefix");
-                        let mut obj = arg_val.as_object().expect("object args").clone();
+                        called_short_names.push(short.to_string());
+                        let raw_obj = arg_val.as_object().expect("object args");
+                        if is_global {
+                            assert_eq!(
+                                raw_obj.get("cwd").and_then(Value::as_str),
+                                Some("<workspace_root>"),
+                                "{engine_label} global {short} missing cwd"
+                            );
+                        } else {
+                            assert!(
+                                !raw_obj.contains_key("cwd"),
+                                "{engine_label} project {short} must not pass cwd"
+                            );
+                        }
+                        if short == "olem_verify" {
+                            let sc = raw_obj.get("scope").and_then(Value::as_str).expect("scope must be string, not bitwise-OR number");
+                            assert!(matches!(sc, "affected" | "full"), "invalid scope {sc}");
+                        }
+                        if short == "olem_apply" {
+                            let vf = raw_obj.get("verify").and_then(Value::as_str).expect("verify must be string, not bitwise-OR number");
+                            assert!(matches!(vf, "affected" | "full"), "invalid verify {vf}");
+                        }
+                        let mut obj = raw_obj.clone();
                         validate_and_prepare_mcp_args(short, &mut obj)
-                            .unwrap_or_else(|e| panic!("{short} failed MCP validation: {e} ({obj:?})"));
+                            .unwrap_or_else(|e| panic!("{engine_label} {short} failed MCP validation: {e} ({obj:?})"));
                         let prepared = Value::Object(obj);
                         match short {
                             "olem_verify" => {
@@ -5253,6 +5558,9 @@ mod tests {
                             other => panic!("unexpected tool {other}"),
                         }
                     }
+                    let expected_set: HashSet<&str> = expected_tools.iter().copied().collect();
+                    let actual_set: HashSet<&str> = called_short_names.iter().map(String::as_str).collect();
+                    assert_eq!(actual_set, expected_set, "{engine_label} active tool coverage mismatch");
                 }
             }
         }
@@ -5473,6 +5781,375 @@ mod tests {
                 l0.rendered.contains(&expected_pkg),
                 "expected {expected_pkg} in 9-crate L0 map, got:\n{}",
                 l0.rendered
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn impact_followup_dropped_slice_is_not_cache_hit_across_direct_and_daemon() {
+        let dir = tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let pkg_rel = "crates/subsystems/billing_ledger_settlement_engine/src";
+        std::fs::create_dir_all(root.join(pkg_rel)).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"reconcile_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"crates/subsystems/billing_ledger_settlement_engine/src/lib.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(pkg_rel).join("core.rs"),
+            "pub fn fee_calc(v: i64) -> i64 {\n    v + 10\n}\n",
+        )
+        .unwrap();
+        let caller_names = [
+            "deeply_nested_workflow_caller_alpha",
+            "deeply_nested_workflow_caller_beta",
+            "deeply_nested_workflow_caller_gamma",
+        ];
+        for (idx, cname) in caller_names.iter().enumerate() {
+            let mut body = String::from("use crate::core::fee_calc;\n");
+            for i in 1..=36 {
+                body.push_str(&format!("pub fn step_{idx}_{i}(x: i64) -> i64 {{ x + {} }}\n", idx * 100 + i));
+            }
+            body.push_str(&format!("pub fn invoke_{idx}(x: i64) -> i64 {{ fee_calc(x) }}\n"));
+            assert!(body.len() <= 3_500, "{cname} len={}", body.len());
+            std::fs::write(root.join(pkg_rel).join(format!("{cname}.rs")), body).unwrap();
+        }
+        // Add an external test with a long path so 5 long-path slice descriptors exceed the 480 B prelude reserve,
+        // guaranteeing `explore_session` fetches & registers all 5 full slices before U-shape capping trims tail lines!
+        let test_rel_dir = "tests/subsystems/billing_ledger_settlement_engine";
+        std::fs::create_dir_all(root.join(test_rel_dir)).unwrap();
+        let test_rel_file = format!("{test_rel_dir}/deeply_nested_settlement_integration_test.rs");
+        let mut test_body = String::from("use reconcile_demo::core::fee_calc;\n");
+        for i in 1..=22 {
+            test_body.push_str(&format!("fn helper_case_{i}(v: i64) -> i64 {{ v + {i} }}\n"));
+        }
+        test_body.push_str("#[test]\nfn fee_calc_roundtrip() { assert_eq!(fee_calc(5), 15); }\n");
+        assert!(test_body.len() <= 3_500);
+        std::fs::write(root.join(&test_rel_file), test_body).unwrap();
+
+        std::fs::write(
+            root.join(pkg_rel).join("lib.rs"),
+            format!(
+                "pub mod core;\npub mod {};\npub mod {};\npub mod {};\n",
+                caller_names[0], caller_names[1], caller_names[2]
+            ),
+        )
+        .unwrap();
+
+        let core_rel = format!("{pkg_rel}/core.rs");
+        // Verify helper: finds a slice partially trimmed (`(partial 1-E/TL`) or omitted by post-hoc impact capping,
+        // then reads the omitted lines via `olem_explore` and asserts raw lines (never `[Cache Hit]`).
+        let find_omitted_spec = |impact_txt: &str| -> String {
+            for line in impact_txt.lines() {
+                if let Some(rest) = line.strip_prefix("=== Slice ")
+                    && line.contains("(partial ")
+                    && let Some((path, rhs)) = rest.split_once(":L1-L")
+                    && let Some((end_s, after_e)) = rhs.split_once(" (partial ")
+                    && let Some((_, tot_part)) = after_e.split_once('/')
+                    && let Some((tot_s, _)) = tot_part.split_once('L')
+                    && let (Ok(end_l), Ok(tot_l)) = (end_s.parse::<usize>(), tot_s.parse::<usize>())
+                    && end_l < tot_l
+                {
+                    return format!("{}:{}-{tot_l}", path.trim(), end_l + 1);
+                }
+            }
+            for cname in caller_names.iter().rev() {
+                let p = format!("{pkg_rel}/{cname}.rs");
+                if !impact_txt.contains(&format!("=== Slice {p}:")) {
+                    return p;
+                }
+            }
+            if !impact_txt.contains(&format!("=== Slice {test_rel_file}:")) {
+                return test_rel_file.clone();
+            }
+            panic!("expected at least one partially trimmed or omitted slice under DSH 7,700 B cap:\n{impact_txt}");
+        };
+
+        let engine = OlemEngine::open(&root).unwrap();
+
+        // 1. Direct backend under tight DSH cap (7,700 B)
+        let direct_srv = OlemMcpServer::direct_with_options(engine.clone(), OlemMode::Full, HostKind::Dsh);
+        let impact_direct = direct_srv
+            .invoke_tool_json("olem_impact", json!({ "paths": [&core_rel], "symbols": ["fee_calc"] }))
+            .await
+            .unwrap();
+        assert!(impact_direct.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES);
+        let omitted_direct = find_omitted_spec(&impact_direct);
+        let explore_direct = direct_srv
+            .invoke_tool_json("olem_explore", json!({ "read_files": [&omitted_direct] }))
+            .await
+            .unwrap();
+        assert!(
+            !explore_direct.contains("cache_hit=true") && !explore_direct.contains("[Cache Hit]"),
+            "Direct backend must reconcile omitted followup lines ({omitted_direct}):\n{explore_direct}"
+        );
+
+        // 2. DynamicDaemon direct backend (`--global --direct` style)
+        let dyn_direct_srv = OlemMcpServer::via_dynamic_daemon(
+            root.clone(),
+            None,
+            "dyn-direct-sess".into(),
+            None,
+            None,
+            None,
+            OlemMode::Full,
+            HostKind::Dsh,
+        )
+        .with_explicit_default_root(true);
+        let impact_dyn = dyn_direct_srv
+            .invoke_tool_json("olem_impact", json!({ "paths": [&core_rel], "symbols": ["fee_calc"] }))
+            .await
+            .unwrap();
+        let omitted_dyn = find_omitted_spec(&impact_dyn);
+        let explore_dyn = dyn_direct_srv
+            .invoke_tool_json("olem_explore", json!({ "read_files": [&omitted_dyn] }))
+            .await
+            .unwrap();
+        assert!(
+            !explore_dyn.contains("cache_hit=true") && !explore_dyn.contains("[Cache Hit]"),
+            "DynamicDaemon direct backend must reconcile omitted followup lines ({omitted_dyn}):\n{explore_dyn}"
+        );
+
+        // 3. Managed Daemon IPC backend (`via_daemon_with_options`)
+        let sock = root.join("reconcile-g1.sock");
+        let daemon_srv = crate::daemon::DaemonServer::new(engine.clone(), sock.clone());
+        let daemon_task = tokio::spawn(daemon_srv.serve());
+        for _ in 0..80 {
+            if matches!(DaemonClient::send(&sock, &DaemonRequest::Ping).await, Ok(DaemonResponse::Pong { .. })) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ipc_srv = OlemMcpServer::via_daemon_with_options(
+            root.clone(),
+            sock.clone(),
+            "daemon-g1-sess".into(),
+            OlemMode::Full,
+            HostKind::Dsh,
+        );
+        let impact_ipc = ipc_srv
+            .invoke_tool_json("olem_impact", json!({ "paths": [&core_rel], "symbols": ["fee_calc"] }))
+            .await
+            .unwrap();
+        let omitted_ipc = find_omitted_spec(&impact_ipc);
+        let explore_ipc = ipc_srv
+            .invoke_tool_json("olem_explore", json!({ "read_files": [&omitted_ipc] }))
+            .await
+            .unwrap();
+        assert!(
+            !explore_ipc.contains("cache_hit=true") && !explore_ipc.contains("[Cache Hit]"),
+            "Daemon IPC backend must reconcile omitted followup lines ({omitted_ipc}) via ClearSessionReads.drop_spans:\n{explore_ipc}"
+        );
+
+        let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
+        let _ = daemon_task.await;
+        engine.shutdown().await;
+    }
+
+    #[test]
+    fn impact_u_shaped_hard_truncate_clamps_delivered_spans_to_surviving_complete_lines() {
+        let mut slice_lines = Vec::new();
+        for i in 1..=30 {
+            slice_lines.push(format!("{i}|pub fn line_fn_{i}() -> usize {{ {i} }}"));
+        }
+        let resp = ImpactResponse {
+            exact_edges: (0..25)
+                .map(|i| olem_proto::SemanticEdge {
+                    from_symbol: format!("very_long_caller_symbol_name_{i}"),
+                    from_file: format!("crates/module_{i}/src/handler.rs"),
+                    from_line: i + 1,
+                    to_symbol: "core_target".into(),
+                    to_file: "crates/core/src/lib.rs".into(),
+                    to_line: 1,
+                    kind: olem_proto::EdgeKind::Calls,
+                    source: olem_proto::EdgeSource::SyntaxInferred,
+                    detail: String::new(),
+                })
+                .collect(),
+            inferred_edges: vec![],
+            dynamic_candidates: vec![],
+            co_changes: vec![],
+            signature_changes: vec![],
+            slice: None,
+            affected_tests: vec![],
+            suggested_checks: vec![],
+            historical_hints: vec![],
+            verify_report: None,
+            warnings: vec![],
+            duration_ms: 1,
+            caller_slices: vec![FileSliceResult {
+                path: "crates/core/src/lib.rs".into(),
+                scope: None,
+                rev: Some("a1b2c3".into()),
+                start_line: 1,
+                end_line: 30,
+                total_lines: 30,
+                cache_hit: false,
+                saved_bytes: 0,
+                content: slice_lines.join("\n"),
+            }],
+        };
+
+        // Force tight caps where hard truncation triggers across or before the slice body.
+        for cap in [360usize, 650, 1_100, 1_500] {
+            let (rendered, delivered) = render_impact_u_shaped_capped_with_delivered(&resp, cap);
+            assert!(
+                rendered.len() <= cap,
+                "rendered impact ({}) exceeded cap ({cap}):\n{rendered}",
+                rendered.len()
+            );
+            let actual_numbered: Vec<usize> = rendered
+                .lines()
+                .filter_map(parse_numbered_slice_line)
+                .collect();
+            if actual_numbered.is_empty() {
+                assert!(
+                    delivered.is_empty(),
+                    "no numbered slice lines survived at cap={cap}, yet delivered={delivered:?}"
+                );
+            } else if let Some((_, s, e)) = delivered.last() {
+                let last_printed = *actual_numbered.last().unwrap();
+                assert!(
+                    *s == *actual_numbered.first().unwrap() && *e <= last_printed,
+                    "delivered ({s}, {e}) exceeded surviving printed lines {:?} at cap={cap}",
+                    actual_numbered
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_followup_slice_requests_keeps_all_primary_file_windows_in_batch1() {
+        let dir = tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mut big = String::new();
+        for i in 1..=140 {
+            big.push_str(&format!("pub fn big_fn_{i}() -> usize {{ {i} }}\n"));
+        }
+        std::fs::write(root.join("src/big.rs"), big).unwrap();
+        std::fs::write(root.join("src/caller.rs"), "pub fn call() -> usize { 1 }\n").unwrap();
+
+        let engine = OlemEngine::open(&root).unwrap();
+        let srv = OlemMcpServer::direct(engine.clone());
+
+        // 1. Primary file ONLY with 2 disjoint windows -> Batch 2 must have 0 requests (no Batch 2 RPC).
+        let primary_only = vec![
+            SliceRequest {
+                path: "src/big.rs".into(),
+                start_line: Some(1),
+                end_line: Some(15),
+                ..Default::default()
+            },
+            SliceRequest {
+                path: "src/big.rs".into(),
+                start_line: Some(110),
+                end_line: Some(125),
+                ..Default::default()
+            },
+        ];
+        let [b1, b2] = OlemMcpServer::partition_followup_slice_batches(primary_only.clone());
+        assert_eq!(b1.len(), 2);
+        assert!(b2.is_empty());
+
+        let out = srv.read_followup_slice_requests(&root, primary_only, 6_000).await;
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            srv.session_followup_batch_calls(),
+            (1, 0),
+            "both windows of primary file must execute together in Batch 1 without spilling to Batch 2"
+        );
+
+        // 2. Two primary-file windows + one secondary caller -> Batch 1 (2 windows) + Batch 2 (1 caller).
+        let mixed = vec![
+            SliceRequest {
+                path: "src/big.rs".into(),
+                start_line: Some(20),
+                end_line: Some(30),
+                ..Default::default()
+            },
+            SliceRequest {
+                path: "src/big.rs".into(),
+                start_line: Some(60),
+                end_line: Some(70),
+                ..Default::default()
+            },
+            SliceRequest {
+                path: "src/caller.rs".into(),
+                start_line: Some(1),
+                end_line: Some(1),
+                ..Default::default()
+            },
+        ];
+        let [mb1, mb2] = OlemMcpServer::partition_followup_slice_batches(mixed.clone());
+        assert_eq!((mb1.len(), mb2.len()), (2, 1));
+        let out_mixed = srv.read_followup_slice_requests(&root, mixed, 6_000).await;
+        assert_eq!(out_mixed.len(), 3);
+        assert_eq!(srv.session_followup_batch_calls(), (2, 1));
+        engine.shutdown().await;
+    }
+
+    #[test]
+    fn apply_receipt_budgets_failed_files_and_preserves_details_across_host_caps() {
+        let resp = ApplyResponse {
+            op_id: Some("op-partial-budget-99".into()),
+            edit_status: EditStatus::PartiallyCommitted,
+            verify_status: VerifyStatus::SkippedPartialCommit,
+            files: (0..60)
+                .map(|i| olem_proto::EditedFileSummary {
+                    path: format!("crates/pkg_{i:02}/src/committed_module_{i:02}.rs"),
+                    encoding: "utf-8".into(),
+                    line_ending: "lf".into(),
+                    old_hash: "111111".into(),
+                    new_hash: "222222".into(),
+                    bytes_before: 100,
+                    bytes_after: 120,
+                    changed_ranges: vec!["L10-L20".into()],
+                    modified_symbols: vec![format!("fn_committed_{i}")],
+                    notes: vec![],
+                })
+                .collect(),
+            failed_files: (0..90)
+                .map(|i| olem_proto::FailedFileEdit {
+                    path: format!("crates/pkg_{i:02}/src/broken_handler_{i:02}.rs"),
+                    error: "syntax error rejected by AST gate".into(),
+                    ast_diagnostic: Some(olem_proto::AstDiagnostic {
+                        path: format!("crates/pkg_{i:02}/src/broken_handler_{i:02}.rs"),
+                        grammar: olem_proto::GrammarId::Rust,
+                        line: 42,
+                        column: 5,
+                        kind: "ERROR".into(),
+                        baseline_errors: 0,
+                        new_errors: 1,
+                        context_snippet: "41| fn broken() {\n42|     let x = ;\n".repeat(16),
+                    }),
+                })
+                .collect(),
+            ast_diagnostics: vec![],
+            error: Some("partial commit completed with 90 rejected files".into()),
+            verify_report: None,
+        };
+
+        for cap in [
+            olem_proto::DSH_TOTAL_INLINE_CAP_BYTES,
+            olem_proto::AGY_TOTAL_INLINE_CAP_BYTES,
+            olem_proto::CLAUDE_TOTAL_INLINE_CAP_BYTES,
+        ] {
+            let text = render_apply_mcp_text_bounded(&resp, Some(cap));
+            assert!(
+                text.len() <= cap,
+                "bounded apply receipt ({} B) exceeded {cap} B cap",
+                text.len()
+            );
+            assert!(
+                text.contains("details: olem status --op op-partial-budget-99"),
+                "details recovery command must never be truncated at cap={cap}:\n{text}"
+            );
+            assert!(
+                text.contains("more failure diagnostic(s) omitted")
+                    || text.contains("more committed file(s) omitted"),
+                "expected budget omission footer at cap={cap}:\n{text}"
             );
         }
     }

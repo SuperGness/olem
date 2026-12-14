@@ -136,33 +136,50 @@ pub(super) fn build_bounded_line_offsets(text: &str, max_doc_bytes: usize) -> Re
 }
 
 pub(super) struct ExploreDocument {
-    pub text: String,
-    pub hash: String,
-    line_offsets: Vec<usize>,
-    outline: OnceLock<FileOutline>,
+    core: Arc<CachedDocCore>,
     trees: Mutex<HashMap<GrammarId, Option<Arc<Tree>>>>,
     symbol_spans: Mutex<HashMap<GrammarId, Arc<Vec<SymbolSpan>>>>,
     tree_parses: AtomicUsize,
     metrics: Option<Arc<ExploreRuntimeMetrics>>,
 }
 
+impl std::ops::Deref for ExploreDocument {
+    type Target = CachedDocCore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
 impl ExploreDocument {
-    fn new(bytes: &[u8], metrics: Option<Arc<ExploreRuntimeMetrics>>) -> Result<Self> {
-        let text = DecodedFile::decode_text(bytes);
-        let line_offsets = build_bounded_line_offsets(&text, MAX_EXPLORE_DOCUMENT_BYTES)?;
-        if let Some(ref m) = metrics {
-            m.files_decoded.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(Self {
-            text,
-            hash: blake3::hash(bytes).to_hex().to_string(),
-            line_offsets,
-            outline: OnceLock::new(),
+    fn from_core(core: Arc<CachedDocCore>, metrics: Option<Arc<ExploreRuntimeMetrics>>) -> Self {
+        Self {
+            core,
             trees: Mutex::new(HashMap::new()),
             symbol_spans: Mutex::new(HashMap::new()),
             tree_parses: AtomicUsize::new(0),
             metrics,
-        })
+        }
+    }
+
+    fn decode_core(
+        bytes: &[u8],
+        raw_hash: blake3::Hash,
+        metrics: Option<&Arc<ExploreRuntimeMetrics>>,
+    ) -> Result<Arc<CachedDocCore>> {
+        let text = DecodedFile::decode_text(bytes);
+        let line_offsets = build_bounded_line_offsets(&text, MAX_EXPLORE_DOCUMENT_BYTES)?;
+        let cr_count = text.as_bytes().iter().filter(|&&b| b == b'\r').count();
+        if let Some(m) = metrics {
+            m.files_decoded.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Arc::new(CachedDocCore {
+            text,
+            hash: raw_hash.to_hex().to_string(),
+            line_offsets,
+            cr_count,
+            outline: OnceLock::new(),
+        }))
     }
 
     pub fn line_count(&self) -> usize {
@@ -338,7 +355,24 @@ impl ExploreDocuments {
             m.bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
         self.check_cancelled()?;
-        let doc = Arc::new(ExploreDocument::new(&bytes, self.metrics.clone())?);
+        let raw_hash = blake3::hash(&bytes);
+        let digest = *raw_hash.as_bytes();
+        let core = if let Some(cached_core) = self
+            .metrics
+            .as_ref()
+            .and_then(|m| m.doc_cache.lock().get(canon, digest))
+        {
+            cached_core
+        } else {
+            let built = ExploreDocument::decode_core(&bytes, raw_hash, self.metrics.as_ref())?;
+            if let Some(ref m) = self.metrics {
+                m.doc_cache
+                    .lock()
+                    .insert(canon.to_path_buf(), digest, Arc::clone(&built));
+            }
+            built
+        };
+        let doc = Arc::new(ExploreDocument::from_core(core, self.metrics.clone()));
         let size = doc.text.len() + doc.line_offsets.len() * std::mem::size_of::<usize>();
         let mut files = self.files.lock();
         if let Some(existing) = files.get(canon) {
@@ -381,9 +415,8 @@ fn estimate_whole_file_formatted_bytes(doc: &ExploreDocument) -> usize {
     if total_lines == 0 {
         return 0;
     }
-    let cr_count = doc.text.as_bytes().iter().filter(|&&b| b == b'\r').count();
     doc.raw_bytes(1, total_lines)
-        .saturating_sub(cr_count)
+        .saturating_sub(doc.cr_count)
         .saturating_add(sum_decimal_digits_1_to(total_lines))
         .saturating_add(total_lines)
         .saturating_sub(1)
@@ -716,10 +749,11 @@ fn immediate_slice(path: String, total_lines: usize, content: String) -> FileSli
     }
 }
 
+type AutoCacheHitMergeMap = HashMap<(String, Option<String>), (usize, Vec<(usize, usize)>)>;
+
 fn merge_auto_attached_cache_hits(slices: Vec<FileSliceResult>) -> Vec<FileSliceResult> {
     let mut out: Vec<FileSliceResult> = Vec::with_capacity(slices.len());
-    let mut hit_idx: HashMap<(String, Option<String>), (usize, Vec<(usize, usize)>)> =
-        HashMap::new();
+    let mut hit_idx: AutoCacheHitMergeMap = HashMap::new();
     for s in slices {
         if !s.cache_hit {
             out.push(s);
@@ -1170,6 +1204,15 @@ impl OlemEngine {
         self.annotate_match_scopes(&root, &mut resp.results, &documents).await;
         documents.check_cancelled()?;
 
+        if !resp.redacted_paths.is_empty() && resp.redacted_section.is_none() {
+            let (root_r, rpaths) = (root.clone(), resp.redacted_paths.clone());
+            resp.redacted_section = self
+                .run_explore_blocking(&documents, move || {
+                    crate::mcp::format_redacted_paths_section(&rpaths, Some(&root_r))
+                })
+                .await?;
+        }
+
         if req.economic_budget && !had_explicit_slices && !req.internal_peek {
             let decisive_specs = super::explore_hints::collect_decisive_match_slice_specs(&resp.results);
             if !decisive_specs.is_empty() {
@@ -1200,9 +1243,13 @@ impl OlemEngine {
                     }
                     if !kept.is_empty() {
                         resp.results.push(ExploreResultItem::Slices { slices: kept });
+                        let prev_red_len = resp.redacted_paths.len();
                         resp.redacted_paths.append(&mut slice_redacted);
                         resp.redacted_paths.sort();
                         resp.redacted_paths.dedup();
+                        if resp.redacted_paths.len() != prev_red_len {
+                            resp.redacted_section = None;
+                        }
                         pending_dedup = Some(pending);
                     }
                 }
@@ -1268,7 +1315,8 @@ impl OlemEngine {
         documents: &Arc<ExploreDocuments>,
         fallback_budget: &Arc<ExploreFallbackBudget>,
     ) {
-        let candidates: Vec<(usize, String, Option<String>, Option<String>, usize)> = results
+        type ZeroHitFallbackCandidate = (usize, String, Option<String>, Option<String>, usize);
+        let candidates: Vec<ZeroHitFallbackCandidate> = results
             .iter()
             .filter_map(|(_, item)| {
                 let ExploreResultItem::Matches {
@@ -1365,55 +1413,147 @@ impl OlemEngine {
         rel_paths: &[String],
         documents: &Arc<ExploreDocuments>,
     ) -> Result<(Vec<FileOutline>, Vec<String>)> {
+        if !rel_paths.is_empty() {
+            let mut fast_outlines = Vec::with_capacity(rel_paths.len());
+            let mut all_ready = true;
+            for rel in rel_paths {
+                if let Some(doc) = documents.get_cached(Path::new(rel))
+                    && let Some(cached) = doc.outline.get()
+                {
+                    let mut cloned = cached.clone();
+                    cloned.path = rel.clone();
+                    fast_outlines.push(cloned);
+                } else {
+                    all_ready = false;
+                    break;
+                }
+            }
+            if all_ready {
+                return Ok((fast_outlines, Vec::new()));
+            }
+        }
+
         let (paths, docs) = (rel_paths.to_vec(), Arc::clone(documents));
         let (staged, redacted) = self
             .run_explore_blocking(documents, move || {
-                let (mut staged, mut redacted) = (Vec::new(), Vec::new());
-                for rel in paths {
-                    docs.check_cancelled()?;
-                    let Ok(canon) = docs.canonicalize(Path::new(&rel)) else { continue };
-                    if !canon.starts_with(&docs.root) {
-                        continue;
+                if paths.len() >= 3 {
+                    type StagedDocTriple = (String, Arc<ExploreDocument>, GrammarId);
+                    type StagedParOutcome = Option<std::result::Result<StagedDocTriple, String>>;
+                    let items: Vec<Result<StagedParOutcome>> = paths
+                        .into_par_iter()
+                        .map(|rel| {
+                            docs.check_cancelled()?;
+                            let Ok(canon) = docs.canonicalize(Path::new(&rel)) else {
+                                return Ok(None);
+                            };
+                            if !canon.starts_with(&docs.root) {
+                                return Ok(None);
+                            }
+                            if is_sensitive_path(&canon) {
+                                return Ok(Some(Err(rel)));
+                            }
+                            Ok(docs
+                                .get_canonical(&canon)
+                                .ok()
+                                .map(|doc| Ok((rel, doc, GrammarId::from_path(&canon)))))
+                        })
+                        .collect();
+                    let (mut staged, mut redacted) = (Vec::new(), Vec::new());
+                    for item in items {
+                        match item? {
+                            Some(Ok(triple)) => staged.push(triple),
+                            Some(Err(red)) => redacted.push(red),
+                            None => {}
+                        }
                     }
-                    if is_sensitive_path(&canon) {
-                        redacted.push(rel);
-                        continue;
+                    Ok::<_, anyhow::Error>((staged, redacted))
+                } else {
+                    let (mut staged, mut redacted) = (Vec::new(), Vec::new());
+                    for rel in paths {
+                        docs.check_cancelled()?;
+                        let Ok(canon) = docs.canonicalize(Path::new(&rel)) else { continue };
+                        if !canon.starts_with(&docs.root) {
+                            continue;
+                        }
+                        if is_sensitive_path(&canon) {
+                            redacted.push(rel);
+                            continue;
+                        }
+                        if let Ok(doc) = docs.get_canonical(&canon) {
+                            staged.push((rel, doc, GrammarId::from_path(&canon)));
+                        }
                     }
-                    if let Ok(doc) = docs.get_canonical(&canon) {
-                        staged.push((rel, doc, GrammarId::from_path(&canon)));
-                    }
+                    Ok::<_, anyhow::Error>((staged, redacted))
                 }
-                Ok::<_, anyhow::Error>((staged, redacted))
             })
             .await??;
-        let keys = staged
+        let keys: Vec<(String, String)> = staged
             .iter()
             .filter(|(_, doc, _)| doc.outline.get().is_none())
             .map(|(_, doc, g)| (doc.hash.clone(), g.as_str().to_string()))
             .collect();
-        let cached_map = self.store.ast_get_batch(keys).await?;
+        let cached_map = if keys.is_empty() {
+            HashMap::new()
+        } else {
+            self.store.ast_get_batch(keys).await?
+        };
         let docs = Arc::clone(documents);
         let (outlines, to_store) = self
             .run_explore_blocking(documents, move || {
-                let (mut outlines, mut to_store) = (Vec::with_capacity(staged.len()), Vec::new());
-                for (rel, doc, grammar) in staged {
-                    docs.check_cancelled()?;
-                    let key = (doc.hash.clone(), grammar.as_str().to_string());
-                    if doc.outline.get().is_none() {
-                        if let Some(blob) = cached_map.get(&key)
-                            && let Ok(outline) = serde_json::from_slice::<FileOutline>(blob)
-                        {
-                            let _ = doc.outline.set(outline);
-                        } else {
-                            let outline = doc.outline(&rel, grammar);
-                            if let Ok(blob) = serde_json::to_vec(&outline) {
-                                to_store.push((key.0, key.1, blob));
+                if staged.len() >= 3 {
+                    type AstBlobItem = (String, String, Vec<u8>);
+                    type OutlineParItem = (FileOutline, Option<AstBlobItem>);
+                    let results: Vec<Result<OutlineParItem>> = staged
+                        .into_par_iter()
+                        .map(|(rel, doc, grammar)| {
+                            docs.check_cancelled()?;
+                            let mut store_item = None;
+                            if doc.outline.get().is_none() {
+                                let key = (doc.hash.clone(), grammar.as_str().to_string());
+                                if let Some(blob) = cached_map.get(&key)
+                                    && let Ok(outline) = serde_json::from_slice::<FileOutline>(blob)
+                                {
+                                    let _ = doc.outline.set(outline);
+                                } else {
+                                    let outline = doc.outline(&rel, grammar);
+                                    if let Ok(blob) = serde_json::to_vec(&outline) {
+                                        store_item = Some((key.0, key.1, blob));
+                                    }
+                                }
                             }
+                            Ok((doc.outline(&rel, grammar), store_item))
+                        })
+                        .collect();
+                    let (mut outlines, mut to_store) = (Vec::with_capacity(results.len()), Vec::new());
+                    for r in results {
+                        let (o, s) = r?;
+                        outlines.push(o);
+                        if let Some(item) = s {
+                            to_store.push(item);
                         }
                     }
-                    outlines.push(doc.outline(&rel, grammar));
+                    Ok::<_, anyhow::Error>((outlines, to_store))
+                } else {
+                    let (mut outlines, mut to_store) = (Vec::with_capacity(staged.len()), Vec::new());
+                    for (rel, doc, grammar) in staged {
+                        docs.check_cancelled()?;
+                        let key = (doc.hash.clone(), grammar.as_str().to_string());
+                        if doc.outline.get().is_none() {
+                            if let Some(blob) = cached_map.get(&key)
+                                && let Ok(outline) = serde_json::from_slice::<FileOutline>(blob)
+                            {
+                                let _ = doc.outline.set(outline);
+                            } else {
+                                let outline = doc.outline(&rel, grammar);
+                                if let Ok(blob) = serde_json::to_vec(&outline) {
+                                    to_store.push((key.0, key.1, blob));
+                                }
+                            }
+                        }
+                        outlines.push(doc.outline(&rel, grammar));
+                    }
+                    Ok::<_, anyhow::Error>((outlines, to_store))
                 }
-                Ok::<_, anyhow::Error>((outlines, to_store))
             })
             .await??;
         if !to_store.is_empty() {
@@ -1544,8 +1684,9 @@ impl OlemEngine {
                     let mut merged_ranges: Vec<(usize, usize)> = Vec::with_capacity(raw_ranges.len());
                     for (s, e) in raw_ranges {
                         if let Some((cur_s, cur_e)) = merged_ranges.last_mut()
-                            && s <= cur_e.saturating_add(4)
-                            && e.max(*cur_e).saturating_sub(*cur_s) <= max_wl
+                            && (s <= *cur_e
+                                || (s <= cur_e.saturating_add(4)
+                                    && e.max(*cur_e).saturating_sub(*cur_s) <= max_wl))
                         {
                             *cur_e = (*cur_e).max(e);
                         } else {
@@ -1954,6 +2095,94 @@ impl OlemEngine {
         }
     }
 
+    /// Computes `(path, start_line, end_line)` intervals fetched from `explore_session` that were
+    /// subsequently dropped or truncated during post-hoc MCP response capping.
+    pub fn compute_dropped_slice_spans(
+        fetched: &[FileSliceResult],
+        delivered: &[(String, usize, usize)],
+    ) -> Vec<(String, usize, usize)> {
+        let mut dropped = Vec::new();
+        for f in fetched {
+            if f.cache_hit || f.start_line == 0 || f.end_line < f.start_line {
+                continue;
+            }
+            let actual = delivered
+                .iter()
+                .find(|(p, s, e)| *p == f.path && *s <= f.end_line && *e >= f.start_line);
+            match actual {
+                Some(&(_, ds, de)) if ds <= f.start_line && de >= f.end_line => {}
+                Some(&(_, ds, de)) if de >= ds => {
+                    if ds > f.start_line {
+                        dropped.push((f.path.clone(), f.start_line, ds - 1));
+                    }
+                    if de < f.end_line {
+                        dropped.push((f.path.clone(), de + 1, f.end_line));
+                    }
+                }
+                _ => {
+                    dropped.push((f.path.clone(), f.start_line, f.end_line));
+                }
+            }
+        }
+        dropped
+    }
+
+    /// Subtracts `drop_spans` (`(rel_path, start_line, end_line)`) from `SessionReadMap` so lines
+    /// dropped or truncated after `explore_session` do not falsely return `[Cache Hit]` later.
+    pub fn drop_session_read_spans(
+        &self,
+        root: &Path,
+        session_id: &str,
+        drop_spans: &[(String, usize, usize)],
+    ) {
+        if drop_spans.is_empty() {
+            return;
+        }
+        let Some(shard) = self.session_shard_get(session_id) else {
+            return;
+        };
+        let canon_root = olem_proto::normalize_canon_path(root);
+        let mut sess = shard.state.lock();
+        for (rel_path, drop_s, drop_e) in drop_spans {
+            if *drop_s == 0 || drop_e < drop_s {
+                continue;
+            }
+            let Ok(canon_file) = olem_proto::try_normalize_canon_path(&canon_root.join(rel_path)) else {
+                continue;
+            };
+            for ((cp, _hash), spans) in sess.entries.iter_mut() {
+                if cp != &canon_file {
+                    continue;
+                }
+                let mut next_spans = Vec::with_capacity(spans.len());
+                for sp in spans.drain(..) {
+                    if sp.end_line < *drop_s || sp.start_line > *drop_e {
+                        next_spans.push(sp);
+                    } else {
+                        if sp.start_line < *drop_s {
+                            next_spans.push(ReadSpanRecord {
+                                start_line: sp.start_line,
+                                end_line: drop_s - 1,
+                                loaded_at_call: sp.loaded_at_call,
+                                last_hit: sp.last_hit,
+                            });
+                        }
+                        if sp.end_line > *drop_e {
+                            next_spans.push(ReadSpanRecord {
+                                start_line: drop_e + 1,
+                                end_line: sp.end_line,
+                                loaded_at_call: sp.loaded_at_call,
+                                last_hit: sp.last_hit,
+                            });
+                        }
+                    }
+                }
+                *spans = next_spans;
+            }
+        }
+        sess.entries.retain(|_, spans| !spans.is_empty());
+    }
+
     /// Reconciles `SessionReadMap` after post-hoc MCP response capping so any slice lines dropped
     /// or truncated after `explore_session` do not count as already-delivered context.
     pub fn reconcile_delivered_slice_spans(
@@ -1963,44 +2192,7 @@ impl OlemEngine {
         fetched: &[FileSliceResult],
         delivered: &[(String, usize, usize)],
     ) {
-        let Some(shard) = self.session_shard_get(session_id) else {
-            return;
-        };
-        let canon_root = olem_proto::normalize_canon_path(root);
-        let mut sess = shard.state.lock();
-        for f in fetched {
-            if f.cache_hit {
-                continue;
-            }
-            let actual = delivered
-                .iter()
-                .find(|(p, s, _)| *p == f.path && *s == f.start_line);
-            if actual.is_some_and(|(_, _, e)| *e >= f.end_line) {
-                continue;
-            }
-            let Ok(canon_file) = olem_proto::try_normalize_canon_path(&canon_root.join(&f.path)) else {
-                continue;
-            };
-            let rev_pref = f.rev.as_deref().unwrap_or("");
-            for ((cp, hash), spans) in sess.entries.iter_mut() {
-                if cp != &canon_file || (!rev_pref.is_empty() && !hash.starts_with(rev_pref)) {
-                    continue;
-                }
-                match actual {
-                    Some(&(_, ds, de)) if de >= ds => {
-                        for sp in spans.iter_mut() {
-                            if sp.start_line == f.start_line && sp.end_line == f.end_line {
-                                sp.start_line = ds;
-                                sp.end_line = de;
-                            }
-                        }
-                    }
-                    _ => {
-                        spans.retain(|sp| !(sp.start_line == f.start_line && sp.end_line == f.end_line));
-                    }
-                }
-            }
-            sess.entries.retain(|_, spans| !spans.is_empty());
-        }
+        let drop_spans = Self::compute_dropped_slice_spans(fetched, delivered);
+        self.drop_session_read_spans(root, session_id, &drop_spans);
     }
 }

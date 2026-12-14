@@ -1838,6 +1838,7 @@ dependencies = [
  "olem-store",
  "olem-verify",
  "rayon",
+ "rquickjs",
  "serde",
  "serde_json",
  "tempfile",

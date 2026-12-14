@@ -615,6 +615,7 @@ mod tests {
             session_id: Some("host-uuid-alpha".into()),
             worktree_root: Some(root.clone()),
             caller_parent_pid: None,
+            drop_spans: Vec::new(),
         },
     )
     .await

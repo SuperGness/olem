@@ -23,21 +23,25 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn contains_ident_token(haystack: &str, ident: &str) -> bool {
-    let (hb, ib) = (haystack.as_bytes(), ident.as_bytes());
-    if ib.is_empty() || ib.len() > hb.len() {
-        return false;
-    }
-    let mut start = 0usize;
-    while let Some(pos) = haystack[start..].find(ident) {
-        let abs = start + pos;
-        let after = abs + ib.len();
-        if (abs == 0 || !is_ident_byte(hb[abs - 1])) && (after >= hb.len() || !is_ident_byte(hb[after])) {
-            return true;
+fn collect_ident_tokens(haystack: &str, min_len: usize) -> HashSet<&str> {
+    let bytes = haystack.as_bytes();
+    let mut out = HashSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_ident_byte(bytes[i]) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            if i - start >= min_len {
+                out.insert(&haystack[start..i]);
+            }
+        } else {
+            i += 1;
         }
-        start = abs + 1;
     }
-    false
+    out
 }
 
 fn is_declaration_kind(kind: &str) -> bool {
@@ -409,6 +413,7 @@ impl OlemEngine {
                 if micro_ok(s)
                     && let Some(outline) = by_path.get(s.path.as_str())
                 {
+                    let content_idents = collect_ident_tokens(&s.content, 4);
                     let (mut spans, mut larger_ptrs, mut larger_bytes, mut seen) =
                         (Vec::new(), Vec::new(), 0usize, HashSet::new());
                     for sym in &outline.symbols {
@@ -423,7 +428,7 @@ impl OlemEngine {
                             || !(sym.end_line < s.start_line || sym.start_line > s.end_line)
                             || short.len() < 4
                             || !seen.insert(short)
-                            || !contains_ident_token(&s.content, short)
+                            || !content_idents.contains(short)
                         {
                             continue;
                         }
@@ -451,49 +456,65 @@ impl OlemEngine {
         }
         let mut all_footers = Vec::new();
         if !micro_jobs.is_empty() {
-            let docs = Arc::clone(documents);
-            if let Ok(footers) = self
-                .run_explore_blocking(documents, move || {
-                    const LINE_MAX: usize = 180;
-                    const FOOTER_MAX: usize = 380;
-                    let mut out = Vec::new();
-                    for (item_idx, slice_idx, path, spans) in micro_jobs {
-                        if docs.check_cancelled().is_err() {
-                            break;
-                        }
-                        let Ok(doc) = docs.get(Path::new(&path)) else { continue };
-                        let (mut lines_out, mut used) = (Vec::new(), 0usize);
-                        for (start_l, end_l) in spans {
-                            let from = start_l.saturating_sub(1);
-                            let to = end_l.min(doc.line_count()).min(from + SMALL_DEF_INLINE_MAX_LINES);
-                            if from >= to {
-                                continue;
-                            }
-                            let joined = (from..to)
-                                .filter_map(|i| doc.line(i))
-                                .map(str::trim)
-                                .filter(|l| !l.is_empty())
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            if joined.is_empty() || joined.len() > LINE_MAX {
-                                continue;
-                            }
-                            let entry = format!("  L{start_l}: {}", redact_secrets(&joined).0);
-                            if used + entry.len() + 1 > FOOTER_MAX {
+            const LINE_MAX: usize = 180;
+            const FOOTER_MAX: usize = 380;
+            let build_footer = |doc: &super::explore::ExploreDocument, spans: &[(usize, usize)]| -> Option<String> {
+                let (mut lines_out, mut used) = (Vec::new(), 0usize);
+                for &(start_l, end_l) in spans {
+                    let from = start_l.saturating_sub(1);
+                    let to = end_l.min(doc.line_count()).min(from + SMALL_DEF_INLINE_MAX_LINES);
+                    if from >= to {
+                        continue;
+                    }
+                    let joined = (from..to)
+                        .filter_map(|i| doc.line(i))
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if joined.is_empty() || joined.len() > LINE_MAX {
+                        continue;
+                    }
+                    let entry = format!("  L{start_l}: {}", redact_secrets(&joined).0);
+                    if used + entry.len() + 1 > FOOTER_MAX {
+                        break;
+                    }
+                    used += entry.len() + 1;
+                    lines_out.push(entry);
+                }
+                (!lines_out.is_empty()).then(|| format!("\n[same-file defs referenced above]\n{}", lines_out.join("\n")))
+            };
+
+            let mut deferred_jobs = Vec::new();
+            for (item_idx, slice_idx, path, spans) in micro_jobs {
+                if let Some(doc) = documents.get_cached(Path::new(&path)) {
+                    if let Some(f) = build_footer(&doc, &spans) {
+                        all_footers.push((item_idx, slice_idx, f));
+                    }
+                } else {
+                    deferred_jobs.push((item_idx, slice_idx, path, spans));
+                }
+            }
+            if !deferred_jobs.is_empty() {
+                let docs = Arc::clone(documents);
+                if let Ok(footers) = self
+                    .run_explore_blocking(documents, move || {
+                        let mut out = Vec::new();
+                        for (item_idx, slice_idx, path, spans) in deferred_jobs {
+                            if docs.check_cancelled().is_err() {
                                 break;
                             }
-                            used += entry.len() + 1;
-                            lines_out.push(entry);
+                            let Ok(doc) = docs.get(Path::new(&path)) else { continue };
+                            if let Some(f) = build_footer(&doc, &spans) {
+                                out.push((item_idx, slice_idx, f));
+                            }
                         }
-                        if !lines_out.is_empty() {
-                            out.push((item_idx, slice_idx, format!("\n[same-file defs referenced above]\n{}", lines_out.join("\n"))));
-                        }
-                    }
-                    out
-                })
-                .await
-            {
-                all_footers.extend(footers);
+                        out
+                    })
+                    .await
+                {
+                    all_footers.extend(footers);
+                }
             }
         }
         all_footers.extend(ptr_footers);

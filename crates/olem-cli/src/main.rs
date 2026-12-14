@@ -2632,6 +2632,7 @@ fn notify_daemon_clear_reads(repo: &olem_proto::RepoIdentity, payload: Option<&V
         session_id: hook_session_id,
         worktree_root: Some(repo.worktree_root.clone()),
         caller_parent_pid: olem_proto::current_parent_pid(),
+        drop_spans: Vec::new(),
     };
     olem_proto::send_daemon_oneway_sync(&sock, &req, std::time::Duration::from_millis(20));
 }

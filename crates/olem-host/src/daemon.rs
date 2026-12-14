@@ -64,17 +64,10 @@ async fn read_request_frame<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
     timeout: Duration,
-) -> std::io::Result<Option<String>> {
-    tokio::time::timeout(timeout, async {
-        let Some(bytes) = read_ipc_frame_async(reader, max_bytes).await? else {
-            return Ok(None);
-        };
-        String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-    })
-    .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "daemon request frame read timed out"))?
+) -> std::io::Result<Option<Vec<u8>>> {
+    tokio::time::timeout(timeout, read_ipc_frame_async(reader, max_bytes))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "daemon request frame read timed out"))?
 }
 
 async fn write_response_with_timeout<W: AsyncWrite + Unpin>(
@@ -406,11 +399,6 @@ impl DaemonServer {
         }
     }
 
-    pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
-        self.idle_timeout = timeout;
-        self
-    }
-
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
@@ -486,6 +474,7 @@ impl DaemonServer {
         }
 
         let last_active = Arc::new(AtomicU64::new(now_epoch_secs()));
+        let last_pid_sweep = Arc::new(AtomicU64::new(0));
         let active_conns = Arc::new(AtomicUsize::new(0));
         let sessions = Arc::new(Lock::new(HashMap::<String, SessionRecord>::new()));
         let (engine, started_at, idle_secs, sock_cleanup, admission) = (
@@ -542,12 +531,13 @@ impl DaemonServer {
                         };
                         last_active.store(now_epoch_secs(), Ordering::Relaxed);
                         active_conns.fetch_add(1, Ordering::Relaxed);
-                        let (eng, notify, tx, rx, active_r, conns_r, sess_r, sock_c, adm_r) = (
+                        let (eng, notify, tx, rx, active_r, sweep_r, conns_r, sess_r, sock_c, adm_r) = (
                             engine.clone(),
                             Arc::clone(&shutdown_notify),
                             shutdown_tx.clone(),
                             shutdown_tx.subscribe(),
                             Arc::clone(&last_active),
+                            Arc::clone(&last_pid_sweep),
                             Arc::clone(&active_conns),
                             Arc::clone(&sessions),
                             sock_cleanup.clone(),
@@ -556,7 +546,7 @@ impl DaemonServer {
                         tokio::spawn(async move {
                             let _permit = permit;
                             match tokio::spawn(handle_connection(
-                                stream, eng, sock_c, started_at, notify, tx, rx, active_r.clone(), sess_r, adm_r, callback_only,
+                                stream, eng, sock_c, started_at, notify, tx, rx, active_r.clone(), sweep_r, sess_r, adm_r, callback_only,
                             )).await {
                                 Ok(Ok(())) => {}
                                 Ok(Err(err)) => log_daemon_event("warn", "daemon_client_conn_err", &err.to_string()),
@@ -715,6 +705,30 @@ where
     .await
 }
 
+fn refresh_anonymous_session_liveness<F>(
+    sessions: &Lock<HashMap<String, SessionRecord>>,
+    last_pid_sweep: &AtomicU64,
+    now: u64,
+    mut is_alive: F,
+) where
+    F: FnMut(u32) -> bool,
+{
+    let prev = last_pid_sweep.load(Ordering::Relaxed);
+    if now <= prev
+        || last_pid_sweep
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let mut g = sessions.lock();
+    for rec in g.values_mut() {
+        if rec.client_pid.is_some_and(&mut is_alive) {
+            rec.last_seen = now;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     stream: IpcStream,
@@ -725,6 +739,7 @@ async fn handle_connection(
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
     last_active: Arc<AtomicU64>,
+    last_pid_sweep: Arc<AtomicU64>,
     sessions: Arc<Lock<HashMap<String, SessionRecord>>>,
     admission: Arc<DaemonAdmission>,
     callback_only: bool,
@@ -750,33 +765,25 @@ async fn handle_connection(
                 _ => break,
             }
         }
-        let Some(line) = read_request_frame(&mut reader, frame_cap, REQUEST_FRAME_TIMEOUT).await? else { break };
+        let Some(frame) = read_request_frame(&mut reader, frame_cap, REQUEST_FRAME_TIMEOUT).await? else { break };
         requests_served += 1;
         let now = now_epoch_secs();
         last_active.store(now, Ordering::Relaxed);
-        {
-            let mut g = sessions.lock();
-            if let Some(ref sid) = conn_session_id {
-                if let Some(rec) = g.get_mut(sid) {
-                    rec.last_seen = now;
-                }
-            } else {
-                for rec in g.values_mut() {
-                    if rec.client_pid.is_some_and(olem_proto::is_pid_alive) {
-                        rec.last_seen = now;
-                    }
-                }
+        if let Some(ref sid) = conn_session_id {
+            if let Some(rec) = sessions.lock().get_mut(sid) {
+                rec.last_seen = now;
             }
+        } else {
+            refresh_anonymous_session_liveness(&sessions, &last_pid_sweep, now, olem_proto::is_pid_alive);
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if frame.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
 
         let mut should_shutdown = false;
         let req_started = Instant::now();
         let (mut flight_tool, mut flight_op_id) = ("invalid_json", None);
-        let response = match serde_json::from_str::<DaemonRequest>(trimmed) {
+        let response = match serde_json::from_slice::<DaemonRequest>(&frame) {
             Ok(req) => {
                 (flight_tool, flight_op_id) = request_flight_label(&req);
                 let class = classify_request(&req);
@@ -827,7 +834,12 @@ async fn handle_connection(
                         g.remove(&session_id);
                         DaemonResponse::SessionAck { active_sessions: g.len() }
                     }
-                    DaemonRequest::ClearSessionReads { session_id, worktree_root, caller_parent_pid } => {
+                    DaemonRequest::ClearSessionReads {
+                        session_id,
+                        worktree_root,
+                        caller_parent_pid,
+                        drop_spans,
+                    } => {
                         let valid_wt = match worktree_root {
                             Some(ref wt) => match engine.validate_worktree_root(wt) {
                                 Ok(v) => Some(v),
@@ -839,7 +851,18 @@ async fn handle_connection(
                             },
                             None => None,
                         };
-                        engine.clear_session_reads_scoped(session_id.as_deref(), valid_wt.as_deref(), caller_parent_pid);
+                        if !drop_spans.is_empty() {
+                            if let Some(sid) = session_id.as_deref().or(conn_session_id.as_deref()) {
+                                let root_ref = valid_wt.as_deref().unwrap_or(&engine.repo.worktree_root);
+                                engine.drop_session_read_spans(root_ref, sid, &drop_spans);
+                            }
+                        } else {
+                            engine.clear_session_reads_scoped(
+                                session_id.as_deref(),
+                                valid_wt.as_deref(),
+                                caller_parent_pid,
+                            );
+                        }
                         DaemonResponse::ReadsCleared
                     }
                     DaemonRequest::IndexWorktree { worktree_root } => match engine.index_worktree(&worktree_root).await {
@@ -1015,7 +1038,7 @@ async fn handle_connection(
                     DaemonRequest::Impact(ir) => {
                         let eng_c = engine.clone();
                         match spawn_abort_on_eof("impact_req_panic", &mut reader, async move { eng_c.impact(ir).await }).await {
-                            Some(Ok(r)) => DaemonResponse::Impact(r),
+                            Some(Ok(r)) => DaemonResponse::Impact(Box::new(r)),
                             Some(Err(message)) => DaemonResponse::Error { message },
                             None => return Ok(()),
                         }
@@ -2087,5 +2110,41 @@ mod tests {
         task.abort();
         let _ = task.await;
         cleanup_endpoint_file(&v2_ep);
+    }
+
+    #[test]
+    fn anonymous_session_pid_liveness_sweep_throttles_to_once_per_second() {
+        let sessions = Lock::new(HashMap::new());
+        for i in 0..8 {
+            sessions.lock().insert(
+                format!("sess-{i}"),
+                SessionRecord {
+                    last_seen: 100,
+                    client_pid: Some(10_000 + i),
+                },
+            );
+        }
+        let last_sweep = AtomicU64::new(0);
+        let probe_calls = std::cell::Cell::new(0usize);
+
+        // 100 anonymous requests within epoch second 200 -> probes each session PID exactly once (8 total).
+        for _ in 0..100 {
+            refresh_anonymous_session_liveness(&sessions, &last_sweep, 200, |_pid| {
+                probe_calls.set(probe_calls.get() + 1);
+                true
+            });
+        }
+        assert_eq!(probe_calls.get(), 8);
+        assert!(sessions.lock().values().all(|r| r.last_seen == 200));
+
+        // Next second (201) -> allows one fresh sweep across the 8 sessions (16 total across 200 requests).
+        for _ in 0..100 {
+            refresh_anonymous_session_liveness(&sessions, &last_sweep, 201, |_pid| {
+                probe_calls.set(probe_calls.get() + 1);
+                true
+            });
+        }
+        assert_eq!(probe_calls.get(), 16);
+        assert!(sessions.lock().values().all(|r| r.last_seen == 201));
     }
 }

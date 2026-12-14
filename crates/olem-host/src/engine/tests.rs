@@ -549,12 +549,12 @@ async fn span_parse_cache_reuses_content_hash_and_deferred_followup_slices_read_
         .unwrap();
     let st2 = engine.explore_io_parse_stats();
     assert_eq!(st2.files_read, 2, "must still read raw bytes from disk to verify BLAKE3 content");
-    assert_eq!(st2.files_decoded, 2);
+    assert_eq!(st2.files_decoded, 1, "DocDecodeCache must skip redundant UTF-8 decode and line-offset scan on matching BLAKE3");
     assert_eq!(st2.tree_parses, 1, "must reuse parsed SymbolSpans on matching BLAKE3 hash");
     assert_eq!(st2.span_cache_hits, 1);
     assert!(crate::mcp::render_explore_mcp_text(&sym_resp).contains("pub fn compute"));
 
-    // 3. `?fresh` forces raw numbered lines even after prior read in same session.
+    // 3. `?fresh` forces raw numbered lines even after prior read in same session while still reusing DocDecodeCache.
     let fresh_resp = engine
         .explore_with_session(
             ExploreRequest {
@@ -566,8 +566,9 @@ async fn span_parse_cache_reuses_content_hash_and_deferred_followup_slices_read_
         .await
         .unwrap();
     assert!(crate::mcp::render_explore_mcp_text(&fresh_resp).contains("1|pub fn compute"));
+    assert_eq!(engine.explore_io_parse_stats().files_decoded, 1);
 
-    // 4. Modifying content on disk changes BLAKE3 hash and triggers a new Tree-sitter parse.
+    // 4. Same-length edit on disk changes BLAKE3 hash and triggers a new decode + Tree-sitter parse.
     fs::write(
         root.join("src/calc.rs"),
         "pub fn compute(v: i32) -> i32 {\n    v * 3 + 1\n}\n",
@@ -584,12 +585,13 @@ async fn span_parse_cache_reuses_content_hash_and_deferred_followup_slices_read_
         .await
         .unwrap();
     let st3 = engine.explore_io_parse_stats();
+    assert_eq!(st3.files_decoded, 2, "same-length content edit must bypass DocDecodeCache and decode once");
     assert_eq!(st3.tree_parses, 2, "modified file content must bypass stale hash entry and re-parse");
 
     // 5. Deferred conditional SliceRequest + MCP 2-batch followup timing stats:
-    let before_batch = crate::mcp::followup_rpc_batch_stats();
     let before_reads = engine.explore_io_parse_stats().files_read;
     let srv = crate::mcp::OlemMcpServer::direct(engine.clone());
+    assert_eq!(srv.session_followup_batch_calls(), (0, 0));
     let impact_txt = srv
         .invoke_tool_json(
             "olem_impact",
@@ -600,10 +602,12 @@ async fn span_parse_cache_reuses_content_hash_and_deferred_followup_slices_read_
         )
         .await
         .unwrap();
-    let after_batch = crate::mcp::followup_rpc_batch_stats();
     let after_reads = engine.explore_io_parse_stats().files_read;
-    assert!(after_batch.batch1_calls > before_batch.batch1_calls, "Batch 1 RPC counter must advance");
-    assert!(after_batch.batch2_calls > before_batch.batch2_calls, "Batch 2 RPC counter must advance");
+    assert_eq!(
+        srv.session_followup_batch_calls(),
+        (1, 1),
+        "per-server Batch 1 and Batch 2 RPC counters must advance once each"
+    );
     assert_eq!(
         after_reads - before_reads,
         3,
@@ -625,5 +629,75 @@ async fn span_parse_cache_reuses_content_hash_and_deferred_followup_slices_read_
         .unwrap();
     assert!(followup_explore.contains("[Cache Hit"), "followup slice must register in SessionReadMap:\n{followup_explore}");
 
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn explore_whole_if_small_overlapping_symbol_span_no_duplicate_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let mut src = String::from("pub fn big_target(mut x: i32) -> i32 {\n");
+    for i in 2..=109 {
+        src.push_str(&format!("    x += {i};\n"));
+    }
+    src.push_str("    x\n}\n");
+    for i in 112..=124 {
+        src.push_str(&format!("// pad {i}\n"));
+    }
+    src.push_str("pub fn internal_caller() -> i32 { big_target(1) }\n");
+    for i in 126..=140 {
+        src.push_str(&format!("// tail {i}\n"));
+    }
+    assert!(src.len() <= 3_600, "fixture must stay <= 3600 B: {} B", src.len());
+    fs::write(root.join("src/overlap.rs"), src).unwrap();
+
+    let engine = OlemEngine::open(root).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                read_slices: vec![SliceRequest {
+                    path: "src/overlap.rs".into(),
+                    symbol: Some("big_target".into()),
+                    max_whole_file_lines: Some(90),
+                    fallback_ranges: vec![(1, 23), (113, 137)],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Some("s-overlap"),
+        )
+        .await
+        .unwrap();
+
+    let slices: Vec<&FileSliceResult> = resp
+        .results
+        .iter()
+        .filter_map(|it| match it {
+            ExploreResultItem::Slices { slices } => Some(slices.iter().collect::<Vec<_>>()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    for pair in slices.windows(2) {
+        assert!(
+            pair[0].end_line < pair[1].start_line,
+            "delivered slices must be strictly disjoint: {:?} vs {:?}",
+            (pair[0].start_line, pair[0].end_line),
+            (pair[1].start_line, pair[1].end_line)
+        );
+    }
+    let rendered = crate::mcp::render_explore_mcp_text(&resp);
+    let mut seen_line_nums = HashSet::new();
+    for line in rendered.lines() {
+        if let Some((lhs, _)) = line.split_once('|') {
+            let t = lhs.trim();
+            if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+                let n: usize = t.parse().unwrap();
+                assert!(seen_line_nums.insert(n), "duplicate line prefix {n}| in rendered output:\n{rendered}");
+            }
+        }
+    }
+    assert!(seen_line_nums.contains(&1) && seen_line_nums.contains(&110) && seen_line_nums.contains(&125));
     engine.shutdown().await;
 }

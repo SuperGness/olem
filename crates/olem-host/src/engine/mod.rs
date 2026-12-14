@@ -507,6 +507,87 @@ fn weak_async_lock(map: &KeyedAsyncLocks, key: &str, prune_cap: usize) -> Arc<to
 
 const MAX_SPAN_CACHE_ENTRIES: usize = 256;
 const MAX_SPAN_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DOC_CACHE_ENTRIES: usize = 128;
+const MAX_DOC_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(super) struct CachedDocCore {
+    pub text: String,
+    pub hash: String,
+    pub line_offsets: Vec<usize>,
+    pub cr_count: usize,
+    pub outline: OnceLock<FileOutline>,
+}
+
+struct DocCacheEntry {
+    core: Arc<CachedDocCore>,
+    approx_bytes: usize,
+    last_access_seq: u64,
+}
+
+#[derive(Default)]
+pub(super) struct DocDecodeCache {
+    access_seq: u64,
+    total_bytes: usize,
+    entries: HashMap<(PathBuf, [u8; 32]), DocCacheEntry>,
+}
+
+impl DocDecodeCache {
+    fn estimate_core_bytes(path: &Path, core: &CachedDocCore) -> usize {
+        path.as_os_str()
+            .len()
+            .saturating_add(96)
+            .saturating_add(core.text.len())
+            .saturating_add(core.hash.len())
+            .saturating_add(core.line_offsets.len().saturating_mul(std::mem::size_of::<usize>()))
+    }
+
+    pub(super) fn get(&mut self, canon: &Path, digest: [u8; 32]) -> Option<Arc<CachedDocCore>> {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        let seq = self.access_seq;
+        let key = (canon.to_path_buf(), digest);
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_access_seq = seq;
+        Some(Arc::clone(&entry.core))
+    }
+
+    pub(super) fn insert(&mut self, canon: PathBuf, digest: [u8; 32], core: Arc<CachedDocCore>) {
+        let approx_bytes = Self::estimate_core_bytes(&canon, &core);
+        if approx_bytes > MAX_DOC_CACHE_BYTES / 2 {
+            return;
+        }
+        self.access_seq = self.access_seq.wrapping_add(1);
+        let seq = self.access_seq;
+        let key = (canon, digest);
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_DOC_CACHE_ENTRIES
+                || self.total_bytes.saturating_add(approx_bytes) > MAX_DOC_CACHE_BYTES)
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_access_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.insert(
+            key,
+            DocCacheEntry {
+                core,
+                approx_bytes,
+                last_access_seq: seq,
+            },
+        );
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExploreIoParseStats {
@@ -609,6 +690,7 @@ pub(super) struct ExploreRuntimeMetrics {
     pub(super) tree_parses: AtomicU64,
     pub(super) span_cache_hits: AtomicU64,
     pub(super) span_cache: Mutex<SpanParseCache>,
+    pub(super) doc_cache: Mutex<DocDecodeCache>,
 }
 
 fn explore_compute_concurrency() -> usize {

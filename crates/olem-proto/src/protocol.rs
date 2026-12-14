@@ -1322,6 +1322,8 @@ pub enum DaemonRequest {
         worktree_root: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller_parent_pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        drop_spans: Vec<(String, usize, usize)>,
     },
     ExploreSession {
         session_id: String,
@@ -1422,7 +1424,7 @@ pub enum DaemonResponse {
         response: Option<ApplyResponse>,
     },
     Verify(VerifyResponse),
-    Impact(ImpactResponse),
+    Impact(Box<ImpactResponse>),
     CodeMode {
         result: CodeModeResponse,
     },
@@ -1504,6 +1506,81 @@ mod file_edit_inference_tests {
             r#"{"path":"a.rs","mode":"replace_lines","start_line":1,"end_line":1,"replacement":"x","target":"z"}"#,
         ] {
             assert!(serde_json::from_str::<FileEdit>(invalid).is_err(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
+    fn clear_session_reads_drop_spans_serde_backcompat() {
+        let legacy: DaemonRequest =
+            serde_json::from_str(r#"{"op":"clear_session_reads","session_id":"s1"}"#).unwrap();
+        match &legacy {
+            DaemonRequest::ClearSessionReads {
+                session_id,
+                drop_spans,
+                ..
+            } => {
+                assert_eq!(session_id.as_deref(), Some("s1"));
+                assert!(drop_spans.is_empty());
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        let encoded_empty = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !encoded_empty.contains("drop_spans"),
+            "empty drop_spans must be omitted on wire: {encoded_empty}"
+        );
+
+        let with_spans = DaemonRequest::ClearSessionReads {
+            session_id: Some("s1".into()),
+            worktree_root: None,
+            caller_parent_pid: None,
+            drop_spans: vec![("src/lib.rs".into(), 10, 42)],
+        };
+        let rt: DaemonRequest =
+            serde_json::from_str(&serde_json::to_string(&with_spans).unwrap()).unwrap();
+        match rt {
+            DaemonRequest::ClearSessionReads { drop_spans, .. } => {
+                assert_eq!(drop_spans, vec![("src/lib.rs".to_string(), 10, 42)]);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn daemon_response_impact_box_preserves_wire_format_and_bounds_enum_size() {
+        assert!(
+            std::mem::size_of::<DaemonResponse>() <= 1120,
+            "DaemonResponse grew unexpectedly to {} bytes",
+            std::mem::size_of::<DaemonResponse>()
+        );
+        let resp = DaemonResponse::Impact(Box::new(ImpactResponse {
+            exact_edges: vec![],
+            inferred_edges: vec![],
+            dynamic_candidates: vec![],
+            co_changes: vec![],
+            signature_changes: vec!["fn foo()".into()],
+            slice: None,
+            caller_slices: vec![],
+            affected_tests: vec!["tests/it.rs".into()],
+            suggested_checks: vec![],
+            historical_hints: vec![],
+            verify_report: None,
+            warnings: vec![],
+            duration_ms: 17,
+        }));
+        let json = serde_json::to_string(&resp).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(val["status"], "impact");
+        assert_eq!(val["duration_ms"], 17);
+        assert_eq!(val["affected_tests"], serde_json::json!(["tests/it.rs"]));
+
+        let parsed: DaemonResponse = serde_json::from_str(&json).unwrap();
+        match parsed {
+            DaemonResponse::Impact(inner) => {
+                assert_eq!(inner.duration_ms, 17);
+                assert_eq!(inner.signature_changes, vec!["fn foo()"]);
+            }
+            other => panic!("unexpected variant: {other:?}"),
         }
     }
 }
