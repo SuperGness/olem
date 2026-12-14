@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Component, Path};
 
 const ENV_TEMPLATE_NAMES: &[&str] = &[".env.example", ".env.sample", ".env.template", ".env.dist"];
 const ENV_SUFFIX_TEMPLATES: &[&str] = &["example.env", "sample.env", "template.env"];
@@ -118,36 +118,74 @@ fn sensitive_file_name(name: &str) -> bool {
     SSH_KEY_PREFIXES.iter().any(|p| name.starts_with(p)) && !name.ends_with(".pub")
 }
 
+#[inline]
+fn with_ascii_lower_str(raw: &str, f: impl FnOnce(&str) -> bool) -> bool {
+    if !raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        return f(raw);
+    }
+    if raw.len() <= 256 {
+        let mut buf = [0u8; 256];
+        buf[..raw.len()].copy_from_slice(raw.as_bytes());
+        buf[..raw.len()].make_ascii_lowercase();
+        // SAFETY: `raw` is valid UTF-8 and ASCII lowercasing preserves all UTF-8 byte boundaries.
+        let lowered = unsafe { std::str::from_utf8_unchecked(&buf[..raw.len()]) };
+        return f(lowered);
+    }
+    let owned = raw.to_ascii_lowercase();
+    f(&owned)
+}
+
 /// Returns true if a path targets credentials or secrets that must never enter model context.
+///
+/// Security classification notes:
+/// - Evaluates non-UTF-8 OS path components lossily (`to_string_lossy`) so invalid UTF-8 bytes
+///   cannot bypass secret-extension or `.env` checks (fail-closed for matching patterns).
+/// - Treats any ancestor directory matching `SECRET_DIRS` (`.ssh`, `.aws`, `.gnupg`, `.kube`) as
+///   sensitive at arbitrary nesting depth (e.g. `.ssh/sub/key`, `.aws/sso/cache/token.json`), plus
+///   `.docker/config.json` (and backup suffixes thereof).
+/// - Zero heap allocations for valid UTF-8 paths with filenames up to 256 bytes.
 pub fn is_sensitive_path(path: &Path) -> bool {
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if name.is_empty() {
+    let Some(os_name) = path.file_name() else {
+        return false;
+    };
+    let lossy_name = os_name.to_string_lossy();
+    if lossy_name.is_empty() {
         return false;
     }
-    if sensitive_file_name(&name) {
-        return true;
-    }
-    if let Some(parent) = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        && (SECRET_DIRS.contains(&parent.as_str())
-            || (parent == ".docker" && name == "config.json"))
-    {
-        return true;
-    }
-    let mut rest = name.as_str();
-    let mut stripped = false;
-    while let Some(next) = BACKUP_SUFFIXES.iter().find_map(|s| rest.strip_suffix(s)) {
-        rest = next;
-        stripped = true;
-    }
-    stripped && !rest.is_empty() && sensitive_file_name(rest)
+    with_ascii_lower_str(&lossy_name, |name| {
+        if sensitive_file_name(name) {
+            return true;
+        }
+        let mut rest = name;
+        let mut stripped = false;
+        while let Some(next) = BACKUP_SUFFIXES.iter().find_map(|s| rest.strip_suffix(s)) {
+            rest = next;
+            stripped = true;
+        }
+        if stripped && !rest.is_empty() && sensitive_file_name(rest) {
+            return true;
+        }
+        if let Some(parent) = path.parent() {
+            if let Some(imm) = parent.file_name()
+                && imm.to_string_lossy().eq_ignore_ascii_case(".docker")
+                && (name == "config.json" || (stripped && rest == "config.json"))
+            {
+                return true;
+            }
+            for comp in parent.components() {
+                if let Component::Normal(dir_os) = comp {
+                    let dir_name = dir_os.to_string_lossy();
+                    if SECRET_DIRS
+                        .iter()
+                        .any(|secret_dir| dir_name.eq_ignore_ascii_case(secret_dir))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    })
 }
 
 #[cfg(test)]
@@ -192,8 +230,34 @@ mod tests {
             ".pgpass",
             "credentials.yml",
             "vpn.ovpn",
+            ".ENV.LOCAL",
+            "Config/PROD.ENV",
+            ".SSH/known_hosts",
+            ".ssh/nested/work/custom_identity",
+            ".aws/sso/cache/abc123.txt",
+            ".gnupg/private-keys-v1.d/key.grip",
+            ".kube/clusters/prod/config",
+            ".docker/config.json.bak",
         ] {
             assert!(is_sensitive_path(Path::new(p)), "{p} should be sensitive");
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            for raw in [
+                &b"secret\xff.pem"[..],
+                &b".env.\xfflocal"[..],
+                &b".ssh/non_utf8_\xfe"[..],
+            ] {
+                let p = Path::new(OsStr::from_bytes(raw));
+                assert!(
+                    is_sensitive_path(p),
+                    "non-UTF-8 path {raw:?} should be classified sensitive"
+                );
+            }
+            let safe_non_utf8 = Path::new(OsStr::from_bytes(b"src/readme_\xff.md"));
+            assert!(!is_sensitive_path(safe_non_utf8));
         }
     }
 

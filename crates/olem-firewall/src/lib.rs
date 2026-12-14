@@ -2,7 +2,6 @@ use anyhow::Result;
 use olem_proto::{FIREWALL_SPILL_THRESHOLD_BYTES, FIREWALL_SUMMARY_TARGET_BYTES};
 use olem_store::StoreHandle;
 use regex::Regex;
-use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
@@ -11,8 +10,8 @@ mod context;
 mod redact;
 pub use context::ContextRedactor;
 pub use redact::{
-    redact_json_strings, redact_line_in_context, redact_line_texts, redact_secrets,
-    redact_secrets_cow, redact_secrets_keep_lines, redact_secrets_keep_lines_cow,
+    redact_line_in_context, redact_line_texts, redact_secrets, redact_secrets_cow,
+    redact_secrets_keep_lines, redact_secrets_keep_lines_cow,
 };
 
 pub const REDACTED_MARKER: &str = "<REDACTED_SECRET>";
@@ -46,6 +45,10 @@ fn clip_line(line: &str, max_chars: usize) -> Cow<'_, str> {
 
 /// Applies `clip_long_line` across every line of a multi-line payload.
 pub fn clip_long_lines(input: &str, max_chars: usize) -> String {
+    clip_long_lines_cow(input, max_chars).into_owned()
+}
+
+fn clip_long_lines_cow(input: &str, max_chars: usize) -> Cow<'_, str> {
     let mut changed = false;
     for l in input.lines() {
         if l.len() > max_chars && l.chars().count() > max_chars {
@@ -54,7 +57,7 @@ pub fn clip_long_lines(input: &str, max_chars: usize) -> String {
         }
     }
     if !changed {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len());
     for (idx, l) in input.lines().enumerate() {
@@ -63,10 +66,10 @@ pub fn clip_long_lines(input: &str, max_chars: usize) -> String {
         }
         out.push_str(&clip_line(l, max_chars));
     }
-    out
+    Cow::Owned(out)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct FoldedLog {
     pub text: String,
     pub raw_bytes: usize,
@@ -76,7 +79,7 @@ pub struct FoldedLog {
     pub redaction_count: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ProcessedOutput {
     pub text: String,
     pub raw_bytes: usize,
@@ -95,29 +98,56 @@ struct AnsiPatterns {
 fn patterns() -> &'static AnsiPatterns {
     static PATS: OnceLock<AnsiPatterns> = OnceLock::new();
     PATS.get_or_init(|| AnsiPatterns {
-        ansi: Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07").unwrap(),
+        ansi: Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").unwrap(),
     })
 }
 
-/// Strips ANSI terminal escape sequences (`CSI` and `OSC`) from text.
-pub fn strip_ansi_codes(input: &str) -> String {
-    if !input.contains('\x1b') {
-        return input.to_string();
+fn has_bare_carriage_return(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+            return true;
+        }
     }
-    patterns().ansi.replace_all(input, "").into_owned()
+    false
 }
 
-/// Strips ANSI control sequences and folds repetitive build/passing-test chatter
-/// AFTER redacting secrets, recording raw vs folded byte counts.
-pub fn redact_and_fold_log(raw_input: &str) -> FoldedLog {
-    let (redacted, redaction_count) = redact_secrets_cow(raw_input);
-    let raw_bytes = redacted.len();
-
-    let cleaned = if redacted.as_bytes().contains(&0x1b) {
-        patterns().ansi.replace_all(&redacted, "")
+fn normalize_ansi_and_cr(raw_input: &str) -> Cow<'_, str> {
+    let no_ansi = if raw_input.as_bytes().contains(&0x1b) {
+        patterns().ansi.replace_all(raw_input, "")
     } else {
-        Cow::Borrowed(redacted.as_ref())
+        Cow::Borrowed(raw_input)
     };
+    if !has_bare_carriage_return(&no_ansi) {
+        return no_ansi;
+    }
+    let mut out = String::with_capacity(no_ansi.len());
+    let trailing_nl = no_ansi.ends_with('\n');
+    let body = no_ansi.strip_suffix('\n').unwrap_or(&no_ansi);
+    for (idx, raw_line) in body.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let without_trailing_cr = raw_line.trim_end_matches('\r');
+        let final_seg = without_trailing_cr
+            .rsplit('\r')
+            .next()
+            .unwrap_or(without_trailing_cr);
+        out.push_str(final_seg);
+    }
+    if trailing_nl {
+        out.push('\n');
+    }
+    Cow::Owned(out)
+}
+
+/// Strips ANSI control sequences and collapses `\r` progress-bar overwrites BEFORE secret
+/// redaction (preventing escape/CR sequences from splitting credentials), then folds repetitive
+/// build/passing-test chatter while recording raw vs folded byte counts.
+pub fn redact_and_fold_log(raw_input: &str) -> FoldedLog {
+    let raw_bytes = raw_input.len();
+    let precleaned = normalize_ansi_and_cr(raw_input);
+    let (cleaned, redaction_count) = redact_secrets_cow(&precleaned);
 
     let mut out_lines = LogLines::default();
     let mut folded_noise_lines = 0usize;
@@ -147,8 +177,7 @@ pub fn redact_and_fold_log(raw_input: &str) -> FoldedLog {
     };
 
     for raw_line in cleaned.lines() {
-        // Handle carriage-return progress bars: keep only the final segment
-        let line = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim_end();
+        let line = raw_line.trim_end();
         let trimmed = line.trim();
 
         if is_build_noise_line(trimmed) {
@@ -276,19 +305,42 @@ fn starts_with_ascii_ignore_case(haystack: &str, prefix_lower: &[u8]) -> bool {
 }
 
 fn contains_diagnostic_signal(trimmed: &str) -> bool {
-    contains_ascii_ignore_case(trimmed, b"fail")
-        || contains_ascii_ignore_case(trimmed, b"error")
-        || contains_ascii_ignore_case(trimmed, b"warn")
-        || contains_ascii_ignore_case(trimmed, b"panic")
-        || contains_ascii_ignore_case(trimmed, b"assert")
-        || contains_ascii_ignore_case(trimmed, b"traceback")
+    let h = trimmed.as_bytes();
+    let len = h.len();
+    if len < 4 {
+        return false;
+    }
+    for i in 0..=len - 4 {
+        let rest = &h[i..];
+        match rest[0].to_ascii_lowercase() {
+            b'f' if rest.len() >= 4 && starts_with_ascii_ignore_case(&trimmed[i..], b"fail") => {
+                return true;
+            }
+            b'w' if rest.len() >= 4 && starts_with_ascii_ignore_case(&trimmed[i..], b"warn") => {
+                return true;
+            }
+            b'e' if rest.len() >= 5 && starts_with_ascii_ignore_case(&trimmed[i..], b"error") => {
+                return true;
+            }
+            b'p' if rest.len() >= 5 && starts_with_ascii_ignore_case(&trimmed[i..], b"panic") => {
+                return true;
+            }
+            b'a' if rest.len() >= 6 && starts_with_ascii_ignore_case(&trimmed[i..], b"assert") => {
+                return true;
+            }
+            b't' if rest.len() >= 9
+                && starts_with_ascii_ignore_case(&trimmed[i..], b"traceback") =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn is_build_noise_line(trimmed: &str) -> bool {
-    if contains_diagnostic_signal(trimmed) {
-        return false;
-    }
-    trimmed.starts_with("Compiling ")
+    let matches_prefix = trimmed.starts_with("Compiling ")
         || trimmed.starts_with("Downloading ")
         || trimmed.starts_with("Downloaded ")
         || trimmed.starts_with("Updating ")
@@ -302,18 +354,17 @@ fn is_build_noise_line(trimmed: &str) -> bool {
         || trimmed.starts_with("platform ")
         || trimmed.starts_with("rootdir:")
         || trimmed.starts_with("plugins:")
-        || (trimmed.starts_with("collected ") && trimmed.contains(" item"))
+        || (trimmed.starts_with("collected ") && trimmed.contains(" item"));
+    matches_prefix && !contains_diagnostic_signal(trimmed)
 }
 
 fn is_passing_test_line(trimmed: &str) -> bool {
-    if contains_diagnostic_signal(trimmed) {
-        return false;
-    }
-    (trimmed.starts_with("test ") && trimmed.ends_with(" ... ok"))
+    let matches_pass = (trimmed.starts_with("test ") && trimmed.ends_with(" ... ok"))
         || trimmed.starts_with("PASS ")
         || trimmed.starts_with("✓ ")
         || trimmed.starts_with("ok  \t")
-        || (trimmed.starts_with("--- PASS:"))
+        || trimmed.starts_with("--- PASS:");
+    matches_pass && !contains_diagnostic_signal(trimmed)
 }
 
 fn is_error_marker_line(line: &str) -> bool {
@@ -668,36 +719,35 @@ pub fn focus_failure_windows(text: &str, max_bytes: usize) -> String {
 }
 
 fn extract_file_groups(folded_text: &str) -> Vec<(String, Vec<&str>)> {
-    let mut order: Vec<String> = Vec::new();
-    let mut map: std::collections::HashMap<String, Vec<&str>> = std::collections::HashMap::new();
-    let mut cur_file: Option<String> = None;
+    let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut index_by_path: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut cur_group: Option<usize> = None;
 
     for line in folded_text.lines() {
         if let Some(rest) = line.strip_prefix("=== Slice ") {
-            let path = rest.split(':').next().unwrap_or("").trim().to_string();
+            let path = rest.split(':').next().unwrap_or("").trim();
             if !path.is_empty() {
-                if !map.contains_key(&path) {
-                    order.push(path.clone());
-                }
-                cur_file = Some(path);
+                let idx = *index_by_path.entry(path).or_insert_with(|| {
+                    let i = groups.len();
+                    groups.push((path.to_string(), Vec::new()));
+                    i
+                });
+                cur_group = Some(idx);
                 continue;
             }
         } else if let Some(rest) = line.strip_prefix("=== Outline ") {
-            let path = rest
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let path = rest.split_whitespace().next().unwrap_or("").trim();
             if !path.is_empty() {
-                if !map.contains_key(&path) {
-                    order.push(path.clone());
-                }
-                cur_file = Some(path);
+                let idx = *index_by_path.entry(path).or_insert_with(|| {
+                    let i = groups.len();
+                    groups.push((path.to_string(), Vec::new()));
+                    i
+                });
+                cur_group = Some(idx);
                 continue;
             }
         } else if line.starts_with("=== ") {
-            cur_file = None;
+            cur_group = None;
             continue;
         } else if let Some(colon1) = line.find(':') {
             let prefix = &line[..colon1];
@@ -705,32 +755,27 @@ fn extract_file_groups(folded_text: &str) -> Vec<(String, Vec<&str>)> {
             let has_line_num = after
                 .split(':')
                 .next()
-                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
             if has_line_num
                 && (prefix.contains('/') || prefix.contains('.'))
                 && !prefix.contains(' ')
             {
-                let path = prefix.to_string();
-                if !map.contains_key(&path) {
-                    order.push(path.clone());
-                }
-                map.entry(path).or_default().push(line);
+                let idx = *index_by_path.entry(prefix).or_insert_with(|| {
+                    let i = groups.len();
+                    groups.push((prefix.to_string(), Vec::new()));
+                    i
+                });
+                groups[idx].1.push(line);
                 continue;
             }
         }
 
-        if let Some(ref f) = cur_file {
-            map.entry(f.clone()).or_default().push(line);
+        if let Some(idx) = cur_group {
+            groups[idx].1.push(line);
         }
     }
 
-    order
-        .into_iter()
-        .map(|f| {
-            let lines = map.remove(&f).unwrap_or_default();
-            (f, lines)
-        })
-        .collect()
+    groups
 }
 
 fn build_bounded_summary(
@@ -827,26 +872,43 @@ fn build_bounded_summary(
     {
         let mut rrf_sec = String::from("--- Relevant FTS5 RRF Excerpts ---\n");
         for ch in &page.chunks {
+            let clipped = clip_long_lines_cow(&ch.content, MAX_SINGLE_LINE_CHARS);
             rrf_sec.push_str(&format!(
                 "[chunk {} | rrf={:.4}]\n{}\n",
                 ch.chunk_index,
                 ch.score,
-                truncate_utf8(&clip_long_lines(&ch.content, MAX_SINGLE_LINE_CHARS), 700)
+                truncate_utf8(&clipped, 700)
             ));
         }
         middle_sections.push(rrf_sec.trim_end().to_string());
     }
 
-    // BOTTOM (U-shaped tail): associated test summary / final status lines
-    let test_lines: Vec<String> = lines
-        .iter()
-        .filter(|l| {
-            let lo = l.to_ascii_lowercase();
-            lo.contains("test result:") || lo.contains(" ... failed") || lo.starts_with("failures:")
-        })
-        .take(6)
-        .map(|l| clip_long_line(l, MAX_SINGLE_LINE_CHARS))
-        .collect();
+    // BOTTOM (U-shaped tail): associated test summary / final status lines (allocation-free scan)
+    let mut test_lines: Vec<String> = Vec::new();
+    let mut last_result_line: Option<&str> = None;
+    let mut saw_result_in_head = false;
+    for &l in &lines {
+        let is_res = contains_ascii_ignore_case(l, b"test result:");
+        let is_fail = contains_ascii_ignore_case(l, b" ... failed")
+            || starts_with_ascii_ignore_case(l.trim_start(), b"failures:");
+        if is_res {
+            last_result_line = Some(l);
+        }
+        if (is_res || is_fail) && test_lines.len() < 6 {
+            if is_res {
+                saw_result_in_head = true;
+            }
+            test_lines.push(clip_long_line(l, MAX_SINGLE_LINE_CHARS));
+        }
+    }
+    if let Some(res_l) = last_result_line
+        && !saw_result_in_head
+    {
+        if test_lines.len() == 6 {
+            test_lines.pop();
+        }
+        test_lines.push(clip_long_line(res_l, MAX_SINGLE_LINE_CHARS));
+    }
     if !test_lines.is_empty() {
         bottom_sections.push(format!(
             "--- Associated Tests & Summary ---\n{}",
@@ -862,14 +924,46 @@ fn build_bounded_summary(
         bottom_sections.push(format!("--- Tail ---\n{tail}"));
     }
 
-    // Guarantee lossless top skeleton survives truncation if huge file count occurs
-    let combined = order_u_shaped(top_sections, middle_sections, bottom_sections);
-    let skeleton_end = combined
-        .find("\n\n--- Fair Per-File")
-        .or_else(|| combined.find("\n\n--- Relevant FTS5"))
-        .unwrap_or(0);
-    let cap = FIREWALL_SUMMARY_TARGET_BYTES.max(skeleton_end);
-    truncate_utf8(&combined, cap).to_string()
+    // Preserve BOTH lossless top sections AND U-shaped bottom test summary; fit middle into remaining budget.
+    let top_text = top_sections.join("\n");
+    let bottom_text = bottom_sections.join("\n");
+    let frame_bytes = top_text.len()
+        + if bottom_text.is_empty() {
+            0
+        } else {
+            2 + bottom_text.len()
+        };
+    let fitted_middle = if middle_sections.is_empty() {
+        Vec::new()
+    } else {
+        let mid_full = middle_sections.join("\n");
+        let avail = FIREWALL_SUMMARY_TARGET_BYTES.saturating_sub(frame_bytes + 2);
+        if avail >= mid_full.len() {
+            vec![mid_full]
+        } else if avail >= 64 {
+            let trimmed = truncate_utf8(&mid_full, avail).trim_end().to_string();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![trimmed]
+            }
+        } else {
+            Vec::new()
+        }
+    };
+    order_u_shaped(
+        if top_text.is_empty() {
+            Vec::new()
+        } else {
+            vec![top_text]
+        },
+        fitted_middle,
+        if bottom_text.is_empty() {
+            Vec::new()
+        } else {
+            vec![bottom_text]
+        },
+    )
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
@@ -909,6 +1003,7 @@ pub fn order_u_shaped(top: Vec<String>, middle: Vec<String>, bottom: Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn redacts_secrets_and_folds_verbose_build_noise() {
         let raw = "Compiling foo\n".repeat(400) + "error[E0308]: mismatched types with key sk-proj-1234567890abcdefghijklmnopqrstuvwxyzABCD\n";
@@ -916,5 +1011,72 @@ mod tests {
         assert!(n >= 1 && !safe.contains("sk-proj-1234567890"));
         let focused = focus_failure_windows(&safe, 512);
         assert!(focused.contains("error[E0308]"));
+    }
+
+    #[test]
+    fn redacts_secret_split_by_ansi_and_carriage_return() {
+        let raw = concat!(
+            "progress 10%\rpassword=\x1b[31mhunter2222\x1b[0m\n",
+            "Authorization: Bearer \x1b[32msk-proj-1234567890abcdefghijklmnop\x1b[0m\n",
+            "\x1b]8;;https://example.com\x1b\\api_token=\"ghp_1234567890abcdefghij123456\"\x1b]8;;\x1b\\\n",
+            "secret=sk-proj-99999999999999999999999999\rstatus: done\r\n",
+            "db_password=trailing_cr_secret\r"
+        );
+        let folded = redact_and_fold_log(raw);
+        assert_eq!(folded.raw_bytes, raw.len());
+        assert!(folded.redaction_count >= 4, "expected >=4 redactions, got {}: {}", folded.redaction_count, folded.text);
+        for leaked in [
+            "hunter2222",
+            "sk-proj-1234567890",
+            "ghp_1234567890",
+            "sk-proj-9999999999",
+            "trailing_cr_secret",
+        ] {
+            assert!(!folded.text.contains(leaked), "leaked {leaked} in:\n{}", folded.text);
+        }
+        assert!(folded.text.contains("status: done"), "final CR segment preserved");
+    }
+
+    #[test]
+    fn bounded_summary_preserves_u_shaped_bottom_test_result_under_truncation() {
+        let mut body = String::new();
+        for i in 0..80 {
+            let _ = writeln!(body, "crates/pkg_{i:02}/src/lib.rs:{}: warning: unused item {i}", i + 10);
+        }
+        for i in 0..12 {
+            let _ = writeln!(body, "test suite::failing_case_{i} ... FAILED");
+        }
+        body.push_str("error[E0308]: mismatched types in crates/pkg_00/src/lib.rs:12\n");
+        for i in 0..120 {
+            let _ = writeln!(body, "detail_context_line_{i}: expected usize, found &str in expression_{i}");
+        }
+        body.push_str("test result: FAILED. 42 passed; 12 failed; 0 ignored\n");
+        assert!(body.len() > FIREWALL_SPILL_THRESHOLD_BYTES);
+
+        let rrf = olem_proto::SpillPage {
+            spill_id: "sp-1".into(),
+            total_chunks: 4,
+            offset: 0,
+            chunks: vec![
+                olem_proto::SpillChunkView {
+                    chunk_index: 0,
+                    score: 1.25,
+                    content: "x".repeat(1200),
+                },
+                olem_proto::SpillChunkView {
+                    chunk_index: 1,
+                    score: 0.95,
+                    content: "y".repeat(1200),
+                },
+            ],
+        };
+        let summary = build_bounded_summary(&body, Some(("sp-1", 4)), Some(&rrf));
+        assert!(summary.contains("--- File Skeleton (80 files, lossless) ---"), "{summary}");
+        assert!(summary.contains("--- First Error Context ---"), "{summary}");
+        assert!(summary.contains("--- Associated Tests & Summary ---"), "{summary}");
+        assert!(
+            summary.ends_with("test result: FAILED. 42 passed; 12 failed; 0 ignored"),
+            "bottom U-shaped test result must survive truncation:\n{summary}"
+        );
     }
 }

@@ -9,12 +9,15 @@ struct Patterns {
     pem_block: Regex,
     pem_truncated: Regex,
     url_credentials: Regex,
+    direct_token_prefilter: Regex,
     direct_tokens: Vec<Regex>,
+    auth_prefilter: Regex,
     auth_header: Regex,
     auth_digest: Regex,
     xml_element: Regex,
     xml_attr: Regex,
     cli_flag: Regex,
+    cli_tools_prefilter: Regex,
     cli_mysql: Regex,
     cli_curl: Regex,
     cli_sshpass: Regex,
@@ -28,7 +31,7 @@ fn prefilter() -> &'static Regex {
     static PRE: OnceLock<Regex> = OnceLock::new();
     PRE.get_or_init(|| {
         Regex::new(
-            r"(?i-u)pass|pw|secret|token|key|salt|auth|cred|cookie|database_url|conn|bearer|sshpass|curl|mysql|://|-----BEGIN|AKIA|ASIA|eyJ|xox|gh[pousr]_|github_pat|npm_|SG\.|AIza|glpat|hooks\.slack|sk-|sk_|rk_",
+            r"(?i-u)pass(?:word|wd|phrase|(?-u:\b))|pw|secret|token|key|salt|auth|cred|cookie|database_url|conn|bearer|sshpass|curl|mysql|://|-----BEGIN|AKIA|ASIA|eyJ|xox|gh[pousr]_|github_pat|npm_|SG\.|AIza|glpat|hooks\.slack|sk-|sk_|rk_",
         )
         .unwrap()
     })
@@ -49,6 +52,10 @@ fn patterns() -> &'static Patterns {
             r#"([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@"'<>]*:)([^@\s/"'<>]{1,128})(@)"#,
         )
         .unwrap(),
+        direct_token_prefilter: Regex::new(
+            r"(?-u)AKIA|ASIA|sk-|gh[pousr]_|github_pat_|xox[baprs]-|eyJ|[Bb][Ee][Aa][Rr][Ee][Rr]\s|[sr]k_(?:live|test)_|AIza|glpat-|npm_|SG\.|hooks\.slack\.com",
+        )
+        .unwrap(),
         direct_tokens: vec![
             Regex::new(r"(?-u:\b)(?:AKIA|ASIA)[0-9A-Z]{16}(?-u:\b)").unwrap(),
             Regex::new(r"(?-u:\b)sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}(?-u:\b)").unwrap(),
@@ -64,6 +71,7 @@ fn patterns() -> &'static Patterns {
             Regex::new(r"(?-u:\b)SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}").unwrap(),
             Regex::new(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+").unwrap(),
         ],
+        auth_prefilter: Regex::new(r"(?i-u)authorization").unwrap(),
         auth_header: Regex::new(
             r#"(?i)(authorization["']?[ \t]*[:=][ \t]*["']?(?:Basic|Token)[ \t]+)([A-Za-z0-9+/=._~-]{6,})"#,
         )
@@ -82,6 +90,10 @@ fn patterns() -> &'static Patterns {
         .unwrap(),
         cli_flag: Regex::new(
             r#"(?i)(--[A-Za-z0-9-]*?(?:password|passwd|passphrase|token|secret|api-key|apikey)[ \t]+)("[^"\r\n]{3,}"|'[^'\r\n]{3,}'|[^\s"']{4,})"#,
+        )
+        .unwrap(),
+        cli_tools_prefilter: Regex::new(
+            r"(?i-u)\b(?:mysql|mysqldump|mysqladmin|curl|sshpass)\b",
         )
         .unwrap(),
         cli_mysql: Regex::new(
@@ -547,6 +559,9 @@ impl YamlBlock {
             }
             self.key = None;
         }
+        if !body.contains(':') {
+            return None;
+        }
         let pats = patterns();
         if let Some(caps) = pats.yaml_key_line.captures(body)
             && pats.secret_word.is_match(&caps[2])
@@ -597,95 +612,111 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
     let mut count = 0usize;
     let mut cur: Cow<str> = Cow::Borrowed(input);
 
-    cur = replace_regex(&pats.pem_block, cur, |c| {
-        count += 1;
-        marker_with_lines(&c[0], keep_lines)
-    });
-    cur = replace_regex(&pats.pem_truncated, cur, |c| {
-        count += 1;
-        marker_with_lines(&c[0], keep_lines)
-    });
-    cur = replace_regex_lazy(&pats.url_credentials, cur, |caps| {
-        if caps[2].contains(REDACTED_MARKER) {
-            None
-        } else {
+    if cur.contains("-----BEGIN") {
+        cur = replace_regex(&pats.pem_block, cur, |c| {
             count += 1;
-            Some(format!("{}{}{}", &caps[1], REDACTED_MARKER, &caps[3]))
-        }
-    });
-    for rx in &pats.direct_tokens {
-        cur = replace_regex(rx, cur, |_| {
+            marker_with_lines(&c[0], keep_lines)
+        });
+        cur = replace_regex(&pats.pem_truncated, cur, |c| {
             count += 1;
-            REDACTED_MARKER.to_string()
+            marker_with_lines(&c[0], keep_lines)
         });
     }
-    cur = replace_regex(&pats.auth_header, cur, |caps| {
-        count += 1;
-        format!("{}{}", &caps[1], REDACTED_MARKER)
-    });
-    cur = replace_regex_lazy(&pats.auth_digest, cur, |caps| {
-        if caps[2].contains(REDACTED_MARKER) {
-            None
-        } else {
-            count += 1;
-            Some(format!("{}{}", &caps[1], REDACTED_MARKER))
-        }
-    });
-
-    cur = replace_regex_lazy(&pats.xml_element, cur, |caps| {
-        let local = &caps[2];
-        let value = caps[3].trim();
-        let closing_ok = caps[4]
-            .to_ascii_lowercase()
-            .contains(&local.to_ascii_lowercase());
-        if !closing_ok
-            || !pats.secret_word.is_match(local)
-            || is_non_secret_key_name(local)
-            || value.is_empty()
-            || value.contains(REDACTED_MARKER)
-            || value.starts_with(['$', '%', '{'])
-        {
-            return None;
-        }
-        count += 1;
-        Some(format!("{}{}{}", &caps[1], REDACTED_MARKER, &caps[4]))
-    });
-    cur = replace_regex_lazy(&pats.xml_attr, cur, |caps| {
-        let value = caps[4].trim();
-        if is_non_secret_key_name(&caps[2])
-            || value.is_empty()
-            || value.contains(REDACTED_MARKER)
-            || value.starts_with(['$', '%', '{'])
-        {
-            return None;
-        }
-        count += 1;
-        Some(format!(
-            "{}{}{}{}{}",
-            &caps[1], &caps[2], &caps[3], REDACTED_MARKER, &caps[5]
-        ))
-    });
-
-    cur = replace_regex_lazy(&pats.cli_flag, cur, |caps| {
-        let val = &caps[2];
-        let first = val.trim_start_matches(['"', '\'']);
-        if first.starts_with(['-', '$', '<']) || val.contains(REDACTED_MARKER) {
-            return None;
-        }
-        count += 1;
-        Some(format!("{}{}", &caps[1], REDACTED_MARKER))
-    });
-    for rx in [&pats.cli_mysql, &pats.cli_curl, &pats.cli_sshpass] {
-        cur = replace_regex_lazy(rx, cur, |caps| {
+    if cur.contains("://") {
+        cur = replace_regex_lazy(&pats.url_credentials, cur, |caps| {
             if caps[2].contains(REDACTED_MARKER) {
+                None
+            } else {
+                count += 1;
+                Some(format!("{}{}{}", &caps[1], REDACTED_MARKER, &caps[3]))
+            }
+        });
+    }
+    if pats.direct_token_prefilter.is_match(&cur) {
+        for rx in &pats.direct_tokens {
+            cur = replace_regex(rx, cur, |_| {
+                count += 1;
+                REDACTED_MARKER.to_string()
+            });
+        }
+    }
+    if pats.auth_prefilter.is_match(&cur) {
+        cur = replace_regex(&pats.auth_header, cur, |caps| {
+            count += 1;
+            format!("{}{}", &caps[1], REDACTED_MARKER)
+        });
+        cur = replace_regex_lazy(&pats.auth_digest, cur, |caps| {
+            if caps[2].contains(REDACTED_MARKER) {
+                None
+            } else {
+                count += 1;
+                Some(format!("{}{}", &caps[1], REDACTED_MARKER))
+            }
+        });
+    }
+
+    if cur.contains("</") {
+        cur = replace_regex_lazy(&pats.xml_element, cur, |caps| {
+            let local = &caps[2];
+            let value = caps[3].trim();
+            let closing_ok = caps[4]
+                .to_ascii_lowercase()
+                .contains(&local.to_ascii_lowercase());
+            if !closing_ok
+                || !pats.secret_word.is_match(local)
+                || is_non_secret_key_name(local)
+                || value.is_empty()
+                || value.contains(REDACTED_MARKER)
+                || value.starts_with(['$', '%', '{'])
+            {
+                return None;
+            }
+            count += 1;
+            Some(format!("{}{}{}", &caps[1], REDACTED_MARKER, &caps[4]))
+        });
+    }
+    if cur.contains('<') && cur.contains('=') {
+        cur = replace_regex_lazy(&pats.xml_attr, cur, |caps| {
+            let value = caps[4].trim();
+            if is_non_secret_key_name(&caps[2])
+                || value.is_empty()
+                || value.contains(REDACTED_MARKER)
+                || value.starts_with(['$', '%', '{'])
+            {
+                return None;
+            }
+            count += 1;
+            Some(format!(
+                "{}{}{}{}{}",
+                &caps[1], &caps[2], &caps[3], REDACTED_MARKER, &caps[5]
+            ))
+        });
+    }
+
+    if cur.contains("--") {
+        cur = replace_regex_lazy(&pats.cli_flag, cur, |caps| {
+            let val = &caps[2];
+            let first = val.trim_start_matches(['"', '\'']);
+            if first.starts_with(['-', '$', '<']) || val.contains(REDACTED_MARKER) {
                 return None;
             }
             count += 1;
             Some(format!("{}{}", &caps[1], REDACTED_MARKER))
         });
     }
+    if cur.contains('-') && pats.cli_tools_prefilter.is_match(&cur) {
+        for rx in [&pats.cli_mysql, &pats.cli_curl, &pats.cli_sshpass] {
+            cur = replace_regex_lazy(rx, cur, |caps| {
+                if caps[2].contains(REDACTED_MARKER) {
+                    return None;
+                }
+                count += 1;
+                Some(format!("{}{}", &caps[1], REDACTED_MARKER))
+            });
+        }
+    }
 
-    let kv_result = {
+    let kv_result = if cur.contains('=') || cur.contains(':') {
         let text: &str = &cur;
         let mut kv_count = 0usize;
         let mut out: Option<String> = None;
@@ -712,13 +743,17 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
             buf.push_str(&text[last_end..]);
             (buf, kv_count)
         })
+    } else {
+        None
     };
     if let Some((s, n)) = kv_result {
         count += n;
         cur = Cow::Owned(s);
     }
 
-    cur = redact_yaml_blocks(cur, &mut count);
+    if cur.contains(':') {
+        cur = redact_yaml_blocks(cur, &mut count);
+    }
     (cur, count)
 }
 
@@ -795,22 +830,6 @@ pub fn redact_line_in_context<S: AsRef<str>>(
     (last != lines[line_no - 1].as_ref()).then(|| last.to_string())
 }
 
-/// Applies [`redact_secrets`] to every string leaf (never object keys), returning the redaction count.
-pub fn redact_json_strings(value: &mut serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::String(s) => {
-            let (out, n) = redact_core(s, false);
-            if n > 0 {
-                *s = out.into_owned();
-            }
-            n
-        }
-        serde_json::Value::Array(items) => items.iter_mut().map(redact_json_strings).sum(),
-        serde_json::Value::Object(map) => map.values_mut().map(redact_json_strings).sum(),
-        _ => 0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,5 +841,32 @@ mod tests {
         let yaml = "db:\n  password: |\n    super-secret-value-12345\n  port: 5432\n";
         let (y_out, yn) = redact_secrets_keep_lines(yaml);
         assert!(yn >= 1 && !y_out.contains("super-secret-value") && y_out.contains("port: 5432"));
+    }
+
+    #[test]
+    fn prefilter_borrows_clean_passing_test_logs_and_catches_all_pass_variants() {
+        let mut clean_log = String::new();
+        for i in 0..500 {
+            clean_log.push_str(&format!("test suite::case_{i} ... ok\n"));
+        }
+        clean_log.push_str("test result: ok. 500 passed; 0 failed; 0 ignored\n500 passing (12ms)\n");
+        let (cow, count) = redact_secrets_cow(&clean_log);
+        assert_eq!(count, 0);
+        assert!(matches!(cow, Cow::Borrowed(_)), "clean 'passed'/'passing' log must borrow without regex allocation");
+
+        for sample in [
+            "pass = \"s3cr3t-value-99\"",
+            "passwd = \"s3cr3t-value-99\"",
+            "password = \"s3cr3t-value-99\"",
+            "passphrase = \"s3cr3t-value-99\"",
+            "sshpass -p hunter2222 ssh user@host",
+            "--password my-super-secret",
+            "<password>xml-secret-value</password>",
+            "postgres://admin:urlsecret123@db.internal:5432/app",
+            "Authorization: Bearer sk-proj-1234567890abcdefghijklmnop",
+        ] {
+            let (redacted, n) = redact_secrets(sample);
+            assert!(n >= 1 && redacted.contains(REDACTED_MARKER), "failed to redact: {sample} -> {redacted}");
+        }
     }
 }
