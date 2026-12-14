@@ -56,61 +56,72 @@ impl GrammarId {
     }
 
     pub fn from_path(path: &Path) -> Self {
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase());
-        match ext.as_deref() {
-            Some("rs") => Self::Rust,
-            Some("ts" | "mts" | "cts") => Self::TypeScript,
-            Some("tsx") => Self::Tsx,
-            Some("js" | "jsx" | "mjs" | "cjs") => Self::JavaScript,
-            Some("py" | "pyi") => Self::Python,
-            Some("go") => Self::Go,
-            Some("java") => Self::Java,
-            Some("c" | "h") => Self::C,
-            Some("cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx") => Self::Cpp,
-            Some("sh" | "bash" | "zsh") => Self::Bash,
-            Some("vue") => Self::Vue,
-            Some("svelte") => Self::Svelte,
-            Some("cs") => Self::CSharp,
-            Some("kt" | "kts") => Self::Kotlin,
-            Some("swift") => Self::Swift,
-            Some("rb") => Self::Ruby,
-            Some("php") => Self::Php,
-            Some("md" | "mdx") => Self::Markdown,
-            Some("json" | "jsonc") => Self::Json,
-            Some("yml" | "yaml") => Self::Yaml,
-            Some("toml") => Self::Toml,
-            Some("sql") => Self::Sql,
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            return Self::PlainText;
+        };
+        if ext.len() > 8 {
+            return Self::PlainText;
+        }
+        let mut buf = [0u8; 8];
+        buf[..ext.len()].copy_from_slice(ext.as_bytes());
+        buf[..ext.len()].make_ascii_lowercase();
+        match &buf[..ext.len()] {
+            b"rs" => Self::Rust,
+            b"ts" | b"mts" | b"cts" => Self::TypeScript,
+            b"tsx" => Self::Tsx,
+            b"js" | b"jsx" | b"mjs" | b"cjs" => Self::JavaScript,
+            b"py" | b"pyi" => Self::Python,
+            b"go" => Self::Go,
+            b"java" => Self::Java,
+            b"c" | b"h" => Self::C,
+            b"cc" | b"cpp" | b"cxx" | b"hpp" | b"hh" | b"hxx" => Self::Cpp,
+            b"sh" | b"bash" | b"zsh" => Self::Bash,
+            b"vue" => Self::Vue,
+            b"svelte" => Self::Svelte,
+            b"cs" => Self::CSharp,
+            b"kt" | b"kts" => Self::Kotlin,
+            b"swift" => Self::Swift,
+            b"rb" => Self::Ruby,
+            b"php" => Self::Php,
+            b"md" | b"mdx" => Self::Markdown,
+            b"json" | b"jsonc" => Self::Json,
+            b"yml" | b"yaml" => Self::Yaml,
+            b"toml" => Self::Toml,
+            b"sql" => Self::Sql,
             _ => Self::PlainText,
         }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        match name.to_ascii_lowercase().as_str() {
-            "rust" | "rs" => Some(Self::Rust),
-            "typescript" | "ts" => Some(Self::TypeScript),
-            "tsx" => Some(Self::Tsx),
-            "javascript" | "js" | "jsx" => Some(Self::JavaScript),
-            "python" | "py" => Some(Self::Python),
-            "go" | "golang" => Some(Self::Go),
-            "java" => Some(Self::Java),
-            "c" => Some(Self::C),
-            "cpp" | "c++" | "cxx" => Some(Self::Cpp),
-            "bash" | "sh" | "shell" => Some(Self::Bash),
-            "vue" => Some(Self::Vue),
-            "svelte" => Some(Self::Svelte),
-            "csharp" | "c#" | "c_sharp" | "cs" => Some(Self::CSharp),
-            "kotlin" | "kt" => Some(Self::Kotlin),
-            "swift" => Some(Self::Swift),
-            "ruby" | "rb" => Some(Self::Ruby),
-            "php" => Some(Self::Php),
-            "markdown" | "md" | "mdx" => Some(Self::Markdown),
-            "json" | "jsonc" => Some(Self::Json),
-            "yaml" | "yml" => Some(Self::Yaml),
-            "toml" => Some(Self::Toml),
-            "sql" => Some(Self::Sql),
+        if name.len() > 16 {
+            return None;
+        }
+        let mut buf = [0u8; 16];
+        buf[..name.len()].copy_from_slice(name.as_bytes());
+        buf[..name.len()].make_ascii_lowercase();
+        match &buf[..name.len()] {
+            b"rust" | b"rs" => Some(Self::Rust),
+            b"typescript" | b"ts" => Some(Self::TypeScript),
+            b"tsx" => Some(Self::Tsx),
+            b"javascript" | b"js" | b"jsx" => Some(Self::JavaScript),
+            b"python" | b"py" => Some(Self::Python),
+            b"go" | b"golang" => Some(Self::Go),
+            b"java" => Some(Self::Java),
+            b"c" => Some(Self::C),
+            b"cpp" | b"c++" | b"cxx" => Some(Self::Cpp),
+            b"bash" | b"sh" | b"shell" => Some(Self::Bash),
+            b"vue" => Some(Self::Vue),
+            b"svelte" => Some(Self::Svelte),
+            b"csharp" | b"c#" | b"c_sharp" | b"cs" => Some(Self::CSharp),
+            b"kotlin" | b"kt" => Some(Self::Kotlin),
+            b"swift" => Some(Self::Swift),
+            b"ruby" | b"rb" => Some(Self::Ruby),
+            b"php" => Some(Self::Php),
+            b"markdown" | b"md" | b"mdx" => Some(Self::Markdown),
+            b"json" | b"jsonc" => Some(Self::Json),
+            b"yaml" | b"yml" => Some(Self::Yaml),
+            b"toml" => Some(Self::Toml),
+            b"sql" => Some(Self::Sql),
             _ => None,
         }
     }

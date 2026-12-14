@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 /// Strips Windows Win32 verbatim prefixes (`\\?\C:\...` and `\\?\UNC\server\share`) from a path string.
 pub fn strip_windows_verbatim_prefix_str(s: &str) -> Option<String> {
-    if s.len() >= 8 && s[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    if s.as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(br"\\?\UNC\"))
+    {
         return Some(format!(r"\\{}", &s[8..]));
     }
     if let Some(rest) = s.strip_prefix(r"\\?\") {
@@ -117,12 +120,20 @@ pub fn parse_file_uri_str_for_platform(raw: &str, windows_platform: bool) -> Opt
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file://"))
+    {
         let rest = trimmed[7..].split(['?', '#']).next().unwrap_or("");
         if rest.starts_with('/') {
             return decode_file_uri_path_part(rest, windows_platform);
         }
-        if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
+        if rest
+            .as_bytes()
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"localhost/"))
+        {
             return decode_file_uri_path_part(&rest[9..], windows_platform);
         }
         let decoded = percent_decode_utf8(rest)?;
@@ -138,9 +149,10 @@ pub fn parse_file_uri_str_for_platform(raw: &str, windows_platform: bool) -> Opt
             format!("//{decoded}")
         });
     }
-    if trimmed.len() >= 6
-        && trimmed[..5].eq_ignore_ascii_case("file:")
-        && trimmed.as_bytes()[5] == b'/'
+    if trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|p| p[..5].eq_ignore_ascii_case(b"file:") && p[5] == b'/')
     {
         let rest = trimmed[5..].split(['?', '#']).next().unwrap_or("");
         return decode_file_uri_path_part(rest, windows_platform);
@@ -742,7 +754,8 @@ pub fn is_pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         // SAFETY: signal 0 only checks process existence/permission without delivering a signal.
-        unsafe { libc::kill(pid as i32, 0) == 0 }
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
     #[cfg(windows)]
     {
@@ -841,63 +854,65 @@ pub fn discover_repo_fast(start: &Path) -> RepoIdentity {
     let mut cur: Option<&Path> = Some(canonical_start.as_path());
     while let Some(dir) = cur {
         let dot_git = dir.join(".git");
-        if dot_git.is_dir() {
-            let worktree_root = normalize_canon_path(dir);
-            let common_dir = normalize_canon_path(&dot_git);
-            let git_dir = common_dir.clone();
-            let repo_id = blake3::hash(common_dir.to_string_lossy().as_bytes())
-                .to_hex()
-                .to_string();
-            let worktree_id = blake3::hash(worktree_root.to_string_lossy().as_bytes())
-                .to_hex()
-                .to_string();
-            return RepoIdentity {
-                worktree_root,
-                common_dir,
-                git_dir,
-                repo_id,
-                worktree_id,
-                is_git_repo: true,
-                is_linked_worktree: false,
-            };
-        } else if dot_git.is_file()
-            && let Ok(raw) = fs::read_to_string(&dot_git)
-            && let Some(rest) = raw.trim().strip_prefix("gitdir:")
-        {
-            let gd_raw = PathBuf::from(rest.trim());
-            let gd_resolved = if gd_raw.is_absolute() {
-                gd_raw
-            } else {
-                dir.join(gd_raw)
-            };
-            let git_dir = normalize_canon_path(&gd_resolved);
-            let common_dir = if let Ok(cd_str) = fs::read_to_string(git_dir.join("commondir")) {
-                let cd_raw = PathBuf::from(cd_str.trim());
-                let cd_resolved = if cd_raw.is_absolute() {
-                    cd_raw
-                } else {
-                    git_dir.join(cd_raw)
+        if let Ok(meta) = fs::metadata(&dot_git) {
+            if meta.is_dir() {
+                let worktree_root = dir.to_path_buf();
+                let common_dir = normalize_canon_path(&dot_git);
+                let git_dir = common_dir.clone();
+                let repo_id = blake3::hash(common_dir.to_string_lossy().as_bytes())
+                    .to_hex()
+                    .to_string();
+                let worktree_id = blake3::hash(worktree_root.to_string_lossy().as_bytes())
+                    .to_hex()
+                    .to_string();
+                return RepoIdentity {
+                    worktree_root,
+                    common_dir,
+                    git_dir,
+                    repo_id,
+                    worktree_id,
+                    is_git_repo: true,
+                    is_linked_worktree: false,
                 };
-                normalize_canon_path(&cd_resolved)
-            } else {
-                git_dir.clone()
-            };
-            let worktree_root = normalize_canon_path(dir);
-            let repo_id = blake3::hash(common_dir.to_string_lossy().as_bytes())
-                .to_hex()
-                .to_string();
-            let worktree_id = blake3::hash(worktree_root.to_string_lossy().as_bytes())
-                .to_hex()
-                .to_string();
-            return RepoIdentity {
-                worktree_root,
-                common_dir,
-                git_dir,
-                repo_id,
-                worktree_id,
-                is_git_repo: true,
-                is_linked_worktree: true,
-            };
+            } else if meta.is_file()
+                && let Ok(raw) = fs::read_to_string(&dot_git)
+                && let Some(rest) = raw.trim().strip_prefix("gitdir:")
+            {
+                let gd_raw = PathBuf::from(rest.trim());
+                let gd_resolved = if gd_raw.is_absolute() {
+                    gd_raw
+                } else {
+                    dir.join(gd_raw)
+                };
+                let git_dir = normalize_canon_path(&gd_resolved);
+                let common_dir = if let Ok(cd_str) = fs::read_to_string(git_dir.join("commondir")) {
+                    let cd_raw = PathBuf::from(cd_str.trim());
+                    let cd_resolved = if cd_raw.is_absolute() {
+                        cd_raw
+                    } else {
+                        git_dir.join(cd_raw)
+                    };
+                    normalize_canon_path(&cd_resolved)
+                } else {
+                    git_dir.clone()
+                };
+                let worktree_root = dir.to_path_buf();
+                let repo_id = blake3::hash(common_dir.to_string_lossy().as_bytes())
+                    .to_hex()
+                    .to_string();
+                let worktree_id = blake3::hash(worktree_root.to_string_lossy().as_bytes())
+                    .to_hex()
+                    .to_string();
+                return RepoIdentity {
+                    worktree_root,
+                    common_dir,
+                    git_dir,
+                    repo_id,
+                    worktree_id,
+                    is_git_repo: true,
+                    is_linked_worktree: true,
+                };
+            }
         }
         cur = dir.parent();
     }
@@ -1055,6 +1070,30 @@ mod tests {
         assert_eq!(
             parse_file_uri_str_for_platform("http://localhost:8080/x", true),
             None
+        );
+        // Non-ASCII / multibyte boundaries at byte indices 5, 7, 8, 10 must never panic
+        for cjk in ["/home/张三", "/tmp/日本", "/a/é/b", "日本/repo", "file:é"] {
+            assert_eq!(
+                parse_file_uri_str_for_platform(cjk, false).as_deref(),
+                Some(cjk)
+            );
+            assert_eq!(strip_windows_verbatim_prefix_str(cjk), None);
+        }
+        assert_eq!(
+            parse_file_uri_str_for_platform("file:///tmp/日本/a.rs", false).as_deref(),
+            Some("/tmp/日本/a.rs")
+        );
+        assert_eq!(
+            parse_file_uri_str_for_platform("file://张三host/share/日本", false).as_deref(),
+            Some("//张三host/share/日本")
+        );
+        assert_eq!(
+            parse_file_uri_str_for_platform("file:/tmp/日本", false).as_deref(),
+            Some("/tmp/日本")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\UNC\server\张三").as_deref(),
+            Some(r"\\server\张三")
         );
     }
 }

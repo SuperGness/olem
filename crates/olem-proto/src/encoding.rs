@@ -1,6 +1,7 @@
 use encoding_rs::{Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::io::Read;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,16 +20,36 @@ impl LineEnding {
     }
 }
 
-/// Reads a caller-supplied path only if it is a regular file, so FIFOs, sockets and
-/// device nodes inside a workspace cannot block the reader.
-pub fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
-    if !std::fs::metadata(path)?.is_file() {
+/// Opens and reads a caller-supplied path only if the opened descriptor is a regular file,
+/// returning both its raw bytes and `Metadata` in a single `open` + `fstat` pass so FIFOs,
+/// sockets, and device nodes inside a workspace cannot block the reader via `stat`->`open` TOCTOU.
+pub fn read_regular_file_with_metadata(
+    path: &Path,
+) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("'{}' is not a regular file", path.display()),
         ));
     }
-    std::fs::read(path)
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut buf)?;
+    Ok((buf, meta))
+}
+
+/// Reads a caller-supplied path only if it is a regular file, so FIFOs, sockets and
+/// device nodes inside a workspace cannot block the reader.
+pub fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_regular_file_with_metadata(path).map(|(bytes, _)| bytes)
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +60,7 @@ pub struct DecodedFile {
     pub line_ending: LineEnding,
     pub had_decode_errors: bool,
     pub mixed_line_endings: bool,
+    encoding: &'static Encoding,
     raw_mixed_text: Option<String>,
 }
 
@@ -51,6 +73,7 @@ impl DecodedFile {
             line_ending: LineEnding::Lf,
             had_decode_errors: false,
             mixed_line_endings: false,
+            encoding: UTF_8,
             raw_mixed_text: None,
         }
     }
@@ -58,7 +81,44 @@ impl DecodedFile {
     /// Decodes raw bytes preserving original encoding (UTF-8 / BOM / UTF-16 / GB18030) and line endings,
     /// flagging binary NUL bytes or lossy decode round-trips so edits never silently corrupt files.
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        let (encoding, slice, has_utf8_bom, mut had_decode_errors) = select_encoding(bytes);
+        let (has_utf8_bom, body) = if let Some(stripped) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            (true, stripped)
+        } else {
+            (false, bytes)
+        };
+
+        // Single-pass fast path for valid UTF-8 (with or without BOM): avoids re-validating via
+        // `encoding_rs` and avoids allocating a discarded intermediate `String` on pure-CRLF files.
+        if (has_utf8_bom || (!bytes.starts_with(&[0xFF, 0xFE]) && !bytes.starts_with(&[0xFE, 0xFF])))
+            && let Ok(valid) = std::str::from_utf8(body)
+        {
+            let had_decode_errors = body.contains(&0);
+            let (text, line_ending, raw_mixed_text) = if valid.as_bytes().contains(&b'\r') {
+                let normalized = valid.replace("\r\n", "\n");
+                let crlf = valid.len() - normalized.len();
+                let total_lf = normalized.bytes().filter(|&b| b == b'\n').count();
+                let mixed = crlf > 0 && crlf < total_lf;
+                (
+                    normalized,
+                    line_ending_from_counts(crlf, total_lf),
+                    mixed.then(|| valid.to_owned()),
+                )
+            } else {
+                (valid.to_owned(), LineEnding::Lf, None)
+            };
+            return Self {
+                text,
+                encoding_name: UTF_8.name().to_string(),
+                has_utf8_bom,
+                line_ending,
+                had_decode_errors,
+                mixed_line_endings: raw_mixed_text.is_some(),
+                encoding: UTF_8,
+                raw_mixed_text,
+            };
+        }
+
+        let (encoding, slice, has_utf8_bom, mut had_decode_errors) = select_non_fast_encoding(bytes);
 
         let (cow, decode_err) = encoding.decode_without_bom_handling(slice);
         if decode_err {
@@ -95,6 +155,7 @@ impl DecodedFile {
             line_ending,
             had_decode_errors,
             mixed_line_endings: raw_mixed_text.is_some(),
+            encoding,
             raw_mixed_text,
         }
     }
@@ -103,7 +164,18 @@ impl DecodedFile {
     /// BOM detection, legacy fallback and replacement characters. Skips edit-only
     /// round-trip validation and line-ending metadata. Never use this to authorize edits.
     pub fn decode_text(bytes: &[u8]) -> String {
-        let (encoding, slice, _, _) = select_encoding(bytes);
+        let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        if (bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+            || (!bytes.starts_with(&[0xFF, 0xFE]) && !bytes.starts_with(&[0xFE, 0xFF])))
+            && let Ok(valid) = std::str::from_utf8(body)
+        {
+            return if valid.contains("\r\n") {
+                valid.replace("\r\n", "\n")
+            } else {
+                valid.to_owned()
+            };
+        }
+        let (encoding, slice, _, _) = select_non_fast_encoding(bytes);
         let (text, _) = encoding.decode_without_bom_handling(slice);
         if text.contains("\r\n") {
             text.replace("\r\n", "\n")
@@ -141,25 +213,29 @@ impl DecodedFile {
             }
         };
 
-        let encoding = Encoding::for_label(self.encoding_name.as_bytes()).unwrap_or(UTF_8);
+        let encoding = self.encoding;
         if encoding == UTF_8 && !self.has_utf8_bom {
             return Ok(with_endings.into_owned().into_bytes());
         }
-        let mut out = Vec::with_capacity(with_endings.len() + 4);
-        if self.has_utf8_bom && encoding == UTF_8 {
-            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-        } else if encoding == UTF_16LE {
+        if encoding == UTF_16LE {
+            let mut out = Vec::with_capacity(with_endings.len().saturating_mul(2) + 2);
             out.extend_from_slice(&[0xFF, 0xFE]);
             for u in with_endings.encode_utf16() {
                 out.extend_from_slice(&u.to_le_bytes());
             }
             return Ok(out);
-        } else if encoding == UTF_16BE {
+        }
+        if encoding == UTF_16BE {
+            let mut out = Vec::with_capacity(with_endings.len().saturating_mul(2) + 2);
             out.extend_from_slice(&[0xFE, 0xFF]);
             for u in with_endings.encode_utf16() {
                 out.extend_from_slice(&u.to_be_bytes());
             }
             return Ok(out);
+        }
+        let mut out = Vec::with_capacity(with_endings.len() + 3);
+        if self.has_utf8_bom && encoding == UTF_8 {
+            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
         }
 
         let (encoded, _, had_unmappable) = encoding.encode(&with_endings);
@@ -182,8 +258,7 @@ impl DecodedFile {
             LineEnding::Lf => lf_text.to_string(),
             LineEnding::CrLf => lf_text.replace("\r\n", "\n").replace('\n', "\r\n"),
         };
-        let encoding = Encoding::for_label(self.encoding_name.as_bytes()).unwrap_or(UTF_8);
-        let (encoded, _, _) = encoding.encode(&with_endings);
+        let (encoded, _, _) = self.encoding.encode(&with_endings);
         encoded.into_owned()
     }
 }
@@ -243,19 +318,13 @@ fn reconstruct_mixed_endings(original: &str, new_lf: &str, default_ending: LineE
     out
 }
 
-fn select_encoding(bytes: &[u8]) -> (&'static Encoding, &[u8], bool, bool) {
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        let body = &bytes[3..];
-        let bad = std::str::from_utf8(body).is_err() || body.contains(&0);
-        (UTF_8, body, true, bad)
-    } else if bytes.starts_with(&[0xFF, 0xFE]) {
-        let body = &bytes[2..];
+fn select_non_fast_encoding(bytes: &[u8]) -> (&'static Encoding, &[u8], bool, bool) {
+    if let Some(body) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        (UTF_8, body, true, true)
+    } else if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         (UTF_16LE, body, false, !body.len().is_multiple_of(2))
-    } else if bytes.starts_with(&[0xFE, 0xFF]) {
-        let body = &bytes[2..];
+    } else if let Some(body) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         (UTF_16BE, body, false, !body.len().is_multiple_of(2))
-    } else if std::str::from_utf8(bytes).is_ok() {
-        (UTF_8, bytes, false, bytes.contains(&0))
     } else {
         // Enterprise legacy fallback: GB18030 (superset of GBK).
         (GB18030, bytes, false, bytes.contains(&0))
@@ -317,5 +386,18 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_regular_file_rejects_fifo_nonblocking() {
+        let dir = crate::TempDirGuard::new("proto-fifo").unwrap();
+        let fifo = dir.path().join("pipe.txt");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let start = std::time::Instant::now();
+        let err = read_regular_file(&fifo).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
     }
 }

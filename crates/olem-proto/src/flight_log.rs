@@ -19,15 +19,6 @@ pub struct DegradeNotice {
     pub detail: String,
 }
 
-impl DegradeNotice {
-    pub fn new(code: impl Into<String>, detail: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            detail: detail.into(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhaseTimers {
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -108,26 +99,44 @@ pub fn init_flight_log_file(path: impl AsRef<Path>) -> std::io::Result<()> {
     Ok(())
 }
 
-fn append_jsonl_locked(state: &mut FlightState, line: &str) {
+fn append_jsonl_locked(state: &mut FlightState, mut line: String) {
     let Some(path) = &state.log_path else {
         return;
     };
+    line.push('\n');
     let result = (|| -> std::io::Result<()> {
         if state.log_bytes >= FLIGHT_LOG_ROTATE_BYTES {
             state.log_file.take();
-            fs::rename(path, path.with_extension("jsonl.1"))?;
-            state.log_bytes = 0;
+            match fs::rename(path, path.with_extension("jsonl.1")) {
+                Ok(()) => state.log_bytes = 0,
+                Err(_) => {
+                    // If rename fails (e.g. Windows handle contention or directory permissions),
+                    // truncate or continue appending instead of failing every future log record.
+                    let reopened = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(path)?;
+                    state.log_file = Some(reopened);
+                    state.log_bytes = 0;
+                }
+            }
         }
         let file = match &mut state.log_file {
             Some(file) => file,
             slot => slot.insert(OpenOptions::new().create(true).append(true).open(path)?),
         };
-        writeln!(file, "{line}")?;
-        state.log_bytes = state.log_bytes.saturating_add(line.len() as u64 + 1);
+        file.write_all(line.as_bytes())?;
+        state.log_bytes = state.log_bytes.saturating_add(line.len() as u64);
         Ok(())
     })();
     if let Err(err) = result {
-        let _ = writeln!(std::io::stderr(), "flight_log_write_failed path={} error={err}\n{line}", path.display());
+        let trimmed = line.trim_end_matches('\n');
+        let _ = writeln!(
+            std::io::stderr(),
+            "flight_log_write_failed path={} error={err}\n{trimmed}",
+            path.display()
+        );
     }
 }
 
@@ -139,7 +148,7 @@ pub fn record_flight(entry: FlightEntry) {
     }
     state.ring.push_back(entry);
     if let Some(line) = serialized {
-        append_jsonl_locked(&mut state, &line);
+        append_jsonl_locked(&mut state, line);
     }
 }
 
@@ -160,7 +169,7 @@ pub fn log_daemon_event(level: &str, event: &str, detail: &str) {
     .to_string();
     let mut state = recorder().lock();
     if state.log_path.is_some() {
-        append_jsonl_locked(&mut state, &line);
+        append_jsonl_locked(&mut state, line);
     } else {
         let _ = writeln!(std::io::stderr(), "{line}");
     }

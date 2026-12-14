@@ -54,18 +54,6 @@ pub struct ProcessTreeGuard {
 }
 
 impl ProcessTreeGuard {
-    pub fn for_unix_pgid(pid: Option<u32>) -> Self {
-        #[cfg(unix)]
-        {
-            Self { pgid: pid }
-        }
-        #[cfg(windows)]
-        {
-            let _ = pid;
-            Self { job_handle: 0 }
-        }
-    }
-
     #[cfg(windows)]
     pub fn attach_windows_raw_handle(
         proc_raw_handle: std::os::windows::io::RawHandle,
@@ -177,17 +165,6 @@ impl ProcessTreeGuard {
             }
         }
     }
-
-    pub fn has_os_job_fence(&self) -> bool {
-        #[cfg(windows)]
-        {
-            self.job_handle != 0
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
-    }
 }
 
 impl Drop for ProcessTreeGuard {
@@ -212,29 +189,33 @@ pub struct BoundedOutput {
     pub truncated_bytes: usize,
 }
 
-fn read_sync_pipe_bounded<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, usize) {
-    let mut out = Vec::with_capacity(max_bytes.min(8192));
+fn read_sync_pipe_bounded<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+    sink: &std::sync::Mutex<(Vec<u8>, usize)>,
+) {
     let mut buf = [0u8; 8192];
-    let mut omitted = 0usize;
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if out.len() + n <= max_bytes {
-                    out.extend_from_slice(&buf[..n]);
-                } else {
-                    let remain = max_bytes.saturating_sub(out.len());
-                    if remain > 0 {
-                        out.extend_from_slice(&buf[..remain]);
+                if let Ok(mut guard) = sink.lock() {
+                    let (out, omitted) = &mut *guard;
+                    if out.len() + n <= max_bytes {
+                        out.extend_from_slice(&buf[..n]);
+                    } else {
+                        let remain = max_bytes.saturating_sub(out.len());
+                        if remain > 0 {
+                            out.extend_from_slice(&buf[..remain]);
+                        }
+                        *omitted += n - remain;
                     }
-                    omitted += n - remain;
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    (out, omitted)
 }
 
 /// Runs a synchronous external command (`git`, `rust-analyzer scip`, etc.) in an isolated
@@ -322,57 +303,133 @@ fn run_command_bounded_inner(
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let out_sink = std::sync::Arc::new(std::sync::Mutex::new((
+        Vec::with_capacity(max_stream_bytes.min(8192)),
+        0usize,
+    )));
+    let err_sink = std::sync::Arc::new(std::sync::Mutex::new((
+        Vec::with_capacity(max_stream_bytes.min(8192)),
+        0usize,
+    )));
     let out_tx = done_tx.clone();
+    let out_sink_bg = std::sync::Arc::clone(&out_sink);
     let out_handle = std::thread::spawn(move || {
-        let res = match stdout_pipe {
-            Some(s) => read_sync_pipe_bounded(s, max_stream_bytes),
-            None => (Vec::new(), 0),
-        };
+        if let Some(s) = stdout_pipe {
+            read_sync_pipe_bounded(s, max_stream_bytes, &out_sink_bg);
+        }
         let _ = out_tx.send(());
-        res
     });
+    let err_sink_bg = std::sync::Arc::clone(&err_sink);
     let err_handle = std::thread::spawn(move || {
-        let res = match stderr_pipe {
-            Some(s) => read_sync_pipe_bounded(s, max_stream_bytes),
-            None => (Vec::new(), 0),
-        };
+        if let Some(s) = stderr_pipe {
+            read_sync_pipe_bounded(s, max_stream_bytes, &err_sink_bg);
+        }
         let _ = done_tx.send(());
-        res
     });
 
     let deadline = Instant::now() + timeout;
-    let mut readers_done = true;
-    for _ in 0..2 {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if done_rx.recv_timeout(remaining).is_err() {
-            readers_done = false;
+    let mut readers_remaining = 2usize;
+    let mut status: Option<std::process::ExitStatus> = None;
+    let mut timed_out = false;
+
+    let drain_readers_until =
+        |rx: &std::sync::mpsc::Receiver<()>, rem: &mut usize, until: Instant| {
+            while *rem > 0 {
+                let slice = until.saturating_duration_since(Instant::now());
+                if slice.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(slice) {
+                    Ok(()) => *rem -= 1,
+                    Err(_) => break,
+                }
+            }
+        };
+
+    loop {
+        while readers_remaining > 0 && done_rx.try_recv().is_ok() {
+            readers_remaining -= 1;
+        }
+        if status.is_none() {
+            status = child.try_wait()?;
+        }
+        if status.is_some() {
+            if readers_remaining > 0 {
+                // Leader exited, but a descendant still holds stdout/stderr open: allow a short
+                // drain window, then sweep the process group so lingering children don't turn a
+                // clean exit into a false timeout or leak orphans.
+                let grace = (Instant::now() + Duration::from_millis(80)).min(deadline);
+                drain_readers_until(&done_rx, &mut readers_remaining, grace);
+            }
+            tree_guard.kill_tree();
+            if readers_remaining > 0 {
+                drain_readers_until(
+                    &done_rx,
+                    &mut readers_remaining,
+                    Instant::now() + Duration::from_millis(50),
+                );
+            }
             break;
         }
-    }
-
-    let mut timed_out = false;
-    let status = 'wait: {
-        if readers_done {
+        if readers_remaining == 0 {
+            // Both pipes closed; poll leader exit briefly up to deadline.
             loop {
                 match child.try_wait()? {
-                    Some(st) => break 'wait Some(st),
+                    Some(st) => {
+                        status = Some(st);
+                        tree_guard.kill_tree();
+                        break;
+                    }
                     None if Instant::now() >= deadline => break,
                     None => std::thread::sleep(Duration::from_millis(1)),
                 }
             }
+            if status.is_some() {
+                break;
+            }
         }
-        timed_out = true;
-        tree_guard.kill_tree();
-        let _ = child.kill();
-        let _ = child.wait();
-        None
-    };
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            tree_guard.kill_tree();
+            let _ = child.kill();
+            let _ = child.wait();
+            drain_readers_until(
+                &done_rx,
+                &mut readers_remaining,
+                Instant::now() + Duration::from_millis(100),
+            );
+            break;
+        }
+        let poll_slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(5));
+        if done_rx.recv_timeout(poll_slice).is_ok() {
+            readers_remaining = readers_remaining.saturating_sub(1);
+        }
+    }
 
-    let (stdout, out_omitted) = out_handle.join().unwrap_or_default();
-    let (stderr, err_omitted) = err_handle.join().unwrap_or_default();
-    if let Some(h) = stdin_handle {
+    // Join finished helpers; detach any helper still blocked on a pipe held open by a
+    // session-escaped (`setsid`) descendant so bounded commands never hang indefinitely.
+    if out_handle.is_finished() {
+        let _ = out_handle.join();
+    }
+    if err_handle.is_finished() {
+        let _ = err_handle.join();
+    }
+    if let Some(h) = stdin_handle
+        && h.is_finished()
+    {
         let _ = h.join();
     }
+    let (stdout, out_omitted) = out_sink
+        .lock()
+        .map(|mut g| (std::mem::take(&mut g.0), g.1))
+        .unwrap_or_default();
+    let (stderr, err_omitted) = err_sink
+        .lock()
+        .map(|mut g| (std::mem::take(&mut g.0), g.1))
+        .unwrap_or_default();
     let (success, exit_code) = match status {
         Some(st) => (st.success() && !timed_out, st.code().unwrap_or(-1)),
         None => (false, 124),
@@ -392,7 +449,7 @@ const MAX_DAEMON_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Rotates `<common_dir>/olem/logs/daemon.log` -> `daemon.log.1` when exceeding 2 MB
 /// and opens the log file in append mode.
-pub fn open_rotating_daemon_log(log_path: &Path) -> Result<std::fs::File> {
+fn open_rotating_daemon_log(log_path: &Path) -> Result<std::fs::File> {
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -548,5 +605,91 @@ mod tests {
         .unwrap();
         assert!(out.timed_out && !out.success);
         assert_eq!(out.exit_code, 124);
+    }
+
+    #[test]
+    fn exit0_with_lingering_grandchild_holding_stdout_succeeds_and_sweeps_group() {
+        let start = Instant::now();
+        let args = vec![
+            "-c".to_string(),
+            "printf ok; sleep 10 & echo $! >&2; exit 0".to_string(),
+        ];
+        let out = run_command_bounded_sync(
+            "sh",
+            &args,
+            &std::env::temp_dir(),
+            &[],
+            Duration::from_secs(3),
+            1024,
+        )
+        .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(1200),
+            "took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(out.success, "expected clean exit 0, got: {out:?}");
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, b"ok");
+        if let Ok(pid_str) = std::str::from_utf8(&out.stderr)
+            && let Ok(bg_pid) = pid_str.trim().parse::<u32>()
+        {
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(
+                !crate::is_pid_alive(bg_pid),
+                "lingering same-group grandchild {bg_pid} should have been swept"
+            );
+        }
+    }
+
+    #[test]
+    fn timeout_returns_promptly_when_setsid_descendant_keeps_stdout_open() {
+        // Use python3 if present to create a real setsid grandchild that escapes the process group
+        // while keeping stdout FD open; verify run_command_bounded_sync returns near the 200ms
+        // timeout instead of hanging for 5s on reader join, then clean up the helper PID.
+        let probe = StdCommand::new("python3").arg("--version").output();
+        if !probe.is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let start = Instant::now();
+        let script = r#"
+import os, sys, time
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    sys.stdout.write("escaped\n")
+    sys.stdout.flush()
+    time.sleep(5)
+    os._exit(0)
+sys.stderr.write(str(pid) + "\n")
+sys.stderr.flush()
+time.sleep(5)
+"#;
+        let args = vec!["-c".to_string(), script.to_string()];
+        let out = run_command_bounded_sync(
+            "python3",
+            &args,
+            &std::env::temp_dir(),
+            &[],
+            Duration::from_millis(200),
+            1024,
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        let bg_pid = std::str::from_utf8(&out.stderr)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok());
+        if let Some(pid) = bg_pid {
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(out.timed_out && !out.success);
+        assert_eq!(out.exit_code, 124);
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "bounded runner hung waiting on escaped pipe holder: {elapsed:?}"
+        );
     }
 }

@@ -1,5 +1,4 @@
 pub mod arena_csr;
-pub mod budget;
 pub mod encoding;
 pub mod flight_log;
 pub mod git;
@@ -15,8 +14,7 @@ pub use arena_csr::{
     CompactEdge, CompactExport, CsrSemanticGraph, ReadOnlyMmap, StringArena,
     norm_rel_path,
 };
-pub use budget::CallBudget;
-pub use encoding::{DecodedFile, LineEnding, read_regular_file};
+pub use encoding::{DecodedFile, LineEnding, read_regular_file, read_regular_file_with_metadata};
 pub use flight_log::{
     DegradeNotice, FlightEntry, PhaseTimers, init_flight_log_file, log_daemon_event, next_req_id,
     now_epoch_ms, recent_flights, record_flight,
@@ -41,7 +39,7 @@ pub use license::{
 };
 pub use proc_exec::{
     BoundedOutput, JobQuotaLimits, ProcessTreeGuard, capture_client_toolchain_env,
-    open_rotating_daemon_log, release_process_freed_memory, run_command_bounded_sync,
+    release_process_freed_memory, run_command_bounded_sync,
     run_command_bounded_sync_with_stdin, spawn_detached_daemon,
 };
 pub use protocol::*;
