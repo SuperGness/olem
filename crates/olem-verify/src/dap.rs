@@ -848,7 +848,7 @@ fn extract_redacted_source_slice(
     {
         let min_l = slice.lines.iter().map(|l| l.line).min().unwrap_or(start_line);
         let max_l = slice.lines.iter().map(|l| l.line).max().unwrap_or(end_line);
-        if max_l.saturating_sub(min_l) + 1 <= 12 {
+        if max_l.saturating_sub(min_l) < 12 {
             start_line = min_l.clamp(1, all.len());
             end_line = max_l.clamp(start_line, all.len());
         }
@@ -1351,6 +1351,7 @@ mod tests {
             linux_extra_read_dirs: vec![],
             linux_target_dir: PathBuf::new(),
             linux_landlock_abi: 0,
+            isolated_tmpdir: None,
             write_fenced: false,
             network_isolated: false,
             label: "test".into(),

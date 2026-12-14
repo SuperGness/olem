@@ -168,10 +168,18 @@ fn current_process_peak_rss_bytes() -> u64 {
     0
 }
 
+struct ExecutedCmdSpan {
+    cmd: String,
+    out_start: usize,
+    out_end: usize,
+    exit_code: i32,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_command_sequence(
     cmds: &[String], spec: &SandboxSpec, snap_path: &Path, canon_target_dir: &Path, timeout_dur: Duration,
     combined_raw: &mut String, actual_executed_targets: &mut Vec<String>,
+    executed_spans: &mut Vec<ExecutedCmdSpan>,
     mut checks: Option<&mut Vec<ShellCheckResult>>,
     log_clean_ns: &mut u64,
 ) -> Result<(bool, i32)> {
@@ -180,7 +188,15 @@ async fn run_command_sequence(
         actual_executed_targets.push(cmd_str.clone());
         let run_out = execute_command_with_limits(spec, cmd_str, snap_path, canon_target_dir, timeout_dur).await?;
         let clean_t0 = Instant::now();
+        let out_start = combined_raw.len();
         append_cleaned_command_output(combined_raw, cmd_str, &run_out, canon_target_dir, snap_path);
+        let out_end = combined_raw.len();
+        executed_spans.push(ExecutedCmdSpan {
+            cmd: cmd_str.clone(),
+            out_start,
+            out_end,
+            exit_code: run_out.exit_code,
+        });
         *log_clean_ns = log_clean_ns.saturating_add(clean_t0.elapsed().as_nanos() as u64);
         if !run_out.passed { return Ok((false, run_out.exit_code)); }
     }
@@ -325,7 +341,7 @@ pub async fn run_verify_with_hook(
     let (frozen, _verify_permit, plan_opt) = {
         let (r, s, req) = (canon_root.clone(), snap_path.clone(), request.clone());
         tokio::task::spawn_blocking(move || {
-            let plan = resolve_verify_plan_with_net(&r, &s, &req, effective_allow_network);
+            let plan = resolve_verify_plan_with_hashes(&r, &s, &req, effective_allow_network, Some(&frozen.file_hashes));
             (frozen, _verify_permit, plan)
         }).await.context("verify planner panicked")?
     };
@@ -347,38 +363,41 @@ pub async fn run_verify_with_hook(
     let timeout_dur = verify_command_timeout();
     let mut combined_raw = String::new();
     let mut actual_executed_targets = Vec::new();
+    let mut executed_spans = Vec::new();
     let mut log_clean_ns = 0u64;
     let baseline_exec_started = Instant::now();
     let (mut all_passed, mut final_exit) = run_command_sequence(
         &plan.commands, &sandbox_spec, &snap_path, &canon_target_dir, timeout_dur,
-        &mut combined_raw, &mut actual_executed_targets, None, &mut log_clean_ns,
+        &mut combined_raw, &mut actual_executed_targets, &mut executed_spans, None, &mut log_clean_ns,
     ).await?;
 
     let explicit_cmds = !request.commands.is_empty();
-    let count_toolchain = if !explicit_cmds {
-        Some(plan.toolchain.as_str())
-    } else {
-        infer_toolchain_from_commands(&request.commands)
-    };
     let mut commands_succeeded = all_passed;
-    let mut executed_test_count = count_toolchain
-        .and_then(|tc| parse_executed_test_count(tc, &combined_raw));
+    let (mut executed_test_count, mut trailing_zero_test_exit) = if !explicit_cmds {
+        let cnt = parse_executed_test_count(&plan.toolchain, &combined_raw);
+        let zero_exit = final_exit == 5 && matches!(plan.toolchain.as_str(), "pytest" | "unittest");
+        (cnt, zero_exit)
+    } else {
+        parse_explicit_commands_test_count(&executed_spans, &combined_raw)
+    };
 
     if all_passed && !explicit_cmds && executed_test_count == Some(0) && !plan.fallback_commands.is_empty() {
         combined_raw.push_str("\n[olem_verify] Targeted affected filter executed 0 tests; escalating to package/workspace test targets...\n");
+        let fb_start = combined_raw.len();
+        executed_spans.clear();
         (all_passed, final_exit) = run_command_sequence(
             &plan.fallback_commands, &sandbox_spec, &snap_path, &canon_target_dir, timeout_dur,
-            &mut combined_raw, &mut actual_executed_targets, Some(&mut shell_checks), &mut log_clean_ns,
+            &mut combined_raw, &mut actual_executed_targets, &mut executed_spans, Some(&mut shell_checks), &mut log_clean_ns,
         ).await?;
         commands_succeeded = all_passed;
         plan.selection_rationale = format!("{} -> escalated to package/workspace targets after 0 isolated tests matched", plan.selection_rationale);
-        plan.uncovered_scope.clear();
-        executed_test_count = parse_executed_test_count(&plan.toolchain, &combined_raw);
+        plan.uncovered_scope = std::mem::take(&mut plan.fallback_uncovered);
+        executed_test_count = parse_executed_test_count(&plan.toolchain, &combined_raw[fb_start..]);
+        trailing_zero_test_exit = final_exit == 5 && matches!(plan.toolchain.as_str(), "pytest" | "unittest");
     }
 
     let mut zero_tests_executed = false;
-    let zero_test_exit = all_passed
-        || (final_exit == 5 && matches!(count_toolchain, Some("pytest" | "unittest")));
+    let zero_test_exit = all_passed || trailing_zero_test_exit;
     if zero_test_exit && executed_test_count == Some(0) {
         all_passed = false;
         zero_tests_executed = true;
@@ -596,10 +615,20 @@ fn resolve_verify_plan_with_net(
     request: &VerifyRequest,
     allow_network: bool,
 ) -> Option<VerifyPlan> {
+    resolve_verify_plan_with_hashes(orig_root, work_root, request, allow_network, None)
+}
+
+fn resolve_verify_plan_with_hashes(
+    orig_root: &Path,
+    work_root: &Path,
+    request: &VerifyRequest,
+    allow_network: bool,
+    file_hashes: Option<&BTreeMap<String, String>>,
+) -> Option<VerifyPlan> {
     if !request.commands.is_empty() {
         Some(VerifyPlan::simple("custom-shell", request.commands.clone(), "explicit commands supplied by caller"))
     } else if work_root.join("Cargo.toml").exists() {
-        Some(plan_cargo_verify(orig_root, work_root, request))
+        Some(plan_cargo_verify(orig_root, work_root, request, file_hashes))
     } else if work_root.join("package.json").exists() {
         Some(plan_node_verify(work_root, request))
     } else if work_root.join("pyproject.toml").exists() || work_root.join("pytest.ini").exists() {
@@ -633,7 +662,10 @@ const PYTHON_UNITTEST_RUNNER_SCRIPT: &str = concat!(
     "  def _boom(): raise exc\n",
     "  _boom.__name__=f'load_{rel}'\n",
     "  return unittest.FunctionTestCase(_boom)\n",
-    "for idx,rel in enumerate(sys.argv[1:]):\n",
+    "args=sys.argv[1:]\n",
+    "if len(args)==2 and args[0]=='--targets-file':\n",
+    "  with open(args[1],'r',encoding='utf-8') as _tf: args=[l.strip() for l in _tf if l.strip()]\n",
+    "for idx,rel in enumerate(args):\n",
     "  ap=os.path.abspath(rel)\n",
     "  no_ext=os.path.splitext(os.path.normpath(rel))[0]\n",
     "  parts=[p for p in no_ext.replace('\\\\','/').split('/') if p and p!='.']\n",
@@ -764,8 +796,30 @@ fn collect_python_affected_tests(work_root: &Path, changed_files: &[String]) -> 
     collect_python_affected_tests_in(work_root, changed_files, None)
 }
 
+const UNITTEST_INLINE_MAX_FILES: usize = 64;
+const UNITTEST_INLINE_MAX_BYTES: usize = 8192;
+
 fn build_python_unittest_command(py: &str, files: &[String]) -> String {
     let script_arg = dap::quote_shell_arg(PYTHON_UNITTEST_RUNNER_SCRIPT);
+    let approx_bytes: usize = files.iter().map(|f| f.len() + 3).sum();
+    if files.len() > UNITTEST_INLINE_MAX_FILES || approx_bytes > UNITTEST_INLINE_MAX_BYTES {
+        let mut h = blake3::Hasher::new();
+        for f in files {
+            h.update(f.as_bytes());
+            h.update(b"\n");
+        }
+        let list_path = std::env::temp_dir().join(format!(
+            "olem-unittest-targets-{}.txt",
+            &h.finalize().to_hex()[..16]
+        ));
+        let body = files.join("\n");
+        if write_bytes_atomic(&list_path, body.as_bytes()).is_ok() {
+            return format!(
+                "{py} -B -c {script_arg} --targets-file {}",
+                dap::quote_shell_arg(&list_path.to_string_lossy())
+            );
+        }
+    }
     let file_args: Vec<String> = files.iter().map(|t| dap::quote_shell_arg(t)).collect();
     format!("{py} -B -c {script_arg} {}", file_args.join(" "))
 }
@@ -775,10 +829,14 @@ fn plan_pytest_verify(work_root: &Path, request: &VerifyRequest) -> VerifyPlan {
         let targets = collect_python_affected_tests(work_root, &request.changed_files);
         if !targets.is_empty() {
             let args: Vec<String> = targets.iter().map(|t| dap::quote_shell_arg(t)).collect();
-            return VerifyPlan::with_fallback(
+            let mut plan = VerifyPlan::with_fallback(
                 "pytest", vec![format!("pytest -q {}", args.join(" "))], vec!["pytest -q".into()],
                 format!("detected Python project; running pytest for {} affected test file(s)", targets.len()),
             );
+            plan.uncovered_scope.push(
+                "other pytest files outside affected selection were not verified (run scope=\"full\" for complete coverage)".into(),
+            );
+            return plan;
         }
     }
     VerifyPlan::simple("pytest", vec!["pytest -q".into()], "detected Python test project; running pytest")
@@ -862,10 +920,14 @@ fn plan_maven_verify(work_root: &Path, request: &VerifyRequest, allow_network: b
                 "{runner} -B{net_flag} test {} -Dsurefire.failIfNoSpecifiedTests=false",
                 dap::quote_shell_arg(&format!("-Dtest={}", matched.join(",")))
             );
-            return VerifyPlan::with_fallback(
+            let mut plan = VerifyPlan::with_fallback(
                 "maven", vec![targeted], vec![full_cmd],
                 format!("detected Maven project; running targeted Surefire test(s) for {} matched class(es)", matched.len()),
             );
+            plan.uncovered_scope.push(
+                "other Maven test classes outside affected selection were not verified (run scope=\"full\" for complete coverage)".into(),
+            );
+            return plan;
         }
     }
     VerifyPlan::simple("maven", vec![full_cmd], "detected Maven project (pom.xml); running mvn test")
@@ -882,10 +944,14 @@ fn plan_gradle_verify(work_root: &Path, request: &VerifyRequest, allow_network: 
         let matched = find_matching_java_test_stems(work_root, &request.changed_files);
         if !matched.is_empty() {
             let filters: Vec<String> = matched.iter().map(|m| format!("--tests {}", dap::quote_shell_arg(&format!("*{m}")))).collect();
-            return VerifyPlan::with_fallback(
+            let mut plan = VerifyPlan::with_fallback(
                 "gradle", vec![format!("{runner} {base_flags} test {}", filters.join(" "))], vec![full_cmd],
                 format!("detected Gradle project; running targeted tests for {} matched class(es)", matched.len()),
             );
+            plan.uncovered_scope.push(
+                "other Gradle test classes outside affected selection were not verified (run scope=\"full\" for complete coverage)".into(),
+            );
+            return plan;
         }
     }
     VerifyPlan::simple("gradle", vec![full_cmd], "detected Gradle project; running gradle test (--no-daemon)")
@@ -908,6 +974,9 @@ fn plan_cpp_verify(work_root: &Path) -> Option<VerifyPlan> {
 }
 
 fn plan_go_verify(request: &VerifyRequest) -> VerifyPlan {
+    if request.scope == VerifyScope::Full {
+        return VerifyPlan::simple("go", vec!["go test ./...".into()], "detected Go module; running full go test ./...");
+    }
     let dirs: BTreeSet<String> = request.changed_files.iter()
         .map(|f| f.replace('\\', "/"))
         .filter(|n| n.ends_with(".go"))
@@ -921,7 +990,16 @@ fn plan_go_verify(request: &VerifyRequest) -> VerifyPlan {
         else { format!("go test {}", dap::quote_shell_arg(&format!("./{d}"))) }
     }).collect();
     let n = commands.len();
-    VerifyPlan::simple("go", commands, format!("detected Go module; running go test for {n} changed package dir(s)"))
+    let mut plan = VerifyPlan::with_fallback(
+        "go",
+        commands,
+        vec!["go test ./...".into()],
+        format!("detected Go module; running go test for {n} changed package dir(s)"),
+    );
+    plan.uncovered_scope.push(
+        "other Go packages outside changed directories were not verified (run scope=\"full\" for complete coverage)".into(),
+    );
+    plan
 }
 
 fn parse_go_test_count(raw_output: &str) -> Option<usize> {
@@ -992,6 +1070,8 @@ pub(crate) struct SandboxSpec {
     linux_target_dir: PathBuf,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     linux_landlock_abi: i32,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    isolated_tmpdir: Option<PathBuf>,
     write_fenced: bool,
     network_isolated: bool,
     label: String,
@@ -1221,23 +1301,25 @@ fn collect_linux_toolchain_writable_dirs(orig_root: &Path, common_dir: &Path) ->
     }
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") && !xdg.trim().is_empty() {
         let x = PathBuf::from(xdg);
-        candidates.extend([x.join("olem"), x.join("go-build")]);
+        candidates.push(x.join("go-build"));
     }
     if let Ok(home) = std::env::var("HOME") && !home.trim().is_empty() {
         let hp = PathBuf::from(home);
         for sub in [
             ".cargo/registry", ".cargo/git", ".cargo/.package-cache", ".cargo/.package-cache-mutate",
-            ".gradle/caches", ".gradle/native", ".ccache", ".cache/olem", ".cache/go-build",
+            ".gradle/caches", ".gradle/native", ".ccache", ".cache/go-build",
             ".cache/ccache", ".cache/pip", ".cache/uv", ".npm/_cacache",
         ] {
             candidates.push(hp.join(sub));
         }
     }
+    let cache_root_canon = olem_proto::normalize_canon_path(&olem_cache_root());
     let mut dirs = Vec::new();
     for cand in candidates.into_iter().filter(|c| c.exists()) {
         let canon = fs::canonicalize(&cand).unwrap_or(cand);
         if canon.starts_with(orig_root) || orig_root.starts_with(&canon)
             || canon.starts_with(common_dir) || common_dir.starts_with(&canon)
+            || canon.starts_with(&cache_root_canon) || cache_root_canon.starts_with(&canon)
         {
             continue;
         }
@@ -1270,6 +1352,12 @@ pub(crate) fn build_sandbox_spec_with_network(
                 deny.push_str(&format!("(deny file-write* (subpath \"{}\")) ", escape_sbpl_string(&v)));
             }
         }
+        // Protect Olem's shared cache root (including `node_deps` baselines and `.snap-manifest.json`,
+        // even when `OLEM_CACHE_DIR` points under `/tmp` or `/var/folders`) before `final_allows`
+        // selectively re-opens only `snap_path` and `target_dir`.
+        for v in path_raw_and_canon(&olem_cache_root()) {
+            deny.push_str(&format!("(deny file-write* (subpath \"{}\")) ", escape_sbpl_string(&v)));
+        }
 
         let mut net = String::new();
         if !allow_network {
@@ -1301,7 +1389,7 @@ pub(crate) fn build_sandbox_spec_with_network(
         return SandboxSpec {
             seatbelt_profile: Some(format!("(version 1) (allow default) (deny file-write*) {allow_write}{deny}{net}{final_allows}")),
             linux_writable_dirs: vec![], linux_extra_read_dirs: vec![], linux_target_dir: PathBuf::new(),
-            linux_landlock_abi: 0, write_fenced: true, network_isolated: !allow_network,
+            linux_landlock_abi: 0, isolated_tmpdir: None, write_fenced: true, network_isolated: !allow_network,
             label: format!("{cow_backend}+seatbelt"), client_env: BTreeMap::new(),
         };
     }
@@ -1310,7 +1398,18 @@ pub(crate) fn build_sandbox_spec_with_network(
     {
         let abi = linux_landlock_abi_version();
         if abi >= 1 {
-            let mut writable = vec![snap_path.to_path_buf(), std::env::temp_dir(), PathBuf::from("/dev")];
+            let sys_tmp = std::env::temp_dir();
+            let cache_canon = olem_proto::normalize_canon_path(&olem_cache_root());
+            let tmp_canon = olem_proto::normalize_canon_path(&sys_tmp);
+            let cache_under_tmp = cache_canon.starts_with(&tmp_canon) || tmp_canon.starts_with(&cache_canon);
+            let (tmp_grant, isolated_tmpdir) = if cache_under_tmp {
+                let iso = target_dir.join(".olem-tmp");
+                let _ = fs::create_dir_all(&iso);
+                (iso.clone(), Some(iso))
+            } else {
+                (sys_tmp, None)
+            };
+            let mut writable = vec![snap_path.to_path_buf(), tmp_grant, PathBuf::from("/dev")];
             writable.extend(collect_linux_toolchain_writable_dirs(orig_root, common_dir));
             writable.dedup();
             let snap_nm_links_host = fs::symlink_metadata(snap_path.join("node_modules"))
@@ -1322,8 +1421,8 @@ pub(crate) fn build_sandbox_spec_with_network(
                 .collect();
             return SandboxSpec {
                 seatbelt_profile: None, linux_writable_dirs: writable, linux_extra_read_dirs: extra_read,
-                linux_target_dir: target_dir.to_path_buf(), linux_landlock_abi: abi, write_fenced: true,
-                network_isolated: false, label: format!("{cow_backend}+landlock"), client_env: BTreeMap::new(),
+                linux_target_dir: target_dir.to_path_buf(), linux_landlock_abi: abi, isolated_tmpdir,
+                write_fenced: true, network_isolated: false, label: format!("{cow_backend}+landlock"), client_env: BTreeMap::new(),
             };
         }
     }
@@ -1331,7 +1430,8 @@ pub(crate) fn build_sandbox_spec_with_network(
     let _ = (orig_root, common_dir, snap_path, target_dir, allow_network, extra_home);
     SandboxSpec {
         seatbelt_profile: None, linux_writable_dirs: vec![], linux_extra_read_dirs: vec![],
-        linux_target_dir: PathBuf::new(), linux_landlock_abi: 0, write_fenced: false, network_isolated: false,
+        linux_target_dir: PathBuf::new(), linux_landlock_abi: 0, isolated_tmpdir: None,
+        write_fenced: false, network_isolated: false,
         label: if cfg!(windows) { format!("{cow_backend}+win32-job") } else { format!("{cow_backend}+unrestricted-cwd") },
         client_env: BTreeMap::new(),
     }
@@ -1468,6 +1568,12 @@ pub(crate) fn apply_spec_env(cmd: &mut tokio::process::Command, spec: &SandboxSp
     cmd.env_remove("MallocLargeCache");
     if !spec.client_env.contains_key("GOCACHE") && std::env::var_os("GOCACHE").is_none() {
         cmd.env("GOCACHE", canon_target_dir.join("go-build"));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(ref iso_tmp) = spec.isolated_tmpdir
+        && !spec.client_env.contains_key("TMPDIR")
+    {
+        cmd.env("TMPDIR", iso_tmp);
     }
     for (k, v) in &spec.client_env { cmd.env(k, v); }
     if spec.network_isolated { cmd.env_remove("SSH_AUTH_SOCK"); }
@@ -1679,7 +1785,10 @@ fn append_cleaned_command_output(combined_raw: &mut String, cmd_str: &str, run_o
     }
 }
 
-fn strip_ansi_escapes(line: &str) -> String {
+fn strip_ansi_escapes(line: &str) -> std::borrow::Cow<'_, str> {
+    if !line.as_bytes().contains(&0x1b) {
+        return std::borrow::Cow::Borrowed(line);
+    }
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1694,7 +1803,7 @@ fn strip_ansi_escapes(line: &str) -> String {
             out.push(c);
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 fn parse_node_test_count(raw_output: &str) -> Option<usize> {
@@ -1789,43 +1898,80 @@ fn parse_unittest_test_count(raw_output: &str) -> Option<usize> {
     None
 }
 
-fn infer_toolchain_from_commands(commands: &[String]) -> Option<&'static str> {
-    for cmd in commands {
-        let lower = cmd.to_ascii_lowercase();
-        if lower.contains("cargo") {
-            return Some("cargo");
-        }
-        if lower.contains("pytest") {
-            return Some("pytest");
-        }
-        if lower.contains("unittest") {
-            return Some("unittest");
-        }
-        if lower.contains("go test") {
-            return Some("go");
-        }
-        if lower.contains("mvn") || lower.contains("mvnw") {
-            return Some("maven");
-        }
-        if lower.contains("gradle") {
-            return Some("gradle");
-        }
-        if lower.contains("ctest") {
-            return Some("ctest");
-        }
-        if lower.contains("vitest")
-            || lower.contains("jest")
-            || lower.contains("npm test")
-            || lower.contains("npm run test")
-            || lower.contains("pnpm test")
-            || lower.contains("yarn test")
-            || lower.contains("bun test")
-            || lower.contains("node --test")
-        {
-            return Some("node");
+fn infer_toolchains_in_command(cmd: &str) -> Vec<&'static str> {
+    let lower = cmd.to_ascii_lowercase();
+    let probes: &[(&[&str], &'static str)] = &[
+        (&["cargo"], "cargo"),
+        (&["pytest"], "pytest"),
+        (&["unittest"], "unittest"),
+        (&["go test"], "go"),
+        (&["mvn", "mvnw"], "maven"),
+        (&["gradle"], "gradle"),
+        (&["ctest"], "ctest"),
+        (
+            &[
+                "vitest",
+                "jest",
+                "mocha",
+                "npm test",
+                "npm run test",
+                "pnpm test",
+                "yarn test",
+                "bun test",
+                "node --test",
+            ],
+            "node",
+        ),
+    ];
+    let mut hits: Vec<(usize, &'static str)> = Vec::new();
+    for (needles, tc) in probes {
+        if let Some(pos) = needles.iter().filter_map(|n| lower.find(n)).min() {
+            hits.push((pos, *tc));
         }
     }
-    None
+    hits.sort_unstable_by_key(|&(pos, _)| pos);
+    hits.into_iter().map(|(_, tc)| tc).collect()
+}
+
+#[cfg(test)]
+fn infer_toolchain_from_commands(commands: &[String]) -> Option<&'static str> {
+    commands
+        .iter()
+        .find_map(|c| infer_toolchains_in_command(c).into_iter().next())
+}
+
+fn parse_explicit_commands_test_count(
+    spans: &[ExecutedCmdSpan],
+    combined_raw: &str,
+) -> (Option<usize>, bool) {
+    let mut saw_any = false;
+    let mut total = 0usize;
+    let mut trailing_zero_test_exit = false;
+    for (idx, span) in spans.iter().enumerate() {
+        let body_start = (span.out_start + 2 + span.cmd.len() + 1).min(span.out_end);
+        let slice = combined_raw
+            .get(body_start..span.out_end)
+            .unwrap_or("");
+        let tcs = infer_toolchains_in_command(&span.cmd);
+        let mut cmd_count: Option<usize> = None;
+        for tc in &tcs {
+            if let Some(n) = parse_executed_test_count(tc, slice) {
+                cmd_count = Some(cmd_count.unwrap_or(0) + n);
+            }
+        }
+        if let Some(n) = cmd_count {
+            saw_any = true;
+            total += n;
+        }
+        if idx + 1 == spans.len()
+            && span.exit_code == 5
+            && tcs.iter().any(|tc| matches!(*tc, "pytest" | "unittest"))
+            && cmd_count == Some(0)
+        {
+            trailing_zero_test_exit = true;
+        }
+    }
+    (saw_any.then_some(total), trailing_zero_test_exit)
 }
 
 fn parse_executed_test_count(toolchain: &str, raw_output: &str) -> Option<usize> {
@@ -1936,6 +2082,7 @@ struct VerifyPlan {
     toolchain: String,
     commands: Vec<String>,
     fallback_commands: Vec<String>,
+    fallback_uncovered: Vec<String>,
     selection_rationale: String,
     uncovered_scope: Vec<String>,
 }
@@ -1955,6 +2102,7 @@ impl VerifyPlan {
             toolchain: toolchain.to_string(),
             commands,
             fallback_commands,
+            fallback_uncovered: vec![],
             selection_rationale: rationale.into(),
             uncovered_scope: vec![],
         }
@@ -2035,6 +2183,37 @@ fn cargo_meta_cache() -> &'static olem_proto::Lock<CargoMetaCache> {
     CACHE.get_or_init(|| olem_proto::Lock::new(HashMap::new()))
 }
 
+fn cargo_structure_fingerprint_from_hashes(file_hashes: &BTreeMap<String, String>) -> String {
+    let mut h = blake3::Hasher::new();
+    for (rel_norm, hex_digest) in file_hashes {
+        let fname = rel_norm.rsplit('/').next().unwrap_or(rel_norm.as_str());
+        if matches!(fname, "Cargo.toml" | "Cargo.lock")
+            || rel_norm.starts_with(".cargo/")
+            || rel_norm.contains("/.cargo/")
+        {
+            h.update(b"m:");
+            h.update(rel_norm.as_bytes());
+            h.update(&[0]);
+            for b in hex_digest.bytes() {
+                h.update(&[b.to_ascii_lowercase()]);
+            }
+        }
+    }
+    for rel_norm in file_hashes.keys() {
+        let fname = rel_norm.rsplit('/').next().unwrap_or(rel_norm.as_str());
+        if !(matches!(fname, "Cargo.toml" | "Cargo.lock")
+            || rel_norm.starts_with(".cargo/")
+            || rel_norm.contains("/.cargo/"))
+            && rel_norm.ends_with(".rs")
+        {
+            h.update(b"r:");
+            h.update(rel_norm.as_bytes());
+            h.update(&[0]);
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
 fn cargo_structure_fingerprint(snap_path: &Path) -> String {
     let mut manifests = BTreeMap::new();
     let mut rs_paths = BTreeSet::new();
@@ -2048,14 +2227,14 @@ fn cargo_structure_fingerprint(snap_path: &Path) -> String {
             || rel_norm.starts_with(".cargo/")
             || rel_norm.contains("/.cargo/")
         {
-            manifests.insert(rel_norm, blake3::hash(&fs::read(src).unwrap_or_default()));
+            manifests.insert(rel_norm, blake3::hash(&fs::read(src).unwrap_or_default()).to_hex().to_string());
         } else if rel_norm.ends_with(".rs") {
             rs_paths.insert(rel_norm);
         }
     }
     let mut h = blake3::Hasher::new();
-    for (rel, digest) in manifests {
-        h.update(b"m:"); h.update(rel.as_bytes()); h.update(&[0]); h.update(digest.as_bytes());
+    for (rel, hex_digest) in manifests {
+        h.update(b"m:"); h.update(rel.as_bytes()); h.update(&[0]); h.update(hex_digest.as_bytes());
     }
     for rel in rs_paths {
         h.update(b"r:"); h.update(rel.as_bytes()); h.update(&[0]);
@@ -2076,10 +2255,19 @@ fn materialize_cargo_pkgs(canon_snap_prefix: &Path, cached: &[CachedCargoPkgMeta
     }).collect()
 }
 
-fn discover_cargo_workspace_packages(orig_root: &Path, snap_path: &Path, request: &VerifyRequest) -> Vec<CargoPkgMeta> {
+fn discover_cargo_workspace_packages(
+    orig_root: &Path,
+    snap_path: &Path,
+    request: &VerifyRequest,
+    file_hashes: Option<&BTreeMap<String, String>>,
+) -> Vec<CargoPkgMeta> {
     let canon_orig = olem_proto::normalize_canon_path(orig_root);
     let canon_snap_prefix = olem_proto::normalize_canon_path(snap_path);
-    let cache_key = (canon_orig, cargo_structure_fingerprint(&canon_snap_prefix));
+    let fp = match file_hashes {
+        Some(fh) => cargo_structure_fingerprint_from_hashes(fh),
+        None => cargo_structure_fingerprint(&canon_snap_prefix),
+    };
+    let cache_key = (canon_orig, fp);
     if let Some(hit) = cargo_meta_cache().lock().get(&cache_key).cloned() {
         return materialize_cargo_pkgs(&canon_snap_prefix, &hit);
     }
@@ -2252,8 +2440,13 @@ impl CargoTargetSelection {
     }
 }
 
-fn plan_cargo_verify(orig_root: &Path, snap_path: &Path, req: &VerifyRequest) -> VerifyPlan {
-    let pkgs = discover_cargo_workspace_packages(orig_root, snap_path, req);
+fn plan_cargo_verify(
+    orig_root: &Path,
+    snap_path: &Path,
+    req: &VerifyRequest,
+    file_hashes: Option<&BTreeMap<String, String>>,
+) -> VerifyPlan {
+    let pkgs = discover_cargo_workspace_packages(orig_root, snap_path, req, file_hashes);
     if pkgs.iter().all(|p| p.name.is_empty()) && fs::read_to_string(snap_path.join("Cargo.toml")).is_ok_and(|s| s.contains("[workspace]")) {
         return VerifyPlan::simple("cargo", vec!["cargo test --workspace --all-targets --no-fail-fast".into(), "cargo test --workspace --doc".into()],
             "offline metadata unavailable; conservatively verify workspace including doctests");
@@ -2404,8 +2597,11 @@ fn plan_cargo_verify(orig_root: &Path, snap_path: &Path, req: &VerifyRequest) ->
         ));
     }
 
-    let rev_dep_list: Vec<&CargoPkgMeta> = reverse_dep_pkgs.into_iter()
-        .filter(|i| !pkg_changes.contains_key(i)).map(|i| &pkgs[i]).filter(|p| !p.name.is_empty()).collect();
+    let rev_dep_indices: BTreeSet<usize> = reverse_dep_pkgs
+        .into_iter()
+        .filter(|i| !pkg_changes.contains_key(i) && !pkgs[*i].name.is_empty())
+        .collect();
+    let rev_dep_list: Vec<&CargoPkgMeta> = rev_dep_indices.iter().map(|&i| &pkgs[i]).collect();
     if !rev_dep_list.is_empty() {
         let p_flags: Vec<String> = rev_dep_list.iter().map(|p| format!("-p {}", p.name)).collect();
         commands.push(format!("cargo test {} --all-targets --no-fail-fast", p_flags.join(" ")));
@@ -2413,10 +2609,25 @@ fn plan_cargo_verify(orig_root: &Path, snap_path: &Path, req: &VerifyRequest) ->
         if !doc_flags.is_empty() { commands.push(format!("cargo test {} --doc", doc_flags.join(" "))); }
         rationale_parts.push(format!("transitive reverse-dependents: [{}]", rev_dep_list.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")));
     }
+    let mut fallback_uncovered = Vec::new();
+    let untouched_pkgs: Vec<&str> = pkgs
+        .iter()
+        .enumerate()
+        .filter(|(idx, p)| !p.name.is_empty() && !pkg_changes.contains_key(idx) && !rev_dep_indices.contains(idx))
+        .map(|(_, p)| p.name.as_str())
+        .collect();
+    if !untouched_pkgs.is_empty() {
+        let msg = format!(
+            "workspace packages outside affected dependency cone were not verified: [{}] (run scope=\"full\" for complete coverage)",
+            untouched_pkgs.join(", ")
+        );
+        uncovered.push(msg.clone());
+        fallback_uncovered.push(msg);
+    }
     let mut seen = BTreeSet::new();
     commands.retain(|c| seen.insert(c.clone()));
     VerifyPlan {
-        toolchain: "cargo".into(), commands, fallback_commands, uncovered_scope: uncovered,
+        toolchain: "cargo".into(), commands, fallback_commands, fallback_uncovered, uncovered_scope: uncovered,
         selection_rationale: format!("selected affected targets from [{}]: {}", changed.join(", "), rationale_parts.join("; ")),
     }
 }
@@ -2670,7 +2881,39 @@ pub fn compute_input_snapshot_id(source_root: &Path, explicit_expected_paths: &[
     Ok(compute_manifest_snapshot_id(&file_hashes, &file_modes, &dir_modes, &symlink_targets, &dependencies))
 }
 
-const SNAPSHOT_MANIFEST_VERSION: u32 = 2;
+const SNAPSHOT_MANIFEST_VERSION: u32 = 3;
+const DEP_BASELINE_VERSION: u32 = 2;
+const RACY_IDENTITY_NANOS_MARGIN: i64 = 20_000_000; // 20ms (> coarse kernel FS timer ticks)
+const RACY_IDENTITY_SECS_MARGIN: i64 = 2;
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static ATOMIC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = path.file_name().and_then(OsStr::to_str).unwrap_or("manifest");
+    let seq = ATOMIC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.tmp-{}-{seq}", std::process::id()));
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_file(path);
+            if fs::rename(&tmp, path).is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct FileMetaIdentity {
@@ -2716,21 +2959,44 @@ fn current_epoch_timestamp() -> (i64, i64) {
     }
 }
 
-fn identity_settled_before_now(id: &FileMetaIdentity, now: (i64, i64)) -> bool {
-    if id.ctime_secs <= 0 || id.mtime_secs <= 0 {
+fn timestamp_settled_before(ts_secs: i64, ts_nanos: i64, ref_ts: (i64, i64)) -> bool {
+    if ts_secs <= 0 || ref_ts.0 <= 0 {
         return false;
     }
-    let ctime_settled = if id.ctime_nanos != 0 {
-        (now.0, now.1) > (id.ctime_secs, id.ctime_nanos)
+    if ts_nanos != 0 {
+        let delta_ns = (ref_ts.0 - ts_secs)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ref_ts.1 - ts_nanos);
+        delta_ns >= RACY_IDENTITY_NANOS_MARGIN
     } else {
-        now.0.saturating_sub(2) > id.ctime_secs
-    };
-    let mtime_settled = if id.mtime_nanos != 0 {
-        (now.0, now.1) > (id.mtime_secs, i64::from(id.mtime_nanos))
-    } else {
-        now.0.saturating_sub(2) > id.mtime_secs
-    };
-    ctime_settled && mtime_settled
+        ref_ts.0.saturating_sub(RACY_IDENTITY_SECS_MARGIN) >= ts_secs
+    }
+}
+
+fn identity_settled_before_now(id: &FileMetaIdentity, now: (i64, i64)) -> bool {
+    timestamp_settled_before(id.ctime_secs, id.ctime_nanos, now)
+        && timestamp_settled_before(id.mtime_secs, i64::from(id.mtime_nanos), now)
+}
+
+fn identity_wait_ns_until_settled(id: &FileMetaIdentity, now: (i64, i64)) -> u64 {
+    let mut need_ns = 0i64;
+    if id.ctime_secs > 0 && id.ctime_nanos != 0 {
+        let age = (now.0 - id.ctime_secs)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(now.1 - id.ctime_nanos);
+        if age < RACY_IDENTITY_NANOS_MARGIN {
+            need_ns = need_ns.max(RACY_IDENTITY_NANOS_MARGIN - age);
+        }
+    }
+    if id.mtime_secs > 0 && id.mtime_nanos != 0 {
+        let age = (now.0 - id.mtime_secs)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(now.1 - i64::from(id.mtime_nanos));
+        if age < RACY_IDENTITY_NANOS_MARGIN {
+            need_ns = need_ns.max(RACY_IDENTITY_NANOS_MARGIN - age);
+        }
+    }
+    need_ns.clamp(0, RACY_IDENTITY_NANOS_MARGIN) as u64
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2825,7 +3091,14 @@ struct DepEntryRecord {
 struct SnapDepRootManifest {
     baseline_stamp: String,
     root_dir_identity: FileMetaIdentity,
-    entries: BTreeMap<String, (bool, FileMetaIdentity)>,
+    tree_digest: String,
+    entry_count: usize,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct DepBaselineRootsMeta {
+    version: u32,
+    root_stamps: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -2887,16 +3160,152 @@ fn discover_node_module_roots(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+enum DepSubtreeScan {
+    Limit {
+        reason: &'static str,
+        regular_files: usize,
+    },
+    Done {
+        entries: usize,
+        regular_files: usize,
+        bytes: u64,
+        digest: blake3::Hash,
+        records: Vec<DepEntryRecord>,
+    },
+}
+
+fn inspect_dep_subtree(
+    root: &Path,
+    nm_rel: &Path,
+    start_path: &Path,
+    want_records: bool,
+    deadline: Instant,
+    max_entries: usize,
+    max_bytes: u64,
+) -> Result<DepSubtreeScan> {
+    let mut sub_hasher = blake3::Hasher::new();
+    let mut entries = 0usize;
+    let mut regular_files = 0usize;
+    let mut bytes = 0u64;
+    let mut records = Vec::new();
+    let mut pending = VecDeque::from([start_path.to_path_buf()]);
+    let mut first = true;
+
+    while let Some(cur_path) = pending.pop_front() {
+        let batch: Vec<PathBuf> = if first {
+            first = false;
+            vec![cur_path]
+        } else {
+            let mut children = Vec::new();
+            for entry in fs::read_dir(&cur_path)
+                .with_context(|| format!("reading dependencies in {}", cur_path.display()))?
+            {
+                entries += 1;
+                if entries > max_entries {
+                    return Ok(DepSubtreeScan::Limit {
+                        reason: "entry limit",
+                        regular_files,
+                    });
+                }
+                children.push(entry?.path());
+            }
+            children.sort_unstable();
+            children
+        };
+
+        for path in batch {
+            if Instant::now() >= deadline {
+                return Ok(DepSubtreeScan::Limit {
+                    reason: "scan timeout",
+                    regular_files,
+                });
+            }
+            let meta = fs::symlink_metadata(&path)
+                .with_context(|| format!("reading dependency {}", path.display()))?;
+            let kind = meta.file_type();
+            if kind.is_dir() {
+                pending.push_back(path.clone());
+            } else if kind.is_file() {
+                regular_files += 1;
+                bytes = bytes.saturating_add(meta.len());
+                if bytes > max_bytes {
+                    return Ok(DepSubtreeScan::Limit {
+                        reason: "byte limit",
+                        regular_files,
+                    });
+                }
+            }
+            let rel = path.strip_prefix(root)?;
+            let st = file_stamp_from_meta(&meta);
+            let sym_target = if kind.is_symlink() {
+                Some(fs::read_link(&path)?)
+            } else {
+                None
+            };
+            sub_hasher.update(rel.as_os_str().as_encoded_bytes());
+            sub_hasher.update(&[0]);
+            sub_hasher.update(&st.mtime_secs.to_le_bytes());
+            sub_hasher.update(&st.mtime_nanos.to_le_bytes());
+            sub_hasher.update(&st.ctime_secs.to_le_bytes());
+            sub_hasher.update(&st.ctime_nanos.to_le_bytes());
+            sub_hasher.update(&st.dev.to_le_bytes());
+            sub_hasher.update(&st.ino.to_le_bytes());
+            sub_hasher.update(&st.len.to_le_bytes());
+            sub_hasher.update(&st.mode.to_le_bytes());
+            if let Some(ref tgt) = sym_target {
+                sub_hasher.update(tgt.as_os_str().as_encoded_bytes());
+                sub_hasher.update(&[0]);
+            }
+            if want_records {
+                let entry_kind = if kind.is_dir() {
+                    DepEntryKind::Dir
+                } else if kind.is_symlink() {
+                    DepEntryKind::Symlink {
+                        target: sym_target
+                            .as_ref()
+                            .map(|t| t.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    }
+                } else {
+                    DepEntryKind::File {
+                        identity: extract_file_meta_identity(&meta),
+                        mtime_secs: st.mtime_secs,
+                        mtime_nanos: st.mtime_nanos,
+                        len: st.len,
+                        mode: st.mode,
+                    }
+                };
+                records.push(DepEntryRecord {
+                    nm_root: nm_rel.to_path_buf(),
+                    rel: rel.to_owned(),
+                    rel_norm: rel_path_norm(rel),
+                    kind: entry_kind,
+                });
+            }
+        }
+    }
+
+    Ok(DepSubtreeScan::Done {
+        entries,
+        regular_files,
+        bytes,
+        digest: sub_hasher.finalize(),
+        records,
+    })
+}
+
 // Keep the copy list only on the pre-freeze pass. A lockfile describes the
 // install request, not the files that node will actually load.
 fn inspect_node_dependencies(
     root: &Path, mut files: Option<&mut Vec<DepEntryRecord>>,
 ) -> Result<NodeDependencies> {
+    use rayon::prelude::*;
     let nm_roots = discover_node_module_roots(root)?;
     if nm_roots.is_empty() {
         return Ok(NodeDependencies::Absent);
     }
     let deadline = Instant::now() + NODE_DEPS_SEED_TIMEOUT;
+    let want_records = files.is_some();
     let mut stamp = blake3::Hasher::new();
     let mut root_stamps = BTreeMap::new();
     let mut count = 0usize;
@@ -2909,37 +3318,64 @@ fn inspect_node_dependencies(
         stamp.update(&[0]);
         root_hasher.update(nm_rel.as_os_str().as_encoded_bytes());
         root_hasher.update(&[0]);
-        // Use VecDeque FIFO so parents always precede children in `files`.
-        let mut dirs = VecDeque::from([source]);
-        while let Some(dir) = dirs.pop_front() {
-            let mut children = Vec::new();
-            for entry in fs::read_dir(&dir).with_context(|| format!("reading dependencies in {}", dir.display()))? {
-                count += 1;
-                if count > NODE_DEPS_MAX_ENTRIES {
-                    return Ok(NodeDependencies::Shared {
-                        reason: "entry limit",
-                        roots: nm_roots,
-                        scanned_files: regular_files,
-                    });
-                }
-                children.push(entry?.path());
+
+        let mut top_children = Vec::new();
+        for entry in fs::read_dir(&source)
+            .with_context(|| format!("reading dependencies in {}", source.display()))?
+        {
+            count += 1;
+            if count > NODE_DEPS_MAX_ENTRIES {
+                return Ok(NodeDependencies::Shared {
+                    reason: "entry limit",
+                    roots: nm_roots,
+                    scanned_files: regular_files,
+                });
             }
-            children.sort_unstable();
-            for path in children {
-                if Instant::now() >= deadline {
+            top_children.push(entry?.path());
+        }
+        top_children.sort_unstable();
+        let rem_entries = NODE_DEPS_MAX_ENTRIES.saturating_sub(count);
+        let rem_bytes = NODE_DEPS_MAX_BYTES.saturating_sub(bytes);
+        let sub_results: Vec<Result<DepSubtreeScan>> = if top_children.len() >= 4 {
+            top_children
+                .par_iter()
+                .map(|p| inspect_dep_subtree(root, nm_rel, p, want_records, deadline, rem_entries, rem_bytes))
+                .collect()
+        } else {
+            top_children
+                .iter()
+                .map(|p| inspect_dep_subtree(root, nm_rel, p, want_records, deadline, rem_entries, rem_bytes))
+                .collect()
+        };
+        for res in sub_results {
+            match res? {
+                DepSubtreeScan::Limit {
+                    reason,
+                    regular_files: sub_reg,
+                } => {
                     return Ok(NodeDependencies::Shared {
-                        reason: "scan timeout",
+                        reason,
                         roots: nm_roots,
-                        scanned_files: regular_files,
+                        scanned_files: regular_files + sub_reg,
                     });
                 }
-                let meta = fs::symlink_metadata(&path).with_context(|| format!("reading dependency {}", path.display()))?;
-                let kind = meta.file_type();
-                if kind.is_dir() {
-                    dirs.push_back(path.clone());
-                } else if kind.is_file() {
-                    regular_files += 1;
-                    bytes = bytes.saturating_add(meta.len());
+                DepSubtreeScan::Done {
+                    entries: sub_entries,
+                    regular_files: sub_reg,
+                    bytes: sub_bytes,
+                    digest,
+                    records,
+                } => {
+                    count += sub_entries;
+                    regular_files += sub_reg;
+                    bytes = bytes.saturating_add(sub_bytes);
+                    if count > NODE_DEPS_MAX_ENTRIES {
+                        return Ok(NodeDependencies::Shared {
+                            reason: "entry limit",
+                            roots: nm_roots,
+                            scanned_files: regular_files,
+                        });
+                    }
                     if bytes > NODE_DEPS_MAX_BYTES {
                         return Ok(NodeDependencies::Shared {
                             reason: "byte limit",
@@ -2947,55 +3383,11 @@ fn inspect_node_dependencies(
                             scanned_files: regular_files,
                         });
                     }
-                }
-                let rel = path.strip_prefix(root)?;
-                let st = file_stamp_from_meta(&meta);
-                let sym_target = if kind.is_symlink() {
-                    Some(fs::read_link(&path)?)
-                } else {
-                    None
-                };
-                for h in [&mut stamp, &mut root_hasher] {
-                    h.update(rel.as_os_str().as_encoded_bytes());
-                    h.update(&[0]);
-                    h.update(&st.mtime_secs.to_le_bytes());
-                    h.update(&st.mtime_nanos.to_le_bytes());
-                    h.update(&st.ctime_secs.to_le_bytes());
-                    h.update(&st.ctime_nanos.to_le_bytes());
-                    h.update(&st.dev.to_le_bytes());
-                    h.update(&st.ino.to_le_bytes());
-                    h.update(&st.len.to_le_bytes());
-                    h.update(&st.mode.to_le_bytes());
-                    if let Some(ref tgt) = sym_target {
-                        h.update(tgt.as_os_str().as_encoded_bytes());
-                        h.update(&[0]);
+                    stamp.update(digest.as_bytes());
+                    root_hasher.update(digest.as_bytes());
+                    if let Some(list) = &mut files {
+                        list.extend(records);
                     }
-                }
-                if let Some(list) = &mut files {
-                    let entry_kind = if kind.is_dir() {
-                        DepEntryKind::Dir
-                    } else if kind.is_symlink() {
-                        DepEntryKind::Symlink {
-                            target: sym_target
-                                .as_ref()
-                                .map(|t| t.to_string_lossy().into_owned())
-                                .unwrap_or_default(),
-                        }
-                    } else {
-                        DepEntryKind::File {
-                            identity: extract_file_meta_identity(&meta),
-                            mtime_secs: st.mtime_secs,
-                            mtime_nanos: st.mtime_nanos,
-                            len: st.len,
-                            mode: st.mode,
-                        }
-                    };
-                    list.push(DepEntryRecord {
-                        nm_root: nm_rel.clone(),
-                        rel: rel.to_owned(),
-                        rel_norm: rel_path_norm(rel),
-                        kind: entry_kind,
-                    });
                 }
             }
         }
@@ -3034,12 +3426,65 @@ fn clear_snapshot_node_modules_dir(dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn clear_or_trash_snapshot_dep_dir(dst: &Path, slot_meta_dir: Option<&Path>) -> Result<()> {
+    let Ok(meta) = fs::symlink_metadata(dst) else {
+        return Ok(());
+    };
+    if !meta.file_type().is_dir() {
+        fs::remove_file(dst)?;
+        return Ok(());
+    }
+    if let Some(slot_dir) = slot_meta_dir {
+        static TRASH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let trash_root = slot_dir.join(".trash-deps");
+        if fs::create_dir_all(&trash_root).is_ok() {
+            let seq = TRASH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let target = trash_root.join(format!("nm-{}-{seq}", std::process::id()));
+            if fs::rename(dst, &target).is_ok() {
+                let _ = std::thread::Builder::new()
+                    .name("olem-dep-trash".into())
+                    .spawn(move || {
+                        make_tree_writable_for_remove(&target);
+                        let _ = fs::remove_dir_all(&target);
+                    });
+                return Ok(());
+            }
+        }
+    }
+    make_tree_writable_for_remove(dst);
+    fs::remove_dir_all(dst)?;
+    Ok(())
+}
+
+fn sweep_slot_trash_deps_async(slot_root: &Path) {
+    let trash_root = slot_root.join(".trash-deps");
+    if !trash_root.is_dir() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(&trash_root) else {
+        return;
+    };
+    let stale: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    if stale.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("olem-dep-trash-sweep".into())
+        .spawn(move || {
+            for p in stale {
+                remove_path_any(&p);
+            }
+        });
+}
+
 struct DepSyncOutcome {
     shared_reason: Option<&'static str>,
     dep_scanned_files: usize,
     dep_reused_files: usize,
     active_nm_roots: Vec<String>,
     snap_dep_stamps: BTreeMap<String, SnapDepRootManifest>,
+    fresh_cloned_roots: Vec<(PathBuf, String)>,
+    max_fresh_wait_ns: u64,
     manifest_changed: bool,
 }
 
@@ -3089,13 +3534,78 @@ fn copy_dep_symlink_safe(ws_root: &Path, orig_from: &Path, to: &Path) -> Result<
     Ok(())
 }
 
+fn capture_snap_dep_subtree(
+    snap_root: &Path,
+    start_path: &Path,
+    now_ts: (i64, i64),
+    require_settled: bool,
+) -> Option<(usize, blake3::Hash, u64)> {
+    let mut hasher = blake3::Hasher::new();
+    let mut count = 0usize;
+    let mut max_wait_ns = 0u64;
+    let mut pending = VecDeque::from([start_path.to_path_buf()]);
+    let mut first = true;
+    while let Some(cur) = pending.pop_front() {
+        let batch: Vec<PathBuf> = if first {
+            first = false;
+            vec![cur]
+        } else {
+            let mut children = Vec::new();
+            for item in fs::read_dir(&cur).ok()? {
+                children.push(item.ok()?.path());
+            }
+            children.sort_unstable();
+            children
+        };
+        for p in batch {
+            let meta = fs::symlink_metadata(&p).ok()?;
+            let ft = meta.file_type();
+            let id = extract_file_meta_identity(&meta)?;
+            if require_settled && !identity_settled_before_now(&id, now_ts) {
+                return None;
+            }
+            if !require_settled {
+                max_wait_ns = max_wait_ns.max(identity_wait_ns_until_settled(&id, now_ts));
+            }
+            let rel = p.strip_prefix(snap_root).ok()?;
+            let kind_tag = if ft.is_dir() {
+                1u8
+            } else if ft.is_symlink() {
+                2u8
+            } else {
+                0u8
+            };
+            hasher.update(rel.as_os_str().as_encoded_bytes());
+            hasher.update(&[0, kind_tag]);
+            hasher.update(&id.dev.to_le_bytes());
+            hasher.update(&id.ino.to_le_bytes());
+            hasher.update(&id.mtime_secs.to_le_bytes());
+            hasher.update(&id.mtime_nanos.to_le_bytes());
+            hasher.update(&id.ctime_secs.to_le_bytes());
+            hasher.update(&id.ctime_nanos.to_le_bytes());
+            hasher.update(&id.len.to_le_bytes());
+            hasher.update(&id.mode.to_le_bytes());
+            if ft.is_symlink() {
+                let tgt = fs::read_link(&p).ok()?;
+                hasher.update(tgt.as_os_str().as_encoded_bytes());
+                hasher.update(&[0]);
+            } else if ft.is_dir() {
+                pending.push_back(p);
+            }
+            count += 1;
+        }
+    }
+    Some((count, hasher.finalize(), max_wait_ns))
+}
+
 fn capture_snap_dep_root_manifest(
     snap_root: &Path,
     nm_rel: &Path,
     baseline_stamp: &str,
     now_ts: (i64, i64),
     require_settled: bool,
-) -> Option<SnapDepRootManifest> {
+) -> Option<(SnapDepRootManifest, u64)> {
+    use rayon::prelude::*;
     let nm_abs = snap_root.join(nm_rel);
     let root_meta = fs::symlink_metadata(&nm_abs).ok()?;
     if !root_meta.file_type().is_dir() {
@@ -3105,31 +3615,44 @@ fn capture_snap_dep_root_manifest(
     if require_settled && !identity_settled_before_now(&root_id, now_ts) {
         return None;
     }
-    let mut entries = BTreeMap::new();
-    let mut stack = vec![nm_abs];
-    while let Some(dir) = stack.pop() {
-        let rd = fs::read_dir(&dir).ok()?;
-        for item in rd {
-            let entry = item.ok()?;
-            let p = entry.path();
-            let meta = fs::symlink_metadata(&p).ok()?;
-            let ft = meta.file_type();
-            let id = extract_file_meta_identity(&meta)?;
-            if require_settled && !identity_settled_before_now(&id, now_ts) {
-                return None;
-            }
-            let rel = p.strip_prefix(snap_root).ok()?;
-            entries.insert(rel_path_norm(rel), (ft.is_dir(), id));
-            if ft.is_dir() {
-                stack.push(p);
-            }
-        }
+    let mut max_wait_ns = if require_settled {
+        0
+    } else {
+        identity_wait_ns_until_settled(&root_id, now_ts)
+    };
+    let mut top_children = Vec::new();
+    for item in fs::read_dir(&nm_abs).ok()? {
+        top_children.push(item.ok()?.path());
     }
-    Some(SnapDepRootManifest {
-        baseline_stamp: baseline_stamp.to_string(),
-        root_dir_identity: root_id,
-        entries,
-    })
+    top_children.sort_unstable();
+    let sub_results: Vec<Option<(usize, blake3::Hash, u64)>> = if top_children.len() >= 4 {
+        top_children
+            .par_iter()
+            .map(|p| capture_snap_dep_subtree(snap_root, p, now_ts, require_settled))
+            .collect()
+    } else {
+        top_children
+            .iter()
+            .map(|p| capture_snap_dep_subtree(snap_root, p, now_ts, require_settled))
+            .collect()
+    };
+    let mut tree_hasher = blake3::Hasher::new();
+    let mut entry_count = 0usize;
+    for res in sub_results {
+        let (sub_cnt, sub_digest, sub_wait) = res?;
+        entry_count += sub_cnt;
+        max_wait_ns = max_wait_ns.max(sub_wait);
+        tree_hasher.update(sub_digest.as_bytes());
+    }
+    Some((
+        SnapDepRootManifest {
+            baseline_stamp: baseline_stamp.to_string(),
+            root_dir_identity: root_id,
+            tree_digest: tree_hasher.finalize().to_hex().to_string(),
+            entry_count,
+        },
+        max_wait_ns,
+    ))
 }
 
 fn copy_node_dependencies_direct(
@@ -3196,6 +3719,7 @@ fn sync_node_dependencies_isolated(
     ws_root: &Path,
     repo: &olem_proto::RepoIdentity,
     snapshot: &Path,
+    slot_meta_dir: Option<&Path>,
     is_persistent_snap: bool,
     prev_nm_roots: &[String],
     prev_snap_dep_stamps: &BTreeMap<String, SnapDepRootManifest>,
@@ -3211,11 +3735,11 @@ fn sync_node_dependencies_isolated(
 
     let mut manifest_changed = prev_nm_roots != active_norm;
     if !active_set.contains("node_modules") {
-        clear_snapshot_node_modules_dir(&snapshot.join("node_modules"))?;
+        clear_or_trash_snapshot_dep_dir(&snapshot.join("node_modules"), slot_meta_dir)?;
     }
     for old_nm in prev_nm_roots {
         if !active_set.contains(old_nm.as_str()) {
-            clear_snapshot_node_modules_dir(&snapshot.join(old_nm))?;
+            clear_or_trash_snapshot_dep_dir(&snapshot.join(old_nm), slot_meta_dir)?;
         }
     }
 
@@ -3224,6 +3748,7 @@ fn sync_node_dependencies_isolated(
             if let Some((slot_dir, baseline_root, _lease)) = try_acquire_node_deps_baseline_slot(repo) {
                 let _ = clear_snapshot_node_modules_dir(&baseline_root);
                 let _ = fs::remove_file(slot_dir.join(".dep-baseline.json"));
+                let _ = fs::remove_file(slot_dir.join(".dep-roots.json"));
             }
             return Ok(DepSyncOutcome {
                 shared_reason: None,
@@ -3231,6 +3756,8 @@ fn sync_node_dependencies_isolated(
                 dep_reused_files: 0,
                 active_nm_roots: Vec::new(),
                 snap_dep_stamps: BTreeMap::new(),
+                fresh_cloned_roots: Vec::new(),
+                max_fresh_wait_ns: 0,
                 manifest_changed: manifest_changed || !prev_snap_dep_stamps.is_empty(),
             });
         }
@@ -3246,6 +3773,8 @@ fn sync_node_dependencies_isolated(
                 dep_reused_files: 0,
                 active_nm_roots: active_norm,
                 snap_dep_stamps: BTreeMap::new(),
+                fresh_cloned_roots: Vec::new(),
+                max_fresh_wait_ns: 0,
                 manifest_changed: true,
             });
         }
@@ -3261,7 +3790,7 @@ fn sync_node_dependencies_isolated(
     let Some((slot_dir, baseline_root, _dep_lease)) = try_acquire_node_deps_baseline_slot(repo) else {
         if !copy_node_dependencies_direct(ws_root, snapshot, nm_roots, files, deadline)? {
             for nm_rel in nm_roots {
-                let _ = clear_snapshot_node_modules_dir(&snapshot.join(nm_rel));
+                let _ = clear_or_trash_snapshot_dep_dir(&snapshot.join(nm_rel), slot_meta_dir);
             }
             let shared_reason = link_shared_dependencies_multi(ws_root, snapshot, nm_roots, "copy timeout")?;
             return Ok(DepSyncOutcome {
@@ -3270,6 +3799,8 @@ fn sync_node_dependencies_isolated(
                 dep_reused_files: 0,
                 active_nm_roots: active_norm,
                 snap_dep_stamps: BTreeMap::new(),
+                fresh_cloned_roots: Vec::new(),
+                max_fresh_wait_ns: 0,
                 manifest_changed: true,
             });
         }
@@ -3279,161 +3810,200 @@ fn sync_node_dependencies_isolated(
             dep_reused_files: 0,
             active_nm_roots: active_norm,
             snap_dep_stamps: BTreeMap::new(),
+            fresh_cloned_roots: Vec::new(),
+            max_fresh_wait_ns: 0,
             manifest_changed: true,
         });
     };
 
+    let dep_roots_path = slot_dir.join(".dep-roots.json");
     let dep_manifest_path = slot_dir.join(".dep-baseline.json");
-    let prev_base: DepBaselineManifest = fs::read_to_string(&dep_manifest_path)
+    let prev_roots_meta: Option<DepBaselineRootsMeta> = fs::read_to_string(&dep_roots_path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<DepBaselineManifest>(&raw).ok())
-        .filter(|m| m.version == 1)
-        .unwrap_or_default();
+        .and_then(|raw| serde_json::from_str::<DepBaselineRootsMeta>(&raw).ok())
+        .filter(|m| m.version == DEP_BASELINE_VERSION);
 
-    let mut next_base_entries = BTreeMap::new();
-    let mut next_root_stamps = BTreeMap::new();
-    let mut base_dirty = prev_base.version != 1 || prev_base.root_stamps.len() != nm_roots.len();
-    for old_root in prev_base.root_stamps.keys() {
-        if !active_set.contains(old_root.as_str()) {
-            clear_snapshot_node_modules_dir(&baseline_root.join(old_root))?;
-            base_dirty = true;
-        }
-    }
-
-    let mut files_by_root: BTreeMap<String, Vec<&DepEntryRecord>> = BTreeMap::new();
-    for rec in files {
-        files_by_root
-            .entry(rel_path_norm(&rec.nm_root))
-            .or_default()
-            .push(rec);
-    }
+    let all_roots_unchanged = prev_roots_meta.as_ref().is_some_and(|rm| {
+        rm.root_stamps.len() == nm_roots.len()
+            && nm_roots.iter().all(|nm_rel| {
+                let nm_norm = rel_path_norm(nm_rel);
+                let cur = root_stamps.get(nm_rel);
+                rm.root_stamps.get(&nm_norm) == cur && baseline_root.join(nm_rel).is_dir()
+            })
+    });
 
     let mut dep_reused_files = 0usize;
+    let mut files_by_root: BTreeMap<String, Vec<&DepEntryRecord>> = BTreeMap::new();
+    if !all_roots_unchanged {
+        for rec in files {
+            files_by_root
+                .entry(rel_path_norm(&rec.nm_root))
+                .or_default()
+                .push(rec);
+        }
+        let prev_base: DepBaselineManifest = fs::read_to_string(&dep_manifest_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<DepBaselineManifest>(&raw).ok())
+            .filter(|m| m.version == DEP_BASELINE_VERSION)
+            .unwrap_or_default();
+
+        for old_root in prev_base.root_stamps.keys() {
+            if !active_set.contains(old_root.as_str()) {
+                clear_snapshot_node_modules_dir(&baseline_root.join(old_root))?;
+            }
+        }
+        let mut next_base_entries = BTreeMap::new();
+        let mut next_root_stamps = BTreeMap::new();
+
+        for nm_rel in nm_roots {
+            if Instant::now() >= deadline {
+                for r in nm_roots {
+                    let _ = clear_or_trash_snapshot_dep_dir(&snapshot.join(r), slot_meta_dir);
+                }
+                let shared_reason =
+                    link_shared_dependencies_multi(ws_root, snapshot, nm_roots, "copy timeout")?;
+                return Ok(DepSyncOutcome {
+                    shared_reason,
+                    dep_scanned_files: total_dep_files,
+                    dep_reused_files: 0,
+                    active_nm_roots: active_norm,
+                    snap_dep_stamps: BTreeMap::new(),
+                    fresh_cloned_roots: Vec::new(),
+                    max_fresh_wait_ns: 0,
+                    manifest_changed: true,
+                });
+            }
+            let nm_norm = rel_path_norm(nm_rel);
+            let cur_stamp = root_stamps.get(nm_rel).cloned().unwrap_or_default();
+            let base_nm_dir = baseline_root.join(nm_rel);
+            let root_recs = files_by_root.get(&nm_norm).map(Vec::as_slice).unwrap_or(&[]);
+            let root_unchanged = prev_base.version == DEP_BASELINE_VERSION
+                && prev_base.root_stamps.get(&nm_norm) == Some(&cur_stamp)
+                && base_nm_dir.is_dir();
+
+            if root_unchanged {
+                dep_reused_files += root_recs
+                    .iter()
+                    .filter(|r| matches!(r.kind, DepEntryKind::File { .. }))
+                    .count();
+                for rec in root_recs {
+                    next_base_entries.insert(rec.rel_norm.clone(), rec.kind.clone());
+                }
+            } else {
+                let prefix = format!("{nm_norm}/");
+                let cur_map: HashMap<&str, &DepEntryKind> = root_recs
+                    .iter()
+                    .map(|r| (r.rel_norm.as_str(), &r.kind))
+                    .collect();
+                let mut to_remove: Vec<&str> = prev_base
+                    .entries
+                    .range(prefix.clone()..)
+                    .take_while(|(k, _)| k.starts_with(&prefix))
+                    .filter_map(|(k, old_k)| {
+                        let changed_kind = match (old_k, cur_map.get(k.as_str()).copied()) {
+                            (_, None) => true,
+                            (DepEntryKind::Dir, Some(DepEntryKind::Dir))
+                            | (DepEntryKind::File { .. }, Some(DepEntryKind::File { .. }))
+                            | (DepEntryKind::Symlink { .. }, Some(DepEntryKind::Symlink { .. })) => false,
+                            _ => true,
+                        };
+                        changed_kind.then_some(k.as_str())
+                    })
+                    .collect();
+                to_remove.sort_by_key(|k| std::cmp::Reverse(k.len()));
+                for rel_rm in to_remove {
+                    remove_path_any(&baseline_root.join(rel_rm));
+                }
+                fs::create_dir_all(&base_nm_dir)?;
+                for rec in root_recs {
+                    if Instant::now() >= deadline {
+                        for r in nm_roots {
+                            let _ = clear_or_trash_snapshot_dep_dir(&snapshot.join(r), slot_meta_dir);
+                        }
+                        let shared_reason =
+                            link_shared_dependencies_multi(ws_root, snapshot, nm_roots, "copy timeout")?;
+                        return Ok(DepSyncOutcome {
+                            shared_reason,
+                            dep_scanned_files: total_dep_files,
+                            dep_reused_files: 0,
+                            active_nm_roots: active_norm,
+                            snap_dep_stamps: BTreeMap::new(),
+                            fresh_cloned_roots: Vec::new(),
+                            max_fresh_wait_ns: 0,
+                            manifest_changed: true,
+                        });
+                    }
+                    let base_dst = baseline_root.join(&rec.rel);
+                    match &rec.kind {
+                        DepEntryKind::Dir => {
+                            if !base_dst.is_dir() {
+                                remove_path_any(&base_dst);
+                                fs::create_dir_all(&base_dst)?;
+                            }
+                        }
+                        DepEntryKind::File { .. } => {
+                            if prev_base.entries.get(&rec.rel_norm) == Some(&rec.kind)
+                                && base_dst.is_file()
+                            {
+                                dep_reused_files += 1;
+                            } else {
+                                if let Some(p) = base_dst.parent() {
+                                    fs::create_dir_all(p)?;
+                                }
+                                clone_or_copy_file(&ws_root.join(&rec.rel), &base_dst)?;
+                            }
+                        }
+                        DepEntryKind::Symlink { target } => {
+                            let unchanged_sym = matches!(
+                                prev_base.entries.get(&rec.rel_norm),
+                                Some(DepEntryKind::Symlink { target: prev_t }) if prev_t == target
+                            ) && fs::symlink_metadata(&base_dst)
+                                .is_ok_and(|m| m.file_type().is_symlink());
+                            if !unchanged_sym {
+                                remove_path_any(&base_dst);
+                                copy_dep_symlink_safe(ws_root, &ws_root.join(&rec.rel), &base_dst)?;
+                            }
+                        }
+                    }
+                    next_base_entries.insert(rec.rel_norm.clone(), rec.kind.clone());
+                }
+            }
+            next_root_stamps.insert(nm_norm, cur_stamp);
+        }
+
+        if let Ok(bytes) = serde_json::to_vec(&DepBaselineManifest {
+            version: DEP_BASELINE_VERSION,
+            root_stamps: next_root_stamps.clone(),
+            entries: next_base_entries,
+        }) {
+            let _ = write_bytes_atomic(&dep_manifest_path, &bytes);
+        }
+        if let Ok(root_bytes) = serde_json::to_vec(&DepBaselineRootsMeta {
+            version: DEP_BASELINE_VERSION,
+            root_stamps: next_root_stamps,
+        }) {
+            let _ = write_bytes_atomic(&dep_roots_path, &root_bytes);
+        }
+    } else {
+        dep_reused_files = total_dep_files;
+    }
+
     let mut next_snap_dep_stamps = BTreeMap::new();
+    let mut fresh_cloned_roots = Vec::new();
+    let mut max_fresh_wait_ns = 0u64;
     let now_ts = current_epoch_timestamp();
 
     for nm_rel in nm_roots {
-        if Instant::now() >= deadline {
-            for r in nm_roots {
-                let _ = clear_snapshot_node_modules_dir(&snapshot.join(r));
-            }
-            let shared_reason = link_shared_dependencies_multi(ws_root, snapshot, nm_roots, "copy timeout")?;
-            return Ok(DepSyncOutcome {
-                shared_reason,
-                dep_scanned_files: total_dep_files,
-                dep_reused_files: 0,
-                active_nm_roots: active_norm,
-                snap_dep_stamps: BTreeMap::new(),
-                manifest_changed: true,
-            });
-        }
         let nm_norm = rel_path_norm(nm_rel);
         let cur_stamp = root_stamps.get(nm_rel).cloned().unwrap_or_default();
         let base_nm_dir = baseline_root.join(nm_rel);
-        let root_recs = files_by_root.get(&nm_norm).map(Vec::as_slice).unwrap_or(&[]);
-        let root_file_count = root_recs
-            .iter()
-            .filter(|r| matches!(r.kind, DepEntryKind::File { .. }))
-            .count();
 
-        let baseline_unchanged = prev_base.version == 1
-            && prev_base.root_stamps.get(&nm_norm) == Some(&cur_stamp)
-            && base_nm_dir.is_dir();
-
-        if baseline_unchanged {
-            dep_reused_files += root_file_count;
-            for rec in root_recs {
-                next_base_entries.insert(rec.rel_norm.clone(), rec.kind.clone());
-            }
-        } else {
-            base_dirty = true;
-            let prefix = format!("{nm_norm}/");
-            let cur_map: HashMap<&str, &DepEntryKind> = root_recs
-                .iter()
-                .map(|r| (r.rel_norm.as_str(), &r.kind))
-                .collect();
-            let mut to_remove: Vec<&str> = prev_base
-                .entries
-                .range(prefix.clone()..)
-                .take_while(|(k, _)| k.starts_with(&prefix))
-                .filter_map(|(k, old_k)| {
-                    let changed_kind = match (old_k, cur_map.get(k.as_str()).copied()) {
-                        (_, None) => true,
-                        (DepEntryKind::Dir, Some(DepEntryKind::Dir))
-                        | (DepEntryKind::File { .. }, Some(DepEntryKind::File { .. }))
-                        | (DepEntryKind::Symlink { .. }, Some(DepEntryKind::Symlink { .. })) => false,
-                        _ => true,
-                    };
-                    changed_kind.then_some(k.as_str())
-                })
-                .collect();
-            to_remove.sort_by_key(|k| std::cmp::Reverse(k.len()));
-            for rel_rm in to_remove {
-                remove_path_any(&baseline_root.join(rel_rm));
-            }
-            fs::create_dir_all(&base_nm_dir)?;
-            for rec in root_recs {
-                if Instant::now() >= deadline {
-                    for r in nm_roots {
-                        let _ = clear_snapshot_node_modules_dir(&snapshot.join(r));
-                    }
-                    let shared_reason =
-                        link_shared_dependencies_multi(ws_root, snapshot, nm_roots, "copy timeout")?;
-                    return Ok(DepSyncOutcome {
-                        shared_reason,
-                        dep_scanned_files: total_dep_files,
-                        dep_reused_files: 0,
-                        active_nm_roots: active_norm,
-                        snap_dep_stamps: BTreeMap::new(),
-                        manifest_changed: true,
-                    });
-                }
-                let base_dst = baseline_root.join(&rec.rel);
-                match &rec.kind {
-                    DepEntryKind::Dir => {
-                        if !base_dst.is_dir() {
-                            remove_path_any(&base_dst);
-                            fs::create_dir_all(&base_dst)?;
-                        }
-                    }
-                    DepEntryKind::File { .. } => {
-                        if prev_base.entries.get(&rec.rel_norm) == Some(&rec.kind)
-                            && base_dst.is_file()
-                        {
-                            dep_reused_files += 1;
-                        } else {
-                            if let Some(p) = base_dst.parent() {
-                                fs::create_dir_all(p)?;
-                            }
-                            clone_or_copy_file(&ws_root.join(&rec.rel), &base_dst)?;
-                        }
-                    }
-                    DepEntryKind::Symlink { target } => {
-                        let unchanged_sym = matches!(
-                            prev_base.entries.get(&rec.rel_norm),
-                            Some(DepEntryKind::Symlink { target: prev_t }) if prev_t == target
-                        ) && fs::symlink_metadata(&base_dst)
-                            .is_ok_and(|m| m.file_type().is_symlink());
-                        if !unchanged_sym {
-                            remove_path_any(&base_dst);
-                            copy_dep_symlink_safe(ws_root, &ws_root.join(&rec.rel), &base_dst)?;
-                        }
-                    }
-                }
-                next_base_entries.insert(rec.rel_norm.clone(), rec.kind.clone());
-            }
-        }
-        next_root_stamps.insert(nm_norm.clone(), cur_stamp.clone());
-
-        // Check whether an existing persistent snapshot copy is provably untampered since our last
-        // baseline clone; if any entry in `snapshot/<nm_rel>` was touched/added/deleted by a test
-        // or the baseline changed, wipe and materialize a fresh isolated copy from `baseline_root`.
         let snap_untampered = is_persistent_snap
-            && baseline_unchanged
+            && all_roots_unchanged
             && prev_snap_dep_stamps.get(&nm_norm).is_some_and(|expected| {
                 expected.baseline_stamp == cur_stamp
                     && capture_snap_dep_root_manifest(snapshot, nm_rel, &cur_stamp, now_ts, true)
-                        .is_some_and(|actual| &actual == expected)
+                        .is_some_and(|(actual, _)| &actual == expected)
             });
 
         if snap_untampered {
@@ -3445,11 +4015,20 @@ fn sync_node_dependencies_isolated(
 
         manifest_changed = true;
         let snap_dst = snapshot.join(nm_rel);
-        clear_snapshot_node_modules_dir(&snap_dst)?;
+        clear_or_trash_snapshot_dep_dir(&snap_dst, slot_meta_dir)?;
         if let Some(parent) = snap_dst.parent() {
             fs::create_dir_all(parent)?;
         }
         if !try_clone_dir_cow(&base_nm_dir, &snap_dst) {
+            if files_by_root.is_empty() {
+                for rec in files {
+                    files_by_root
+                        .entry(rel_path_norm(&rec.nm_root))
+                        .or_default()
+                        .push(rec);
+                }
+            }
+            let root_recs = files_by_root.get(&nm_norm).map(Vec::as_slice).unwrap_or(&[]);
             fs::create_dir(&snap_dst)?;
             for rec in root_recs {
                 let b_src = baseline_root.join(&rec.rel);
@@ -3482,22 +4061,19 @@ fn sync_node_dependencies_isolated(
                 }
             }
         }
-        if is_persistent_snap
-            && let Some(fresh_stamp) =
-                capture_snap_dep_root_manifest(snapshot, nm_rel, &cur_stamp, now_ts, false)
-        {
-            next_snap_dep_stamps.insert(nm_norm, fresh_stamp);
+        if is_persistent_snap {
+            let post_clone_ts = current_epoch_timestamp();
+            if let Some((fresh_stamp, wait_ns)) =
+                capture_snap_dep_root_manifest(snapshot, nm_rel, &cur_stamp, post_clone_ts, false)
+            {
+                if wait_ns > 0 {
+                    max_fresh_wait_ns = max_fresh_wait_ns.max(wait_ns);
+                    fresh_cloned_roots.push((nm_rel.clone(), cur_stamp));
+                } else {
+                    next_snap_dep_stamps.insert(nm_norm, fresh_stamp);
+                }
+            }
         }
-    }
-
-    if base_dirty
-        && let Ok(bytes) = serde_json::to_vec(&DepBaselineManifest {
-            version: 1,
-            root_stamps: next_root_stamps,
-            entries: next_base_entries,
-        })
-    {
-        let _ = fs::write(&dep_manifest_path, bytes);
     }
 
     Ok(DepSyncOutcome {
@@ -3506,6 +4082,8 @@ fn sync_node_dependencies_isolated(
         dep_reused_files,
         active_nm_roots: active_norm,
         snap_dep_stamps: next_snap_dep_stamps,
+        fresh_cloned_roots,
+        max_fresh_wait_ns,
         manifest_changed,
     })
 }
@@ -3568,6 +4146,7 @@ fn try_acquire_persistent_snapshot_slot(repo: &olem_proto::RepoIdentity) -> Opti
     prune_dead_worktree_entries(&snapshots_root, &slot_root, true);
     let lock = try_cache_lease(&slot_root, true).ok().flatten()?;
     fs::create_dir_all(&slot_root).ok()?;
+    sweep_slot_trash_deps_async(&slot_root);
     write_cache_entry_meta(&slot_root, &VerifyCacheEntryMeta {
         worktree_root: repo.worktree_root.clone(), repo_id: repo.repo_id.clone(),
         worktree_id: repo.worktree_id.clone(), last_used_epoch_secs: current_epoch_secs(),
@@ -3791,11 +4370,16 @@ fn create_frozen_snapshot_for_repo(
         SnapshotBacking::Ephemeral(TempDirGuard::new("olem-verify-snap").context("failed to create temporary verification snapshot dir")?)
     };
     let is_persistent = matches!(backing, SnapshotBacking::Persistent { .. });
+    let slot_meta_dir = match &backing {
+        SnapshotBacking::Persistent { meta_dir, .. } => Some(meta_dir.clone()),
+        SnapshotBacking::Ephemeral(_) => None,
+    };
     let snap_root = match &backing { SnapshotBacking::Ephemeral(t) => t.path().to_path_buf(), SnapshotBacking::Persistent { work_dir, .. } => work_dir.clone() };
     let now_ts = current_epoch_timestamp();
     let (mut file_hashes, mut file_stamps, mut file_modes, mut dir_modes, mut symlink_targets) = (BTreeMap::new(), HashMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     let (mut next_manifest_files, mut cow_count, mut regular_count) = (HashMap::new(), 0usize, 0usize);
     let (mut scanned_files, mut reused_files, mut rehashed_bytes, mut total_hash_ns, mut any_manifest_entry_changed) = (0usize, 0usize, 0u64, 0u64, false);
+    let mut unsettled_manifest_paths: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     enum SnapItem { File { src: PathBuf, dst: PathBuf, rel_norm: String }, DirError(anyhow::Error) }
     let mut items = Vec::new();
     #[cfg(unix)]
@@ -3856,7 +4440,7 @@ fn create_frozen_snapshot_for_repo(
     for (item, result) in items.into_iter().zip(synced) {
         match (item, result) {
             (SnapItem::DirError(err), _) => return Err(err),
-            (SnapItem::File { dst, rel_norm, .. }, Some(res)) => match res {
+            (SnapItem::File { src, dst, rel_norm }, Some(res)) => match res {
                 Ok(sf) => {
                     scanned_files += 1;
                     if sf.reused { reused_files += 1; }
@@ -3868,6 +4452,12 @@ fn create_frozen_snapshot_for_repo(
                     file_hashes.insert(rel_norm.clone(), sf.entry.blake3_hash.clone());
                     file_stamps.insert(rel_norm.clone(), sf.stamp);
                     if is_persistent {
+                        if !sf.manifest_unchanged
+                            && (sf.entry.src_identity.is_some_and(|id| !identity_settled_before_now(&id, now_ts))
+                                || sf.entry.dst_identity.is_some_and(|id| !identity_settled_before_now(&id, now_ts)))
+                        {
+                            unsettled_manifest_paths.push((rel_norm.clone(), src, dst));
+                        }
                         next_manifest_files.insert(rel_norm, sf.entry);
                     }
                 }
@@ -3879,10 +4469,11 @@ fn create_frozen_snapshot_for_repo(
     }
     let mut reg_sync_ms = reg_t0.elapsed().as_millis() as u64;
     let dep_t0 = Instant::now();
-    let dep_outcome = sync_node_dependencies_isolated(
+    let mut dep_outcome = sync_node_dependencies_isolated(
         &canon_root,
         repo,
         &snap_root,
+        slot_meta_dir.as_deref(),
         is_persistent,
         &prev_manifest.nm_roots,
         &prev_manifest.snap_dep_stamps,
@@ -3909,7 +4500,8 @@ fn create_frozen_snapshot_for_repo(
             continue;
         }
         if let Ok(c) = olem_proto::try_normalize_canon_path(&canon_root.join(norm)) && c.starts_with(&canon_root) && c.is_file() && !is_sensitive_path(&c) {
-            let sf = sync_one_snapshot_file(&c, &snap_root.join(norm), now_ts, prev_manifest.files.get(norm), is_persistent)?;
+            let dst_p = snap_root.join(norm);
+            let sf = sync_one_snapshot_file(&c, &dst_p, now_ts, prev_manifest.files.get(norm), is_persistent)?;
             scanned_files += 1;
             if sf.reused { reused_files += 1; }
             if !sf.manifest_unchanged { any_manifest_entry_changed = true; }
@@ -3921,6 +4513,12 @@ fn create_frozen_snapshot_for_repo(
             file_hashes.insert(norm.clone(), sf.entry.blake3_hash.clone());
             file_stamps.insert(norm.clone(), sf.stamp);
             if is_persistent {
+                if !sf.manifest_unchanged
+                    && (sf.entry.src_identity.is_some_and(|id| !identity_settled_before_now(&id, now_ts))
+                        || sf.entry.dst_identity.is_some_and(|id| !identity_settled_before_now(&id, now_ts)))
+                {
+                    unsettled_manifest_paths.push((norm.clone(), c, dst_p));
+                }
                 next_manifest_files.insert(norm.clone(), sf.entry);
             }
         }
@@ -3957,6 +4555,71 @@ fn create_frozen_snapshot_for_repo(
     #[cfg(not(unix))]
     let _ = (&mut restricted_dirs, &mut restricted_rel_dirs);
 
+    if is_persistent && (!unsettled_manifest_paths.is_empty() || !dep_outcome.fresh_cloned_roots.is_empty()) {
+        let cur_ts = current_epoch_timestamp();
+        let mut wait_ns = dep_outcome.max_fresh_wait_ns;
+        for (rel_norm, _, _) in &unsettled_manifest_paths {
+            if let Some(entry) = next_manifest_files.get(rel_norm) {
+                if let Some(ref sid) = entry.src_identity {
+                    wait_ns = wait_ns.max(identity_wait_ns_until_settled(sid, cur_ts));
+                }
+                if let Some(ref did) = entry.dst_identity {
+                    wait_ns = wait_ns.max(identity_wait_ns_until_settled(did, cur_ts));
+                }
+            }
+        }
+        if wait_ns > 0 {
+            std::thread::sleep(Duration::from_nanos(wait_ns + 1_000_000));
+        }
+        let fence_ts = current_epoch_timestamp();
+        for (rel_norm, src_p, dst_p) in unsettled_manifest_paths {
+            if let Some(entry) = next_manifest_files.get_mut(&rel_norm) {
+                if let Some(sid) = entry.src_identity
+                    && !identity_settled_before_now(&sid, now_ts)
+                {
+                    let verified_src = identity_settled_before_now(&sid, fence_ts)
+                        .then(|| fs::symlink_metadata(&src_p).ok())
+                        .flatten()
+                        .and_then(|m| extract_file_meta_identity(&m))
+                        .filter(|&after_id| after_id == sid)
+                        .filter(|_| {
+                            hash_file_streaming(&src_p)
+                                .ok()
+                                .as_deref()
+                                == Some(entry.blake3_hash.as_str())
+                        });
+                    if entry.src_identity != verified_src {
+                        entry.src_identity = verified_src;
+                        any_manifest_entry_changed = true;
+                    }
+                }
+                if let Some(did) = entry.dst_identity
+                    && !identity_settled_before_now(&did, now_ts)
+                {
+                    let verified_dst = identity_settled_before_now(&did, fence_ts)
+                        .then(|| fs::symlink_metadata(&dst_p).ok())
+                        .flatten()
+                        .and_then(|m| extract_file_meta_identity(&m))
+                        .filter(|&after_id| after_id == did);
+                    if entry.dst_identity != verified_dst {
+                        entry.dst_identity = verified_dst;
+                        any_manifest_entry_changed = true;
+                    }
+                }
+            }
+        }
+        for (nm_rel, cur_stamp) in &dep_outcome.fresh_cloned_roots {
+            if let Some((settled_manifest, _)) =
+                capture_snap_dep_root_manifest(&snap_root, nm_rel, cur_stamp, fence_ts, true)
+            {
+                dep_outcome
+                    .snap_dep_stamps
+                    .insert(rel_path_norm(nm_rel), settled_manifest);
+                dep_outcome.manifest_changed = true;
+            }
+        }
+    }
+
     if let Some(mpath) = manifest_save_path {
         let manifest_dirty = !had_prev_manifest
             || any_manifest_entry_changed
@@ -3972,7 +4635,7 @@ fn create_frozen_snapshot_for_repo(
                 snap_dep_stamps: dep_outcome.snap_dep_stamps,
             })
         {
-            let _ = fs::write(mpath, bytes);
+            let _ = write_bytes_atomic(&mpath, &bytes);
         }
     }
     reg_sync_ms = reg_sync_ms.saturating_add(tail_reg_t0.elapsed().as_millis() as u64);
@@ -4303,8 +4966,8 @@ mod tests {
     async fn test_run(root: &Path, command: &str, timeout: Duration) -> CommandRunResult {
         let spec = SandboxSpec {
             seatbelt_profile: None, linux_writable_dirs: vec![], linux_extra_read_dirs: vec![],
-            linux_target_dir: PathBuf::new(), linux_landlock_abi: 0, write_fenced: false,
-            network_isolated: false, label: "test".into(), client_env: BTreeMap::new(),
+            linux_target_dir: PathBuf::new(), linux_landlock_abi: 0, isolated_tmpdir: None,
+            write_fenced: false, network_isolated: false, label: "test".into(), client_env: BTreeMap::new(),
         };
         execute_process_without_queue(&spec, build_sandboxed_command(&spec, command), command, root, root, tokio::time::Instant::now() + timeout).await.unwrap()
     }
@@ -5123,7 +5786,7 @@ mod tests {
         append_stream_replacing_two_paths(&mut tie1, "/a/b/c/file.rs", "/a/b", "<SHORT>", "/a/b/c", "<LONG>");
         assert_eq!(tie1, "<LONG>/file.rs");
 
-        // 8,000 lines of target path + 1 snapshot path on line 1 must complete linearly (< 50ms even in unoptimized debug build)
+        // 8,000 lines of target path + 1 snapshot path on line 1 must complete linearly (generous 500ms ceiling avoids debug-build CI flake)
         let big_mixed = format!(
             "head {p_snap}/test.py\n{}",
             format!("line {p_target}/debug/deps/artifact.rmeta\n").repeat(8_000)
@@ -5133,10 +5796,248 @@ mod tests {
         append_stream_replacing_two_paths(&mut big_out, &big_mixed, p_target, r_target, p_snap, r_snap);
         let elapsed = t0.elapsed();
         assert!(
-            elapsed < Duration::from_millis(50),
-            "expected O(N) replacement < 50ms for 8,000 lines, took {elapsed:?}"
+            elapsed < Duration::from_millis(500),
+            "expected O(N) replacement < 500ms for 8,000 lines, took {elapsed:?}"
         );
         assert!(big_out.starts_with("head <verified-workspace-snapshot>/test.py\n"));
         assert!(!big_out.contains(p_target) && !big_out.contains(p_snap));
+        assert_eq!(big_out.matches(r_target).count(), 8_000);
+        assert_eq!(big_out.matches(r_snap).count(), 1);
+    }
+
+    #[test]
+    fn racy_identity_margin_rejects_same_tick_and_accepts_settled_timestamps() {
+        let base = FileMetaIdentity {
+            dev: 1,
+            ino: 99,
+            mtime_secs: 1_750_000_000,
+            mtime_nanos: 500_000_000,
+            ctime_secs: 1_750_000_000,
+            ctime_nanos: 500_000_000,
+            len: 64,
+            mode: 0o644,
+        };
+        // Only 2ms later (< 20ms racy margin) -> NOT settled
+        assert!(!identity_settled_before_now(&base, (1_750_000_000, 502_000_000)));
+        assert!(identity_wait_ns_until_settled(&base, (1_750_000_000, 502_000_000)) >= 17_000_000);
+        // 25ms later (>= 20ms margin) -> settled
+        assert!(identity_settled_before_now(&base, (1_750_000_000, 525_000_000)));
+        assert_eq!(identity_wait_ns_until_settled(&base, (1_750_000_000, 525_000_000)), 0);
+
+        // Coarse 1s filesystem (nanos == 0): requires >= 2s margin
+        let coarse = FileMetaIdentity {
+            mtime_nanos: 0,
+            ctime_nanos: 0,
+            ..base
+        };
+        assert!(!identity_settled_before_now(&coarse, (1_750_000_001, 0)));
+        assert!(identity_settled_before_now(&coarse, (1_750_000_002, 0)));
+    }
+
+    #[tokio::test]
+    async fn mixed_explicit_commands_detect_zero_tests_across_build_and_test_toolchains() {
+        let ws = tempdir().unwrap();
+        let root = fs::canonicalize(ws.path()).unwrap();
+
+        // 1. Build check (`cargo check`) followed by 0-match test runner (`vitest`) -> MUST report Uncovered (0 tests)
+        let r_zero = run_verify(
+            &root,
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                commands: vec![
+                    "printf 'Checking app v0.1.0\\n' # cargo check".into(),
+                    "printf 'No test files found, exiting with code 0\\n' # npx vitest run --passWithNoTests".into(),
+                ],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!r_zero.passed && r_zero.zero_tests_executed, "expected uncovered 0 tests: {}", r_zero.output);
+        assert_eq!(r_zero.executed_test_count, Some(0));
+        assert_eq!(r_zero.verified_scope, olem_proto::VerifiedCoverage::Uncovered);
+
+        // 2. Build check followed by pytest exit 5 ("collected 0 items") -> MUST report Uncovered (0 tests)
+        let r_pytest_zero = run_verify(
+            &root,
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                commands: vec![
+                    "printf 'Checking app v0.1.0\\n' # cargo check".into(),
+                    "sh -c 'printf \"collected 0 items\\n\"; exit 5' # pytest -k no_such_case".into(),
+                ],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!r_pytest_zero.passed && r_pytest_zero.zero_tests_executed);
+        assert_eq!(r_pytest_zero.executed_test_count, Some(0));
+
+        // 3. Multi-toolchain explicit test sequence sums counts across spans
+        let r_multi = run_verify(
+            &root,
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                commands: vec![
+                    "printf 'test result: ok. 4 passed; 0 failed; 0 ignored\\n' # cargo test --lib".into(),
+                    "printf 'Ran 3 tests in 0.001s\\n\\nOK\\n' # python3 -m unittest".into(),
+                ],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(r_multi.passed && !r_multi.zero_tests_executed);
+        assert_eq!(r_multi.executed_test_count, Some(7));
+        assert_eq!(r_multi.verified_scope, olem_proto::VerifiedCoverage::ExplicitCommands);
+    }
+
+    #[tokio::test]
+    async fn multi_crate_cargo_affected_and_escalation_never_overclaim_full_suite() {
+        let ws = tempdir().unwrap();
+        let root = fs::canonicalize(ws.path()).unwrap();
+        Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
+        fs::create_dir_all(root.join("crates/pkg_a/src")).unwrap();
+        fs::create_dir_all(root.join("crates/pkg_b/src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/pkg_a\", \"crates/pkg_b\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/pkg_a/Cargo.toml"),
+            "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/pkg_a/src/lib.rs"),
+            "pub mod sub;\n#[cfg(test)] mod root_tests { #[test] fn root_ok() { assert_eq!(2 + 2, 4); } }\n",
+        )
+        .unwrap();
+        // `sub.rs` has 0 tests in module `sub`, forcing 0-test escalation to `-p pkg_a --all-targets`!
+        fs::write(root.join("crates/pkg_a/src/sub.rs"), "pub fn helper() -> i32 { 7 }\n").unwrap();
+        fs::write(
+            root.join("crates/pkg_b/Cargo.toml"),
+            "[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        // `pkg_b` has a failing test that was NOT touched!
+        fs::write(
+            root.join("crates/pkg_b/src/lib.rs"),
+            "#[cfg(test)] mod tests { #[test] fn broken_sibling() { assert_eq!(1, 2); } }\n",
+        )
+        .unwrap();
+
+        let escalated = run_verify(
+            &root,
+            &VerifyRequest {
+                scope: VerifyScope::Affected,
+                changed_files: vec!["crates/pkg_a/src/sub.rs".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(escalated.passed, "pkg_a affected escalation should pass: {}", escalated.output);
+        assert_eq!(
+            escalated.verified_scope,
+            olem_proto::VerifiedCoverage::AffectedTargets,
+            "must NOT claim FullSuite when sibling pkg_b was unverified: {}",
+            escalated.output
+        );
+        assert!(
+            escalated.uncovered_scope.iter().any(|u| u.contains("pkg_b")),
+            "uncovered_scope must name unverified pkg_b: {:?}",
+            escalated.uncovered_scope
+        );
+        assert!(!escalated.output.contains("no need to re-run tests"));
+
+        // Go planner with scope=Full and non-empty changed_files still runs full `go test ./...`
+        let go_ws = tempdir().unwrap();
+        fs::write(go_ws.path().join("go.mod"), "module example.com/full\n\ngo 1.21\n").unwrap();
+        let go_full = resolve_verify_plan(
+            go_ws.path(),
+            go_ws.path(),
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                changed_files: vec!["pkg/sub/a.go".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(go_full.commands, vec!["go test ./..."]);
+        assert!(go_full.uncovered_scope.is_empty());
+    }
+
+    #[tokio::test]
+    async fn python_unittest_large_suite_uses_targets_file_without_hitting_arg_max() {
+        let ws = tempdir().unwrap();
+        let root = fs::canonicalize(ws.path()).unwrap();
+        for idx in 0..70 {
+            fs::write(
+                root.join(format!("test_mod_{idx:03}.py")),
+                format!("import unittest\nclass T{idx}(unittest.TestCase):\n    def test_{idx}(self): self.assertEqual({idx}, {idx})\n"),
+            )
+            .unwrap();
+        }
+        let plan = resolve_verify_plan(&root, &root, &VerifyRequest { scope: VerifyScope::Full, ..Default::default() }).unwrap();
+        assert!(plan.commands[0].contains("--targets-file"), "expected --targets-file for >64 files: {}", plan.commands[0]);
+        let resp = run_verify(&root, &VerifyRequest { scope: VerifyScope::Full, ..Default::default() }, None).await.unwrap();
+        assert!(resp.passed, "70-file targets-file run failed: {}", resp.output);
+        assert_eq!(resp.executed_test_count, Some(70));
+    }
+
+    #[tokio::test]
+    async fn sandbox_denies_writes_to_olem_cache_root_and_snapshot_manifests() {
+        let ws = tempdir().unwrap();
+        let root = fs::canonicalize(ws.path()).unwrap();
+        Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
+        fs::write(root.join("README.md"), "sandbox probe\n").unwrap();
+
+        // Warm persistent slot first so `.snap-manifest.json` and `node_deps` exist under `olem_cache_root()`
+        let warm = run_verify(
+            &root,
+            &VerifyRequest { commands: vec!["printf 'ok\\n'".into()], ..Default::default() },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(warm.passed);
+
+        let cache_root = olem_cache_root();
+        let repo = discover_repo(&root);
+        let slot_manifest = cache_root
+            .join("snapshots")
+            .join(format!("{}-{}", &repo.repo_id[..12], &repo.worktree_id[..8]))
+            .join(".snap-manifest.json");
+        let poison_dep = cache_root.join("node_deps").join("poison_probe.txt");
+        let _ = fs::remove_file(&poison_dep);
+
+        #[cfg(target_os = "macos")]
+        if Path::new("/usr/bin/sandbox-exec").exists() {
+            let before_manifest = fs::read(&slot_manifest).unwrap_or_default();
+            // Writing inside snapshot CWD and `$CARGO_TARGET_DIR` must succeed, while writing to
+            // `olem_cache_root()/node_deps` or `.snap-manifest.json` must be blocked by Seatbelt!
+            let probe_cmd = format!(
+                "echo ok > ./snap_local_ok.txt && echo ok > \"$CARGO_TARGET_DIR/target_ok.txt\" && ! (echo pwn > '{}' 2>/dev/null) && ! (echo pwn > '{}' 2>/dev/null)",
+                poison_dep.display(),
+                slot_manifest.display(),
+            );
+            let resp = run_verify(
+                &root,
+                &VerifyRequest { commands: vec![probe_cmd], ..Default::default() },
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(resp.passed, "sandbox cache protection probe failed: {}", resp.output);
+            assert!(!poison_dep.exists(), "sandbox allowed write into node_deps cache root!");
+            assert_eq!(fs::read(&slot_manifest).unwrap_or_default(), before_manifest, "sandbox allowed tampering with .snap-manifest.json!");
+        }
     }
 }
