@@ -361,10 +361,14 @@ impl CsrSemanticGraph {
 
         let mut tail_counts = vec![0u32; num_tails];
         let mut file_counts = vec![0u32; num_files];
+        let mut edge_tails = Vec::with_capacity(edges.len());
         for e in &edges {
             let tid = arena.sym_tail_id(e.to_sym) as usize;
             if tid < num_tails && !arena.sym_str(e.to_sym).trim().is_empty() {
                 tail_counts[tid] += 1;
+                edge_tails.push(tid as u32);
+            } else {
+                edge_tails.push(u32::MAX);
             }
             let fid = e.to_file as usize;
             if fid < num_files {
@@ -372,23 +376,29 @@ impl CsrSemanticGraph {
             }
         }
 
-        let mut rev_tail_offsets = vec![0u32; num_tails + 1];
-        for i in 0..num_tails {
-            rev_tail_offsets[i + 1] = rev_tail_offsets[i] + tail_counts[i];
+        let mut rev_tail_offsets = Vec::with_capacity(num_tails + 1);
+        let mut acc = 0u32;
+        rev_tail_offsets.push(0);
+        for &c in &tail_counts {
+            acc += c;
+            rev_tail_offsets.push(acc);
         }
-        let mut rev_tail_edge_ids = vec![0u32; *rev_tail_offsets.last().unwrap_or(&0) as usize];
+        let mut rev_tail_edge_ids = vec![0u32; acc as usize];
         let mut tail_cursor = rev_tail_offsets[..num_tails].to_vec();
 
-        let mut rev_file_offsets = vec![0u32; num_files + 1];
-        for i in 0..num_files {
-            rev_file_offsets[i + 1] = rev_file_offsets[i] + file_counts[i];
+        let mut rev_file_offsets = Vec::with_capacity(num_files + 1);
+        let mut file_acc = 0u32;
+        rev_file_offsets.push(0);
+        for &c in &file_counts {
+            file_acc += c;
+            rev_file_offsets.push(file_acc);
         }
-        let mut rev_file_edge_ids = vec![0u32; *rev_file_offsets.last().unwrap_or(&0) as usize];
+        let mut rev_file_edge_ids = vec![0u32; file_acc as usize];
         let mut file_cursor = rev_file_offsets[..num_files].to_vec();
 
-        for (idx, e) in edges.iter().enumerate() {
-            let tid = arena.sym_tail_id(e.to_sym) as usize;
-            if tid < num_tails && !arena.sym_str(e.to_sym).trim().is_empty() {
+        for (idx, (e, &tid_raw)) in edges.iter().zip(edge_tails.iter()).enumerate() {
+            if tid_raw != u32::MAX {
+                let tid = tid_raw as usize;
                 let pos = tail_cursor[tid] as usize;
                 rev_tail_edge_ids[pos] = idx as u32;
                 tail_cursor[tid] += 1;
