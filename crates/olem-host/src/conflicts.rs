@@ -210,7 +210,11 @@ const FINGERPRINTS: &[Fingerprint] = &[
         severity: ConflictSeverity::SoftOverlap,
         estimated_tokens: 1_600,
         key_matches: &["mcp-server-git"],
-        cmd_substrings: &["@modelcontextprotocol/server-git", "mcp-server-git", "mcp_server_git"],
+        cmd_substrings: &[
+            "@modelcontextprotocol/server-git",
+            "mcp-server-git",
+            "mcp_server_git",
+        ],
         reason: "read-only git queries are covered by olem_explore(kind:\"git\") and olem_impact co-change",
         language_conditional: false,
     },
@@ -227,7 +231,11 @@ const FINGERPRINTS: &[Fingerprint] = &[
 
 fn is_allowlisted(server_key: &str, cmd_text: &str) -> bool {
     let key_low = server_key.trim().to_ascii_lowercase();
-    if ALLOWLIST_KEYS.iter().any(|&a| key_low == a || key_low.starts_with(&format!("{a}-")) || key_low.starts_with(&format!("{a}_"))) {
+    if ALLOWLIST_KEYS.iter().any(|&a| {
+        key_low == a
+            || key_low.starts_with(&format!("{a}-"))
+            || key_low.starts_with(&format!("{a}_"))
+    }) {
         return true;
     }
     let cmd_low = cmd_text.to_ascii_lowercase();
@@ -241,10 +249,11 @@ fn match_fingerprint(server_key: &str, cmd_text: &str) -> Option<&'static Finger
     let key_low = server_key.trim().to_ascii_lowercase();
     let cmd_low = cmd_text.to_ascii_lowercase();
     for fp in FINGERPRINTS {
-        let key_hit = fp
-            .key_matches
-            .iter()
-            .any(|&k| key_low == k || key_low.starts_with(&format!("{k}_")) || key_low.starts_with(&format!("{k}-")));
+        let key_hit = fp.key_matches.iter().any(|&k| {
+            key_low == k
+                || key_low.starts_with(&format!("{k}_"))
+                || key_low.starts_with(&format!("{k}-"))
+        });
         let cmd_hit = fp.cmd_substrings.iter().any(|&sub| cmd_low.contains(sub));
         if key_hit || cmd_hit {
             return Some(fp);
@@ -259,17 +268,19 @@ fn repo_primarily_non_builtin_lang(ws: &Path) -> bool {
     let Ok(rd) = fs::read_dir(ws) else {
         return false;
     };
-    let mut stack: Vec<(PathBuf, usize)> = rd
-        .flatten()
-        .map(|e| (e.path(), 0usize))
-        .collect();
+    let mut stack: Vec<(PathBuf, usize)> = rd.flatten().map(|e| (e.path(), 0usize)).collect();
     let mut visited = 0usize;
     while let Some((path, depth)) = stack.pop() {
         if visited >= 200 {
             break;
         }
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name.starts_with('.') || matches!(name, "target" | "node_modules" | "dist" | "build" | "vendor") {
+        if name.starts_with('.')
+            || matches!(
+                name,
+                "target" | "node_modules" | "dist" | "build" | "vendor"
+            )
+        {
             continue;
         }
         if path.is_dir() {
@@ -288,10 +299,15 @@ fn repo_primarily_non_builtin_lang(ws: &Path) -> bool {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
         match ext.as_deref() {
-            Some("rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cc" | "cpp" | "h" | "hpp") => {
+            Some(
+                "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cc" | "cpp"
+                | "h" | "hpp",
+            ) => {
                 builtin += 1;
             }
-            Some("cs" | "kt" | "kts" | "swift" | "rb" | "php" | "ex" | "exs" | "scala" | "dart") => {
+            Some(
+                "cs" | "kt" | "kts" | "swift" | "rb" | "php" | "ex" | "exs" | "scala" | "dart",
+            ) => {
                 non_builtin += 1;
             }
             _ => {}
@@ -301,10 +317,7 @@ fn repo_primarily_non_builtin_lang(ws: &Path) -> bool {
 }
 
 fn format_summary(fp: &Fingerprint, non_builtin_repo: bool) -> String {
-    let mut s = format!(
-        "{} (~{} Turn-1 tokens)",
-        fp.reason, fp.estimated_tokens
-    );
+    let mut s = format!("{} (~{} Turn-1 tokens)", fp.reason, fp.estimated_tokens);
     if fp.language_conditional && non_builtin_repo {
         s.push_str(" [non-builtin language repo: keep per-project if needed, but remove global always-first rule]");
     }
@@ -435,7 +448,10 @@ fn scan_agy_plugins_dir(
             continue;
         }
         let dir_name = entry.file_name().to_string_lossy().into_owned();
-        if dir_name.starts_with('.') || dir_name.eq_ignore_ascii_case("olem") || dir_name.ends_with(".olem-disabled") {
+        if dir_name.starts_with('.')
+            || dir_name.eq_ignore_ascii_case("olem")
+            || dir_name.ends_with(".olem-disabled")
+        {
             continue;
         }
         let manifest = dir.join("plugin.json");
@@ -474,11 +490,7 @@ fn command_mentions_rtk(cmd: &str) -> bool {
     })
 }
 
-fn scan_claude_settings_hooks(
-    path: &Path,
-    scope: &'static str,
-    out: &mut Vec<DetectedConflict>,
-) {
+fn scan_claude_settings_hooks(path: &Path, scope: &'static str, out: &mut Vec<DetectedConflict>) {
     let Ok(raw) = fs::read_to_string(path) else {
         return;
     };
@@ -534,7 +546,9 @@ fn scan_managed_rule_file(
         return;
     };
     if raw.contains("<!-- CODEGRAPH_START -->") && raw.contains("<!-- CODEGRAPH_END -->") {
-        let mut summary = "managed rule forces codegraph_explore before Olem tools (~350 Turn-1 tokens)".to_string();
+        let mut summary =
+            "managed rule forces codegraph_explore before Olem tools (~350 Turn-1 tokens)"
+                .to_string();
         if non_builtin_repo {
             summary.push_str(" [non-builtin language repo: remove global always-first rule to avoid routing clash]");
         }
@@ -605,11 +619,30 @@ pub fn scan_host_conflicts(gp: &GlobalHostPaths, ws: &Path) -> Vec<DetectedConfl
     let mut found = Vec::new();
 
     // 1. Antigravity
-    scan_agy_plugins_dir(&gp.agy_config_dir.join("plugins"), "global", non_builtin_repo, &mut found);
-    scan_agy_plugins_dir(&ws.join(".agents").join("plugins"), "workspace", non_builtin_repo, &mut found);
-    scan_json_mcp_servers(&gp.agy_config_dir.join("mcp_config.json"), "agy", "global", non_builtin_repo, &mut found);
+    scan_agy_plugins_dir(
+        &gp.agy_config_dir.join("plugins"),
+        "global",
+        non_builtin_repo,
+        &mut found,
+    );
+    scan_agy_plugins_dir(
+        &ws.join(".agents").join("plugins"),
+        "workspace",
+        non_builtin_repo,
+        &mut found,
+    );
     scan_json_mcp_servers(
-        &gp.home_dir.join(".gemini").join("antigravity").join("mcp_config.json"),
+        &gp.agy_config_dir.join("mcp_config.json"),
+        "agy",
+        "global",
+        non_builtin_repo,
+        &mut found,
+    );
+    scan_json_mcp_servers(
+        &gp.home_dir
+            .join(".gemini")
+            .join("antigravity")
+            .join("mcp_config.json"),
         "agy",
         "global",
         non_builtin_repo,
@@ -624,31 +657,107 @@ pub fn scan_host_conflicts(gp: &GlobalHostPaths, ws: &Path) -> Vec<DetectedConfl
     );
 
     // 2. Claude Code
-    scan_json_mcp_servers(&gp.claude_json_path, "claude", "global", non_builtin_repo, &mut found);
-    scan_json_mcp_servers(&gp.claude_dir.join("mcp.json"), "claude", "global", non_builtin_repo, &mut found);
-    scan_json_mcp_servers(&ws.join(".mcp.json"), "claude", "workspace", non_builtin_repo, &mut found);
+    scan_json_mcp_servers(
+        &gp.claude_json_path,
+        "claude",
+        "global",
+        non_builtin_repo,
+        &mut found,
+    );
+    scan_json_mcp_servers(
+        &gp.claude_dir.join("mcp.json"),
+        "claude",
+        "global",
+        non_builtin_repo,
+        &mut found,
+    );
+    scan_json_mcp_servers(
+        &ws.join(".mcp.json"),
+        "claude",
+        "workspace",
+        non_builtin_repo,
+        &mut found,
+    );
     scan_claude_settings_hooks(&gp.claude_dir.join("settings.json"), "global", &mut found);
-    scan_claude_settings_hooks(&ws.join(".claude").join("settings.json"), "workspace", &mut found);
-    scan_claude_settings_hooks(&ws.join(".claude").join("settings.local.json"), "workspace", &mut found);
-    scan_managed_rule_file(&gp.claude_dir.join("CLAUDE.md"), "claude", "global", non_builtin_repo, &mut found);
-    scan_managed_rule_file(&ws.join("CLAUDE.md"), "claude", "workspace", non_builtin_repo, &mut found);
+    scan_claude_settings_hooks(
+        &ws.join(".claude").join("settings.json"),
+        "workspace",
+        &mut found,
+    );
+    scan_claude_settings_hooks(
+        &ws.join(".claude").join("settings.local.json"),
+        "workspace",
+        &mut found,
+    );
+    scan_managed_rule_file(
+        &gp.claude_dir.join("CLAUDE.md"),
+        "claude",
+        "global",
+        non_builtin_repo,
+        &mut found,
+    );
+    scan_managed_rule_file(
+        &ws.join("CLAUDE.md"),
+        "claude",
+        "workspace",
+        non_builtin_repo,
+        &mut found,
+    );
 
     // 3. Codex CLI
-    scan_codex_toml_servers(&gp.codex_dir.join("config.toml"), "global", non_builtin_repo, &mut found);
-    scan_codex_toml_servers(&ws.join(".codex").join("config.toml"), "workspace", non_builtin_repo, &mut found);
-    scan_managed_rule_file(&gp.codex_dir.join("AGENTS.md"), "codex", "global", non_builtin_repo, &mut found);
-    scan_managed_rule_file(&ws.join("AGENTS.md"), "codex", "workspace", non_builtin_repo, &mut found);
+    scan_codex_toml_servers(
+        &gp.codex_dir.join("config.toml"),
+        "global",
+        non_builtin_repo,
+        &mut found,
+    );
+    scan_codex_toml_servers(
+        &ws.join(".codex").join("config.toml"),
+        "workspace",
+        non_builtin_repo,
+        &mut found,
+    );
+    scan_managed_rule_file(
+        &gp.codex_dir.join("AGENTS.md"),
+        "codex",
+        "global",
+        non_builtin_repo,
+        &mut found,
+    );
+    scan_managed_rule_file(
+        &ws.join("AGENTS.md"),
+        "codex",
+        "workspace",
+        non_builtin_repo,
+        &mut found,
+    );
 
     // 4. DeepSeek Harness (DSH)
     if let Ok(entries) = fs::read_dir(gp.dsh_dir.join("profiles")) {
         for entry in entries.flatten() {
             if entry.path().is_dir() {
-                scan_dsh_yaml_patch(&entry.path().join("cordis.patch.yml"), "global", non_builtin_repo, &mut found);
+                scan_dsh_yaml_patch(
+                    &entry.path().join("cordis.patch.yml"),
+                    "global",
+                    non_builtin_repo,
+                    &mut found,
+                );
             }
         }
     }
-    scan_dsh_yaml_patch(&ws.join(".dsh").join("olem.patch.yml"), "workspace", non_builtin_repo, &mut found);
-    scan_managed_rule_file(&gp.dsh_dir.join("AGENTS.md"), "dsh", "global", non_builtin_repo, &mut found);
+    scan_dsh_yaml_patch(
+        &ws.join(".dsh").join("olem.patch.yml"),
+        "workspace",
+        non_builtin_repo,
+        &mut found,
+    );
+    scan_managed_rule_file(
+        &gp.dsh_dir.join("AGENTS.md"),
+        "dsh",
+        "global",
+        non_builtin_repo,
+        &mut found,
+    );
 
     // Deduplicate identical findings
     let mut seen = HashSet::new();
@@ -716,8 +825,12 @@ pub fn disable_hard_conflicts(
         }
         match c.kind {
             "agy_plugin" => {
-                let Some(parent) = c.config_path.parent() else { continue };
-                let Some(name) = c.config_path.file_name().and_then(|s| s.to_str()) else { continue };
+                let Some(parent) = c.config_path.parent() else {
+                    continue;
+                };
+                let Some(name) = c.config_path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
                 let disabled_path = parent.join(format!(".{name}.olem-disabled"));
                 if !dry_run && c.config_path.exists() {
                     if disabled_path.exists() {
@@ -737,11 +850,21 @@ pub fn disable_hard_conflicts(
                 });
             }
             "mcp_server" => {
-                let Some(key) = c.server_key.as_deref() else { continue };
-                let ext = c.config_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                let Some(key) = c.server_key.as_deref() else {
+                    continue;
+                };
+                let ext = c
+                    .config_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("");
                 if ext.eq_ignore_ascii_case("json") {
-                    let Ok(raw) = fs::read_to_string(&c.config_path) else { continue };
-                    let Ok(mut val) = serde_json::from_str::<Value>(&raw) else { continue };
+                    let Ok(raw) = fs::read_to_string(&c.config_path) else {
+                        continue;
+                    };
+                    let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+                        continue;
+                    };
                     let removed = val
                         .get_mut("mcpServers")
                         .and_then(Value::as_object_mut)
@@ -752,7 +875,10 @@ pub fn disable_hard_conflicts(
                             None
                         } else {
                             let b = ensure_backup(&c.config_path)?;
-                            fs::write(&c.config_path, format!("{}\n", serde_json::to_string_pretty(&val)?))?;
+                            fs::write(
+                                &c.config_path,
+                                format!("{}\n", serde_json::to_string_pretty(&val)?),
+                            )?;
                             Some(b)
                         };
                         actions.push(ConflictDisableAction {
@@ -765,8 +891,12 @@ pub fn disable_hard_conflicts(
                         });
                     }
                 } else if ext.eq_ignore_ascii_case("toml") {
-                    let Ok(raw) = fs::read_to_string(&c.config_path) else { continue };
-                    let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>() else { continue };
+                    let Ok(raw) = fs::read_to_string(&c.config_path) else {
+                        continue;
+                    };
+                    let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>() else {
+                        continue;
+                    };
                     let removed_item = doc
                         .get_mut("mcp_servers")
                         .and_then(|v| v.as_table_like_mut())
@@ -807,15 +937,20 @@ pub fn disable_hard_conflicts(
                 }
             }
             "managed_rule" => {
-                let Ok(raw) = fs::read_to_string(&c.config_path) else { continue };
+                let Ok(raw) = fs::read_to_string(&c.config_path) else {
+                    continue;
+                };
                 let updated = if c.plugin_id == "codegraph" {
                     strip_marked_block(&raw, "<!-- CODEGRAPH_START -->", "<!-- CODEGRAPH_END -->")
                 } else if c.plugin_id == "rtk" {
-                    strip_marked_block(&raw, "<!-- RTK_START -->", "<!-- RTK_END -->").or_else(|| {
-                        let filtered: Vec<&str> = raw.lines().filter(|l| l.trim() != "@RTK.md").collect();
-                        let joined = format!("{}\n", filtered.join("\n"));
-                        (joined != raw).then_some(joined)
-                    })
+                    strip_marked_block(&raw, "<!-- RTK_START -->", "<!-- RTK_END -->").or_else(
+                        || {
+                            let filtered: Vec<&str> =
+                                raw.lines().filter(|l| l.trim() != "@RTK.md").collect();
+                            let joined = format!("{}\n", filtered.join("\n"));
+                            (joined != raw).then_some(joined)
+                        },
+                    )
                 } else {
                     None
                 };
@@ -838,8 +973,12 @@ pub fn disable_hard_conflicts(
                 }
             }
             "hook" if c.plugin_id == "rtk" => {
-                let Ok(raw) = fs::read_to_string(&c.config_path) else { continue };
-                let Ok(mut val) = serde_json::from_str::<Value>(&raw) else { continue };
+                let Ok(raw) = fs::read_to_string(&c.config_path) else {
+                    continue;
+                };
+                let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
                 let mut changed = false;
                 if let Some(pre_hooks) = val
                     .get_mut("hooks")
@@ -850,13 +989,19 @@ pub fn disable_hard_conflicts(
                         if let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) {
                             let before = inner.len();
                             inner.retain(|h| {
-                                !h.get("command").and_then(Value::as_str).is_some_and(command_mentions_rtk)
+                                !h.get("command")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(command_mentions_rtk)
                             });
                             if inner.len() != before {
                                 changed = true;
                             }
                             !inner.is_empty()
-                        } else if group.get("command").and_then(Value::as_str).is_some_and(command_mentions_rtk) {
+                        } else if group
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(command_mentions_rtk)
+                        {
                             changed = true;
                             false
                         } else {
@@ -869,7 +1014,10 @@ pub fn disable_hard_conflicts(
                         None
                     } else {
                         let b = ensure_backup(&c.config_path)?;
-                        fs::write(&c.config_path, format!("{}\n", serde_json::to_string_pretty(&val)?))?;
+                        fs::write(
+                            &c.config_path,
+                            format!("{}\n", serde_json::to_string_pretty(&val)?),
+                        )?;
                         Some(b)
                     };
                     actions.push(ConflictDisableAction {
@@ -974,7 +1122,10 @@ mod tests {
         // Zero allowlist false positives
         for c in &conflicts {
             assert!(
-                !matches!(c.plugin_id, "olem" | "browse" | "github" | "context7" | "context-search" | "supabase"),
+                !matches!(
+                    c.plugin_id,
+                    "olem" | "browse" | "github" | "context7" | "context-search" | "supabase"
+                ),
                 "unexpected conflict for allowlisted plugin: {c:?}"
             );
         }
@@ -983,9 +1134,15 @@ mod tests {
         let actions = disable_hard_conflicts(&conflicts, false).unwrap();
         assert!(actions.len() >= 6);
         assert!(!agy_fast.exists());
-        assert!(gp.agy_config_dir.join("plugins").join(".agy-fast.olem-disabled").is_dir());
+        assert!(
+            gp.agy_config_dir
+                .join("plugins")
+                .join(".agy-fast.olem-disabled")
+                .is_dir()
+        );
 
-        let claude_after: Value = serde_json::from_str(&fs::read_to_string(&gp.claude_json_path).unwrap()).unwrap();
+        let claude_after: Value =
+            serde_json::from_str(&fs::read_to_string(&gp.claude_json_path).unwrap()).unwrap();
         let claude_servers = claude_after["mcpServers"].as_object().unwrap();
         assert!(!claude_servers.contains_key("fastctx"));
         assert!(!claude_servers.contains_key("serena"));

@@ -70,7 +70,8 @@ pub struct DoctorReport {
 fn check_arrays_have_items(v: &Value) -> bool {
     match v {
         Value::Object(obj) => {
-            if obj.get("type").and_then(Value::as_str) == Some("array") && !obj.contains_key("items")
+            if obj.get("type").and_then(Value::as_str) == Some("array")
+                && !obj.contains_key("items")
             {
                 return false;
             }
@@ -181,28 +182,29 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
     let repo = discover_repo(root);
     let ws = &repo.worktree_root;
     let all_conflicts = scan_host_conflicts(&gp, ws);
-    let collect_host_conflicts = |host_id: &str, advisories: &mut Vec<String>| -> Vec<DetectedConflict> {
-        let host_conflicts: Vec<DetectedConflict> = all_conflicts
-            .iter()
-            .filter(|c| c.host == host_id)
-            .cloned()
-            .collect();
-        for c in &host_conflicts {
-            let sev = match c.severity {
-                ConflictSeverity::HardConflict => "conflict",
-                ConflictSeverity::SoftOverlap => "overlap",
-            };
-            advisories.push(format!(
-                "[{sev}] '{}' ({}, {}) in '{}': {}",
-                c.plugin_id,
-                c.scope,
-                c.kind,
-                c.config_path.display(),
-                c.summary
-            ));
-        }
-        host_conflicts
-    };
+    let collect_host_conflicts =
+        |host_id: &str, advisories: &mut Vec<String>| -> Vec<DetectedConflict> {
+            let host_conflicts: Vec<DetectedConflict> = all_conflicts
+                .iter()
+                .filter(|c| c.host == host_id)
+                .cloned()
+                .collect();
+            for c in &host_conflicts {
+                let sev = match c.severity {
+                    ConflictSeverity::HardConflict => "conflict",
+                    ConflictSeverity::SoftOverlap => "overlap",
+                };
+                advisories.push(format!(
+                    "[{sev}] '{}' ({}, {}) in '{}': {}",
+                    c.plugin_id,
+                    c.scope,
+                    c.kind,
+                    c.config_path.display(),
+                    c.summary
+                ));
+            }
+            host_conflicts
+        };
 
     let mut hosts = Vec::new();
     let mut recommendations = Vec::new();
@@ -218,10 +220,10 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
     {
         let global_dir = gp.agy_config_dir.join("plugins").join("olem");
         let ws_dir = ws.join(".agents").join("plugins").join("olem");
-        let global_cfg =
-            global_dir.join("plugin.json").is_file() && json_has_olem_mcp(&global_dir.join("mcp_config.json"));
-        let ws_cfg =
-            ws_dir.join("plugin.json").is_file() && json_has_olem_mcp(&ws_dir.join("mcp_config.json"));
+        let global_cfg = global_dir.join("plugin.json").is_file()
+            && json_has_olem_mcp(&global_dir.join("mcp_config.json"));
+        let ws_cfg = ws_dir.join("plugin.json").is_file()
+            && json_has_olem_mcp(&ws_dir.join("mcp_config.json"));
         let rver = read_rules_version(&[
             ws_dir.join("rules").join("AGENTS.md"),
             global_dir.join("rules").join("AGENTS.md"),
@@ -367,8 +369,9 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
         .iter()
         .any(|h| h.global_configured || h.workspace_configured);
     if !any_configured {
-        recommendations
-            .push("No host has Olem configured yet. Run `olem setup` to activate globally.".to_string());
+        recommendations.push(
+            "No host has Olem configured yet. Run `olem setup` to activate globally.".to_string(),
+        );
     }
 
     let sock = repo.socket_path();
@@ -391,7 +394,13 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
                         version, protocol_version, cur_ver, DAEMON_PROTOCOL_VERSION
                     ));
                 }
-                (true, Some(pid), Some(version), Some(protocol_version), matches)
+                (
+                    true,
+                    Some(pid),
+                    Some(version),
+                    Some(protocol_version),
+                    matches,
+                )
             }
             _ => (false, None, None, None, true),
         };

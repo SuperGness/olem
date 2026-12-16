@@ -62,10 +62,18 @@ pub fn prompt_conflict_selection(conflicts: &[DetectedConflict]) -> Result<Vec<D
     let stdin = io::stdin();
     let _ = stdin.lock().read_line(&mut line)?;
     let trimmed = line.trim();
-    if trimmed.is_empty() || matches!(trimmed.to_ascii_lowercase().as_str(), "n" | "no" | "q" | "skip") {
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "n" | "no" | "q" | "skip"
+        )
+    {
         return Ok(Vec::new());
     }
-    if matches!(trimmed.to_ascii_lowercase().as_str(), "a" | "all" | "y" | "yes") {
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "a" | "all" | "y" | "yes"
+    ) {
         for c in &mut state.checked {
             *c = true;
         }
@@ -484,7 +492,10 @@ fn print_final_summary(
         }
         (PromptActionMode::Uninstall, PromptOutcome::Confirmed(_)) => {
             let names = state.selected_display_names().join(", ");
-            writeln!(out, "{cyan}◇{reset}  Removing Olem from: {bold}{names}{reset}")?;
+            writeln!(
+                out,
+                "{cyan}◇{reset}  Removing Olem from: {bold}{names}{reset}"
+            )?;
         }
         (PromptActionMode::Uninstall, PromptOutcome::Cancelled) => {
             writeln!(
@@ -627,7 +638,13 @@ fn prompt_host_selection_with_mode(
         {
             let mut reader = io::BufReader::new(tty.try_clone()?);
             let mut writer = tty;
-            return prompt_numbered_fallback(&mut reader, &mut writer, &mut state, version, subtitle);
+            return prompt_numbered_fallback(
+                &mut reader,
+                &mut writer,
+                &mut state,
+                version,
+                subtitle,
+            );
         }
         let stdin = io::stdin();
         let mut reader = stdin.lock();
@@ -717,11 +734,7 @@ mod unix_tty {
         }
         let mut buf = [0u8; 1];
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 1) };
-        if n == 1 {
-            Ok(Some(buf[0]))
-        } else {
-            Ok(None)
-        }
+        if n == 1 { Ok(Some(buf[0])) } else { Ok(None) }
     }
 
     fn read_key(tty: &mut File) -> io::Result<KeyAction> {
@@ -761,11 +774,7 @@ mod unix_tty {
         }
     }
 
-    fn draw_frame(
-        tty: &mut File,
-        lines: &[String],
-        prev_lines: usize,
-    ) -> io::Result<usize> {
+    fn draw_frame(tty: &mut File, lines: &[String], prev_lines: usize) -> io::Result<usize> {
         if prev_lines > 0 {
             write!(tty, "\x1b[{prev_lines}A\r")?;
         }
@@ -1130,8 +1139,8 @@ mod tests {
         let mut st = HostCheckboxState::new(sample_hosts());
         let mut input = std::io::Cursor::new(b"1,3\n\n".as_slice());
         let mut out = Vec::new();
-        let outcome = prompt_numbered_fallback(&mut input, &mut out, &mut st, "0.1.5", "full")
-            .unwrap();
+        let outcome =
+            prompt_numbered_fallback(&mut input, &mut out, &mut st, "0.1.5", "full").unwrap();
         assert_eq!(outcome, PromptOutcome::Confirmed(vec!["claude", "codex"]));
         let rendered = String::from_utf8(out).unwrap();
         assert!(rendered.contains("Selected tools: Claude Code, Codex CLI"));
@@ -1142,8 +1151,8 @@ mod tests {
         let mut st = HostCheckboxState::new(sample_hosts());
         let mut input = std::io::Cursor::new(b"q\n".as_slice());
         let mut out = Vec::new();
-        let outcome = prompt_numbered_fallback(&mut input, &mut out, &mut st, "0.1.5", "full")
-            .unwrap();
+        let outcome =
+            prompt_numbered_fallback(&mut input, &mut out, &mut st, "0.1.5", "full").unwrap();
         assert_eq!(outcome, PromptOutcome::Cancelled);
         let rendered = String::from_utf8(out).unwrap();
         assert!(rendered.contains("Setup cancelled"));

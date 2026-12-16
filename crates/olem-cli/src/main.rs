@@ -10,7 +10,7 @@ use olem_host::{
     ConflictSeverity, DaemonClient, DaemonServer, GlobalHostPaths, InstallOptions, OlemEngine,
     detect_host_statuses, detect_workspace_host_statuses, disable_hard_conflicts, install_agy,
     install_agy_global, install_claude, install_claude_global, install_codex, install_codex_global,
-    install_dsh, install_dsh_global, install_dsh_profile, run_stdio_mcp_global_with_options,
+    install_dsh, install_dsh_global, install_dsh_with_profile, run_stdio_mcp_global_with_options,
     run_stdio_mcp_with_options, scan_host_conflicts, uninstall_agy, uninstall_agy_global,
     uninstall_claude, uninstall_claude_global, uninstall_codex, uninstall_codex_global,
     uninstall_dsh, uninstall_dsh_global, uninstall_dsh_profile,
@@ -548,9 +548,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                     setup_ui::PromptOutcome::Cancelled => return Ok(None),
                     setup_ui::PromptOutcome::Confirmed(ids) => {
                         if ids.is_empty() {
-                            println!(
-                                "Run `olem setup` anytime to configure AI coding hosts."
-                            );
+                            println!("Run `olem setup` anytime to configure AI coding hosts.");
                             return Ok(None);
                         }
                         ids.into_iter().filter_map(map_host_id).collect()
@@ -624,7 +622,11 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                 .collect();
             let conflict_actions = if disable_conflicts {
                 disable_hard_conflicts(&detected_hard_conflicts, dry_run)?
-            } else if !yes && !as_json && !detected_hard_conflicts.is_empty() && setup_ui::is_interactive_setup_terminal() {
+            } else if !yes
+                && !as_json
+                && !detected_hard_conflicts.is_empty()
+                && setup_ui::is_interactive_setup_terminal()
+            {
                 let chosen = setup_ui::prompt_conflict_selection(&detected_hard_conflicts)?;
                 disable_hard_conflicts(&chosen, dry_run)?
             } else {
@@ -664,12 +666,23 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                     }
                 }
                 if !conflict_actions.is_empty() {
-                    println!("\nDisabled overlapping hard-conflict entries (backups saved as .olem.bak):");
+                    println!(
+                        "\nDisabled overlapping hard-conflict entries (backups saved as .olem.bak):"
+                    );
                     for act in &conflict_actions {
-                        println!("  [OK] {}/{}: {} ({})", act.host, act.plugin_id, act.action, act.config_path.display());
+                        println!(
+                            "  [OK] {}/{}: {} ({})",
+                            act.host,
+                            act.plugin_id,
+                            act.action,
+                            act.config_path.display()
+                        );
                     }
                 } else if !detected_hard_conflicts.is_empty() {
-                    let tokens: usize = detected_hard_conflicts.iter().map(|c| c.estimated_turn1_tokens).sum();
+                    let tokens: usize = detected_hard_conflicts
+                        .iter()
+                        .map(|c| c.estimated_turn1_tokens)
+                        .sum();
                     println!(
                         "\n[note] Detected {} overlapping hard-conflict plugin/rule entry(ies) (~{tokens} Turn-1 tokens). Run `olem doctor` to inspect or `olem setup --disable-conflicts` to back up and disable them.",
                         detected_hard_conflicts.len()
@@ -733,15 +746,14 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                     CliHost::Claude => install_claude(&opts)?,
                     CliHost::Codex => install_codex(&opts)?,
                     CliHost::Agy => install_agy(&opts)?,
-                    CliHost::Dsh => {
-                        let mut rep = install_dsh(&opts)?;
-                        if let Some(ref prof) = dsh_profile {
-                            let resolved_home = resolve_dsh_home_path(dsh_home)?;
-                            let act = install_dsh_profile(&opts, &resolved_home, prof)?;
-                            rep.actions.push(act);
-                        }
-                        rep
-                    }
+                    CliHost::Dsh => match dsh_profile.as_deref() {
+                        Some(profile) => install_dsh_with_profile(
+                            &opts,
+                            &resolve_dsh_home_path(dsh_home)?,
+                            profile,
+                        )?,
+                        None => install_dsh(&opts)?,
+                    },
                 };
                 if !dry_run {
                     let repo_id = discover_repo_fast(&repo_for_warm);
@@ -901,7 +913,11 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                     if rep.actions.is_empty() {
                         println!("  [--] {} (no Olem entries found)", rep.host);
                     } else {
-                        println!("  [OK] {} ({} cleanup action(s))", rep.host, rep.actions.len());
+                        println!(
+                            "  [OK] {} ({} cleanup action(s))",
+                            rep.host,
+                            rep.actions.len()
+                        );
                         for act in &rep.actions {
                             println!("       - {} ({})", act.path.display(), act.action);
                         }

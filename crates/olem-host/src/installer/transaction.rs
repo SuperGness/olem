@@ -1,0 +1,351 @@
+use anyhow::{Context, Result, ensure};
+use std::fs::{self, File, Permissions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(PartialEq, Eq)]
+struct FileContents {
+    bytes: Vec<u8>,
+    permissions: Permissions,
+}
+
+#[derive(PartialEq, Eq)]
+struct Snapshot {
+    contents: Option<FileContents>,
+    symlink: Option<PathBuf>,
+}
+
+impl Snapshot {
+    fn read(path: &Path) -> Result<Self> {
+        Self::read_path(path).with_context(|| format!("failed to read {}", path.display()))
+    }
+
+    fn read_path(path: &Path) -> Result<Self> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(Self {
+                    contents: None,
+                    symlink: None,
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let (metadata, symlink) = if metadata.is_symlink() {
+            let symlink = Some(fs::read_link(path)?);
+            match fs::metadata(path) {
+                Ok(metadata) => (metadata, symlink),
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    return Ok(Self {
+                        contents: None,
+                        symlink,
+                    });
+                }
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            (metadata, None)
+        };
+        ensure!(metadata.is_file(), "expected a regular configuration file");
+        let contents = Some(FileContents {
+            bytes: fs::read(path)?,
+            permissions: metadata.permissions(),
+        });
+        Ok(Self { contents, symlink })
+    }
+}
+
+pub(super) struct ConfigFile {
+    pub(super) path: PathBuf,
+    snapshot: Snapshot,
+}
+
+impl ConfigFile {
+    pub(super) fn read(path: PathBuf) -> Result<Self> {
+        let snapshot = Snapshot::read(&path)?;
+        Ok(Self { path, snapshot })
+    }
+
+    pub(super) fn text(&self) -> Result<Option<&str>> {
+        self.snapshot
+            .contents
+            .as_ref()
+            .map(|contents| {
+                std::str::from_utf8(&contents.bytes)
+                    .with_context(|| format!("invalid UTF-8 in {}", self.path.display()))
+            })
+            .transpose()
+    }
+}
+
+struct FileUpdate {
+    file: ConfigFile,
+    updated: Vec<u8>,
+    permissions: Option<Permissions>,
+}
+
+impl FileUpdate {
+    fn apply(&self, created_dirs: &mut Vec<PathBuf>) -> Result<Permissions> {
+        let path = &self.file.path;
+        create_parent(parent_dir(path), created_dirs)
+            .with_context(|| format!("failed to create parent directory for {}", path.display()))?;
+        replace_file(path, &self.updated, self.permissions.as_ref(), || {
+            ensure!(
+                Snapshot::read(path)? == self.file.snapshot,
+                "configuration at {} changed during installation",
+                path.display(),
+            );
+            Ok(())
+        })
+    }
+
+    fn rollback(&self, installed_permissions: Permissions) -> Result<()> {
+        let path = &self.file.path;
+        if Snapshot::read(path)? == self.file.snapshot {
+            return Ok(());
+        }
+        let verify = || {
+            let current = Snapshot::read(path)?;
+            ensure!(
+                current.symlink.is_none()
+                    && current.contents.is_some_and(|contents| {
+                        contents.bytes == self.updated
+                            && contents.permissions == installed_permissions
+                    }),
+                "configuration at {} changed before rollback, preserved current state",
+                path.display(),
+            );
+            Ok(())
+        };
+        match (&self.file.snapshot.symlink, &self.file.snapshot.contents) {
+            (Some(link), _) => {
+                let temp =
+                    create_unique_temp(parent_dir(path), |temp| create_symlink(link, temp))?.0;
+                finish_replace(path, &temp, Ok(()), verify)
+            }
+            (None, Some(contents)) => {
+                replace_file(path, &contents.bytes, Some(&contents.permissions), verify)?;
+                Ok(())
+            }
+            (None, None) => {
+                verify()?;
+                fs::remove_file(path)
+                    .with_context(|| format!("failed to remove {}", path.display()))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ConfigTransaction {
+    updates: Vec<FileUpdate>,
+}
+
+impl ConfigTransaction {
+    pub(super) fn write(&mut self, file: ConfigFile, content: impl Into<Vec<u8>>) -> Result<()> {
+        let permissions = if let Some(original) = &file.snapshot.contents {
+            let mut backup_path = file.path.as_os_str().to_os_string();
+            backup_path.push(".olem.bak");
+            let backup = ConfigFile::read(backup_path.into())?;
+            self.updates.push(FileUpdate {
+                file: backup,
+                updated: original.bytes.clone(),
+                permissions: Some(original.permissions.clone()),
+            });
+            Some(original.permissions.clone())
+        } else {
+            None
+        };
+        self.updates.push(FileUpdate {
+            file,
+            updated: content.into(),
+            permissions,
+        });
+        Ok(())
+    }
+
+    pub(super) fn commit(self, dry_run: bool) -> Result<()> {
+        if dry_run {
+            return Ok(());
+        }
+        self.commit_then(|| Ok(()))
+    }
+
+    pub(super) fn commit_then<T>(self, finish: impl FnOnce() -> Result<T>) -> Result<T> {
+        let mut applied = Vec::new();
+        let mut created_dirs = Vec::new();
+        let result = self
+            .updates
+            .iter()
+            .try_for_each(|update| {
+                let permissions = update.apply(&mut created_dirs)?;
+                applied.push((update, permissions));
+                Ok::<_, anyhow::Error>(())
+            })
+            .and_then(|()| finish());
+        let Err(cause) = result else {
+            return result;
+        };
+        let mut failures = Vec::new();
+        for (update, permissions) in applied.into_iter().rev() {
+            if let Err(err) = update.rollback(permissions) {
+                failures.push(format!("{}: {err:#}", update.file.path.display()));
+            }
+        }
+        for directory in created_dirs.iter().rev() {
+            match fs::remove_dir(directory) {
+                Ok(()) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+                    ) => {}
+                Err(err) => {
+                    failures.push(format!("failed to remove {}: {err}", directory.display()))
+                }
+            }
+        }
+        if failures.is_empty() {
+            Err(cause.context("configuration installation failed, changes rolled back"))
+        } else {
+            Err(cause.context(format!(
+                "configuration installation failed, rollback incomplete: {}",
+                failures.join(" | ")
+            )))
+        }
+    }
+}
+
+pub(super) fn retire_directory(path: &Path) -> Result<Option<String>> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect legacy skills at {}", path.display()))?;
+    ensure!(
+        metadata.is_dir() || metadata.is_symlink(),
+        "legacy skills at {} must be a directory",
+        path.display()
+    );
+    let staging = create_unique_temp(parent_dir(path), |temp| fs::create_dir(temp))
+        .with_context(|| {
+            format!(
+                "failed to create staging directory for legacy skills at {}",
+                path.display()
+            )
+        })?
+        .0;
+    if let Err(err) = fs::rename(path, staging.join("olem")) {
+        let err = anyhow::Error::from(err).context(format!(
+            "failed to move legacy skills at {}",
+            path.display()
+        ));
+        return match fs::remove_dir(&staging) {
+            Ok(()) => Err(err),
+            Err(cleanup) => {
+                Err(err.context(format!("failed to remove {}: {cleanup}", staging.display())))
+            }
+        };
+    }
+    // The move is committed. A cleanup error can leave part of the tree at the staging path.
+    Ok(fs::remove_dir_all(&staging).err().map(|err| {
+        format!(
+            "Installed configuration, but could not fully remove legacy skills in {}: {err}",
+            staging.display()
+        )
+    }))
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn create_parent(path: &Path, created_dirs: &mut Vec<PathBuf>) -> Result<()> {
+    match fs::metadata(path) {
+        Ok(metadata) => {
+            ensure!(metadata.is_dir(), "{} is not a directory", path.display());
+            return Ok(());
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    create_parent(parent_dir(path), created_dirs)?;
+    match fs::create_dir(path) {
+        Ok(()) => created_dirs.push(path.to_path_buf()),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists && fs::metadata(path)?.is_dir() => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
+fn create_unique_temp<T>(
+    parent: &Path,
+    mut create: impl FnMut(&Path) -> std::io::Result<T>,
+) -> std::io::Result<(PathBuf, T)> {
+    loop {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".olem-cfg-tmp-{}-{sequence}", std::process::id()));
+        match create(&path) {
+            Ok(value) => return Ok((path, value)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn replace_file(
+    path: &Path,
+    contents: &[u8],
+    permissions: Option<&Permissions>,
+    verify: impl FnOnce() -> Result<()>,
+) -> Result<Permissions> {
+    let (temp, mut file) = create_unique_temp(parent_dir(path), |temp| File::create_new(temp))
+        .with_context(|| format!("failed to stage {}", path.display()))?;
+    let staged = (|| -> std::io::Result<Permissions> {
+        // Do not expose private configuration bytes under the creation mask
+        // while staging either the replacement or the backup.
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions.clone())?;
+        }
+        file.write_all(contents)?;
+        file.sync_all()?;
+        Ok(file.metadata()?.permissions())
+    })()
+    .with_context(|| {
+        format!(
+            "failed to write staged configuration for {}",
+            path.display()
+        )
+    });
+    drop(file);
+    finish_replace(path, &temp, staged, verify)
+}
+
+fn finish_replace<T>(
+    path: &Path,
+    temp: &Path,
+    staged: Result<T>,
+    verify: impl FnOnce() -> Result<()>,
+) -> Result<T> {
+    let result = staged.and_then(|value| {
+        // Check the live file after staging to catch edits made while the replacement was written.
+        verify()?;
+        fs::rename(temp, path).with_context(|| format!("failed to replace {}", path.display()))?;
+        Ok(value)
+    });
+    result.map_err(|cause| match fs::remove_file(temp) {
+        Ok(()) => cause,
+        Err(err) if err.kind() == ErrorKind::NotFound => cause,
+        Err(err) => cause.context(format!(
+            "failed to remove staged file {}: {err}",
+            temp.display()
+        )),
+    })
+}
+
+#[cfg(unix)]
+use std::os::unix::fs::symlink as create_symlink;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file as create_symlink;
