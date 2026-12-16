@@ -8,6 +8,21 @@ use std::process::Command;
 use std::time::Duration;
 use tempfile::tempdir;
 
+const PY_BIN: &str = if cfg!(windows) { "python" } else { "python3" };
+
+fn short_tempdir(prefix: &str) -> tempfile::TempDir {
+    let mut b = tempfile::Builder::new();
+    b.prefix(prefix);
+    #[cfg(unix)]
+    {
+        b.tempdir_in("/tmp").unwrap()
+    }
+    #[cfg(not(unix))]
+    {
+        b.tempdir().unwrap()
+    }
+}
+
 #[tokio::test]
 async fn apply_with_inline_verify_affected_runs_in_single_call() {
     let dir = tempdir().unwrap();
@@ -2126,10 +2141,7 @@ async fn wait_for_node_verification(marker: &str) {
 async fn overlapping_verifications_for_same_op_keep_newest_attempt_outcome() {
     let _env_read_guard = timeout_env_rwlock().read().await;
 
-    let base = tempfile::Builder::new()
-        .prefix("olem-overlap-e2e-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let base = short_tempdir("olem-overlap-e2e-");
     let root = base.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
     fs::create_dir_all(root.join("tests")).unwrap();
@@ -2301,10 +2313,7 @@ async fn stopped_daemon_orphaned_verification_transitions_to_interrupted_on_stat
     let _env_write_guard = timeout_env_rwlock().write().await;
     let _restore = EnvRestoreGuard::capture(&["OLEM_DAEMON_CLIENT_TIMEOUT_SECS"]);
 
-    let base = tempfile::Builder::new()
-        .prefix("olem-orphan-e2e-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let base = short_tempdir("olem-orphan-e2e-");
     let root = base.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
     fs::create_dir_all(root.join("tests")).unwrap();
@@ -2498,7 +2507,7 @@ async fn sqlite_kv_write_fault_rolls_back_both_keys_and_reports_receipt_error_on
 
         let eng = OlemEngine::open(&root).unwrap();
         let db_path = eng.store.db_path().to_path_buf();
-        let status = Command::new("python3")
+        let status = Command::new(PY_BIN)
             .args([
                 "-c",
                 "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
@@ -2546,7 +2555,7 @@ async fn sqlite_kv_write_fault_rolls_back_both_keys_and_reports_receipt_error_on
         );
         eng.shutdown().await;
 
-        let out = Command::new("python3")
+        let out = Command::new(PY_BIN)
             .args([
                 "-c",
                 "import json, sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
@@ -2606,7 +2615,7 @@ async fn sqlite_receipt_and_fingerprint_read_failures_reject_retries_and_report_
     let db_path = first_engine.store.db_path().to_path_buf();
     first_engine.shutdown().await;
 
-    let injected = Command::new("python3")
+    let injected = Command::new(PY_BIN)
         .args([
             "-c",
             "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
@@ -2625,7 +2634,10 @@ async fn sqlite_receipt_and_fingerprint_read_failures_reject_retries_and_report_
     let server = DaemonServer::new(engine.clone(), sock.clone());
     let server_task = tokio::spawn(async move { server.serve().await });
     for _ in 0..50 {
-        if sock.exists() {
+        if DaemonClient::send(&sock, &DaemonRequest::Ping)
+            .await
+            .is_ok()
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2692,10 +2704,7 @@ async fn sqlite_receipt_and_fingerprint_read_failures_reject_retries_and_report_
 async fn concurrent_same_op_id_requests_waiting_on_tx_lock_apply_edit_once() {
     let _env_read_guard = timeout_env_rwlock().read().await;
 
-    let base = tempfile::Builder::new()
-        .prefix("olem-concurrent-op-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let base = short_tempdir("olem-concurrent-op-");
     let root = base.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
     assert!(
@@ -2808,7 +2817,7 @@ async fn retry_with_same_op_id_after_transient_receipt_failure_backfills_without
 
     let eng = OlemEngine::open(&root).unwrap();
     let db_path = eng.store.db_path().to_path_buf();
-    let status = Command::new("python3")
+    let status = Command::new(PY_BIN)
         .args([
             "-c",
             "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
@@ -2865,7 +2874,7 @@ async fn retry_with_same_op_id_after_transient_receipt_failure_backfills_without
     );
 
     // Clear transient SQLite fault and retry same op_id on the same engine instance.
-    let drop_st = Command::new("python3")
+    let drop_st = Command::new(PY_BIN)
         .args([
             "-c",
             "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
@@ -2905,10 +2914,7 @@ async fn retry_with_same_op_id_after_transient_receipt_failure_backfills_without
 async fn daemon_status_respects_live_direct_verification_and_refreshes_on_completion() {
     let _env_read_guard = timeout_env_rwlock().read().await;
 
-    let base = tempfile::Builder::new()
-        .prefix("olem-mixed-mode-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let base = short_tempdir("olem-mixed-mode-");
     let root = base.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
     fs::create_dir_all(root.join("tests")).unwrap();
@@ -3105,10 +3111,7 @@ test('value after release', async () => {{\n\
 async fn terminal_verify_sqlite_write_failure_preserves_outcome_and_surfaces_persistence_warning() {
     let _env_read_guard = timeout_env_rwlock().read().await;
 
-    let base = tempfile::Builder::new()
-        .prefix("olem-term-write-fail-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let base = short_tempdir("olem-term-write-fail-");
     let root = base.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
     fs::create_dir_all(root.join("tests")).unwrap();
@@ -3154,7 +3157,7 @@ test('value equals two', () => assert.equal(value(), 2));\n",
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
-    let status = Command::new("python3")
+    let status = Command::new(PY_BIN)
         .args([
             "-c",
             "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
@@ -3229,7 +3232,7 @@ test('value equals two', () => assert.equal(value(), 2));\n",
     let _ = handle_a.await.unwrap();
     engine_a.shutdown().await;
 
-    let drop_st = Command::new("python3")
+    let drop_st = Command::new(PY_BIN)
         .args([
             "-c",
             "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
@@ -3275,7 +3278,7 @@ async fn cross_process_retry_after_sqlite_receipt_fault_recovers_via_tx_receipt_
     let db_path = engine_a.store.db_path().to_path_buf();
     let tx_dir = engine_a.repo.tx_dir();
 
-    let status = Command::new("python3")
+    let status = Command::new(PY_BIN)
         .args([
             "-c",
             "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
@@ -3347,7 +3350,7 @@ async fn cross_process_retry_after_sqlite_receipt_fault_recovers_via_tx_receipt_
     );
 
     // Clear SQLite write fault and retry through the separate engine (`engine_b`, empty memory cache).
-    let drop_st = Command::new("python3")
+    let drop_st = Command::new(PY_BIN)
         .args([
             "-c",
             "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
@@ -3395,10 +3398,7 @@ async fn cross_process_retry_after_sqlite_receipt_fault_recovers_via_tx_receipt_
 async fn cross_process_concurrent_verifications_under_sqlite_write_lock_preserve_latest_attempt() {
     let _env_read_guard = timeout_env_rwlock().read().await;
 
-    let base = tempfile::Builder::new()
-        .prefix("olem-cross-verify-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let base = short_tempdir("olem-cross-verify-");
     let root = base.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
     assert!(
@@ -3443,7 +3443,7 @@ async fn cross_process_concurrent_verifications_under_sqlite_write_lock_preserve
     let locked_flag = base.path().join("db-locked");
     let unlock_flag = base.path().join("db-unlock");
     let _unlock_guard = TouchOnDrop(unlock_flag.clone());
-    let mut locker = Command::new("python3")
+    let mut locker = Command::new(PY_BIN)
         .args([
             "-c",
             concat!(
@@ -3755,10 +3755,7 @@ async fn stale_sqlite_fp_index_plus_failed_new_receipt_write_recovers_on_cross_p
  {
     let _env_read_guard = timeout_env_rwlock().read().await;
 
-    let base = tempfile::Builder::new()
-        .prefix("olem-stale-fp-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let base = short_tempdir("olem-stale-fp-");
     let root = base.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
     assert!(
@@ -3818,7 +3815,7 @@ async fn stale_sqlite_fp_index_plus_failed_new_receipt_write_recovers_on_cross_p
 
     // 3. Inject SQLite failure on `op_fp:*` before second edit (leaving SQLite pointing to `op_1`,
     //    while `committed-*.journal` holds `op_2`).
-    let add_trig = Command::new("python3")
+    let add_trig = Command::new(PY_BIN)
         .args([
             "-c",
             concat!(
@@ -3854,7 +3851,7 @@ async fn stale_sqlite_fp_index_plus_failed_new_receipt_write_recovers_on_cross_p
     );
 
     // Drop trigger; separate engine (empty memory cache) replays WITHOUT `op_id`.
-    let drop_trig = Command::new("python3")
+    let drop_trig = Command::new(PY_BIN)
         .args([
             "-c",
             "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('DROP TRIGGER fail_second_fp'); c.commit(); c.close()",
@@ -3907,10 +3904,7 @@ async fn verify_start_sqlite_write_fault_returns_caller_outcome_without_overwrit
 {
     let _env_read_guard = timeout_env_rwlock().read().await;
 
-    let base = tempfile::Builder::new()
-        .prefix("olem-vstart-fault-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let base = short_tempdir("olem-vstart-fault-");
     let root = base.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
     assert!(
@@ -3955,7 +3949,7 @@ async fn verify_start_sqlite_write_fault_returns_caller_outcome_without_overwrit
     );
 
     // Block `in_progress = 1` writes so earlier verification fails to allocate an attempt in SQLite.
-    let add_trig = Command::new("python3")
+    let add_trig = Command::new(PY_BIN)
         .args([
             "-c",
             concat!(
@@ -3987,7 +3981,7 @@ async fn verify_start_sqlite_write_fault_returns_caller_outcome_without_overwrit
     );
 
     // Drop trigger; later verification allocates attempt 1 and finishes FIRST with Failed (Full).
-    let drop_trig = Command::new("python3")
+    let drop_trig = Command::new(PY_BIN)
         .args([
             "-c",
             "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('DROP TRIGGER fail_vstart'); c.commit(); c.close()",
@@ -4109,10 +4103,7 @@ async fn three_boundary_commit_interruption_recovery_matrix() {
     let _env_read_guard = timeout_env_rwlock().read().await;
 
     let setup_repo = |prefix: &str| {
-        let base = tempfile::Builder::new()
-            .prefix(prefix)
-            .tempdir_in("/tmp")
-            .unwrap();
+        let base = short_tempdir(prefix);
         let root = base.path().join("repo");
         fs::create_dir_all(root.join("src")).unwrap();
         assert!(
@@ -4340,10 +4331,7 @@ async fn commit_returns_op_id_quickly_under_sqlite_write_lock_and_backfills_afte
         std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", "1");
     }
 
-    let base = tempfile::Builder::new()
-        .prefix("olem-lock-commit-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let base = short_tempdir("olem-lock-commit-");
     let root = base.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
     assert!(
@@ -4383,7 +4371,7 @@ async fn commit_returns_op_id_quickly_under_sqlite_write_lock_and_backfills_afte
     let locked_flag = base.path().join("locked");
     let unlock_flag = base.path().join("unlock");
     let _unlock_guard = TouchOnDrop(unlock_flag.clone());
-    let mut locker = Command::new("python3")
+    let mut locker = Command::new(PY_BIN)
         .args([
             "-c",
             concat!(
@@ -4523,10 +4511,7 @@ async fn concurrent_edit_and_verify_under_sqlite_lock_succeeds_without_snapshot_
         std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", "1");
     }
 
-    let base = tempfile::Builder::new()
-        .prefix("olem-mixed-sqlite-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let base = short_tempdir("olem-mixed-sqlite-");
     let root = base.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
     fs::create_dir_all(root.join("tests")).unwrap();
@@ -4574,7 +4559,7 @@ async fn concurrent_edit_and_verify_under_sqlite_lock_succeeds_without_snapshot_
     let locked_flag = base.path().join("locked");
     let unlock_flag = base.path().join("unlock");
     let _unlock_guard = TouchOnDrop(unlock_flag.clone());
-    let mut locker = Command::new("python3")
+    let mut locker = Command::new(PY_BIN)
         .args([
             "-c",
             concat!(
@@ -4717,13 +4702,6 @@ async fn concurrent_edit_and_verify_under_sqlite_lock_succeeds_without_snapshot_
 
 #[tokio::test]
 async fn timed_out_disconnected_edit_request_is_cancelled_before_writing_to_disk() {
-    struct TouchOnDrop(std::path::PathBuf);
-    impl Drop for TouchOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "1");
-        }
-    }
-
     let _env_write_guard = timeout_env_rwlock().write().await;
     let prev_timeout = std::env::var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS").ok();
     struct RestoreClientTimeout(Option<String>);
@@ -4742,10 +4720,7 @@ async fn timed_out_disconnected_edit_request_is_cancelled_before_writing_to_disk
         std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", "1");
     }
 
-    let base = tempfile::Builder::new()
-        .prefix("olem-cancel-edit-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let base = short_tempdir("olem-cancel-edit-");
     let root = base.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
     assert!(
@@ -4783,41 +4758,8 @@ async fn timed_out_disconnected_edit_request_is_cancelled_before_writing_to_disk
 
     // Hold the OS `tx.lock` externally past the 1s client timeout so the edit request is queued
     // before Phase 3/4 disk mutation can start.
-    let locked_flag = base.path().join("tx_locked");
-    let unlock_flag = base.path().join("tx_unlock");
-    let _unlock_guard = TouchOnDrop(unlock_flag.clone());
-    let mut tx_holder = Command::new("python3")
-        .args([
-            "-c",
-            concat!(
-                "import fcntl, pathlib, sys, time\n",
-                "p = pathlib.Path(sys.argv[1])\n",
-                "p.parent.mkdir(parents=True, exist_ok=True)\n",
-                "f = p.open('a+')\n",
-                "fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n",
-                "pathlib.Path(sys.argv[2]).write_text('1')\n",
-                "end = time.monotonic() + 10\n",
-                "while not pathlib.Path(sys.argv[3]).exists() and time.monotonic() < end:\n",
-                "    time.sleep(0.01)\n",
-                "fcntl.flock(f.fileno(), fcntl.LOCK_UN)\n",
-                "f.close()\n",
-            ),
-        ])
-        .arg(&tx_lock_path)
-        .arg(&locked_flag)
-        .arg(&unlock_flag)
-        .spawn()
-        .unwrap();
-    for _ in 0..100 {
-        if locked_flag.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        locked_flag.exists(),
-        "external tx.lock holder did not start"
-    );
+    let held_tx_lock = olem_proto::TxLock::acquire(&tx_lock_path, Duration::from_secs(5))
+        .expect("acquire external tx.lock");
 
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
@@ -4844,8 +4786,7 @@ async fn timed_out_disconnected_edit_request_is_cancelled_before_writing_to_disk
     );
 
     // Release `tx.lock`: the already-disconnected request MUST NOT proceed to write to disk!
-    fs::write(&unlock_flag, "go\n").unwrap();
-    assert!(tx_holder.wait().unwrap().success());
+    drop(held_tx_lock);
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     assert_eq!(
@@ -4892,10 +4833,7 @@ async fn verify_start_allocation_timeout_clears_preseeded_in_progress_and_retain
 
     let _env_read_guard = timeout_env_rwlock().read().await;
 
-    let base = tempfile::Builder::new()
-        .prefix("olem-unalloc-verify-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let base = short_tempdir("olem-unalloc-verify-");
     let root = base.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
     fs::create_dir_all(root.join("tests")).unwrap();
@@ -4971,7 +4909,7 @@ async fn verify_start_allocation_timeout_clears_preseeded_in_progress_and_retain
     let locked_flag = base.path().join("locked");
     let unlock_flag = base.path().join("unlock");
     let _unlock_guard = TouchOnDrop(unlock_flag.clone());
-    let mut locker = Command::new("python3")
+    let mut locker = Command::new(PY_BIN)
         .args([
             "-c",
             concat!(

@@ -37,7 +37,7 @@ jobs:
           node-version: "22"
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Run SPDX & dependency license gate
         if: matrix.os == 'ubuntu-latest'

@@ -14,11 +14,12 @@ use tokio::process::Command as AsyncCommand;
 fn resolve_olem_bin() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let parent = exe.parent().unwrap();
-    let cand1 = parent.join("olem");
+    let bin_name = format!("olem{}", std::env::consts::EXE_SUFFIX);
+    let cand1 = parent.join(&bin_name);
     if cand1.is_file() {
         return cand1;
     }
-    let cand2 = parent.parent().unwrap().join("olem");
+    let cand2 = parent.parent().unwrap().join(&bin_name);
     assert!(
         cand2.is_file(),
         "olem binary not found at {}; run `cargo build -p olem-cli` first",
@@ -412,16 +413,25 @@ async fn all_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
     let mut d_bin = String::new();
     let mut d_args: Vec<String> = Vec::new();
     let mut in_args = false;
+    let unquote_yaml = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('"') && trimmed.ends_with('"') {
+            serde_json::from_str::<String>(trimmed)
+                .unwrap_or_else(|_| trimmed.trim_matches('"').to_string())
+        } else {
+            trimmed.to_string()
+        }
+    };
     for line in dsh_patch_raw.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("command:") {
-            d_bin = rest.trim().trim_matches('"').to_string();
+            d_bin = unquote_yaml(rest);
             in_args = false;
         } else if t == "args:" {
             in_args = true;
         } else if in_args {
             if let Some(item) = t.strip_prefix("- ") {
-                d_args.push(item.trim().trim_matches('"').to_string());
+                d_args.push(unquote_yaml(item));
             } else if !t.starts_with('#') && !t.is_empty() {
                 in_args = false;
             }
