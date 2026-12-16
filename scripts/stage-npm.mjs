@@ -17,8 +17,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+
+const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -134,21 +137,21 @@ function platformDirName(pkgName) {
   return pkgName.includes("/") ? pkgName.split("/")[1] : pkgName;
 }
 
-function extractBinaryFromArchive(archivePath, binName, destPath) {
+async function extractBinaryFromArchive(archivePath, binName, destPath) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "olem-stage-"));
   try {
     if (archivePath.endsWith(".zip")) {
       if (process.platform === "win32") {
-        execFileSync("powershell", [
+        await execFileAsync("powershell", [
           "-NoProfile",
           "-Command",
           `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${tmpDir.replace(/'/g, "''")}' -Force`,
         ]);
       } else {
-        execFileSync("unzip", ["-q", archivePath, "-d", tmpDir]);
+        await execFileAsync("unzip", ["-q", archivePath, "-d", tmpDir]);
       }
     } else {
-      execFileSync("tar", ["-xzf", archivePath, "-C", tmpDir]);
+      await execFileAsync("tar", ["-xzf", archivePath, "-C", tmpDir]);
     }
     const candidate = path.join(tmpDir, binName);
     if (!fs.existsSync(candidate)) {
@@ -164,7 +167,7 @@ function extractBinaryFromArchive(archivePath, binName, destPath) {
   }
 }
 
-function stagePlatformPackage(p, opts, version, sourceBinOrArchive) {
+async function stagePlatformPackage(p, opts, version, sourceBinOrArchive) {
   const pkgName = platformPackageName(opts.mainName, p.suffix);
   const dirName = platformDirName(pkgName);
   const pkgDir = path.join(opts.outDir, dirName);
@@ -174,7 +177,7 @@ function stagePlatformPackage(p, opts, version, sourceBinOrArchive) {
   fs.mkdirSync(path.join(pkgDir, "bin"), { recursive: true });
 
   if (sourceBinOrArchive.endsWith(".tar.gz") || sourceBinOrArchive.endsWith(".zip")) {
-    extractBinaryFromArchive(sourceBinOrArchive, p.bin, binDest);
+    await extractBinaryFromArchive(sourceBinOrArchive, p.bin, binDest);
   } else {
     fs.copyFileSync(sourceBinOrArchive, binDest);
     if (!p.bin.endsWith(".exe")) {
@@ -268,21 +271,75 @@ function findArtifactForPlatform(artifactsDir, version, p) {
   return null;
 }
 
-function isVersionAlreadyPublished(pkgName, version) {
+function npmRegistryBaseUrl() {
+  return (
+    process.env.npm_config_registry ||
+    process.env.NPM_CONFIG_REGISTRY ||
+    "https://registry.npmjs.org"
+  ).replace(/\/+$/, "");
+}
+
+function runNpm(args, options = {}) {
+  const isWindows = process.platform === "win32";
+  const command = isWindows ? "npm.cmd" : "npm";
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      shell: isWindows,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("error", reject);
+    child.on("close", (code, signal) => {
+      resolve({ code, signal, stdout, stderr });
+    });
+  });
+}
+
+function printPrefixedOutput(prefix, text, stream) {
+  if (!text) return;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.length > 0) {
+      stream.write(`${prefix} ${line}\n`);
+    }
+  }
+}
+
+async function isVersionAlreadyPublished(pkgName, version) {
+  const url = `${npmRegistryBaseUrl()}/${encodeURIComponent(pkgName)}`;
   try {
-    const out = execFileSync("npm", ["view", `${pkgName}@${version}`, "version"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    return out === version;
+    const res = await fetch(url, {
+      headers: { accept: "application/vnd.npm.install-v1+json" },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (res.status === 404) return false;
+    if (res.ok) {
+      const data = await res.json();
+      return Boolean(data?.versions && Object.prototype.hasOwnProperty.call(data.versions, version));
+    }
+  } catch {
+    // Fall back to `npm view` below (e.g., private registry auth or transient fetch failure).
+  }
+  try {
+    const res = await runNpm(["view", `${pkgName}@${version}`, "version"]);
+    return res.code === 0 && res.stdout.trim() === version;
   } catch {
     return false;
   }
 }
 
-function runPublish(pkgDir, opts) {
+async function runPublish(pkgDir, opts) {
   const pkgMeta = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
-  if (!opts.dryRunPublish && isVersionAlreadyPublished(pkgMeta.name, pkgMeta.version)) {
+  if (!opts.dryRunPublish && (await isVersionAlreadyPublished(pkgMeta.name, pkgMeta.version))) {
     console.log(`[stage-npm] Skipping ${pkgMeta.name}@${pkgMeta.version} (already published)`);
     return;
   }
@@ -290,10 +347,17 @@ function runPublish(pkgDir, opts) {
   if (opts.provenance) args.push("--provenance");
   if (opts.dryRunPublish) args.push("--dry-run");
   console.log(`[stage-npm] Running npm ${args.join(" ")} in ${pkgDir}`);
-  execFileSync("npm", args, { cwd: pkgDir, stdio: "inherit" });
+  const result = await runNpm(args, { cwd: pkgDir });
+  const prefix = `[stage-npm:${pkgMeta.name}]`;
+  printPrefixedOutput(prefix, result.stdout, process.stdout);
+  printPrefixedOutput(prefix, result.stderr, process.stderr);
+  if (result.code !== 0) {
+    const reason = result.signal ? `signal ${result.signal}` : `exit code ${result.code}`;
+    throw new Error(`npm publish failed for ${pkgMeta.name}@${pkgMeta.version} (${reason})`);
+  }
 }
 
-function main() {
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const version = opts.version || readCargoWorkspaceVersion();
 
@@ -318,7 +382,7 @@ function main() {
     const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), "olem-npm-smoke-"));
     try {
       const smokeOpts = { ...opts, outDir: tmpOut };
-      const staged = stagePlatformPackage(hostPlatform, smokeOpts, version, binSource);
+      const staged = await stagePlatformPackage(hostPlatform, smokeOpts, version, binSource);
       const mainDir = stageMainPackage(smokeOpts, version, new Set([hostPlatform.key]));
 
       const verOut = execFileSync(
@@ -352,14 +416,22 @@ function main() {
   const stagedKeys = new Set();
 
   if (opts.artifactsDir) {
-    for (const p of PLATFORMS) {
-      const src = findArtifactForPlatform(opts.artifactsDir, version, p);
-      if (src) {
-        const res = stagePlatformPackage(p, opts, version, src);
-        stagedPlatforms.push(res);
-        stagedKeys.add(p.key);
-        console.log(`[stage-npm] Staged ${res.pkgName} from ${path.basename(src)}`);
-      }
+    const matched = PLATFORMS.map((p) => ({
+      p,
+      src: findArtifactForPlatform(opts.artifactsDir, version, p),
+    })).filter((entry) => entry.src !== null);
+
+    const stagedResults = await Promise.all(
+      matched.map(async ({ p, src }) => {
+        const res = await stagePlatformPackage(p, opts, version, src);
+        return { p, src, res };
+      })
+    );
+
+    for (const { p, src, res } of stagedResults) {
+      stagedPlatforms.push(res);
+      stagedKeys.add(p.key);
+      console.log(`[stage-npm] Staged ${res.pkgName} from ${path.basename(src)}`);
     }
     if (stagedPlatforms.length === 0) {
       throw new Error(`No matching platform artifacts found in ${opts.artifactsDir}`);
@@ -374,11 +446,19 @@ function main() {
   console.log(`[stage-npm] Staged main package ${opts.mainName}@${version} -> ${mainDir}`);
 
   if (opts.publish || opts.dryRunPublish) {
-    for (const sp of stagedPlatforms) {
-      runPublish(sp.pkgDir, opts);
+    const results = await Promise.allSettled(
+      stagedPlatforms.map((sp) => runPublish(sp.pkgDir, opts))
+    );
+    const failures = results.filter((r) => r.status === "rejected");
+    if (failures.length > 0) {
+      const reasons = failures.map((f) => f.reason?.message || String(f.reason)).join("; ");
+      throw new Error(`Failed to publish ${failures.length} platform package(s): ${reasons}`);
     }
-    runPublish(mainDir, opts);
+    await runPublish(mainDir, opts);
   }
 }
 
-main();
+main().catch((error) => {
+  console.error(`[stage-npm] ${error?.message || error}`);
+  process.exitCode = 1;
+});
