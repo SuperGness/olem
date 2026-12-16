@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use olem_firewall::redact_secrets;
 use olem_graph::backward_slice;
-use olem_proto::{DapFrameView, DapVariable, DiagnosticSource, FailureDiagnosticSnapshot, GrammarId};
+use olem_proto::{
+    DapFrameView, DapVariable, DiagnosticSource, FailureDiagnosticSnapshot, GrammarId,
+};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -62,7 +64,11 @@ pub fn probe_dap_adapter() -> DapProbeOutcome {
                     .and_then(|s| s.to_str())
                     .unwrap_or("custom-dap")
                     .to_string();
-                return DapProbeOutcome::Available(DapAdapterSpec { program: p, args, label });
+                return DapProbeOutcome::Available(DapAdapterSpec {
+                    program: p,
+                    args,
+                    label,
+                });
             }
             return DapProbeOutcome::Unavailable(format!(
                 "OLEM_DAP_ADAPTER_BIN does not exist: {}",
@@ -217,7 +223,9 @@ async fn capture_failure_diagnostic_with_probe(
                 )
                 .await
             } else {
-                Err(anyhow::anyhow!("no unambiguous test artifact in the original plan"))
+                Err(anyhow::anyhow!(
+                    "no unambiguous test artifact in the original plan"
+                ))
             };
             match capture {
                 Ok(mut snap) if !snap.frames.is_empty() => {
@@ -242,8 +250,10 @@ async fn capture_failure_diagnostic_with_probe(
                     compact_snapshot_to_budget(&mut snap, MAX_SNAPSHOT_BYTES);
                     return snap;
                 }
-                Ok(_) => "DAP adapter produced 0 stack frames; fell back to backtrace + static slice"
-                    .to_string(),
+                Ok(_) => {
+                    "DAP adapter produced 0 stack frames; fell back to backtrace + static slice"
+                        .to_string()
+                }
                 Err(e) => format!(
                     "DAP capture failed ({}); fell back to backtrace + static slice",
                     truncate_str(&redact_secrets(&e.to_string()).0, 120)
@@ -287,7 +297,15 @@ async fn capture_via_backtrace_and_slice(
     {
         let mut spec = sandbox_spec.clone();
         spec.client_env.insert("RUST_BACKTRACE".into(), "1".into());
-        if let Ok(out) = crate::execute_command_with_limits(&spec, &cmd_str, snap_path, canon_target_dir, BACKTRACE_TIMEOUT).await {
+        if let Ok(out) = crate::execute_command_with_limits(
+            &spec,
+            &cmd_str,
+            snap_path,
+            canon_target_dir,
+            BACKTRACE_TIMEOUT,
+        )
+        .await
+        {
             diagnostic_text.push('\n');
             diagnostic_text.push_str(&String::from_utf8_lossy(&out.stdout));
             diagnostic_text.push('\n');
@@ -307,14 +325,15 @@ async fn capture_via_backtrace_and_slice(
     }
     frames.truncate(MAX_DAP_FRAMES);
 
-    let (source_slice, source_meta) = match frames.iter().find_map(|fr| fr.file.as_deref().zip(fr.line)) {
-        Some((file, line)) => {
-            let (lines, n, meta) = extract_redacted_source_slice(snap_path, file, line);
-            redacted_fields += n;
-            (lines, meta)
-        }
-        None => (Vec::new(), None),
-    };
+    let (source_slice, source_meta) =
+        match frames.iter().find_map(|fr| fr.file.as_deref().zip(fr.line)) {
+            Some((file, line)) => {
+                let (lines, n, meta) = extract_redacted_source_slice(snap_path, file, line);
+                redacted_fields += n;
+                (lines, meta)
+            }
+            None => (Vec::new(), None),
+        };
     let failed_test = failed_test.map(|t| {
         let (ct, n) = redact_secrets(&t);
         redacted_fields += n;
@@ -382,7 +401,10 @@ async fn resolve_debug_program(
     for line in stdout.lines() {
         if let Ok(v) = serde_json::from_str::<Value>(line)
             && v.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
-            && v.get("profile").and_then(|p| p.get("test")).and_then(Value::as_bool).unwrap_or(false)
+            && v.get("profile")
+                .and_then(|p| p.get("test"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
             && let Some(exe) = v.get("executable").and_then(Value::as_str)
         {
             executables.push(exe.to_string());
@@ -409,7 +431,9 @@ async fn resolve_debug_program(
         )
         .await
             && out.passed
-            && String::from_utf8_lossy(&out.stdout).lines().any(|l| l.trim() == expected_line)
+            && String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|l| l.trim() == expected_line)
         {
             return Some(exe);
         }
@@ -426,7 +450,8 @@ async fn run_dap_subprocess(
     failed_test: Option<&str>,
     session_timeout: Duration,
 ) -> Result<FailureDiagnosticSnapshot> {
-    let mut cmd = crate::build_sandboxed_argv_command(sandbox_spec, spec.program.as_os_str(), &spec.args);
+    let mut cmd =
+        crate::build_sandboxed_argv_command(sandbox_spec, spec.program.as_os_str(), &spec.args);
     crate::apply_spec_env(&mut cmd, sandbox_spec, canon_target_dir);
     cmd.current_dir(snap_path)
         .stdin(Stdio::piped())
@@ -437,17 +462,36 @@ async fn run_dap_subprocess(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn DAP adapter {}", spec.program.display()))?;
-    let mut tree_guard = crate::VerifyProcessGuard::new(&child, olem_proto::JobQuotaLimits::default());
-    let stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("DAP adapter stdin unavailable"))?;
-    let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("DAP adapter stdout unavailable"))?;
+    let mut tree_guard =
+        crate::VerifyProcessGuard::new(&child, olem_proto::JobQuotaLimits::default());
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("DAP adapter stdin unavailable"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("DAP adapter stdout unavailable"))?;
 
     let test_args: Vec<String> = match failed_test {
-        Some(t) => vec![t.to_string(), "--exact".to_string(), "--nocapture".to_string()],
+        Some(t) => vec![
+            t.to_string(),
+            "--exact".to_string(),
+            "--nocapture".to_string(),
+        ],
         None => Vec::new(),
     };
     let res = tokio::time::timeout(
         session_timeout,
-        run_dap_protocol(stdin, stdout, &spec.label, program, &test_args, snap_path, failed_test),
+        run_dap_protocol(
+            stdin,
+            stdout,
+            &spec.label,
+            program,
+            &test_args,
+            snap_path,
+            failed_test,
+        ),
     )
     .await;
 
@@ -458,7 +502,10 @@ async fn run_dap_subprocess(
 
     match res {
         Ok(inner) => inner,
-        Err(_) => anyhow::bail!("DAP session timed out after {}ms", session_timeout.as_millis()),
+        Err(_) => anyhow::bail!(
+            "DAP session timed out after {}ms",
+            session_timeout.as_millis()
+        ),
     }
 }
 
@@ -478,7 +525,10 @@ where
 {
     let mut buf_reader = AsyncBufReader::new(reader);
     let mut seq = 0u64;
-    let mut next_seq = || { seq += 1; seq };
+    let mut next_seq = || {
+        seq += 1;
+        seq
+    };
     let mut pending_events: Vec<Value> = Vec::new();
 
     // 1. initialize
@@ -487,7 +537,10 @@ where
         "seq": init_seq, "type": "request", "command": "initialize",
         "arguments": { "clientID": "olem", "adapterID": "olem-dap", "linesStartAt1": true, "columnsStartAt1": true, "pathFormat": "path" }
     })).await?;
-    ensure_dap_success(&read_dap_response(&mut buf_reader, init_seq, &mut pending_events).await?, "initialize")?;
+    ensure_dap_success(
+        &read_dap_response(&mut buf_reader, init_seq, &mut pending_events).await?,
+        "initialize",
+    )?;
 
     // 2. launch
     let launch_seq = next_seq();
@@ -495,26 +548,41 @@ where
         "seq": launch_seq, "type": "request", "command": "launch",
         "arguments": { "program": program, "args": test_args, "cwd": snap_path.to_string_lossy(), "stopOnEntry": false }
     })).await?;
-    ensure_dap_success(&read_dap_response(&mut buf_reader, launch_seq, &mut pending_events).await?, "launch")?;
+    ensure_dap_success(
+        &read_dap_response(&mut buf_reader, launch_seq, &mut pending_events).await?,
+        "launch",
+    )?;
 
     // 3. setExceptionBreakpoints + 4. configurationDone
     let exc_seq = next_seq();
-    write_dap_message(&mut writer, &json!({
-        "seq": exc_seq, "type": "request", "command": "setExceptionBreakpoints",
-        "arguments": { "filters": ["rust_panic", "all"] }
-    })).await?;
+    write_dap_message(
+        &mut writer,
+        &json!({
+            "seq": exc_seq, "type": "request", "command": "setExceptionBreakpoints",
+            "arguments": { "filters": ["rust_panic", "all"] }
+        }),
+    )
+    .await?;
     let _ = read_dap_response(&mut buf_reader, exc_seq, &mut pending_events).await;
 
     let cfg_seq = next_seq();
-    write_dap_message(&mut writer, &json!({
-        "seq": cfg_seq, "type": "request", "command": "configurationDone", "arguments": {}
-    })).await?;
+    write_dap_message(
+        &mut writer,
+        &json!({
+            "seq": cfg_seq, "type": "request", "command": "configurationDone", "arguments": {}
+        }),
+    )
+    .await?;
     let _ = read_dap_response(&mut buf_reader, cfg_seq, &mut pending_events).await;
 
     // 5. Wait for `stopped` event
     let stopped = wait_for_stopped_event(&mut buf_reader, &mut pending_events).await?;
-    let thread_id = stopped.pointer("/body/threadId").and_then(Value::as_i64).unwrap_or(1);
-    let raw_reason = stopped.pointer("/body/description")
+    let thread_id = stopped
+        .pointer("/body/threadId")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let raw_reason = stopped
+        .pointer("/body/description")
         .or_else(|| stopped.pointer("/body/text"))
         .or_else(|| stopped.pointer("/body/reason"))
         .and_then(Value::as_str)
@@ -523,23 +591,41 @@ where
 
     // 6. stackTrace (capped at MAX_DAP_FRAMES) + locals for top 2 frames
     let st_seq = next_seq();
-    write_dap_message(&mut writer, &json!({
-        "seq": st_seq, "type": "request", "command": "stackTrace",
-        "arguments": { "threadId": thread_id, "startFrame": 0, "levels": MAX_DAP_FRAMES }
-    })).await?;
+    write_dap_message(
+        &mut writer,
+        &json!({
+            "seq": st_seq, "type": "request", "command": "stackTrace",
+            "arguments": { "threadId": thread_id, "startFrame": 0, "levels": MAX_DAP_FRAMES }
+        }),
+    )
+    .await?;
     let st_resp = read_dap_response(&mut buf_reader, st_seq, &mut pending_events).await?;
     ensure_dap_success(&st_resp, "stackTrace")?;
 
-    let raw_frames = st_resp.pointer("/body/stackFrames").and_then(Value::as_array).cloned().unwrap_or_default();
+    let raw_frames = st_resp
+        .pointer("/body/stackFrames")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let mut frames = Vec::new();
     for (idx, rf) in raw_frames.into_iter().take(MAX_DAP_FRAMES).enumerate() {
         let frame_id = rf.get("id").and_then(Value::as_i64).unwrap_or(0);
-        let (fn_name, fn_red) = redact_secrets(rf.get("name").and_then(Value::as_str).unwrap_or("<unknown>"));
+        let (fn_name, fn_red) = redact_secrets(
+            rf.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("<unknown>"),
+        );
         redacted_fields += fn_red;
-        let file = rf.pointer("/source/path").or_else(|| rf.pointer("/source/name"))
+        let file = rf
+            .pointer("/source/path")
+            .or_else(|| rf.pointer("/source/name"))
             .and_then(Value::as_str)
             .map(|p| normalize_frame_path(p, snap_path));
-        let line = rf.get("line").and_then(Value::as_u64).filter(|&l| l > 0).map(|l| l as usize);
+        let line = rf
+            .get("line")
+            .and_then(Value::as_u64)
+            .filter(|&l| l > 0)
+            .map(|l| l as usize);
 
         let mut locals = Vec::new();
         if idx < 2 && frame_id > 0 {
@@ -547,24 +633,49 @@ where
             write_dap_message(&mut writer, &json!({
                 "seq": scopes_seq, "type": "request", "command": "scopes", "arguments": { "frameId": frame_id }
             })).await?;
-            if let Ok(scopes_resp) = read_dap_response(&mut buf_reader, scopes_seq, &mut pending_events).await {
-                let scopes = scopes_resp.pointer("/body/scopes").and_then(Value::as_array).cloned().unwrap_or_default();
+            if let Ok(scopes_resp) =
+                read_dap_response(&mut buf_reader, scopes_seq, &mut pending_events).await
+            {
+                let scopes = scopes_resp
+                    .pointer("/body/scopes")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
                 let chosen_ref = scopes
                     .iter()
-                    .find(|s| s.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case("locals")))
-                    .or_else(|| scopes.iter().find(|s| !s.get("expensive").and_then(Value::as_bool).unwrap_or(false)))
+                    .find(|s| {
+                        s.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| n.eq_ignore_ascii_case("locals"))
+                    })
+                    .or_else(|| {
+                        scopes
+                            .iter()
+                            .find(|s| !s.get("expensive").and_then(Value::as_bool).unwrap_or(false))
+                    })
                     .and_then(|s| s.get("variablesReference"))
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
                 if chosen_ref > 0 {
                     locals = fetch_dap_variables(
-                        &mut writer, &mut buf_reader, &mut next_seq, &mut pending_events,
-                        chosen_ref, 0, &mut redacted_fields,
-                    ).await;
+                        &mut writer,
+                        &mut buf_reader,
+                        &mut next_seq,
+                        &mut pending_events,
+                        chosen_ref,
+                        0,
+                        &mut redacted_fields,
+                    )
+                    .await;
                 }
             }
         }
-        frames.push(DapFrameView { function: fn_name, file, line, locals });
+        frames.push(DapFrameView {
+            function: fn_name,
+            file,
+            line,
+            locals,
+        });
     }
 
     // 7. disconnect
@@ -613,38 +724,88 @@ where
         if depth > MAX_DAP_VAR_DEPTH || var_ref <= 0 {
             return Vec::new();
         }
-        let max_items = match depth { 0 => 8, 1 => 6, _ => 4 };
+        let max_items = match depth {
+            0 => 8,
+            1 => 6,
+            _ => 4,
+        };
         let req_seq = next_seq();
-        if write_dap_message(writer, &json!({
-            "seq": req_seq, "type": "request", "command": "variables",
-            "arguments": { "variablesReference": var_ref, "count": max_items }
-        })).await.is_err() {
+        if write_dap_message(
+            writer,
+            &json!({
+                "seq": req_seq, "type": "request", "command": "variables",
+                "arguments": { "variablesReference": var_ref, "count": max_items }
+            }),
+        )
+        .await
+        .is_err()
+        {
             return Vec::new();
         }
         let Ok(resp) = read_dap_response(buf_reader, req_seq, pending_events).await else {
             return Vec::new();
         };
-        let raw_vars = resp.pointer("/body/variables").and_then(Value::as_array).cloned().unwrap_or_default();
+        let raw_vars = resp
+            .pointer("/body/variables")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         let mut out = Vec::new();
         for rv in raw_vars.into_iter().take(max_items) {
-            let name = rv.get("name").and_then(Value::as_str).unwrap_or("<var>").to_string();
-            let raw_val = rv.get("value").and_then(Value::as_str).unwrap_or("").to_string();
-            let var_type = rv.get("type").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| truncate_str(s, 32));
-            let child_ref = rv.get("variablesReference").and_then(Value::as_i64).unwrap_or(0);
+            let name = rv
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("<var>")
+                .to_string();
+            let raw_val = rv
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let var_type = rv
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_str(s, 32));
+            let child_ref = rv
+                .get("variablesReference")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
             if is_sensitive_variable_name(&name) {
                 *redacted_fields += 1;
-                out.push(DapVariable { name, value: "[REDACTED]".into(), var_type, redacted: true, children: Vec::new() });
+                out.push(DapVariable {
+                    name,
+                    value: "[REDACTED]".into(),
+                    var_type,
+                    redacted: true,
+                    children: Vec::new(),
+                });
                 continue;
             }
             let (clean_val, n_red) = redact_secrets(&raw_val);
             let is_redacted = n_red > 0;
             *redacted_fields += n_red;
             let children = if depth < MAX_DAP_VAR_DEPTH && child_ref > 0 && !is_redacted {
-                fetch_dap_variables(writer, buf_reader, next_seq, pending_events, child_ref, depth + 1, redacted_fields).await
+                fetch_dap_variables(
+                    writer,
+                    buf_reader,
+                    next_seq,
+                    pending_events,
+                    child_ref,
+                    depth + 1,
+                    redacted_fields,
+                )
+                .await
             } else {
                 Vec::new()
             };
-            out.push(DapVariable { name, value: truncate_str(&clean_val, 80), var_type, redacted: is_redacted, children });
+            out.push(DapVariable {
+                name,
+                value: truncate_str(&clean_val, 80),
+                var_type,
+                redacted: is_redacted,
+                children,
+            });
         }
         out
     })
@@ -669,7 +830,9 @@ async fn read_dap_message<R: AsyncRead + Unpin>(reader: &mut AsyncBufReader<R>) 
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            if content_len.is_some() { break; }
+            if content_len.is_some() {
+                break;
+            }
             continue;
         }
         if let Some((k, v)) = trimmed.split_once(':')
@@ -679,7 +842,10 @@ async fn read_dap_message<R: AsyncRead + Unpin>(reader: &mut AsyncBufReader<R>) 
         }
     }
     let len = content_len.ok_or_else(|| anyhow::anyhow!("missing Content-Length in DAP header"))?;
-    anyhow::ensure!(len <= 4 * 1024 * 1024, "DAP message exceeds 4MB safety limit ({len} bytes)");
+    anyhow::ensure!(
+        len <= 4 * 1024 * 1024,
+        "DAP message exceeds 4MB safety limit ({len} bytes)"
+    );
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body).await?;
     Ok(serde_json::from_slice(&body)?)
@@ -693,7 +859,11 @@ async fn read_dap_response<R: AsyncRead + Unpin>(
     for _ in 0..64 {
         let msg = read_dap_message(reader).await?;
         match msg.get("type").and_then(Value::as_str) {
-            Some("response") if msg.get("request_seq").and_then(Value::as_u64) == Some(request_seq) => return Ok(msg),
+            Some("response")
+                if msg.get("request_seq").and_then(Value::as_u64) == Some(request_seq) =>
+            {
+                return Ok(msg);
+            }
             Some("event") => pending_events.push(msg),
             _ => {}
         }
@@ -705,7 +875,10 @@ async fn wait_for_stopped_event<R: AsyncRead + Unpin>(
     reader: &mut AsyncBufReader<R>,
     pending_events: &mut Vec<Value>,
 ) -> Result<Value> {
-    if let Some(pos) = pending_events.iter().position(|e| e.get("event").and_then(Value::as_str) == Some("stopped")) {
+    if let Some(pos) = pending_events
+        .iter()
+        .position(|e| e.get("event").and_then(Value::as_str) == Some("stopped"))
+    {
         return Ok(pending_events.remove(pos));
     }
     for _ in 0..128 {
@@ -713,7 +886,9 @@ async fn wait_for_stopped_event<R: AsyncRead + Unpin>(
         if msg.get("type").and_then(Value::as_str) == Some("event") {
             match msg.get("event").and_then(Value::as_str) {
                 Some("stopped") => return Ok(msg),
-                Some("terminated" | "exited") => anyhow::bail!("debuggee exited before stopping on failure"),
+                Some("terminated" | "exited") => {
+                    anyhow::bail!("debuggee exited before stopping on failure")
+                }
                 _ => {}
             }
         }
@@ -722,24 +897,42 @@ async fn wait_for_stopped_event<R: AsyncRead + Unpin>(
 }
 
 fn ensure_dap_success(resp: &Value, cmd: &str) -> Result<()> {
-    if resp.get("success").and_then(Value::as_bool).unwrap_or(false) {
+    if resp
+        .get("success")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         Ok(())
     } else {
-        let msg = resp.get("message").and_then(Value::as_str).unwrap_or("unknown error");
+        let msg = resp
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
         anyhow::bail!("DAP `{cmd}` failed: {msg}")
     }
 }
 
 fn cargo_diagnostic_build_command(original: &str) -> Option<String> {
-    Some(format!("{} --no-run --message-format=json", cargo_test_invocation(original)?))
+    Some(format!(
+        "{} --no-run --message-format=json",
+        cargo_test_invocation(original)?
+    ))
 }
 
 fn cargo_single_test_command(original: &str, failed_test: &str) -> Option<String> {
-    Some(format!("{} -- {} --exact --nocapture", cargo_test_invocation(original)?, quote_shell_arg(failed_test)))
+    Some(format!(
+        "{} -- {} --exact --nocapture",
+        cargo_test_invocation(original)?,
+        quote_shell_arg(failed_test)
+    ))
 }
 
 pub(crate) fn quote_shell_arg(arg: &str) -> String {
-    if !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/')) {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
+    {
         arg.to_string()
     } else {
         format!("'{}'", arg.replace('\'', "'\\''"))
@@ -749,9 +942,23 @@ pub(crate) fn quote_shell_arg(arg: &str) -> String {
 fn cargo_flag_takes_value(flag: &str) -> bool {
     matches!(
         flag,
-        "-p" | "--package" | "--exclude" | "--bin" | "--test" | "--bench" | "--example" | "-F"
-            | "--features" | "--profile" | "--target" | "--target-dir" | "--manifest-path"
-            | "--color" | "-j" | "--jobs" | "--config" | "-Z"
+        "-p" | "--package"
+            | "--exclude"
+            | "--bin"
+            | "--test"
+            | "--bench"
+            | "--example"
+            | "-F"
+            | "--features"
+            | "--profile"
+            | "--target"
+            | "--target-dir"
+            | "--manifest-path"
+            | "--color"
+            | "-j"
+            | "--jobs"
+            | "--config"
+            | "-Z"
     )
 }
 
@@ -771,7 +978,10 @@ fn cargo_test_invocation(original: &str) -> Option<String> {
     let mut cursor = command.walk();
     let mut tokens = Vec::new();
     for child in command.children(&mut cursor) {
-        if matches!(child.kind(), "file_redirect" | "heredoc_redirect" | "herestring_redirect") {
+        if matches!(
+            child.kind(),
+            "file_redirect" | "heredoc_redirect" | "herestring_redirect"
+        ) {
             return None;
         }
         let text = &original[child.byte_range()];
@@ -785,17 +995,25 @@ fn cargo_test_invocation(original: &str) -> Option<String> {
     let (mut kept, mut i) = (vec!["cargo", "test"], 2usize);
     while i < tokens.len() {
         let tok = tokens[i];
-        if tok == "--" { break; }
-        if matches!(tok, "--doc" | "--no-run" | "--message-format") || tok.starts_with("--message-format=") {
+        if tok == "--" {
+            break;
+        }
+        if matches!(tok, "--doc" | "--no-run" | "--message-format")
+            || tok.starts_with("--message-format=")
+        {
             return None;
         }
         if cargo_flag_takes_value(tok) {
             let value = *tokens.get(i + 1)?;
-            if value == "--" { return None; }
+            if value == "--" {
+                return None;
+            }
             kept.extend([tok, value]);
             i += 2;
         } else {
-            if tok.starts_with('-') { kept.push(tok); }
+            if tok.starts_with('-') {
+                kept.push(tok);
+            }
             i += 1;
         }
     }
@@ -846,7 +1064,12 @@ fn extract_redacted_source_slice(
         && let Ok(slice) = backward_slice(&rel_file, grammar, source, line, None)
         && !slice.lines.is_empty()
     {
-        let min_l = slice.lines.iter().map(|l| l.line).min().unwrap_or(start_line);
+        let min_l = slice
+            .lines
+            .iter()
+            .map(|l| l.line)
+            .min()
+            .unwrap_or(start_line);
         let max_l = slice.lines.iter().map(|l| l.line).max().unwrap_or(end_line);
         if max_l.saturating_sub(min_l) < 12 {
             start_line = min_l.clamp(1, all.len());
@@ -878,7 +1101,10 @@ fn extract_failed_test_name(toolchain: &str, output: &str) -> Option<String> {
             .lines()
             .find_map(|l| {
                 let (name, status) = l.trim().strip_prefix("test ")?.split_once(" ... ")?;
-                status.trim().starts_with("FAILED").then(|| name.trim().to_string())
+                status
+                    .trim()
+                    .starts_with("FAILED")
+                    .then(|| name.trim().to_string())
             })
             .or_else(|| {
                 output.lines().find_map(|l| {
@@ -888,11 +1114,25 @@ fn extract_failed_test_name(toolchain: &str, output: &str) -> Option<String> {
                 })
             }),
         "pytest" => output.lines().find_map(|l| {
-            l.trim().strip_prefix("FAILED ")?.split_whitespace().next().filter(|s| !s.is_empty()).map(str::to_string)
+            l.trim()
+                .strip_prefix("FAILED ")?
+                .split_whitespace()
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
         }),
-        "node" => output.lines().find_map(|l| l.trim().strip_prefix("not ok ").map(|r| truncate_str(r.trim(), 80))),
+        "node" => output.lines().find_map(|l| {
+            l.trim()
+                .strip_prefix("not ok ")
+                .map(|r| truncate_str(r.trim(), 80))
+        }),
         "go" => output.lines().find_map(|l| {
-            l.trim().strip_prefix("--- FAIL: ")?.split_whitespace().next().filter(|s| !s.is_empty()).map(str::to_string)
+            l.trim()
+                .strip_prefix("--- FAIL: ")?
+                .split_whitespace()
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
         }),
         "maven" | "gradle" => output.lines().find_map(|l| {
             let t = l.trim();
@@ -901,7 +1141,12 @@ fn extract_failed_test_name(toolchain: &str, output: &str) -> Option<String> {
             }
             let tok = t.strip_prefix("[ERROR]")?.split_whitespace().next()?;
             (tok.contains('.') && tok.contains(':'))
-                .then(|| tok.split(':').next().filter(|s| !s.is_empty()).map(str::to_string))
+                .then(|| {
+                    tok.split(':')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
                 .flatten()
         }),
         "ctest" => {
@@ -930,7 +1175,9 @@ fn extract_failure_reason(output: &str) -> String {
             let next = lines
                 .get(idx + 1)
                 .map(|l| l.trim())
-                .filter(|l| !l.is_empty() && !l.starts_with("note:") && !l.starts_with("stack backtrace"))
+                .filter(|l| {
+                    !l.is_empty() && !l.starts_with("note:") && !l.starts_with("stack backtrace")
+                })
                 .unwrap_or("");
             return if next.is_empty() {
                 truncate_str(line.trim(), 180)
@@ -948,7 +1195,10 @@ fn extract_failure_reason(output: &str) -> String {
             let low = l.to_ascii_lowercase();
             low.contains("fail") || low.contains("error") || low.contains("assert")
         })
-        .map_or_else(|| "test verification failed".into(), |l| truncate_str(l.trim(), 180))
+        .map_or_else(
+            || "test verification failed".into(),
+            |l| truncate_str(l.trim(), 180),
+        )
 }
 
 fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
@@ -961,8 +1211,17 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
         {
             let norm = normalize_frame_path(&path, snap_path);
             if seen.insert((norm.clone(), ln)) {
-                let fr = DapFrameView { function: "panic_site".into(), file: Some(norm.clone()), line: Some(ln), locals: Vec::new() };
-                if is_workspace_source(&norm, snap_path) { ws_frames.push(fr); } else { other_frames.push(fr); }
+                let fr = DapFrameView {
+                    function: "panic_site".into(),
+                    file: Some(norm.clone()),
+                    line: Some(ln),
+                    locals: Vec::new(),
+                };
+                if is_workspace_source(&norm, snap_path) {
+                    ws_frames.push(fr);
+                } else {
+                    other_frames.push(fr);
+                }
             }
         }
     }
@@ -976,10 +1235,18 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
         {
             let (f, fn_name) = (normalize_frame_path(&p, snap_path), fn_part.trim());
             if seen.insert((f.clone(), ln)) {
-                let fr = DapFrameView { function: truncate_str(fn_name, 72), file: Some(f.clone()), line: Some(ln), locals: Vec::new() };
+                let fr = DapFrameView {
+                    function: truncate_str(fn_name, 72),
+                    file: Some(f.clone()),
+                    line: Some(ln),
+                    locals: Vec::new(),
+                };
                 if is_workspace_source(&f, snap_path) {
                     ws_frames.push(fr);
-                } else if !["std::", "core::", "__rust_", "test::"].iter().any(|p| fn_name.starts_with(p)) {
+                } else if !["std::", "core::", "__rust_", "test::"]
+                    .iter()
+                    .any(|p| fn_name.starts_with(p))
+                {
                     other_frames.push(fr);
                 }
             }
@@ -989,20 +1256,41 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
     if ws_frames.is_empty() {
         let mut push_frame = |func: String, raw_path: &str, ln: usize| {
             let norm = normalize_frame_path(raw_path, snap_path);
-            let resolved = if is_workspace_source(&norm, snap_path) { Some(norm) } else { resolve_workspace_suffix_path(snap_path, &norm) };
-            if let Some(path) = resolved && seen.insert((path.clone(), ln)) {
-                ws_frames.push(DapFrameView { function: truncate_str(&func, 72), file: Some(path), line: Some(ln), locals: Vec::new() });
+            let resolved = if is_workspace_source(&norm, snap_path) {
+                Some(norm)
+            } else {
+                resolve_workspace_suffix_path(snap_path, &norm)
+            };
+            if let Some(path) = resolved
+                && seen.insert((path.clone(), ln))
+            {
+                ws_frames.push(DapFrameView {
+                    function: truncate_str(&func, 72),
+                    file: Some(path),
+                    line: Some(ln),
+                    locals: Vec::new(),
+                });
             }
         };
         for (i, line) in lines.iter().enumerate() {
             let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("--> ") && let Some((p, ln)) = parse_file_line(rest) {
+            if let Some(rest) = trimmed.strip_prefix("--> ")
+                && let Some((p, ln)) = parse_file_line(rest)
+            {
                 push_frame("diagnostic_site".into(), &p, ln);
             } else if let Some(rest) = trimmed.strip_prefix("File \"")
                 && let Some((path, after_q)) = rest.split_once("\", line ")
-                && let Ok(ln) = after_q.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("").parse::<usize>()
+                && let Ok(ln) = after_q
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap_or("")
+                    .parse::<usize>()
             {
-                let fn_name = after_q.split_once(", in ").map(|(_, f)| f.trim()).filter(|f| !f.is_empty()).unwrap_or("python_frame");
+                let fn_name = after_q
+                    .split_once(", in ")
+                    .map(|(_, f)| f.trim())
+                    .filter(|f| !f.is_empty())
+                    .unwrap_or("python_frame");
                 push_frame(fn_name.into(), path, ln);
             } else if let Some(rest) = trimmed.strip_prefix("at ")
                 && let Some(open) = rest.rfind('(')
@@ -1012,17 +1300,34 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
                 let fn_part = rest[..open].trim();
                 if file_part.ends_with(".java") && fn_part.contains('.') {
                     let mut segs: Vec<&str> = fn_part.split('.').collect();
-                    if segs.len() >= 2 { segs.truncate(segs.len() - 2); }
-                    let pkg_rel = if segs.is_empty() { file_part } else { format!("{}/{file_part}", segs.join("/")) };
+                    if segs.len() >= 2 {
+                        segs.truncate(segs.len() - 2);
+                    }
+                    let pkg_rel = if segs.is_empty() {
+                        file_part
+                    } else {
+                        format!("{}/{file_part}", segs.join("/"))
+                    };
                     push_frame(fn_part.into(), &pkg_rel, ln);
-                } else if matches!(Path::new(&file_part).extension().and_then(|e| e.to_str()), Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")) {
-                    push_frame(fn_part.into(), file_part.strip_prefix("file://").unwrap_or(&file_part), ln);
+                } else if matches!(
+                    Path::new(&file_part).extension().and_then(|e| e.to_str()),
+                    Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
+                ) {
+                    push_frame(
+                        fn_part.into(),
+                        file_part.strip_prefix("file://").unwrap_or(&file_part),
+                        ln,
+                    );
                 }
             } else if let Some(rest) = trimmed.strip_prefix("at ")
                 && !rest.contains('(')
                 && let Some((p, ln)) = parse_file_line(rest)
             {
-                push_frame("js_frame".into(), p.strip_prefix("file://").unwrap_or(&p), ln);
+                push_frame(
+                    "js_frame".into(),
+                    p.strip_prefix("file://").unwrap_or(&p),
+                    ln,
+                );
             } else if trimmed.contains(".go:")
                 && let Some(first) = trimmed.split_whitespace().next()
                 && let Some((p, ln)) = parse_file_line(first.trim_end_matches(':'))
@@ -1032,18 +1337,29 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
                     .checked_sub(1)
                     .and_then(|pi| lines.get(pi))
                     .map(|p| p.trim())
-                    .filter(|p| !p.is_empty() && !p.starts_with("---") && !p.contains(".go:") && p.contains('('))
+                    .filter(|p| {
+                        !p.is_empty()
+                            && !p.starts_with("---")
+                            && !p.contains(".go:")
+                            && p.contains('(')
+                    })
                     .map_or("go_frame", |p| p.split('(').next().unwrap_or(p).trim());
                 push_frame(fn_name.into(), &p, ln);
             } else if trimmed.starts_with('#')
                 && let Some(at_idx) = trimmed.find(" at ")
                 && let Some((p, ln)) = parse_file_line(&trimmed[at_idx + 4..])
             {
-                let fn_name = trimmed.split_once(" in ").and_then(|(_, r)| r.split_once(" at ")).map_or("cpp_frame", |(f, _)| f.trim());
+                let fn_name = trimmed
+                    .split_once(" in ")
+                    .and_then(|(_, r)| r.split_once(" at "))
+                    .map_or("cpp_frame", |(f, _)| f.trim());
                 push_frame(fn_name.into(), &p, ln);
             } else if let Some(first) = trimmed.split_whitespace().next()
                 && let Some((p, ln)) = parse_file_line(first.trim_end_matches(':'))
-                && matches!(Path::new(&p).extension().and_then(|e| e.to_str()), Some("c" | "cc" | "cpp" | "cxx" | "h" | "hpp"))
+                && matches!(
+                    Path::new(&p).extension().and_then(|e| e.to_str()),
+                    Some("c" | "cc" | "cpp" | "cxx" | "h" | "hpp")
+                )
             {
                 push_frame("cpp_diagnostic".into(), &p, ln);
             }
@@ -1056,7 +1372,11 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
 }
 
 fn resolve_workspace_suffix_path(snap_path: &Path, candidate: &str) -> Option<String> {
-    let cand = candidate.trim().replace('\\', "/").trim_start_matches("./").to_string();
+    let cand = candidate
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
     if cand.is_empty() || Path::new(&cand).is_absolute() {
         return None;
     }
@@ -1071,12 +1391,24 @@ fn resolve_workspace_suffix_path(snap_path: &Path, candidate: &str) -> Option<St
     }
     let suffix = format!("/{cand}");
     let mut matched = None;
-    for entry in ignore::WalkBuilder::new(snap_path).hidden(true).git_ignore(true).max_depth(Some(12)).build().flatten() {
-        if !entry.path().is_file() { continue; }
-        let Ok(rel) = entry.path().strip_prefix(snap_path) else { continue };
+    for entry in ignore::WalkBuilder::new(snap_path)
+        .hidden(true)
+        .git_ignore(true)
+        .max_depth(Some(12))
+        .build()
+        .flatten()
+    {
+        if !entry.path().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(snap_path) else {
+            continue;
+        };
         let norm = rel.to_string_lossy().replace('\\', "/");
         if norm == cand || norm.ends_with(&suffix) {
-            if matched.is_some() { return None; }
+            if matched.is_some() {
+                return None;
+            }
             matched = Some(norm);
         }
     }
@@ -1086,17 +1418,23 @@ fn resolve_workspace_suffix_path(snap_path: &Path, candidate: &str) -> Option<St
 fn parse_file_line(s: &str) -> Option<(String, usize)> {
     let trimmed = s.trim().trim_matches(['\'', '"']);
     let parts: Vec<&str> = trimmed.rsplitn(3, ':').collect();
-    if parts.len() == 3 && let (Ok(_), Ok(ln)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>()) {
+    if parts.len() == 3
+        && let (Ok(_), Ok(ln)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>())
+    {
         return Some((parts[2].to_string(), ln));
     }
-    if parts.len() >= 2 && let Ok(ln) = parts[0].parse::<usize>() {
+    if parts.len() >= 2
+        && let Ok(ln) = parts[0].parse::<usize>()
+    {
         return Some((trimmed.rsplit_once(':')?.0.to_string(), ln));
     }
     None
 }
 
 fn strip_windows_verbatim(p: &str) -> &str {
-    p.strip_prefix("//?/UNC/").or_else(|| p.strip_prefix("//?/")).unwrap_or(p)
+    p.strip_prefix("//?/UNC/")
+        .or_else(|| p.strip_prefix("//?/"))
+        .unwrap_or(p)
 }
 
 fn normalize_frame_path(raw: &str, snap_path: &Path) -> String {
@@ -1104,7 +1442,11 @@ fn normalize_frame_path(raw: &str, snap_path: &Path) -> String {
     let cleaned = strip_windows_verbatim(&raw_slash).trim_start_matches("./");
     let snap_slash = snap_path.to_string_lossy().replace('\\', "/");
     let snap_clean = strip_windows_verbatim(&snap_slash).trim_end_matches('/');
-    cleaned.strip_prefix(snap_clean).and_then(|r| r.strip_prefix('/')).unwrap_or(cleaned).to_string()
+    cleaned
+        .strip_prefix(snap_clean)
+        .and_then(|r| r.strip_prefix('/'))
+        .unwrap_or(cleaned)
+        .to_string()
 }
 
 fn is_workspace_source(norm_path: &str, snap_path: &Path) -> bool {
@@ -1122,9 +1464,25 @@ fn is_workspace_source(norm_path: &str, snap_path: &Path) -> bool {
 pub fn is_sensitive_variable_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     [
-        "secret", "token", "password", "passwd", "pwd", "api_key", "apikey", "auth", "bearer",
-        "cookie", "credential", "private_key", "privkey", "access_key", "client_secret", "jwt",
-        "session_key", "dsn", "connection_string",
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "pwd",
+        "api_key",
+        "apikey",
+        "auth",
+        "bearer",
+        "cookie",
+        "credential",
+        "private_key",
+        "privkey",
+        "access_key",
+        "client_secret",
+        "jwt",
+        "session_key",
+        "dsn",
+        "connection_string",
     ]
     .iter()
     .any(|p| low.contains(p))
@@ -1132,7 +1490,11 @@ pub fn is_sensitive_variable_name(name: &str) -> bool {
 
 fn trim_var_depth(vars: &mut [DapVariable], keep_depth: usize, current: usize) {
     for v in vars.iter_mut() {
-        if current >= keep_depth { v.children.clear(); } else { trim_var_depth(&mut v.children, keep_depth, current + 1); }
+        if current >= keep_depth {
+            v.children.clear();
+        } else {
+            trim_var_depth(&mut v.children, keep_depth, current + 1);
+        }
     }
 }
 
@@ -1149,12 +1511,20 @@ pub fn compact_snapshot_to_budget(snap: &mut FailureDiagnosticSnapshot, max_byte
         s.serialized_bytes = serde_json::to_string(s).map_or(s.serialized_bytes, |j| j.len());
         s.serialized_bytes
     };
-    if measure(snap) <= max_bytes { return; }
+    if measure(snap) <= max_bytes {
+        return;
+    }
     snap.truncated = true;
     snap.reason = truncate_str(&snap.reason, 120);
-    for line in &mut snap.source_slice { *line = truncate_str(line, 64); }
-    for fr in snap.frames.iter_mut().skip(1) { fr.locals.clear(); }
-    if measure(snap) <= max_bytes { return; }
+    for line in &mut snap.source_slice {
+        *line = truncate_str(line, 64);
+    }
+    for fr in snap.frames.iter_mut().skip(1) {
+        fr.locals.clear();
+    }
+    if measure(snap) <= max_bytes {
+        return;
+    }
     for keep in [5usize, 2, 0] {
         snap.source_slice.truncate(keep);
         if keep == 0 {
@@ -1163,7 +1533,9 @@ pub fn compact_snapshot_to_budget(snap: &mut FailureDiagnosticSnapshot, max_byte
         } else if let Some(s) = snap.source_start_line {
             snap.source_end_line = Some(s + keep - 1);
         }
-        if measure(snap) <= max_bytes { return; }
+        if measure(snap) <= max_bytes {
+            return;
+        }
     }
     while snap.frames.len() > 1 && measure(snap) > max_bytes {
         snap.frames.pop();
@@ -1176,7 +1548,9 @@ pub fn compact_snapshot_to_budget(snap: &mut FailureDiagnosticSnapshot, max_byte
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars { return s.to_string(); }
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
     let mut out: String = s.chars().take(max_chars.saturating_sub(3)).collect();
     out.push_str("...");
     out
@@ -1187,13 +1561,19 @@ pub fn format_snapshot_summary_line(snap: &FailureDiagnosticSnapshot) -> String 
         DiagnosticSource::DapSnapshot => "dap_snapshot",
         DiagnosticSource::FallbackBacktraceSlice => "fallback_backtrace_slice",
     };
-    let top_loc = snap.frames.first().map_or_else(|| "none".into(), |f| match (&f.file, f.line) {
-        (Some(file), Some(line)) => format!("{} ({file}:{line})", f.function),
-        _ => f.function.clone(),
-    });
+    let top_loc = snap.frames.first().map_or_else(
+        || "none".into(),
+        |f| match (&f.file, f.line) {
+            (Some(file), Some(line)) => format!("{} ({file}:{line})", f.function),
+            _ => f.function.clone(),
+        },
+    );
     format!(
         "[Diagnostic | diagnostic_source={src} | frames={} | redacted={} | bytes={}/{}] top={top_loc}\n",
-        snap.frames.len(), snap.redacted_fields, snap.serialized_bytes, MAX_SNAPSHOT_BYTES
+        snap.frames.len(),
+        snap.redacted_fields,
+        snap.serialized_bytes,
+        MAX_SNAPSHOT_BYTES
     )
 }
 
@@ -1207,13 +1587,23 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/calc.rs"), "pub fn add(a: i32) -> i32 { a + 1 }\n").unwrap();
+        std::fs::write(
+            root.join("src/calc.rs"),
+            "pub fn add(a: i32) -> i32 { a + 1 }\n",
+        )
+        .unwrap();
         std::fs::write(root.join("src/app.py"), "def run():\n    return 1 / 0\n").unwrap();
 
-        let rust_frames = parse_backtrace_frames("thread 't1' panicked at src/calc.rs:1:1:\nassertion failed", root);
+        let rust_frames = parse_backtrace_frames(
+            "thread 't1' panicked at src/calc.rs:1:1:\nassertion failed",
+            root,
+        );
         assert_eq!(rust_frames[0].file.as_deref(), Some("src/calc.rs"));
 
-        let py_frames = parse_backtrace_frames("File \"src/app.py\", line 2, in run\nZeroDivisionError", root);
+        let py_frames = parse_backtrace_frames(
+            "File \"src/app.py\", line 2, in run\nZeroDivisionError",
+            root,
+        );
         assert_eq!(py_frames[0].file.as_deref(), Some("src/app.py"));
         assert_eq!(py_frames[0].function, "run");
 
@@ -1223,8 +1613,17 @@ mod tests {
             fallback_reason: None,
             failed_test: Some("t1".into()),
             reason: "x".repeat(2000),
-            frames: (0..8).map(|i| DapFrameView { function: format!("f_{i}"), file: Some("src/calc.rs".into()), line: Some(i + 1), locals: vec![] }).collect(),
-            source_slice: (0..10).map(|i| format!("L{i}: {}", "y".repeat(200))).collect(),
+            frames: (0..8)
+                .map(|i| DapFrameView {
+                    function: format!("f_{i}"),
+                    file: Some("src/calc.rs".into()),
+                    line: Some(i + 1),
+                    locals: vec![],
+                })
+                .collect(),
+            source_slice: (0..10)
+                .map(|i| format!("L{i}: {}", "y".repeat(200)))
+                .collect(),
             source_file: Some("src/calc.rs".into()),
             source_start_line: Some(1),
             source_end_line: Some(10),
@@ -1235,7 +1634,11 @@ mod tests {
             truncated: false,
         };
         compact_snapshot_to_budget(&mut big, MAX_SNAPSHOT_BYTES);
-        assert!(big.serialized_bytes <= MAX_SNAPSHOT_BYTES && big.frames.len() <= MAX_DAP_FRAMES && big.truncated);
+        assert!(
+            big.serialized_bytes <= MAX_SNAPSHOT_BYTES
+                && big.frames.len() <= MAX_DAP_FRAMES
+                && big.truncated
+        );
     }
 
     #[tokio::test]
@@ -1243,7 +1646,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path().to_path_buf();
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/calc.rs"), "pub fn compute(x: i32) -> i32 {\n    assert_eq!(x, 42);\n    x\n}\n").unwrap();
+        std::fs::write(
+            root.join("src/calc.rs"),
+            "pub fn compute(x: i32) -> i32 {\n    assert_eq!(x, 42);\n    x\n}\n",
+        )
+        .unwrap();
 
         let (client_w, adapter_r) = tokio::io::duplex(64 * 1024);
         let (adapter_w, client_r) = tokio::io::duplex(64 * 1024);
@@ -1296,7 +1703,9 @@ mod tests {
                             ]),
                             11 => json!([{"name": "lvl1", "value": "A", "variablesReference": 12}]),
                             12 => json!([{"name": "lvl2", "value": "B", "variablesReference": 13}]),
-                            _ => json!([{"name": "too_deep", "value": "C", "variablesReference": 0}]),
+                            _ => {
+                                json!([{"name": "too_deep", "value": "C", "variablesReference": 0}])
+                            }
                         };
                         write_dap_message(&mut writer, &json!({
                             "seq": seq, "type": "response", "request_seq": req_seq, "success": true, "command": cmd,
@@ -1329,7 +1738,11 @@ mod tests {
         assert_eq!(snap.frames[0].line, Some(2));
         let locals = &snap.frames[0].locals;
         assert!(locals.iter().any(|v| v.name == "x" && v.value == "13"));
-        assert!(locals.iter().any(|v| v.name == "api_token" && v.value == "[REDACTED]" && v.redacted));
+        assert!(
+            locals
+                .iter()
+                .any(|v| v.name == "api_token" && v.value == "[REDACTED]" && v.redacted)
+        );
         assert!(snap.redacted_fields >= 1);
         assert!(snap.serialized_bytes <= MAX_SNAPSHOT_BYTES);
         // Verify depth cap: nested (depth 0) -> lvl1 (depth 1) -> lvl2 (depth 2) has no depth-3 children.
@@ -1344,7 +1757,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/calc.rs"), "pub fn fail() {\n    panic!(\"boom\");\n}\n").unwrap();
+        std::fs::write(
+            root.join("src/calc.rs"),
+            "pub fn fail() {\n    panic!(\"boom\");\n}\n",
+        )
+        .unwrap();
         let spec = crate::SandboxSpec {
             seatbelt_profile: None,
             linux_writable_dirs: vec![],
@@ -1371,8 +1788,16 @@ mod tests {
             Duration::from_millis(200),
         )
         .await;
-        assert_eq!(snap1.diagnostic_source, DiagnosticSource::FallbackBacktraceSlice);
-        assert!(snap1.fallback_reason.as_deref().is_some_and(|r| r.contains("no debugger installed")));
+        assert_eq!(
+            snap1.diagnostic_source,
+            DiagnosticSource::FallbackBacktraceSlice
+        );
+        assert!(
+            snap1
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("no debugger installed"))
+        );
         assert_eq!(snap1.frames[0].file.as_deref(), Some("src/calc.rs"));
         assert!(!snap1.source_slice.is_empty());
 
@@ -1392,12 +1817,24 @@ mod tests {
             Duration::from_millis(200),
         )
         .await;
-        assert_eq!(snap2.diagnostic_source, DiagnosticSource::FallbackBacktraceSlice);
-        assert!(snap2.fallback_reason.as_deref().is_some_and(|r| r.contains("DAP capture failed")));
+        assert_eq!(
+            snap2.diagnostic_source,
+            DiagnosticSource::FallbackBacktraceSlice
+        );
+        assert!(
+            snap2
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("DAP capture failed"))
+        );
         assert_eq!(snap2.frames[0].file.as_deref(), Some("src/calc.rs"));
 
         // 3. Real mock subprocess (when node is available) succeeds end-to-end through capture_failure_diagnostic_with_probe
-        if std::process::Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
             let mock_js = root.join("mock_dap.cjs");
             let src_file = root.join("src/calc.rs");
             std::fs::write(
@@ -1432,7 +1869,10 @@ mod tests {
                 &["cargo test".into()],
                 DapProbeOutcome::Available(DapAdapterSpec {
                     program: PathBuf::from("node"),
-                    args: vec![mock_js.to_string_lossy().into_owned(), "__mock-dap-adapter".into()],
+                    args: vec![
+                        mock_js.to_string_lossy().into_owned(),
+                        "__mock-dap-adapter".into(),
+                    ],
                     label: "mock-dap-subproc".into(),
                 }),
                 Duration::from_secs(3),
@@ -1441,7 +1881,12 @@ mod tests {
             assert_eq!(snap3.diagnostic_source, DiagnosticSource::DapSnapshot);
             assert_eq!(snap3.adapter.as_deref(), Some("mock-dap-subproc"));
             assert_eq!(snap3.frames[0].function, "calc::fail");
-            assert!(snap3.frames[0].locals.iter().any(|v| v.name == "count" && v.value == "99"));
+            assert!(
+                snap3.frames[0]
+                    .locals
+                    .iter()
+                    .any(|v| v.name == "count" && v.value == "99")
+            );
             assert!(!snap3.source_slice.is_empty());
         }
     }

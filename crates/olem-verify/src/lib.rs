@@ -4,7 +4,9 @@ pub mod mutation;
 use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use olem_firewall::process_output;
+use olem_graph::outline::walk_preorder;
 use olem_graph::{extract_outline, is_sensitive_path, parse_tree};
+use olem_proto::TempDirGuard;
 use olem_proto::{
     DecodedFile, GrammarId, ShellCheckResult, VerifyPhaseTimings, VerifyRequest, VerifyResponse,
     VerifyScope, discover_repo,
@@ -19,10 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use olem_proto::TempDirGuard;
 use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
-use olem_graph::outline::walk_preorder;
 
 const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 120;
 const MAX_CONCURRENT_SNAPSHOTS: usize = 4;
@@ -43,7 +43,10 @@ fn snapshot_semaphore() -> &'static Arc<Semaphore> {
 
 fn verify_command_timeout() -> Duration {
     Duration::from_secs(
-        std::env::var("OLEM_VERIFY_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).filter(|&n| n >= 1)
+        std::env::var("OLEM_VERIFY_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|&n| n >= 1)
             .unwrap_or(DEFAULT_VERIFY_TIMEOUT_SECS),
     )
 }
@@ -56,48 +59,107 @@ pub type FreezeWindowHook<'a> = Option<&'a (dyn Fn(&Path) + Send + Sync)>;
 pub fn check_shell_syntax(cmd: &str) -> ShellCheckResult {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
-        return ShellCheckResult { command: cmd.into(), valid: false, error: Some("empty shell command".into()) };
+        return ShellCheckResult {
+            command: cmd.into(),
+            valid: false,
+            error: Some("empty shell command".into()),
+        };
     }
     let Some(tree) = parse_tree(GrammarId::Bash, trimmed) else {
-        return ShellCheckResult { command: cmd.into(), valid: false, error: Some("failed to initialize bash parser".into()) };
+        return ShellCheckResult {
+            command: cmd.into(),
+            valid: false,
+            error: Some("failed to initialize bash parser".into()),
+        };
     };
     let mut err_msg = None;
     walk_preorder(tree.root_node(), |node, _| {
-        if err_msg.is_some() { return false; }
+        if err_msg.is_some() {
+            return false;
+        }
         let pos = node.start_position();
         if node.is_missing() {
-            err_msg = Some(format!("shell syntax error: MISSING({}) at L{}:C{}", node.kind(), pos.row + 1, pos.column + 1));
+            err_msg = Some(format!(
+                "shell syntax error: MISSING({}) at L{}:C{}",
+                node.kind(),
+                pos.row + 1,
+                pos.column + 1
+            ));
         } else if node.is_error() {
-            err_msg = Some(format!("shell syntax error: unexpected syntax at L{}:C{}", pos.row + 1, pos.column + 1));
+            err_msg = Some(format!(
+                "shell syntax error: unexpected syntax at L{}:C{}",
+                pos.row + 1,
+                pos.column + 1
+            ));
         }
         err_msg.is_none() && node.has_error()
     });
-    ShellCheckResult { command: cmd.into(), valid: err_msg.is_none(), error: err_msg }
+    ShellCheckResult {
+        command: cmd.into(),
+        valid: err_msg.is_none(),
+        error: err_msg,
+    }
 }
 
 /// Runs verification in a frozen CoW snapshot with OS write-blocking on the source repo and Git common dir.
-pub async fn run_verify(root: &Path, request: &VerifyRequest, store: Option<&StoreHandle>) -> Result<VerifyResponse> {
+pub async fn run_verify(
+    root: &Path,
+    request: &VerifyRequest,
+    store: Option<&StoreHandle>,
+) -> Result<VerifyResponse> {
     run_verify_with_hook(root, request, store, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
 fn aborted_verify_response(
-    scope: VerifyScope, exit_code: i32, toolchain: &str, rationale: String, uncovered: &str,
-    shell_checks: Vec<ShellCheckResult>, output: String, input_snapshot_id: String, sandbox_backend: String,
-    tainted: bool, workspace_cloned: bool, write_fenced: bool, network_isolated: bool, snapshot_isolated: bool,
-    queue_wait_ms: u64, started: Instant,
+    scope: VerifyScope,
+    exit_code: i32,
+    toolchain: &str,
+    rationale: String,
+    uncovered: &str,
+    shell_checks: Vec<ShellCheckResult>,
+    output: String,
+    input_snapshot_id: String,
+    sandbox_backend: String,
+    tainted: bool,
+    workspace_cloned: bool,
+    write_fenced: bool,
+    network_isolated: bool,
+    snapshot_isolated: bool,
+    queue_wait_ms: u64,
+    started: Instant,
 ) -> VerifyResponse {
     let raw_bytes = output.len();
     VerifyResponse {
-        passed: false, commands_succeeded: false, exit_code, scope,
+        passed: false,
+        commands_succeeded: false,
+        exit_code,
+        scope,
         verified_scope: olem_proto::VerifiedCoverage::Uncovered,
-        toolchain: toolchain.into(), executed_targets: vec![],
-        executed_test_count: None, zero_tests_executed: false, selection_rationale: rationale,
-        uncovered_scope: vec![uncovered.into()], shell_checks, raw_bytes, folded_bytes: raw_bytes,
-        output, spill_id: None, input_snapshot_id, plan_id: String::new(), sandbox_backend,
-        tainted_by_concurrent_edit: tainted, workspace_cloned, write_fenced, network_isolated,
-        snapshot_isolated, queue_wait_ms, duration_ms: started.elapsed().as_millis() as u64,
-        diagnostic_snapshot: None, mutation_report: None, persistence_warning: None,
+        toolchain: toolchain.into(),
+        executed_targets: vec![],
+        executed_test_count: None,
+        zero_tests_executed: false,
+        selection_rationale: rationale,
+        uncovered_scope: vec![uncovered.into()],
+        shell_checks,
+        raw_bytes,
+        folded_bytes: raw_bytes,
+        output,
+        spill_id: None,
+        input_snapshot_id,
+        plan_id: String::new(),
+        sandbox_backend,
+        tainted_by_concurrent_edit: tainted,
+        workspace_cloned,
+        write_fenced,
+        network_isolated,
+        snapshot_isolated,
+        queue_wait_ms,
+        duration_ms: started.elapsed().as_millis() as u64,
+        diagnostic_snapshot: None,
+        mutation_report: None,
+        persistence_warning: None,
         phase_timings: None,
     }
 }
@@ -140,7 +202,10 @@ fn current_process_live_rss_bytes() -> u64 {
     #[cfg(target_os = "linux")]
     {
         if let Ok(statm) = fs::read_to_string("/proc/self/statm")
-            && let Some(pages) = statm.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok())
+            && let Some(pages) = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
         {
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
             return pages.saturating_mul(page);
@@ -177,16 +242,25 @@ struct ExecutedCmdSpan {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_command_sequence(
-    cmds: &[String], spec: &SandboxSpec, snap_path: &Path, canon_target_dir: &Path, timeout_dur: Duration,
-    combined_raw: &mut String, actual_executed_targets: &mut Vec<String>,
+    cmds: &[String],
+    spec: &SandboxSpec,
+    snap_path: &Path,
+    canon_target_dir: &Path,
+    timeout_dur: Duration,
+    combined_raw: &mut String,
+    actual_executed_targets: &mut Vec<String>,
     executed_spans: &mut Vec<ExecutedCmdSpan>,
     mut checks: Option<&mut Vec<ShellCheckResult>>,
     log_clean_ns: &mut u64,
 ) -> Result<(bool, i32)> {
     for cmd_str in cmds {
-        if let Some(ref mut sc) = checks { sc.push(check_shell_syntax(cmd_str)); }
+        if let Some(ref mut sc) = checks {
+            sc.push(check_shell_syntax(cmd_str));
+        }
         actual_executed_targets.push(cmd_str.clone());
-        let run_out = execute_command_with_limits(spec, cmd_str, snap_path, canon_target_dir, timeout_dur).await?;
+        let run_out =
+            execute_command_with_limits(spec, cmd_str, snap_path, canon_target_dir, timeout_dur)
+                .await?;
         let clean_t0 = Instant::now();
         let out_start = combined_raw.len();
         append_cleaned_command_output(combined_raw, cmd_str, &run_out, canon_target_dir, snap_path);
@@ -198,7 +272,9 @@ async fn run_command_sequence(
             exit_code: run_out.exit_code,
         });
         *log_clean_ns = log_clean_ns.saturating_add(clean_t0.elapsed().as_nanos() as u64);
-        if !run_out.passed { return Ok((false, run_out.exit_code)); }
+        if !run_out.passed {
+            return Ok((false, run_out.exit_code));
+        }
     }
     Ok((true, 0))
 }
@@ -211,8 +287,10 @@ pub async fn run_verify_with_hook(
 ) -> Result<VerifyResponse> {
     let started = Instant::now();
     for (path, hash) in &request.expected_post_apply_hashes {
-        anyhow::ensure!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-            "expected_post_apply_hashes[{path:?}] must be the full 64-digit BLAKE3 hex digest returned by apply");
+        anyhow::ensure!(
+            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected_post_apply_hashes[{path:?}] must be the full 64-digit BLAKE3 hex digest returned by apply"
+        );
     }
     let canon_root = olem_proto::normalize_canon_path(root);
     let repo = discover_repo(&canon_root);
@@ -224,13 +302,28 @@ pub async fn run_verify_with_hook(
         let ok = check.valid;
         shell_checks.push(check);
         if !ok {
-            let err_summary = shell_checks.iter().filter_map(|c| c.error.as_deref()).collect::<Vec<_>>().join("; ");
+            let err_summary = shell_checks
+                .iter()
+                .filter_map(|c| c.error.as_deref())
+                .collect::<Vec<_>>()
+                .join("; ");
             return Ok(aborted_verify_response(
-                request.scope, 2, "shell-precheck",
+                request.scope,
+                2,
+                "shell-precheck",
                 "aborted before execution due to shell syntax error".into(),
                 "all tests skipped due to invalid shell command",
-                shell_checks, err_summary, String::new(), "none".into(),
-                false, false, false, false, false, 0, started,
+                shell_checks,
+                err_summary,
+                String::new(),
+                "none".into(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                0,
+                started,
             ));
         }
     }
@@ -239,29 +332,59 @@ pub async fn run_verify_with_hook(
     // a write in flight when the snapshot finishes, even with zero latency.
     let use_watcher = cfg!(target_os = "linux") && freeze_hook.is_none();
     let r = canon_root.clone();
-    let (watch_seq_before, pre_stamps, pre_deps, dependency_files, expected_keys, pre_scan_ms, pre_dep_ms) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (
+        watch_seq_before,
+        pre_stamps,
+        pre_deps,
+        dependency_files,
+        expected_keys,
+        pre_scan_ms,
+        pre_dep_ms,
+    ) = tokio::task::spawn_blocking(move || -> Result<_> {
         let scan_t0 = Instant::now();
-        let seq = if use_watcher { olem_graph::ensure_verify_watch_seq(&r) } else { None };
-        let stamps = seq.is_none().then(|| collect_worktree_stamps(&r, &expected_keys));
+        let seq = if use_watcher {
+            olem_graph::ensure_verify_watch_seq(&r)
+        } else {
+            None
+        };
+        let stamps = seq
+            .is_none()
+            .then(|| collect_worktree_stamps(&r, &expected_keys));
         let pre_scan_ms = scan_t0.elapsed().as_millis() as u64;
         let dep_t0 = Instant::now();
         let mut files = Vec::new();
         let deps = inspect_node_dependencies(&r, Some(&mut files))?;
         let pre_dep_ms = dep_t0.elapsed().as_millis() as u64;
-        Ok((seq, stamps, deps, files, expected_keys, pre_scan_ms, pre_dep_ms))
-    }).await.context("pre-freeze stamp worker panicked")??;
-    if let Some(hook) = freeze_hook { hook(&canon_root); }
+        Ok((
+            seq,
+            stamps,
+            deps,
+            files,
+            expected_keys,
+            pre_scan_ms,
+            pre_dep_ms,
+        ))
+    })
+    .await
+    .context("pre-freeze stamp worker panicked")??;
+    if let Some(hook) = freeze_hook {
+        hook(&canon_root);
+    }
 
     let queue_started = Instant::now();
-    let _verify_permit = snapshot_semaphore().clone().acquire_owned().await
+    let _verify_permit = snapshot_semaphore()
+        .clone()
+        .acquire_owned()
+        .await
         .map_err(|_| anyhow::anyhow!("snapshot semaphore closed"))?;
     let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
 
-    let ( frozen, post_stamps, dependencies_changed, _snapshot_total_ms, post_dep_ms, post_scan_ms) = {
+    let (frozen, post_stamps, dependencies_changed, _snapshot_total_ms, post_dep_ms, post_scan_ms) = {
         let (r, rp, k) = (canon_root.clone(), repo.clone(), expected_keys.clone());
         tokio::task::spawn_blocking(move || -> Result<_> {
             let snap_t0 = Instant::now();
-            let snap = create_frozen_snapshot_for_repo(&r, &rp, &k, true, &pre_deps, &dependency_files)?;
+            let snap =
+                create_frozen_snapshot_for_repo(&r, &rp, &k, true, &pre_deps, &dependency_files)?;
             let snapshot_total_ms = snap_t0.elapsed().as_millis() as u64;
             let dep_t0 = Instant::now();
             let dependencies_changed = pre_deps != inspect_node_dependencies(&r, None)?;
@@ -277,19 +400,32 @@ pub async fn run_verify_with_hook(
                 Some(collect_worktree_stamps(&r, &k))
             };
             let post_scan_ms = post_t0.elapsed().as_millis() as u64;
-            Ok((snap, post, dependencies_changed, snapshot_total_ms, post_dep_ms, post_scan_ms))
-        }).await.context("snapshot worker task panicked")??
+            Ok((
+                snap,
+                post,
+                dependencies_changed,
+                snapshot_total_ms,
+                post_dep_ms,
+                post_scan_ms,
+            ))
+        })
+        .await
+        .context("snapshot worker task panicked")??
     };
     let snap_path = olem_proto::normalize_canon_path(frozen.temp_dir.path());
 
     let mut taint_msg: Option<(String, &'static str)> = None;
-    for (rel_path, expected_hash) in expected_keys.iter().zip(request.expected_post_apply_hashes.values()) {
+    for (rel_path, expected_hash) in expected_keys
+        .iter()
+        .zip(request.expected_post_apply_hashes.values())
+    {
         let actual = frozen.file_hashes.get(rel_path);
         if !actual.is_some_and(|hash| hash.eq_ignore_ascii_case(expected_hash)) {
             taint_msg = Some((
                 format!(
                     "[Verify Aborted: tainted_by_concurrent_edit] Concurrent external edit modified '{}' before verification snapshot '{}' froze (expected={}, actual={:?}). Committed edits remain on disk; re-run olem_verify to verify current workspace.",
-                    rel_path, frozen.input_snapshot_id,
+                    rel_path,
+                    frozen.input_snapshot_id,
                     &expected_hash[..16],
                     actual.map(|s| &s[..16.min(s.len())])
                 ),
@@ -322,10 +458,22 @@ pub async fn run_verify_with_hook(
     }
     if let Some((msg, rationale)) = taint_msg {
         return Ok(aborted_verify_response(
-            request.scope, 75, "snapshot-guard", rationale.into(),
+            request.scope,
+            75,
+            "snapshot-guard",
+            rationale.into(),
             "entire verification skipped due to concurrent edit",
-            shell_checks, msg, frozen.input_snapshot_id, frozen.cow_backend,
-            true, true, false, false, false, queue_wait_ms, started,
+            shell_checks,
+            msg,
+            frozen.input_snapshot_id,
+            frozen.cow_backend,
+            true,
+            true,
+            false,
+            false,
+            false,
+            queue_wait_ms,
+            started,
         ));
     }
 
@@ -333,17 +481,30 @@ pub async fn run_verify_with_hook(
     let canon_target_dir = olem_proto::normalize_canon_path(target_cache.path());
     let effective_allow_network = request.allow_network || resolve_user_verify_allow_network();
     let mut sandbox_spec = build_sandbox_spec_with_network(
-        &canon_root, &repo.common_dir, &snap_path, &canon_target_dir, &frozen.cow_backend,
-        effective_allow_network, request.client_env.get("HOME").map(String::as_str),
+        &canon_root,
+        &repo.common_dir,
+        &snap_path,
+        &canon_target_dir,
+        &frozen.cow_backend,
+        effective_allow_network,
+        request.client_env.get("HOME").map(String::as_str),
     );
     sandbox_spec.client_env = request.client_env.clone();
 
     let (frozen, _verify_permit, plan_opt) = {
         let (r, s, req) = (canon_root.clone(), snap_path.clone(), request.clone());
         tokio::task::spawn_blocking(move || {
-            let plan = resolve_verify_plan_with_hashes(&r, &s, &req, effective_allow_network, Some(&frozen.file_hashes));
+            let plan = resolve_verify_plan_with_hashes(
+                &r,
+                &s,
+                &req,
+                effective_allow_network,
+                Some(&frozen.file_hashes),
+            );
             (frozen, _verify_permit, plan)
-        }).await.context("verify planner panicked")?
+        })
+        .await
+        .context("verify planner panicked")?
     };
     let Some(mut plan) = plan_opt else {
         return Ok(aborted_verify_response(
@@ -367,9 +528,18 @@ pub async fn run_verify_with_hook(
     let mut log_clean_ns = 0u64;
     let baseline_exec_started = Instant::now();
     let (mut all_passed, mut final_exit) = run_command_sequence(
-        &plan.commands, &sandbox_spec, &snap_path, &canon_target_dir, timeout_dur,
-        &mut combined_raw, &mut actual_executed_targets, &mut executed_spans, None, &mut log_clean_ns,
-    ).await?;
+        &plan.commands,
+        &sandbox_spec,
+        &snap_path,
+        &canon_target_dir,
+        timeout_dur,
+        &mut combined_raw,
+        &mut actual_executed_targets,
+        &mut executed_spans,
+        None,
+        &mut log_clean_ns,
+    )
+    .await?;
 
     let explicit_cmds = !request.commands.is_empty();
     let mut commands_succeeded = all_passed;
@@ -381,19 +551,36 @@ pub async fn run_verify_with_hook(
         parse_explicit_commands_test_count(&executed_spans, &combined_raw)
     };
 
-    if all_passed && !explicit_cmds && executed_test_count == Some(0) && !plan.fallback_commands.is_empty() {
+    if all_passed
+        && !explicit_cmds
+        && executed_test_count == Some(0)
+        && !plan.fallback_commands.is_empty()
+    {
         combined_raw.push_str("\n[olem_verify] Targeted affected filter executed 0 tests; escalating to package/workspace test targets...\n");
         let fb_start = combined_raw.len();
         executed_spans.clear();
         (all_passed, final_exit) = run_command_sequence(
-            &plan.fallback_commands, &sandbox_spec, &snap_path, &canon_target_dir, timeout_dur,
-            &mut combined_raw, &mut actual_executed_targets, &mut executed_spans, Some(&mut shell_checks), &mut log_clean_ns,
-        ).await?;
+            &plan.fallback_commands,
+            &sandbox_spec,
+            &snap_path,
+            &canon_target_dir,
+            timeout_dur,
+            &mut combined_raw,
+            &mut actual_executed_targets,
+            &mut executed_spans,
+            Some(&mut shell_checks),
+            &mut log_clean_ns,
+        )
+        .await?;
         commands_succeeded = all_passed;
-        plan.selection_rationale = format!("{} -> escalated to package/workspace targets after 0 isolated tests matched", plan.selection_rationale);
+        plan.selection_rationale = format!(
+            "{} -> escalated to package/workspace targets after 0 isolated tests matched",
+            plan.selection_rationale
+        );
         plan.uncovered_scope = std::mem::take(&mut plan.fallback_uncovered);
         executed_test_count = parse_executed_test_count(&plan.toolchain, &combined_raw[fb_start..]);
-        trailing_zero_test_exit = final_exit == 5 && matches!(plan.toolchain.as_str(), "pytest" | "unittest");
+        trailing_zero_test_exit =
+            final_exit == 5 && matches!(plan.toolchain.as_str(), "pytest" | "unittest");
     }
 
     let mut zero_tests_executed = false;
@@ -409,32 +596,54 @@ pub async fn run_verify_with_hook(
                 "explicit test command matched 0 test cases; automatic workspace test suite was not verified".into(),
             );
         } else if plan.uncovered_scope.is_empty() {
-            plan.uncovered_scope.push("0 test cases executed across discovered test command(s)".into());
+            plan.uncovered_scope
+                .push("0 test cases executed across discovered test command(s)".into());
         }
         combined_raw.push_str("\n[olem_verify] 0 test cases were executed; refusing to report behavioral verification PASS.\n");
     } else if explicit_cmds && !zero_tests_executed {
         plan.uncovered_scope.push(
-            "only explicit commands were executed; automatic workspace test suite was not run".into(),
+            "only explicit commands were executed; automatic workspace test suite was not run"
+                .into(),
         );
     }
     let baseline_exec_ms = baseline_exec_started.elapsed().as_millis() as u64;
 
     let diagnostic_snapshot = if !all_passed && !zero_tests_executed {
-        Some(dap::capture_failure_diagnostic(
-            &sandbox_spec, &snap_path, &canon_target_dir, &plan.toolchain, &combined_raw, &actual_executed_targets,
-        ).await)
+        Some(
+            dap::capture_failure_diagnostic(
+                &sandbox_spec,
+                &snap_path,
+                &canon_target_dir,
+                &plan.toolchain,
+                &combined_raw,
+                &actual_executed_targets,
+            )
+            .await,
+        )
     } else {
         None
     };
 
     let mutation_report = if all_passed
-        && let Some((trigger, core_filters)) = mutation::resolve_mutation_trigger(&canon_root, request)
+        && let Some((trigger, core_filters)) =
+            mutation::resolve_mutation_trigger(&canon_root, request)
     {
         mutation::run_mutation_testing(
-            &canon_root, &repo.common_dir, &snap_path, &canon_target_dir, &frozen.cow_backend,
-            &plan.toolchain, &actual_executed_targets, &request.changed_files, &core_filters,
-            trigger, baseline_exec_ms, &sandbox_spec.client_env,
-        ).await.ok()
+            &canon_root,
+            &repo.common_dir,
+            &snap_path,
+            &canon_target_dir,
+            &frozen.cow_backend,
+            &plan.toolchain,
+            &actual_executed_targets,
+            &request.changed_files,
+            &core_filters,
+            trigger,
+            baseline_exec_ms,
+            &sandbox_spec.client_env,
+        )
+        .await
+        .ok()
     } else {
         None
     };
@@ -443,12 +652,24 @@ pub async fn run_verify_with_hook(
     drop(_verify_permit);
 
     if let Some(reason) = frozen.shared_dependencies {
-        let detail = format!("node_modules uses live workspace dependencies ({reason}). Changes during verification can affect results.");
-        olem_proto::log_daemon_event("warn", "verify_shared_dependencies", &format!("snapshot={} {detail}", frozen.input_snapshot_id));
+        let detail = format!(
+            "node_modules uses live workspace dependencies ({reason}). Changes during verification can affect results."
+        );
+        olem_proto::log_daemon_event(
+            "warn",
+            "verify_shared_dependencies",
+            &format!("snapshot={} {detail}", frozen.input_snapshot_id),
+        );
         plan.uncovered_scope.push(detail);
     }
     let proc_t0 = Instant::now();
-    let processed = process_output(store, "olem_verify", &combined_raw, Some("error FAILED panicked assertion timeout")).await?;
+    let processed = process_output(
+        store,
+        "olem_verify",
+        &combined_raw,
+        Some("error FAILED panicked assertion timeout"),
+    )
+    .await?;
     let log_clean_ms = log_clean_ns / 1_000_000;
     let log_process_ms = log_clean_ms.saturating_add(proc_t0.elapsed().as_millis() as u64);
     let phase_timings = VerifyPhaseTimings {
@@ -495,7 +716,10 @@ pub async fn run_verify_with_hook(
             "Targeted affected tests passed (review `uncovered_scope` if public cross-module APIs changed)."
         };
         let tests_label = executed_test_count.map_or_else(|| "unknown".into(), |n| n.to_string());
-        let mut_line = mutation_report.as_ref().map(mutation::format_mutation_summary_line).unwrap_or_default();
+        let mut_line = mutation_report
+            .as_ref()
+            .map(mutation::format_mutation_summary_line)
+            .unwrap_or_default();
         format!(
             "[Verified PASS | scope={:?} | verified={verified_label} | tests={} | snapshot={} | sandbox={}] {}\n{mut_line}",
             request.scope, tests_label, frozen.input_snapshot_id, sandbox_spec.label, coverage_note
@@ -503,11 +727,19 @@ pub async fn run_verify_with_hook(
     } else if zero_tests_executed {
         format!(
             "[Verified UNCOVERED | scope={:?} | verified=uncovered | tests=0 | snapshot={}] Command exited {}, but 0 tests executed; cannot certify PASS.\n",
-            request.scope, frozen.input_snapshot_id, if commands_succeeded { 0 } else { final_exit }
+            request.scope,
+            frozen.input_snapshot_id,
+            if commands_succeeded { 0 } else { final_exit }
         )
     } else {
-        let diag_line = diagnostic_snapshot.as_ref().map(dap::format_snapshot_summary_line).unwrap_or_default();
-        format!("[Verified FAIL | scope={:?} | verified=uncovered | snapshot={} | exit={}]\n{diag_line}", request.scope, frozen.input_snapshot_id, final_exit)
+        let diag_line = diagnostic_snapshot
+            .as_ref()
+            .map(dap::format_snapshot_summary_line)
+            .unwrap_or_default();
+        format!(
+            "[Verified FAIL | scope={:?} | verified=uncovered | snapshot={} | exit={}]\n{diag_line}",
+            request.scope, frozen.input_snapshot_id, final_exit
+        )
     };
 
     Ok(VerifyResponse {
@@ -605,7 +837,11 @@ struct FrozenSnapshot {
     hash_ms: u64,
 }
 
-fn resolve_verify_plan(orig_root: &Path, work_root: &Path, request: &VerifyRequest) -> Option<VerifyPlan> {
+fn resolve_verify_plan(
+    orig_root: &Path,
+    work_root: &Path,
+    request: &VerifyRequest,
+) -> Option<VerifyPlan> {
     resolve_verify_plan_with_net(orig_root, work_root, request, false)
 }
 
@@ -626,9 +862,18 @@ fn resolve_verify_plan_with_hashes(
     file_hashes: Option<&BTreeMap<String, String>>,
 ) -> Option<VerifyPlan> {
     if !request.commands.is_empty() {
-        Some(VerifyPlan::simple("custom-shell", request.commands.clone(), "explicit commands supplied by caller"))
+        Some(VerifyPlan::simple(
+            "custom-shell",
+            request.commands.clone(),
+            "explicit commands supplied by caller",
+        ))
     } else if work_root.join("Cargo.toml").exists() {
-        Some(plan_cargo_verify(orig_root, work_root, request, file_hashes))
+        Some(plan_cargo_verify(
+            orig_root,
+            work_root,
+            request,
+            file_hashes,
+        ))
     } else if work_root.join("package.json").exists() {
         Some(plan_node_verify(work_root, request))
     } else if work_root.join("pyproject.toml").exists() || work_root.join("pytest.ini").exists() {
@@ -637,11 +882,11 @@ fn resolve_verify_plan_with_hashes(
         Some(plan_go_verify(request))
     } else if work_root.join("pom.xml").exists() {
         Some(plan_maven_verify(work_root, request, allow_network))
-    } else if work_root.join("build.gradle").exists() || work_root.join("build.gradle.kts").exists() {
+    } else if work_root.join("build.gradle").exists() || work_root.join("build.gradle.kts").exists()
+    {
         Some(plan_gradle_verify(work_root, request, allow_network))
     } else {
-        plan_cpp_verify(work_root)
-            .or_else(|| plan_python_unittest_verify(work_root, request))
+        plan_cpp_verify(work_root).or_else(|| plan_python_unittest_verify(work_root, request))
     }
 }
 
@@ -713,15 +958,26 @@ fn discover_python_unittest_files(work_root: &Path) -> Vec<String> {
             let name = e.file_name().to_string_lossy();
             !matches!(
                 name.as_ref(),
-                ".git" | "target" | "node_modules" | ".olem-data" | "__pycache__"
-                    | "venv" | ".venv" | "env" | "build" | "dist" | "site-packages"
+                ".git"
+                    | "target"
+                    | "node_modules"
+                    | ".olem-data"
+                    | "__pycache__"
+                    | "venv"
+                    | ".venv"
+                    | "env"
+                    | "build"
+                    | "dist"
+                    | "site-packages"
             )
         });
     for entry in walker.build().flatten() {
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        let Some(fname) = entry.file_name().to_str() else { continue };
+        let Some(fname) = entry.file_name().to_str() else {
+            continue;
+        };
         if !is_python_unittest_filename(fname) {
             continue;
         }
@@ -740,7 +996,8 @@ fn collect_python_affected_tests_in(
     changed_files: &[String],
     discovered: Option<&[String]>,
 ) -> BTreeSet<String> {
-    let disc_set: Option<HashSet<&str>> = discovered.map(|d| d.iter().map(String::as_str).collect());
+    let disc_set: Option<HashSet<&str>> =
+        discovered.map(|d| d.iter().map(String::as_str).collect());
     let matches_file = |cand: &str| -> bool {
         match &disc_set {
             Some(set) => set.contains(cand),
@@ -750,7 +1007,9 @@ fn collect_python_affected_tests_in(
     let mut targets = BTreeSet::new();
     for f in changed_files {
         let norm = f.replace('\\', "/").trim_start_matches("./").to_string();
-        if !norm.ends_with(".py") { continue; }
+        if !norm.ends_with(".py") {
+            continue;
+        }
         let p = Path::new(&norm);
         let base = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if is_python_unittest_filename(base) && matches_file(&norm) {
@@ -758,14 +1017,22 @@ fn collect_python_affected_tests_in(
             continue;
         }
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        if stem.is_empty() || stem == "__init__" { continue; }
+        if stem.is_empty() || stem == "__init__" {
+            continue;
+        }
         let parent = p.parent().and_then(|d| d.to_str()).unwrap_or("");
         let stripped = parent.strip_prefix("src/").unwrap_or(parent);
         let dirs = ["", "tests", parent, &format!("tests/{stripped}")];
         for dir in dirs {
-            if dir == "tests/" { continue; }
+            if dir == "tests/" {
+                continue;
+            }
             let cands = if dir.is_empty() {
-                [format!("test_{stem}.py"), format!("{stem}_test.py"), format!("test{stem}.py")]
+                [
+                    format!("test_{stem}.py"),
+                    format!("{stem}_test.py"),
+                    format!("test{stem}.py"),
+                ]
             } else {
                 [
                     format!("{dir}/test_{stem}.py"),
@@ -783,7 +1050,11 @@ fn collect_python_affected_tests_in(
             let t1 = format!("test_{stem}.py");
             let t2 = format!("{stem}_test.py");
             for d in disc {
-                if Path::new(d).file_name().and_then(|s| s.to_str()).is_some_and(|b| b == t1 || b == t2) {
+                if Path::new(d)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|b| b == t1 || b == t2)
+                {
                     targets.insert(d.clone());
                 }
             }
@@ -830,8 +1101,13 @@ fn plan_pytest_verify(work_root: &Path, request: &VerifyRequest) -> VerifyPlan {
         if !targets.is_empty() {
             let args: Vec<String> = targets.iter().map(|t| dap::quote_shell_arg(t)).collect();
             let mut plan = VerifyPlan::with_fallback(
-                "pytest", vec![format!("pytest -q {}", args.join(" "))], vec!["pytest -q".into()],
-                format!("detected Python project; running pytest for {} affected test file(s)", targets.len()),
+                "pytest",
+                vec![format!("pytest -q {}", args.join(" "))],
+                vec!["pytest -q".into()],
+                format!(
+                    "detected Python project; running pytest for {} affected test file(s)",
+                    targets.len()
+                ),
             );
             plan.uncovered_scope.push(
                 "other pytest files outside affected selection were not verified (run scope=\"full\" for complete coverage)".into(),
@@ -839,7 +1115,11 @@ fn plan_pytest_verify(work_root: &Path, request: &VerifyRequest) -> VerifyPlan {
             return plan;
         }
     }
-    VerifyPlan::simple("pytest", vec!["pytest -q".into()], "detected Python test project; running pytest")
+    VerifyPlan::simple(
+        "pytest",
+        vec!["pytest -q".into()],
+        "detected Python test project; running pytest",
+    )
 }
 
 fn plan_python_unittest_verify(work_root: &Path, request: &VerifyRequest) -> Option<VerifyPlan> {
@@ -862,7 +1142,10 @@ fn plan_python_unittest_verify(work_root: &Path, request: &VerifyRequest) -> Opt
                 "unittest",
                 vec![build_python_unittest_command(py, &targets)],
                 vec![full_cmd],
-                format!("detected Python unittest files; running {} affected test file(s)", targets.len()),
+                format!(
+                    "detected Python unittest files; running {} affected test file(s)",
+                    targets.len()
+                ),
             );
             if targets.len() < discovered.len() {
                 plan.uncovered_scope.push(format!(
@@ -876,7 +1159,10 @@ fn plan_python_unittest_verify(work_root: &Path, request: &VerifyRequest) -> Opt
     Some(VerifyPlan::simple(
         "unittest",
         vec![full_cmd],
-        format!("detected {} Python unittest file(s) across test*.py and *_test.py", discovered.len()),
+        format!(
+            "detected {} Python unittest file(s) across test*.py and *_test.py",
+            discovered.len()
+        ),
     ))
 }
 
@@ -884,22 +1170,41 @@ fn find_matching_java_test_stems(work_root: &Path, changed_files: &[String]) -> 
     let mut wanted = BTreeSet::new();
     for f in changed_files {
         let norm = f.replace('\\', "/");
-        if !norm.ends_with(".java") { continue; }
-        let Some(stem) = Path::new(&norm).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()) else { continue };
+        if !norm.ends_with(".java") {
+            continue;
+        }
+        let Some(stem) = Path::new(&norm)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
         if stem.ends_with("Test") || stem.ends_with("Tests") || stem.ends_with("IT") {
             wanted.insert(stem.to_string());
         } else {
-            for base in std::iter::once(stem).chain(stem.strip_suffix("Impl").filter(|b| !b.is_empty())) {
+            for base in
+                std::iter::once(stem).chain(stem.strip_suffix("Impl").filter(|b| !b.is_empty()))
+            {
                 wanted.insert(format!("{base}Test"));
                 wanted.insert(format!("{base}Tests"));
             }
         }
     }
-    if wanted.is_empty() { return Vec::new(); }
+    if wanted.is_empty() {
+        return Vec::new();
+    }
     let mut found = BTreeSet::new();
-    for entry in WalkBuilder::new(work_root).hidden(true).git_ignore(true).max_depth(Some(12)).build().flatten() {
+    for entry in WalkBuilder::new(work_root)
+        .hidden(true)
+        .git_ignore(true)
+        .max_depth(Some(12))
+        .build()
+        .flatten()
+    {
         let p = entry.path();
-        if p.is_file() && p.extension().and_then(OsStr::to_str) == Some("java")
+        if p.is_file()
+            && p.extension().and_then(OsStr::to_str) == Some("java")
             && let Some(stem) = p.file_stem().and_then(OsStr::to_str)
             && wanted.contains(stem)
         {
@@ -910,7 +1215,11 @@ fn find_matching_java_test_stems(work_root: &Path, changed_files: &[String]) -> 
 }
 
 fn plan_maven_verify(work_root: &Path, request: &VerifyRequest, allow_network: bool) -> VerifyPlan {
-    let runner = if work_root.join("mvnw").is_file() { "./mvnw" } else { "mvn" };
+    let runner = if work_root.join("mvnw").is_file() {
+        "./mvnw"
+    } else {
+        "mvn"
+    };
     let net_flag = if allow_network { "" } else { " -o" };
     let full_cmd = format!("{runner} -B{net_flag} test");
     if request.scope == VerifyScope::Affected && !request.changed_files.is_empty() {
@@ -921,8 +1230,13 @@ fn plan_maven_verify(work_root: &Path, request: &VerifyRequest, allow_network: b
                 dap::quote_shell_arg(&format!("-Dtest={}", matched.join(",")))
             );
             let mut plan = VerifyPlan::with_fallback(
-                "maven", vec![targeted], vec![full_cmd],
-                format!("detected Maven project; running targeted Surefire test(s) for {} matched class(es)", matched.len()),
+                "maven",
+                vec![targeted],
+                vec![full_cmd],
+                format!(
+                    "detected Maven project; running targeted Surefire test(s) for {} matched class(es)",
+                    matched.len()
+                ),
             );
             plan.uncovered_scope.push(
                 "other Maven test classes outside affected selection were not verified (run scope=\"full\" for complete coverage)".into(),
@@ -930,23 +1244,48 @@ fn plan_maven_verify(work_root: &Path, request: &VerifyRequest, allow_network: b
             return plan;
         }
     }
-    VerifyPlan::simple("maven", vec![full_cmd], "detected Maven project (pom.xml); running mvn test")
+    VerifyPlan::simple(
+        "maven",
+        vec![full_cmd],
+        "detected Maven project (pom.xml); running mvn test",
+    )
 }
 
-fn plan_gradle_verify(work_root: &Path, request: &VerifyRequest, allow_network: bool) -> VerifyPlan {
-    let runner = if work_root.join("gradlew").is_file() { "./gradlew" } else { "gradle" };
-    let root_hash = blake3::hash(work_root.to_string_lossy().as_bytes()).to_hex().to_string();
+fn plan_gradle_verify(
+    work_root: &Path,
+    request: &VerifyRequest,
+    allow_network: bool,
+) -> VerifyPlan {
+    let runner = if work_root.join("gradlew").is_file() {
+        "./gradlew"
+    } else {
+        "gradle"
+    };
+    let root_hash = blake3::hash(work_root.to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string();
     let proj_cache = std::env::temp_dir().join(format!("olem-gradle-proj-{}", &root_hash[..12]));
     let net_flag = if allow_network { "" } else { " --offline" };
-    let base_flags = format!("--no-daemon --console=plain{net_flag} --project-cache-dir {}", dap::quote_shell_arg(&proj_cache.to_string_lossy()));
+    let base_flags = format!(
+        "--no-daemon --console=plain{net_flag} --project-cache-dir {}",
+        dap::quote_shell_arg(&proj_cache.to_string_lossy())
+    );
     let full_cmd = format!("{runner} {base_flags} test");
     if request.scope == VerifyScope::Affected && !request.changed_files.is_empty() {
         let matched = find_matching_java_test_stems(work_root, &request.changed_files);
         if !matched.is_empty() {
-            let filters: Vec<String> = matched.iter().map(|m| format!("--tests {}", dap::quote_shell_arg(&format!("*{m}")))).collect();
+            let filters: Vec<String> = matched
+                .iter()
+                .map(|m| format!("--tests {}", dap::quote_shell_arg(&format!("*{m}"))))
+                .collect();
             let mut plan = VerifyPlan::with_fallback(
-                "gradle", vec![format!("{runner} {base_flags} test {}", filters.join(" "))], vec![full_cmd],
-                format!("detected Gradle project; running targeted tests for {} matched class(es)", matched.len()),
+                "gradle",
+                vec![format!("{runner} {base_flags} test {}", filters.join(" "))],
+                vec![full_cmd],
+                format!(
+                    "detected Gradle project; running targeted tests for {} matched class(es)",
+                    matched.len()
+                ),
             );
             plan.uncovered_scope.push(
                 "other Gradle test classes outside affected selection were not verified (run scope=\"full\" for complete coverage)".into(),
@@ -954,41 +1293,84 @@ fn plan_gradle_verify(work_root: &Path, request: &VerifyRequest, allow_network: 
             return plan;
         }
     }
-    VerifyPlan::simple("gradle", vec![full_cmd], "detected Gradle project; running gradle test (--no-daemon)")
+    VerifyPlan::simple(
+        "gradle",
+        vec![full_cmd],
+        "detected Gradle project; running gradle test (--no-daemon)",
+    )
 }
 
 fn plan_cpp_verify(work_root: &Path) -> Option<VerifyPlan> {
     if work_root.join("build/CTestTestfile.cmake").is_file() {
-        return Some(VerifyPlan::simple("ctest", vec!["ctest --test-dir build --output-on-failure".into()], "detected CMake/CTest build directory; running ctest"));
+        return Some(VerifyPlan::simple(
+            "ctest",
+            vec!["ctest --test-dir build --output-on-failure".into()],
+            "detected CMake/CTest build directory; running ctest",
+        ));
     }
     if work_root.join("CTestTestfile.cmake").is_file() {
-        return Some(VerifyPlan::simple("ctest", vec!["ctest --output-on-failure".into()], "detected CTestTestfile.cmake; running ctest"));
+        return Some(VerifyPlan::simple(
+            "ctest",
+            vec!["ctest --output-on-failure".into()],
+            "detected CTestTestfile.cmake; running ctest",
+        ));
     }
     if work_root.join("CMakeLists.txt").is_file() && work_root.join("build").is_dir() {
-        return Some(VerifyPlan::simple("ctest", vec!["cmake --build build && ctest --test-dir build --output-on-failure".into()], "detected CMakeLists.txt with build/; building and running ctest"));
+        return Some(VerifyPlan::simple(
+            "ctest",
+            vec!["cmake --build build && ctest --test-dir build --output-on-failure".into()],
+            "detected CMakeLists.txt with build/; building and running ctest",
+        ));
     }
-    if fs::read_to_string(work_root.join("Makefile")).is_ok_and(|t| t.starts_with("test:") || t.contains("\ntest:")) {
-        return Some(VerifyPlan::simple("make", vec!["make test".into()], "detected Makefile `test:` target; running make test"));
+    if fs::read_to_string(work_root.join("Makefile"))
+        .is_ok_and(|t| t.starts_with("test:") || t.contains("\ntest:"))
+    {
+        return Some(VerifyPlan::simple(
+            "make",
+            vec!["make test".into()],
+            "detected Makefile `test:` target; running make test",
+        ));
     }
     None
 }
 
 fn plan_go_verify(request: &VerifyRequest) -> VerifyPlan {
     if request.scope == VerifyScope::Full {
-        return VerifyPlan::simple("go", vec!["go test ./...".into()], "detected Go module; running full go test ./...");
+        return VerifyPlan::simple(
+            "go",
+            vec!["go test ./...".into()],
+            "detected Go module; running full go test ./...",
+        );
     }
-    let dirs: BTreeSet<String> = request.changed_files.iter()
+    let dirs: BTreeSet<String> = request
+        .changed_files
+        .iter()
         .map(|f| f.replace('\\', "/"))
         .filter(|n| n.ends_with(".go"))
-        .map(|n| Path::new(&n).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
+        .map(|n| {
+            Path::new(&n)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
         .collect();
     if dirs.is_empty() {
-        return VerifyPlan::simple("go", vec!["go test ./...".into()], "detected Go module; running go test ./...");
+        return VerifyPlan::simple(
+            "go",
+            vec!["go test ./...".into()],
+            "detected Go module; running go test ./...",
+        );
     }
-    let commands: Vec<String> = dirs.iter().map(|d| {
-        if d.is_empty() || d == "." { "go test .".into() }
-        else { format!("go test {}", dap::quote_shell_arg(&format!("./{d}"))) }
-    }).collect();
+    let commands: Vec<String> = dirs
+        .iter()
+        .map(|d| {
+            if d.is_empty() || d == "." {
+                "go test .".into()
+            } else {
+                format!("go test {}", dap::quote_shell_arg(&format!("./{d}")))
+            }
+        })
+        .collect();
     let n = commands.len();
     let mut plan = VerifyPlan::with_fallback(
         "go",
@@ -1005,11 +1387,16 @@ fn plan_go_verify(request: &VerifyRequest) -> VerifyPlan {
 fn parse_go_test_count(raw_output: &str) -> Option<usize> {
     let (mut pkg_lines, mut all_empty) = (0usize, true);
     for t in raw_output.lines().map(str::trim_start) {
-        if !["ok", "?", "FAIL"].iter().any(|p| t.strip_prefix(p).is_some_and(|r| r.starts_with(char::is_whitespace))) {
+        if !["ok", "?", "FAIL"].iter().any(|p| {
+            t.strip_prefix(p)
+                .is_some_and(|r| r.starts_with(char::is_whitespace))
+        }) {
             continue;
         }
         pkg_lines += 1;
-        if !(t.contains("[no test files]") || t.contains("[no tests to run]")) { all_empty = false; }
+        if !(t.contains("[no test files]") || t.contains("[no tests to run]")) {
+            all_empty = false;
+        }
     }
     (pkg_lines > 0 && all_empty).then_some(0)
 }
@@ -1024,18 +1411,37 @@ fn resolve_user_verify_allow_network() -> bool {
     }
     // Read ONLY from user-global `~/.config/olem/config.toml` (outside model-editable worktrees!)
     let mut candidates = Vec::new();
-    for (var, sub) in [("XDG_CONFIG_HOME", "olem/config.toml"), ("HOME", ".config/olem/config.toml")] {
-        if let Ok(v) = std::env::var(var) && !v.trim().is_empty() { candidates.push(PathBuf::from(v).join(sub)); }
+    for (var, sub) in [
+        ("XDG_CONFIG_HOME", "olem/config.toml"),
+        ("HOME", ".config/olem/config.toml"),
+    ] {
+        if let Ok(v) = std::env::var(var)
+            && !v.trim().is_empty()
+        {
+            candidates.push(PathBuf::from(v).join(sub));
+        }
     }
     #[cfg(windows)]
-    if let Ok(a) = std::env::var("APPDATA") && !a.trim().is_empty() { candidates.push(PathBuf::from(a).join("olem/config.toml")); }
+    if let Ok(a) = std::env::var("APPDATA")
+        && !a.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(a).join("olem/config.toml"));
+    }
     for cfg_path in candidates {
-        let Ok(raw) = fs::read_to_string(&cfg_path) else { continue };
+        let Ok(raw) = fs::read_to_string(&cfg_path) else {
+            continue;
+        };
         let mut in_verify = false;
         for line in raw.lines() {
             let t = line.split('#').next().unwrap_or("").trim();
-            if t.starts_with('[') && t.ends_with(']') { in_verify = t[1..t.len() - 1].trim() == "verify"; continue; }
-            if in_verify && let Some((k, v)) = t.split_once('=') && k.trim() == "allow_network" {
+            if t.starts_with('[') && t.ends_with(']') {
+                in_verify = t[1..t.len() - 1].trim() == "verify";
+                continue;
+            }
+            if in_verify
+                && let Some((k, v)) = t.split_once('=')
+                && k.trim() == "allow_network"
+            {
                 let val = v.trim().trim_matches(['"', '\'']);
                 return val.eq_ignore_ascii_case("true") || val == "1";
             }
@@ -1047,16 +1453,30 @@ fn resolve_user_verify_allow_network() -> bool {
 fn hash_verify_plan_id(scope: VerifyScope, plan: &VerifyPlan) -> String {
     let mut h = blake3::Hasher::new();
     h.update(format!("scope:{scope:?}\0toolchain:{}\0", plan.toolchain).as_bytes());
-    for (tag, list) in [(b"cmd:".as_slice(), &plan.commands), (b"fb:".as_slice(), &plan.fallback_commands)] {
-        for item in list { h.update(tag); h.update(item.as_bytes()); h.update(&[0]); }
+    for (tag, list) in [
+        (b"cmd:".as_slice(), &plan.commands),
+        (b"fb:".as_slice(), &plan.fallback_commands),
+    ] {
+        for item in list {
+            h.update(tag);
+            h.update(item.as_bytes());
+            h.update(&[0]);
+        }
     }
     format!("plan-{}", &h.finalize().to_hex()[..16])
 }
 
-pub fn compute_verify_plan_id(orig_root: &Path, work_root: &Path, request: &VerifyRequest) -> Option<String> {
+pub fn compute_verify_plan_id(
+    orig_root: &Path,
+    work_root: &Path,
+    request: &VerifyRequest,
+) -> Option<String> {
     let canon_orig = fs::canonicalize(orig_root).unwrap_or_else(|_| orig_root.to_path_buf());
     let canon_work = fs::canonicalize(work_root).unwrap_or_else(|_| work_root.to_path_buf());
-    Some(hash_verify_plan_id(request.scope, &resolve_verify_plan(&canon_orig, &canon_work, request)?))
+    Some(hash_verify_plan_id(
+        request.scope,
+        &resolve_verify_plan(&canon_orig, &canon_work, request)?,
+    ))
 }
 
 #[derive(Clone)]
@@ -1088,13 +1508,19 @@ pub(crate) struct CommandRunResult {
 
 #[cfg(target_os = "macos")]
 fn escape_sbpl_string(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"")
+    p.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 #[cfg(target_os = "macos")]
 fn path_raw_and_canon(p: &Path) -> Vec<PathBuf> {
     let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    if canon == p { vec![p.to_path_buf()] } else { vec![p.to_path_buf(), canon] }
+    if canon == p {
+        vec![p.to_path_buf()]
+    } else {
+        vec![p.to_path_buf(), canon]
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1121,12 +1547,21 @@ fn discover_all_repo_worktree_roots(orig_root: &Path, common_dir: &Path) -> Vec<
 #[cfg(target_os = "macos")]
 fn collect_macos_home_variants(extra_home: Option<&str>) -> Vec<PathBuf> {
     let mut raw_homes = Vec::new();
-    if let Ok(h) = std::env::var("HOME") && !h.trim().is_empty() { raw_homes.push(PathBuf::from(h)); }
-    if let Some(eh) = extra_home && !eh.trim().is_empty() { raw_homes.push(PathBuf::from(eh)); }
+    if let Ok(h) = std::env::var("HOME")
+        && !h.trim().is_empty()
+    {
+        raw_homes.push(PathBuf::from(h));
+    }
+    if let Some(eh) = extra_home
+        && !eh.trim().is_empty()
+    {
+        raw_homes.push(PathBuf::from(eh));
+    }
     // Query OS account `pw_dir` so spoofing or stripping `HOME` cannot bypass `$HOME` fences.
     unsafe {
         let pw = libc::getpwuid(libc::getuid());
-        if !pw.is_null() && !(*pw).pw_dir.is_null()
+        if !pw.is_null()
+            && !(*pw).pw_dir.is_null()
             && let Ok(s) = std::ffi::CStr::from_ptr((*pw).pw_dir).to_str()
             && !s.trim().is_empty()
         {
@@ -1134,12 +1569,18 @@ fn collect_macos_home_variants(extra_home: Option<&str>) -> Vec<PathBuf> {
         }
     }
     let mut out = Vec::new();
-    let mut push_u = |p: PathBuf| { if p != Path::new("/") && !out.contains(&p) { out.push(p); } };
+    let mut push_u = |p: PathBuf| {
+        if p != Path::new("/") && !out.contains(&p) {
+            out.push(p);
+        }
+    };
     for hp in raw_homes {
         for cand in path_raw_and_canon(&hp) {
             if let Ok(rel) = cand.strip_prefix("/") {
                 let firm = Path::new("/System/Volumes/Data").join(rel);
-                if firm.exists() { push_u(firm); }
+                if firm.exists() {
+                    push_u(firm);
+                }
             }
             push_u(cand);
         }
@@ -1152,9 +1593,16 @@ fn append_ancestor_metadata_allows(clauses: &mut String, target: &Path, home: &P
     for p in path_raw_and_canon(target) {
         let mut cur = p.starts_with(home).then_some(p.as_path());
         while let Some(anc) = cur {
-            if !anc.starts_with(home) { break; }
-            clauses.push_str(&format!("(allow file-read-metadata (literal \"{}\")) ", escape_sbpl_string(anc)));
-            if anc == home { break; }
+            if !anc.starts_with(home) {
+                break;
+            }
+            clauses.push_str(&format!(
+                "(allow file-read-metadata (literal \"{}\")) ",
+                escape_sbpl_string(anc)
+            ));
+            if anc == home {
+                break;
+            }
             cur = anc.parent();
         }
     }
@@ -1162,14 +1610,44 @@ fn append_ancestor_metadata_allows(clauses: &mut String, target: &Path, home: &P
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const HOME_TOOL_READ_DIRS: &[&str] = &[
-    ".rustup", ".cargo/bin", ".cargo/registry", ".cargo/git", ".cargo/.package-cache",
-    ".cargo/.package-cache-mutate", ".nvm", ".fnm", ".volta", ".bun", ".pyenv", ".rbenv",
-    ".sdkman", ".asdf", ".mise", ".local/bin", ".local/lib", ".local/share/uv",
-    ".local/share/mise", "go/pkg", "hostedtoolcache", "Library/Developer",
-    "Library/Java/JavaVirtualMachines", "Library/Caches/go-build", ".m2/repository",
-    ".m2/wrapper", ".gradle/caches", ".gradle/wrapper", ".gradle/jdks", ".gradle/native",
-    ".jdks", ".ccache", ".cache/ccache", ".npm/_cacache", ".cache/pip", ".cache/uv",
-    ".cache/go-build", ".cache/ms-playwright",
+    ".rustup",
+    ".cargo/bin",
+    ".cargo/registry",
+    ".cargo/git",
+    ".cargo/.package-cache",
+    ".cargo/.package-cache-mutate",
+    ".nvm",
+    ".fnm",
+    ".volta",
+    ".bun",
+    ".pyenv",
+    ".rbenv",
+    ".sdkman",
+    ".asdf",
+    ".mise",
+    ".local/bin",
+    ".local/lib",
+    ".local/share/uv",
+    ".local/share/mise",
+    "go/pkg",
+    "hostedtoolcache",
+    "Library/Developer",
+    "Library/Java/JavaVirtualMachines",
+    "Library/Caches/go-build",
+    ".m2/repository",
+    ".m2/wrapper",
+    ".gradle/caches",
+    ".gradle/wrapper",
+    ".gradle/jdks",
+    ".gradle/native",
+    ".jdks",
+    ".ccache",
+    ".cache/ccache",
+    ".npm/_cacache",
+    ".cache/pip",
+    ".cache/uv",
+    ".cache/go-build",
+    ".cache/ms-playwright",
 ];
 
 #[cfg(target_os = "macos")]
@@ -1182,18 +1660,38 @@ fn append_macos_home_allowlist_rules(
 ) {
     let homes = collect_macos_home_variants(extra_home);
     const SAFE_READ_LITERALS: &[&str] = &[
-        ".cargo/env", ".cargo/config", ".cargo/config.toml", ".gitconfig", ".gitconfig.local",
-        ".gitignore", ".gitignore_global", ".config/git/config", ".config/git/ignore",
+        ".cargo/env",
+        ".cargo/config",
+        ".cargo/config.toml",
+        ".gitconfig",
+        ".gitconfig.local",
+        ".gitignore",
+        ".gitignore_global",
+        ".config/git/config",
+        ".config/git/ignore",
         ".config/git/attributes",
     ];
     const SAFE_WRITE_DIRS: &[&str] = &[
-        ".cargo/.package-cache", ".cargo/.package-cache-mutate", ".cache/go-build",
-        "Library/Caches/go-build", ".gradle/caches", ".gradle/native", ".ccache", ".cache/ccache",
+        ".cargo/.package-cache",
+        ".cargo/.package-cache-mutate",
+        ".cache/go-build",
+        "Library/Caches/go-build",
+        ".gradle/caches",
+        ".gradle/native",
+        ".ccache",
+        ".cache/ccache",
     ];
     let mut hard_deny_files = vec![
-        ".cargo/credentials", ".cargo/credentials.toml", ".git-credentials",
-        ".config/git/credentials", ".netrc", ".pypirc", ".gem/credentials",
-        ".composer/auth.json", ".vault-token", ".m2/settings-security.xml",
+        ".cargo/credentials",
+        ".cargo/credentials.toml",
+        ".git-credentials",
+        ".config/git/credentials",
+        ".netrc",
+        ".pypirc",
+        ".gem/credentials",
+        ".composer/auth.json",
+        ".vault-token",
+        ".m2/settings-security.xml",
     ];
     if !allow_network {
         hard_deny_files.extend([".npmrc", ".m2/settings.xml", ".gradle/gradle.properties"]);
@@ -1210,41 +1708,70 @@ fn append_macos_home_allowlist_rules(
         if let Some(ref exe) = cur_exe {
             append_ancestor_metadata_allows(clauses, exe, home_p);
             if exe.starts_with(home_p) {
-                clauses.push_str(&format!("(allow file-read* (literal \"{}\")) ", escape_sbpl_string(exe)));
+                clauses.push_str(&format!(
+                    "(allow file-read* (literal \"{}\")) ",
+                    escape_sbpl_string(exe)
+                ));
             }
         }
         for rel in HOME_TOOL_READ_DIRS {
             let p = home_p.join(rel);
             append_ancestor_metadata_allows(clauses, &p, home_p);
-            clauses.push_str(&format!("(allow file-read* (subpath \"{}\")) ", escape_sbpl_string(&p)));
-            if let Ok(cp) = fs::canonicalize(&p) && cp != p {
-                clauses.push_str(&format!("(allow file-read* (subpath \"{}\")) ", escape_sbpl_string(&cp)));
+            clauses.push_str(&format!(
+                "(allow file-read* (subpath \"{}\")) ",
+                escape_sbpl_string(&p)
+            ));
+            if let Ok(cp) = fs::canonicalize(&p)
+                && cp != p
+            {
+                clauses.push_str(&format!(
+                    "(allow file-read* (subpath \"{}\")) ",
+                    escape_sbpl_string(&cp)
+                ));
             }
         }
-        if let Ok(tc) = std::env::var("RUNNER_TOOL_CACHE") && !tc.trim().is_empty() {
+        if let Ok(tc) = std::env::var("RUNNER_TOOL_CACHE")
+            && !tc.trim().is_empty()
+        {
             let tc_p = PathBuf::from(tc);
             for cand in [tc_p.clone(), fs::canonicalize(&tc_p).unwrap_or(tc_p)] {
                 if cand != Path::new("/") && cand != *home_p && cand.starts_with(home_p) {
                     append_ancestor_metadata_allows(clauses, &cand, home_p);
-                    clauses.push_str(&format!("(allow file-read* (subpath \"{}\")) ", escape_sbpl_string(&cand)));
+                    clauses.push_str(&format!(
+                        "(allow file-read* (subpath \"{}\")) ",
+                        escape_sbpl_string(&cand)
+                    ));
                 }
             }
         }
         for rel in SAFE_READ_LITERALS {
             let p = home_p.join(rel);
             append_ancestor_metadata_allows(clauses, &p, home_p);
-            clauses.push_str(&format!("(allow file-read* (literal \"{}\")) ", escape_sbpl_string(&p)));
+            clauses.push_str(&format!(
+                "(allow file-read* (literal \"{}\")) ",
+                escape_sbpl_string(&p)
+            ));
         }
         for rel in SAFE_WRITE_DIRS {
             let p = home_p.join(rel);
-            clauses.push_str(&format!("(allow file-write* (subpath \"{}\")) ", escape_sbpl_string(&p)));
-            if let Ok(cp) = fs::canonicalize(&p) && cp != p {
-                clauses.push_str(&format!("(allow file-write* (subpath \"{}\")) ", escape_sbpl_string(&cp)));
+            clauses.push_str(&format!(
+                "(allow file-write* (subpath \"{}\")) ",
+                escape_sbpl_string(&p)
+            ));
+            if let Ok(cp) = fs::canonicalize(&p)
+                && cp != p
+            {
+                clauses.push_str(&format!(
+                    "(allow file-write* (subpath \"{}\")) ",
+                    escape_sbpl_string(&cp)
+                ));
             }
         }
         for rel in &hard_deny_files {
             let ps = escape_sbpl_string(&home_p.join(rel));
-            clauses.push_str(&format!("(deny file-read* (literal \"{ps}\")) (deny file-write* (literal \"{ps}\")) "));
+            clauses.push_str(&format!(
+                "(deny file-read* (literal \"{ps}\")) (deny file-write* (literal \"{ps}\")) "
+            ));
         }
     }
 }
@@ -1258,18 +1785,33 @@ fn append_macos_toolchain_write_allows(
 ) {
     let homes = collect_macos_home_variants(extra_home);
     let mut candidates = vec![
-        PathBuf::from("/tmp"), PathBuf::from("/private/tmp"),
-        PathBuf::from("/var/folders"), PathBuf::from("/private/var/folders"),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/var/folders"),
+        PathBuf::from("/private/var/folders"),
         std::env::temp_dir(),
     ];
-    for env_key in ["GOCACHE", "NPM_CONFIG_CACHE", "XDG_CACHE_HOME", "PYTHONPYCACHEPREFIX", "CCACHE_DIR"] {
-        if let Ok(val) = std::env::var(env_key) && !val.trim().is_empty() {
+    for env_key in [
+        "GOCACHE",
+        "NPM_CONFIG_CACHE",
+        "XDG_CACHE_HOME",
+        "PYTHONPYCACHEPREFIX",
+        "CCACHE_DIR",
+    ] {
+        if let Ok(val) = std::env::var(env_key)
+            && !val.trim().is_empty()
+        {
             candidates.push(PathBuf::from(val));
         }
     }
-    if let Ok(ch) = std::env::var("CARGO_HOME") && !ch.trim().is_empty() {
+    if let Ok(ch) = std::env::var("CARGO_HOME")
+        && !ch.trim().is_empty()
+    {
         let ch_p = PathBuf::from(ch);
-        candidates.extend([ch_p.join(".package-cache"), ch_p.join(".package-cache-mutate")]);
+        candidates.extend([
+            ch_p.join(".package-cache"),
+            ch_p.join(".package-cache-mutate"),
+        ]);
     }
     let orig_canon = fs::canonicalize(orig_root).unwrap_or_else(|_| orig_root.to_path_buf());
     let common_canon = fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf());
@@ -1278,12 +1820,17 @@ fn append_macos_toolchain_write_allows(
         for p in [cand.clone(), fs::canonicalize(&cand).unwrap_or(cand)] {
             if p == Path::new("/")
                 || homes.iter().any(|h| p == *h || h.starts_with(&p))
-                || [orig_root, &orig_canon, common_dir, &common_canon].iter().any(|r| p == *r || p.starts_with(r))
+                || [orig_root, &orig_canon, common_dir, &common_canon]
+                    .iter()
+                    .any(|r| p == *r || p.starts_with(r))
             {
                 continue;
             }
             if seen.insert(p.clone()) {
-                clauses.push_str(&format!("(allow file-write* (subpath \"{}\")) ", escape_sbpl_string(&p)));
+                clauses.push_str(&format!(
+                    "(allow file-write* (subpath \"{}\")) ",
+                    escape_sbpl_string(&p)
+                ));
             }
         }
     }
@@ -1292,23 +1839,44 @@ fn append_macos_toolchain_write_allows(
 #[cfg(target_os = "linux")]
 fn collect_linux_toolchain_writable_dirs(orig_root: &Path, common_dir: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(ch) = std::env::var("CARGO_HOME") && !ch.trim().is_empty() {
+    if let Ok(ch) = std::env::var("CARGO_HOME")
+        && !ch.trim().is_empty()
+    {
         let ch_p = PathBuf::from(ch);
-        for sub in ["registry", "git", ".package-cache", ".package-cache-mutate"] { candidates.push(ch_p.join(sub)); }
+        for sub in ["registry", "git", ".package-cache", ".package-cache-mutate"] {
+            candidates.push(ch_p.join(sub));
+        }
     }
     for env_key in ["GOCACHE", "NPM_CONFIG_CACHE", "CCACHE_DIR"] {
-        if let Ok(v) = std::env::var(env_key) && !v.trim().is_empty() { candidates.push(PathBuf::from(v)); }
+        if let Ok(v) = std::env::var(env_key)
+            && !v.trim().is_empty()
+        {
+            candidates.push(PathBuf::from(v));
+        }
     }
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") && !xdg.trim().is_empty() {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
         let x = PathBuf::from(xdg);
         candidates.push(x.join("go-build"));
     }
-    if let Ok(home) = std::env::var("HOME") && !home.trim().is_empty() {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
         let hp = PathBuf::from(home);
         for sub in [
-            ".cargo/registry", ".cargo/git", ".cargo/.package-cache", ".cargo/.package-cache-mutate",
-            ".gradle/caches", ".gradle/native", ".ccache", ".cache/go-build",
-            ".cache/ccache", ".cache/pip", ".cache/uv", ".npm/_cacache",
+            ".cargo/registry",
+            ".cargo/git",
+            ".cargo/.package-cache",
+            ".cargo/.package-cache-mutate",
+            ".gradle/caches",
+            ".gradle/native",
+            ".ccache",
+            ".cache/go-build",
+            ".cache/ccache",
+            ".cache/pip",
+            ".cache/uv",
+            ".npm/_cacache",
         ] {
             candidates.push(hp.join(sub));
         }
@@ -1317,26 +1885,48 @@ fn collect_linux_toolchain_writable_dirs(orig_root: &Path, common_dir: &Path) ->
     let mut dirs = Vec::new();
     for cand in candidates.into_iter().filter(|c| c.exists()) {
         let canon = fs::canonicalize(&cand).unwrap_or(cand);
-        if canon.starts_with(orig_root) || orig_root.starts_with(&canon)
-            || canon.starts_with(common_dir) || common_dir.starts_with(&canon)
-            || canon.starts_with(&cache_root_canon) || cache_root_canon.starts_with(&canon)
+        if canon.starts_with(orig_root)
+            || orig_root.starts_with(&canon)
+            || canon.starts_with(common_dir)
+            || common_dir.starts_with(&canon)
+            || canon.starts_with(&cache_root_canon)
+            || cache_root_canon.starts_with(&canon)
         {
             continue;
         }
-        if !dirs.contains(&canon) { dirs.push(canon); }
+        if !dirs.contains(&canon) {
+            dirs.push(canon);
+        }
     }
     dirs
 }
 
 pub(crate) fn build_sandbox_spec(
-    orig_root: &Path, common_dir: &Path, snap_path: &Path, target_dir: &Path, cow_backend: &str,
+    orig_root: &Path,
+    common_dir: &Path,
+    snap_path: &Path,
+    target_dir: &Path,
+    cow_backend: &str,
 ) -> SandboxSpec {
-    build_sandbox_spec_with_network(orig_root, common_dir, snap_path, target_dir, cow_backend, false, None)
+    build_sandbox_spec_with_network(
+        orig_root,
+        common_dir,
+        snap_path,
+        target_dir,
+        cow_backend,
+        false,
+        None,
+    )
 }
 
 pub(crate) fn build_sandbox_spec_with_network(
-    orig_root: &Path, common_dir: &Path, snap_path: &Path, target_dir: &Path,
-    cow_backend: &str, allow_network: bool, extra_home: Option<&str>,
+    orig_root: &Path,
+    common_dir: &Path,
+    snap_path: &Path,
+    target_dir: &Path,
+    cow_backend: &str,
+    allow_network: bool,
+    extra_home: Option<&str>,
 ) -> SandboxSpec {
     #[cfg(target_os = "macos")]
     if Path::new("/usr/bin/sandbox-exec").exists() {
@@ -1346,23 +1936,40 @@ pub(crate) fn build_sandbox_spec_with_network(
         append_macos_toolchain_write_allows(&mut allow_write, orig_root, common_dir, extra_home);
 
         let mut deny = String::new();
-        append_macos_home_allowlist_rules(&mut deny, allow_network, extra_home, snap_path, target_dir);
-        for root in discover_all_repo_worktree_roots(orig_root, common_dir).into_iter().chain(std::iter::once(common_dir.to_path_buf())) {
+        append_macos_home_allowlist_rules(
+            &mut deny,
+            allow_network,
+            extra_home,
+            snap_path,
+            target_dir,
+        );
+        for root in discover_all_repo_worktree_roots(orig_root, common_dir)
+            .into_iter()
+            .chain(std::iter::once(common_dir.to_path_buf()))
+        {
             for v in path_raw_and_canon(&root) {
-                deny.push_str(&format!("(deny file-write* (subpath \"{}\")) ", escape_sbpl_string(&v)));
+                deny.push_str(&format!(
+                    "(deny file-write* (subpath \"{}\")) ",
+                    escape_sbpl_string(&v)
+                ));
             }
         }
         // Protect Olem's shared cache root (including `node_deps` baselines and `.snap-manifest.json`,
         // even when `OLEM_CACHE_DIR` points under `/tmp` or `/var/folders`) before `final_allows`
         // selectively re-opens only `snap_path` and `target_dir`.
         for v in path_raw_and_canon(&olem_cache_root()) {
-            deny.push_str(&format!("(deny file-write* (subpath \"{}\")) ", escape_sbpl_string(&v)));
+            deny.push_str(&format!(
+                "(deny file-write* (subpath \"{}\")) ",
+                escape_sbpl_string(&v)
+            ));
         }
 
         let mut net = String::new();
         if !allow_network {
             net.push_str("(deny network*) (allow network-bind (local ip \"localhost:*\")) (allow network-inbound (local ip \"localhost:*\")) (allow network-outbound (remote ip \"localhost:*\")) ");
-            for sock_root in std::iter::once(snap_path.to_path_buf()).chain(path_raw_and_canon(&std::env::temp_dir())) {
+            for sock_root in std::iter::once(snap_path.to_path_buf())
+                .chain(path_raw_and_canon(&std::env::temp_dir()))
+            {
                 let s = escape_sbpl_string(&sock_root);
                 net.push_str(&format!("(allow network* (local unix-socket (subpath \"{s}\")) (remote unix-socket (subpath \"{s}\"))) "));
             }
@@ -1373,7 +1980,9 @@ pub(crate) fn build_sandbox_spec_with_network(
         for dir in [snap_path, target_dir] {
             for v in path_raw_and_canon(dir) {
                 let s = escape_sbpl_string(&v);
-                final_allows.push_str(&format!("(allow file-read* (subpath \"{s}\")) (allow file-write* (subpath \"{s}\")) "));
+                final_allows.push_str(&format!(
+                    "(allow file-read* (subpath \"{s}\")) (allow file-write* (subpath \"{s}\")) "
+                ));
             }
         }
         let snap_nm_links_host = fs::symlink_metadata(snap_path.join("node_modules"))
@@ -1382,15 +1991,28 @@ pub(crate) fn build_sandbox_spec_with_network(
         if snap_nm_links_host && host_nm.exists() {
             let homes = collect_macos_home_variants(extra_home);
             for nm_p in path_raw_and_canon(&host_nm) {
-                for hp in &homes { append_ancestor_metadata_allows(&mut final_allows, &nm_p, hp); }
-                final_allows.push_str(&format!("(allow file-read* (subpath \"{}\")) ", escape_sbpl_string(&nm_p)));
+                for hp in &homes {
+                    append_ancestor_metadata_allows(&mut final_allows, &nm_p, hp);
+                }
+                final_allows.push_str(&format!(
+                    "(allow file-read* (subpath \"{}\")) ",
+                    escape_sbpl_string(&nm_p)
+                ));
             }
         }
         return SandboxSpec {
-            seatbelt_profile: Some(format!("(version 1) (allow default) (deny file-write*) {allow_write}{deny}{net}{final_allows}")),
-            linux_writable_dirs: vec![], linux_extra_read_dirs: vec![], linux_target_dir: PathBuf::new(),
-            linux_landlock_abi: 0, isolated_tmpdir: None, write_fenced: true, network_isolated: !allow_network,
-            label: format!("{cow_backend}+seatbelt"), client_env: BTreeMap::new(),
+            seatbelt_profile: Some(format!(
+                "(version 1) (allow default) (deny file-write*) {allow_write}{deny}{net}{final_allows}"
+            )),
+            linux_writable_dirs: vec![],
+            linux_extra_read_dirs: vec![],
+            linux_target_dir: PathBuf::new(),
+            linux_landlock_abi: 0,
+            isolated_tmpdir: None,
+            write_fenced: true,
+            network_isolated: !allow_network,
+            label: format!("{cow_backend}+seatbelt"),
+            client_env: BTreeMap::new(),
         };
     }
 
@@ -1401,7 +2023,8 @@ pub(crate) fn build_sandbox_spec_with_network(
             let sys_tmp = std::env::temp_dir();
             let cache_canon = olem_proto::normalize_canon_path(&olem_cache_root());
             let tmp_canon = olem_proto::normalize_canon_path(&sys_tmp);
-            let cache_under_tmp = cache_canon.starts_with(&tmp_canon) || tmp_canon.starts_with(&cache_canon);
+            let cache_under_tmp =
+                cache_canon.starts_with(&tmp_canon) || tmp_canon.starts_with(&cache_canon);
             let (tmp_grant, isolated_tmpdir) = if cache_under_tmp {
                 let iso = target_dir.join(".olem-tmp");
                 let _ = fs::create_dir_all(&iso);
@@ -1420,73 +2043,156 @@ pub(crate) fn build_sandbox_spec_with_network(
                 .into_iter()
                 .collect();
             return SandboxSpec {
-                seatbelt_profile: None, linux_writable_dirs: writable, linux_extra_read_dirs: extra_read,
-                linux_target_dir: target_dir.to_path_buf(), linux_landlock_abi: abi, isolated_tmpdir,
-                write_fenced: true, network_isolated: false, label: format!("{cow_backend}+landlock"), client_env: BTreeMap::new(),
+                seatbelt_profile: None,
+                linux_writable_dirs: writable,
+                linux_extra_read_dirs: extra_read,
+                linux_target_dir: target_dir.to_path_buf(),
+                linux_landlock_abi: abi,
+                isolated_tmpdir,
+                write_fenced: true,
+                network_isolated: false,
+                label: format!("{cow_backend}+landlock"),
+                client_env: BTreeMap::new(),
             };
         }
     }
 
-    let _ = (orig_root, common_dir, snap_path, target_dir, allow_network, extra_home);
+    let _ = (
+        orig_root,
+        common_dir,
+        snap_path,
+        target_dir,
+        allow_network,
+        extra_home,
+    );
     SandboxSpec {
-        seatbelt_profile: None, linux_writable_dirs: vec![], linux_extra_read_dirs: vec![],
-        linux_target_dir: PathBuf::new(), linux_landlock_abi: 0, isolated_tmpdir: None,
-        write_fenced: false, network_isolated: false,
-        label: if cfg!(windows) { format!("{cow_backend}+win32-job") } else { format!("{cow_backend}+unrestricted-cwd") },
+        seatbelt_profile: None,
+        linux_writable_dirs: vec![],
+        linux_extra_read_dirs: vec![],
+        linux_target_dir: PathBuf::new(),
+        linux_landlock_abi: 0,
+        isolated_tmpdir: None,
+        write_fenced: false,
+        network_isolated: false,
+        label: if cfg!(windows) {
+            format!("{cow_backend}+win32-job")
+        } else {
+            format!("{cow_backend}+unrestricted-cwd")
+        },
         client_env: BTreeMap::new(),
     }
 }
 
 #[cfg(target_os = "linux")]
 fn linux_landlock_abi_version() -> i32 {
-    unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<libc::c_void>(), 0usize, 1u32) as i32 }
+    unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            1u32,
+        ) as i32
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn apply_linux_landlock_write_fence(writable_dirs: &[PathBuf], target_dir: &Path, extra_read_exec: &[PathBuf], abi: i32) -> std::io::Result<()> {
+fn apply_linux_landlock_write_fence(
+    writable_dirs: &[PathBuf],
+    target_dir: &Path,
+    extra_read_exec: &[PathBuf],
+    abi: i32,
+) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     #[repr(C)]
-    struct AttrV1 { handled_access_fs: u64 }
+    struct AttrV1 {
+        handled_access_fs: u64,
+    }
     #[repr(C)]
     #[derive(Copy, Clone)]
-    struct PathBeneath { allowed_access: u64, parent_fd: i32 }
+    struct PathBeneath {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
     const READ_EXEC: u64 = (1 << 0) | (1 << 2) | (1 << 3);
     const WRITE_ALL: u64 = (1 << 1) | (0x1ff << 4);
     const FILE_MASK: u64 = (1 << 0) | (1 << 1) | (1 << 2);
     let writable_access = READ_EXEC | WRITE_ALL;
     let target_access = writable_access | if abi >= 2 { 1 << 13 } else { 0 };
     unsafe {
-        let attr = AttrV1 { handled_access_fs: target_access };
-        let fd_rs = libc::syscall(libc::SYS_landlock_create_ruleset, &attr as *const AttrV1, std::mem::size_of::<AttrV1>(), 0u32) as i32;
-        if fd_rs < 0 { return Err(std::io::Error::last_os_error()); }
+        let attr = AttrV1 {
+            handled_access_fs: target_access,
+        };
+        let fd_rs = libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &attr as *const AttrV1,
+            std::mem::size_of::<AttrV1>(),
+            0u32,
+        ) as i32;
+        if fd_rs < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         let add_rule = |path: &Path, access: u64| {
-            let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else { return };
+            let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+                return;
+            };
             let fd = libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
-            if fd < 0 { return; }
+            if fd < 0 {
+                return;
+            }
             let mut eff = access;
             let mut st: libc::stat = std::mem::zeroed();
-            if libc::fstat(fd, &mut st) == 0 && (st.st_mode & libc::S_IFMT) != libc::S_IFDIR { eff &= FILE_MASK; }
+            if libc::fstat(fd, &mut st) == 0 && (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                eff &= FILE_MASK;
+            }
             if eff != 0 {
-                let pb = PathBeneath { allowed_access: eff, parent_fd: fd };
-                let _ = libc::syscall(libc::SYS_landlock_add_rule, fd_rs, 1u32, &pb as *const PathBeneath, 0u32);
+                let pb = PathBeneath {
+                    allowed_access: eff,
+                    parent_fd: fd,
+                };
+                let _ = libc::syscall(
+                    libc::SYS_landlock_add_rule,
+                    fd_rs,
+                    1u32,
+                    &pb as *const PathBeneath,
+                    0u32,
+                );
             }
             let _ = libc::close(fd);
         };
-        if let Some(home) = std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()) && Path::new("/usr").exists() {
-            for sys_dir in ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libexec", "/etc", "/opt", "/proc", "/sys", "/dev", "/run", "/var", "/tmp", "/nix"] {
+        if let Some(home) = std::env::var("HOME").ok().filter(|s| !s.trim().is_empty())
+            && Path::new("/usr").exists()
+        {
+            for sys_dir in [
+                "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libexec", "/etc", "/opt",
+                "/proc", "/sys", "/dev", "/run", "/var", "/tmp", "/nix",
+            ] {
                 let p = Path::new(sys_dir);
-                if p.exists() { add_rule(p, READ_EXEC); }
+                if p.exists() {
+                    add_rule(p, READ_EXEC);
+                }
             }
             let home_p = PathBuf::from(&home);
-            for rel in HOME_TOOL_READ_DIRS.iter().copied().chain([".cargo/env", ".cargo/config", ".cargo/config.toml"]) {
+            for rel in HOME_TOOL_READ_DIRS.iter().copied().chain([
+                ".cargo/env",
+                ".cargo/config",
+                ".cargo/config.toml",
+            ]) {
                 let p = home_p.join(rel);
-                if p.exists() { add_rule(&p, READ_EXEC); }
+                if p.exists() {
+                    add_rule(&p, READ_EXEC);
+                }
             }
             for env_key in ["RUNNER_TOOL_CACHE", "CARGO_HOME", "RUSTUP_HOME"] {
-                if let Ok(tc) = std::env::var(env_key) && !tc.trim().is_empty() {
+                if let Ok(tc) = std::env::var(env_key)
+                    && !tc.trim().is_empty()
+                {
                     let tc_p = PathBuf::from(tc);
-                    if tc_p.exists() && tc_p != Path::new("/") && tc_p != home_p && !home_p.starts_with(&tc_p) {
+                    if tc_p.exists()
+                        && tc_p != Path::new("/")
+                        && tc_p != home_p
+                        && !home_p.starts_with(&tc_p)
+                    {
                         add_rule(&tc_p, READ_EXEC);
                     }
                 }
@@ -1494,13 +2200,21 @@ fn apply_linux_landlock_write_fence(writable_dirs: &[PathBuf], target_dir: &Path
         } else {
             add_rule(Path::new("/"), READ_EXEC);
         }
-        for extra in extra_read_exec { if extra.exists() { add_rule(extra, READ_EXEC); } }
-        for dir in writable_dirs { add_rule(dir, writable_access); }
+        for extra in extra_read_exec {
+            if extra.exists() {
+                add_rule(extra, READ_EXEC);
+            }
+        }
+        for dir in writable_dirs {
+            add_rule(dir, writable_access);
+        }
         add_rule(target_dir, target_access);
         let _ = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
         let rc = libc::syscall(libc::SYS_landlock_restrict_self, fd_rs, 0u32);
         let _ = libc::close(fd_rs);
-        if rc < 0 { return Err(std::io::Error::last_os_error()); }
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
     Ok(())
 }
@@ -1511,16 +2225,32 @@ fn wrap_unix_shell_pipefail(shell_cmd: &str) -> String {
 
 fn build_sandboxed_command(spec: &SandboxSpec, shell_cmd: &str) -> tokio::process::Command {
     if spec.seatbelt_profile.is_some() {
-        build_sandboxed_argv_command(spec, OsStr::new("/bin/sh"), &["-c".into(), wrap_unix_shell_pipefail(shell_cmd)])
+        build_sandboxed_argv_command(
+            spec,
+            OsStr::new("/bin/sh"),
+            &["-c".into(), wrap_unix_shell_pipefail(shell_cmd)],
+        )
     } else if cfg!(windows) {
-        build_sandboxed_argv_command(spec, OsStr::new("cmd.exe"), &["/d".into(), "/s".into(), "/c".into(), shell_cmd.into()])
+        build_sandboxed_argv_command(
+            spec,
+            OsStr::new("cmd.exe"),
+            &["/d".into(), "/s".into(), "/c".into(), shell_cmd.into()],
+        )
     } else {
-        build_sandboxed_argv_command(spec, OsStr::new("sh"), &["-c".into(), wrap_unix_shell_pipefail(shell_cmd)])
+        build_sandboxed_argv_command(
+            spec,
+            OsStr::new("sh"),
+            &["-c".into(), wrap_unix_shell_pipefail(shell_cmd)],
+        )
     }
 }
 
 #[cfg_attr(not(unix), allow(unused_mut))]
-pub(crate) fn build_sandboxed_argv_command(spec: &SandboxSpec, program: &OsStr, args: &[String]) -> tokio::process::Command {
+pub(crate) fn build_sandboxed_argv_command(
+    spec: &SandboxSpec,
+    program: &OsStr,
+    args: &[String],
+) -> tokio::process::Command {
     let mut cmd = if let Some(ref profile) = spec.seatbelt_profile {
         #[cfg(target_os = "macos")]
         let effective_profile = {
@@ -1531,12 +2261,19 @@ pub(crate) fn build_sandboxed_argv_command(spec: &SandboxSpec, program: &OsStr, 
                     for cand in path_raw_and_canon(prog_p) {
                         if cand.starts_with(hp) {
                             append_ancestor_metadata_allows(&mut extra, &cand, hp);
-                            extra.push_str(&format!(" (allow file-read* (literal \"{}\"))", escape_sbpl_string(&cand)));
+                            extra.push_str(&format!(
+                                " (allow file-read* (literal \"{}\"))",
+                                escape_sbpl_string(&cand)
+                            ));
                         }
                     }
                 }
             }
-            if extra.is_empty() { profile.clone() } else { format!("{profile} {extra}") }
+            if extra.is_empty() {
+                profile.clone()
+            } else {
+                format!("{profile} {extra}")
+            }
         };
         #[cfg(not(target_os = "macos"))]
         let effective_profile = profile.clone();
@@ -1552,19 +2289,35 @@ pub(crate) fn build_sandboxed_argv_command(spec: &SandboxSpec, program: &OsStr, 
     cmd.process_group(0);
     #[cfg(target_os = "linux")]
     if spec.linux_landlock_abi >= 1 {
-        let (writable, target, abi) = (spec.linux_writable_dirs.clone(), spec.linux_target_dir.clone(), spec.linux_landlock_abi);
+        let (writable, target, abi) = (
+            spec.linux_writable_dirs.clone(),
+            spec.linux_target_dir.clone(),
+            spec.linux_landlock_abi,
+        );
         let mut extra_read_exec = spec.linux_extra_read_dirs.clone();
         let prog_path = Path::new(program);
         if prog_path.is_file() {
             extra_read_exec.push(prog_path.to_path_buf());
-            if let Ok(canon) = fs::canonicalize(prog_path) && canon != prog_path { extra_read_exec.push(canon); }
+            if let Ok(canon) = fs::canonicalize(prog_path)
+                && canon != prog_path
+            {
+                extra_read_exec.push(canon);
+            }
         }
-        unsafe { cmd.pre_exec(move || apply_linux_landlock_write_fence(&writable, &target, &extra_read_exec, abi)); }
+        unsafe {
+            cmd.pre_exec(move || {
+                apply_linux_landlock_write_fence(&writable, &target, &extra_read_exec, abi)
+            });
+        }
     }
     cmd
 }
 
-pub(crate) fn apply_spec_env(cmd: &mut tokio::process::Command, spec: &SandboxSpec, canon_target_dir: &Path) {
+pub(crate) fn apply_spec_env(
+    cmd: &mut tokio::process::Command,
+    spec: &SandboxSpec,
+    canon_target_dir: &Path,
+) {
     cmd.env_remove("MallocLargeCache");
     if !spec.client_env.contains_key("GOCACHE") && std::env::var_os("GOCACHE").is_none() {
         cmd.env("GOCACHE", canon_target_dir.join("go-build"));
@@ -1575,20 +2328,36 @@ pub(crate) fn apply_spec_env(cmd: &mut tokio::process::Command, spec: &SandboxSp
     {
         cmd.env("TMPDIR", iso_tmp);
     }
-    for (k, v) in &spec.client_env { cmd.env(k, v); }
-    if spec.network_isolated { cmd.env_remove("SSH_AUTH_SOCK"); }
+    for (k, v) in &spec.client_env {
+        cmd.env(k, v);
+    }
+    if spec.network_isolated {
+        cmd.env_remove("SSH_AUTH_SOCK");
+    }
 }
 
-async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize, out: &mut Vec<u8>) -> std::io::Result<()> {
+async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+    out: &mut Vec<u8>,
+) -> std::io::Result<()> {
     let (mut buf, mut omitted) = ([0u8; 8192], 0usize);
     loop {
         let n = reader.read(&mut buf).await?;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         let take = n.min(max_bytes.saturating_sub(out.len()));
-        if take > 0 { out.extend_from_slice(&buf[..take]); }
+        if take > 0 {
+            out.extend_from_slice(&buf[..take]);
+        }
         omitted += n - take;
     }
-    if omitted > 0 { out.extend_from_slice(format!("\n...[truncated {omitted} excessive output bytes]...\n").as_bytes()); }
+    if omitted > 0 {
+        out.extend_from_slice(
+            format!("\n...[truncated {omitted} excessive output bytes]...\n").as_bytes(),
+        );
+    }
     Ok(())
 }
 
@@ -1601,19 +2370,32 @@ pub(crate) struct VerifyProcessGuard {
 
 impl VerifyProcessGuard {
     pub(crate) fn new(child: &tokio::process::Child, limits: olem_proto::JobQuotaLimits) -> Self {
-        Self { pid: child.id(), inner: olem_proto::ProcessTreeGuard::attach_tokio_child(child, limits), reaped: false }
+        Self {
+            pid: child.id(),
+            inner: olem_proto::ProcessTreeGuard::attach_tokio_child(child, limits),
+            reaped: false,
+        }
     }
-    pub(crate) fn disarm(&mut self) { self.reaped = true; }
+    pub(crate) fn disarm(&mut self) {
+        self.reaped = true;
+    }
 }
 
 impl Drop for VerifyProcessGuard {
     fn drop(&mut self) {
-        if self.reaped { return; }
+        if self.reaped {
+            return;
+        }
         self.inner.kill_tree();
         #[cfg(unix)]
         if let Some(pid) = self.pid {
-            let (mut status, deadline) = (0 as libc::c_int, Instant::now() + Duration::from_millis(200));
-            while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } == 0 && Instant::now() < deadline {
+            let (mut status, deadline) = (
+                0 as libc::c_int,
+                Instant::now() + Duration::from_millis(200),
+            );
+            while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } == 0
+                && Instant::now() < deadline
+            {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -1626,40 +2408,84 @@ pub(crate) fn execution_semaphore() -> &'static Arc<Semaphore> {
 }
 
 pub(crate) async fn execute_command_with_limits(
-    spec: &SandboxSpec, cmd_str: &str, snap_path: &Path, canon_target_dir: &Path, timeout_dur: Duration,
+    spec: &SandboxSpec,
+    cmd_str: &str,
+    snap_path: &Path,
+    canon_target_dir: &Path,
+    timeout_dur: Duration,
 ) -> Result<CommandRunResult> {
-    let _permit = execution_semaphore().acquire().await.context("verification execution semaphore closed")?;
+    let _permit = execution_semaphore()
+        .acquire()
+        .await
+        .context("verification execution semaphore closed")?;
     execute_command_unqueued(spec, cmd_str, snap_path, canon_target_dir, timeout_dur).await
 }
 
 pub(crate) async fn execute_command_unqueued(
-    spec: &SandboxSpec, cmd_str: &str, snap_path: &Path, canon_target_dir: &Path, timeout_dur: Duration,
+    spec: &SandboxSpec,
+    cmd_str: &str,
+    snap_path: &Path,
+    canon_target_dir: &Path,
+    timeout_dur: Duration,
 ) -> Result<CommandRunResult> {
     execute_process_without_queue(
-        spec, build_sandboxed_command(spec, cmd_str), cmd_str, snap_path, canon_target_dir,
+        spec,
+        build_sandboxed_command(spec, cmd_str),
+        cmd_str,
+        snap_path,
+        canon_target_dir,
         tokio::time::Instant::now() + timeout_dur,
-    ).await
+    )
+    .await
 }
 
 async fn execute_process_without_queue(
-    spec: &SandboxSpec, mut proc_cmd: tokio::process::Command, label: &str,
-    snap_path: &Path, canon_target_dir: &Path, deadline: tokio::time::Instant,
+    spec: &SandboxSpec,
+    mut proc_cmd: tokio::process::Command,
+    label: &str,
+    snap_path: &Path,
+    canon_target_dir: &Path,
+    deadline: tokio::time::Instant,
 ) -> Result<CommandRunResult> {
     let timeout_result = |stdout, mut stderr: Vec<u8>| {
-        stderr.extend_from_slice(format!("\n[olem_verify timeout] Command deadline exceeded: {label}\n").as_bytes());
-        CommandRunResult { passed: false, exit_code: 124, stdout, stderr, timed_out: true }
+        stderr.extend_from_slice(
+            format!("\n[olem_verify timeout] Command deadline exceeded: {label}\n").as_bytes(),
+        );
+        CommandRunResult {
+            passed: false,
+            exit_code: 124,
+            stdout,
+            stderr,
+            timed_out: true,
+        }
     };
-    if tokio::time::Instant::now() >= deadline { return Ok(timeout_result(Vec::new(), Vec::new())); }
+    if tokio::time::Instant::now() >= deadline {
+        return Ok(timeout_result(Vec::new(), Vec::new()));
+    }
     apply_spec_env(&mut proc_cmd, spec, canon_target_dir);
     let mut child = proc_cmd
         .current_dir(snap_path)
-        .env("CARGO_TARGET_DIR", canon_target_dir).env("CARGO_TERM_COLOR", "never").env("NO_COLOR", "1").env("CI", "true")
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().with_context(|| format!("failed to spawn verification command: {label}"))?;
-    let mut tree_guard = VerifyProcessGuard::new(&child, olem_proto::JobQuotaLimits {
-        process_memory_bytes: Some(4usize * 1024 * 1024 * 1024), active_processes: Some(64), isolate_ui: true,
-    });
-    let (stdout_pipe, stderr_pipe) = (child.stdout.take().expect("piped stdout"), child.stderr.take().expect("piped stderr"));
+        .env("CARGO_TARGET_DIR", canon_target_dir)
+        .env("CARGO_TERM_COLOR", "never")
+        .env("NO_COLOR", "1")
+        .env("CI", "true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn verification command: {label}"))?;
+    let mut tree_guard = VerifyProcessGuard::new(
+        &child,
+        olem_proto::JobQuotaLimits {
+            process_memory_bytes: Some(4usize * 1024 * 1024 * 1024),
+            active_processes: Some(64),
+            isolate_ui: true,
+        },
+    );
+    let (stdout_pipe, stderr_pipe) = (
+        child.stdout.take().expect("piped stdout"),
+        child.stderr.take().expect("piped stderr"),
+    );
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let result = tokio::time::timeout_at(deadline, async {
         tokio::join!(
@@ -1667,19 +2493,30 @@ async fn execute_process_without_queue(
             read_stream_bounded(stdout_pipe, MAX_STREAM_CAPTURE_BYTES, &mut stdout),
             read_stream_bounded(stderr_pipe, MAX_STREAM_CAPTURE_BYTES, &mut stderr),
         )
-    }).await;
+    })
+    .await;
     match result {
         Ok((wait_res, stdout_res, stderr_res)) => {
-            let status = wait_res.with_context(|| format!("failed waiting on verification command: {label}"))?;
+            let status = wait_res
+                .with_context(|| format!("failed waiting on verification command: {label}"))?;
             tree_guard.disarm();
             stdout_res.with_context(|| format!("reading verification stdout failed: {label}"))?;
             stderr_res.with_context(|| format!("reading verification stderr failed: {label}"))?;
-            Ok(CommandRunResult { passed: status.success(), exit_code: status.code().unwrap_or(-1), stdout, stderr, timed_out: false })
+            Ok(CommandRunResult {
+                passed: status.success(),
+                exit_code: status.code().unwrap_or(-1),
+                stdout,
+                stderr,
+                timed_out: false,
+            })
         }
         Err(_) => {
             tree_guard.inner.kill_tree();
             let _ = child.start_kill();
-            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(250), child.wait()).await { tree_guard.disarm(); }
+            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(250), child.wait()).await
+            {
+                tree_guard.disarm();
+            }
             Ok(timeout_result(stdout, stderr))
         }
     }
@@ -1762,13 +2599,22 @@ fn append_stream_replacing_two_paths(
     }
 }
 
-fn append_cleaned_command_output(combined_raw: &mut String, cmd_str: &str, run_out: &CommandRunResult, canon_target_dir: &Path, snap_path: &Path) {
+fn append_cleaned_command_output(
+    combined_raw: &mut String,
+    cmd_str: &str,
+    run_out: &CommandRunResult,
+    canon_target_dir: &Path,
+    snap_path: &Path,
+) {
     let _ = run_out.timed_out;
     combined_raw.reserve(cmd_str.len() + run_out.stderr.len() + run_out.stdout.len() + 8);
     combined_raw.push_str("$ ");
     combined_raw.push_str(cmd_str);
     combined_raw.push('\n');
-    let (tp, sp) = (canon_target_dir.to_string_lossy(), snap_path.to_string_lossy());
+    let (tp, sp) = (
+        canon_target_dir.to_string_lossy(),
+        snap_path.to_string_lossy(),
+    );
     for stream in [&run_out.stderr, &run_out.stdout] {
         if !stream.is_empty() {
             let lossy = String::from_utf8_lossy(stream);
@@ -1780,7 +2626,9 @@ fn append_cleaned_command_output(combined_raw: &mut String, cmd_str: &str, run_o
                 sp.as_ref(),
                 "<verified-workspace-snapshot>",
             );
-            if !combined_raw.ends_with('\n') { combined_raw.push('\n'); }
+            if !combined_raw.ends_with('\n') {
+                combined_raw.push('\n');
+            }
         }
     }
 }
@@ -1813,7 +2661,8 @@ fn parse_node_test_count(raw_output: &str) -> Option<usize> {
         let cleaned = strip_ansi_escapes(raw_line);
         let t = cleaned.trim();
         for prefix in ["# tests ", "ℹ tests ", "i tests "] {
-            if let Some(n) = t.strip_prefix(prefix)
+            if let Some(n) = t
+                .strip_prefix(prefix)
                 .and_then(|r| r.split_whitespace().next())
                 .and_then(|s| s.parse::<usize>().ok())
             {
@@ -1821,21 +2670,39 @@ fn parse_node_test_count(raw_output: &str) -> Option<usize> {
                 node_total += n;
             }
         }
-        if t == "1..0" { saw_tap_empty = true; }
-        if t.contains("No tests found") || t.contains("No test files found") { return Some(0); }
-        if let Some(rest) = t.strip_prefix("Tests:").or_else(|| t.strip_prefix("Tests  ")) {
-            let toks: Vec<&str> = rest.split(|c: char| c.is_whitespace() || c == ',').filter(|s| !s.is_empty()).collect();
-            if let Some(n) = toks.windows(2).find_map(|w| (w[1] == "total").then(|| w[0].parse::<usize>().ok()).flatten()) {
+        if t == "1..0" {
+            saw_tap_empty = true;
+        }
+        if t.contains("No tests found") || t.contains("No test files found") {
+            return Some(0);
+        }
+        if let Some(rest) = t
+            .strip_prefix("Tests:")
+            .or_else(|| t.strip_prefix("Tests  "))
+        {
+            let toks: Vec<&str> = rest
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(n) = toks.windows(2).find_map(|w| {
+                (w[1] == "total")
+                    .then(|| w[0].parse::<usize>().ok())
+                    .flatten()
+            }) {
                 return Some(n);
             }
             let (mut pf, mut saw_pf) = (0usize, false);
             for w in toks.windows(2) {
-                if matches!(w[1], "passed" | "failed") && let Ok(n) = w[0].parse::<usize>() {
+                if matches!(w[1], "passed" | "failed")
+                    && let Ok(n) = w[0].parse::<usize>()
+                {
                     pf += n;
                     saw_pf = true;
                 }
             }
-            if saw_pf { return Some(pf); }
+            if saw_pf {
+                return Some(pf);
+            }
             if let Some(s) = rest.rfind('(')
                 && let Some(e) = rest[s + 1..].find(')')
                 && let Ok(n) = rest[s + 1..s + 1 + e].trim().parse::<usize>()
@@ -1844,14 +2711,23 @@ fn parse_node_test_count(raw_output: &str) -> Option<usize> {
             }
         }
         let m_toks: Vec<&str> = t.split_whitespace().collect();
-        if m_toks.len() >= 2 && let Ok(n) = m_toks[0].parse::<usize>() {
-            if m_toks[1] == "passing" { mocha_passing = Some(n); }
-            else if m_toks[1] == "failing" { mocha_failing = n; }
+        if m_toks.len() >= 2
+            && let Ok(n) = m_toks[0].parse::<usize>()
+        {
+            if m_toks[1] == "passing" {
+                mocha_passing = Some(n);
+            } else if m_toks[1] == "failing" {
+                mocha_failing = n;
+            }
         }
     }
-    if saw_node { Some(node_total) }
-    else if saw_tap_empty { Some(0) }
-    else { mocha_passing.map(|p| p + mocha_failing) }
+    if saw_node {
+        Some(node_total)
+    } else if saw_tap_empty {
+        Some(0)
+    } else {
+        mocha_passing.map(|p| p + mocha_failing)
+    }
 }
 
 fn parse_pytest_test_count(raw_output: &str) -> Option<usize> {
@@ -1859,13 +2735,20 @@ fn parse_pytest_test_count(raw_output: &str) -> Option<usize> {
     for raw_line in raw_output.lines().rev() {
         let cleaned = strip_ansi_escapes(raw_line);
         let t = cleaned.trim();
-        if t.contains("no tests ran") || t.contains("collected 0 items") { return Some(0); }
-        let toks: Vec<&str> = t.split(|c: char| c.is_whitespace() || c == ',' || c == '=').filter(|s| !s.is_empty()).collect();
+        if t.contains("no tests ran") || t.contains("collected 0 items") {
+            return Some(0);
+        }
+        let toks: Vec<&str> = t
+            .split(|c: char| c.is_whitespace() || c == ',' || c == '=')
+            .filter(|s| !s.is_empty())
+            .collect();
         let (mut total, mut saw) = (0usize, false);
         let mut saw_deselected = false;
         for w in toks.windows(2) {
-            if matches!(w[1], "passed" | "failed" | "error" | "errors" | "xfailed" | "xpassed")
-                && let Ok(n) = w[0].parse::<usize>()
+            if matches!(
+                w[1],
+                "passed" | "failed" | "error" | "errors" | "xfailed" | "xpassed"
+            ) && let Ok(n) = w[0].parse::<usize>()
             {
                 total += n;
                 saw = true;
@@ -1873,7 +2756,9 @@ fn parse_pytest_test_count(raw_output: &str) -> Option<usize> {
                 saw_deselected = true;
             }
         }
-        if saw { return Some(total); }
+        if saw {
+            return Some(total);
+        }
         if saw_deselected && t.contains(" in ") {
             saw_zero_only = true;
         }
@@ -1949,9 +2834,7 @@ fn parse_explicit_commands_test_count(
     let mut trailing_zero_test_exit = false;
     for (idx, span) in spans.iter().enumerate() {
         let body_start = (span.out_start + 2 + span.cmd.len() + 1).min(span.out_end);
-        let slice = combined_raw
-            .get(body_start..span.out_end)
-            .unwrap_or("");
+        let slice = combined_raw.get(body_start..span.out_end).unwrap_or("");
         let tcs = infer_toolchains_in_command(&span.cmd);
         let mut cmd_count: Option<usize> = None;
         for tc in &tcs {
@@ -2017,9 +2900,17 @@ fn parse_maven_test_count(raw_output: &str) -> Option<usize> {
     let sum_lines = |skip_elapsed: bool| -> Option<usize> {
         let (mut saw, mut total) = (false, 0usize);
         for line in raw_output.lines() {
-            if skip_elapsed && line.contains("Time elapsed:") { continue; }
+            if skip_elapsed && line.contains("Time elapsed:") {
+                continue;
+            }
             if let Some(idx) = line.find("Tests run:")
-                && let Ok(n) = line[idx + 10..].trim().split([',', ' ']).next().unwrap_or("").trim().parse::<usize>()
+                && let Ok(n) = line[idx + 10..]
+                    .trim()
+                    .split([',', ' '])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .parse::<usize>()
             {
                 saw = true;
                 total += n;
@@ -2050,10 +2941,16 @@ fn parse_gradle_test_count(raw_output: &str) -> Option<usize> {
 
 fn parse_ctest_test_count(raw_output: &str) -> Option<usize> {
     for t in raw_output.lines().map(str::trim) {
-        if t.contains("No tests were found") { return Some(0); }
+        if t.contains("No tests were found") {
+            return Some(0);
+        }
         if t.contains("% tests passed")
             && let Some(idx) = t.find("out of ")
-            && let Ok(n) = t[idx + 7..].split_whitespace().next().unwrap_or("").parse::<usize>()
+            && let Ok(n) = t[idx + 7..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .parse::<usize>()
         {
             return Some(n);
         }
@@ -2062,18 +2959,27 @@ fn parse_ctest_test_count(raw_output: &str) -> Option<usize> {
 }
 
 fn plan_node_verify(snap_path: &Path, req: &VerifyRequest) -> VerifyPlan {
-    let has_test_script = fs::read_to_string(snap_path.join("package.json")).ok()
+    let has_test_script = fs::read_to_string(snap_path.join("package.json"))
+        .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.get("scripts")?.get("test")?.as_str().map(str::to_string))
         .is_some_and(|s| !s.trim().is_empty() && !s.contains("no test specified"));
     let (cmd, rationale) = if has_test_script {
-        ("npm test", "detected package.json scripts.test; running npm test with CI=true")
+        (
+            "npm test",
+            "detected package.json scripts.test; running npm test with CI=true",
+        )
     } else {
-        ("node --test", "detected package.json without custom scripts.test; running built-in `node --test`")
+        (
+            "node --test",
+            "detected package.json without custom scripts.test; running built-in `node --test`",
+        )
     };
     let mut plan = VerifyPlan::simple("node", vec![cmd.into()], rationale);
     if req.scope == VerifyScope::Affected {
-        plan.uncovered_scope.push(format!("node toolchain ran full `{cmd}` (no isolated test mapping)"));
+        plan.uncovered_scope.push(format!(
+            "node toolchain ran full `{cmd}` (no isolated test mapping)"
+        ));
     }
     plan
 }
@@ -2124,7 +3030,10 @@ struct CargoPkgMeta {
 }
 
 fn build_cargo_metadata_sandbox_and_cmd(
-    orig_root: &Path, snap_path: &Path, scratch_path: &Path, request: &VerifyRequest,
+    orig_root: &Path,
+    snap_path: &Path,
+    scratch_path: &Path,
+    request: &VerifyRequest,
 ) -> Result<(SandboxSpec, PathBuf, PathBuf, String)> {
     let canon_orig = olem_proto::normalize_canon_path(orig_root);
     let canon_snap = olem_proto::normalize_canon_path(snap_path);
@@ -2139,12 +3048,21 @@ fn build_cargo_metadata_sandbox_and_cmd(
         );
         (ms, mt, cmd)
     } else {
-        (snap_path.to_path_buf(), scratch_path.to_path_buf(), "cargo metadata --no-deps --format-version 1 --offline --locked".into())
+        (
+            snap_path.to_path_buf(),
+            scratch_path.to_path_buf(),
+            "cargo metadata --no-deps --format-version 1 --offline --locked".into(),
+        )
     };
     let repo = discover_repo(orig_root);
     let mut spec = build_sandbox_spec_with_network(
-        orig_root, &repo.common_dir, &effective_snap, &effective_target, "metadata",
-        request.allow_network || resolve_user_verify_allow_network(), request.client_env.get("HOME").map(String::as_str),
+        orig_root,
+        &repo.common_dir,
+        &effective_snap,
+        &effective_target,
+        "metadata",
+        request.allow_network || resolve_user_verify_allow_network(),
+        request.client_env.get("HOME").map(String::as_str),
     );
     #[cfg(target_os = "macos")]
     if same_root && let Some(ref mut profile) = spec.seatbelt_profile {
@@ -2152,8 +3070,13 @@ fn build_cargo_metadata_sandbox_and_cmd(
         if !homes.iter().any(|h| *h == orig_root || *h == canon_orig) {
             let mut ro = String::new();
             for v in path_raw_and_canon(orig_root) {
-                for hp in &homes { append_ancestor_metadata_allows(&mut ro, &v, hp); }
-                ro.push_str(&format!("(allow file-read* (subpath \"{}\")) ", escape_sbpl_string(&v)));
+                for hp in &homes {
+                    append_ancestor_metadata_allows(&mut ro, &v, hp);
+                }
+                ro.push_str(&format!(
+                    "(allow file-read* (subpath \"{}\")) ",
+                    escape_sbpl_string(&v)
+                ));
             }
             profile.push(' ');
             profile.push_str(&ro);
@@ -2219,40 +3142,75 @@ fn cargo_structure_fingerprint(snap_path: &Path) -> String {
     let mut rs_paths = BTreeSet::new();
     for entry in build_verify_snapshot_walker(snap_path).build().flatten() {
         let src = entry.path();
-        if src == snap_path || !entry.file_type().is_some_and(|ft| ft.is_file()) { continue; }
-        let Ok(rel) = src.strip_prefix(snap_path) else { continue };
+        if src == snap_path || !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Ok(rel) = src.strip_prefix(snap_path) else {
+            continue;
+        };
         let rel_norm = rel.to_string_lossy().replace('\\', "/");
         let fname = entry.file_name().to_string_lossy();
         if matches!(fname.as_ref(), "Cargo.toml" | "Cargo.lock")
             || rel_norm.starts_with(".cargo/")
             || rel_norm.contains("/.cargo/")
         {
-            manifests.insert(rel_norm, blake3::hash(&fs::read(src).unwrap_or_default()).to_hex().to_string());
+            manifests.insert(
+                rel_norm,
+                blake3::hash(&fs::read(src).unwrap_or_default())
+                    .to_hex()
+                    .to_string(),
+            );
         } else if rel_norm.ends_with(".rs") {
             rs_paths.insert(rel_norm);
         }
     }
     let mut h = blake3::Hasher::new();
     for (rel, hex_digest) in manifests {
-        h.update(b"m:"); h.update(rel.as_bytes()); h.update(&[0]); h.update(hex_digest.as_bytes());
+        h.update(b"m:");
+        h.update(rel.as_bytes());
+        h.update(&[0]);
+        h.update(hex_digest.as_bytes());
     }
     for rel in rs_paths {
-        h.update(b"r:"); h.update(rel.as_bytes()); h.update(&[0]);
+        h.update(b"r:");
+        h.update(rel.as_bytes());
+        h.update(&[0]);
     }
     h.finalize().to_hex().to_string()
 }
 
-fn materialize_cargo_pkgs(canon_snap_prefix: &Path, cached: &[CachedCargoPkgMeta]) -> Vec<CargoPkgMeta> {
-    cached.iter().map(|c| {
-        let pkg_dir = if c.rel_dir.is_empty() { canon_snap_prefix.to_path_buf() } else { canon_snap_prefix.join(&c.rel_dir) };
-        let integration_tests = c.integration_test_rels.iter().map(|(n, r)| (n.clone(), pkg_dir.join(r))).collect();
-        let has_doctests = c.doctest_enabled;
-        CargoPkgMeta {
-            name: c.name.clone(), pkg_dir, rel_dir: c.rel_dir.clone(), has_lib: c.has_lib,
-            lib_src_rel: c.lib_src_rel.clone(), has_doctests, has_other_targets: c.has_other_targets,
-            bins: c.bins.clone(), integration_tests, deps: c.deps.clone(),
-        }
-    }).collect()
+fn materialize_cargo_pkgs(
+    canon_snap_prefix: &Path,
+    cached: &[CachedCargoPkgMeta],
+) -> Vec<CargoPkgMeta> {
+    cached
+        .iter()
+        .map(|c| {
+            let pkg_dir = if c.rel_dir.is_empty() {
+                canon_snap_prefix.to_path_buf()
+            } else {
+                canon_snap_prefix.join(&c.rel_dir)
+            };
+            let integration_tests = c
+                .integration_test_rels
+                .iter()
+                .map(|(n, r)| (n.clone(), pkg_dir.join(r)))
+                .collect();
+            let has_doctests = c.doctest_enabled;
+            CargoPkgMeta {
+                name: c.name.clone(),
+                pkg_dir,
+                rel_dir: c.rel_dir.clone(),
+                has_lib: c.has_lib,
+                lib_src_rel: c.lib_src_rel.clone(),
+                has_doctests,
+                has_other_targets: c.has_other_targets,
+                bins: c.bins.clone(),
+                integration_tests,
+                deps: c.deps.clone(),
+            }
+        })
+        .collect()
 }
 
 fn discover_cargo_workspace_packages(
@@ -2275,82 +3233,175 @@ fn discover_cargo_workspace_packages(
         s.spawn(|| -> Option<CommandRunResult> {
             let scratch = TempDirGuard::new("olem-cargo-meta").ok()?;
             let scratch_path = olem_proto::try_normalize_canon_path(scratch.path()).ok()?;
-            let (spec, es, et, cmd) = build_cargo_metadata_sandbox_and_cmd(orig_root, snap_path, &scratch_path, request).ok()?;
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-            rt.block_on(execute_command_unqueued(&spec, &cmd, &es, &et, Duration::from_secs(10))).ok().filter(|o| o.passed)
-        }).join().ok().flatten()
+            let (spec, es, et, cmd) =
+                build_cargo_metadata_sandbox_and_cmd(orig_root, snap_path, &scratch_path, request)
+                    .ok()?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            rt.block_on(execute_command_unqueued(
+                &spec,
+                &cmd,
+                &es,
+                &et,
+                Duration::from_secs(10),
+            ))
+            .ok()
+            .filter(|o| o.passed)
+        })
+        .join()
+        .ok()
+        .flatten()
     });
-    let Some(pkgs) = meta_out.and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-        .and_then(|j| j.get("packages")?.as_array().cloned()) else { return fallback_single_pkg_meta(snap_path); };
+    let Some(pkgs) = meta_out
+        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+        .and_then(|j| j.get("packages")?.as_array().cloned())
+    else {
+        return fallback_single_pkg_meta(snap_path);
+    };
     let mut cached_result = Vec::new();
     for p in &pkgs {
-        let Some(name) = p.get("name").and_then(Value::as_str) else { continue };
-        let Some(raw_pkg_dir) = p.get("manifest_path").and_then(Value::as_str).and_then(|s| Path::new(s).parent()) else { continue };
+        let Some(name) = p.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(raw_pkg_dir) = p
+            .get("manifest_path")
+            .and_then(Value::as_str)
+            .and_then(|s| Path::new(s).parent())
+        else {
+            continue;
+        };
         let pkg_dir = olem_proto::normalize_canon_path(raw_pkg_dir);
-        let rel_dir = pkg_dir.strip_prefix(&canon_snap_prefix).or_else(|_| pkg_dir.strip_prefix(snap_path))
-            .map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        let rel_dir = pkg_dir
+            .strip_prefix(&canon_snap_prefix)
+            .or_else(|_| pkg_dir.strip_prefix(snap_path))
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
         let (mut has_lib, mut doctest_enabled, mut has_other_targets) = (false, false, false);
         let (mut lib_src_rel, mut bins, mut integration_test_rels) = (None, Vec::new(), Vec::new());
-        for t in p.get("targets").and_then(Value::as_array).into_iter().flatten() {
+        for t in p
+            .get("targets")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             let t_name = t.get("name").and_then(Value::as_str).unwrap_or("");
-            let src_path = t.get("src_path").and_then(Value::as_str).map(PathBuf::from).unwrap_or_default();
+            let src_path = t
+                .get("src_path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_default();
             let canon_src = olem_proto::normalize_canon_path(&src_path);
-            let kinds: Vec<&str> = t.get("kind").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
-            if kinds.iter().any(|k| matches!(*k, "lib" | "rlib" | "proc-macro" | "cdylib" | "dylib")) {
+            let kinds: Vec<&str> = t
+                .get("kind")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if kinds
+                .iter()
+                .any(|k| matches!(*k, "lib" | "rlib" | "proc-macro" | "cdylib" | "dylib"))
+            {
                 has_lib = true;
                 if lib_src_rel.is_none() {
-                    lib_src_rel = canon_src.strip_prefix(&pkg_dir).ok().map(|r| r.to_string_lossy().replace('\\', "/"));
+                    lib_src_rel = canon_src
+                        .strip_prefix(&pkg_dir)
+                        .ok()
+                        .map(|r| r.to_string_lossy().replace('\\', "/"));
                 }
-                if kinds.iter().any(|k| matches!(*k, "lib" | "rlib" | "proc-macro"))
+                if kinds
+                    .iter()
+                    .any(|k| matches!(*k, "lib" | "rlib" | "proc-macro"))
                     && t.get("doctest").and_then(Value::as_bool).unwrap_or(true)
                 {
                     doctest_enabled = true;
                 }
             }
             if kinds.contains(&"bin") {
-                let rel_src = canon_src.strip_prefix(&pkg_dir).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| "src/main.rs".into());
+                let rel_src = canon_src
+                    .strip_prefix(&pkg_dir)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| "src/main.rs".into());
                 bins.push((t_name.into(), rel_src));
             }
             if kinds.contains(&"test") {
-                let rel_test = canon_src.strip_prefix(&pkg_dir).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| canon_src.to_string_lossy().into_owned());
+                let rel_test = canon_src
+                    .strip_prefix(&pkg_dir)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| canon_src.to_string_lossy().into_owned());
                 integration_test_rels.push((t_name.into(), rel_test));
             }
-            if kinds.iter().any(|k| matches!(*k, "example" | "bench")) { has_other_targets = true; }
+            if kinds.iter().any(|k| matches!(*k, "example" | "bench")) {
+                has_other_targets = true;
+            }
         }
-        let deps = p.get("dependencies").and_then(Value::as_array).into_iter().flatten()
-            .filter_map(|d| d.get("name").and_then(Value::as_str).map(str::to_string)).collect();
-        cached_result.push(CachedCargoPkgMeta { name: name.into(), rel_dir, has_lib, lib_src_rel, doctest_enabled, has_other_targets, bins, integration_test_rels, deps });
+        let deps = p
+            .get("dependencies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        cached_result.push(CachedCargoPkgMeta {
+            name: name.into(),
+            rel_dir,
+            has_lib,
+            lib_src_rel,
+            doctest_enabled,
+            has_other_targets,
+            bins,
+            integration_test_rels,
+            deps,
+        });
     }
     if cached_result.is_empty() {
         return fallback_single_pkg_meta(snap_path);
     }
     {
         let mut cache = cargo_meta_cache().lock();
-        if cache.len() >= 64 { cache.clear(); }
+        if cache.len() >= 64 {
+            cache.clear();
+        }
         cache.insert(cache_key, cached_result.clone());
     }
     materialize_cargo_pkgs(&canon_snap_prefix, &cached_result)
 }
 
 fn fallback_single_pkg_meta(snap_path: &Path) -> Vec<CargoPkgMeta> {
-    let integration_tests = fs::read_dir(snap_path.join("tests")).into_iter().flatten().flatten()
+    let integration_tests = fs::read_dir(snap_path.join("tests"))
+        .into_iter()
+        .flatten()
+        .flatten()
         .filter_map(|e| {
             let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("rs") { return None; }
+            if p.extension().and_then(|x| x.to_str()) != Some("rs") {
+                return None;
+            }
             let stem = p.file_stem().and_then(|s| s.to_str())?.to_string();
             Some((stem, p))
-        }).collect();
+        })
+        .collect();
     let mut explicit_lib = None;
     let mut explicit_doctest = None;
     if let Ok(txt) = fs::read_to_string(snap_path.join("Cargo.toml")) {
         let mut in_lib = false;
-        for line in txt.lines().map(|l| l.split('#').next().unwrap_or("").trim()) {
-            if line.starts_with('[') && line.ends_with(']') { in_lib = line == "[lib]"; continue; }
+        for line in txt
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or("").trim())
+        {
+            if line.starts_with('[') && line.ends_with(']') {
+                in_lib = line == "[lib]";
+                continue;
+            }
             if in_lib && let Some((k, v)) = line.split_once('=') {
                 let key = k.trim();
                 if key == "path" {
                     let c = v.trim().trim_matches(['"', '\'']).replace('\\', "/");
-                    if !c.is_empty() { explicit_lib = Some(c); }
+                    if !c.is_empty() {
+                        explicit_lib = Some(c);
+                    }
                 } else if key == "doctest" {
                     match v.trim() {
                         "true" => explicit_doctest = Some(true),
@@ -2364,37 +3415,72 @@ fn fallback_single_pkg_meta(snap_path: &Path) -> Vec<CargoPkgMeta> {
     let lib_candidate = explicit_lib.unwrap_or_else(|| "src/lib.rs".into());
     let has_lib = snap_path.join(&lib_candidate).exists();
     vec![CargoPkgMeta {
-        name: String::new(), pkg_dir: snap_path.to_path_buf(), rel_dir: String::new(), has_lib,
-        lib_src_rel: has_lib.then_some(lib_candidate), has_doctests: has_lib && explicit_doctest.unwrap_or(true),
-        has_other_targets: snap_path.join("examples").is_dir() || snap_path.join("benches").is_dir(),
-        bins: if snap_path.join("src/main.rs").exists() { vec![("main".into(), "src/main.rs".into())] } else { Vec::new() },
-        integration_tests, deps: BTreeSet::new(),
+        name: String::new(),
+        pkg_dir: snap_path.to_path_buf(),
+        rel_dir: String::new(),
+        has_lib,
+        lib_src_rel: has_lib.then_some(lib_candidate),
+        has_doctests: has_lib && explicit_doctest.unwrap_or(true),
+        has_other_targets: snap_path.join("examples").is_dir()
+            || snap_path.join("benches").is_dir(),
+        bins: if snap_path.join("src/main.rs").exists() {
+            vec![("main".into(), "src/main.rs".into())]
+        } else {
+            Vec::new()
+        },
+        integration_tests,
+        deps: BTreeSet::new(),
     }]
 }
 
-fn module_reexported_in_entry(pkg_dir: &Path, lib_src_rel: Option<&str>, mod_segments: &[String]) -> bool {
-    let Some(first_seg) = mod_segments.first() else { return false };
+fn module_reexported_in_entry(
+    pkg_dir: &Path,
+    lib_src_rel: Option<&str>,
+    mod_segments: &[String],
+) -> bool {
+    let Some(first_seg) = mod_segments.first() else {
+        return false;
+    };
     let entry_file = pkg_dir.join(lib_src_rel.unwrap_or("src/lib.rs"));
-    let mut cur = entry_file.parent().map(Path::to_path_buf).unwrap_or_else(|| pkg_dir.join("src"));
+    let mut cur = entry_file
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| pkg_dir.join("src"));
     let mut candidates = vec![entry_file];
-    for seg in mod_segments.iter().take(mod_segments.len().saturating_sub(1)) {
+    for seg in mod_segments
+        .iter()
+        .take(mod_segments.len().saturating_sub(1))
+    {
         cur = cur.join(seg);
         candidates.extend([cur.join("mod.rs"), cur.with_extension("rs")]);
     }
-    candidates.into_iter().filter_map(|p| fs::read_to_string(p).ok()).any(|src| {
-        src.lines().map(str::trim).any(|t| {
-            !t.starts_with("//")
-                && (t.contains("pub use ") || t.contains("pub(crate) use "))
-                && (t.contains(first_seg) || t.contains('*'))
+    candidates
+        .into_iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .any(|src| {
+            src.lines().map(str::trim).any(|t| {
+                !t.starts_with("//")
+                    && (t.contains("pub use ") || t.contains("pub(crate) use "))
+                    && (t.contains(first_seg) || t.contains('*'))
+            })
         })
-    })
 }
 
 fn extract_file_symbol_identifiers(abs_file: &Path) -> BTreeSet<String> {
-    let Ok(bytes) = fs::read(abs_file) else { return BTreeSet::new() };
-    extract_outline("", GrammarId::Rust, &DecodedFile::from_bytes(&bytes).text).symbols.into_iter()
+    let Ok(bytes) = fs::read(abs_file) else {
+        return BTreeSet::new();
+    };
+    extract_outline("", GrammarId::Rust, &DecodedFile::from_bytes(&bytes).text)
+        .symbols
+        .into_iter()
         .filter(|s| s.kind != "impl")
-        .filter_map(|s| s.name.rsplit("::").next().filter(|n| n.len() >= 2 && *n != "tests" && *n != "new").map(str::to_string))
+        .filter_map(|s| {
+            s.name
+                .rsplit("::")
+                .next()
+                .filter(|n| n.len() >= 2 && *n != "tests" && *n != "new")
+                .map(str::to_string)
+        })
         .collect()
 }
 
@@ -2407,21 +3493,45 @@ fn workspace_full_cargo_commands(pkgs: &[CargoPkgMeta]) -> Vec<String> {
         } else if doc_pkgs.len() == pkgs.len() {
             cmds.push("cargo test --workspace --doc".into());
         } else {
-            let flags: Vec<String> = doc_pkgs.iter().filter(|p| !p.name.is_empty()).map(|p| format!("-p {}", p.name)).collect();
-            cmds.push(if flags.is_empty() { "cargo test --doc".into() } else { format!("cargo test {} --doc", flags.join(" ")) });
+            let flags: Vec<String> = doc_pkgs
+                .iter()
+                .filter(|p| !p.name.is_empty())
+                .map(|p| format!("-p {}", p.name))
+                .collect();
+            cmds.push(if flags.is_empty() {
+                "cargo test --doc".into()
+            } else {
+                format!("cargo test {} --doc", flags.join(" "))
+            });
         }
     }
     cmds
 }
 
 fn minimal_cargo_filters(filters: &BTreeSet<String>) -> BTreeSet<String> {
-    filters.iter().filter(|f| !filters.iter().any(|o| o != *f && f.contains(o.as_str()))).cloned().collect()
+    filters
+        .iter()
+        .filter(|f| !filters.iter().any(|o| o != *f && f.contains(o.as_str())))
+        .cloned()
+        .collect()
 }
 
-struct CargoTargetSelection { lib_filters: BTreeSet<String>, bins: BTreeSet<String>, tests: BTreeSet<String> }
+struct CargoTargetSelection {
+    lib_filters: BTreeSet<String>,
+    bins: BTreeSet<String>,
+    tests: BTreeSet<String>,
+}
 
 fn cargo_plan_arg(arg: &str) -> String {
-    if !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:-".contains(&b)) { arg.into() } else { dap::quote_shell_arg(arg) }
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_:-".contains(&b))
+    {
+        arg.into()
+    } else {
+        dap::quote_shell_arg(arg)
+    }
 }
 
 impl CargoTargetSelection {
@@ -2430,12 +3540,32 @@ impl CargoTargetSelection {
         let minimal_lib = minimal_cargo_filters(&self.lib_filters);
         match minimal_lib.len() {
             0 => {}
-            1 => commands.push(format!("cargo test{pkg_flag} --lib {}", cargo_plan_arg(minimal_lib.iter().next().unwrap()))),
-            _ => commands.push(format!("cargo test{pkg_flag} --lib -- {}", minimal_lib.iter().map(|f| cargo_plan_arg(f)).collect::<Vec<_>>().join(" "))),
+            1 => commands.push(format!(
+                "cargo test{pkg_flag} --lib {}",
+                cargo_plan_arg(minimal_lib.iter().next().unwrap())
+            )),
+            _ => commands.push(format!(
+                "cargo test{pkg_flag} --lib -- {}",
+                minimal_lib
+                    .iter()
+                    .map(|f| cargo_plan_arg(f))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )),
         }
-        let flags: Vec<String> = self.bins.iter().map(|b| format!("--bin {}", cargo_plan_arg(b)))
-            .chain(self.tests.iter().map(|t| format!("--test {}", cargo_plan_arg(t)))).collect();
-        if !flags.is_empty() { commands.push(format!("cargo test{pkg_flag} {}", flags.join(" "))); }
+        let flags: Vec<String> = self
+            .bins
+            .iter()
+            .map(|b| format!("--bin {}", cargo_plan_arg(b)))
+            .chain(
+                self.tests
+                    .iter()
+                    .map(|t| format!("--test {}", cargo_plan_arg(t))),
+            )
+            .collect();
+        if !flags.is_empty() {
+            commands.push(format!("cargo test{pkg_flag} {}", flags.join(" ")));
+        }
         commands
     }
 }
@@ -2447,87 +3577,176 @@ fn plan_cargo_verify(
     file_hashes: Option<&BTreeMap<String, String>>,
 ) -> VerifyPlan {
     let pkgs = discover_cargo_workspace_packages(orig_root, snap_path, req, file_hashes);
-    if pkgs.iter().all(|p| p.name.is_empty()) && fs::read_to_string(snap_path.join("Cargo.toml")).is_ok_and(|s| s.contains("[workspace]")) {
-        return VerifyPlan::simple("cargo", vec!["cargo test --workspace --all-targets --no-fail-fast".into(), "cargo test --workspace --doc".into()],
-            "offline metadata unavailable; conservatively verify workspace including doctests");
+    if pkgs.iter().all(|p| p.name.is_empty())
+        && fs::read_to_string(snap_path.join("Cargo.toml")).is_ok_and(|s| s.contains("[workspace]"))
+    {
+        return VerifyPlan::simple(
+            "cargo",
+            vec![
+                "cargo test --workspace --all-targets --no-fail-fast".into(),
+                "cargo test --workspace --doc".into(),
+            ],
+            "offline metadata unavailable; conservatively verify workspace including doctests",
+        );
     }
     if req.scope == VerifyScope::Full {
-        return VerifyPlan::simple("cargo", workspace_full_cargo_commands(&pkgs), "full verification scope requested (including enabled doctests)");
+        return VerifyPlan::simple(
+            "cargo",
+            workspace_full_cargo_commands(&pkgs),
+            "full verification scope requested (including enabled doctests)",
+        );
     }
     let changed: Vec<String> = if !req.changed_files.is_empty() {
-        req.changed_files.iter().map(|p| p.replace('\\', "/")).collect()
+        req.changed_files
+            .iter()
+            .map(|p| p.replace('\\', "/"))
+            .collect()
     } else {
         detect_git_changed_files(orig_root)
     };
     if changed.is_empty() {
-        return VerifyPlan::simple("cargo", workspace_full_cargo_commands(&pkgs), "no changed files detected; running full workspace test suite (including enabled doctests)");
+        return VerifyPlan::simple(
+            "cargo",
+            workspace_full_cargo_commands(&pkgs),
+            "no changed files detected; running full workspace test suite (including enabled doctests)",
+        );
     }
     let has_root_pkg = pkgs.iter().any(|p| p.rel_dir.is_empty());
-    if changed.iter().any(|p| p == "Cargo.lock" || p.starts_with(".cargo/") || (p == "Cargo.toml" && (!has_root_pkg || pkgs.len() > 1))) {
-        return VerifyPlan::simple("cargo", workspace_full_cargo_commands(&pkgs),
-            format!("workspace manifest/config modified ({}); escalated to full workspace suite", changed.join(", ")));
+    if changed.iter().any(|p| {
+        p == "Cargo.lock"
+            || p.starts_with(".cargo/")
+            || (p == "Cargo.toml" && (!has_root_pkg || pkgs.len() > 1))
+    }) {
+        return VerifyPlan::simple(
+            "cargo",
+            workspace_full_cargo_commands(&pkgs),
+            format!(
+                "workspace manifest/config modified ({}); escalated to full workspace suite",
+                changed.join(", ")
+            ),
+        );
     }
 
-    let (mut pkg_changes, mut unmapped_files): (BTreeMap<usize, Vec<String>>, Vec<String>) = (BTreeMap::new(), Vec::new());
+    let (mut pkg_changes, mut unmapped_files): (BTreeMap<usize, Vec<String>>, Vec<String>) =
+        (BTreeMap::new(), Vec::new());
     for file in &changed {
-        let best = pkgs.iter().enumerate().filter_map(|(idx, pkg)| {
-            if pkg.rel_dir.is_empty() { Some((idx, 0)) }
-            else if file == &pkg.rel_dir || file.strip_prefix(&pkg.rel_dir).is_some_and(|r| r.starts_with('/')) { Some((idx, pkg.rel_dir.len())) }
-            else { None }
-        }).max_by_key(|&(_, len)| len);
+        let best = pkgs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, pkg)| {
+                if pkg.rel_dir.is_empty() {
+                    Some((idx, 0))
+                } else if file == &pkg.rel_dir
+                    || file
+                        .strip_prefix(&pkg.rel_dir)
+                        .is_some_and(|r| r.starts_with('/'))
+                {
+                    Some((idx, pkg.rel_dir.len()))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|&(_, len)| len);
         if let Some((idx, _)) = best {
-            let rel = if pkgs[idx].rel_dir.is_empty() { file.clone() }
-            else { file.strip_prefix(&pkgs[idx].rel_dir).unwrap_or(file).trim_start_matches('/').into() };
+            let rel = if pkgs[idx].rel_dir.is_empty() {
+                file.clone()
+            } else {
+                file.strip_prefix(&pkgs[idx].rel_dir)
+                    .unwrap_or(file)
+                    .trim_start_matches('/')
+                    .into()
+            };
             pkg_changes.entry(idx).or_default().push(rel);
         } else {
             unmapped_files.push(file.clone());
         }
     }
     if pkg_changes.is_empty() {
-        return VerifyPlan::simple("cargo", workspace_full_cargo_commands(&pkgs),
-            format!("changed files ({}) outside isolated package scopes; running full workspace suite", unmapped_files.join(", ")));
+        return VerifyPlan::simple(
+            "cargo",
+            workspace_full_cargo_commands(&pkgs),
+            format!(
+                "changed files ({}) outside isolated package scopes; running full workspace suite",
+                unmapped_files.join(", ")
+            ),
+        );
     }
 
-    let (mut commands, mut fallback_commands, mut uncovered, mut rationale_parts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut commands, mut fallback_commands, mut uncovered, mut rationale_parts) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut rev_adj: HashMap<&str, Vec<usize>> = HashMap::new();
     for (idx, pkg) in pkgs.iter().enumerate() {
-        for dep_name in &pkg.deps { rev_adj.entry(dep_name.as_str()).or_default().push(idx); }
+        for dep_name in &pkg.deps {
+            rev_adj.entry(dep_name.as_str()).or_default().push(idx);
+        }
     }
-    let (mut reverse_dep_pkgs, mut bfs, mut visited) = (BTreeSet::new(), VecDeque::new(), BTreeSet::new());
+    let (mut reverse_dep_pkgs, mut bfs, mut visited) =
+        (BTreeSet::new(), VecDeque::new(), BTreeSet::new());
     for &idx in pkg_changes.keys() {
-        if !pkgs[idx].name.is_empty() && pkgs[idx].has_lib && visited.insert(idx) { bfs.push_back(idx); }
+        if !pkgs[idx].name.is_empty() && pkgs[idx].has_lib && visited.insert(idx) {
+            bfs.push_back(idx);
+        }
     }
     while let Some(cur) = bfs.pop_front() {
         for &dep in rev_adj.get(pkgs[cur].name.as_str()).into_iter().flatten() {
-            if !pkg_changes.contains_key(&dep) { reverse_dep_pkgs.insert(dep); }
-            if pkgs[dep].has_lib && visited.insert(dep) { bfs.push_back(dep); }
+            if !pkg_changes.contains_key(&dep) {
+                reverse_dep_pkgs.insert(dep);
+            }
+            if pkgs[dep].has_lib && visited.insert(dep) {
+                bfs.push_back(dep);
+            }
         }
     }
 
     let push_pkg_full = |out: &mut Vec<String>, pf: &str, has_doc: bool| {
         out.push(format!("cargo test{pf} --all-targets --no-fail-fast"));
-        if has_doc { out.push(format!("cargo test{pf} --doc")); }
+        if has_doc {
+            out.push(format!("cargo test{pf} --doc"));
+        }
     };
     for (&pkg_idx, rel_files) in &pkg_changes {
         let pkg = &pkgs[pkg_idx];
-        let pkg_flag = if pkg.name.is_empty() { String::new() } else { format!(" -p {}", pkg.name) };
-        let pkg_label = if pkg.name.is_empty() { "<root>" } else { pkg.name.as_str() };
+        let pkg_flag = if pkg.name.is_empty() {
+            String::new()
+        } else {
+            format!(" -p {}", pkg.name)
+        };
+        let pkg_label = if pkg.name.is_empty() {
+            "<root>"
+        } else {
+            pkg.name.as_str()
+        };
         if rel_files.iter().any(|p| {
-            matches!(p.as_str(), "Cargo.toml" | "build.rs" | "src/lib.rs" | "src/types.rs" | "src/models.rs")
-                || pkg.lib_src_rel.as_deref() == Some(p.as_str())
-                || p.ends_with("/types.rs") || p.ends_with("/models.rs")
+            matches!(
+                p.as_str(),
+                "Cargo.toml" | "build.rs" | "src/lib.rs" | "src/types.rs" | "src/models.rs"
+            ) || pkg.lib_src_rel.as_deref() == Some(p.as_str())
+                || p.ends_with("/types.rs")
+                || p.ends_with("/models.rs")
         }) {
             push_pkg_full(&mut commands, &pkg_flag, pkg.has_doctests);
             rationale_parts.push(format!("{pkg_label}: full package (--all-targets)"));
             continue;
         }
-        let (mut lib_filters, mut selected_bins, mut selected_int_tests) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        let (mut candidate_symbols, mut module_stems, mut any_reexported, mut has_unclassified) = (BTreeSet::new(), BTreeSet::new(), false, false);
-        let lib_dir_prefix = pkg.lib_src_rel.as_deref().map(|lr| lr.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default());
+        let (mut lib_filters, mut selected_bins, mut selected_int_tests) =
+            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let (mut candidate_symbols, mut module_stems, mut any_reexported, mut has_unclassified) =
+            (BTreeSet::new(), BTreeSet::new(), false, false);
+        let lib_dir_prefix = pkg.lib_src_rel.as_deref().map(|lr| {
+            lr.rsplit_once('/')
+                .map(|(d, _)| format!("{d}/"))
+                .unwrap_or_default()
+        });
         for rel in rel_files {
             if let Some(rest) = rel.strip_prefix("tests/") {
                 let seg = rest.split('/').next().unwrap_or(rest);
-                selected_int_tests.insert(Path::new(seg).file_stem().and_then(|s| s.to_str()).unwrap_or(seg).into());
+                selected_int_tests.insert(
+                    Path::new(seg)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(seg)
+                        .into(),
+                );
                 continue;
             }
             if let Some((bin_name, _)) = pkg.bins.iter().find(|(_, b_rel)| b_rel == rel) {
@@ -2536,32 +3755,66 @@ fn plan_cargo_verify(
                 continue;
             }
             if rel == "src/main.rs" {
-                if let Some((b_name, _)) = pkg.bins.first() { selected_bins.insert(b_name.clone()); } else { has_unclassified = true; }
+                if let Some((b_name, _)) = pkg.bins.first() {
+                    selected_bins.insert(b_name.clone());
+                } else {
+                    has_unclassified = true;
+                }
                 continue;
             }
-            let stripped_rs = lib_dir_prefix.as_deref()
-                .and_then(|pref| if pref.is_empty() { Some(rel.as_str()) } else { rel.strip_prefix(pref) })
-                .or_else(|| rel.strip_prefix("src/")).and_then(|s| s.strip_suffix(".rs"));
+            let stripped_rs = lib_dir_prefix
+                .as_deref()
+                .and_then(|pref| {
+                    if pref.is_empty() {
+                        Some(rel.as_str())
+                    } else {
+                        rel.strip_prefix(pref)
+                    }
+                })
+                .or_else(|| rel.strip_prefix("src/"))
+                .and_then(|s| s.strip_suffix(".rs"));
             if let Some(src_sub) = stripped_rs {
-                let mut segs: Vec<String> = src_sub.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect();
-                if segs.last().map(String::as_str) == Some("mod") { segs.pop(); }
-                if segs.is_empty() { has_unclassified = true; } else {
-                    if let Some(last) = segs.last() { module_stems.insert(last.clone()); }
-                    lib_filters.insert(segs.join("::"));
-                    if module_reexported_in_entry(&pkg.pkg_dir, pkg.lib_src_rel.as_deref(), &segs) { any_reexported = true; }
-                    candidate_symbols.extend(extract_file_symbol_identifiers(&pkg.pkg_dir.join(rel)));
+                let mut segs: Vec<String> = src_sub
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if segs.last().map(String::as_str) == Some("mod") {
+                    segs.pop();
                 }
-            } else { has_unclassified = true; }
+                if segs.is_empty() {
+                    has_unclassified = true;
+                } else {
+                    if let Some(last) = segs.last() {
+                        module_stems.insert(last.clone());
+                    }
+                    lib_filters.insert(segs.join("::"));
+                    if module_reexported_in_entry(&pkg.pkg_dir, pkg.lib_src_rel.as_deref(), &segs) {
+                        any_reexported = true;
+                    }
+                    candidate_symbols
+                        .extend(extract_file_symbol_identifiers(&pkg.pkg_dir.join(rel)));
+                }
+            } else {
+                has_unclassified = true;
+            }
         }
-        if has_unclassified || (lib_filters.is_empty() && selected_bins.is_empty() && selected_int_tests.is_empty()) {
+        if has_unclassified
+            || (lib_filters.is_empty() && selected_bins.is_empty() && selected_int_tests.is_empty())
+        {
             push_pkg_full(&mut commands, &pkg_flag, pkg.has_doctests);
-            rationale_parts.push(format!("{pkg_label}: fallback full package (--all-targets)"));
+            rationale_parts.push(format!(
+                "{pkg_label}: fallback full package (--all-targets)"
+            ));
             continue;
         }
         for (test_name, test_abs_path) in &pkg.integration_tests {
-            if any_reexported || fs::read_to_string(test_abs_path).is_ok_and(|src| {
-                module_stems.iter().any(|s| src.contains(s)) || candidate_symbols.iter().any(|s| src.contains(s))
-            }) {
+            if any_reexported
+                || fs::read_to_string(test_abs_path).is_ok_and(|src| {
+                    module_stems.iter().any(|s| src.contains(s))
+                        || candidate_symbols.iter().any(|s| src.contains(s))
+                })
+            {
                 selected_int_tests.insert(test_name.clone());
             }
         }
@@ -2570,30 +3823,57 @@ fn plan_cargo_verify(
             selected_bins.extend(pkg.bins.iter().map(|(b, _)| b.clone()));
         }
         let selection = CargoTargetSelection {
-            lib_filters: if pkg.has_lib { lib_filters.clone() } else { BTreeSet::new() },
-            bins: selected_bins.clone(), tests: selected_int_tests.clone(),
+            lib_filters: if pkg.has_lib {
+                lib_filters.clone()
+            } else {
+                BTreeSet::new()
+            },
+            bins: selected_bins.clone(),
+            tests: selected_int_tests.clone(),
         };
-        if selection.lib_filters.len() + usize::from(!selection.bins.is_empty() || !selection.tests.is_empty()) >= 4 {
+        if selection.lib_filters.len()
+            + usize::from(!selection.bins.is_empty() || !selection.tests.is_empty())
+            >= 4
+        {
             push_pkg_full(&mut commands, &pkg_flag, pkg.has_doctests);
-            rationale_parts.push(format!("{pkg_label}: batched full package (fragment threshold)"));
+            rationale_parts.push(format!(
+                "{pkg_label}: batched full package (fragment threshold)"
+            ));
             continue;
         }
-        let all_covered = !pkg.has_other_targets && (!pkg.has_lib || !selection.lib_filters.is_empty())
-            && selection.bins.len() == pkg.bins.len() && selection.tests.len() == pkg.integration_tests.len();
+        let all_covered = !pkg.has_other_targets
+            && (!pkg.has_lib || !selection.lib_filters.is_empty())
+            && selection.bins.len() == pkg.bins.len()
+            && selection.tests.len() == pkg.integration_tests.len();
         commands.extend(selection.commands(&pkg_flag));
-        if !all_covered { commands.push(format!("cargo check{pkg_flag} --all-targets")); }
+        if !all_covered {
+            commands.push(format!("cargo check{pkg_flag} --all-targets"));
+        }
         push_pkg_full(&mut fallback_commands, &pkg_flag, pkg.has_doctests);
-        let prefix = if pkg.rel_dir.is_empty() { String::new() } else { format!("{}/", pkg.rel_dir) };
+        let prefix = if pkg.rel_dir.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", pkg.rel_dir)
+        };
         for (test_name, _) in &pkg.integration_tests {
-            if !selected_int_tests.contains(test_name) { uncovered.push(format!("integration test `{prefix}tests/{test_name}.rs`")); }
+            if !selected_int_tests.contains(test_name) {
+                uncovered.push(format!("integration test `{prefix}tests/{test_name}.rs`"));
+            }
         }
         let lf_s = lib_filters.iter().cloned().collect::<Vec<_>>().join(", ");
         uncovered.push(format!("unrelated unit/doc tests in package `{pkg_label}` outside [{lf_s}] (run scope=\"full\" for complete coverage)"));
         rationale_parts.push(format!(
             "{pkg_label}: lib=[{lf_s}], bins=[{}], int_tests=[{}]{}",
             selected_bins.into_iter().collect::<Vec<_>>().join(", "),
-            selected_int_tests.into_iter().collect::<Vec<_>>().join(", "),
-            if any_reexported { " (re-exported via parent/root)" } else { "" }
+            selected_int_tests
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", "),
+            if any_reexported {
+                " (re-exported via parent/root)"
+            } else {
+                ""
+            }
         ));
     }
 
@@ -2603,17 +3883,38 @@ fn plan_cargo_verify(
         .collect();
     let rev_dep_list: Vec<&CargoPkgMeta> = rev_dep_indices.iter().map(|&i| &pkgs[i]).collect();
     if !rev_dep_list.is_empty() {
-        let p_flags: Vec<String> = rev_dep_list.iter().map(|p| format!("-p {}", p.name)).collect();
-        commands.push(format!("cargo test {} --all-targets --no-fail-fast", p_flags.join(" ")));
-        let doc_flags: Vec<String> = rev_dep_list.iter().filter(|p| p.has_doctests).map(|p| format!("-p {}", p.name)).collect();
-        if !doc_flags.is_empty() { commands.push(format!("cargo test {} --doc", doc_flags.join(" "))); }
-        rationale_parts.push(format!("transitive reverse-dependents: [{}]", rev_dep_list.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")));
+        let p_flags: Vec<String> = rev_dep_list
+            .iter()
+            .map(|p| format!("-p {}", p.name))
+            .collect();
+        commands.push(format!(
+            "cargo test {} --all-targets --no-fail-fast",
+            p_flags.join(" ")
+        ));
+        let doc_flags: Vec<String> = rev_dep_list
+            .iter()
+            .filter(|p| p.has_doctests)
+            .map(|p| format!("-p {}", p.name))
+            .collect();
+        if !doc_flags.is_empty() {
+            commands.push(format!("cargo test {} --doc", doc_flags.join(" ")));
+        }
+        rationale_parts.push(format!(
+            "transitive reverse-dependents: [{}]",
+            rev_dep_list
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
     let mut fallback_uncovered = Vec::new();
     let untouched_pkgs: Vec<&str> = pkgs
         .iter()
         .enumerate()
-        .filter(|(idx, p)| !p.name.is_empty() && !pkg_changes.contains_key(idx) && !rev_dep_indices.contains(idx))
+        .filter(|(idx, p)| {
+            !p.name.is_empty() && !pkg_changes.contains_key(idx) && !rev_dep_indices.contains(idx)
+        })
         .map(|(_, p)| p.name.as_str())
         .collect();
     if !untouched_pkgs.is_empty() {
@@ -2627,23 +3928,46 @@ fn plan_cargo_verify(
     let mut seen = BTreeSet::new();
     commands.retain(|c| seen.insert(c.clone()));
     VerifyPlan {
-        toolchain: "cargo".into(), commands, fallback_commands, fallback_uncovered, uncovered_scope: uncovered,
-        selection_rationale: format!("selected affected targets from [{}]: {}", changed.join(", "), rationale_parts.join("; ")),
+        toolchain: "cargo".into(),
+        commands,
+        fallback_commands,
+        fallback_uncovered,
+        uncovered_scope: uncovered,
+        selection_rationale: format!(
+            "selected affected targets from [{}]: {}",
+            changed.join(", "),
+            rationale_parts.join("; ")
+        ),
     }
 }
 
 fn detect_git_changed_files(root: &Path) -> Vec<String> {
-    let Ok(out) = Command::new("git").args(["status", "--porcelain"]).current_dir(root).output() else { return vec![] };
-    if !out.status.success() { return vec![]; }
-    String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.len() > 3).map(|l| l[3..].trim().into()).collect()
+    let Ok(out) = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(root)
+        .output()
+    else {
+        return vec![];
+    };
+    if !out.status.success() {
+        return vec![];
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.len() > 3)
+        .map(|l| l[3..].trim().into())
+        .collect()
 }
 
 fn hash_file_streaming(path: &Path) -> Result<String> {
-    let mut f = fs::File::open(path).with_context(|| format!("failed to open '{}' for hashing", path.display()))?;
+    let mut f = fs::File::open(path)
+        .with_context(|| format!("failed to open '{}' for hashing", path.display()))?;
     let (mut hasher, mut buf) = (blake3::Hasher::new(), [0u8; 65536]);
     loop {
         let n = f.read(&mut buf)?;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize().to_hex().to_string())
@@ -2651,31 +3975,67 @@ fn hash_file_streaming(path: &Path) -> Result<String> {
 
 fn is_critical_verify_path(rel_norm: &str, explicit_expected_paths: &[String]) -> bool {
     explicit_expected_paths.iter().any(|p| p == rel_norm)
-        || matches!(rel_norm, "Cargo.toml" | "Cargo.lock" | "package.json" | "pyproject.toml" | "go.mod" | "Makefile")
-        || ["src/", "crates/", "tests/", "benches/", "examples/", "lib/", "pkg/", "cmd/", "app/"].iter().any(|p| rel_norm.starts_with(p))
+        || matches!(
+            rel_norm,
+            "Cargo.toml" | "Cargo.lock" | "package.json" | "pyproject.toml" | "go.mod" | "Makefile"
+        )
+        || [
+            "src/",
+            "crates/",
+            "tests/",
+            "benches/",
+            "examples/",
+            "lib/",
+            "pkg/",
+            "cmd/",
+            "app/",
+        ]
+        .iter()
+        .any(|p| rel_norm.starts_with(p))
 }
 
 fn is_permission_denied_err(err: &anyhow::Error) -> bool {
-    err.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|i| i.kind() == std::io::ErrorKind::PermissionDenied))
-        || { let m = err.to_string().to_ascii_lowercase(); m.contains("permission denied") || m.contains("os error 13") }
+    err.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(|i| i.kind() == std::io::ErrorKind::PermissionDenied)
+    }) || {
+        let m = err.to_string().to_ascii_lowercase();
+        m.contains("permission denied") || m.contains("os error 13")
+    }
 }
 
 fn file_mode_fingerprint(path: &Path) -> Result<u32> {
-    Ok(file_mode_from_meta(&fs::symlink_metadata(path).with_context(|| format!("failed to stat '{}' for mode fingerprint", path.display()))?))
+    Ok(file_mode_from_meta(
+        &fs::symlink_metadata(path)
+            .with_context(|| format!("failed to stat '{}' for mode fingerprint", path.display()))?,
+    ))
 }
 
 fn file_mode_from_meta(meta: &fs::Metadata) -> u32 {
     #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; meta.permissions().mode() & 0o7777 }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o7777
+    }
     #[cfg(not(unix))]
-    { u32::from(meta.permissions().readonly()) }
+    {
+        u32::from(meta.permissions().readonly())
+    }
 }
 
-fn record_ancestor_dir_modes(canon_root: &Path, rel_norm: &str, dir_modes: &mut BTreeMap<String, u32>) {
+fn record_ancestor_dir_modes(
+    canon_root: &Path,
+    rel_norm: &str,
+    dir_modes: &mut BTreeMap<String, u32>,
+) {
     let mut cur = rel_norm;
     while let Some((parent, _)) = cur.rsplit_once('/') {
-        if parent.is_empty() { break; }
-        if !dir_modes.contains_key(parent) && let Ok(mode) = file_mode_fingerprint(&canon_root.join(parent)) {
+        if parent.is_empty() {
+            break;
+        }
+        if !dir_modes.contains_key(parent)
+            && let Ok(mode) = file_mode_fingerprint(&canon_root.join(parent))
+        {
             dir_modes.insert(parent.into(), mode);
         }
         cur = parent;
@@ -2683,8 +4043,10 @@ fn record_ancestor_dir_modes(canon_root: &Path, rel_norm: &str, dir_modes: &mut 
 }
 
 fn compute_manifest_snapshot_id(
-    file_hashes: &BTreeMap<String, String>, file_modes: &BTreeMap<String, u32>,
-    dir_modes: &BTreeMap<String, u32>, symlink_targets: &BTreeMap<String, String>,
+    file_hashes: &BTreeMap<String, String>,
+    file_modes: &BTreeMap<String, u32>,
+    dir_modes: &BTreeMap<String, u32>,
+    symlink_targets: &BTreeMap<String, String>,
     dependencies: &NodeDependencies,
 ) -> String {
     let mut h = blake3::Hasher::new();
@@ -2694,17 +4056,32 @@ fn compute_manifest_snapshot_id(
             h.update(b"node_modules\0");
             h.update(stamp.as_bytes());
         }
-        NodeDependencies::Shared { .. } => { h.update(b"shared-node_modules\0"); }
+        NodeDependencies::Shared { .. } => {
+            h.update(b"shared-node_modules\0");
+        }
     }
     for (rel, hash) in file_hashes {
-        h.update(rel.as_bytes()); h.update(&[0]); h.update(hash.as_bytes()); h.update(&[0]);
-        h.update(b"mode:"); h.update(&file_modes.get(rel).copied().unwrap_or(0).to_le_bytes()); h.update(&[0]);
+        h.update(rel.as_bytes());
+        h.update(&[0]);
+        h.update(hash.as_bytes());
+        h.update(&[0]);
+        h.update(b"mode:");
+        h.update(&file_modes.get(rel).copied().unwrap_or(0).to_le_bytes());
+        h.update(&[0]);
     }
     for (rel, mode) in dir_modes {
-        h.update(b"dir:"); h.update(rel.as_bytes()); h.update(&[0]); h.update(&mode.to_le_bytes()); h.update(&[0]);
+        h.update(b"dir:");
+        h.update(rel.as_bytes());
+        h.update(&[0]);
+        h.update(&mode.to_le_bytes());
+        h.update(&[0]);
     }
     for (rel, target) in symlink_targets {
-        h.update(b"sym:"); h.update(rel.as_bytes()); h.update(&[0]); h.update(target.as_bytes()); h.update(&[0]);
+        h.update(b"sym:");
+        h.update(rel.as_bytes());
+        h.update(&[0]);
+        h.update(target.as_bytes());
+        h.update(&[0]);
     }
     format!("snap-{}", &h.finalize().to_hex()[..16])
 }
@@ -2723,7 +4100,10 @@ fn is_git_tracked_legacy_tmp(canon_root: &Path, rel_norm: &str) -> bool {
     olem_proto::discover_gix_repo_isolated(canon_root)
         .and_then(|repo| {
             let tree = repo.head_commit().ok()?.tree().ok()?;
-            tree.lookup_entry_by_path(rel_norm).ok().flatten().map(|_| ())
+            tree.lookup_entry_by_path(rel_norm)
+                .ok()
+                .flatten()
+                .map(|_| ())
         })
         .is_some()
 }
@@ -2786,23 +4166,42 @@ fn file_stamp_from_meta(meta: &fs::Metadata) -> FileStamp {
     };
     #[cfg(not(unix))]
     let (dev, ino, ctime_secs, ctime_nanos) = (0u64, 0u64, 0i64, 0i64);
-    FileStamp { mtime_secs, mtime_nanos, ctime_secs, ctime_nanos, dev, ino, len, mode }
+    FileStamp {
+        mtime_secs,
+        mtime_nanos,
+        ctime_secs,
+        ctime_nanos,
+        dev,
+        ino,
+        len,
+        mode,
+    }
 }
 
 fn rel_path_norm(rel: &Path) -> String {
-    if let Some(s) = rel.to_str() && !s.contains('\\') {
+    if let Some(s) = rel.to_str()
+        && !s.contains('\\')
+    {
         return s.to_owned();
     }
     rel.to_string_lossy().replace('\\', "/")
 }
 
-fn collect_worktree_stamps(canon_root: &Path, explicit_expected_paths: &[String]) -> HashMap<String, FileStamp> {
+fn collect_worktree_stamps(
+    canon_root: &Path,
+    explicit_expected_paths: &[String],
+) -> HashMap<String, FileStamp> {
     let mut stamps = HashMap::new();
     for entry in build_verify_snapshot_walker(canon_root).build().flatten() {
         let src = entry.path();
-        if src == canon_root || !entry.file_type().is_some_and(|ft| ft.is_file()) { continue; }
+        if src == canon_root || !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
         if let Ok(rel) = src.strip_prefix(canon_root)
-            && let Some(meta) = entry.metadata().ok().or_else(|| fs::symlink_metadata(src).ok())
+            && let Some(meta) = entry
+                .metadata()
+                .ok()
+                .or_else(|| fs::symlink_metadata(src).ok())
         {
             stamps.insert(rel_path_norm(rel), file_stamp_from_meta(&meta));
         }
@@ -2818,59 +4217,107 @@ fn collect_worktree_stamps(canon_root: &Path, explicit_expected_paths: &[String]
     stamps
 }
 
-fn first_worktree_stamp_drift(pre: &HashMap<String, FileStamp>, post: &HashMap<String, FileStamp>) -> Option<String> {
-    post.iter().find(|(k, v)| pre.get(*k) != Some(*v)).map(|(k, _)| k.clone())
+fn first_worktree_stamp_drift(
+    pre: &HashMap<String, FileStamp>,
+    post: &HashMap<String, FileStamp>,
+) -> Option<String> {
+    post.iter()
+        .find(|(k, v)| pre.get(*k) != Some(*v))
+        .map(|(k, _)| k.clone())
         .or_else(|| pre.keys().find(|k| !post.contains_key(*k)).cloned())
 }
 
 // Apply accepts absolute paths and symlink aliases. Resolve them on the source
 // side only, so joining a snapshot destination can never select the host file.
 fn snapshot_paths<'a>(root: &Path, paths: impl Iterator<Item = &'a String>) -> Result<Vec<String>> {
-    paths.map(|path| {
-        let source = root.join(path.replace('\\', "/"));
-        let resolved = match olem_proto::try_normalize_canon_path(&source) {
-            Ok(p) => p,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => source,
-            Err(e) => return Err(e).with_context(|| format!("cannot resolve expected file {path:?}")),
-        };
-        let rel = resolved.strip_prefix(root)
-            .with_context(|| format!("expected_post_apply_hashes[{path:?}] is outside the workspace"))?;
-        let norm = rel.to_str().context("expected file path is not UTF-8")?.replace('\\', "/");
-        anyhow::ensure!(!norm.is_empty() && Path::new(&norm).components().all(|c| matches!(c, std::path::Component::Normal(_))),
-            "expected_post_apply_hashes[{path:?}] must identify a file inside the workspace");
-        Ok(norm)
-    }).collect()
+    paths
+        .map(|path| {
+            let source = root.join(path.replace('\\', "/"));
+            let resolved = match olem_proto::try_normalize_canon_path(&source) {
+                Ok(p) => p,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => source,
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("cannot resolve expected file {path:?}"));
+                }
+            };
+            let rel = resolved.strip_prefix(root).with_context(|| {
+                format!("expected_post_apply_hashes[{path:?}] is outside the workspace")
+            })?;
+            let norm = rel
+                .to_str()
+                .context("expected file path is not UTF-8")?
+                .replace('\\', "/");
+            anyhow::ensure!(
+                !norm.is_empty()
+                    && Path::new(&norm)
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))),
+                "expected_post_apply_hashes[{path:?}] must identify a file inside the workspace"
+            );
+            Ok(norm)
+        })
+        .collect()
 }
 
-pub fn compute_input_snapshot_id(source_root: &Path, explicit_expected_paths: &[String]) -> Result<String> {
+pub fn compute_input_snapshot_id(
+    source_root: &Path,
+    explicit_expected_paths: &[String],
+) -> Result<String> {
     let canon_root = olem_proto::normalize_canon_path(source_root);
     let normalized = snapshot_paths(&canon_root, explicit_expected_paths.iter())?;
     let explicit_expected_paths = normalized.as_slice();
-    let (mut file_hashes, mut file_modes, mut dir_modes, mut symlink_targets) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut file_hashes, mut file_modes, mut dir_modes, mut symlink_targets) = (
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+    );
     for entry in build_verify_snapshot_walker(&canon_root).build().flatten() {
         let src = entry.path();
-        if src == canon_root { continue; }
-        let (Ok(rel), Some(ft)) = (src.strip_prefix(&canon_root), entry.file_type()) else { continue };
+        if src == canon_root {
+            continue;
+        }
+        let (Ok(rel), Some(ft)) = (src.strip_prefix(&canon_root), entry.file_type()) else {
+            continue;
+        };
         let rel_norm = rel.to_string_lossy().replace('\\', "/");
         if ft.is_dir() {
             match file_mode_fingerprint(src) {
-                Ok(mode) => { dir_modes.insert(rel_norm, mode); }
-                Err(e) if is_permission_denied_err(&e) && !is_critical_verify_path(&rel_norm, explicit_expected_paths) => {}
+                Ok(mode) => {
+                    dir_modes.insert(rel_norm, mode);
+                }
+                Err(e)
+                    if is_permission_denied_err(&e)
+                        && !is_critical_verify_path(&rel_norm, explicit_expected_paths) => {}
                 Err(e) => return Err(e),
             }
         } else if ft.is_symlink() {
-            if let Ok(t) = fs::read_link(src) { symlink_targets.insert(rel_norm, t.to_string_lossy().into_owned()); }
+            if let Ok(t) = fs::read_link(src) {
+                symlink_targets.insert(rel_norm, t.to_string_lossy().into_owned());
+            }
         } else if ft.is_file() {
             match hash_file_streaming(src).and_then(|h| Ok((h, file_mode_fingerprint(src)?))) {
-                Ok((h, m)) => { file_modes.insert(rel_norm.clone(), m); file_hashes.insert(rel_norm, h); }
-                Err(e) if is_permission_denied_err(&e) && !is_critical_verify_path(&rel_norm, explicit_expected_paths) => {}
+                Ok((h, m)) => {
+                    file_modes.insert(rel_norm.clone(), m);
+                    file_hashes.insert(rel_norm, h);
+                }
+                Err(e)
+                    if is_permission_denied_err(&e)
+                        && !is_critical_verify_path(&rel_norm, explicit_expected_paths) => {}
                 Err(e) => return Err(e),
             }
         }
     }
     for norm in normalized {
-        if file_hashes.contains_key(&norm) { continue; }
-        if let Ok(c) = olem_proto::try_normalize_canon_path(&canon_root.join(&norm)) && c.starts_with(&canon_root) && c.is_file() && !is_sensitive_path(&c) {
+        if file_hashes.contains_key(&norm) {
+            continue;
+        }
+        if let Ok(c) = olem_proto::try_normalize_canon_path(&canon_root.join(&norm))
+            && c.starts_with(&canon_root)
+            && c.is_file()
+            && !is_sensitive_path(&c)
+        {
             let (h, m) = (hash_file_streaming(&c)?, file_mode_fingerprint(&c)?);
             record_ancestor_dir_modes(&canon_root, &norm, &mut dir_modes);
             file_modes.insert(norm.clone(), m);
@@ -2878,7 +4325,13 @@ pub fn compute_input_snapshot_id(source_root: &Path, explicit_expected_paths: &[
         }
     }
     let dependencies = inspect_node_dependencies(&canon_root, None)?;
-    Ok(compute_manifest_snapshot_id(&file_hashes, &file_modes, &dir_modes, &symlink_targets, &dependencies))
+    Ok(compute_manifest_snapshot_id(
+        &file_hashes,
+        &file_modes,
+        &dir_modes,
+        &symlink_targets,
+        &dependencies,
+    ))
 }
 
 const SNAPSHOT_MANIFEST_VERSION: u32 = 3;
@@ -2894,7 +4347,10 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let fname = path.file_name().and_then(OsStr::to_str).unwrap_or("manifest");
+    let fname = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("manifest");
     let seq = ATOMIC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = parent.join(format!(".{fname}.tmp-{}-{seq}", std::process::id()));
     if let Err(e) = fs::write(&tmp, bytes) {
@@ -2915,7 +4371,9 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 struct FileMetaIdentity {
     dev: u64,
     ino: u64,
@@ -3031,16 +4489,25 @@ fn metadata_mtime_tuple(meta: &fs::Metadata) -> Option<(i64, u32, u64)> {
 }
 
 fn remove_path_any(path: &Path) {
-    let Ok(meta) = fs::symlink_metadata(path) else { return };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
     if meta.file_type().is_dir() {
         #[cfg(unix)]
-        { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700)); }
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        }
         let _ = fs::remove_dir_all(path);
     } else {
         #[cfg(windows)]
         {
             let mut perms = meta.permissions();
-            if perms.readonly() { #[allow(clippy::permissions_set_readonly_false)] perms.set_readonly(false); let _ = fs::set_permissions(path, perms); }
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
         }
         let _ = fs::remove_file(path);
     }
@@ -3048,14 +4515,25 @@ fn remove_path_any(path: &Path) {
 
 fn make_tree_writable_for_remove(dir: &Path) {
     #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)); }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_dir() { make_tree_writable_for_remove(&entry.path()); }
+        if ft.is_dir() {
+            make_tree_writable_for_remove(&entry.path());
+        }
         #[cfg(windows)]
-        if !ft.is_dir() && let Ok(m) = entry.metadata() {
+        if !ft.is_dir()
+            && let Ok(m) = entry.metadata()
+        {
             let mut perms = m.permissions();
-            if perms.readonly() { #[allow(clippy::permissions_set_readonly_false)] perms.set_readonly(false); let _ = fs::set_permissions(entry.path(), perms); }
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(entry.path(), perms);
+            }
         }
     }
 }
@@ -3297,7 +4775,8 @@ fn inspect_dep_subtree(
 // Keep the copy list only on the pre-freeze pass. A lockfile describes the
 // install request, not the files that node will actually load.
 fn inspect_node_dependencies(
-    root: &Path, mut files: Option<&mut Vec<DepEntryRecord>>,
+    root: &Path,
+    mut files: Option<&mut Vec<DepEntryRecord>>,
 ) -> Result<NodeDependencies> {
     use rayon::prelude::*;
     let nm_roots = discover_node_module_roots(root)?;
@@ -3339,12 +4818,32 @@ fn inspect_node_dependencies(
         let sub_results: Vec<Result<DepSubtreeScan>> = if top_children.len() >= 4 {
             top_children
                 .par_iter()
-                .map(|p| inspect_dep_subtree(root, nm_rel, p, want_records, deadline, rem_entries, rem_bytes))
+                .map(|p| {
+                    inspect_dep_subtree(
+                        root,
+                        nm_rel,
+                        p,
+                        want_records,
+                        deadline,
+                        rem_entries,
+                        rem_bytes,
+                    )
+                })
                 .collect()
         } else {
             top_children
                 .iter()
-                .map(|p| inspect_dep_subtree(root, nm_rel, p, want_records, deadline, rem_entries, rem_bytes))
+                .map(|p| {
+                    inspect_dep_subtree(
+                        root,
+                        nm_rel,
+                        p,
+                        want_records,
+                        deadline,
+                        rem_entries,
+                        rem_bytes,
+                    )
+                })
                 .collect()
         };
         for res in sub_results {
@@ -3407,7 +4906,9 @@ fn lexical_normalize_path(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => { out.pop(); }
+            Component::ParentDir => {
+                out.pop();
+            }
             other => out.push(other.as_os_str()),
         }
     }
@@ -3696,7 +5197,11 @@ fn try_acquire_node_deps_baseline_slot(
 ) -> Option<(PathBuf, PathBuf, CacheLease)> {
     let deps_root = olem_cache_root().join("node_deps");
     fs::create_dir_all(&deps_root).ok()?;
-    let slot_dir = deps_root.join(format!("{}-{}", &repo.repo_id[..12], &repo.worktree_id[..8]));
+    let slot_dir = deps_root.join(format!(
+        "{}-{}",
+        &repo.repo_id[..12],
+        &repo.worktree_id[..8]
+    ));
     prune_dead_worktree_entries(&deps_root, &slot_dir, false);
     let lease = try_cache_lease(&slot_dir, false).ok().flatten()?;
     fs::create_dir_all(&slot_dir).ok()?;
@@ -3745,7 +5250,9 @@ fn sync_node_dependencies_isolated(
 
     let (nm_roots, root_stamps, total_dep_files) = match dependencies {
         NodeDependencies::Absent => {
-            if let Some((slot_dir, baseline_root, _lease)) = try_acquire_node_deps_baseline_slot(repo) {
+            if let Some((slot_dir, baseline_root, _lease)) =
+                try_acquire_node_deps_baseline_slot(repo)
+            {
                 let _ = clear_snapshot_node_modules_dir(&baseline_root);
                 let _ = fs::remove_file(slot_dir.join(".dep-baseline.json"));
                 let _ = fs::remove_file(slot_dir.join(".dep-roots.json"));
@@ -3787,12 +5294,14 @@ fn sync_node_dependencies_isolated(
     };
 
     let deadline = Instant::now() + NODE_DEPS_SEED_TIMEOUT;
-    let Some((slot_dir, baseline_root, _dep_lease)) = try_acquire_node_deps_baseline_slot(repo) else {
+    let Some((slot_dir, baseline_root, _dep_lease)) = try_acquire_node_deps_baseline_slot(repo)
+    else {
         if !copy_node_dependencies_direct(ws_root, snapshot, nm_roots, files, deadline)? {
             for nm_rel in nm_roots {
                 let _ = clear_or_trash_snapshot_dep_dir(&snapshot.join(nm_rel), slot_meta_dir);
             }
-            let shared_reason = link_shared_dependencies_multi(ws_root, snapshot, nm_roots, "copy timeout")?;
+            let shared_reason =
+                link_shared_dependencies_multi(ws_root, snapshot, nm_roots, "copy timeout")?;
             return Ok(DepSyncOutcome {
                 shared_reason,
                 dep_scanned_files: total_dep_files,
@@ -3876,7 +5385,10 @@ fn sync_node_dependencies_isolated(
             let nm_norm = rel_path_norm(nm_rel);
             let cur_stamp = root_stamps.get(nm_rel).cloned().unwrap_or_default();
             let base_nm_dir = baseline_root.join(nm_rel);
-            let root_recs = files_by_root.get(&nm_norm).map(Vec::as_slice).unwrap_or(&[]);
+            let root_recs = files_by_root
+                .get(&nm_norm)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let root_unchanged = prev_base.version == DEP_BASELINE_VERSION
                 && prev_base.root_stamps.get(&nm_norm) == Some(&cur_stamp)
                 && base_nm_dir.is_dir();
@@ -3895,21 +5407,25 @@ fn sync_node_dependencies_isolated(
                     .iter()
                     .map(|r| (r.rel_norm.as_str(), &r.kind))
                     .collect();
-                let mut to_remove: Vec<&str> = prev_base
-                    .entries
-                    .range(prefix.clone()..)
-                    .take_while(|(k, _)| k.starts_with(&prefix))
-                    .filter_map(|(k, old_k)| {
-                        let changed_kind = match (old_k, cur_map.get(k.as_str()).copied()) {
-                            (_, None) => true,
-                            (DepEntryKind::Dir, Some(DepEntryKind::Dir))
-                            | (DepEntryKind::File { .. }, Some(DepEntryKind::File { .. }))
-                            | (DepEntryKind::Symlink { .. }, Some(DepEntryKind::Symlink { .. })) => false,
-                            _ => true,
-                        };
-                        changed_kind.then_some(k.as_str())
-                    })
-                    .collect();
+                let mut to_remove: Vec<&str> =
+                    prev_base
+                        .entries
+                        .range(prefix.clone()..)
+                        .take_while(|(k, _)| k.starts_with(&prefix))
+                        .filter_map(|(k, old_k)| {
+                            let changed_kind = match (old_k, cur_map.get(k.as_str()).copied()) {
+                                (_, None) => true,
+                                (DepEntryKind::Dir, Some(DepEntryKind::Dir))
+                                | (DepEntryKind::File { .. }, Some(DepEntryKind::File { .. }))
+                                | (
+                                    DepEntryKind::Symlink { .. },
+                                    Some(DepEntryKind::Symlink { .. }),
+                                ) => false,
+                                _ => true,
+                            };
+                            changed_kind.then_some(k.as_str())
+                        })
+                        .collect();
                 to_remove.sort_by_key(|k| std::cmp::Reverse(k.len()));
                 for rel_rm in to_remove {
                     remove_path_any(&baseline_root.join(rel_rm));
@@ -3918,10 +5434,15 @@ fn sync_node_dependencies_isolated(
                 for rec in root_recs {
                     if Instant::now() >= deadline {
                         for r in nm_roots {
-                            let _ = clear_or_trash_snapshot_dep_dir(&snapshot.join(r), slot_meta_dir);
+                            let _ =
+                                clear_or_trash_snapshot_dep_dir(&snapshot.join(r), slot_meta_dir);
                         }
-                        let shared_reason =
-                            link_shared_dependencies_multi(ws_root, snapshot, nm_roots, "copy timeout")?;
+                        let shared_reason = link_shared_dependencies_multi(
+                            ws_root,
+                            snapshot,
+                            nm_roots,
+                            "copy timeout",
+                        )?;
                         return Ok(DepSyncOutcome {
                             shared_reason,
                             dep_scanned_files: total_dep_files,
@@ -4028,7 +5549,10 @@ fn sync_node_dependencies_isolated(
                         .push(rec);
                 }
             }
-            let root_recs = files_by_root.get(&nm_norm).map(Vec::as_slice).unwrap_or(&[]);
+            let root_recs = files_by_root
+                .get(&nm_norm)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             fs::create_dir(&snap_dst)?;
             for rec in root_recs {
                 let b_src = baseline_root.join(&rec.rel);
@@ -4089,7 +5613,10 @@ fn sync_node_dependencies_isolated(
 }
 
 fn link_shared_dependencies_multi(
-    root: &Path, snapshot: &Path, nm_roots: &[PathBuf], reason: &'static str,
+    root: &Path,
+    snapshot: &Path,
+    nm_roots: &[PathBuf],
+    reason: &'static str,
 ) -> Result<Option<&'static str>> {
     for nm_rel in nm_roots {
         let src = root.join(nm_rel);
@@ -4107,8 +5634,11 @@ fn link_shared_dependencies_multi(
 }
 
 fn prune_stale_snapshot_entries(
-    work_dir: &Path, live_files: &BTreeMap<String, String>, live_dirs: &BTreeMap<String, u32>,
-    live_symlinks: &BTreeMap<String, String>, active_nm_roots: &[PathBuf],
+    work_dir: &Path,
+    live_files: &BTreeMap<String, String>,
+    live_dirs: &BTreeMap<String, u32>,
+    live_symlinks: &BTreeMap<String, String>,
+    active_nm_roots: &[PathBuf],
 ) {
     let nm_set: std::collections::HashSet<String> = active_nm_roots
         .iter()
@@ -4118,16 +5648,31 @@ fn prune_stale_snapshot_entries(
     while let Some(cur) = stack.pop() {
         for entry in fs::read_dir(&cur).into_iter().flatten().flatten() {
             let p = entry.path();
-            let (Ok(rel), Ok(ft)) = (p.strip_prefix(work_dir), entry.file_type()) else { continue };
+            let (Ok(rel), Ok(ft)) = (p.strip_prefix(work_dir), entry.file_type()) else {
+                continue;
+            };
             let rel_norm = rel.to_string_lossy().replace('\\', "/");
-            if nm_set.contains(&rel_norm) { continue; }
+            if nm_set.contains(&rel_norm) {
+                continue;
+            }
             if ft.is_dir() {
                 let prefix = format!("{rel_norm}/");
                 let needed = live_dirs.contains_key(&rel_norm)
-                    || live_files.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
-                    || live_symlinks.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
+                    || live_files
+                        .range(prefix.clone()..)
+                        .next()
+                        .is_some_and(|(k, _)| k.starts_with(&prefix))
+                    || live_symlinks
+                        .range(prefix.clone()..)
+                        .next()
+                        .is_some_and(|(k, _)| k.starts_with(&prefix))
                     || nm_set.iter().any(|nm| nm.starts_with(&prefix));
-                if needed { stack.push(p); } else { make_tree_writable_for_remove(&p); let _ = fs::remove_dir_all(&p); }
+                if needed {
+                    stack.push(p);
+                } else {
+                    make_tree_writable_for_remove(&p);
+                    let _ = fs::remove_dir_all(&p);
+                }
             } else if ft.is_symlink() {
                 if !live_symlinks.contains_key(&rel_norm) {
                     remove_path_any(&p);
@@ -4139,18 +5684,29 @@ fn prune_stale_snapshot_entries(
     }
 }
 
-fn try_acquire_persistent_snapshot_slot(repo: &olem_proto::RepoIdentity) -> Option<(PathBuf, PathBuf, CacheLease)> {
+fn try_acquire_persistent_snapshot_slot(
+    repo: &olem_proto::RepoIdentity,
+) -> Option<(PathBuf, PathBuf, CacheLease)> {
     let snapshots_root = olem_cache_root().join("snapshots");
     fs::create_dir_all(&snapshots_root).ok()?;
-    let slot_root = snapshots_root.join(format!("{}-{}", &repo.repo_id[..12], &repo.worktree_id[..8]));
+    let slot_root = snapshots_root.join(format!(
+        "{}-{}",
+        &repo.repo_id[..12],
+        &repo.worktree_id[..8]
+    ));
     prune_dead_worktree_entries(&snapshots_root, &slot_root, true);
     let lock = try_cache_lease(&slot_root, true).ok().flatten()?;
     fs::create_dir_all(&slot_root).ok()?;
     sweep_slot_trash_deps_async(&slot_root);
-    write_cache_entry_meta(&slot_root, &VerifyCacheEntryMeta {
-        worktree_root: repo.worktree_root.clone(), repo_id: repo.repo_id.clone(),
-        worktree_id: repo.worktree_id.clone(), last_used_epoch_secs: current_epoch_secs(),
-    });
+    write_cache_entry_meta(
+        &slot_root,
+        &VerifyCacheEntryMeta {
+            worktree_root: repo.worktree_root.clone(),
+            repo_id: repo.repo_id.clone(),
+            worktree_id: repo.worktree_id.clone(),
+            last_used_epoch_secs: current_epoch_secs(),
+        },
+    );
     let work_dir = slot_root.join("worktree");
     fs::create_dir_all(&work_dir).ok()?;
     Some((slot_root, work_dir, lock))
@@ -4169,13 +5725,20 @@ struct SyncedSnapshotFile {
 fn remove_path_with_meta(path: &Path, meta: &fs::Metadata) {
     if meta.file_type().is_dir() {
         #[cfg(unix)]
-        { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700)); }
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        }
         let _ = fs::remove_dir_all(path);
     } else {
         #[cfg(windows)]
         {
             let mut perms = meta.permissions();
-            if perms.readonly() { #[allow(clippy::permissions_set_readonly_false)] perms.set_readonly(false); let _ = fs::set_permissions(path, perms); }
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
         }
         let _ = fs::remove_file(path);
     }
@@ -4192,7 +5755,8 @@ fn sync_one_snapshot_file(
     let src_stamp = file_stamp_from_meta(&src_meta);
     let src_identity = extract_file_meta_identity(&src_meta);
     let mode = file_mode_from_meta(&src_meta);
-    let (src_secs, src_nanos, src_len) = metadata_mtime_tuple(&src_meta).unwrap_or((0, 0, src_meta.len()));
+    let (src_secs, src_nanos, src_len) =
+        metadata_mtime_tuple(&src_meta).unwrap_or((0, 0, src_meta.len()));
     let dst_meta = if prev_entry.is_some() || dst_may_exist {
         fs::symlink_metadata(dst).ok()
     } else {
@@ -4235,7 +5799,9 @@ fn sync_one_snapshot_file(
         }
 
         let dst_verified_intact = match (dst_identity, prev.dst_identity) {
-            (Some(d_id), Some(p_d_id)) => d_id == p_d_id && identity_settled_before_now(&d_id, now_ts),
+            (Some(d_id), Some(p_d_id)) => {
+                d_id == p_d_id && identity_settled_before_now(&d_id, now_ts)
+            }
             _ => false,
         };
         let h_t0 = Instant::now();
@@ -4280,7 +5846,9 @@ fn sync_one_snapshot_file(
             });
         }
     }
-    if let Some(parent) = dst.parent() { fs::create_dir_all(parent)?; }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
     if let Some(ref dm) = dst_meta {
         remove_path_with_meta(dst, dm);
     }
@@ -4289,7 +5857,8 @@ fn sync_one_snapshot_file(
     let hash = hash_file_streaming(dst)?;
     let hash_ns = h_t0.elapsed().as_nanos() as u64;
     let mut dst_after = fs::symlink_metadata(dst)?;
-    let (mut dst_secs, mut dst_nanos, _) = metadata_mtime_tuple(&dst_after).unwrap_or((src_secs, src_nanos, src_len));
+    let (mut dst_secs, mut dst_nanos, _) =
+        metadata_mtime_tuple(&dst_after).unwrap_or((src_secs, src_nanos, src_len));
     let mut fresh_dst_identity = extract_file_meta_identity(&dst_after);
     // Only synthesize an advancing dst_mtime fallback on platforms without inode+ctime identity.
     if fresh_dst_identity.is_none()
@@ -4299,7 +5868,8 @@ fn sync_one_snapshot_file(
         let min_s = prev.dst_mtime_secs.max(now_ts.0).saturating_add(1);
         if min_s > 0
             && let Ok(f) = fs::OpenOptions::new().write(true).open(dst)
-            && f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(min_s as u64)).is_ok()
+            && f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(min_s as u64))
+                .is_ok()
         {
             let _ = fs::set_permissions(dst, src_meta.permissions());
             if let Ok(m2) = fs::symlink_metadata(dst)
@@ -4335,12 +5905,17 @@ fn sync_one_snapshot_file(
 }
 
 fn create_frozen_snapshot_for_repo(
-    source_root: &Path, repo: &olem_proto::RepoIdentity, explicit_expected_paths: &[String], use_persistent_slot: bool,
-    dependencies: &NodeDependencies, dependency_files: &[DepEntryRecord],
+    source_root: &Path,
+    repo: &olem_proto::RepoIdentity,
+    explicit_expected_paths: &[String],
+    use_persistent_slot: bool,
+    dependencies: &NodeDependencies,
+    dependency_files: &[DepEntryRecord],
 ) -> Result<FrozenSnapshot> {
     let reg_t0 = Instant::now();
     let canon_root = olem_proto::normalize_canon_path(source_root);
-    let (mut manifest_save_path, mut prev_manifest, mut had_prev_manifest) = (None, PersistentSnapshotManifest::default(), false);
+    let (mut manifest_save_path, mut prev_manifest, mut had_prev_manifest) =
+        (None, PersistentSnapshotManifest::default(), false);
     let backing = if use_persistent_slot
         && let Some((slot_root, work_dir, lock)) = try_acquire_persistent_snapshot_slot(repo)
     {
@@ -4352,7 +5927,8 @@ fn create_frozen_snapshot_for_repo(
             {
                 use std::os::unix::fs::PermissionsExt;
                 for rel in arr.iter().filter_map(Value::as_str) {
-                    let _ = fs::set_permissions(work_dir.join(rel), fs::Permissions::from_mode(0o700));
+                    let _ =
+                        fs::set_permissions(work_dir.join(rel), fs::Permissions::from_mode(0o700));
                 }
             }
             if let Ok(parsed) = serde_json::from_str::<PersistentSnapshotManifest>(&raw)
@@ -4365,103 +5941,210 @@ fn create_frozen_snapshot_for_repo(
             }
         }
         manifest_save_path = Some(mpath);
-        SnapshotBacking::Persistent { work_dir, meta_dir: slot_root, _lock: lock }
+        SnapshotBacking::Persistent {
+            work_dir,
+            meta_dir: slot_root,
+            _lock: lock,
+        }
     } else {
-        SnapshotBacking::Ephemeral(TempDirGuard::new("olem-verify-snap").context("failed to create temporary verification snapshot dir")?)
+        SnapshotBacking::Ephemeral(
+            TempDirGuard::new("olem-verify-snap")
+                .context("failed to create temporary verification snapshot dir")?,
+        )
     };
     let is_persistent = matches!(backing, SnapshotBacking::Persistent { .. });
     let slot_meta_dir = match &backing {
         SnapshotBacking::Persistent { meta_dir, .. } => Some(meta_dir.clone()),
         SnapshotBacking::Ephemeral(_) => None,
     };
-    let snap_root = match &backing { SnapshotBacking::Ephemeral(t) => t.path().to_path_buf(), SnapshotBacking::Persistent { work_dir, .. } => work_dir.clone() };
+    let snap_root = match &backing {
+        SnapshotBacking::Ephemeral(t) => t.path().to_path_buf(),
+        SnapshotBacking::Persistent { work_dir, .. } => work_dir.clone(),
+    };
     let now_ts = current_epoch_timestamp();
-    let (mut file_hashes, mut file_stamps, mut file_modes, mut dir_modes, mut symlink_targets) = (BTreeMap::new(), HashMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-    let (mut next_manifest_files, mut cow_count, mut regular_count) = (HashMap::new(), 0usize, 0usize);
-    let (mut scanned_files, mut reused_files, mut rehashed_bytes, mut total_hash_ns, mut any_manifest_entry_changed) = (0usize, 0usize, 0u64, 0u64, false);
+    let (mut file_hashes, mut file_stamps, mut file_modes, mut dir_modes, mut symlink_targets) = (
+        BTreeMap::new(),
+        HashMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+    );
+    let (mut next_manifest_files, mut cow_count, mut regular_count) =
+        (HashMap::new(), 0usize, 0usize);
+    let (
+        mut scanned_files,
+        mut reused_files,
+        mut rehashed_bytes,
+        mut total_hash_ns,
+        mut any_manifest_entry_changed,
+    ) = (0usize, 0usize, 0u64, 0u64, false);
     let mut unsettled_manifest_paths: Vec<(String, PathBuf, PathBuf)> = Vec::new();
-    enum SnapItem { File { src: PathBuf, dst: PathBuf, rel_norm: String }, DirError(anyhow::Error) }
+    enum SnapItem {
+        File {
+            src: PathBuf,
+            dst: PathBuf,
+            rel_norm: String,
+        },
+        DirError(anyhow::Error),
+    }
     let mut items = Vec::new();
     #[cfg(unix)]
     let mut dir_dst_modes: HashMap<String, u32> = HashMap::new();
 
     for entry in build_verify_snapshot_walker(&canon_root).build().flatten() {
         let src = entry.path();
-        if src == canon_root { continue; }
-        let (Ok(rel), Some(ft)) = (src.strip_prefix(&canon_root), entry.file_type()) else { continue };
+        if src == canon_root {
+            continue;
+        }
+        let (Ok(rel), Some(ft)) = (src.strip_prefix(&canon_root), entry.file_type()) else {
+            continue;
+        };
         let (dst, rel_norm) = (snap_root.join(rel), rel_path_norm(rel));
         if ft.is_dir() {
-            let existing = if is_persistent { fs::symlink_metadata(&dst).ok() } else { None };
+            let existing = if is_persistent {
+                fs::symlink_metadata(&dst).ok()
+            } else {
+                None
+            };
             let existing_is_dir = existing.as_ref().is_some_and(|m| m.file_type().is_dir());
-            if let Some(ref em) = existing && !existing_is_dir { remove_path_with_meta(&dst, em); }
-            if !existing_is_dir { fs::create_dir_all(&dst)?; }
+            if let Some(ref em) = existing
+                && !existing_is_dir
+            {
+                remove_path_with_meta(&dst, em);
+            }
+            if !existing_is_dir {
+                fs::create_dir_all(&dst)?;
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let cur_m = if existing_is_dir { existing.as_ref().map(file_mode_from_meta) } else { None };
+                let cur_m = if existing_is_dir {
+                    existing.as_ref().map(file_mode_from_meta)
+                } else {
+                    None
+                };
                 match cur_m {
-                    Some(m) if (m & 0o700) == 0o700 => { dir_dst_modes.insert(rel_norm.clone(), m); }
-                    _ => if fs::set_permissions(&dst, fs::Permissions::from_mode(0o700)).is_ok() { dir_dst_modes.insert(rel_norm.clone(), 0o700); }
+                    Some(m) if (m & 0o700) == 0o700 => {
+                        dir_dst_modes.insert(rel_norm.clone(), m);
+                    }
+                    _ => {
+                        if fs::set_permissions(&dst, fs::Permissions::from_mode(0o700)).is_ok() {
+                            dir_dst_modes.insert(rel_norm.clone(), 0o700);
+                        }
+                    }
                 }
             }
-            let src_dir_mode = entry.metadata().map(|m| file_mode_from_meta(&m)).map_err(anyhow::Error::from)
+            let src_dir_mode = entry
+                .metadata()
+                .map(|m| file_mode_from_meta(&m))
+                .map_err(anyhow::Error::from)
                 .or_else(|_| file_mode_fingerprint(src));
             match src_dir_mode {
-                Ok(mode) => { dir_modes.insert(rel_norm, mode); }
-                Err(e) if is_permission_denied_err(&e) && !is_critical_verify_path(&rel_norm, explicit_expected_paths) => {}
+                Ok(mode) => {
+                    dir_modes.insert(rel_norm, mode);
+                }
+                Err(e)
+                    if is_permission_denied_err(&e)
+                        && !is_critical_verify_path(&rel_norm, explicit_expected_paths) => {}
                 Err(e) => items.push(SnapItem::DirError(e)),
             }
         } else if ft.is_symlink() {
             if let Ok(link_target) = fs::read_link(src) {
-                if let Some(parent) = dst.parent() { fs::create_dir_all(parent)?; }
-                if is_persistent { remove_path_any(&dst); }
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if is_persistent {
+                    remove_path_any(&dst);
+                }
                 #[cfg(unix)]
-                { let _ = std::os::unix::fs::symlink(&link_target, &dst); }
+                {
+                    let _ = std::os::unix::fs::symlink(&link_target, &dst);
+                }
                 #[cfg(windows)]
                 {
-                    let sym_res = if src.is_dir() { std::os::windows::fs::symlink_dir(&link_target, &dst) }
-                    else { std::os::windows::fs::symlink_file(&link_target, &dst) };
-                    if sym_res.is_err() && let Ok(ct) = fs::canonicalize(src) && ct.starts_with(&canon_root) && !is_sensitive_path(&ct) && ct.is_file() {
+                    let sym_res = if src.is_dir() {
+                        std::os::windows::fs::symlink_dir(&link_target, &dst)
+                    } else {
+                        std::os::windows::fs::symlink_file(&link_target, &dst)
+                    };
+                    if sym_res.is_err()
+                        && let Ok(ct) = fs::canonicalize(src)
+                        && ct.starts_with(&canon_root)
+                        && !is_sensitive_path(&ct)
+                        && ct.is_file()
+                    {
                         let _ = clone_or_copy_file(&ct, &dst);
                     }
                 }
                 symlink_targets.insert(rel_norm, link_target.to_string_lossy().into_owned());
             }
         } else if ft.is_file() {
-            items.push(SnapItem::File { src: src.to_path_buf(), dst, rel_norm });
+            items.push(SnapItem::File {
+                src: src.to_path_buf(),
+                dst,
+                rel_norm,
+            });
         }
     }
 
     use rayon::prelude::*;
-    let synced: Vec<_> = items.par_iter().map(|item| match item {
-        SnapItem::File { src, dst, rel_norm } => Some(sync_one_snapshot_file(src, dst, now_ts, prev_manifest.files.get(rel_norm), is_persistent)),
-        SnapItem::DirError(_) => None,
-    }).collect();
+    let synced: Vec<_> = items
+        .par_iter()
+        .map(|item| match item {
+            SnapItem::File { src, dst, rel_norm } => Some(sync_one_snapshot_file(
+                src,
+                dst,
+                now_ts,
+                prev_manifest.files.get(rel_norm),
+                is_persistent,
+            )),
+            SnapItem::DirError(_) => None,
+        })
+        .collect();
     for (item, result) in items.into_iter().zip(synced) {
         match (item, result) {
             (SnapItem::DirError(err), _) => return Err(err),
             (SnapItem::File { src, dst, rel_norm }, Some(res)) => match res {
                 Ok(sf) => {
                     scanned_files += 1;
-                    if sf.reused { reused_files += 1; }
-                    if !sf.manifest_unchanged { any_manifest_entry_changed = true; }
+                    if sf.reused {
+                        reused_files += 1;
+                    }
+                    if !sf.manifest_unchanged {
+                        any_manifest_entry_changed = true;
+                    }
                     rehashed_bytes = rehashed_bytes.saturating_add(sf.rehashed_bytes);
                     total_hash_ns = total_hash_ns.saturating_add(sf.hash_ns);
-                    if sf.is_cow { cow_count += 1; } else { regular_count += 1; }
+                    if sf.is_cow {
+                        cow_count += 1;
+                    } else {
+                        regular_count += 1;
+                    }
                     file_modes.insert(rel_norm.clone(), sf.entry.mode);
                     file_hashes.insert(rel_norm.clone(), sf.entry.blake3_hash.clone());
                     file_stamps.insert(rel_norm.clone(), sf.stamp);
                     if is_persistent {
                         if !sf.manifest_unchanged
-                            && (sf.entry.src_identity.is_some_and(|id| !identity_settled_before_now(&id, now_ts))
-                                || sf.entry.dst_identity.is_some_and(|id| !identity_settled_before_now(&id, now_ts)))
+                            && (sf
+                                .entry
+                                .src_identity
+                                .is_some_and(|id| !identity_settled_before_now(&id, now_ts))
+                                || sf
+                                    .entry
+                                    .dst_identity
+                                    .is_some_and(|id| !identity_settled_before_now(&id, now_ts)))
                         {
                             unsettled_manifest_paths.push((rel_norm.clone(), src, dst));
                         }
                         next_manifest_files.insert(rel_norm, sf.entry);
                     }
                 }
-                Err(e) if is_permission_denied_err(&e) && !is_critical_verify_path(&rel_norm, explicit_expected_paths) => remove_path_any(&dst),
+                Err(e)
+                    if is_permission_denied_err(&e)
+                        && !is_critical_verify_path(&rel_norm, explicit_expected_paths) =>
+                {
+                    remove_path_any(&dst)
+                }
                 Err(e) => return Err(e),
             },
             (SnapItem::File { .. }, None) => {}
@@ -4485,7 +6168,9 @@ fn create_frozen_snapshot_for_repo(
     let shared_dependencies = dep_outcome.shared_dependencies_or_none();
     let tail_reg_t0 = Instant::now();
     for norm in explicit_expected_paths {
-        if file_hashes.contains_key(norm) { continue; }
+        if file_hashes.contains_key(norm) {
+            continue;
+        }
         if norm.starts_with("node_modules/") || norm.contains("/node_modules/") {
             let target = snap_root.join(norm);
             if target.is_file() && !is_sensitive_path(&target) {
@@ -4499,23 +6184,47 @@ fn create_frozen_snapshot_for_repo(
             }
             continue;
         }
-        if let Ok(c) = olem_proto::try_normalize_canon_path(&canon_root.join(norm)) && c.starts_with(&canon_root) && c.is_file() && !is_sensitive_path(&c) {
+        if let Ok(c) = olem_proto::try_normalize_canon_path(&canon_root.join(norm))
+            && c.starts_with(&canon_root)
+            && c.is_file()
+            && !is_sensitive_path(&c)
+        {
             let dst_p = snap_root.join(norm);
-            let sf = sync_one_snapshot_file(&c, &dst_p, now_ts, prev_manifest.files.get(norm), is_persistent)?;
+            let sf = sync_one_snapshot_file(
+                &c,
+                &dst_p,
+                now_ts,
+                prev_manifest.files.get(norm),
+                is_persistent,
+            )?;
             scanned_files += 1;
-            if sf.reused { reused_files += 1; }
-            if !sf.manifest_unchanged { any_manifest_entry_changed = true; }
+            if sf.reused {
+                reused_files += 1;
+            }
+            if !sf.manifest_unchanged {
+                any_manifest_entry_changed = true;
+            }
             rehashed_bytes = rehashed_bytes.saturating_add(sf.rehashed_bytes);
             total_hash_ns = total_hash_ns.saturating_add(sf.hash_ns);
-            if sf.is_cow { cow_count += 1; } else { regular_count += 1; }
+            if sf.is_cow {
+                cow_count += 1;
+            } else {
+                regular_count += 1;
+            }
             record_ancestor_dir_modes(&canon_root, norm, &mut dir_modes);
             file_modes.insert(norm.clone(), sf.entry.mode);
             file_hashes.insert(norm.clone(), sf.entry.blake3_hash.clone());
             file_stamps.insert(norm.clone(), sf.stamp);
             if is_persistent {
                 if !sf.manifest_unchanged
-                    && (sf.entry.src_identity.is_some_and(|id| !identity_settled_before_now(&id, now_ts))
-                        || sf.entry.dst_identity.is_some_and(|id| !identity_settled_before_now(&id, now_ts)))
+                    && (sf
+                        .entry
+                        .src_identity
+                        .is_some_and(|id| !identity_settled_before_now(&id, now_ts))
+                        || sf
+                            .entry
+                            .dst_identity
+                            .is_some_and(|id| !identity_settled_before_now(&id, now_ts)))
                 {
                     unsettled_manifest_paths.push((norm.clone(), c, dst_p));
                 }
@@ -4529,24 +6238,40 @@ fn create_frozen_snapshot_for_repo(
             NodeDependencies::Absent => &[],
             NodeDependencies::Local { roots, .. } | NodeDependencies::Shared { roots, .. } => roots,
         };
-        prune_stale_snapshot_entries(&snap_root, &file_hashes, &dir_modes, &symlink_targets, active_nm_roots);
+        prune_stale_snapshot_entries(
+            &snap_root,
+            &file_hashes,
+            &dir_modes,
+            &symlink_targets,
+            active_nm_roots,
+        );
     }
     let (mut restricted_dirs, mut restricted_rel_dirs) = (Vec::new(), Vec::new());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut sorted: Vec<(&str, u32)> = dir_modes.iter()
-            .filter(|(path, _)| !Path::new(path).starts_with("node_modules") && !path.contains("/node_modules/"))
-            .map(|(k, &v)| (k.as_str(), v)).collect();
+        let mut sorted: Vec<(&str, u32)> = dir_modes
+            .iter()
+            .filter(|(path, _)| {
+                !Path::new(path).starts_with("node_modules") && !path.contains("/node_modules/")
+            })
+            .map(|(k, &v)| (k.as_str(), v))
+            .collect();
         sorted.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
         for &(rel, mode) in &sorted {
-            if (mode & 0o700) != 0o700 { restricted_dirs.push(snap_root.join(rel)); restricted_rel_dirs.push(rel.into()); }
+            if (mode & 0o700) != 0o700 {
+                restricted_dirs.push(snap_root.join(rel));
+                restricted_rel_dirs.push(rel.into());
+            }
         }
         for &(rel, mode) in sorted.iter().rev() {
-            if dir_dst_modes.get(rel) == Some(&mode) { continue; }
+            if dir_dst_modes.get(rel) == Some(&mode) {
+                continue;
+            }
             let dst = snap_root.join(rel);
             if let Err(e) = fs::set_permissions(&dst, fs::Permissions::from_mode(mode))
-                && e.kind() == std::io::ErrorKind::PermissionDenied && (mode & 0o7000) != 0
+                && e.kind() == std::io::ErrorKind::PermissionDenied
+                && (mode & 0o7000) != 0
             {
                 let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(mode & 0o777));
             }
@@ -4555,7 +6280,9 @@ fn create_frozen_snapshot_for_repo(
     #[cfg(not(unix))]
     let _ = (&mut restricted_dirs, &mut restricted_rel_dirs);
 
-    if is_persistent && (!unsettled_manifest_paths.is_empty() || !dep_outcome.fresh_cloned_roots.is_empty()) {
+    if is_persistent
+        && (!unsettled_manifest_paths.is_empty() || !dep_outcome.fresh_cloned_roots.is_empty())
+    {
         let cur_ts = current_epoch_timestamp();
         let mut wait_ns = dep_outcome.max_fresh_wait_ns;
         for (rel_norm, _, _) in &unsettled_manifest_paths {
@@ -4583,9 +6310,7 @@ fn create_frozen_snapshot_for_repo(
                         .and_then(|m| extract_file_meta_identity(&m))
                         .filter(|&after_id| after_id == sid)
                         .filter(|_| {
-                            hash_file_streaming(&src_p)
-                                .ok()
-                                .as_deref()
+                            hash_file_streaming(&src_p).ok().as_deref()
                                 == Some(entry.blake3_hash.as_str())
                         });
                     if entry.src_identity != verified_src {
@@ -4640,13 +6365,35 @@ fn create_frozen_snapshot_for_repo(
     }
     reg_sync_ms = reg_sync_ms.saturating_add(tail_reg_t0.elapsed().as_millis() as u64);
     let cow_backend = if cow_count > 0 && regular_count == 0 {
-        if cfg!(target_os = "macos") { "macos-apfs-clonefile" } else if cfg!(target_os = "linux") { "linux-ficlone" } else { "cow-clone" }
-    } else if cow_count > 0 { "hybrid-clonefile-copy" } else { "copy-fallback" }.into();
+        if cfg!(target_os = "macos") {
+            "macos-apfs-clonefile"
+        } else if cfg!(target_os = "linux") {
+            "linux-ficlone"
+        } else {
+            "cow-clone"
+        }
+    } else if cow_count > 0 {
+        "hybrid-clonefile-copy"
+    } else {
+        "copy-fallback"
+    }
+    .into();
     Ok(FrozenSnapshot {
-        temp_dir: SnapshotTempDir { backing, restricted_dirs },
-        input_snapshot_id: compute_manifest_snapshot_id(&file_hashes, &file_modes, &dir_modes, &symlink_targets, dependencies),
+        temp_dir: SnapshotTempDir {
+            backing,
+            restricted_dirs,
+        },
+        input_snapshot_id: compute_manifest_snapshot_id(
+            &file_hashes,
+            &file_modes,
+            &dir_modes,
+            &symlink_targets,
+            dependencies,
+        ),
         shared_dependencies,
-        file_hashes, file_stamps, cow_backend,
+        file_hashes,
+        file_stamps,
+        cow_backend,
         scanned_files,
         reused_files,
         dep_scanned_files: dep_outcome.dep_scanned_files,
@@ -4688,7 +6435,10 @@ struct VerifyCacheEntryMeta {
 }
 
 fn current_epoch_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn read_cache_entry_meta(entry_dir: &Path) -> Option<VerifyCacheEntryMeta> {
@@ -4697,7 +6447,9 @@ fn read_cache_entry_meta(entry_dir: &Path) -> Option<VerifyCacheEntryMeta> {
 
 fn write_cache_entry_meta(entry_dir: &Path, meta: &VerifyCacheEntryMeta) {
     static META_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let Ok(bytes) = serde_json::to_vec(meta) else { return };
+    let Ok(bytes) = serde_json::to_vec(meta) else {
+        return;
+    };
     let final_path = entry_dir.join(".olem-cache-meta.json");
     let seq = META_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_path = entry_dir.join(format!(".olem-cache-meta.tmp-{}-{seq}", std::process::id()));
@@ -4709,16 +6461,36 @@ fn write_cache_entry_meta(entry_dir: &Path, meta: &VerifyCacheEntryMeta) {
 }
 
 pub fn olem_cache_root() -> PathBuf {
-    if let Ok(d) = std::env::var("OLEM_CACHE_DIR") && !d.trim().is_empty() { return PathBuf::from(d); }
+    if let Ok(d) = std::env::var("OLEM_CACHE_DIR")
+        && !d.trim().is_empty()
+    {
+        return PathBuf::from(d);
+    }
     #[cfg(target_os = "macos")]
-    if let Ok(h) = std::env::var("HOME") && !h.trim().is_empty() { return PathBuf::from(h).join("Library/Caches/olem"); }
+    if let Ok(h) = std::env::var("HOME")
+        && !h.trim().is_empty()
+    {
+        return PathBuf::from(h).join("Library/Caches/olem");
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Ok(x) = std::env::var("XDG_CACHE_HOME") && !x.trim().is_empty() { return PathBuf::from(x).join("olem"); }
-        if let Ok(h) = std::env::var("HOME") && !h.trim().is_empty() { return PathBuf::from(h).join(".cache/olem"); }
+        if let Ok(x) = std::env::var("XDG_CACHE_HOME")
+            && !x.trim().is_empty()
+        {
+            return PathBuf::from(x).join("olem");
+        }
+        if let Ok(h) = std::env::var("HOME")
+            && !h.trim().is_empty()
+        {
+            return PathBuf::from(h).join(".cache/olem");
+        }
     }
     #[cfg(windows)]
-    if let Ok(l) = std::env::var("LOCALAPPDATA") && !l.trim().is_empty() { return PathBuf::from(l).join("olem").join("cache"); }
+    if let Ok(l) = std::env::var("LOCALAPPDATA")
+        && !l.trim().is_empty()
+    {
+        return PathBuf::from(l).join("olem").join("cache");
+    }
     std::env::temp_dir().join("olem-cache")
 }
 
@@ -4726,11 +6498,20 @@ fn dir_size_bytes(path: &Path, budget: &mut usize, incomplete: &mut bool) -> u64
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(cur) = stack.pop() {
-        if *budget == 0 { *incomplete = true; break; }
+        if *budget == 0 {
+            *incomplete = true;
+            break;
+        }
         *budget -= 1;
-        let Ok(rd) = fs::read_dir(&cur) else { *incomplete = true; continue };
+        let Ok(rd) = fs::read_dir(&cur) else {
+            *incomplete = true;
+            continue;
+        };
         for entry in rd.flatten() {
-            if *budget == 0 { *incomplete = true; return total; }
+            if *budget == 0 {
+                *incomplete = true;
+                return total;
+            }
             *budget -= 1;
             match entry.file_type() {
                 Ok(ft) if ft.is_dir() => stack.push(entry.path()),
@@ -4761,31 +6542,52 @@ fn try_cache_lease(entry: &Path, snapshot: bool) -> Result<Option<CacheLease>> {
     try_cache_lease_inner(entry, snapshot, false, true)
 }
 
-fn try_cache_lease_inner(entry: &Path, snapshot: bool, shared: bool, create_if_missing: bool) -> Result<Option<CacheLease>> {
+fn try_cache_lease_inner(
+    entry: &Path,
+    snapshot: bool,
+    shared: bool,
+    create_if_missing: bool,
+) -> Result<Option<CacheLease>> {
     let parent = entry.parent().context("cache entry has no parent")?;
     let name = entry.file_name().context("cache entry has no name")?;
     let lease_dir = parent.join(".leases");
     fs::create_dir_all(&lease_dir)?;
-    let stable = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lease_dir.join(name))?;
-    match if shared { stable.try_lock_shared() } else { stable.try_lock() } {
+    let stable = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lease_dir.join(name))?;
+    match if shared {
+        stable.try_lock_shared()
+    } else {
+        stable.try_lock()
+    } {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => return Ok(None),
         Err(fs::TryLockError::Error(e)) => return Err(e.into()),
     }
     let legacy_snapshot = if snapshot && (create_if_missing || entry.exists()) {
-        let Some(lock) = olem_proto::LeaderLock::try_acquire(entry.join(".snap.lock"))? else { return Ok(None); };
+        let Some(lock) = olem_proto::LeaderLock::try_acquire(entry.join(".snap.lock"))? else {
+            return Ok(None);
+        };
         Some(lock)
     } else {
         None
     };
-    Ok(Some(CacheLease { _stable: stable, _legacy_snapshot: legacy_snapshot }))
+    Ok(Some(CacheLease {
+        _stable: stable,
+        _legacy_snapshot: legacy_snapshot,
+    }))
 }
 
 fn prune_dead_worktree_entries(root: &Path, keep: &Path, snapshot: bool) {
     let Ok(rd) = fs::read_dir(root) else { return };
     for item in rd.flatten() {
         let p = item.path();
-        if item.file_name() == ".leases" || p == keep || !p.is_dir() { continue; }
+        if item.file_name() == ".leases" || p == keep || !p.is_dir() {
+            continue;
+        }
         if read_cache_entry_meta(&p).is_some_and(|m| !m.worktree_root.exists())
             && let Ok(Some(lease)) = try_cache_lease_inner(&p, snapshot, false, false)
             && p.exists()
@@ -4799,7 +6601,11 @@ fn prune_dead_worktree_entries(root: &Path, keep: &Path, snapshot: bool) {
 fn prepare_verify_target_cache_dir(repo: &olem_proto::RepoIdentity) -> Result<SnapshotTempDir> {
     let verify_root = olem_cache_root().join("verify");
     fs::create_dir_all(&verify_root)?;
-    let entry_dir = verify_root.join(format!("{}-{}", &repo.repo_id[..12], &repo.worktree_id[..8]));
+    let entry_dir = verify_root.join(format!(
+        "{}-{}",
+        &repo.repo_id[..12],
+        &repo.worktree_id[..8]
+    ));
     let Some(lease) = try_cache_lease_inner(&entry_dir, false, true, true)? else {
         return Ok(SnapshotTempDir {
             backing: SnapshotBacking::Ephemeral(TempDirGuard::new("olem-private-target")?),
@@ -4807,15 +6613,22 @@ fn prepare_verify_target_cache_dir(repo: &olem_proto::RepoIdentity) -> Result<Sn
         });
     };
     fs::create_dir_all(&entry_dir)?;
-    write_cache_entry_meta(&entry_dir, &VerifyCacheEntryMeta {
-        worktree_root: repo.worktree_root.clone(),
-        repo_id: repo.repo_id.clone(),
-        worktree_id: repo.worktree_id.clone(),
-        last_used_epoch_secs: current_epoch_secs(),
-    });
+    write_cache_entry_meta(
+        &entry_dir,
+        &VerifyCacheEntryMeta {
+            worktree_root: repo.worktree_root.clone(),
+            repo_id: repo.repo_id.clone(),
+            worktree_id: repo.worktree_id.clone(),
+            last_used_epoch_secs: current_epoch_secs(),
+        },
+    );
     prune_dead_worktree_entries(&verify_root, &entry_dir, false);
     Ok(SnapshotTempDir {
-        backing: SnapshotBacking::Persistent { work_dir: entry_dir.clone(), meta_dir: entry_dir, _lock: lease },
+        backing: SnapshotBacking::Persistent {
+            work_dir: entry_dir.clone(),
+            meta_dir: entry_dir,
+            _lock: lease,
+        },
         restricted_dirs: Vec::new(),
     })
 }
@@ -4834,27 +6647,50 @@ pub fn gc_verify_cache(max_bytes: u64, remove_all: bool) -> Result<VerifyCacheGc
     Ok(report)
 }
 
-fn gc_verify_cache_in(cache_base: &Path, max_bytes: u64, remove_all: bool) -> Result<VerifyCacheGcReport> {
+fn gc_verify_cache_in(
+    cache_base: &Path,
+    max_bytes: u64,
+    remove_all: bool,
+) -> Result<VerifyCacheGcReport> {
     let verify_root = cache_base.join("verify");
     let snapshots_root = cache_base.join("snapshots");
     let node_deps_root = cache_base.join("node_deps");
-    let mut report = VerifyCacheGcReport { cache_root: verify_root.clone(), ..Default::default() };
+    let mut report = VerifyCacheGcReport {
+        cache_root: verify_root.clone(),
+        ..Default::default()
+    };
     let (mut budget, mut incomplete) = (5_000_000usize, false);
     let mut cands: Vec<(PathBuf, bool, u64, u64, bool)> = Vec::new();
-    for (dir_root, is_snap) in [(&verify_root, false), (&snapshots_root, true), (&node_deps_root, false)] {
-        let Ok(rd) = fs::read_dir(dir_root) else { continue };
+    for (dir_root, is_snap) in [
+        (&verify_root, false),
+        (&snapshots_root, true),
+        (&node_deps_root, false),
+    ] {
+        let Ok(rd) = fs::read_dir(dir_root) else {
+            continue;
+        };
         for entry in rd.flatten() {
             let fname = entry.file_name();
-            if fname == ".leases" || fname == ".trash" || !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            if fname == ".leases"
+                || fname == ".trash"
+                || !entry.file_type().is_ok_and(|ft| ft.is_dir())
+            {
                 continue;
             }
             let p = entry.path();
             let meta = read_cache_entry_meta(&p);
-            let last_used = meta.as_ref().map(|m| m.last_used_epoch_secs).unwrap_or_else(|| {
-                entry.metadata().ok().and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs()).unwrap_or(0)
-            });
+            let last_used = meta
+                .as_ref()
+                .map(|m| m.last_used_epoch_secs)
+                .unwrap_or_else(|| {
+                    entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                });
             let dead = meta.as_ref().is_some_and(|m| !m.worktree_root.exists());
             let bytes = dir_size_bytes(&p, &mut budget, &mut incomplete);
             cands.push((p, is_snap, bytes, last_used, dead));
@@ -4868,9 +6704,11 @@ fn gc_verify_cache_in(cache_base: &Path, max_bytes: u64, remove_all: bool) -> Re
         if remove_all || dead || over_cap {
             match try_cache_lease_inner(&path, is_snap, false, false) {
                 Ok(Some(lease)) => {
-                    let refreshed = !remove_all && read_cache_entry_meta(&path).is_some_and(|m| {
-                        m.last_used_epoch_secs > scanned_lu || (dead && m.worktree_root.exists() && !over_cap)
-                    });
+                    let refreshed = !remove_all
+                        && read_cache_entry_meta(&path).is_some_and(|m| {
+                            m.last_used_epoch_secs > scanned_lu
+                                || (dead && m.worktree_root.exists() && !over_cap)
+                        });
                     if refreshed {
                         report.remaining_dirs += 1;
                     } else if !path.exists() {
@@ -4897,7 +6735,10 @@ fn gc_verify_cache_in(cache_base: &Path, max_bytes: u64, remove_all: bool) -> Re
 }
 
 pub fn gc_verify_cache_default() -> Result<VerifyCacheGcReport> {
-    let cap = std::env::var("OLEM_VERIFY_CACHE_MAX_BYTES").ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_VERIFY_CACHE_MAX_BYTES);
+    let cap = std::env::var("OLEM_VERIFY_CACHE_MAX_BYTES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_VERIFY_CACHE_MAX_BYTES);
     gc_verify_cache(cap, false)
 }
 
@@ -4918,8 +6759,10 @@ fn clone_or_copy_with_meta(
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        if let (Ok(cs), Ok(cd)) = (CString::new(src.as_os_str().as_bytes()), CString::new(dst.as_os_str().as_bytes()))
-            && unsafe { libc::clonefile(cs.as_ptr(), cd.as_ptr(), 0) } == 0
+        if let (Ok(cs), Ok(cd)) = (
+            CString::new(src.as_os_str().as_bytes()),
+            CString::new(dst.as_os_str().as_bytes()),
+        ) && unsafe { libc::clonefile(cs.as_ptr(), cd.as_ptr(), 0) } == 0
         {
             return Ok(true);
         }
@@ -4932,10 +6775,15 @@ fn clone_or_copy_with_meta(
                 let m_owned;
                 let m_opt = match known_src_meta {
                     Some(m) => Some(m),
-                    None => { m_owned = input.metadata().ok(); m_owned.as_ref() }
+                    None => {
+                        m_owned = input.metadata().ok();
+                        m_owned.as_ref()
+                    }
                 };
                 if let Some(m) = m_opt {
-                    if let Ok(mt) = m.modified() { let _ = output.set_modified(mt); }
+                    if let Ok(mt) = m.modified() {
+                        let _ = output.set_modified(mt);
+                    }
                     let _ = fs::set_permissions(dst, m.permissions());
                 }
                 return Ok(true);
@@ -4944,14 +6792,22 @@ fn clone_or_copy_with_meta(
             let _ = fs::remove_file(dst);
         }
     }
-    fs::copy(src, dst).with_context(|| format!("failed to copy {} -> {}", src.display(), dst.display()))?;
+    fs::copy(src, dst)
+        .with_context(|| format!("failed to copy {} -> {}", src.display(), dst.display()))?;
     let m_owned;
     let m_opt = match known_src_meta {
         Some(m) => Some(m),
-        None => { m_owned = fs::symlink_metadata(src).ok(); m_owned.as_ref() }
+        None => {
+            m_owned = fs::symlink_metadata(src).ok();
+            m_owned.as_ref()
+        }
     };
     if let Some(m) = m_opt {
-        if let Ok(mt) = m.modified() && let Ok(f) = fs::OpenOptions::new().write(true).open(dst) { let _ = f.set_modified(mt); }
+        if let Ok(mt) = m.modified()
+            && let Ok(f) = fs::OpenOptions::new().write(true).open(dst)
+        {
+            let _ = f.set_modified(mt);
+        }
         let _ = fs::set_permissions(dst, m.permissions());
     }
     Ok(false)
@@ -4965,23 +6821,47 @@ mod tests {
     #[cfg(unix)]
     async fn test_run(root: &Path, command: &str, timeout: Duration) -> CommandRunResult {
         let spec = SandboxSpec {
-            seatbelt_profile: None, linux_writable_dirs: vec![], linux_extra_read_dirs: vec![],
-            linux_target_dir: PathBuf::new(), linux_landlock_abi: 0, isolated_tmpdir: None,
-            write_fenced: false, network_isolated: false, label: "test".into(), client_env: BTreeMap::new(),
+            seatbelt_profile: None,
+            linux_writable_dirs: vec![],
+            linux_extra_read_dirs: vec![],
+            linux_target_dir: PathBuf::new(),
+            linux_landlock_abi: 0,
+            isolated_tmpdir: None,
+            write_fenced: false,
+            network_isolated: false,
+            label: "test".into(),
+            client_env: BTreeMap::new(),
         };
-        execute_process_without_queue(&spec, build_sandboxed_command(&spec, command), command, root, root, tokio::time::Instant::now() + timeout).await.unwrap()
+        execute_process_without_queue(
+            &spec,
+            build_sandboxed_command(&spec, command),
+            command,
+            root,
+            root,
+            tokio::time::Instant::now() + timeout,
+        )
+        .await
+        .unwrap()
     }
 
     #[cfg(unix)]
     async fn assert_process_stopped(pid: i32) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
-            if unsafe { libc::kill(pid, 0) } != 0 { return; }
-            #[cfg(target_os = "linux")]
-            if fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, r)| r.trim_start().starts_with('Z'))) {
+            if unsafe { libc::kill(pid, 0) } != 0 {
                 return;
             }
-            assert!(tokio::time::Instant::now() < deadline, "process {pid} still alive");
+            #[cfg(target_os = "linux")]
+            if fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+                s.rsplit_once(')')
+                    .is_some_and(|(_, r)| r.trim_start().starts_with('Z'))
+            }) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "process {pid} still alive"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -4990,15 +6870,41 @@ mod tests {
     #[tokio::test]
     async fn command_deadline_and_cancellation_reap_descendants() {
         let dir = tempdir().unwrap();
-        let out = test_run(dir.path(), "sleep 30 & printf '%s' \"$!\" > pid1; printf leader-finished; exit 0", Duration::from_millis(250)).await;
-        assert!(out.timed_out && out.exit_code == 124 && String::from_utf8_lossy(&out.stdout).contains("leader-finished"));
-        assert_process_stopped(fs::read_to_string(dir.path().join("pid1")).unwrap().parse().unwrap()).await;
+        let out = test_run(
+            dir.path(),
+            "sleep 30 & printf '%s' \"$!\" > pid1; printf leader-finished; exit 0",
+            Duration::from_millis(250),
+        )
+        .await;
+        assert!(
+            out.timed_out
+                && out.exit_code == 124
+                && String::from_utf8_lossy(&out.stdout).contains("leader-finished")
+        );
+        assert_process_stopped(
+            fs::read_to_string(dir.path().join("pid1"))
+                .unwrap()
+                .parse()
+                .unwrap(),
+        )
+        .await;
 
         let root = dir.path().to_path_buf();
-        let task = tokio::spawn(async move { test_run(&root, "sleep 30 & printf '%s' \"$!\" > pid2; wait", Duration::from_secs(30)).await });
+        let task = tokio::spawn(async move {
+            test_run(
+                &root,
+                "sleep 30 & printf '%s' \"$!\" > pid2; wait",
+                Duration::from_secs(30),
+            )
+            .await
+        });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let pid2 = loop {
-            if let Ok(p) = fs::read_to_string(dir.path().join("pid2")).and_then(|t| t.parse::<i32>().map_err(std::io::Error::other)) { break p; }
+            if let Ok(p) = fs::read_to_string(dir.path().join("pid2"))
+                .and_then(|t| t.parse::<i32>().map_err(std::io::Error::other))
+            {
+                break p;
+            }
             assert!(tokio::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
@@ -5010,13 +6916,24 @@ mod tests {
     #[test]
     fn shell_precheck_and_cargo_selection_work() {
         assert!(check_shell_syntax("cargo test --lib").valid);
-        assert!(!check_shell_syntax("if true; then echo hi").valid && !check_shell_syntax("   ").valid);
+        assert!(
+            !check_shell_syntax("if true; then echo hi").valid && !check_shell_syntax("   ").valid
+        );
         let commands = CargoTargetSelection {
-            lib_filters: ["billing", "billing::tests", "other"].map(str::to_string).into(),
+            lib_filters: ["billing", "billing::tests", "other"]
+                .map(str::to_string)
+                .into(),
             bins: ["worker", "server"].map(str::to_string).into(),
             tests: ["checkout"].map(str::to_string).into(),
-        }.commands(" -p store");
-        assert_eq!(commands, vec!["cargo test -p store --lib -- billing other", "cargo test -p store --bin server --bin worker --test checkout"]);
+        }
+        .commands(" -p store");
+        assert_eq!(
+            commands,
+            vec![
+                "cargo test -p store --lib -- billing other",
+                "cargo test -p store --bin server --bin worker --test checkout"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -5024,80 +6941,256 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path().join("repo");
         fs::create_dir_all(root.join("src")).unwrap();
-        Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
-        let (canon_root, common_dir) = (fs::canonicalize(&root).unwrap(), fs::canonicalize(root.join(".git")).unwrap());
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        let (canon_root, common_dir) = (
+            fs::canonicalize(&root).unwrap(),
+            fs::canonicalize(root.join(".git")).unwrap(),
+        );
         let orig_src = "pub fn val() -> i32 { 1 }\n";
         fs::write(canon_root.join("src/lib.rs"), orig_src).unwrap();
-        fs::write(canon_root.join("src/other.rs"), "pub fn other() -> i32 { 2 }\n").unwrap();
-        let expected = BTreeMap::from([("src/lib.rs".into(), blake3::hash(orig_src.as_bytes()).to_hex().to_string())]);
+        fs::write(
+            canon_root.join("src/other.rs"),
+            "pub fn other() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let expected = BTreeMap::from([(
+            "src/lib.rs".into(),
+            blake3::hash(orig_src.as_bytes()).to_hex().to_string(),
+        )]);
 
         let invalid = VerifyRequest {
-            expected_post_apply_hashes: BTreeMap::from([("src/lib.rs".into(), "界".repeat(21) + "a")]),
+            expected_post_apply_hashes: BTreeMap::from([(
+                "src/lib.rs".into(),
+                "界".repeat(21) + "a",
+            )]),
             ..Default::default()
         };
-        let err = run_verify_with_hook(&canon_root, &invalid, None, Some(&|_| panic!("must reject before snapshot"))).await.unwrap_err();
+        let err = run_verify_with_hook(
+            &canon_root,
+            &invalid,
+            None,
+            Some(&|_| panic!("must reject before snapshot")),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("src/lib.rs") && err.to_string().contains("BLAKE3"));
 
-        let mut absolute = VerifyRequest { commands: vec!["echo ok".into()], ..Default::default() };
+        let mut absolute = VerifyRequest {
+            commands: vec!["echo ok".into()],
+            ..Default::default()
+        };
         let source = canon_root.join("src/lib.rs");
-        let hash = blake3::hash(orig_src.as_bytes()).to_hex().to_string().to_uppercase();
-        absolute.expected_post_apply_hashes.insert(source.to_string_lossy().into_owned(), hash.clone());
+        let hash = blake3::hash(orig_src.as_bytes())
+            .to_hex()
+            .to_string()
+            .to_uppercase();
+        absolute
+            .expected_post_apply_hashes
+            .insert(source.to_string_lossy().into_owned(), hash.clone());
         let before = file_stamp_from_meta(&fs::metadata(&source).unwrap());
         let verified = run_verify(&canon_root, &absolute, None).await.unwrap();
         assert!(verified.passed, "{}", verified.output);
-        assert_eq!(verified.input_snapshot_id, compute_input_snapshot_id(&canon_root, &[]).unwrap());
-        assert_eq!(before, file_stamp_from_meta(&fs::metadata(&source).unwrap()));
-        absolute.expected_post_apply_hashes.insert("../outside".into(), hash);
-        let err = run_verify_with_hook(&canon_root, &absolute, None, Some(&|_| panic!("must reject before snapshot"))).await.unwrap_err();
+        assert_eq!(
+            verified.input_snapshot_id,
+            compute_input_snapshot_id(&canon_root, &[]).unwrap()
+        );
+        assert_eq!(
+            before,
+            file_stamp_from_meta(&fs::metadata(&source).unwrap())
+        );
+        absolute
+            .expected_post_apply_hashes
+            .insert("../outside".into(), hash);
+        let err = run_verify_with_hook(
+            &canon_root,
+            &absolute,
+            None,
+            Some(&|_| panic!("must reject before snapshot")),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("../outside"));
 
-        let taint1 = run_verify_with_hook(&canon_root, &VerifyRequest {
-            scope: VerifyScope::Affected, changed_files: vec!["src/lib.rs".into()], commands: vec!["echo ok".into()],
-            expected_post_apply_hashes: expected, ..Default::default()
-        }, None, Some(&|r| fs::write(r.join("src/lib.rs"), "pub fn val() -> i32 { 999 }\n").unwrap())).await.unwrap();
+        let taint1 = run_verify_with_hook(
+            &canon_root,
+            &VerifyRequest {
+                scope: VerifyScope::Affected,
+                changed_files: vec!["src/lib.rs".into()],
+                commands: vec!["echo ok".into()],
+                expected_post_apply_hashes: expected,
+                ..Default::default()
+            },
+            None,
+            Some(&|r| fs::write(r.join("src/lib.rs"), "pub fn val() -> i32 { 999 }\n").unwrap()),
+        )
+        .await
+        .unwrap();
         assert!(taint1.tainted_by_concurrent_edit && !taint1.passed);
 
-        let taint2 = run_verify_with_hook(&canon_root, &VerifyRequest {
-            scope: VerifyScope::Affected, changed_files: vec!["src/lib.rs".into()], commands: vec!["echo ok".into()], ..Default::default()
-        }, None, Some(&|r| fs::write(r.join("src/other.rs"), "pub fn other() -> i32 { 999999 }\n").unwrap())).await.unwrap();
-        assert!(taint2.tainted_by_concurrent_edit && !taint2.passed, "full-worktree freeze taint check must catch edits to unrelated files");
+        let taint2 = run_verify_with_hook(
+            &canon_root,
+            &VerifyRequest {
+                scope: VerifyScope::Affected,
+                changed_files: vec!["src/lib.rs".into()],
+                commands: vec!["echo ok".into()],
+                ..Default::default()
+            },
+            None,
+            Some(&|r| {
+                fs::write(r.join("src/other.rs"), "pub fn other() -> i32 { 999999 }\n").unwrap()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            taint2.tainted_by_concurrent_edit && !taint2.passed,
+            "full-worktree freeze taint check must catch edits to unrelated files"
+        );
 
-        let (pwn_repo, pwn_git) = (canon_root.join("pwned_repo.txt"), common_dir.join("pwned_git.txt"));
-        let rogue_cmd = format!("echo pwn > '{}' || echo pwn > '{}'", pwn_repo.display(), pwn_git.display());
+        let (pwn_repo, pwn_git) = (
+            canon_root.join("pwned_repo.txt"),
+            common_dir.join("pwned_git.txt"),
+        );
+        let rogue_cmd = format!(
+            "echo pwn > '{}' || echo pwn > '{}'",
+            pwn_repo.display(),
+            pwn_git.display()
+        );
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-        let sb_resp = run_verify(&canon_root, &VerifyRequest { scope: VerifyScope::Full, commands: vec![rogue_cmd], ..Default::default() }, None).await.unwrap();
+        let sb_resp = run_verify(
+            &canon_root,
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                commands: vec![rogue_cmd],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
         #[cfg(target_os = "macos")]
-        assert!(!sb_resp.passed && !pwn_repo.exists() && !pwn_git.exists() && sb_resp.write_fenced && sb_resp.sandbox_backend.contains("seatbelt"));
+        assert!(
+            !sb_resp.passed
+                && !pwn_repo.exists()
+                && !pwn_git.exists()
+                && sb_resp.write_fenced
+                && sb_resp.sandbox_backend.contains("seatbelt")
+        );
     }
 
     #[test]
     fn transient_staging_filter_skips_only_olem_atomic_stage_and_keeps_legacy_fixtures() {
-        assert!(is_olem_transient_staging_file(".olem-atomic-stage-1234-1.tmp", false));
-        assert!(!is_olem_transient_staging_file(".olem-atomic-stage-1234-1.tmp", true));
-        assert!(!is_olem_transient_staging_file(".olem-tmp-00000000000000000000000000000000", false));
+        assert!(is_olem_transient_staging_file(
+            ".olem-atomic-stage-1234-1.tmp",
+            false
+        ));
+        assert!(!is_olem_transient_staging_file(
+            ".olem-atomic-stage-1234-1.tmp",
+            true
+        ));
+        assert!(!is_olem_transient_staging_file(
+            ".olem-tmp-00000000000000000000000000000000",
+            false
+        ));
         assert!(!is_olem_transient_staging_file(".olem.toml", false));
         let dir = tempdir().unwrap();
         let root = dir.path();
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
-        fs::write(root.join("src/.olem-tmp-00000000000000000000000000000000"), "tracked fixture\n").unwrap();
-        assert!(Command::new("git").args(["init", "-q"]).current_dir(root).status().unwrap().success());
-        assert!(Command::new("git").args(["add", "--", "."]).current_dir(root).status().unwrap().success());
-        assert!(Command::new("git").args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "init"]).current_dir(root).status().unwrap().success());
+        fs::write(
+            root.join("src/.olem-tmp-00000000000000000000000000000000"),
+            "tracked fixture\n",
+        )
+        .unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["add", "--", "."])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-qm",
+                    "init"
+                ])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
         let base_id = compute_input_snapshot_id(root, &[]).unwrap();
-        fs::write(root.join("src/.olem-atomic-stage-42-9.tmp"), "in-flight atomic write").unwrap();
-        fs::write(root.join("src/.olem-tmp-11111111111111111111111111111111"), "untracked transient").unwrap();
+        fs::write(
+            root.join("src/.olem-atomic-stage-42-9.tmp"),
+            "in-flight atomic write",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/.olem-tmp-11111111111111111111111111111111"),
+            "untracked transient",
+        )
+        .unwrap();
         assert_eq!(compute_input_snapshot_id(root, &[]).unwrap(), base_id);
-        let snap = create_frozen_snapshot_for_repo(root, &discover_repo(root), &[], false, &NodeDependencies::Absent, &[]).unwrap();
+        let snap = create_frozen_snapshot_for_repo(
+            root,
+            &discover_repo(root),
+            &[],
+            false,
+            &NodeDependencies::Absent,
+            &[],
+        )
+        .unwrap();
         assert_eq!(snap.input_snapshot_id, base_id);
-        assert!(snap.temp_dir.path().join("src/.olem-tmp-00000000000000000000000000000000").exists());
-        assert!(!snap.temp_dir.path().join("src/.olem-atomic-stage-42-9.tmp").exists());
-        assert!(!snap.temp_dir.path().join("src/.olem-tmp-11111111111111111111111111111111").exists());
+        assert!(
+            snap.temp_dir
+                .path()
+                .join("src/.olem-tmp-00000000000000000000000000000000")
+                .exists()
+        );
+        assert!(
+            !snap
+                .temp_dir
+                .path()
+                .join("src/.olem-atomic-stage-42-9.tmp")
+                .exists()
+        );
+        assert!(
+            !snap
+                .temp_dir
+                .path()
+                .join("src/.olem-tmp-11111111111111111111111111111111")
+                .exists()
+        );
     }
 
     #[tokio::test]
     async fn node_verify_isolates_node_modules_from_concurrent_workspace_edits() {
-        if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) { return; }
+        if !Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
         let ws = tempdir().unwrap();
         let root = fs::canonicalize(ws.path()).unwrap();
         let sync_dir = tempdir().unwrap();
@@ -5105,10 +7198,26 @@ mod tests {
         let proceed_flag = sync_dir.path().join("host-mutated.flag");
 
         fs::create_dir_all(root.join("node_modules/tiny-calc")).unwrap();
-        fs::write(root.join("node_modules/.package-lock.json"), r#"{"lockfileVersion":3}"#).unwrap();
-        fs::write(root.join("package.json"), r#"{"name":"isolated-nm-e2e","version":"1.0.0","scripts":{"test":"node --test"}}"#).unwrap();
-        fs::write(root.join("node_modules/tiny-calc/package.json"), r#"{"name":"tiny-calc","version":"1.0.0","main":"index.js"}"#).unwrap();
-        fs::write(root.join("node_modules/tiny-calc/index.js"), "module.exports.version = 'v1'; module.exports.triple = (n) => n * 3;\n").unwrap();
+        fs::write(
+            root.join("node_modules/.package-lock.json"),
+            r#"{"lockfileVersion":3}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"isolated-nm-e2e","version":"1.0.0","scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/tiny-calc/package.json"),
+            r#"{"name":"tiny-calc","version":"1.0.0","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/tiny-calc/index.js"),
+            "module.exports.version = 'v1'; module.exports.triple = (n) => n * 3;\n",
+        )
+        .unwrap();
         fs::write(
             root.join("calc.test.cjs"),
             format!(
@@ -5135,54 +7244,130 @@ mod tests {
 
         let root_for_verify = root.clone();
         let verify_task = tokio::spawn(async move {
-            run_verify(&root_for_verify, &VerifyRequest { scope: VerifyScope::Full, ..Default::default() }, None).await
+            run_verify(
+                &root_for_verify,
+                &VerifyRequest {
+                    scope: VerifyScope::Full,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
         });
 
         let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !started_flag.exists() {
             if verify_task.is_finished() {
-                panic!("node verification exited before the startup signal: {:?}", verify_task.await);
+                panic!(
+                    "node verification exited before the startup signal: {:?}",
+                    verify_task.await
+                );
             }
-            assert!(tokio::time::Instant::now() < wait_deadline, "node test did not signal startup");
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "node test did not signal startup"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // Mutate workspace node_modules WHILE verification is running!
-        fs::write(root.join("node_modules/tiny-calc/package.json"), r#"{"name":"tiny-calc","version":"2.0.0","main":"index.js"}"#).unwrap();
-        fs::write(root.join("node_modules/tiny-calc/index.js"), "module.exports.version = 'v2'; module.exports.triple = (n) => n * 999;\n").unwrap();
+        fs::write(
+            root.join("node_modules/tiny-calc/package.json"),
+            r#"{"name":"tiny-calc","version":"2.0.0","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/tiny-calc/index.js"),
+            "module.exports.version = 'v2'; module.exports.triple = (n) => n * 999;\n",
+        )
+        .unwrap();
         fs::write(&proceed_flag, "mutated").unwrap();
 
         let resp1 = verify_task.await.unwrap().unwrap();
-        assert!(resp1.passed && resp1.executed_test_count == Some(1), "isolated node verify failed: {}", resp1.output);
-        assert!(!root.join("node_modules/.cache/probe.txt").exists(), "snapshot .cache write must not leak to host");
+        assert!(
+            resp1.passed && resp1.executed_test_count == Some(1),
+            "isolated node verify failed: {}",
+            resp1.output
+        );
+        assert!(
+            !root.join("node_modules/.cache/probe.txt").exists(),
+            "snapshot .cache write must not leak to host"
+        );
 
         // Second verification after dependency change must rebuild the dependency snapshot and observe v2.
         fs::write(
             root.join("calc.test.cjs"),
             "const { test } = require('node:test');\nconst assert = require('node:assert/strict');\nconst calc = require('tiny-calc');\ntest('sees updated v2 dependency', () => { assert.equal(calc.version, 'v2'); assert.equal(calc.triple(2), 1998); assert.ok(!require('node:fs').existsSync('node_modules/.cache/probe.txt')); });\n",
         ).unwrap();
-        let resp2 = run_verify(&root, &VerifyRequest { scope: VerifyScope::Full, ..Default::default() }, None).await.unwrap();
-        assert!(resp2.passed && resp2.executed_test_count == Some(1), "rebuilt node dep verify failed: {}", resp2.output);
-        assert_eq!(resp2.input_snapshot_id, compute_input_snapshot_id(&root, &[]).unwrap());
-        fs::write(root.join("node_modules/tiny-calc/index.js"), "module.exports.version = 'v2'; module.exports.triple = (n) => n * 4;\n").unwrap();
-        assert_ne!(resp2.input_snapshot_id, compute_input_snapshot_id(&root, &[]).unwrap());
+        let resp2 = run_verify(
+            &root,
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            resp2.passed && resp2.executed_test_count == Some(1),
+            "rebuilt node dep verify failed: {}",
+            resp2.output
+        );
+        assert_eq!(
+            resp2.input_snapshot_id,
+            compute_input_snapshot_id(&root, &[]).unwrap()
+        );
+        fs::write(
+            root.join("node_modules/tiny-calc/index.js"),
+            "module.exports.version = 'v2'; module.exports.triple = (n) => n * 4;\n",
+        )
+        .unwrap();
+        assert_ne!(
+            resp2.input_snapshot_id,
+            compute_input_snapshot_id(&root, &[]).unwrap()
+        );
 
         // Concurrent node_modules edit DURING the freeze window must trigger taint detection.
         let taint = run_verify_with_hook(
             &root,
-            &VerifyRequest { scope: VerifyScope::Full, commands: vec!["echo ok".into()], ..Default::default() },
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                commands: vec!["echo ok".into()],
+                ..Default::default()
+            },
             None,
             Some(&|r| {
-                fs::write(r.join("node_modules/tiny-calc/index.js"), "module.exports.triple = () => 0;\n").unwrap();
+                fs::write(
+                    r.join("node_modules/tiny-calc/index.js"),
+                    "module.exports.triple = () => 0;\n",
+                )
+                .unwrap();
             }),
-        ).await.unwrap();
-        assert!(taint.tainted_by_concurrent_edit && !taint.passed, "concurrent node_modules mutation during freeze must taint verify");
+        )
+        .await
+        .unwrap();
+        assert!(
+            taint.tainted_by_concurrent_edit && !taint.passed,
+            "concurrent node_modules mutation during freeze must taint verify"
+        );
 
         let oversized = root.join("node_modules/large-fixture");
-        fs::File::create(&oversized).unwrap().set_len(NODE_DEPS_MAX_BYTES + 1).unwrap();
-        let check = VerifyRequest { commands: vec!["echo ok".into()], ..Default::default() };
+        fs::File::create(&oversized)
+            .unwrap()
+            .set_len(NODE_DEPS_MAX_BYTES + 1)
+            .unwrap();
+        let check = VerifyRequest {
+            commands: vec!["echo ok".into()],
+            ..Default::default()
+        };
         let shared = run_verify(&root, &check, None).await.unwrap();
         assert!(shared.passed && !shared.snapshot_isolated);
-        assert!(shared.uncovered_scope.iter().any(|note| note.contains("byte limit")));
+        assert!(
+            shared
+                .uncovered_scope
+                .iter()
+                .any(|note| note.contains("byte limit"))
+        );
         fs::remove_file(oversized).unwrap();
         let isolated = run_verify(&root, &check, None).await.unwrap();
         assert!(isolated.passed && isolated.snapshot_isolated);
@@ -5192,45 +7377,131 @@ mod tests {
     #[test]
     fn multi_toolchain_planners_and_test_count_parsers_work() {
         let go_dir = tempdir().unwrap();
-        fs::write(go_dir.path().join("go.mod"), "module example.com/m\n\ngo 1.21\n").unwrap();
-        let go_plan = resolve_verify_plan(go_dir.path(), go_dir.path(), &VerifyRequest { changed_files: vec!["pkg/util/util.go".into()], ..Default::default() }).unwrap();
+        fs::write(
+            go_dir.path().join("go.mod"),
+            "module example.com/m\n\ngo 1.21\n",
+        )
+        .unwrap();
+        let go_plan = resolve_verify_plan(
+            go_dir.path(),
+            go_dir.path(),
+            &VerifyRequest {
+                changed_files: vec!["pkg/util/util.go".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(go_plan.toolchain == "go" && go_plan.commands[0].contains("./pkg/util"));
-        assert_eq!(parse_executed_test_count("go", "?   \texample.com/m\t[no test files]\n"), Some(0));
+        assert_eq!(
+            parse_executed_test_count("go", "?   \texample.com/m\t[no test files]\n"),
+            Some(0)
+        );
 
         let mdir = tempdir().unwrap();
         fs::write(mdir.path().join("pom.xml"), "<project></project>\n").unwrap();
         fs::create_dir_all(mdir.path().join("src/test/java/com/acme")).unwrap();
-        fs::write(mdir.path().join("src/test/java/com/acme/OrderServiceTest.java"), "package com.acme; class OrderServiceTest {}\n").unwrap();
-        let mplan = resolve_verify_plan_with_net(mdir.path(), mdir.path(), &VerifyRequest {
-            scope: VerifyScope::Affected, changed_files: vec!["src/main/java/com/acme/OrderServiceImpl.java".into()], ..Default::default()
-        }, false).unwrap();
+        fs::write(
+            mdir.path()
+                .join("src/test/java/com/acme/OrderServiceTest.java"),
+            "package com.acme; class OrderServiceTest {}\n",
+        )
+        .unwrap();
+        let mplan = resolve_verify_plan_with_net(
+            mdir.path(),
+            mdir.path(),
+            &VerifyRequest {
+                scope: VerifyScope::Affected,
+                changed_files: vec!["src/main/java/com/acme/OrderServiceImpl.java".into()],
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
         assert!(mplan.toolchain == "maven" && mplan.commands[0].contains("mvn -B -o test"));
-        assert_eq!(parse_executed_test_count("maven", "[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0\n"), Some(7));
-        assert_eq!(parse_executed_test_count("gradle", "5 tests completed, 1 failed\n"), Some(5));
-        assert_eq!(parse_executed_test_count("ctest", "100% tests passed, 0 tests failed out of 4\n"), Some(4));
-        assert_eq!(infer_toolchain_from_commands(&["cargo test --workspace".into()]), Some("cargo"));
-        assert_eq!(infer_toolchain_from_commands(&["pytest -q".into()]), Some("pytest"));
-        assert_eq!(infer_toolchain_from_commands(&["python3 -B -m unittest -v".into()]), Some("unittest"));
-        assert_eq!(parse_executed_test_count("unittest", "Ran 3 tests in 0.002s\n\nOK\n"), Some(3));
-        assert_eq!(parse_executed_test_count("unittest", "Ran 0 tests in 0.000s\n\nNO TESTS RAN\n"), Some(0));
+        assert_eq!(
+            parse_executed_test_count(
+                "maven",
+                "[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0\n"
+            ),
+            Some(7)
+        );
+        assert_eq!(
+            parse_executed_test_count("gradle", "5 tests completed, 1 failed\n"),
+            Some(5)
+        );
+        assert_eq!(
+            parse_executed_test_count("ctest", "100% tests passed, 0 tests failed out of 4\n"),
+            Some(4)
+        );
+        assert_eq!(
+            infer_toolchain_from_commands(&["cargo test --workspace".into()]),
+            Some("cargo")
+        );
+        assert_eq!(
+            infer_toolchain_from_commands(&["pytest -q".into()]),
+            Some("pytest")
+        );
+        assert_eq!(
+            infer_toolchain_from_commands(&["python3 -B -m unittest -v".into()]),
+            Some("unittest")
+        );
+        assert_eq!(
+            parse_executed_test_count("unittest", "Ran 3 tests in 0.002s\n\nOK\n"),
+            Some(3)
+        );
+        assert_eq!(
+            parse_executed_test_count("unittest", "Ran 0 tests in 0.000s\n\nNO TESTS RAN\n"),
+            Some(0)
+        );
 
         let py_dir = tempdir().unwrap();
-        fs::write(py_dir.path().join("paging.py"), "def page_count(t, s): return (t + s - 1) // s\n").unwrap();
+        fs::write(
+            py_dir.path().join("paging.py"),
+            "def page_count(t, s): return (t + s - 1) // s\n",
+        )
+        .unwrap();
         fs::write(py_dir.path().join("test_paging.py"), "import unittest\n").unwrap();
-        let py_plan = resolve_verify_plan(py_dir.path(), py_dir.path(), &VerifyRequest {
-            scope: VerifyScope::Affected, changed_files: vec!["paging.py".into()], ..Default::default()
-        }).unwrap();
+        let py_plan = resolve_verify_plan(
+            py_dir.path(),
+            py_dir.path(),
+            &VerifyRequest {
+                scope: VerifyScope::Affected,
+                changed_files: vec!["paging.py".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(py_plan.toolchain, "unittest");
-        assert!(py_plan.commands[0].contains("unittest") && py_plan.commands[0].contains("test_paging.py"));
-        let py_full = resolve_verify_plan(py_dir.path(), py_dir.path(), &VerifyRequest::default()).unwrap();
+        assert!(
+            py_plan.commands[0].contains("unittest")
+                && py_plan.commands[0].contains("test_paging.py")
+        );
+        let py_full =
+            resolve_verify_plan(py_dir.path(), py_dir.path(), &VerifyRequest::default()).unwrap();
         assert_eq!(py_full.toolchain, "unittest");
-        assert!(py_full.commands[0].contains("unittest") && py_full.commands[0].contains("test_paging.py"));
+        assert!(
+            py_full.commands[0].contains("unittest")
+                && py_full.commands[0].contains("test_paging.py")
+        );
         let empty_dir = tempdir().unwrap();
         fs::write(empty_dir.path().join("notes.txt"), "hello\n").unwrap();
-        assert!(resolve_verify_plan(empty_dir.path(), empty_dir.path(), &VerifyRequest::default()).is_none());
+        assert!(
+            resolve_verify_plan(
+                empty_dir.path(),
+                empty_dir.path(),
+                &VerifyRequest::default()
+            )
+            .is_none()
+        );
 
-        assert_eq!(infer_toolchain_from_commands(&["go test ./...".into()]), Some("go"));
-        assert_eq!(infer_toolchain_from_commands(&["npm test".into()]), Some("node"));
+        assert_eq!(
+            infer_toolchain_from_commands(&["go test ./...".into()]),
+            Some("go")
+        );
+        assert_eq!(
+            infer_toolchain_from_commands(&["npm test".into()]),
+            Some("node")
+        );
         assert_eq!(infer_toolchain_from_commands(&["echo ok".into()]), None);
     }
 
@@ -5252,7 +7523,11 @@ mod tests {
             ..Default::default()
         };
         let resp2 = run_verify(dir.path(), &non_test_req, None).await.unwrap();
-        assert!(resp2.passed && !resp2.zero_tests_executed, "non-test custom command must pass: {}", resp2.output);
+        assert!(
+            resp2.passed && !resp2.zero_tests_executed,
+            "non-test custom command must pass: {}",
+            resp2.output
+        );
         assert_eq!(resp2.executed_test_count, None);
     }
 
@@ -5262,9 +7537,23 @@ mod tests {
         let dir = tempdir().unwrap();
         let (root, fake_home) = (dir.path(), dir.path().join("fake_home"));
         fs::create_dir_all(&fake_home).unwrap();
-        let profile = build_sandbox_spec_with_network(root, root, &root.join("snap"), &root.join("target"), "apfs", false, Some(fake_home.to_str().unwrap()))
-            .seatbelt_profile.expect("macOS seatbelt profile");
-        for needle in ["/.m2/repository\")", "/.gradle/caches\")", "/.git-credentials\"))", "/.m2/settings.xml\"))"] {
+        let profile = build_sandbox_spec_with_network(
+            root,
+            root,
+            &root.join("snap"),
+            &root.join("target"),
+            "apfs",
+            false,
+            Some(fake_home.to_str().unwrap()),
+        )
+        .seatbelt_profile
+        .expect("macOS seatbelt profile");
+        for needle in [
+            "/.m2/repository\")",
+            "/.gradle/caches\")",
+            "/.git-credentials\"))",
+            "/.m2/settings.xml\"))",
+        ] {
             assert!(profile.contains(needle), "missing {needle}");
         }
     }
@@ -5275,10 +7564,17 @@ mod tests {
         let dead_entry = cache.path().join("verify/dead-entry");
         fs::create_dir_all(&dead_entry).unwrap();
         fs::write(dead_entry.join("blob.bin"), vec![1u8; 4096]).unwrap();
-        write_cache_entry_meta(&dead_entry, &VerifyCacheEntryMeta {
-            worktree_root: cache.path().join("missing-wt"), repo_id: "r1".into(), worktree_id: "w1".into(), last_used_epoch_secs: 1,
-        });
-        let report = gc_verify_cache_in(cache.path(), DEFAULT_VERIFY_CACHE_MAX_BYTES, false).unwrap();
+        write_cache_entry_meta(
+            &dead_entry,
+            &VerifyCacheEntryMeta {
+                worktree_root: cache.path().join("missing-wt"),
+                repo_id: "r1".into(),
+                worktree_id: "w1".into(),
+                last_used_epoch_secs: 1,
+            },
+        );
+        let report =
+            gc_verify_cache_in(cache.path(), DEFAULT_VERIFY_CACHE_MAX_BYTES, false).unwrap();
         assert_eq!(report.removed_dirs, 1);
         assert!(!dead_entry.exists());
     }
@@ -5302,19 +7598,35 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&fake_tsc, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        fs::write(root.join("apps/web/src/dto.ts"), "export const x: number = 'TYPE_ERROR';\n").unwrap();
+        fs::write(
+            root.join("apps/web/src/dto.ts"),
+            "export const x: number = 'TYPE_ERROR';\n",
+        )
+        .unwrap();
 
         let req = VerifyRequest {
             commands: vec!["cd apps/web && ./node_modules/.bin/tsc --noEmit".into()],
             ..Default::default()
         };
         let fail_resp = run_verify(&root, &req, None).await.unwrap();
-        assert!(!fail_resp.passed && fail_resp.snapshot_isolated, "expected type error failure: {}", fail_resp.output);
+        assert!(
+            !fail_resp.passed && fail_resp.snapshot_isolated,
+            "expected type error failure: {}",
+            fail_resp.output
+        );
         assert!(fail_resp.output.contains("TS2322"));
 
-        fs::write(root.join("apps/web/src/dto.ts"), "export const x: number = 42;\n").unwrap();
+        fs::write(
+            root.join("apps/web/src/dto.ts"),
+            "export const x: number = 42;\n",
+        )
+        .unwrap();
         let pass_resp = run_verify(&root, &req, None).await.unwrap();
-        assert!(pass_resp.passed && pass_resp.snapshot_isolated, "expected pass: {}", pass_resp.output);
+        assert!(
+            pass_resp.passed && pass_resp.snapshot_isolated,
+            "expected pass: {}",
+            pass_resp.output
+        );
     }
 
     #[tokio::test]
@@ -5331,7 +7643,10 @@ mod tests {
             timed_out: false,
         };
         append_cleaned_command_output(&mut out, "cargo test", &clean_run, target_dir, snap_dir);
-        assert_eq!(out, "$ cargo test\nrunning 3 tests\ntest a ... ok\ntest b ... ok\n");
+        assert_eq!(
+            out,
+            "$ cargo test\nrunning 3 tests\ntest a ... ok\ntest b ... ok\n"
+        );
 
         let mut out_paths = String::new();
         let noisy_stderr = format!(
@@ -5347,7 +7662,13 @@ mod tests {
             stderr: noisy_stderr.into_bytes(),
             timed_out: false,
         };
-        append_cleaned_command_output(&mut out_paths, "cargo test --all", &path_run, target_dir, snap_dir);
+        append_cleaned_command_output(
+            &mut out_paths,
+            "cargo test --all",
+            &path_run,
+            target_dir,
+            snap_dir,
+        );
         assert!(!out_paths.contains("/tmp/olem-cache/verify/slot-1/target"));
         assert!(!out_paths.contains("/tmp/olem-cache/snapshots/slot-1/worktree"));
         assert!(out_paths.contains("<olem-verify-cache>/debug/deps/libfoo.rlib"));
@@ -5357,7 +7678,11 @@ mod tests {
         // 2. Segmented phase timings + persistent snapshot reuse + skipping unchanged manifest rewrite
         let ws = tempdir().unwrap();
         let root = fs::canonicalize(ws.path()).unwrap();
-        Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
         fs::create_dir_all(root.join("src")).unwrap();
         let old_mtime = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         for idx in 0..8 {
@@ -5372,7 +7697,9 @@ mod tests {
         };
         let r1 = run_verify(&root, &req, None).await.unwrap();
         assert!(r1.passed);
-        let pt1 = r1.phase_timings.expect("phase_timings populated on first run");
+        let pt1 = r1
+            .phase_timings
+            .expect("phase_timings populated on first run");
         assert_eq!(pt1.scanned_files, 8);
         assert_eq!(pt1.reused_files, 0);
         assert!(pt1.rehashed_bytes > 0);
@@ -5382,7 +7709,11 @@ mod tests {
         let repo = discover_repo(&root);
         let slot_manifest = olem_cache_root()
             .join("snapshots")
-            .join(format!("{}-{}", &repo.repo_id[..12], &repo.worktree_id[..8]))
+            .join(format!(
+                "{}-{}",
+                &repo.repo_id[..12],
+                &repo.worktree_id[..8]
+            ))
             .join(".snap-manifest.json");
         let manifest_meta_1 = fs::symlink_metadata(&slot_manifest).ok();
 
@@ -5395,10 +7726,18 @@ mod tests {
 
         let r2 = run_verify(&root, &req, None).await.unwrap();
         assert!(r2.passed);
-        let pt2 = r2.phase_timings.expect("phase_timings populated on warm run");
+        let pt2 = r2
+            .phase_timings
+            .expect("phase_timings populated on warm run");
         assert_eq!(pt2.scanned_files, 8);
-        assert_eq!(pt2.reused_files, 8, "all 8 backdated files should reuse persistent snapshot");
-        assert_eq!(pt2.rehashed_bytes, 0, "unchanged backdated files should skip rehashing");
+        assert_eq!(
+            pt2.reused_files, 8,
+            "all 8 backdated files should reuse persistent snapshot"
+        );
+        assert_eq!(
+            pt2.rehashed_bytes, 0,
+            "unchanged backdated files should skip rehashing"
+        );
         if slot_manifest.exists() {
             let m2 = fs::symlink_metadata(&slot_manifest).unwrap();
             assert_eq!(
@@ -5410,25 +7749,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_reuse_detects_same_mtime_replacement_inplace_overwrite_and_rebuilds_legacy_manifest() {
+    async fn snapshot_reuse_detects_same_mtime_replacement_inplace_overwrite_and_rebuilds_legacy_manifest()
+     {
         use std::io::{Seek, SeekFrom, Write};
 
         let ws = tempdir().unwrap();
         let root = fs::canonicalize(ws.path()).unwrap();
-        Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
 
         let pass_py = "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(1, 1)\n";
         let fail_py = "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(1, 2)\n";
-        assert_eq!(pass_py.len(), fail_py.len(), "repro requires identical byte length");
+        assert_eq!(
+            pass_py.len(),
+            fail_py.len(),
+            "repro requires identical byte length"
+        );
 
         let test_file = root.join("test_repro.py");
         let old_mtime = std::time::SystemTime::now() - Duration::from_secs(300);
-        let req = VerifyRequest { scope: VerifyScope::Full, ..Default::default() };
+        let req = VerifyRequest {
+            scope: VerifyScope::Full,
+            ..Default::default()
+        };
 
         // 1. Original file (backdated 5 min) -> PASS
         fs::write(&test_file, pass_py).unwrap();
         let orig_perms = fs::metadata(&test_file).unwrap().permissions();
-        fs::OpenOptions::new().write(true).open(&test_file).unwrap().set_modified(old_mtime).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&test_file)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
         let r1 = run_verify(&root, &req, None).await.unwrap();
         assert!(r1.passed, "initial pass expected: {}", r1.output);
         let pt1 = r1.phase_timings.as_ref().unwrap();
@@ -5448,21 +7804,48 @@ mod tests {
         fs::remove_file(&test_file).unwrap();
         fs::write(&test_file, fail_py).unwrap();
         fs::set_permissions(&test_file, orig_perms.clone()).unwrap();
-        fs::OpenOptions::new().write(true).open(&test_file).unwrap().set_modified(old_mtime).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&test_file)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
         let r_replaced = run_verify(&root, &req, None).await.unwrap();
-        assert!(!r_replaced.passed, "same-size same-mtime replacement must run new failing content: {}", r_replaced.output);
+        assert!(
+            !r_replaced.passed,
+            "same-size same-mtime replacement must run new failing content: {}",
+            r_replaced.output
+        );
         assert_ne!(r_replaced.input_snapshot_id, r1.input_snapshot_id);
-        assert_eq!(r_replaced.phase_timings.as_ref().unwrap().rehashed_bytes, fail_py.len() as u64);
+        assert_eq!(
+            r_replaced.phase_timings.as_ref().unwrap().rehashed_bytes,
+            fail_py.len() as u64
+        );
 
         // 4. Preserved timestamp replacement with identical failing content -> rehashes, keeps same snapshot ID
         fs::remove_file(&test_file).unwrap();
         fs::write(&test_file, fail_py).unwrap();
         fs::set_permissions(&test_file, orig_perms.clone()).unwrap();
-        fs::OpenOptions::new().write(true).open(&test_file).unwrap().set_modified(old_mtime).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&test_file)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
         let r_same_content = run_verify(&root, &req, None).await.unwrap();
         assert!(!r_same_content.passed);
-        assert_eq!(r_same_content.input_snapshot_id, r_replaced.input_snapshot_id);
-        assert_eq!(r_same_content.phase_timings.as_ref().unwrap().rehashed_bytes, fail_py.len() as u64);
+        assert_eq!(
+            r_same_content.input_snapshot_id,
+            r_replaced.input_snapshot_id
+        );
+        assert_eq!(
+            r_same_content
+                .phase_timings
+                .as_ref()
+                .unwrap()
+                .rehashed_bytes,
+            fail_py.len() as u64
+        );
 
         // 5. In-place overwrite (same inode, same length, preserved mtime) back to passing content -> MUST detect via ctime and PASS
         {
@@ -5472,20 +7855,34 @@ mod tests {
             f.set_modified(old_mtime).unwrap();
         }
         let r_inplace = run_verify(&root, &req, None).await.unwrap();
-        assert!(r_inplace.passed, "in-place same-mtime edit must be detected via ctime: {}", r_inplace.output);
+        assert!(
+            r_inplace.passed,
+            "in-place same-mtime edit must be detected via ctime: {}",
+            r_inplace.output
+        );
         assert_eq!(r_inplace.input_snapshot_id, r1.input_snapshot_id);
-        assert_eq!(r_inplace.phase_timings.as_ref().unwrap().rehashed_bytes, pass_py.len() as u64);
+        assert_eq!(
+            r_inplace.phase_timings.as_ref().unwrap().rehashed_bytes,
+            pass_py.len() as u64
+        );
 
         // 6. Legacy v1 manifest without required version/identity fields rebuilds cleanly
         let repo = discover_repo(&root);
         let slot_manifest = olem_cache_root()
             .join("snapshots")
-            .join(format!("{}-{}", &repo.repo_id[..12], &repo.worktree_id[..8]))
+            .join(format!(
+                "{}-{}",
+                &repo.repo_id[..12],
+                &repo.worktree_id[..8]
+            ))
             .join(".snap-manifest.json");
         fs::write(&slot_manifest, r#"{"files":{},"restricted_dirs":[]}"#).unwrap();
         let r_rebuilt = run_verify(&root, &req, None).await.unwrap();
         assert!(r_rebuilt.passed);
-        assert_eq!(r_rebuilt.phase_timings.as_ref().unwrap().rehashed_bytes, pass_py.len() as u64);
+        assert_eq!(
+            r_rebuilt.phase_timings.as_ref().unwrap().rehashed_bytes,
+            pass_py.len() as u64
+        );
     }
 
     #[tokio::test]
@@ -5518,7 +7915,10 @@ mod tests {
         .unwrap();
         assert!(check_resp.passed && check_resp.commands_succeeded);
         assert_eq!(check_resp.executed_test_count, None);
-        assert_eq!(check_resp.verified_scope, olem_proto::VerifiedCoverage::ExplicitCommands);
+        assert_eq!(
+            check_resp.verified_scope,
+            olem_proto::VerifiedCoverage::ExplicitCommands
+        );
         assert!(!check_resp.uncovered_scope.is_empty());
         assert!(check_resp.output.contains("verified=explicit_commands"));
         assert!(!check_resp.output.contains("no need to re-run tests"));
@@ -5537,19 +7937,28 @@ mod tests {
         .unwrap();
         assert!(!zero_resp.passed && zero_resp.commands_succeeded && zero_resp.zero_tests_executed);
         assert_eq!(zero_resp.executed_test_count, Some(0));
-        assert_eq!(zero_resp.verified_scope, olem_proto::VerifiedCoverage::Uncovered);
+        assert_eq!(
+            zero_resp.verified_scope,
+            olem_proto::VerifiedCoverage::Uncovered
+        );
         assert!(!zero_resp.uncovered_scope.is_empty());
 
         // 3. Automatic `scope: Full` runs the failing unit test and fails with exit 101
         let full_fail = run_verify(
             &root,
-            &VerifyRequest { scope: VerifyScope::Full, ..Default::default() },
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                ..Default::default()
+            },
             None,
         )
         .await
         .unwrap();
         assert!(!full_fail.passed && full_fail.exit_code == 101);
-        assert_eq!(full_fail.verified_scope, olem_proto::VerifiedCoverage::Uncovered);
+        assert_eq!(
+            full_fail.verified_scope,
+            olem_proto::VerifiedCoverage::Uncovered
+        );
     }
 
     #[tokio::test]
@@ -5583,7 +7992,11 @@ mod tests {
         )
         .unwrap();
         // Non-package directory (no __init__.py) importing sibling helper
-        fs::write(root.join("sub_no_init/helper.py"), "def triple(x): return x * 3\n").unwrap();
+        fs::write(
+            root.join("sub_no_init/helper.py"),
+            "def triple(x): return x * 3\n",
+        )
+        .unwrap();
         fs::write(
             root.join("sub_no_init/helper_test.py"),
             "import unittest\nfrom helper import triple\nclass SubTest(unittest.TestCase):\n    def test_triple(self): self.assertEqual(triple(3), 9)\n",
@@ -5592,13 +8005,25 @@ mod tests {
 
         let full_fail = run_verify(
             &root,
-            &VerifyRequest { scope: VerifyScope::Full, ..Default::default() },
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                ..Default::default()
+            },
             None,
         )
         .await
         .unwrap();
-        assert!(!full_fail.passed && full_fail.exit_code == 1, "math_test.py failure must fail full verify: {}", full_fail.output);
-        assert_eq!(full_fail.executed_test_count, Some(4), "expected 4 deduplicated tests: {}", full_fail.output);
+        assert!(
+            !full_fail.passed && full_fail.exit_code == 1,
+            "math_test.py failure must fail full verify: {}",
+            full_fail.output
+        );
+        assert_eq!(
+            full_fail.executed_test_count,
+            Some(4),
+            "expected 4 deduplicated tests: {}",
+            full_fail.output
+        );
 
         // Fix math_test.py -> all 4 deduplicated tests pass
         fs::write(
@@ -5608,21 +8033,34 @@ mod tests {
         .unwrap();
         let full_pass = run_verify(
             &root,
-            &VerifyRequest { scope: VerifyScope::Full, ..Default::default() },
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                ..Default::default()
+            },
             None,
         )
         .await
         .unwrap();
-        assert!(full_pass.passed, "expected pass after fix: {}", full_pass.output);
+        assert!(
+            full_pass.passed,
+            "expected pass after fix: {}",
+            full_pass.output
+        );
         assert_eq!(full_pass.executed_test_count, Some(4));
-        assert_eq!(full_pass.verified_scope, olem_proto::VerifiedCoverage::FullSuite);
+        assert_eq!(
+            full_pass.verified_scope,
+            olem_proto::VerifiedCoverage::FullSuite
+        );
 
         // Zero-case unittest file -> uncovered zero_tests_executed
         let empty_py = tempdir().unwrap();
         fs::write(empty_py.path().join("only_test.py"), "import unittest\n").unwrap();
         let zero_py = run_verify(
             empty_py.path(),
-            &VerifyRequest { scope: VerifyScope::Full, ..Default::default() },
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                ..Default::default()
+            },
             None,
         )
         .await
@@ -5654,13 +8092,27 @@ mod tests {
 
         let fail_doc = run_verify(
             &root,
-            &VerifyRequest { scope: VerifyScope::Full, ..Default::default() },
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                ..Default::default()
+            },
             None,
         )
         .await
         .unwrap();
-        assert!(!fail_doc.passed && fail_doc.exit_code == 101, "README doctest failure must be caught: {}", fail_doc.output);
-        assert!(fail_doc.executed_targets.iter().any(|c| c.contains("--doc")), "{:?}", fail_doc.executed_targets);
+        assert!(
+            !fail_doc.passed && fail_doc.exit_code == 101,
+            "README doctest failure must be caught: {}",
+            fail_doc.output
+        );
+        assert!(
+            fail_doc
+                .executed_targets
+                .iter()
+                .any(|c| c.contains("--doc")),
+            "{:?}",
+            fail_doc.executed_targets
+        );
 
         // Explicit `doctest = false` in Cargo.toml is respected
         fs::write(
@@ -5670,20 +8122,36 @@ mod tests {
         .unwrap();
         let disabled_doc = run_verify(
             &root,
-            &VerifyRequest { scope: VerifyScope::Full, ..Default::default() },
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                ..Default::default()
+            },
             None,
         )
         .await
         .unwrap();
-        assert!(disabled_doc.passed, "doctest = false must skip doctests: {}", disabled_doc.output);
-        assert!(!disabled_doc.executed_targets.iter().any(|c| c.contains("--doc")));
+        assert!(
+            disabled_doc.passed,
+            "doctest = false must skip doctests: {}",
+            disabled_doc.output
+        );
+        assert!(
+            !disabled_doc
+                .executed_targets
+                .iter()
+                .any(|c| c.contains("--doc"))
+        );
     }
 
     #[tokio::test]
     async fn dependency_baseline_isolates_test_tampering_version_switches_and_subproject_removal() {
         let ws = tempdir().unwrap();
         let root = fs::canonicalize(ws.path()).unwrap();
-        Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
         let dep_dir = root.join("web/node_modules/example");
         fs::create_dir_all(&dep_dir).unwrap();
         let dep_file = dep_dir.join("index.js");
@@ -5709,7 +8177,10 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join("expected_dep.txt"), "v1\n").unwrap();
-        let req = VerifyRequest { scope: VerifyScope::Full, ..Default::default() };
+        let req = VerifyRequest {
+            scope: VerifyScope::Full,
+            ..Default::default()
+        };
 
         // 1. First run: populates baseline, test passes and tampers with snapshot copy (restoring mtime!)
         let r1 = run_verify(&root, &req, None).await.unwrap();
@@ -5718,7 +8189,11 @@ mod tests {
 
         // 2. Second run: must NOT leak tampered snapshot node_modules from r1; baseline remains v1
         let r2 = run_verify(&root, &req, None).await.unwrap();
-        assert!(r2.passed, "tampered snapshot dependency leaked into r2: {}", r2.output);
+        assert!(
+            r2.passed,
+            "tampered snapshot dependency leaked into r2: {}",
+            r2.output
+        );
         let pt2 = r2.phase_timings.as_ref().unwrap();
         assert_eq!(pt2.dep_scanned_files, 1);
         assert_eq!(pt2.dep_reused_files, 1);
@@ -5727,13 +8202,21 @@ mod tests {
         fs::write(&dep_file, "v2_upgraded\n").unwrap();
         fs::write(root.join("expected_dep.txt"), "v2_upgraded\n").unwrap();
         let r3 = run_verify(&root, &req, None).await.unwrap();
-        assert!(r3.passed, "version upgrade not reflected in snapshot: {}", r3.output);
+        assert!(
+            r3.passed,
+            "version upgrade not reflected in snapshot: {}",
+            r3.output
+        );
 
         // 4. Delete subproject dependencies -> snapshot removes web/node_modules cleanly
         fs::remove_dir_all(root.join("web/node_modules")).unwrap();
         fs::write(root.join("expected_dep.txt"), "ABSENT").unwrap();
         let r4 = run_verify(&root, &req, None).await.unwrap();
-        assert!(r4.passed, "removed subproject node_modules persisted in snapshot: {}", r4.output);
+        assert!(
+            r4.passed,
+            "removed subproject node_modules persisted in snapshot: {}",
+            r4.output
+        );
         assert_eq!(r4.phase_timings.as_ref().unwrap().dep_scanned_files, 0);
     }
 
@@ -5744,14 +8227,29 @@ mod tests {
             let mut rest = text;
             while !rest.is_empty() {
                 match (rest.find(n1), rest.find(n2)) {
-                    (None, None) => { out.push_str(rest); break; }
-                    (Some(i1), None) => { out.push_str(&rest[..i1]); out.push_str(r1); rest = &rest[i1 + n1.len()..]; }
-                    (None, Some(i2)) => { out.push_str(&rest[..i2]); out.push_str(r2); rest = &rest[i2 + n2.len()..]; }
+                    (None, None) => {
+                        out.push_str(rest);
+                        break;
+                    }
+                    (Some(i1), None) => {
+                        out.push_str(&rest[..i1]);
+                        out.push_str(r1);
+                        rest = &rest[i1 + n1.len()..];
+                    }
+                    (None, Some(i2)) => {
+                        out.push_str(&rest[..i2]);
+                        out.push_str(r2);
+                        rest = &rest[i2 + n2.len()..];
+                    }
                     (Some(i1), Some(i2)) => {
                         if i1 < i2 || (i1 == i2 && n1.len() >= n2.len()) {
-                            out.push_str(&rest[..i1]); out.push_str(r1); rest = &rest[i1 + n1.len()..];
+                            out.push_str(&rest[..i1]);
+                            out.push_str(r1);
+                            rest = &rest[i1 + n1.len()..];
                         } else {
-                            out.push_str(&rest[..i2]); out.push_str(r2); rest = &rest[i2 + n2.len()..];
+                            out.push_str(&rest[..i2]);
+                            out.push_str(r2);
+                            rest = &rest[i2 + n2.len()..];
                         }
                     }
                 }
@@ -5768,9 +8266,15 @@ mod tests {
             // Alternating + UTF-8
             format!("日志 {p_target}/a.rlib 与 {p_snap}/src/lib.rs\n").repeat(200),
             // Snapshot path only on first line, 500 target paths after
-            format!("start {p_snap}/main.rs\n{}", format!("build {p_target}/dep.o\n").repeat(500)),
+            format!(
+                "start {p_snap}/main.rs\n{}",
+                format!("build {p_target}/dep.o\n").repeat(500)
+            ),
             // Snapshot path only on last line, 500 target paths before
-            format!("{}end {p_snap}/main.rs\n", format!("build {p_target}/dep.o\n").repeat(500)),
+            format!(
+                "{}end {p_snap}/main.rs\n",
+                format!("build {p_target}/dep.o\n").repeat(500)
+            ),
             // Single path only
             format!("only {p_target}/lib.a\n").repeat(300),
         ];
@@ -5783,7 +8287,14 @@ mod tests {
 
         // Same-position tie-break: longer needle must win regardless of parameter order
         let mut tie1 = String::new();
-        append_stream_replacing_two_paths(&mut tie1, "/a/b/c/file.rs", "/a/b", "<SHORT>", "/a/b/c", "<LONG>");
+        append_stream_replacing_two_paths(
+            &mut tie1,
+            "/a/b/c/file.rs",
+            "/a/b",
+            "<SHORT>",
+            "/a/b/c",
+            "<LONG>",
+        );
         assert_eq!(tie1, "<LONG>/file.rs");
 
         // 8,000 lines of target path + 1 snapshot path on line 1 must complete linearly (generous 500ms ceiling avoids debug-build CI flake)
@@ -5793,7 +8304,14 @@ mod tests {
         );
         let t0 = Instant::now();
         let mut big_out = String::new();
-        append_stream_replacing_two_paths(&mut big_out, &big_mixed, p_target, r_target, p_snap, r_snap);
+        append_stream_replacing_two_paths(
+            &mut big_out,
+            &big_mixed,
+            p_target,
+            r_target,
+            p_snap,
+            r_snap,
+        );
         let elapsed = t0.elapsed();
         assert!(
             elapsed < Duration::from_millis(500),
@@ -5818,11 +8336,20 @@ mod tests {
             mode: 0o644,
         };
         // Only 2ms later (< 20ms racy margin) -> NOT settled
-        assert!(!identity_settled_before_now(&base, (1_750_000_000, 502_000_000)));
+        assert!(!identity_settled_before_now(
+            &base,
+            (1_750_000_000, 502_000_000)
+        ));
         assert!(identity_wait_ns_until_settled(&base, (1_750_000_000, 502_000_000)) >= 17_000_000);
         // 25ms later (>= 20ms margin) -> settled
-        assert!(identity_settled_before_now(&base, (1_750_000_000, 525_000_000)));
-        assert_eq!(identity_wait_ns_until_settled(&base, (1_750_000_000, 525_000_000)), 0);
+        assert!(identity_settled_before_now(
+            &base,
+            (1_750_000_000, 525_000_000)
+        ));
+        assert_eq!(
+            identity_wait_ns_until_settled(&base, (1_750_000_000, 525_000_000)),
+            0
+        );
 
         // Coarse 1s filesystem (nanos == 0): requires >= 2s margin
         let coarse = FileMetaIdentity {
@@ -5854,9 +8381,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!r_zero.passed && r_zero.zero_tests_executed, "expected uncovered 0 tests: {}", r_zero.output);
+        assert!(
+            !r_zero.passed && r_zero.zero_tests_executed,
+            "expected uncovered 0 tests: {}",
+            r_zero.output
+        );
         assert_eq!(r_zero.executed_test_count, Some(0));
-        assert_eq!(r_zero.verified_scope, olem_proto::VerifiedCoverage::Uncovered);
+        assert_eq!(
+            r_zero.verified_scope,
+            olem_proto::VerifiedCoverage::Uncovered
+        );
 
         // 2. Build check followed by pytest exit 5 ("collected 0 items") -> MUST report Uncovered (0 tests)
         let r_pytest_zero = run_verify(
@@ -5865,7 +8399,8 @@ mod tests {
                 scope: VerifyScope::Full,
                 commands: vec![
                     "printf 'Checking app v0.1.0\\n' # cargo check".into(),
-                    "sh -c 'printf \"collected 0 items\\n\"; exit 5' # pytest -k no_such_case".into(),
+                    "sh -c 'printf \"collected 0 items\\n\"; exit 5' # pytest -k no_such_case"
+                        .into(),
                 ],
                 ..Default::default()
             },
@@ -5882,7 +8417,8 @@ mod tests {
             &VerifyRequest {
                 scope: VerifyScope::Full,
                 commands: vec![
-                    "printf 'test result: ok. 4 passed; 0 failed; 0 ignored\\n' # cargo test --lib".into(),
+                    "printf 'test result: ok. 4 passed; 0 failed; 0 ignored\\n' # cargo test --lib"
+                        .into(),
                     "printf 'Ran 3 tests in 0.001s\\n\\nOK\\n' # python3 -m unittest".into(),
                 ],
                 ..Default::default()
@@ -5893,14 +8429,21 @@ mod tests {
         .unwrap();
         assert!(r_multi.passed && !r_multi.zero_tests_executed);
         assert_eq!(r_multi.executed_test_count, Some(7));
-        assert_eq!(r_multi.verified_scope, olem_proto::VerifiedCoverage::ExplicitCommands);
+        assert_eq!(
+            r_multi.verified_scope,
+            olem_proto::VerifiedCoverage::ExplicitCommands
+        );
     }
 
     #[tokio::test]
     async fn multi_crate_cargo_affected_and_escalation_never_overclaim_full_suite() {
         let ws = tempdir().unwrap();
         let root = fs::canonicalize(ws.path()).unwrap();
-        Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
         fs::create_dir_all(root.join("crates/pkg_a/src")).unwrap();
         fs::create_dir_all(root.join("crates/pkg_b/src")).unwrap();
         fs::write(
@@ -5919,7 +8462,11 @@ mod tests {
         )
         .unwrap();
         // `sub.rs` has 0 tests in module `sub`, forcing 0-test escalation to `-p pkg_a --all-targets`!
-        fs::write(root.join("crates/pkg_a/src/sub.rs"), "pub fn helper() -> i32 { 7 }\n").unwrap();
+        fs::write(
+            root.join("crates/pkg_a/src/sub.rs"),
+            "pub fn helper() -> i32 { 7 }\n",
+        )
+        .unwrap();
         fs::write(
             root.join("crates/pkg_b/Cargo.toml"),
             "[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
@@ -5943,7 +8490,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(escalated.passed, "pkg_a affected escalation should pass: {}", escalated.output);
+        assert!(
+            escalated.passed,
+            "pkg_a affected escalation should pass: {}",
+            escalated.output
+        );
         assert_eq!(
             escalated.verified_scope,
             olem_proto::VerifiedCoverage::AffectedTargets,
@@ -5951,7 +8502,10 @@ mod tests {
             escalated.output
         );
         assert!(
-            escalated.uncovered_scope.iter().any(|u| u.contains("pkg_b")),
+            escalated
+                .uncovered_scope
+                .iter()
+                .any(|u| u.contains("pkg_b")),
             "uncovered_scope must name unverified pkg_b: {:?}",
             escalated.uncovered_scope
         );
@@ -5959,7 +8513,11 @@ mod tests {
 
         // Go planner with scope=Full and non-empty changed_files still runs full `go test ./...`
         let go_ws = tempdir().unwrap();
-        fs::write(go_ws.path().join("go.mod"), "module example.com/full\n\ngo 1.21\n").unwrap();
+        fs::write(
+            go_ws.path().join("go.mod"),
+            "module example.com/full\n\ngo 1.21\n",
+        )
+        .unwrap();
         let go_full = resolve_verify_plan(
             go_ws.path(),
             go_ws.path(),
@@ -5985,10 +8543,35 @@ mod tests {
             )
             .unwrap();
         }
-        let plan = resolve_verify_plan(&root, &root, &VerifyRequest { scope: VerifyScope::Full, ..Default::default() }).unwrap();
-        assert!(plan.commands[0].contains("--targets-file"), "expected --targets-file for >64 files: {}", plan.commands[0]);
-        let resp = run_verify(&root, &VerifyRequest { scope: VerifyScope::Full, ..Default::default() }, None).await.unwrap();
-        assert!(resp.passed, "70-file targets-file run failed: {}", resp.output);
+        let plan = resolve_verify_plan(
+            &root,
+            &root,
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            plan.commands[0].contains("--targets-file"),
+            "expected --targets-file for >64 files: {}",
+            plan.commands[0]
+        );
+        let resp = run_verify(
+            &root,
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            resp.passed,
+            "70-file targets-file run failed: {}",
+            resp.output
+        );
         assert_eq!(resp.executed_test_count, Some(70));
     }
 
@@ -5996,13 +8579,20 @@ mod tests {
     async fn sandbox_denies_writes_to_olem_cache_root_and_snapshot_manifests() {
         let ws = tempdir().unwrap();
         let root = fs::canonicalize(ws.path()).unwrap();
-        Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
         fs::write(root.join("README.md"), "sandbox probe\n").unwrap();
 
         // Warm persistent slot first so `.snap-manifest.json` and `node_deps` exist under `olem_cache_root()`
         let warm = run_verify(
             &root,
-            &VerifyRequest { commands: vec!["printf 'ok\\n'".into()], ..Default::default() },
+            &VerifyRequest {
+                commands: vec!["printf 'ok\\n'".into()],
+                ..Default::default()
+            },
             None,
         )
         .await
@@ -6013,7 +8603,11 @@ mod tests {
         let repo = discover_repo(&root);
         let slot_manifest = cache_root
             .join("snapshots")
-            .join(format!("{}-{}", &repo.repo_id[..12], &repo.worktree_id[..8]))
+            .join(format!(
+                "{}-{}",
+                &repo.repo_id[..12],
+                &repo.worktree_id[..8]
+            ))
             .join(".snap-manifest.json");
         let poison_dep = cache_root.join("node_deps").join("poison_probe.txt");
         let _ = fs::remove_file(&poison_dep);
@@ -6030,14 +8624,28 @@ mod tests {
             );
             let resp = run_verify(
                 &root,
-                &VerifyRequest { commands: vec![probe_cmd], ..Default::default() },
+                &VerifyRequest {
+                    commands: vec![probe_cmd],
+                    ..Default::default()
+                },
                 None,
             )
             .await
             .unwrap();
-            assert!(resp.passed, "sandbox cache protection probe failed: {}", resp.output);
-            assert!(!poison_dep.exists(), "sandbox allowed write into node_deps cache root!");
-            assert_eq!(fs::read(&slot_manifest).unwrap_or_default(), before_manifest, "sandbox allowed tampering with .snap-manifest.json!");
+            assert!(
+                resp.passed,
+                "sandbox cache protection probe failed: {}",
+                resp.output
+            );
+            assert!(
+                !poison_dep.exists(),
+                "sandbox allowed write into node_deps cache root!"
+            );
+            assert_eq!(
+                fs::read(&slot_manifest).unwrap_or_default(),
+                before_manifest,
+                "sandbox allowed tampering with .snap-manifest.json!"
+            );
         }
     }
 }
