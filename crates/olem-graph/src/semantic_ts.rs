@@ -1629,7 +1629,12 @@ fn index_typescript_worktree_inner(
                     imported_name,
                     specifier,
                     line,
-                } => (exported_name.as_str(), imported_name.as_str(), specifier.as_str(), *line),
+                } => (
+                    exported_name.as_str(),
+                    imported_name.as_str(),
+                    specifier.as_str(),
+                    *line,
+                ),
                 TsReExport::Star { specifier, line } => ("*", "*", specifier.as_str(), *line),
             };
             if let Some((mod_file, mod_via)) =
@@ -1655,7 +1660,12 @@ fn index_typescript_worktree_inner(
             {
                 let (to_file, to_sym, to_line, chain) = match resolver.resolve(ns_file, member) {
                     TsExportResolution::Found(origin) => origin,
-                    _ => (ns_file.clone(), member.to_string(), 1, "ns_member".to_string()),
+                    _ => (
+                        ns_file.clone(),
+                        member.to_string(),
+                        1,
+                        "ns_member".to_string(),
+                    ),
                 };
                 push_edge(SemanticEdge {
                     from_file: rel.clone(),

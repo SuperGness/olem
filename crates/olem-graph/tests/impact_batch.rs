@@ -1,0 +1,190 @@
+use olem_graph::analyze_impact_shared;
+use olem_proto::{
+    EdgeKind, EdgeSource, ExportedSymbolSig, ImpactResponse, SemanticEdge, SemanticIndexSnapshot,
+};
+use std::sync::Arc;
+
+fn snapshot() -> Arc<SemanticIndexSnapshot> {
+    Arc::new(SemanticIndexSnapshot {
+        worktree_id: "wt".into(),
+        lang: "rust".into(),
+        config_hash: String::new(),
+        tree_stamp: String::new(),
+        exports: vec![],
+        edges: [
+            ("src/a.rs", "A::run"),
+            ("src2/a.rs", "A::run"),
+            ("src/b.rs", "B::run"),
+            ("", "A::run"),
+            ("src/b.rs", "A.run."),
+            ("src/c.rs", "stop"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (file, symbol))| SemanticEdge {
+            from_file: "client.rs".into(),
+            from_symbol: format!("caller{i}"),
+            from_line: i + 1,
+            to_file: file.into(),
+            to_symbol: symbol.into(),
+            to_line: 1,
+            kind: EdgeKind::Calls,
+            source: EdgeSource::SyntaxInferred,
+            detail: String::new(),
+        })
+        .collect(),
+    })
+}
+
+fn lines(r: ImpactResponse) -> Vec<usize> {
+    r.inferred_edges.iter().map(|e| e.from_line).collect()
+}
+
+#[test]
+fn batch_scope_keeps_unresolved_calls_and_excludes_sibling_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let snap = [snapshot()];
+    let query = |paths: &[String]| {
+        lines(
+            analyze_impact_shared(
+                dir.path(),
+                &snap,
+                &[],
+                &["A::run".into(), "stop".into(), "stop".into()],
+                paths,
+                None,
+                None,
+            )
+            .unwrap(),
+        )
+    };
+    assert_eq!(query(&["./src/".into(), "src/".into()]), [1, 4, 5, 6]);
+    assert_eq!(query(&[]), [1, 2, 4, 5, 6]);
+}
+
+#[test]
+fn directory_only_includes_descendants_without_matching_sibling_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        lines(
+            analyze_impact_shared(
+                dir.path(),
+                &[snapshot()],
+                &[],
+                &[],
+                &["src/".into()],
+                None,
+                None
+            )
+            .unwrap()
+        ),
+        [1, 3, 5, 6]
+    );
+}
+
+#[test]
+fn concurrent_queries_do_not_share_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let snap = [snapshot()];
+    std::thread::scope(|scope| {
+        for (file, expected) in [("src/a.rs", 1), ("src2/a.rs", 2)] {
+            let root = dir.path();
+            let shared = &snap;
+            scope.spawn(move || {
+                for _ in 0..4 {
+                    assert_eq!(
+                        lines(
+                            analyze_impact_shared(
+                                root,
+                                shared,
+                                &[],
+                                &["A::run".into()],
+                                &[file.into()],
+                                None,
+                                None
+                            )
+                            .unwrap()
+                        ),
+                        [expected, 4]
+                    );
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn signature_filter_ignores_substrings_in_paths_and_signature_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let prev = ["a.rs", "data.rs", "z.rs"].map(|file| ExportedSymbolSig {
+        file: file.into(),
+        symbol: "foo".into(),
+        kind: "fn".into(),
+        signature: "fn foo() /* a.rs */".into(),
+        sig_hash: "old".into(),
+        line: 1,
+    });
+    let result =
+        analyze_impact_shared(dir.path(), &[], &prev, &[], &["a.rs".into()], None, None).unwrap();
+    assert_eq!(
+        result.signature_changes,
+        ["removed a.rs:foo `fn foo() /* a.rs */`"]
+    );
+}
+
+#[test]
+fn invalid_line_keeps_callers_and_reports_file_length() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/a.rs"), "fn run() {}\n").unwrap();
+    let r = analyze_impact_shared(
+        dir.path(),
+        &[snapshot()],
+        &[],
+        &[],
+        &["src/a.rs".into()],
+        Some(usize::MAX),
+        None,
+    )
+    .unwrap();
+    assert_eq!(r.inferred_edges.len(), 1);
+    assert!(r.slice.is_none());
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("no backward slice for src/a.rs:") && w.contains("1 lines"))
+    );
+}
+
+#[test]
+fn reject_zero_line_before_analysis() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = analyze_impact_shared(dir.path(), &[], &[], &[], &["a.rs".into()], Some(0), None)
+        .unwrap_err();
+    assert!(err.to_string().contains("line starts at 1"));
+}
+
+#[test]
+fn suggested_commands_keep_each_test_name_in_one_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+    std::fs::write(dir.path().join("pom.xml"), "").unwrap();
+    let paths = ["tests/a b.rs".into(), "tests/Team'sTest.java".into()];
+    let commands = || {
+        analyze_impact_shared(dir.path(), &[], &[], &[], &paths, None, None)
+            .unwrap()
+            .suggested_checks
+            .into_iter()
+            .filter(|c| c.kind == "test")
+            .filter_map(|c| c.command)
+            .collect::<Vec<_>>()
+    };
+    let first = commands();
+    assert!(first.contains(&"cargo test --test 'a b'".into()));
+    assert!(first.contains(&r"mvn -B -o test -Dtest='Team'\''sTest'".into()));
+    std::fs::remove_file(dir.path().join("pom.xml")).unwrap();
+    std::fs::write(dir.path().join("build.gradle"), "").unwrap();
+    assert!(
+        commands().contains(&r"gradle --no-daemon --offline test --tests '*Team'\''sTest'".into())
+    );
+}

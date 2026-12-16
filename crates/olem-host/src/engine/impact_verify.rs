@@ -1,10 +1,23 @@
 use super::*;
+use olem_proto::impact_query::first_hop_callers;
+use std::hash::{Hash, Hasher};
 
 const SEMANTIC_FULL_LOAD_MAX_ITEMS: usize = 200_000;
 const SEMANTIC_MEM_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const INDEX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const INDEX_BATCH_FILES: usize = 128;
 const INDEX_MANIFEST_VERSION: u32 = 1;
+
+fn semantic_csr_cache_key(snapshots: &[Arc<SemanticIndexSnapshot>]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    snapshots.len().hash(&mut hasher);
+    for snapshot in snapshots {
+        (Arc::as_ptr(snapshot) as usize).hash(&mut hasher);
+        snapshot.edges.len().hash(&mut hasher);
+        snapshot.exports.len().hash(&mut hasher);
+    }
+    hasher.finish()
+}
 
 type SemanticCacheKey = (String, String);
 type SemanticBuilderFn = fn(&Path, &str) -> Result<Option<SemanticIndexSnapshot>>;
@@ -39,12 +52,20 @@ impl Default for SemanticMemoryCache {
 
 impl SemanticMemoryCache {
     fn next_generation(&mut self, worktree_id: &str) -> u64 {
-        let entry = self.worktree_generations.entry(worktree_id.to_string()).or_insert(0);
+        let entry = self
+            .worktree_generations
+            .entry(worktree_id.to_string())
+            .or_insert(0);
         *entry = entry.saturating_add(1);
         *entry
     }
 
-    fn get(&mut self, key: &SemanticCacheKey, cfg: &str, tree: &str) -> Option<Arc<SemanticIndexSnapshot>> {
+    fn get(
+        &mut self,
+        key: &SemanticCacheKey,
+        cfg: &str,
+        tree: &str,
+    ) -> Option<Arc<SemanticIndexSnapshot>> {
         let entry = self.entries.get_mut(key)?;
         if entry.snapshot.config_hash != cfg || entry.snapshot.tree_stamp != tree {
             return None;
@@ -61,7 +82,11 @@ impl SemanticMemoryCache {
     }
 
     fn commit_generation(&mut self, key: &SemanticCacheKey, generation: u64) -> bool {
-        if self.committed_generations.get(key).is_some_and(|&c| generation < c) {
+        if self
+            .committed_generations
+            .get(key)
+            .is_some_and(|&c| generation < c)
+        {
             return false;
         }
         let wt_gen = self.worktree_generations.entry(key.0.clone()).or_insert(0);
@@ -101,7 +126,14 @@ impl SemanticMemoryCache {
         }
         self.clock = self.clock.saturating_add(1);
         self.bytes += bytes;
-        self.entries.insert(key, SemanticCacheEntry { snapshot, bytes, last_used: self.clock });
+        self.entries.insert(
+            key,
+            SemanticCacheEntry {
+                snapshot,
+                bytes,
+                last_used: self.clock,
+            },
+        );
         true
     }
 }
@@ -274,19 +306,31 @@ fn scan_index_candidates(root: &Path, manifest: &IndexManifest) -> Vec<IndexCand
         if is_sensitive_path(&path) {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
         if !meta.is_file() {
             continue;
         }
         let identity = index_file_identity(&meta);
-        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
         let grammar = GrammarId::from_path(&path);
         let cached_hash = manifest
             .files
             .get(&rel)
             .filter(|old| identity.is_some() && old.identity == identity && old.grammar == grammar)
             .map(|old| old.hash.clone());
-        files.push(IndexCandidate { rel, identity, size: meta.len(), grammar, cached_hash });
+        files.push(IndexCandidate {
+            rel,
+            identity,
+            size: meta.len(),
+            grammar,
+            cached_hash,
+        });
     }
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
     files
@@ -305,7 +349,9 @@ fn read_index_file(
     let mut input = fs::File::open(&path)?;
     let before = index_file_identity(&input.metadata()?);
     let mut bytes = Vec::new();
-    (&mut input).take(retain_bytes.saturating_add(1) as u64).read_to_end(&mut bytes)?;
+    (&mut input)
+        .take(retain_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(&bytes);
     let bytes = if bytes.len() > retain_bytes {
@@ -335,7 +381,11 @@ fn read_index_file(
     });
     Ok(PreparedIndexFile {
         rel,
-        file: IndexedFile { identity, hash: hasher.finalize().to_hex().to_string(), grammar },
+        file: IndexedFile {
+            identity,
+            hash: hasher.finalize().to_hex().to_string(),
+            grammar,
+        },
         bytes,
     })
 }
@@ -347,7 +397,11 @@ fn prepare_index_batch(root: &Path, candidates: Vec<IndexCandidate>) -> Vec<Prep
         .filter_map(|c| match c.cached_hash {
             Some(hash) => Some(PreparedIndexFile {
                 rel: c.rel,
-                file: IndexedFile { identity: c.identity, hash, grammar: c.grammar },
+                file: IndexedFile {
+                    identity: c.identity,
+                    hash,
+                    grammar: c.grammar,
+                },
                 bytes: None,
             }),
             None => {
@@ -408,7 +462,8 @@ impl OlemEngine {
     pub async fn verify(&self, req: VerifyRequest) -> Result<VerifyResponse> {
         let root = self.resolve_root(req.worktree_root.as_ref())?;
         let vresp = olem_verify::run_verify(&root, &req, Some(&self.store)).await?;
-        self.record_verify_outcome_for_fix_clues(&root, &req.changed_files, &vresp).await;
+        self.record_verify_outcome_for_fix_clues(&root, &req.changed_files, &vresp)
+            .await;
         let wt_repo = discover_repo(&root);
         let _ = self
             .store
@@ -482,7 +537,9 @@ impl OlemEngine {
         &self,
         root: &Path,
     ) -> Result<(Vec<Arc<SemanticIndexSnapshot>>, Vec<ExportedSymbolSig>)> {
-        self.prepare_impact_semantic_inputs(root, &[], &[]).await
+        let (snapshots, prev_exports, _) =
+            self.prepare_impact_semantic_inputs(root, &[], &[]).await?;
+        Ok((snapshots, prev_exports))
     }
 
     async fn prepare_impact_semantic_inputs(
@@ -490,14 +547,24 @@ impl OlemEngine {
         root: &Path,
         symbols: &[String],
         paths: &[String],
-    ) -> Result<(Vec<Arc<SemanticIndexSnapshot>>, Vec<ExportedSymbolSig>)> {
-        let (engine, root, symbols, paths) =
-            (self.clone(), root.to_path_buf(), symbols.to_vec(), paths.to_vec());
+    ) -> Result<(
+        Vec<Arc<SemanticIndexSnapshot>>,
+        Vec<ExportedSymbolSig>,
+        bool,
+    )> {
+        let (engine, root, symbols, paths) = (
+            self.clone(),
+            root.to_path_buf(),
+            symbols.to_vec(),
+            paths.to_vec(),
+        );
         tokio::spawn(async move {
             let wt = discover_repo(&root);
             let lock = worktree_semantic_lock(&wt.worktree_root);
             let _guard = lock.lock().await;
-            engine.prepare_impact_semantic_inputs_locked(wt, &symbols, &paths).await
+            engine
+                .prepare_impact_semantic_inputs_locked(wt, &symbols, &paths)
+                .await
         })
         .await?
     }
@@ -512,32 +579,104 @@ impl OlemEngine {
         build_fn: SemanticBuilderFn,
         snapshots: &mut Vec<Arc<SemanticIndexSnapshot>>,
         prev_exports: &mut Vec<ExportedSymbolSig>,
-    ) -> Result<()> {
-        if tree_stamp == ctx.empty_hash {
-            return Ok(());
-        }
+    ) -> Result<bool> {
         let cache_key = (ctx.wt_id.to_string(), lang.to_string());
-        if let Some(cached) = self.semantic_mem_cache.lock().get(&cache_key, cfg_hash, tree_stamp) {
-            snapshots.push(cached);
-            return Ok(());
+        if tree_stamp == ctx.empty_hash {
+            if let Some((_, saved_tree, _)) =
+                self.store.semantic_snapshot_header(ctx.wt_id, lang).await?
+                && saved_tree != tree_stamp
+            {
+                let exports = self
+                    .store
+                    .load_latest_semantic_exports(ctx.wt_id, lang)
+                    .await
+                    .map(Some);
+                let exports = semantic_read_or_miss(
+                    exports,
+                    lang,
+                    "previous_exports_before_clear",
+                    ctx.wt_id,
+                )
+                .unwrap_or_default();
+                self.store
+                    .save_semantic_index(SemanticIndexSnapshot {
+                        worktree_id: ctx.wt_id.to_owned(),
+                        lang: lang.to_owned(),
+                        config_hash: cfg_hash.to_owned(),
+                        tree_stamp: tree_stamp.to_owned(),
+                        edges: Vec::new(),
+                        exports: Vec::new(),
+                    })
+                    .await
+                    .with_context(|| format!("saving empty {lang} index after source removal"))?;
+                prev_exports.extend(exports);
+            }
+            self.semantic_mem_cache
+                .lock()
+                .remove_with_generation(&cache_key, ctx.generation);
+            return Ok(false);
         }
-
-        let header = self.store.semantic_snapshot_header(ctx.wt_id, lang).await.ok().flatten();
+        let header = semantic_read_or_miss(
+            self.store.semantic_snapshot_header(ctx.wt_id, lang).await,
+            lang,
+            "header",
+            ctx.wt_id,
+        );
+        if header.as_ref().is_some_and(|(saved_cfg, saved_tree, _)| {
+            saved_cfg == cfg_hash && saved_tree == tree_stamp
+        }) && let Some(cached) = self
+            .semantic_mem_cache
+            .lock()
+            .get(&cache_key, cfg_hash, tree_stamp)
+        {
+            snapshots.push(cached);
+            return Ok(false);
+        }
         let mut resolved = false;
+        let mut projected = false;
 
         if let Some((ref saved_cfg, ref saved_tree, total_items)) = header
             && saved_cfg == cfg_hash
         {
             if saved_tree == tree_stamp {
-                if total_items <= SEMANTIC_FULL_LOAD_MAX_ITEMS {
+                // An impact request only needs the target closure. Query the
+                // segmented store directly when a scope is available so large
+                // indexes do not materialize every edge into heap-allocated
+                // strings before analysis.
+                let prefer_projection = !ctx.symbols.is_empty() || !ctx.paths.is_empty();
+                if prefer_projection {
+                    if let Some(sub) = semantic_read_or_miss(
+                        self.store
+                            .query_semantic_impact_subgraph(
+                                ctx.wt_id,
+                                lang,
+                                ctx.symbols.to_vec(),
+                                ctx.paths.to_vec(),
+                                Vec::new(),
+                            )
+                            .await,
+                        lang,
+                        "subgraph",
+                        ctx.wt_id,
+                    ) {
+                        snapshots.push(Arc::new(sub));
+                        resolved = true;
+                        projected = true;
+                    }
+                }
+                if !resolved && total_items <= SEMANTIC_FULL_LOAD_MAX_ITEMS {
                     if let Some(cached) = semantic_read_or_miss(
-                        self.store.load_semantic_index(ctx.wt_id, lang, cfg_hash, tree_stamp).await,
+                        self.store
+                            .load_semantic_index(ctx.wt_id, lang, cfg_hash, tree_stamp)
+                            .await,
                         lang,
                         "load",
                         ctx.wt_id,
                     ) {
                         let arc = Arc::new(cached);
-                        self.semantic_mem_cache.lock().insert(Arc::clone(&arc), ctx.generation);
+                        self.semantic_mem_cache
+                            .lock()
+                            .insert(Arc::clone(&arc), ctx.generation);
                         snapshots.push(arc);
                         resolved = true;
                     }
@@ -557,6 +696,7 @@ impl OlemEngine {
                 ) {
                     snapshots.push(Arc::new(sub));
                     resolved = true;
+                    projected = true;
                 }
             } else if lang == "rust" {
                 let (d_root, d_wt, d_cfg, d_prev, d_new) = (
@@ -567,18 +707,30 @@ impl OlemEngine {
                     tree_stamp.to_string(),
                 );
                 let delta_opt = tokio::task::spawn_blocking(move || {
-                    olem_graph::try_index_rust_worktree_delta(&d_root, &d_wt, &d_cfg, &d_prev, &d_new)
+                    olem_graph::try_index_rust_worktree_delta(
+                        &d_root, &d_wt, &d_cfg, &d_prev, &d_new,
+                    )
                 })
                 .await??;
                 if let Some(delta) = delta_opt {
-                    let dirty_for_exports = delta.dirty_files.clone();
+                    let dirty_for_exports: Vec<_> = delta
+                        .dirty_files
+                        .iter()
+                        .chain(&delta.removed_files)
+                        .cloned()
+                        .collect();
                     if let Some(prior_dirty_exports) = semantic_read_or_miss(
                         self.store.apply_semantic_delta(delta).await,
                         lang,
                         "delta",
                         ctx.wt_id,
                     ) {
-                        prev_exports.extend(prior_dirty_exports);
+                        let touched: HashSet<_> = dirty_for_exports.iter().collect();
+                        prev_exports.extend(
+                            prior_dirty_exports
+                                .into_iter()
+                                .filter(|e| touched.contains(&e.file)),
+                        );
                         self.semantic_mem_cache
                             .lock()
                             .remove_with_generation(&cache_key, ctx.generation);
@@ -598,6 +750,7 @@ impl OlemEngine {
                         ) {
                             snapshots.push(Arc::new(sub));
                             resolved = true;
+                            projected = true;
                         }
                     }
                 }
@@ -605,19 +758,28 @@ impl OlemEngine {
         }
 
         if !resolved {
-            if header.as_ref().is_some_and(|(_, _, total)| *total <= SEMANTIC_FULL_LOAD_MAX_ITEMS) {
-                prev_exports.extend(
-                    self.store.load_latest_semantic_exports(ctx.wt_id, lang).await.unwrap_or_default(),
-                );
+            if let Some(exports) = semantic_read_or_miss(
+                self.store
+                    .load_latest_semantic_exports(ctx.wt_id, lang)
+                    .await
+                    .map(Some),
+                lang,
+                "previous_exports",
+                ctx.wt_id,
+            ) {
+                prev_exports.extend(exports);
             }
             let (r_root, wt_owned) = (ctx.canon_root.to_path_buf(), ctx.wt_id.to_string());
             let Some(fresh) =
                 tokio::task::spawn_blocking(move || build_fn(&r_root, &wt_owned)).await??
             else {
-                return Ok(());
+                return Ok(false);
             };
             let arc = Arc::new(fresh);
-            let saved = self.store.save_semantic_index_shared(Arc::clone(&arc)).await;
+            let saved = self
+                .store
+                .save_semantic_index_shared(Arc::clone(&arc))
+                .await;
             if arc.edges.len() + arc.exports.len() <= SEMANTIC_FULL_LOAD_MAX_ITEMS {
                 if let Err(err) = saved {
                     olem_proto::log_daemon_event(
@@ -626,7 +788,9 @@ impl OlemEngine {
                         &format!("lang={lang} error={err:#}"),
                     );
                 }
-                self.semantic_mem_cache.lock().insert(Arc::clone(&arc), ctx.generation);
+                self.semantic_mem_cache
+                    .lock()
+                    .insert(Arc::clone(&arc), ctx.generation);
                 snapshots.push(arc);
             } else {
                 saved?;
@@ -650,10 +814,11 @@ impl OlemEngine {
                     })?
                 {
                     snapshots.push(Arc::new(sub));
+                    projected = true;
                 }
             }
         }
-        Ok(())
+        Ok(projected)
     }
 
     async fn prepare_impact_semantic_inputs_locked(
@@ -661,12 +826,17 @@ impl OlemEngine {
         wt: RepoIdentity,
         symbols: &[String],
         paths: &[String],
-    ) -> Result<(Vec<Arc<SemanticIndexSnapshot>>, Vec<ExportedSymbolSig>)> {
+    ) -> Result<(
+        Vec<Arc<SemanticIndexSnapshot>>,
+        Vec<ExportedSymbolSig>,
+        bool,
+    )> {
         let canon_root = wt.worktree_root.clone();
         let wt_id = wt.worktree_id.clone();
         let generation = self.semantic_mem_cache.lock().next_generation(&wt_id);
         let stamp_root = canon_root.clone();
-        let all = tokio::task::spawn_blocking(move || compute_all_semantic_stamps(&stamp_root)).await?;
+        let all =
+            tokio::task::spawn_blocking(move || compute_all_semantic_stamps(&stamp_root)).await?;
         let empty_hash = blake3::hash(b"").to_hex().to_string();
         let ctx = SemanticRefreshCtx {
             canon_root: &canon_root,
@@ -676,28 +846,128 @@ impl OlemEngine {
             symbols,
             paths,
         };
-        let specs: [(&'static str, &str, &str, SemanticBuilderFn); 7] = [
-            ("rust", &all.rust.0, &all.rust.1, |r, id| index_rust_worktree(r, id).map(Some)),
-            ("typescript", &all.ts.0, &all.ts.1, |r, id| index_typescript_worktree(r, id).map(Some)),
-            ("go", &all.go.0, &all.go.1, |r, id| index_go_worktree(r, id).map(Some)),
-            ("java", &all.java.0, &all.java.1, |r, id| index_java_worktree(r, id).map(Some)),
-            ("python", &all.python.0, &all.python.1, |r, id| index_python_worktree(r, id).map(Some)),
-            ("cpp", &all.cpp.0, &all.cpp.1, |r, id| index_cpp_worktree(r, id).map(Some)),
-            ("scip", &all.scip.0, &all.scip.1, index_external_scip_worktree),
-        ];
         let (mut snapshots, mut prev_exports) = (Vec::new(), Vec::new());
-        for (lang, cfg, tree, build_fn) in specs {
-            self.refresh_semantic_index(&ctx, lang, cfg, tree, build_fn, &mut snapshots, &mut prev_exports)
-                .await?;
+        let mut cross_language_hop_limit_reached = false;
+        let mut projected_langs = Vec::new();
+
+        // Rust and TypeScript dominate cold semantic preparation. They do not
+        // share mutable state, so prepare both in parallel and merge results
+        // in the stable language order below.
+        let (mut rust_snapshots, mut rust_exports) = (Vec::new(), Vec::new());
+        let (mut ts_snapshots, mut ts_exports) = (Vec::new(), Vec::new());
+        let (rust_result, ts_result) = tokio::join!(
+            self.refresh_semantic_index(
+                &ctx,
+                "rust",
+                &all.rust.0,
+                &all.rust.1,
+                |r, id| index_rust_worktree(r, id).map(Some),
+                &mut rust_snapshots,
+                &mut rust_exports,
+            ),
+            self.refresh_semantic_index(
+                &ctx,
+                "typescript",
+                &all.ts.0,
+                &all.ts.1,
+                |r, id| index_typescript_worktree(r, id).map(Some),
+                &mut ts_snapshots,
+                &mut ts_exports,
+            )
+        );
+        let rust_projected = rust_result?;
+        let ts_projected = ts_result?;
+        snapshots.append(&mut rust_snapshots);
+        snapshots.append(&mut ts_snapshots);
+        prev_exports.append(&mut rust_exports);
+        prev_exports.append(&mut ts_exports);
+        if rust_projected {
+            projected_langs.push("rust");
         }
-        Ok((snapshots, prev_exports))
+        if ts_projected {
+            projected_langs.push("typescript");
+        }
+
+        let specs: [(&'static str, &str, &str, SemanticBuilderFn); 5] = [
+            ("go", &all.go.0, &all.go.1, |r, id| {
+                index_go_worktree(r, id).map(Some)
+            }),
+            ("java", &all.java.0, &all.java.1, |r, id| {
+                index_java_worktree(r, id).map(Some)
+            }),
+            ("python", &all.python.0, &all.python.1, |r, id| {
+                index_python_worktree(r, id).map(Some)
+            }),
+            ("cpp", &all.cpp.0, &all.cpp.1, |r, id| {
+                index_cpp_worktree(r, id).map(Some)
+            }),
+            (
+                "scip",
+                &all.scip.0,
+                &all.scip.1,
+                index_external_scip_worktree,
+            ),
+        ];
+        for (lang, cfg, tree, build_fn) in specs {
+            if self
+                .refresh_semantic_index(
+                    &ctx,
+                    lang,
+                    cfg,
+                    tree,
+                    build_fn,
+                    &mut snapshots,
+                    &mut prev_exports,
+                )
+                .await?
+            {
+                projected_langs.push(lang);
+            }
+        }
+        if !projected_langs.is_empty()
+            && !snapshots.is_empty()
+            && (!symbols.is_empty() || !paths.is_empty())
+        {
+            let csr = CsrSemanticGraph::from_snapshots(snapshots.iter().map(Arc::as_ref));
+            let caller_pairs = first_hop_callers(&csr, symbols, paths);
+            if caller_pairs.len() > 1_024 {
+                cross_language_hop_limit_reached = true;
+                olem_proto::log_daemon_event(
+                    "warn",
+                    "impact_cross_language_hop_limit",
+                    &format!(
+                        "worktree={wt_id} caller_pairs={} limit=1024; cross-language second-hop lookup skipped",
+                        caller_pairs.len()
+                    ),
+                );
+            } else if !caller_pairs.is_empty() {
+                for lang in projected_langs {
+                    if let Some(sub) = self
+                        .store
+                        .query_semantic_impact_subgraph_batch(&wt_id, lang, caller_pairs.clone())
+                        .await?
+                    {
+                        snapshots.push(Arc::new(sub));
+                    }
+                }
+            }
+        }
+        Ok((snapshots, prev_exports, cross_language_hop_limit_reached))
     }
 
     pub async fn impact(&self, req: ImpactRequest) -> Result<ImpactResponse> {
+        anyhow::ensure!(
+            req.line != Some(0),
+            "[E_INVALID_LINE] line starts at 1, or omit it to skip slicing"
+        );
         let root = self.resolve_root(req.worktree_root.as_ref())?;
         let wt = discover_repo(&root);
-        let (snapshots, prev_exports) =
-            self.prepare_impact_semantic_inputs(&root, &req.symbols, &req.paths).await?;
+        let (snapshots, prev_exports, cross_language_hop_limit_reached) = self
+            .prepare_impact_semantic_inputs(&root, &req.symbols, &req.paths)
+            .await?;
+
+        let csr_key = semantic_csr_cache_key(&snapshots);
+        let csr_cache = Arc::clone(&self.impact_csr_cache);
 
         let (symbols_c, paths_c, line_opt, var_opt, root_c) = (
             req.symbols.clone(),
@@ -707,7 +977,18 @@ impl OlemEngine {
             root.clone(),
         );
         let mut resp = tokio::task::spawn_blocking(move || {
-            analyze_impact_shared(
+            let csr = if let Some((key, cached)) = csr_cache.lock().as_ref()
+                && *key == csr_key
+            {
+                Arc::clone(cached)
+            } else {
+                let built = Arc::new(CsrSemanticGraph::from_snapshots(
+                    snapshots.iter().map(Arc::as_ref),
+                ));
+                *csr_cache.lock() = Some((csr_key, Arc::clone(&built)));
+                built
+            };
+            analyze_impact_shared_with_csr(
                 &root_c,
                 &snapshots,
                 &prev_exports,
@@ -715,9 +996,16 @@ impl OlemEngine {
                 &paths_c,
                 line_opt,
                 var_opt.as_deref(),
+                &csr,
             )
         })
         .await??;
+        if cross_language_hop_limit_reached {
+            resp.warnings.push(
+                "cross-language second-hop caller lookup skipped because more than 1024 caller pairs were found"
+                    .into(),
+            );
+        }
 
         for p in &req.paths {
             match fs::metadata(root.join(p)) {
@@ -732,7 +1020,10 @@ impl OlemEngine {
         }
         if let Some(line) = req.line
             && resp.slice.is_none()
-            && !resp.warnings.iter().any(|w| w.contains("no backward slice"))
+            && !resp
+                .warnings
+                .iter()
+                .any(|w| w.contains("no backward slice"))
         {
             let path = req.paths.first().map_or("", String::as_str);
             resp.warnings.push(format!(
@@ -757,8 +1048,10 @@ impl OlemEngine {
                     && !is_sensitive_path(&canon)
                     && let Ok(bytes) = olem_proto::read_regular_file(&canon)
                 {
-                    sl.rev.get_or_insert_with(|| olem_store::blake3_hex(&bytes)[..6].to_string());
-                    sl.total_lines.get_or_insert_with(|| DecodedFile::decode_text(&bytes).lines().count());
+                    sl.rev
+                        .get_or_insert_with(|| olem_store::blake3_hex(&bytes)[..6].to_string());
+                    sl.total_lines
+                        .get_or_insert_with(|| DecodedFile::decode_text(&bytes).lines().count());
                 }
             }
         }
@@ -786,7 +1079,16 @@ impl OlemEngine {
                 2,
             )
             .await
-            .unwrap_or_default();
+            .unwrap_or_else(|err| {
+                let detail = redact_secrets(&err.to_string()).0;
+                olem_proto::log_daemon_event(
+                    "warn",
+                    "impact_history_query_failed",
+                    &format!("worktree={} error={}", wt.worktree_id, truncate_chars_engine(&detail, 200)),
+                );
+                resp.warnings.push("historical hints unavailable: check the local store (impact_history_query_failed)".into());
+                Vec::new()
+            });
         resp.historical_hints = raw_hints
             .into_iter()
             .take(2)
@@ -813,7 +1115,9 @@ impl OlemEngine {
             };
             match self.verify(vreq).await {
                 Ok(vresp) => resp.verify_report = Some(vresp),
-                Err(err) => resp.warnings.push(format!("run_checks could not run: {err:#}")),
+                Err(err) => resp
+                    .warnings
+                    .push(format!("run_checks could not run: {err:#}")),
             }
         }
 
@@ -840,7 +1144,10 @@ impl OlemEngine {
     ) -> Result<WorktreeIndexStats> {
         let canon_root = wt.worktree_root.clone();
         let base_commit = git_head_commit(&canon_root);
-        let manifest_key = format!("host:index-manifest:v{INDEX_MANIFEST_VERSION}:{}", wt.worktree_id);
+        let manifest_key = format!(
+            "host:index-manifest:v{INDEX_MANIFEST_VERSION}:{}",
+            wt.worktree_id
+        );
         let previous = self
             .store
             .kv_get(&manifest_key)
@@ -853,7 +1160,11 @@ impl OlemEngine {
         let current_overlay = self.store.load_worktree_overlay(&wt.worktree_id).await?;
         let base_overlay = match current_overlay.as_ref() {
             Some(rec) => Some(rec.clone()),
-            None => self.store.load_worktree_overlay(&self.repo.worktree_id).await?,
+            None => {
+                self.store
+                    .load_worktree_overlay(&self.repo.worktree_id)
+                    .await?
+            }
         };
         let baseline: BTreeSet<String> = base_overlay
             .into_iter()
@@ -896,7 +1207,10 @@ impl OlemEngine {
             for file in prepared {
                 if !file.file.grammar.is_primary_code() {
                     live_map.insert(file.rel, file.file);
-                } else if existing.contains(&(file.file.hash.clone(), file.file.grammar.as_str().to_string())) {
+                } else if existing.contains(&(
+                    file.file.hash.clone(),
+                    file.file.grammar.as_str().to_string(),
+                )) {
                     cached_reused += 1;
                     live_map.insert(file.rel, file.file);
                 } else {
@@ -906,7 +1220,10 @@ impl OlemEngine {
             if !misses.is_empty() {
                 let root = canon_root.clone();
                 let parsed = tokio::task::spawn_blocking(move || {
-                    misses.into_par_iter().filter_map(|f| parse_index_file(&root, f).ok()).collect::<Vec<_>>()
+                    misses
+                        .into_par_iter()
+                        .filter_map(|f| parse_index_file(&root, f).ok())
+                        .collect::<Vec<_>>()
                 })
                 .await?;
                 let mut blobs = Vec::with_capacity(parsed.len());
@@ -1019,7 +1336,11 @@ impl OlemEngine {
             cached_reused,
             newly_parsed,
             deleted_masked,
-            reuse_ratio: if denom == 0 { 1.0 } else { cached_reused as f64 / denom as f64 },
+            reuse_ratio: if denom == 0 {
+                1.0
+            } else {
+                cached_reused as f64 / denom as f64
+            },
             ast_cache_rows: ast_stats.total_rows,
             ast_cache_bytes: ast_stats.total_bytes,
             ast_gc_evicted: ast_stats.evicted_rows,
@@ -1032,8 +1353,12 @@ impl OlemEngine {
         let Some(rec) = self.store.load_worktree_overlay(&wt.worktree_id).await? else {
             return Ok(vec![]);
         };
-        let mut out: Vec<String> =
-            rec.entries.into_iter().filter(|e| !e.is_deleted).map(|e| e.rel_path).collect();
+        let mut out: Vec<String> = rec
+            .entries
+            .into_iter()
+            .filter(|e| !e.is_deleted)
+            .map(|e| e.rel_path)
+            .collect();
         out.sort();
         Ok(out)
     }

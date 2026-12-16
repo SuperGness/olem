@@ -42,7 +42,15 @@ async fn main() -> anyhow::Result<()> {
     for r in 0..9 {
         let t0 = Instant::now();
         for i in 0..200 {
-            store.record_telemetry_nowait("wt-bench", "olem_explore", 1024, 512, 256, 0, format!("ev_{i}"));
+            store.record_telemetry_nowait(
+                "wt-bench",
+                "olem_explore",
+                1024,
+                512,
+                256,
+                0,
+                format!("ev_{i}"),
+            );
         }
         // Barrier on writer queue
         store.kv_put("barrier", "1").await?;
@@ -82,17 +90,14 @@ async fn main() -> anyhow::Result<()> {
             spill_ro_samples.push(t0.elapsed());
         }
     }
-    println!("spill_readonly_fts_100_us={:.1}", median_us(spill_ro_samples));
+    println!(
+        "spill_readonly_fts_100_us={:.1}",
+        median_us(spill_ro_samples)
+    );
 
     // 4. AST cache throttled maintain over 600 blobs
     let blobs: Vec<(String, String, Vec<u8>)> = (0..600)
-        .map(|i| {
-            (
-                format!("hash_{i:06}"),
-                "rust".to_string(),
-                vec![b'x'; 512],
-            )
-        })
+        .map(|i| (format!("hash_{i:06}"), "rust".to_string(), vec![b'x'; 512]))
         .collect();
     store.ast_put_batch(blobs).await?;
     let _ = store.ast_maintain(5_000).await?; // prime maintenance timestamp
@@ -107,7 +112,10 @@ async fn main() -> anyhow::Result<()> {
             ast_maint_samples.push(t0.elapsed());
         }
     }
-    println!("ast_maintain_cached_50_us={:.1}", median_us(ast_maint_samples));
+    println!(
+        "ast_maintain_cached_50_us={:.1}",
+        median_us(ast_maint_samples)
+    );
 
     // 5. Semantic CSR impact_subgraph + apply_semantic_delta
     let mut edges = Vec::with_capacity(3000);

@@ -19,28 +19,30 @@ pub mod slice;
 pub mod trigram;
 pub mod warpgrep;
 
-pub use olem_proto::{CompactEdge, CompactExport, CsrSemanticGraph, StringArena};
 pub use cochange::{
     COCHANGE_MAX_COMMITS, COCHANGE_MAX_FILES_PER_COMMIT, COCHANGE_MIN_CONFIDENCE,
     COCHANGE_MIN_SUPPORT, compute_cochanges,
 };
 pub use fswatch::{ensure_verify_watch_seq, verify_watch_window_clean, watch_event_counters};
 pub use grammars::{AstLang, dynamic_grammar_dir, parse_tree, ts_language};
-pub use impact::{ImpactInput, analyze_impact, analyze_impact_shared};
+pub use impact::{
+    ImpactInput, analyze_impact, analyze_impact_shared, analyze_impact_shared_with_csr,
+};
 pub use map::{
     L0RepoMap, build_l0_map, build_l0_map_fast, cached_global_gitignore, compute_worktree_l0_stamp,
     configure_repo_walker, walk_repo_files,
 };
+pub use olem_proto::{CompactEdge, CompactExport, CsrSemanticGraph, StringArena};
 pub use outline::{
     EmbeddedScriptBlock, SymbolSpan, collect_symbol_spans, extract_go_receiver_type,
     extract_outline, extract_sfc_script_blocks, find_import_block_span, find_symbol_spans,
     find_symbol_spans_in, leading_attributed_start_byte,
 };
+pub use scip_wire::{compute_scip_stamps, index_external_scip_worktree};
 pub use search::{
     execute_explore, execute_explore_indexed, execute_explore_indexed_cancellable,
     fallback_multiword_lexical_search, invalidate_walk_cache_for_root, is_sensitive_path,
 };
-pub use scip_wire::{compute_scip_stamps, index_external_scip_worktree};
 pub use semantic_common::{AllSemanticStamps, compute_all_semantic_stamps};
 pub use semantic_cpp::{compute_cpp_stamps, index_cpp_worktree};
 pub use semantic_go::{compute_go_stamps, index_go_worktree};

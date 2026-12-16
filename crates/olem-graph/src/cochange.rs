@@ -5,6 +5,7 @@ use olem_proto::{CoChangeExample, CoChangeMatch};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 pub const COCHANGE_MAX_COMMITS: usize = 1_000;
 pub const COCHANGE_MAX_FILES_PER_COMMIT: usize = 30;
@@ -16,6 +17,36 @@ const COCHANGE_EXAMPLES_PER_MATCH: usize = 2;
 const COCHANGE_EXAMPLE_LINES: usize = 4;
 const COCHANGE_EXAMPLE_LINE_CHARS: usize = 120;
 const MAX_BLOB_DIFF_BYTES: usize = 256 * 1024;
+const COCHANGE_CACHE_MAX_ENTRIES: usize = 32;
+
+type CoChangeCache = Vec<(String, Vec<CoChangeMatch>)>;
+
+fn cochange_cache() -> &'static Mutex<CoChangeCache> {
+    static CACHE: OnceLock<Mutex<CoChangeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn cochange_cache_key(root: &Path, head_id: gix::ObjectId, targets: &[String]) -> String {
+    let mut key = root.to_string_lossy().into_owned();
+    key.push('\0');
+    key.push_str(&head_id.to_string());
+    for target in targets {
+        key.push('\0');
+        key.push_str(target);
+    }
+    key
+}
+
+fn cache_cochanges(key: String, matches: &[CoChangeMatch]) {
+    let Ok(mut cache) = cochange_cache().lock() else {
+        return;
+    };
+    if let Some(pos) = cache.iter().position(|(existing, _)| existing == &key) {
+        cache.remove(pos);
+    }
+    cache.insert(0, (key, matches.to_vec()));
+    cache.truncate(COCHANGE_CACHE_MAX_ENTRIES);
+}
 
 #[derive(Default)]
 struct BoundedChanges {
@@ -183,6 +214,14 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
     let Ok(head_id) = repo.head_id() else {
         return Ok(Vec::new());
     };
+    let cache_key = cochange_cache_key(root, head_id.detach(), &target_list);
+    if let Ok(mut cache) = cochange_cache().lock()
+        && let Some(pos) = cache.iter().position(|(key, _)| key == &cache_key)
+    {
+        let entry = cache.remove(pos);
+        cache.insert(0, entry);
+        return Ok(cache[0].1.clone());
+    }
     let Ok(walk) = head_id.ancestors().all() else {
         return Ok(Vec::new());
     };
@@ -255,9 +294,20 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
                 (first_parent, tree)
             }
         };
-        let old_tree_owned = first_parent
-            .and_then(|pid| repo.find_object(pid).ok())
-            .and_then(|o| o.peel_to_tree().ok());
+        // A missing parent at a shallow boundary is not an empty tree. Counting it
+        // as a root commit would mark every file as changed together.
+        let old_tree_owned = if let Some(pid) = first_parent {
+            let Some(tree) = repo
+                .find_object(pid)
+                .ok()
+                .and_then(|o| o.peel_to_tree().ok())
+            else {
+                continue;
+            };
+            Some(tree)
+        } else {
+            None
+        };
 
         let diff_ok = {
             let old_tree = old_tree_owned.as_ref().unwrap_or(&empty_tree);
@@ -277,7 +327,9 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
                 .is_ok()
             }
         };
-        kept = old_tree_owned.zip(first_parent).map(|(tree, pid)| (pid, tree));
+        kept = old_tree_owned
+            .zip(first_parent)
+            .map(|(tree, pid)| (pid, tree));
         if !diff_ok
             || changes.touched.is_empty()
             || changes.touched.len() > COCHANGE_MAX_FILES_PER_COMMIT
@@ -309,8 +361,10 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
         }
     }
 
-    let mut matches: Vec<([Option<gix::ObjectId>; COCHANGE_EXAMPLES_PER_MATCH], CoChangeMatch)> =
-        Vec::new();
+    let mut matches: Vec<(
+        [Option<gix::ObjectId>; COCHANGE_EXAMPLES_PER_MATCH],
+        CoChangeMatch,
+    )> = Vec::new();
     for ((tid, cid), (support, ex_oids)) in pair_stats {
         if support < COCHANGE_MIN_SUPPORT {
             continue;
@@ -358,7 +412,9 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
             .collect();
     }
 
-    Ok(matches.into_iter().map(|(_, m)| m).collect())
+    let result: Vec<CoChangeMatch> = matches.into_iter().map(|(_, m)| m).collect();
+    cache_cochanges(cache_key, &result);
+    Ok(result)
 }
 
 fn cochange_example_in_repo(
@@ -485,7 +541,6 @@ mod tests {
         false
     }
 
-
     fn git(root: &Path, args: &[&str]) {
         let out = Command::new("git")
             .args(args)
@@ -606,6 +661,24 @@ mod tests {
     }
 
     #[test]
+    fn shallow_boundary_is_not_an_initial_commit() {
+        let (_dir, root) = init_repo();
+        write(&root, "a.rs", "base");
+        write(&root, "b.rs", "base");
+        commit_all(&root, "base");
+        write(&root, "other.rs", "unrelated");
+        commit_all(&root, "boundary");
+        for version in ["one", "two"] {
+            write(&root, "a.rs", version);
+            write(&root, "b.rs", version);
+            commit_all(&root, version);
+        }
+        git(&root, &["clone", "--no-local", "--depth=3", ".", "shallow"]);
+        let pairs = compute_cochanges(&root.join("shallow"), &["a.rs".into()]).unwrap();
+        assert!(pairs.is_empty(), "only two known joint changes: {pairs:?}");
+    }
+
+    #[test]
     fn merge_commits_are_skipped_when_mining() {
         let (_dir, root) = init_repo();
         let lines = |a: &str, b: &str, c: &str| format!("{a}\nmid\n{b}\nmid2\n{c}\n");
@@ -626,7 +699,10 @@ mod tests {
         write(&root, "a/t.rs", &lines("tM", "t0", "t0"));
         write(&root, "a/co.rs", &lines("cM", "c0", "c0"));
         commit_all(&root, "main change");
-        git(&root, &["merge", "-q", "--no-ff", "-m", "merge feat", "feat"]);
+        git(
+            &root,
+            &["merge", "-q", "--no-ff", "-m", "merge feat", "feat"],
+        );
 
         // Commits touching both files: base, c2, c3, feat change, main change = 5. The merge
         // commit also differs from its first parent in both files but must be skipped.
@@ -646,11 +722,8 @@ mod tests {
             write(&root, "a/x.rs", &format!("pub fn x() {{ {i} }}\n"));
             commit_all(&root, &format!("sync {i}"));
         }
-        let clean = compute_cochanges(
-            &root,
-            &["a/b/t.rs".to_string(), "a/b/u.rs".to_string()],
-        )
-        .unwrap();
+        let clean =
+            compute_cochanges(&root, &["a/b/t.rs".to_string(), "a/b/u.rs".to_string()]).unwrap();
         let messy = compute_cochanges(
             &root,
             &["./a\\b\\t.rs".to_string(), "././a/b\\u.rs".to_string()],
@@ -663,7 +736,15 @@ mod tests {
             assert_eq!(a.support, b.support);
             assert_eq!(a.total_target_commits, b.total_target_commits);
         }
-        assert!(clean.iter().any(|m| m.target_file == "a/b/t.rs" && m.co_file == "a/x.rs"));
-        assert!(clean.iter().any(|m| m.target_file == "a/b/u.rs" && m.co_file == "a/x.rs"));
+        assert!(
+            clean
+                .iter()
+                .any(|m| m.target_file == "a/b/t.rs" && m.co_file == "a/x.rs")
+        );
+        assert!(
+            clean
+                .iter()
+                .any(|m| m.target_file == "a/b/u.rs" && m.co_file == "a/x.rs")
+        );
     }
 }

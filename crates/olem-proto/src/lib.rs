@@ -3,15 +3,18 @@ pub mod encoding;
 pub mod flight_log;
 pub mod git;
 pub mod grammar;
+pub mod impact_query;
 pub mod ipc;
 pub mod license;
 pub mod proc_exec;
 pub mod protocol;
+pub mod segmented_csr;
 pub mod sensitive;
 pub mod sync_id;
 
 pub use arena_csr::{
-    CompactEdge, CompactExport, CsrSemanticGraph, ReadOnlyMmap, StringArena,
+    CompactEdge, CompactExport, CsrSemanticGraph, EncodedSegment, ReadOnlyMmap, SegmentedDeltaPlan,
+    SegmentedGraphBuilder, SegmentedSemanticGraph, StringArena, current_peak_rss_bytes,
     norm_rel_path,
 };
 pub use encoding::{DecodedFile, LineEnding, read_regular_file, read_regular_file_with_metadata};

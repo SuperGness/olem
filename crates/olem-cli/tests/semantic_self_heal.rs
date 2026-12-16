@@ -43,8 +43,16 @@ async fn corrupt_semantic_blob_is_rebuilt_instead_of_failing_every_impact_call()
         "[package]\nname = \"heal_fix\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     )
     .unwrap();
-    fs::write(root.join("src/lib.rs"), "pub mod callee;\npub mod caller;\n").unwrap();
-    fs::write(root.join("src/callee.rs"), "pub fn target_fn() -> i32 { 1 }\n").unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub mod callee;\npub mod caller;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/callee.rs"),
+        "pub fn target_fn() -> i32 { 1 }\n",
+    )
+    .unwrap();
     fs::write(
         root.join("src/caller.rs"),
         "use crate::callee::target_fn;\n\npub fn run() -> i32 { target_fn() + 1 }\n",
@@ -60,7 +68,9 @@ async fn corrupt_semantic_blob_is_rebuilt_instead_of_failing_every_impact_call()
     let mut before = callers_of(&engine, "target_fn", "src/callee.rs").await;
     before.sort();
     assert!(
-        before.iter().any(|(f, s)| f == "src/caller.rs" && s == "target_fn"),
+        before
+            .iter()
+            .any(|(f, s)| f == "src/caller.rs" && s == "target_fn"),
         "caller edge missing before corruption: {before:?}"
     );
     wait_for_warmup(&engine).await;

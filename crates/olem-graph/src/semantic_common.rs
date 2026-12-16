@@ -485,7 +485,8 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
     crate::semantic_rust::run_on_semantic_pool(|| {
         let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let walked = collect_walk_files_cached(&canon_root).unwrap_or_default();
-        let (rs_cfg, rs_tree, _) = crate::semantic_rust::rust_stamps_from_walk(&canon_root, &walked);
+        let (rs_cfg, rs_tree, _) =
+            crate::semantic_rust::rust_stamps_from_walk(&canon_root, &walked);
         let tsconfig = crate::semantic_ts::load_tsconfig_resolved(&canon_root);
         let (ts_cfg, ts_tree, _) =
             crate::semantic_ts::ts_stamps_from_walk(&canon_root, &tsconfig, &walked);
@@ -508,7 +509,11 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
                 if r.ends_with(".go") {
                     mask |= GO_SRC;
                 }
-                if r == "go.mod" || r.ends_with("/go.mod") || r == "go.work" || r.ends_with("/go.work") {
+                if r == "go.mod"
+                    || r.ends_with("/go.mod")
+                    || r == "go.work"
+                    || r.ends_with("/go.work")
+                {
                     mask |= GO_CFG;
                 }
                 if r.ends_with(".java") {
@@ -533,7 +538,10 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
                 {
                     mask |= PY_CFG;
                 }
-                if matches!(e.grammar, olem_proto::GrammarId::C | olem_proto::GrammarId::Cpp) {
+                if matches!(
+                    e.grammar,
+                    olem_proto::GrammarId::C | olem_proto::GrammarId::Cpp
+                ) {
                     mask |= CPP_SRC;
                 }
                 if r == "CMakeLists.txt"
@@ -556,20 +564,48 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
         let (mut cp_c, mut cp_s) = (Vec::new(), Vec::new());
         for (rel, h, mask) in &tagged {
             let r = rel.as_str();
-            if mask & GO_CFG != 0 { go_c.push((r, h)); }
-            if mask & GO_SRC != 0 { go_s.push((r, h)); }
-            if mask & JAVA_CFG != 0 { jv_c.push((r, h)); }
-            if mask & JAVA_SRC != 0 { jv_s.push((r, h)); }
-            if mask & PY_CFG != 0 { py_c.push((r, h)); }
-            if mask & PY_SRC != 0 { py_s.push((r, h)); }
-            if mask & CPP_CFG != 0 { cp_c.push((r, h)); }
-            if mask & CPP_SRC != 0 { cp_s.push((r, h)); }
+            if mask & GO_CFG != 0 {
+                go_c.push((r, h));
+            }
+            if mask & GO_SRC != 0 {
+                go_s.push((r, h));
+            }
+            if mask & JAVA_CFG != 0 {
+                jv_c.push((r, h));
+            }
+            if mask & JAVA_SRC != 0 {
+                jv_s.push((r, h));
+            }
+            if mask & PY_CFG != 0 {
+                py_c.push((r, h));
+            }
+            if mask & PY_SRC != 0 {
+                py_s.push((r, h));
+            }
+            if mask & CPP_CFG != 0 {
+                cp_c.push((r, h));
+            }
+            if mask & CPP_SRC != 0 {
+                cp_s.push((r, h));
+            }
         }
 
         let go = finalize_lang_pair(crate::semantic_go::GO_SEMANTIC_ANALYZER_VERSION, go_c, go_s);
-        let java = finalize_lang_pair(crate::semantic_java::JAVA_SEMANTIC_ANALYZER_VERSION, jv_c, jv_s);
-        let python = finalize_lang_pair(crate::semantic_python::PYTHON_SEMANTIC_ANALYZER_VERSION, py_c, py_s);
-        let cpp = finalize_lang_pair(crate::semantic_cpp::CPP_SEMANTIC_ANALYZER_VERSION, cp_c, cp_s);
+        let java = finalize_lang_pair(
+            crate::semantic_java::JAVA_SEMANTIC_ANALYZER_VERSION,
+            jv_c,
+            jv_s,
+        );
+        let python = finalize_lang_pair(
+            crate::semantic_python::PYTHON_SEMANTIC_ANALYZER_VERSION,
+            py_c,
+            py_s,
+        );
+        let cpp = finalize_lang_pair(
+            crate::semantic_cpp::CPP_SEMANTIC_ANALYZER_VERSION,
+            cp_c,
+            cp_s,
+        );
         let scip = crate::scip_wire::compute_scip_stamps(&canon_root);
         AllSemanticStamps {
             rust: (rs_cfg, rs_tree),
@@ -637,7 +673,11 @@ mod tests {
             },
         );
         assert_eq!(r2.len(), 2);
-        assert_eq!(parses.load(Ordering::Relaxed), 2, "warm run must perform 0 re-parses");
+        assert_eq!(
+            parses.load(Ordering::Relaxed),
+            2,
+            "warm run must perform 0 re-parses"
+        );
 
         // Modify only b.go -> exactly 1 re-parse!
         fs::write(root.join("b.go"), "package main\nfunc B() { println(1) }\n").unwrap();
@@ -654,6 +694,10 @@ mod tests {
             },
         );
         assert_eq!(r3.len(), 2);
-        assert_eq!(parses.load(Ordering::Relaxed), 3, "only modified file may re-parse");
+        assert_eq!(
+            parses.load(Ordering::Relaxed),
+            3,
+            "only modified file may re-parse"
+        );
     }
 }

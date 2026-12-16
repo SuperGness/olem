@@ -1,9 +1,9 @@
 use anyhow::Result;
+use olem_proto::RwLock;
 use olem_proto::{
     DecodedFile, EdgeKind, EdgeSource, ExportedSymbolSig, GrammarId, SemanticDeltaUpdate,
     SemanticEdge, SemanticIndexSnapshot, symbol_tail_name,
 };
-use olem_proto::RwLock;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -370,7 +370,10 @@ fn unquote_toml_str(raw: &str) -> Option<String> {
                     Some('t') => out.push('\t'),
                     Some('\\') => out.push('\\'),
                     Some('"') => out.push('"'),
-                    Some(other) => { out.push('\\'); out.push(other); }
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
                     None => break,
                 }
             } else {
@@ -379,7 +382,9 @@ fn unquote_toml_str(raw: &str) -> Option<String> {
         }
         return Some(out);
     }
-    s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')).map(str::to_string)
+    s.strip_prefix('\'')
+        .and_then(|r| r.strip_suffix('\''))
+        .map(str::to_string)
 }
 
 fn split_toml_top_level(s: &str, delim: char) -> Vec<&str> {
@@ -423,7 +428,11 @@ fn apply_dep_field(entry: &mut MiniDepEntry, field: &str, val: &str) {
 
 fn parse_dep_value(raw: &str) -> MiniDepEntry {
     let mut entry = MiniDepEntry::default();
-    if let Some(inner) = raw.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+    if let Some(inner) = raw
+        .trim()
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+    {
         for pair in split_toml_top_level(inner, ',') {
             if let Some((k, pv)) = split_kv_line(pair) {
                 apply_dep_field(&mut entry, &clean_toml_key(k), pv);
@@ -444,7 +453,11 @@ fn parse_mini_cargo_manifest(raw: &str) -> MiniCargoManifest {
     };
 
     #[derive(Clone, Copy)]
-    enum DepKind { Ws, Normal, Dev }
+    enum DepKind {
+        Ws,
+        Normal,
+        Dev,
+    }
     enum Sec {
         None,
         Package,
@@ -459,7 +472,9 @@ fn parse_mini_cargo_manifest(raw: &str) -> MiniCargoManifest {
     while idx < lines.len() {
         let mut line = strip_toml_comment(lines[idx]).trim().to_string();
         idx += 1;
-        if line.is_empty() { continue; }
+        if line.is_empty() {
+            continue;
+        }
         if !line.starts_with('[') {
             while scan_toml_unquoted(&line, |_, _, _| true) > 0 && idx < lines.len() {
                 let next_part = strip_toml_comment(lines[idx]).trim();
@@ -481,7 +496,11 @@ fn parse_mini_cargo_manifest(raw: &str) -> MiniCargoManifest {
             sec = match tag {
                 Some(tag) => {
                     let pos = m.explicit_targets.len();
-                    m.explicit_targets.push(MiniTargetEntry { tag, name: None, path: None });
+                    m.explicit_targets.push(MiniTargetEntry {
+                        tag,
+                        name: None,
+                        path: None,
+                    });
                     Sec::TargetArr(pos)
                 }
                 None => Sec::None,
@@ -490,24 +509,40 @@ fn parse_mini_cargo_manifest(raw: &str) -> MiniCargoManifest {
         }
         if let Some(hdr) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             let parts: Vec<String> = split_toml_top_level(hdr.trim(), '.')
-                .into_iter().map(clean_toml_key).filter(|s| !s.is_empty()).collect();
+                .into_iter()
+                .map(clean_toml_key)
+                .filter(|s| !s.is_empty())
+                .collect();
             let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
             sec = match refs.as_slice() {
-                ["package"] => { m.has_package = true; Sec::Package }
-                ["lib"] => { m.has_lib_section = true; Sec::Lib }
-                ["workspace", "dependencies"] => { m.has_workspace_deps = true; Sec::Deps(DepKind::Ws, None) }
+                ["package"] => {
+                    m.has_package = true;
+                    Sec::Package
+                }
+                ["lib"] => {
+                    m.has_lib_section = true;
+                    Sec::Lib
+                }
+                ["workspace", "dependencies"] => {
+                    m.has_workspace_deps = true;
+                    Sec::Deps(DepKind::Ws, None)
+                }
                 ["workspace", "dependencies", dep] => {
                     m.has_workspace_deps = true;
                     m.workspace_deps.entry((*dep).to_string()).or_default();
                     Sec::Deps(DepKind::Ws, Some((*dep).to_string()))
                 }
-                ["dependencies"] | ["build-dependencies"]
-                | ["target", _, "dependencies"] | ["target", _, "build-dependencies"] => {
+                ["dependencies"]
+                | ["build-dependencies"]
+                | ["target", _, "dependencies"]
+                | ["target", _, "build-dependencies"] => {
                     m.has_normal_deps_table = true;
                     Sec::Deps(DepKind::Normal, None)
                 }
-                ["dependencies", dep] | ["build-dependencies", dep]
-                | ["target", _, "dependencies", dep] | ["target", _, "build-dependencies", dep] => {
+                ["dependencies", dep]
+                | ["build-dependencies", dep]
+                | ["target", _, "dependencies", dep]
+                | ["target", _, "build-dependencies", dep] => {
                     m.has_normal_deps_table = true;
                     m.normal_deps.entry((*dep).to_string()).or_default();
                     Sec::Deps(DepKind::Normal, Some((*dep).to_string()))
@@ -526,10 +561,17 @@ fn parse_mini_cargo_manifest(raw: &str) -> MiniCargoManifest {
             continue;
         }
 
-        let Some((raw_k, raw_v)) = split_kv_line(&line) else { continue };
+        let Some((raw_k, raw_v)) = split_kv_line(&line) else {
+            continue;
+        };
         let key_parts: Vec<String> = split_toml_top_level(raw_k, '.')
-            .into_iter().map(clean_toml_key).filter(|s| !s.is_empty()).collect();
-        if key_parts.is_empty() { continue; }
+            .into_iter()
+            .map(clean_toml_key)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if key_parts.is_empty() {
+            continue;
+        }
 
         match &sec {
             Sec::Package => match key_parts[0].as_str() {
@@ -546,13 +588,15 @@ fn parse_mini_cargo_manifest(raw: &str) -> MiniCargoManifest {
                 "path" => m.lib_path = unquote_toml_str(raw_v),
                 _ => {}
             },
-            Sec::TargetArr(pos) => if let Some(t) = m.explicit_targets.get_mut(*pos) {
-                match key_parts[0].as_str() {
-                    "name" => t.name = unquote_toml_str(raw_v),
-                    "path" => t.path = unquote_toml_str(raw_v),
-                    _ => {}
+            Sec::TargetArr(pos) => {
+                if let Some(t) = m.explicit_targets.get_mut(*pos) {
+                    match key_parts[0].as_str() {
+                        "name" => t.name = unquote_toml_str(raw_v),
+                        "path" => t.path = unquote_toml_str(raw_v),
+                        _ => {}
+                    }
                 }
-            },
+            }
             Sec::Deps(kind, sub_dep) => {
                 let map = match kind {
                     DepKind::Ws => &mut m.workspace_deps,
@@ -564,7 +608,11 @@ fn parse_mini_cargo_manifest(raw: &str) -> MiniCargoManifest {
                 } else if key_parts.len() == 1 {
                     map.insert(key_parts[0].clone(), parse_dep_value(raw_v));
                 } else {
-                    apply_dep_field(map.entry(key_parts[0].clone()).or_default(), &key_parts[1], raw_v);
+                    apply_dep_field(
+                        map.entry(key_parts[0].clone()).or_default(),
+                        &key_parts[1],
+                        raw_v,
+                    );
                 }
             }
             Sec::None => {}
@@ -875,11 +923,17 @@ fn compute_rust_pkg_layout_key(config_hash: &str, packages: &[RustCargoPkg]) -> 
         feed(&mut h, &p.pkg_dir);
         feed(&mut h, &p.crate_ident);
         h.update(&[
-            p.has_src_lib as u8, p.has_src_main as u8, p.autobins as u8,
-            p.autotests as u8, p.autoexamples as u8, p.autobenches as u8,
+            p.has_src_lib as u8,
+            p.has_src_main as u8,
+            p.autobins as u8,
+            p.autotests as u8,
+            p.autoexamples as u8,
+            p.autobenches as u8,
             p.lib_root_rel.is_some() as u8,
         ]);
-        if let Some(rel) = &p.lib_root_rel { feed(&mut h, rel); }
+        if let Some(rel) = &p.lib_root_rel {
+            feed(&mut h, rel);
+        }
         h.update(&(p.explicit_targets.len() as u64).to_le_bytes());
         for t in &p.explicit_targets {
             feed(&mut h, &t.unit_id);
@@ -899,9 +953,18 @@ fn prepare_rust_workspace(
     let units = walked
         .par_iter()
         .filter(|e| e.rel_path.ends_with(".rs"))
-        .map(|e| (e.rel_path.clone(), classify_rust_file_unit(&e.rel_path, &packages)))
+        .map(|e| {
+            (
+                e.rel_path.clone(),
+                classify_rust_file_unit(&e.rel_path, &packages),
+            )
+        })
         .collect();
-    PreparedRustWorkspace { pkg_layout_key, packages, units }
+    PreparedRustWorkspace {
+        pkg_layout_key,
+        packages,
+        units,
+    }
 }
 
 fn rust_module_path_from_rel_in_root_dir(rel_in_root: &str) -> String {
@@ -1019,10 +1082,18 @@ fn classify_rust_file_unit(rel: &str, pkgs: &[RustCargoPkg]) -> (String, String,
     };
 
     if sub == "src/lib.rs" && matched_pkg.is_none() {
-        return (pkg_dir.to_string(), format!("{pkg_dir}#lib"), "crate".to_string());
+        return (
+            pkg_dir.to_string(),
+            format!("{pkg_dir}#lib"),
+            "crate".to_string(),
+        );
     }
     if autobins && sub == "src/main.rs" {
-        return (pkg_dir.to_string(), format!("{pkg_dir}#bin:main"), "crate".to_string());
+        return (
+            pkg_dir.to_string(),
+            format!("{pkg_dir}#bin:main"),
+            "crate".to_string(),
+        );
     }
     for (dir_prefix, tag, enabled) in [
         ("src/bin/", "bin", autobins),
@@ -1042,7 +1113,11 @@ fn classify_rust_file_unit(rel: &str, pkgs: &[RustCargoPkg]) -> (String, String,
                 return (pkg_dir.to_string(), format!("{pkg_dir}#{tag}:{top}"), mpath);
             }
             let tname = rest.strip_suffix(".rs").unwrap_or(rest);
-            return (pkg_dir.to_string(), format!("{pkg_dir}#{tag}:{tname}"), "crate".to_string());
+            return (
+                pkg_dir.to_string(),
+                format!("{pkg_dir}#{tag}:{tname}"),
+                "crate".to_string(),
+            );
         }
     }
 
@@ -1447,14 +1522,15 @@ fn extract_rust_file_ast(
                     let qualified = owner_type.map(|o| format!("{o}::{name}").into_boxed_str());
                     // Private inherent methods inside `impl Struct` are NOT public exports!
                     let (is_pub, export_sym) = match owner_ctx {
-                        OwnerExportCtx::Free => (has_pub_visibility(node, source), name.to_string()),
+                        OwnerExportCtx::Free => {
+                            (has_pub_visibility(node, source), name.to_string())
+                        }
                         OwnerExportCtx::TraitDef { name: tr, is_pub } => {
                             (is_pub, format!("{tr}::{name}"))
                         }
-                        OwnerExportCtx::InherentImpl { owner } => (
-                            has_pub_visibility(node, source),
-                            format!("{owner}::{name}"),
-                        ),
+                        OwnerExportCtx::InherentImpl { owner } => {
+                            (has_pub_visibility(node, source), format!("{owner}::{name}"))
+                        }
                         OwnerExportCtx::TraitImpl { owner, trait_sig } => {
                             let clean_trait = normalize_sig(trait_sig);
                             (true, format!("<{owner} as {clean_trait}>::{name}"))
@@ -1560,7 +1636,10 @@ fn extract_rust_file_ast(
                                 file_mod_path,
                                 module_path,
                                 source,
-                                OwnerExportCtx::TraitDef { name: &name, is_pub },
+                                OwnerExportCtx::TraitDef {
+                                    name: &name,
+                                    is_pub,
+                                },
                                 defs,
                                 imports,
                                 trait_impls,
@@ -1828,6 +1907,14 @@ pub fn diff_exported_signatures_refs(
     prev: &[ExportedSymbolSig],
     curr: &[&ExportedSymbolSig],
 ) -> Vec<String> {
+    diff_exported_signatures_matching(prev, curr, |_, _| true)
+}
+
+pub(crate) fn diff_exported_signatures_matching(
+    prev: &[ExportedSymbolSig],
+    curr: &[&ExportedSymbolSig],
+    include: impl Fn(&str, &str) -> bool,
+) -> Vec<String> {
     let prev_map: HashMap<(&str, &str), &ExportedSymbolSig> = prev
         .iter()
         .map(|s| ((s.file.as_str(), s.symbol.as_str()), s))
@@ -1842,6 +1929,7 @@ pub fn diff_exported_signatures_refs(
     for ((file, sym), cur) in &curr_map {
         if let Some(old) = prev_map.get(&(file, sym))
             && old.sig_hash != cur.sig_hash
+            && include(file, sym)
         {
             changes.push(format!(
                 "changed {file}:{sym} `{}` -> `{}`",
@@ -1850,7 +1938,7 @@ pub fn diff_exported_signatures_refs(
         }
     }
     for ((file, sym), old) in &prev_map {
-        if !curr_map.contains_key(&(file, sym)) {
+        if !curr_map.contains_key(&(file, sym)) && include(file, sym) {
             changes.push(format!("removed {file}:{sym} `{}`", old.signature));
         }
     }
@@ -1890,11 +1978,19 @@ impl RefBloom {
     fn from_hashes(mut hashes: Vec<u64>) -> Self {
         hashes.sort_unstable();
         hashes.dedup();
-        let m = hashes.len().saturating_mul(16).max(REF_BLOOM_MIN_BITS)
-            .next_power_of_two().min(REF_BLOOM_MAX_BITS);
-        let mut bloom = Self { bits: vec![0u64; m / 64].into_boxed_slice() };
+        let m = hashes
+            .len()
+            .saturating_mul(16)
+            .max(REF_BLOOM_MIN_BITS)
+            .next_power_of_two()
+            .min(REF_BLOOM_MAX_BITS);
+        let mut bloom = Self {
+            bits: vec![0u64; m / 64].into_boxed_slice(),
+        };
         for h in hashes {
-            for s in bloom.positions(h) { bloom.bits[s >> 6] |= 1u64 << (s & 63); }
+            for s in bloom.positions(h) {
+                bloom.bits[s >> 6] |= 1u64 << (s & 63);
+            }
         }
         bloom
     }
@@ -1903,12 +1999,19 @@ impl RefBloom {
     fn positions(&self, h: u64) -> [usize; 4] {
         let mask = self.bits.len() * 64 - 1;
         let h2 = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17);
-        [(h as usize) & mask, ((h >> 13) as usize) & mask, (h2 as usize) & mask, ((h2 >> 19) as usize) & mask]
+        [
+            (h as usize) & mask,
+            ((h >> 13) as usize) & mask,
+            (h2 as usize) & mask,
+            ((h2 >> 19) as usize) & mask,
+        ]
     }
 
     #[inline]
     fn contains_hash(&self, h: u64) -> bool {
-        self.positions(h).into_iter().all(|s| self.bits[s >> 6] & (1u64 << (s & 63)) != 0)
+        self.positions(h)
+            .into_iter()
+            .all(|s| self.bits[s >> 6] & (1u64 << (s & 63)) != 0)
     }
 
     fn approx_bytes(&self) -> usize {
@@ -1918,7 +2021,9 @@ impl RefBloom {
 
 #[inline]
 fn push_ident_hash(hashes: &mut Vec<u64>, ident: &str) {
-    if !ident.is_empty() { hashes.push(hash_ident_u64(ident)); }
+    if !ident.is_empty() {
+        hashes.push(hash_ident_u64(ident));
+    }
 }
 
 fn compute_rust_file_fingerprints(
@@ -1939,16 +2044,36 @@ fn compute_rust_file_fingerprints(
     for imp in imports {
         push_ident_hash(&mut ref_hashes, symbol_tail_name(&imp.target_path));
         if imp.fn_span.is_none() {
-            let h = if imp.is_pub || imp.is_extern_crate { &mut reexp_h } else { &mut priv_h };
-            (&imp.scope_mod, &imp.alias, &imp.target_path, imp.is_glob, imp.is_extern_crate).hash(h);
+            let h = if imp.is_pub || imp.is_extern_crate {
+                &mut reexp_h
+            } else {
+                &mut priv_h
+            };
+            (
+                &imp.scope_mod,
+                &imp.alias,
+                &imp.target_path,
+                imp.is_glob,
+                imp.is_extern_crate,
+            )
+                .hash(h);
         }
     }
     for (_, _, tr_raw, _, methods) in trait_impls {
         push_ident_hash(&mut ref_hashes, symbol_tail_name(tr_raw));
-        for (mname, _) in methods { push_ident_hash(&mut ref_hashes, mname); }
+        for (mname, _) in methods {
+            push_ident_hash(&mut ref_hashes, mname);
+        }
     }
-    for c in calls { push_ident_hash(&mut ref_hashes, symbol_tail_name(&c.callee)); }
-    (def_h.finish(), reexp_h.finish(), priv_h.finish(), RefBloom::from_hashes(ref_hashes))
+    for c in calls {
+        push_ident_hash(&mut ref_hashes, symbol_tail_name(&c.callee));
+    }
+    (
+        def_h.finish(),
+        reexp_h.finish(),
+        priv_h.finish(),
+        RefBloom::from_hashes(ref_hashes),
+    )
 }
 
 struct CachedRustFileExtracted {
@@ -1976,11 +2101,22 @@ impl CachedRustFileExtracted {
     }
 
     fn compute_def_sym_shapes(&self) -> Box<[(u64, u64)]> {
-        let mut out: Vec<(u64, u64)> = self.defs.iter().map(|d| {
-            let mut sh = std::collections::hash_map::DefaultHasher::new();
-            (self.def_mod_path_str(d), d.name.as_ref(), d.qualified.as_deref(), d.kind, d.is_pub).hash(&mut sh);
-            (hash_ident_u64(&d.name), sh.finish())
-        }).collect();
+        let mut out: Vec<(u64, u64)> = self
+            .defs
+            .iter()
+            .map(|d| {
+                let mut sh = std::collections::hash_map::DefaultHasher::new();
+                (
+                    self.def_mod_path_str(d),
+                    d.name.as_ref(),
+                    d.qualified.as_deref(),
+                    d.kind,
+                    d.is_pub,
+                )
+                    .hash(&mut sh);
+                (hash_ident_u64(&d.name), sh.finish())
+            })
+            .collect();
         out.sort_unstable();
         out.dedup();
         out.into_boxed_slice()
@@ -2041,19 +2177,36 @@ fn add_symmetric_diff_def_shapes_to_hashes(
     let (mut i, mut j) = (0, 0);
     while i < old_shapes.len() && j < new_shapes.len() {
         match old_shapes[i].cmp(&new_shapes[j]) {
-            std::cmp::Ordering::Equal => { i += 1; j += 1; }
-            std::cmp::Ordering::Less => { hashes.push(old_shapes[i].0); i += 1; }
-            std::cmp::Ordering::Greater => { hashes.push(new_shapes[j].0); j += 1; }
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => {
+                hashes.push(old_shapes[i].0);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                hashes.push(new_shapes[j].0);
+                j += 1;
+            }
         }
     }
-    hashes.extend(old_shapes[i..].iter().chain(&new_shapes[j..]).map(|&(h, _)| h));
+    hashes.extend(
+        old_shapes[i..]
+            .iter()
+            .chain(&new_shapes[j..])
+            .map(|&(h, _)| h),
+    );
 }
 
 fn build_prev_file_link_meta(
     ext: &CachedRustFileExtracted,
     edges: &[SemanticEdge],
 ) -> PrevRustFileLinkMeta {
-    let mut targets: Vec<Box<str>> = edges.iter().map(|e| e.to_file.clone().into_boxed_str()).collect();
+    let mut targets: Vec<Box<str>> = edges
+        .iter()
+        .map(|e| e.to_file.clone().into_boxed_str())
+        .collect();
     targets.sort_unstable();
     targets.dedup();
     PrevRustFileLinkMeta {
@@ -2088,18 +2241,23 @@ fn extract_all_rust_files_cached(
             };
             {
                 let guard = rust_file_semantic_cache().read();
-                if let Some(hit) = guard.get(canon_root).and_then(|m| m.get(e.rel_path.as_str()))
+                if let Some(hit) = guard
+                    .get(canon_root)
+                    .and_then(|m| m.get(e.rel_path.as_str()))
                     && hit.blake3_hash == file_hash
                     && hit.pkg_dir.as_ref() == pkg_dir.as_str()
                     && hit.unit_id.as_ref() == unit_id.as_str()
                     && hit.mod_path.as_ref() == mod_path.as_str()
                 {
-                    hit.access_tick.store(next_rust_sem_tick(), std::sync::atomic::Ordering::Relaxed);
+                    hit.access_tick
+                        .store(next_rust_sem_tick(), std::sync::atomic::Ordering::Relaxed);
                     return Some((e.rel_path.clone(), Arc::clone(hit), false));
                 }
             }
             let text = load_cached_search_text(&e.abs_path).or_else(|| {
-                fs::read(&e.abs_path).ok().map(|b| Arc::from(DecodedFile::decode_text(&b)))
+                fs::read(&e.abs_path)
+                    .ok()
+                    .map(|b| Arc::from(DecodedFile::decode_text(&b)))
             })?;
             let (defs, imports, trait_impls, calls, exps) =
                 extract_rust_file_ast(Some(e.rel_path.as_str()), mod_path, &text);
@@ -2108,7 +2266,10 @@ fn extract_all_rust_files_cached(
             let defs_box = defs.into_boxed_slice();
             let exps_box = exps.into_boxed_slice();
             let approx_bytes = std::mem::size_of::<CachedRustFileExtracted>()
-                + 64 + pkg_dir.len() + unit_id.len() + mod_path.len()
+                + 64
+                + pkg_dir.len()
+                + unit_id.len()
+                + mod_path.len()
                 + defs_box.len() * (std::mem::size_of::<CompactRustDef>() + 32)
                 + imports.len() * (std::mem::size_of::<RustImport>() + 64)
                 + trait_impls.len() * 160
@@ -2141,19 +2302,29 @@ fn extract_all_rust_files_cached(
         {
             let root_map = guard.entry(canon_root.to_path_buf()).or_default();
             for (rel, arc, is_new) in &extracted_raw {
-                if *is_new { root_map.insert(rel.clone(), Arc::clone(arc)); }
+                if *is_new {
+                    root_map.insert(rel.clone(), Arc::clone(arc));
+                }
             }
         }
         let total_len: usize = guard.values().map(HashMap::len).sum();
-        let total_bytes: usize = guard.values().flat_map(|m| m.values()).map(|v| v.approx_bytes).sum();
+        let total_bytes: usize = guard
+            .values()
+            .flat_map(|m| m.values())
+            .map(|v| v.approx_bytes)
+            .sum();
         if total_len > RUST_FILE_SEMANTIC_CACHE_CAP || total_bytes > MAX_RUST_FILE_CACHE_BYTES {
             let mut ticks: Vec<(PathBuf, String, u64, usize)> = guard
                 .iter()
                 .flat_map(|(rk, m)| {
-                    m.iter().map(move |(fk, v)| (
-                        rk.clone(), fk.clone(),
-                        v.access_tick.load(std::sync::atomic::Ordering::Relaxed), v.approx_bytes,
-                    ))
+                    m.iter().map(move |(fk, v)| {
+                        (
+                            rk.clone(),
+                            fk.clone(),
+                            v.access_tick.load(std::sync::atomic::Ordering::Relaxed),
+                            v.approx_bytes,
+                        )
+                    })
                 })
                 .collect();
             ticks.sort_unstable_by_key(|(_, _, t, _)| *t);
@@ -2164,7 +2335,9 @@ fn extract_all_rust_files_cached(
                 {
                     break;
                 }
-                if let Some(rm) = guard.get_mut(&rk) && rm.remove(&fk).is_some() {
+                if let Some(rm) = guard.get_mut(&rk)
+                    && rm.remove(&fk).is_some()
+                {
                     cur_len = cur_len.saturating_sub(1);
                     cur_bytes = cur_bytes.saturating_sub(b);
                 }
@@ -2172,7 +2345,10 @@ fn extract_all_rust_files_cached(
             guard.retain(|_, rm| !rm.is_empty());
         }
     }
-    extracted_raw.into_iter().map(|(rel, arc, _)| (rel, arc)).collect()
+    extracted_raw
+        .into_iter()
+        .map(|(rel, arc, _)| (rel, arc))
+        .collect()
 }
 
 fn resolve_rust_files_subset(
@@ -2209,7 +2385,10 @@ fn resolve_rust_files_subset(
 
     let normalize_import_target_in_pkg =
         |pkg_dir: &str, unit_id: &str, scope_mod: &str, target_path: &str| -> String {
-            if target_path.starts_with("crate::") || target_path == "crate" || target_path.starts_with("::") {
+            if target_path.starts_with("crate::")
+                || target_path == "crate"
+                || target_path.starts_with("::")
+            {
                 return target_path.to_string();
             }
             let head = target_path.split("::").next().unwrap_or(target_path);
@@ -2227,16 +2406,24 @@ fn resolve_rust_files_subset(
                         || (!pkg.has_any_dep_table && crate_ident_to_lib_units.contains_key(head))
                 },
             );
-            if is_ext { target_path.to_string() } else { format!("{scope_mod}::{target_path}") }
+            if is_ext {
+                target_path.to_string()
+            } else {
+                format!("{scope_mod}::{target_path}")
+            }
         };
 
     for (_, ext) in extracted_files {
         let (unit_id, pkg_dir): (&str, &str) = (&ext.unit_id, &ext.pkg_dir);
         for imp in ext.imports.iter().filter(|i| i.fn_span.is_none()) {
-            let norm_target = normalize_import_target_in_pkg(pkg_dir, unit_id, &imp.scope_mod, &imp.target_path);
+            let norm_target =
+                normalize_import_target_in_pkg(pkg_dir, unit_id, &imp.scope_mod, &imp.target_path);
             if imp.is_glob {
                 if imp.is_pub {
-                    unit_glob_reexports.entry((unit_id, imp.scope_mod.as_str())).or_default().push(norm_target);
+                    unit_glob_reexports
+                        .entry((unit_id, imp.scope_mod.as_str()))
+                        .or_default()
+                        .push(norm_target);
                 }
             } else {
                 let key = (unit_id, format!("{}::{}", imp.scope_mod, imp.alias));
@@ -2254,19 +2441,30 @@ fn resolve_rust_files_subset(
         .map(|idxs| {
             fn add<'a>(tails: &mut HashSet<&'a str>, s: &'a str) {
                 let t = symbol_tail_name(s);
-                if !t.is_empty() { tails.insert(t); }
+                if !t.is_empty() {
+                    tails.insert(t);
+                }
             }
             let mut tails = HashSet::new();
             for &fi in idxs {
                 let ext = &extracted_files[fi].1;
-                for imp in &ext.imports { add(&mut tails, &imp.target_path); }
+                for imp in &ext.imports {
+                    add(&mut tails, &imp.target_path);
+                }
                 for (_, _, tr, _, methods) in &ext.trait_impls {
                     add(&mut tails, tr);
-                    for (m, _) in methods { tails.insert(m.as_str()); }
+                    for (m, _) in methods {
+                        tails.insert(m.as_str());
+                    }
                 }
-                for c in &ext.calls { add(&mut tails, &c.callee); }
+                for c in &ext.calls {
+                    add(&mut tails, &c.callee);
+                }
             }
-            for target in unit_reexports.values().chain(unit_private_mod_imports.values()) {
+            for target in unit_reexports
+                .values()
+                .chain(unit_private_mod_imports.values())
+            {
                 add(&mut tails, target);
             }
             tails
@@ -2287,14 +2485,26 @@ fn resolve_rust_files_subset(
         let unit_s: &str = &ext.unit_id;
         for (di, d) in ext.defs.iter().enumerate() {
             let d_name = d.name.as_ref();
-            if needed_tails_opt.as_ref().is_some_and(|t| d.kind != RustItemKind::Trait && !t.contains(d_name)) {
+            if needed_tails_opt
+                .as_ref()
+                .is_some_and(|t| d.kind != RustItemKind::Trait && !t.contains(d_name))
+            {
                 continue;
             }
-            let dr = DefRef { file_idx: fi as u32, def_idx: di as u32 };
+            let dr = DefRef {
+                file_idx: fi as u32,
+                def_idx: di as u32,
+            };
             let mpath = ext.def_mod_path_str(d);
-            by_unit_mod_item.entry(unit_mod_item_hash(unit_s, mpath, d_name)).or_default().push(dr);
+            by_unit_mod_item
+                .entry(unit_mod_item_hash(unit_s, mpath, d_name))
+                .or_default()
+                .push(dr);
             if let Some(q) = d.qualified.as_deref() {
-                by_unit_mod_item.entry(unit_mod_item_hash(unit_s, mpath, q)).or_default().push(dr);
+                by_unit_mod_item
+                    .entry(unit_mod_item_hash(unit_s, mpath, q))
+                    .or_default()
+                    .push(dr);
                 by_qualified.entry(q).or_default().push(dr);
             }
             by_name.entry(d_name).or_default().push(dr);
@@ -2305,7 +2515,11 @@ fn resolve_rust_files_subset(
         pkg.normal_deps.get(head).or_else(|| pkg.dev_deps.get(head))
     }
 
-    enum ExactLookup { Unique(DefRef), Ambiguous, NotFound }
+    enum ExactLookup {
+        Unique(DefRef),
+        Ambiguous,
+        NotFound,
+    }
 
     let lookup_exact_triple = |cur_unit: &str, mod_p: &str, item: &str| -> ExactLookup {
         let Some(cands) = by_unit_mod_item.get(&unit_mod_item_hash(cur_unit, mod_p, item)) else {
@@ -2337,105 +2551,146 @@ fn resolve_rust_files_subset(
                 |pkg| {
                     lookup_pkg_dep(pkg, clean_head).is_some()
                         || (clean_head == pkg.crate_ident && pkg.has_src_lib)
-                        || (!pkg.has_any_dep_table && crate_ident_to_lib_units.contains_key(clean_head))
+                        || (!pkg.has_any_dep_table
+                            && crate_ident_to_lib_units.contains_key(clean_head))
                 },
             )
     };
 
-    let resolve_target_in_unit = |start_pkg_dir: &str, start_unit: &str, raw: &str| -> Option<DefRef> {
-        let mut cur_pkg_dir = start_pkg_dir.to_string();
-        let mut cur_unit = start_unit.to_string();
-        let mut cur = raw.trim().to_string();
-        for _ in 0..6 {
-            let forced_extern = cur.starts_with("::");
-            if forced_extern { cur = cur.trim_start_matches("::").to_string(); }
-            if !cur.starts_with("crate::") && cur != "crate" && let Some((head, tail)) = cur.split_once("::") {
-                let root_mapped = (!forced_extern)
-                    .then(|| unit_root_extern_crates.get(&(cur_unit.as_str(), head)).copied())
-                    .flatten();
-                if root_mapped == Some("crate") {
-                    cur = format!("crate::{tail}");
-                } else {
-                    let eff = root_mapped.unwrap_or(head);
-                    let pkg_opt = pkg_by_dir.get(cur_pkg_dir.as_str());
-                    if let Some(pkg) = pkg_opt && let Some(dep_target) = lookup_pkg_dep(pkg, eff) {
-                        match dep_target {
-                            CargoDepTarget::WorkspaceLib { pkg_dir, lib_unit } => {
-                                cur_pkg_dir = pkg_dir.clone();
-                                cur_unit = lib_unit.clone();
-                                cur = format!("crate::{tail}");
-                            }
-                            CargoDepTarget::ExternalOrAmbiguous => return None,
-                        }
-                    } else if let Some(pkg) = pkg_opt && eff == pkg.crate_ident && pkg.has_src_lib {
-                        cur_unit = format!("{}#lib", pkg.pkg_dir);
-                        cur = format!("crate::{tail}");
-                    } else if pkg_opt.is_none_or(|p| !p.has_any_dep_table)
-                        && let Some(lib_units) = crate_ident_to_lib_units.get(eff)
-                    {
-                        if lib_units.len() != 1 { return None; }
-                        cur_unit = lib_units[0].clone();
-                        cur_pkg_dir = cur_unit.strip_suffix("#lib").unwrap_or("").to_string();
-                        cur = format!("crate::{tail}");
-                    }
+    let resolve_target_in_unit =
+        |start_pkg_dir: &str, start_unit: &str, raw: &str| -> Option<DefRef> {
+            let mut cur_pkg_dir = start_pkg_dir.to_string();
+            let mut cur_unit = start_unit.to_string();
+            let mut cur = raw.trim().to_string();
+            for _ in 0..6 {
+                let forced_extern = cur.starts_with("::");
+                if forced_extern {
+                    cur = cur.trim_start_matches("::").to_string();
                 }
-            }
-            if let Some((mp, t1)) = cur.rsplit_once("::") {
-                match lookup_exact_triple(&cur_unit, mp, t1) {
-                    ExactLookup::Unique(dr) => return Some(dr),
-                    ExactLookup::Ambiguous => return None,
-                    ExactLookup::NotFound => {
-                        if let Some((mp2, _)) = mp.rsplit_once("::")
-                            && let ExactLookup::Unique(dr) = lookup_exact_triple(&cur_unit, mp2, &cur[mp2.len() + 2..])
+                if !cur.starts_with("crate::")
+                    && cur != "crate"
+                    && let Some((head, tail)) = cur.split_once("::")
+                {
+                    let root_mapped = (!forced_extern)
+                        .then(|| {
+                            unit_root_extern_crates
+                                .get(&(cur_unit.as_str(), head))
+                                .copied()
+                        })
+                        .flatten();
+                    if root_mapped == Some("crate") {
+                        cur = format!("crate::{tail}");
+                    } else {
+                        let eff = root_mapped.unwrap_or(head);
+                        let pkg_opt = pkg_by_dir.get(cur_pkg_dir.as_str());
+                        if let Some(pkg) = pkg_opt
+                            && let Some(dep_target) = lookup_pkg_dep(pkg, eff)
                         {
-                            return Some(dr);
+                            match dep_target {
+                                CargoDepTarget::WorkspaceLib { pkg_dir, lib_unit } => {
+                                    cur_pkg_dir = pkg_dir.clone();
+                                    cur_unit = lib_unit.clone();
+                                    cur = format!("crate::{tail}");
+                                }
+                                CargoDepTarget::ExternalOrAmbiguous => return None,
+                            }
+                        } else if let Some(pkg) = pkg_opt
+                            && eff == pkg.crate_ident
+                            && pkg.has_src_lib
+                        {
+                            cur_unit = format!("{}#lib", pkg.pkg_dir);
+                            cur = format!("crate::{tail}");
+                        } else if pkg_opt.is_none_or(|p| !p.has_any_dep_table)
+                            && let Some(lib_units) = crate_ident_to_lib_units.get(eff)
+                        {
+                            if lib_units.len() != 1 {
+                                return None;
+                            }
+                            cur_unit = lib_units[0].clone();
+                            cur_pkg_dir = cur_unit.strip_suffix("#lib").unwrap_or("").to_string();
+                            cur = format!("crate::{tail}");
                         }
                     }
                 }
-            }
-            if let Some(next) = unit_reexports.get(&(cur_unit.as_str(), cur.clone())) {
-                cur = next.clone();
-            } else if cur_unit == start_unit
-                && let Some(priv_next) = unit_private_mod_imports.get(&(cur_unit.as_str(), cur.clone()))
-            {
-                cur = priv_next.clone();
-            } else if let Some((mod_prefix, sym_tail)) = cur.rsplit_once("::")
-                && let Some(globs) = unit_glob_reexports.get(&(cur_unit.as_str(), mod_prefix))
-                && globs.len() == 1
-            {
-                cur = format!("{}::{sym_tail}", globs[0]);
-            } else if cur.starts_with("crate::") {
-                let mut probe = cur.as_str();
-                let mut rewrote = false;
-                while let Some((prefix, _)) = probe.rsplit_once("::") {
-                    if prefix == "crate" { break; }
-                    if let Some(reexp) = unit_reexports.get(&(cur_unit.as_str(), prefix.to_string())) {
-                        cur = format!("{reexp}::{}", &cur[prefix.len() + 2..]);
-                        rewrote = true;
+                if let Some((mp, t1)) = cur.rsplit_once("::") {
+                    match lookup_exact_triple(&cur_unit, mp, t1) {
+                        ExactLookup::Unique(dr) => return Some(dr),
+                        ExactLookup::Ambiguous => return None,
+                        ExactLookup::NotFound => {
+                            if let Some((mp2, _)) = mp.rsplit_once("::")
+                                && let ExactLookup::Unique(dr) =
+                                    lookup_exact_triple(&cur_unit, mp2, &cur[mp2.len() + 2..])
+                            {
+                                return Some(dr);
+                            }
+                        }
+                    }
+                }
+                if let Some(next) = unit_reexports.get(&(cur_unit.as_str(), cur.clone())) {
+                    cur = next.clone();
+                } else if cur_unit == start_unit
+                    && let Some(priv_next) =
+                        unit_private_mod_imports.get(&(cur_unit.as_str(), cur.clone()))
+                {
+                    cur = priv_next.clone();
+                } else if let Some((mod_prefix, sym_tail)) = cur.rsplit_once("::")
+                    && let Some(globs) = unit_glob_reexports.get(&(cur_unit.as_str(), mod_prefix))
+                    && globs.len() == 1
+                {
+                    cur = format!("{}::{sym_tail}", globs[0]);
+                } else if cur.starts_with("crate::") {
+                    let mut probe = cur.as_str();
+                    let mut rewrote = false;
+                    while let Some((prefix, _)) = probe.rsplit_once("::") {
+                        if prefix == "crate" {
+                            break;
+                        }
+                        if let Some(reexp) =
+                            unit_reexports.get(&(cur_unit.as_str(), prefix.to_string()))
+                        {
+                            cur = format!("{reexp}::{}", &cur[prefix.len() + 2..]);
+                            rewrote = true;
+                            break;
+                        }
+                        probe = prefix;
+                    }
+                    if !rewrote {
                         break;
                     }
-                    probe = prefix;
+                } else {
+                    break;
                 }
-                if !rewrote { break; }
-            } else {
-                break;
             }
-        }
-        None
-    };
+            None
+        };
 
-    let pick_unique_scoped = |ids: &[DefRef], caller_unit: &str, caller_pkg: &str, only_traits: bool| -> Option<DefRef> {
-        let filtered: Vec<DefRef> = ids.iter().copied().filter(|&dr| {
-            !only_traits || extracted_files[dr.file_idx as usize].1.defs[dr.def_idx as usize].kind == RustItemKind::Trait
-        }).collect();
+    let pick_unique_scoped = |ids: &[DefRef],
+                              caller_unit: &str,
+                              caller_pkg: &str,
+                              only_traits: bool|
+     -> Option<DefRef> {
+        let filtered: Vec<DefRef> = ids
+            .iter()
+            .copied()
+            .filter(|&dr| {
+                !only_traits
+                    || extracted_files[dr.file_idx as usize].1.defs[dr.def_idx as usize].kind
+                        == RustItemKind::Trait
+            })
+            .collect();
         for pred in [
-            (&|dr: DefRef| extracted_files[dr.file_idx as usize].1.unit_id.as_ref() == caller_unit) as &dyn Fn(DefRef) -> bool,
+            (&|dr: DefRef| extracted_files[dr.file_idx as usize].1.unit_id.as_ref() == caller_unit)
+                as &dyn Fn(DefRef) -> bool,
             &|dr: DefRef| extracted_files[dr.file_idx as usize].1.pkg_dir.as_ref() == caller_pkg,
             &|_| true,
         ] {
             let m: Vec<DefRef> = filtered.iter().copied().filter(|&dr| pred(dr)).collect();
-            if m.len() == 1 { return Some(m[0]); }
-            if !m.is_empty() && !only_traits { return None; }
+            if m.len() == 1 {
+                return Some(m[0]);
+            }
+            if !m.is_empty() && !only_traits {
+                return None;
+            }
         }
         None
     };
@@ -2456,8 +2711,12 @@ fn resolve_rust_files_subset(
         let mut fi_aliases: HashMap<&str, HashMap<&str, String>> = HashMap::new();
         for imp in &ext.imports {
             if imp.fn_span.is_none() && !imp.is_glob {
-                let norm = normalize_import_target_in_pkg(pkg_dir, unit, &imp.scope_mod, &imp.target_path);
-                fi_aliases.entry(imp.scope_mod.as_str()).or_default().insert(imp.alias.as_str(), norm);
+                let norm =
+                    normalize_import_target_in_pkg(pkg_dir, unit, &imp.scope_mod, &imp.target_path);
+                fi_aliases
+                    .entry(imp.scope_mod.as_str())
+                    .or_default()
+                    .insert(imp.alias.as_str(), norm);
             }
         }
         for (impl_mod, ty_name, tr_raw, _impl_line, methods) in &ext.trait_impls {
@@ -2465,7 +2724,11 @@ fn resolve_rust_files_subset(
             let tr_resolved = amap
                 .get(tr_raw.as_str())
                 .cloned()
-                .or_else(|| tr_raw.split_once("::").and_then(|(h, t)| amap.get(h).map(|mh| format!("{mh}::{t}"))))
+                .or_else(|| {
+                    tr_raw
+                        .split_once("::")
+                        .and_then(|(h, t)| amap.get(h).map(|mh| format!("{mh}::{t}")))
+                })
                 .unwrap_or_else(|| resolve_relative_rust_path(impl_mod, tr_raw));
             let tr_def = resolve_target_in_unit(pkg_dir, unit, &tr_resolved).or_else(|| {
                 let short = tr_raw.rsplit("::").next().unwrap_or(tr_raw);
@@ -2476,8 +2739,14 @@ fn resolve_rust_files_subset(
             let tr_name = tr.name.as_ref();
             for (mname, mline) in methods {
                 let trait_method_q = format!("{tr_name}::{mname}");
-                let Some(tm_ids) = by_qualified.get(trait_method_q.as_str()) else { continue };
-                let same_tr: Vec<DefRef> = tm_ids.iter().copied().filter(|dr| dr.file_idx == tr_dr.file_idx).collect();
+                let Some(tm_ids) = by_qualified.get(trait_method_q.as_str()) else {
+                    continue;
+                };
+                let same_tr: Vec<DefRef> = tm_ids
+                    .iter()
+                    .copied()
+                    .filter(|dr| dr.file_idx == tr_dr.file_idx)
+                    .collect();
                 if same_tr.len() != 1 {
                     continue;
                 }
@@ -2489,7 +2758,10 @@ fn resolve_rust_files_subset(
                         && d.qualified_str() == impl_q
                 }) {
                     impl_method_to_trait_method.insert(
-                        DefRef { file_idx: fi as u32, def_idx: def_idx as u32 },
+                        DefRef {
+                            file_idx: fi as u32,
+                            def_idx: def_idx as u32,
+                        },
                         tm_dr,
                     );
                 }
@@ -2505,8 +2777,16 @@ fn resolve_rust_files_subset(
         let mut local_edges = Vec::new();
         let mut local_seen = HashSet::new();
         let mut push_local = |edge: SemanticEdge| {
-            let key = (edge.from_symbol.clone(), edge.from_line, edge.to_file.clone(), edge.to_symbol.clone(), edge.kind);
-            if local_seen.insert(key) { local_edges.push(edge); }
+            let key = (
+                edge.from_symbol.clone(),
+                edge.from_line,
+                edge.to_file.clone(),
+                edge.to_symbol.clone(),
+                edge.kind,
+            );
+            if local_seen.insert(key) {
+                local_edges.push(edge);
+            }
         };
 
         let (caller_pkg_dir, caller_unit): (&str, &str) = (&extracted.pkg_dir, &extracted.unit_id);
@@ -2516,19 +2796,34 @@ fn resolve_rust_files_subset(
         let mut fn_local_imps: Vec<&RustImport> = Vec::new();
 
         for imp in &extracted.imports {
-            let norm_imp_target = normalize_import_target_in_pkg(caller_pkg_dir, caller_unit, &imp.scope_mod, &imp.target_path);
+            let norm_imp_target = normalize_import_target_in_pkg(
+                caller_pkg_dir,
+                caller_unit,
+                &imp.scope_mod,
+                &imp.target_path,
+            );
             if imp.fn_span.is_some() {
                 fn_local_imps.push(imp);
             } else if imp.is_glob {
-                mod_globs.entry(imp.scope_mod.as_str()).or_default().push(norm_imp_target.clone());
+                mod_globs
+                    .entry(imp.scope_mod.as_str())
+                    .or_default()
+                    .push(norm_imp_target.clone());
             } else {
-                mod_aliases.entry(imp.scope_mod.as_str()).or_default().insert(imp.alias.as_str(), norm_imp_target.clone());
+                mod_aliases
+                    .entry(imp.scope_mod.as_str())
+                    .or_default()
+                    .insert(imp.alias.as_str(), norm_imp_target.clone());
                 if imp.is_extern_crate {
-                    mod_extern_heads.entry(imp.scope_mod.as_str()).or_default().insert(imp.alias.as_str());
+                    mod_extern_heads
+                        .entry(imp.scope_mod.as_str())
+                        .or_default()
+                        .insert(imp.alias.as_str());
                 }
             }
             if !imp.is_glob
-                && let Some(dr) = resolve_target_in_unit(caller_pkg_dir, caller_unit, &norm_imp_target)
+                && let Some(dr) =
+                    resolve_target_in_unit(caller_pkg_dir, caller_unit, &norm_imp_target)
                 && dr.file_idx as usize != file_idx
             {
                 let (ref to_f, ref to_ext) = extracted_files[dr.file_idx as usize];
@@ -2540,7 +2835,11 @@ fn resolve_rust_files_subset(
                     to_file: to_f.clone(),
                     to_symbol: def.qualified_str().to_string(),
                     to_line: def.line as usize,
-                    kind: if imp.is_pub { EdgeKind::ReExports } else { EdgeKind::Imports },
+                    kind: if imp.is_pub {
+                        EdgeKind::ReExports
+                    } else {
+                        EdgeKind::Imports
+                    },
                     source: EdgeSource::SyntaxInferred,
                     detail: format!("rust_use:{}", imp.target_path.trim_start_matches("::")),
                 });
@@ -2552,12 +2851,17 @@ fn resolve_rust_files_subset(
             let tr_resolved = alias_map
                 .get(tr_raw.as_str())
                 .cloned()
-                .or_else(|| tr_raw.split_once("::").and_then(|(h, t)| alias_map.get(h).map(|mh| format!("{mh}::{t}"))))
+                .or_else(|| {
+                    tr_raw
+                        .split_once("::")
+                        .and_then(|(h, t)| alias_map.get(h).map(|mh| format!("{mh}::{t}")))
+                })
                 .unwrap_or_else(|| resolve_relative_rust_path(impl_mod, tr_raw));
-            let tr_def = resolve_target_in_unit(caller_pkg_dir, caller_unit, &tr_resolved).or_else(|| {
-                let short = tr_raw.rsplit("::").next().unwrap_or(tr_raw);
-                pick_unique_scoped(by_name.get(short)?, caller_unit, caller_pkg_dir, true)
-            });
+            let tr_def =
+                resolve_target_in_unit(caller_pkg_dir, caller_unit, &tr_resolved).or_else(|| {
+                    let short = tr_raw.rsplit("::").next().unwrap_or(tr_raw);
+                    pick_unique_scoped(by_name.get(short)?, caller_unit, caller_pkg_dir, true)
+                });
             if let Some(tr_dr) = tr_def {
                 let (ref tr_file, ref tr_ext) = extracted_files[tr_dr.file_idx as usize];
                 let tr = &tr_ext.defs[tr_dr.def_idx as usize];
@@ -2576,9 +2880,14 @@ fn resolve_rust_files_subset(
                 for (mname, mline) in methods {
                     let trait_method_q = format!("{tr_name}::{mname}");
                     if let Some(tm_ids) = by_qualified.get(trait_method_q.as_str()) {
-                        let same_tr: Vec<DefRef> = tm_ids.iter().copied().filter(|dr| dr.file_idx == tr_dr.file_idx).collect();
+                        let same_tr: Vec<DefRef> = tm_ids
+                            .iter()
+                            .copied()
+                            .filter(|dr| dr.file_idx == tr_dr.file_idx)
+                            .collect();
                         if same_tr.len() == 1 {
-                            let tm = &extracted_files[same_tr[0].file_idx as usize].1.defs[same_tr[0].def_idx as usize];
+                            let tm = &extracted_files[same_tr[0].file_idx as usize].1.defs
+                                [same_tr[0].def_idx as usize];
                             push_local(SemanticEdge {
                                 from_file: rel.clone(),
                                 from_symbol: format!("{ty_name}::{mname}"),
@@ -2598,8 +2907,12 @@ fn resolve_rust_files_subset(
 
         for call in &extracted.calls {
             let (caller_fn, call_mod, call_byte, call_line, callee, is_method) = (
-                call.caller_fn.as_str(), call.call_mod.as_str(), call.call_byte,
-                call.line, call.callee.as_str(), call.is_method,
+                call.caller_fn.as_str(),
+                call.call_mod.as_str(),
+                call.call_byte,
+                call.line,
+                call.callee.as_str(),
+                call.is_method,
             );
             let base_aliases = mod_aliases.get(call_mod).unwrap_or(&empty_aliases);
             let base_externs = mod_extern_heads.get(call_mod).unwrap_or(&empty_externs);
@@ -2618,14 +2931,27 @@ fn resolve_rust_files_subset(
                     .collect();
                 if !active.is_empty() {
                     active.sort_by_key(|b| std::cmp::Reverse(b.0.1 - b.0.0));
-                    let (mut al, mut ex, mut gl) = (base_aliases.clone(), base_externs.clone(), base_globs.clone());
+                    let (mut al, mut ex, mut gl) = (
+                        base_aliases.clone(),
+                        base_externs.clone(),
+                        base_globs.clone(),
+                    );
                     for (_, imp) in active {
-                        let norm = normalize_import_target_in_pkg(caller_pkg_dir, caller_unit, &imp.scope_mod, &imp.target_path);
+                        let norm = normalize_import_target_in_pkg(
+                            caller_pkg_dir,
+                            caller_unit,
+                            &imp.scope_mod,
+                            &imp.target_path,
+                        );
                         if imp.is_glob {
                             gl.push(norm);
                         } else {
                             al.insert(imp.alias.as_str(), norm);
-                            if imp.is_extern_crate { ex.insert(imp.alias.as_str()); } else { ex.remove(imp.alias.as_str()); }
+                            if imp.is_extern_crate {
+                                ex.insert(imp.alias.as_str());
+                            } else {
+                                ex.remove(imp.alias.as_str());
+                            }
                         }
                     }
                     owned_aliases = Some(al);
@@ -2640,17 +2966,32 @@ fn resolve_rust_files_subset(
             let mut target_dr: Option<DefRef> = None;
             let mut detail = String::new();
 
-            let self_qualified = caller_fn.rsplit_once("::").and_then(|(o, _)| match is_method {
-                true if call.on_self => Some(format!("{o}::{callee}")),
-                false => callee.strip_prefix("Self::").map(|rest| format!("{o}::{rest}")),
-                _ => None,
-            });
-            if let Some(q) = self_qualified && let Some(ids) = by_qualified.get(q.as_str()) {
-                let in_unit: Vec<DefRef> = ids.iter().copied().filter(|&dr| {
-                    let ext = &extracted_files[dr.file_idx as usize].1;
-                    ext.defs[dr.def_idx as usize].kind == RustItemKind::Fn && ext.unit_id.as_ref() == caller_unit
-                }).collect();
-                let own_file: Vec<DefRef> = in_unit.iter().copied().filter(|dr| dr.file_idx as usize == file_idx).collect();
+            let self_qualified = caller_fn
+                .rsplit_once("::")
+                .and_then(|(o, _)| match is_method {
+                    true if call.on_self => Some(format!("{o}::{callee}")),
+                    false => callee
+                        .strip_prefix("Self::")
+                        .map(|rest| format!("{o}::{rest}")),
+                    _ => None,
+                });
+            if let Some(q) = self_qualified
+                && let Some(ids) = by_qualified.get(q.as_str())
+            {
+                let in_unit: Vec<DefRef> = ids
+                    .iter()
+                    .copied()
+                    .filter(|&dr| {
+                        let ext = &extracted_files[dr.file_idx as usize].1;
+                        ext.defs[dr.def_idx as usize].kind == RustItemKind::Fn
+                            && ext.unit_id.as_ref() == caller_unit
+                    })
+                    .collect();
+                let own_file: Vec<DefRef> = in_unit
+                    .iter()
+                    .copied()
+                    .filter(|dr| dr.file_idx as usize == file_idx)
+                    .collect();
                 let pick = match in_unit.len() {
                     1 => Some(in_unit[0]),
                     _ if own_file.len() == 1 => Some(own_file[0]),
@@ -2664,19 +3005,31 @@ fn resolve_rust_files_subset(
 
             if is_method && target_dr.is_none() {
                 if let Some(ids) = by_name.get(callee) {
-                    let cross: Vec<DefRef> = ids.iter().copied().filter(|&dr| {
-                        if dr.file_idx as usize == file_idx { return false; }
-                        let d = &extracted_files[dr.file_idx as usize].1.defs[dr.def_idx as usize];
-                        d.kind == RustItemKind::Fn && d.qualified.is_some()
-                    }).collect();
-                    let imported_matches: Vec<DefRef> = cross.iter().copied().filter(|&dr| {
-                        let d = &extracted_files[dr.file_idx as usize].1.defs[dr.def_idx as usize];
-                        let owner = d.qualified_str().split("::").next().unwrap_or("");
-                        alias_map.get(owner).is_some_and(|mapped| {
-                            resolve_target_in_unit(caller_pkg_dir, caller_unit, mapped)
-                                .is_some_and(|odr| odr.file_idx == dr.file_idx)
+                    let cross: Vec<DefRef> = ids
+                        .iter()
+                        .copied()
+                        .filter(|&dr| {
+                            if dr.file_idx as usize == file_idx {
+                                return false;
+                            }
+                            let d =
+                                &extracted_files[dr.file_idx as usize].1.defs[dr.def_idx as usize];
+                            d.kind == RustItemKind::Fn && d.qualified.is_some()
                         })
-                    }).collect();
+                        .collect();
+                    let imported_matches: Vec<DefRef> = cross
+                        .iter()
+                        .copied()
+                        .filter(|&dr| {
+                            let d =
+                                &extracted_files[dr.file_idx as usize].1.defs[dr.def_idx as usize];
+                            let owner = d.qualified_str().split("::").next().unwrap_or("");
+                            alias_map.get(owner).is_some_and(|mapped| {
+                                resolve_target_in_unit(caller_pkg_dir, caller_unit, mapped)
+                                    .is_some_and(|odr| odr.file_idx == dr.file_idx)
+                            })
+                        })
+                        .collect();
                     if imported_matches.len() == 1 {
                         target_dr = Some(imported_matches[0]);
                         detail = format!("rust_method_call:.{callee}");
@@ -2706,13 +3059,19 @@ fn resolve_rust_files_subset(
                             detail = format!("rust_trait_method_call:.{callee}");
                         }
                     } else if imported_matches.is_empty() {
-                        let same_unit: Vec<DefRef> = cross.iter().copied().filter(|&dr| {
-                            extracted_files[dr.file_idx as usize].1.unit_id.as_ref() == caller_unit
-                        }).collect();
+                        let same_unit: Vec<DefRef> = cross
+                            .iter()
+                            .copied()
+                            .filter(|&dr| {
+                                extracted_files[dr.file_idx as usize].1.unit_id.as_ref()
+                                    == caller_unit
+                            })
+                            .collect();
                         if same_unit.len() == 1 {
                             target_dr = Some(same_unit[0]);
                             detail = format!("rust_unique_method:.{callee}");
-                        } else if same_unit.is_empty() && cross.len() == 1 && !glob_mods.is_empty() {
+                        } else if same_unit.is_empty() && cross.len() == 1 && !glob_mods.is_empty()
+                        {
                             target_dr = Some(cross[0]);
                             detail = format!("rust_unique_method:.{callee}");
                         }
@@ -2733,15 +3092,23 @@ fn resolve_rust_files_subset(
                             || crate_ident_to_lib_units.contains_key(head);
                         if let Some(mapped_head) = alias_map.get(head) {
                             let expanded = format!("{mapped_head}::{tail}");
-                            target_dr = resolve_target_in_unit(caller_pkg_dir, caller_unit, &expanded);
-                            detail = format!("rust_scoped_use_call:{}", expanded.trim_start_matches("::"));
+                            target_dr =
+                                resolve_target_in_unit(caller_pkg_dir, caller_unit, &expanded);
+                            detail = format!(
+                                "rust_scoped_use_call:{}",
+                                expanded.trim_start_matches("::")
+                            );
                         } else {
                             let rel_full = resolve_relative_rust_path(call_mod, callee);
-                            target_dr = resolve_target_in_unit(caller_pkg_dir, caller_unit, &rel_full);
-                            detail = format!("rust_path_call:{}", rel_full.trim_start_matches("::"));
+                            target_dr =
+                                resolve_target_in_unit(caller_pkg_dir, caller_unit, &rel_full);
+                            detail =
+                                format!("rust_path_call:{}", rel_full.trim_start_matches("::"));
                             if target_dr.is_none() && !non_local_prefix {
                                 let child_path = format!("{call_mod}::{callee}");
-                                if let Some(dr) = resolve_target_in_unit(caller_pkg_dir, caller_unit, &child_path) {
+                                if let Some(dr) =
+                                    resolve_target_in_unit(caller_pkg_dir, caller_unit, &child_path)
+                                {
                                     target_dr = Some(dr);
                                     detail = format!("rust_path_call:{child_path}");
                                 }
@@ -2749,13 +3116,17 @@ fn resolve_rust_files_subset(
                         }
                         let aliased_to_extern = extern_alias_heads.contains(head)
                             || alias_map.get(head).is_some_and(|mh| {
-                                let seg = mh.trim_start_matches("::").split("::").next().unwrap_or("");
+                                let seg =
+                                    mh.trim_start_matches("::").split("::").next().unwrap_or("");
                                 is_extern_crate_head(caller_pkg_dir, caller_unit, seg)
                                     || crate_ident_to_lib_units.contains_key(seg)
                             });
-                        if target_dr.is_none() && !aliased_to_extern && !non_local_prefix
+                        if target_dr.is_none()
+                            && !aliased_to_extern
+                            && !non_local_prefix
                             && let Some(ids) = by_qualified.get(callee)
-                            && let Some(dr) = pick_unique_scoped(ids, caller_unit, caller_pkg_dir, false)
+                            && let Some(dr) =
+                                pick_unique_scoped(ids, caller_unit, caller_pkg_dir, false)
                         {
                             target_dr = Some(dr);
                             detail = format!("rust_assoc_call:{callee}");
@@ -2763,27 +3134,42 @@ fn resolve_rust_files_subset(
                     } else {
                         for gm in glob_mods {
                             let cand = format!("{gm}::{callee}");
-                            if let Some(dr) = resolve_target_in_unit(caller_pkg_dir, caller_unit, &cand) {
+                            if let Some(dr) =
+                                resolve_target_in_unit(caller_pkg_dir, caller_unit, &cand)
+                            {
                                 target_dr = Some(dr);
-                                detail = format!("rust_glob_call:{}", cand.trim_start_matches("::"));
+                                detail =
+                                    format!("rust_glob_call:{}", cand.trim_start_matches("::"));
                                 break;
                             }
                         }
                         if target_dr.is_none() {
                             let same_mod = format!("{call_mod}::{callee}");
-                            if let Some(dr) = resolve_target_in_unit(caller_pkg_dir, caller_unit, &same_mod) {
+                            if let Some(dr) =
+                                resolve_target_in_unit(caller_pkg_dir, caller_unit, &same_mod)
+                            {
                                 target_dr = Some(dr);
                                 detail = format!("rust_mod_call:{same_mod}");
                             }
                         }
-                        if target_dr.is_none() && let Some(ids) = by_name.get(callee) {
-                            let pub_fns: Vec<DefRef> = ids.iter().copied().filter(|&dr| {
-                                if dr.file_idx as usize == file_idx { return false; }
-                                let ext = &extracted_files[dr.file_idx as usize].1;
-                                let d = &ext.defs[dr.def_idx as usize];
-                                d.kind == RustItemKind::Fn && d.is_pub
-                                    && ext.pkg_dir.as_ref() == caller_pkg_dir && d.qualified.is_none()
-                            }).collect();
+                        if target_dr.is_none()
+                            && let Some(ids) = by_name.get(callee)
+                        {
+                            let pub_fns: Vec<DefRef> = ids
+                                .iter()
+                                .copied()
+                                .filter(|&dr| {
+                                    if dr.file_idx as usize == file_idx {
+                                        return false;
+                                    }
+                                    let ext = &extracted_files[dr.file_idx as usize].1;
+                                    let d = &ext.defs[dr.def_idx as usize];
+                                    d.kind == RustItemKind::Fn
+                                        && d.is_pub
+                                        && ext.pkg_dir.as_ref() == caller_pkg_dir
+                                        && d.qualified.is_none()
+                                })
+                                .collect();
                             if pub_fns.len() == 1 {
                                 target_dr = Some(pub_fns[0]);
                                 detail = format!("rust_unique_fn:{callee}");
@@ -2797,7 +3183,9 @@ fn resolve_rust_files_subset(
                 let (ref to_f, ref to_ext) = extracted_files[dr.file_idx as usize];
                 let def = &to_ext.defs[dr.def_idx as usize];
                 let to_qual = def.qualified_str();
-                if dr.file_idx as usize == file_idx && to_qual == caller_fn { continue; }
+                if dr.file_idx as usize == file_idx && to_qual == caller_fn {
+                    continue;
+                }
                 push_local(SemanticEdge {
                     from_file: rel.clone(),
                     from_symbol: caller_fn.to_string(),
@@ -2816,7 +3204,10 @@ fn resolve_rust_files_subset(
 
     match subset_indices {
         Some(idxs) => idxs.par_iter().copied().map(resolve_one_file).collect(),
-        None => (0..extracted_files.len()).into_par_iter().map(resolve_one_file).collect(),
+        None => (0..extracted_files.len())
+            .into_par_iter()
+            .map(resolve_one_file)
+            .collect(),
     }
 }
 
@@ -2832,7 +3223,12 @@ pub fn try_index_rust_worktree_delta(
 ) -> Result<Option<SemanticDeltaUpdate>> {
     run_on_semantic_pool(|| {
         try_index_rust_worktree_delta_inner(
-            root, worktree_id, expected_cfg, prev_tree_stamp, new_tree_stamp, rust_workspace_tracker(),
+            root,
+            worktree_id,
+            expected_cfg,
+            prev_tree_stamp,
+            new_tree_stamp,
+            rust_workspace_tracker(),
         )
     })
 }
@@ -2850,8 +3246,10 @@ fn try_index_rust_worktree_delta_inner(
     if config_hash != expected_cfg || tree_stamp != new_tree_stamp {
         return Ok(None);
     }
-    let rs_entries: Vec<&crate::search::WalkedFileEntry> =
-        walked.iter().filter(|e| e.rel_path.ends_with(".rs")).collect();
+    let rs_entries: Vec<&crate::search::WalkedFileEntry> = walked
+        .iter()
+        .filter(|e| e.rel_path.ends_with(".rs"))
+        .collect();
     let prepared = prepare_rust_workspace(expected_cfg, &walked);
     let matches_prev = |st: &RustWorkspacePrevState| {
         st.root == canon_root
@@ -2875,7 +3273,8 @@ fn try_index_rust_worktree_delta_inner(
             return Ok(None);
         }
     }
-    let extracted_files = extract_all_rust_files_cached(&canon_root, &rs_entries, &prepared, &hashes);
+    let extracted_files =
+        extract_all_rust_files_cached(&canon_root, &rs_entries, &prepared, &hashes);
 
     let (dirty_indices, removed_files) = {
         let guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
@@ -2883,12 +3282,15 @@ fn try_index_rust_worktree_delta_inner(
             return Ok(None);
         };
         let current_set: HashSet<&str> = extracted_files.iter().map(|(r, _)| r.as_str()).collect();
-        let (mut removed, mut affected_hashes, mut def_changed_files) = (Vec::new(), Vec::new(), HashSet::new());
+        let (mut removed, mut affected_hashes, mut def_changed_files) =
+            (Vec::new(), Vec::new(), HashSet::new());
         let empty_fp = std::collections::hash_map::DefaultHasher::new().finish();
 
         for (old_rel, old_meta) in &prev_state.files {
             if !current_set.contains(old_rel.as_str()) {
-                if old_meta.reexport_fingerprint != empty_fp { return Ok(None); }
+                if old_meta.reexport_fingerprint != empty_fp {
+                    return Ok(None);
+                }
                 removed.push(old_rel.clone());
                 def_changed_files.insert(old_rel.clone());
                 affected_hashes.extend(old_meta.def_sym_shapes.iter().map(|&(h, _)| h));
@@ -2898,9 +3300,12 @@ fn try_index_rust_worktree_delta_inner(
         for (fi, (rel, ext)) in extracted_files.iter().enumerate() {
             match prev_state.files.get(rel) {
                 None => {
-                    if ext.reexport_fingerprint != empty_fp { return Ok(None); }
+                    if ext.reexport_fingerprint != empty_fp {
+                        return Ok(None);
+                    }
                     if ext.priv_mod_import_fingerprint != empty_fp {
-                        priv_import_scopes.push((ext.unit_id.to_string(), ext.mod_path.to_string()));
+                        priv_import_scopes
+                            .push((ext.unit_id.to_string(), ext.mod_path.to_string()));
                     }
                     changed_or_added.push(fi);
                     def_changed_files.insert(rel.clone());
@@ -2910,55 +3315,87 @@ fn try_index_rust_worktree_delta_inner(
                     if old_meta.blake3_hash != ext.blake3_hash
                         || old_meta.unit_mod_fp != hash_unit_mod(&ext.unit_id, &ext.mod_path)
                     {
-                        if old_meta.reexport_fingerprint != ext.reexport_fingerprint { return Ok(None); }
+                        if old_meta.reexport_fingerprint != ext.reexport_fingerprint {
+                            return Ok(None);
+                        }
                         if old_meta.priv_mod_import_fingerprint != ext.priv_mod_import_fingerprint {
-                            priv_import_scopes.push((ext.unit_id.to_string(), ext.mod_path.to_string()));
+                            priv_import_scopes
+                                .push((ext.unit_id.to_string(), ext.mod_path.to_string()));
                         }
                         changed_or_added.push(fi);
                         if old_meta.defs_fingerprint != ext.defs_fingerprint {
                             def_changed_files.insert(rel.clone());
                             add_symmetric_diff_def_shapes_to_hashes(
-                                &mut affected_hashes, &old_meta.def_sym_shapes, &ext.compute_def_sym_shapes(),
+                                &mut affected_hashes,
+                                &old_meta.def_sym_shapes,
+                                &ext.compute_def_sym_shapes(),
                             );
                         }
                     }
                 }
             }
         }
-        if removed.len() + changed_or_added.len() > MAX_INCREMENTAL_DIRTY_FILES { return Ok(None); }
+        if removed.len() + changed_or_added.len() > MAX_INCREMENTAL_DIRTY_FILES {
+            return Ok(None);
+        }
         affected_hashes.sort_unstable();
         affected_hashes.dedup();
-        if affected_hashes.len() > MAX_AFFECTED_DEF_HASHES { return Ok(None); }
+        if affected_hashes.len() > MAX_AFFECTED_DEF_HASHES {
+            return Ok(None);
+        }
 
         let has_bloom = !affected_hashes.is_empty();
         let mut dirty_set: HashSet<usize> = changed_or_added.into_iter().collect();
         if has_bloom || !def_changed_files.is_empty() || !priv_import_scopes.is_empty() {
             for (fi, (rel, ext)) in extracted_files.iter().enumerate() {
-                if dirty_set.contains(&fi) { continue; }
+                if dirty_set.contains(&fi) {
+                    continue;
+                }
                 let priv_hit = priv_import_scopes.iter().any(|(u, mp)| {
                     ext.unit_id.as_ref() == u.as_str()
                         && (ext.mod_path.as_ref() == mp.as_str()
-                            || ext.mod_path.strip_prefix(mp.as_str()).is_some_and(|r| r.starts_with("::")))
+                            || ext
+                                .mod_path
+                                .strip_prefix(mp.as_str())
+                                .is_some_and(|r| r.starts_with("::")))
                 });
                 let dep_hit = prev_state.files.get(rel).map_or_else(
-                    || has_bloom && affected_hashes.iter().any(|h| ext.ref_bloom.contains_hash(*h)),
+                    || {
+                        has_bloom
+                            && affected_hashes
+                                .iter()
+                                .any(|h| ext.ref_bloom.contains_hash(*h))
+                    },
                     |old| {
                         (!def_changed_files.is_empty()
-                            && old.outgoing_to_files.iter().any(|tf| def_changed_files.contains(tf.as_ref())))
-                            || (has_bloom && affected_hashes.iter().any(|h| old.ref_bloom.contains_hash(*h)))
+                            && old
+                                .outgoing_to_files
+                                .iter()
+                                .any(|tf| def_changed_files.contains(tf.as_ref())))
+                            || (has_bloom
+                                && affected_hashes
+                                    .iter()
+                                    .any(|h| old.ref_bloom.contains_hash(*h)))
                     },
                 );
-                if priv_hit || dep_hit { dirty_set.insert(fi); }
+                if priv_hit || dep_hit {
+                    dirty_set.insert(fi);
+                }
             }
         }
-        if dirty_set.len() > MAX_INCREMENTAL_DIRTY_FILES { return Ok(None); }
+        if dirty_set.len() > MAX_INCREMENTAL_DIRTY_FILES {
+            return Ok(None);
+        }
         let mut dirty_vec: Vec<usize> = dirty_set.into_iter().collect();
         dirty_vec.sort_unstable();
         (dirty_vec, removed)
     };
 
     let per_dirty_edges = resolve_rust_files_subset(
-        &extracted_files, Some(&dirty_indices), &prepared.packages, &HashSet::new(),
+        &extracted_files,
+        Some(&dirty_indices),
+        &prepared.packages,
+        &HashSet::new(),
     );
     let mut dirty_files = Vec::with_capacity(dirty_indices.len());
     let mut delta_edges = Vec::new();
@@ -2974,8 +3411,12 @@ fn try_index_rust_worktree_delta_inner(
     {
         let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev_state) = guard.iter_mut().find(|st| matches_prev(st)) {
-            for rf in &removed_files { prev_state.files.remove(rf); }
-            for (rel, meta) in new_meta_updates { prev_state.files.insert(rel, meta); }
+            for rf in &removed_files {
+                prev_state.files.remove(rf);
+            }
+            for (rel, meta) in new_meta_updates {
+                prev_state.files.insert(rel, meta);
+            }
             prev_state.tree_stamp = new_tree_stamp.to_string();
         }
     }
@@ -3017,10 +3458,13 @@ fn index_rust_worktree_inner(
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let (walked, config_hash, tree_stamp, hashes) = compute_rust_walk_and_stamps(&canon_root);
     let prepared = prepare_rust_workspace(&config_hash, &walked);
-    let rs_entries: Vec<&crate::search::WalkedFileEntry> =
-        walked.iter().filter(|e| e.rel_path.ends_with(".rs")).collect();
+    let rs_entries: Vec<&crate::search::WalkedFileEntry> = walked
+        .iter()
+        .filter(|e| e.rel_path.ends_with(".rs"))
+        .collect();
 
-    let extracted_files = extract_all_rust_files_cached(&canon_root, &rs_entries, &prepared, &hashes);
+    let extracted_files =
+        extract_all_rust_files_cached(&canon_root, &rs_entries, &prepared, &hashes);
     let exports: Vec<ExportedSymbolSig> = extracted_files
         .iter()
         .flat_map(|(_, ext)| ext.exports.iter().cloned())
@@ -3039,9 +3483,15 @@ fn index_rust_worktree_inner(
         exact_seed_edges = edges;
     }
 
-    let exact_covered_from_files: HashSet<String> = exact_seed_edges.iter().map(|e| e.from_file.clone()).collect();
+    let exact_covered_from_files: HashSet<String> = exact_seed_edges
+        .iter()
+        .map(|e| e.from_file.clone())
+        .collect();
     let per_file_resolved = resolve_rust_files_subset(
-        &extracted_files, None, &prepared.packages, &exact_covered_from_files,
+        &extracted_files,
+        None,
+        &prepared.packages,
+        &exact_covered_from_files,
     );
 
     if exact_seed_edges.is_empty() {
@@ -3054,7 +3504,9 @@ fn index_rust_worktree_inner(
             .collect();
         let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|st| st.worktree_id != worktree_id);
-        while guard.len() >= 8 { guard.remove(0); }
+        while guard.len() >= 8 {
+            guard.remove(0);
+        }
         guard.push(RustWorkspacePrevState {
             root: canon_root,
             worktree_id: worktree_id.to_string(),
@@ -3064,7 +3516,10 @@ fn index_rust_worktree_inner(
             files: tracker_files,
         });
     } else {
-        tracker.lock().unwrap_or_else(|e| e.into_inner()).retain(|st| st.worktree_id != worktree_id);
+        tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|st| st.worktree_id != worktree_id);
     }
 
     let total_inferred: usize = per_file_resolved.iter().map(|(_, v)| v.len()).sum();
@@ -3072,11 +3527,22 @@ fn index_rust_worktree_inner(
     if !exact_seed_edges.is_empty() {
         let mut seen_exact = HashSet::with_capacity(exact_seed_edges.len());
         for seed in exact_seed_edges {
-            let key = (seed.from_file.clone(), seed.from_symbol.clone(), seed.from_line, seed.to_file.clone(), seed.to_symbol.clone(), seed.kind);
-            if seen_exact.insert(key) { edges.push(seed); }
+            let key = (
+                seed.from_file.clone(),
+                seed.from_symbol.clone(),
+                seed.from_line,
+                seed.to_file.clone(),
+                seed.to_symbol.clone(),
+                seed.kind,
+            );
+            if seen_exact.insert(key) {
+                edges.push(seed);
+            }
         }
     }
-    for (_, f_edges) in per_file_resolved { edges.extend(f_edges); }
+    for (_, f_edges) in per_file_resolved {
+        edges.extend(f_edges);
+    }
 
     Ok(SemanticIndexSnapshot {
         worktree_id: worktree_id.to_string(),
@@ -3266,7 +3732,10 @@ pub fn ambiguous_caller(c: &UnrelatedCache) -> u64 {
             "genuinely ambiguous caller importing trait + unrelated struct must not be attributed: {all_callers:?}"
         );
         assert!(
-            impact.affected_tests.iter().any(|t| t.contains("billing_test.rs")),
+            impact
+                .affected_tests
+                .iter()
+                .any(|t| t.contains("billing_test.rs")),
             "affected test billing_test.rs must be discovered: {:?}",
             impact.affected_tests
         );

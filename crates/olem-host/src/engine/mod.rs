@@ -13,21 +13,22 @@ use olem_edit::{
 };
 use olem_firewall::{is_sensitive_path, redact_secrets};
 use olem_graph::{
-    analyze_impact_shared, build_l0_map, build_warpgrep_prompt, compute_all_semantic_stamps,
-    compute_worktree_l0_stamp, execute_explore_indexed_cancellable, extract_outline,
-    index_cpp_worktree, index_external_scip_worktree, index_go_worktree, index_java_worktree,
-    index_python_worktree, index_rust_worktree, index_typescript_worktree,
+    analyze_impact_shared_with_csr, build_l0_map, build_warpgrep_prompt,
+    compute_all_semantic_stamps, compute_worktree_l0_stamp, execute_explore_indexed_cancellable,
+    extract_outline, index_cpp_worktree, index_external_scip_worktree, index_go_worktree,
+    index_java_worktree, index_python_worktree, index_rust_worktree, index_typescript_worktree,
     invalidate_walk_cache_for_root, parse_warpgrep_kept_indices, prune_matches_by_indices,
 };
 use olem_proto::Lock as Mutex;
 use olem_proto::{
-    ApplyRequest, ApplyResponse, CodeModeRequest, CodeModeResponse, DEFAULT_SLICE_INLINE_CAP_BYTES,
-    DEFAULT_TOTAL_INLINE_CAP_BYTES, DecodedFile, EditStatus, ExploreQuery, ExploreRequest,
-    ExploreResponse, ExploreResultItem, ExportedSymbolSig, FIREWALL_SPILL_THRESHOLD_BYTES,
-    FileOutline, FileSliceResult, GrammarId, HistoricalFixHint, ImpactRequest, ImpactResponse,
-    MAX_EXPLORE_OUTLINES, MAX_EXPLORE_QUERIES, MAX_EXPLORE_SLICES, RepoIdentity, SearchMatch,
-    SemanticIndexSnapshot, SliceRequest, TxLock, VerifyRequest, VerifyResponse, VerifyScope,
-    VerifyStatus, WorktreeIndexStats, discover_repo, discover_repo_fast,
+    ApplyRequest, ApplyResponse, CodeModeRequest, CodeModeResponse, CsrSemanticGraph,
+    DEFAULT_SLICE_INLINE_CAP_BYTES, DEFAULT_TOTAL_INLINE_CAP_BYTES, DecodedFile, EditStatus,
+    ExploreQuery, ExploreRequest, ExploreResponse, ExploreResultItem, ExportedSymbolSig,
+    FIREWALL_SPILL_THRESHOLD_BYTES, FileOutline, FileSliceResult, GrammarId, HistoricalFixHint,
+    ImpactRequest, ImpactResponse, MAX_EXPLORE_OUTLINES, MAX_EXPLORE_QUERIES, MAX_EXPLORE_SLICES,
+    RepoIdentity, SearchMatch, SemanticIndexSnapshot, SliceRequest, TxLock, VerifyRequest,
+    VerifyResponse, VerifyScope, VerifyStatus, WorktreeIndexStats, discover_repo,
+    discover_repo_fast,
 };
 use olem_store::{KvMutateTryOutcome, KvWriteOutcome, OverlayFileEntry, StoreHandle};
 use rayon::prelude::*;
@@ -710,6 +711,7 @@ pub struct OlemEngine {
     op_locks: Arc<KeyedAsyncLocks>,
     recent_ops: Arc<Mutex<OpRegistry>>,
     semantic_mem_cache: Arc<Mutex<impact_verify::SemanticMemoryCache>>,
+    impact_csr_cache: Arc<Mutex<Option<(u64, Arc<CsrSemanticGraph>)>>>,
     semantic_warm_inflight: Arc<Mutex<HashSet<PathBuf>>>,
     active_explore_scans: Arc<AtomicUsize>,
     cancelled_explore_scans: Arc<AtomicU64>,
@@ -747,6 +749,7 @@ impl OlemEngine {
             op_locks: Arc::new(Mutex::new(HashMap::new())),
             recent_ops: Arc::new(Mutex::new(OpRegistry::default())),
             semantic_mem_cache: Arc::new(Mutex::new(impact_verify::SemanticMemoryCache::default())),
+            impact_csr_cache: Arc::new(Mutex::new(None)),
             semantic_warm_inflight: Arc::new(Mutex::new(HashSet::new())),
             active_explore_scans: Arc::new(AtomicUsize::new(0)),
             cancelled_explore_scans: Arc::new(AtomicU64::new(0)),

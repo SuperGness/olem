@@ -526,11 +526,8 @@ pub fn extract_edges_from_scip(
         .par_iter()
         .filter_map(|rel| {
             let full = worktree_root.join(rel);
-            let src_arc = crate::search::load_cached_search_text(&full).or_else(|| {
-                std::fs::read_to_string(&full)
-                    .ok()
-                    .map(Arc::<str>::from)
-            })?;
+            let src_arc = crate::search::load_cached_search_text(&full)
+                .or_else(|| std::fs::read_to_string(&full).ok().map(Arc::<str>::from))?;
             let grammar = GrammarId::from_path(Path::new(rel));
             let outline = extract_outline(rel, grammar, &src_arc);
             let mut spans: Vec<(usize, usize, String)> = outline
@@ -788,7 +785,10 @@ mod scip_memo_tests {
         std::fs::write(&scip_file, &raw1).unwrap();
         let a1 = load_scip_index_memoized(&scip_file).unwrap();
         let a2 = load_scip_index_memoized(&scip_file).unwrap();
-        assert!(Arc::ptr_eq(&a1, &a2), "unchanged index.scip must reuse memoized Arc");
+        assert!(
+            Arc::ptr_eq(&a1, &a2),
+            "unchanged index.scip must reuse memoized Arc"
+        );
 
         let raw2 = encode_scip_index(&ScipIndex {
             documents: vec![

@@ -4,16 +4,50 @@ use crate::{
 use anyhow::{Context, Result};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 const CSR_MAGIC: &[u8; 4] = b"OCSR";
 const CSR_VERSION: u32 = 2;
+
+/// The edge de-duplication set only hashes interned integer IDs. SipHash is
+/// unnecessarily expensive on this hot path, so use a small deterministic
+/// integer hasher with the same collision-safe HashSet semantics.
+#[derive(Default)]
+pub(crate) struct EdgeIdHasher(u64);
+
+impl Hasher for EdgeIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self
+                .0
+                .wrapping_mul(0x100000001b3)
+                .wrapping_add(u64::from(byte) + 1);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.0 = self
+            .0
+            .wrapping_mul(0x9e3779b185ebca87)
+            .wrapping_add(u64::from(value).wrapping_add(0x517cc1b727220a95));
+    }
+}
+
+pub(crate) type EdgeIdBuildHasher = BuildHasherDefault<EdgeIdHasher>;
 
 #[inline]
 pub fn norm_rel_path(path: &str) -> String {
     normalized_path(path).into_owned()
 }
 
-fn normalized_path(path: &str) -> Cow<'_, str> {
+pub(crate) fn normalized_path(path: &str) -> Cow<'_, str> {
     if path.contains('\\') {
         let mut path = path.replace('\\', "/");
         let prefix_len = path.len() - path.trim_start_matches("./").len();
@@ -81,7 +115,10 @@ pub fn pack_kind_source(kind: EdgeKind, source: EdgeSource) -> u16 {
 
 #[inline]
 pub fn unpack_kind_source(bits: u16) -> (EdgeKind, EdgeSource) {
-    (decode_kind((bits >> 8) as u8), decode_source((bits & 0xff) as u8))
+    (
+        decode_kind((bits >> 8) as u8),
+        decode_source((bits & 0xff) as u8),
+    )
 }
 
 #[repr(C)]
@@ -138,11 +175,35 @@ pub struct StringArena {
     pub tails: Vec<(u32, u32)>,
     pub details: Vec<(u32, u32)>,
     pub kinds: Vec<(u32, u32)>,
-    file_index: HashMap<String, u32>,
-    tail_index: HashMap<String, u32>,
+    pub(crate) file_index: HashMap<String, u32>,
+    pub(crate) tail_index: HashMap<String, u32>,
 }
 
 impl StringArena {
+    /// Expand normalized directory paths, retaining exact file lookups for ordinary requests.
+    pub fn files_in_scope<'a>(&'a self, paths: &HashSet<&str>) -> Vec<&'a str> {
+        let mut files = Vec::new();
+        let mut directories = HashSet::new();
+        for &path in paths {
+            if !path.is_empty()
+                && let Some(id) = self.lookup_file_id(path)
+            {
+                files.push(self.file_str(id));
+            } else {
+                directories.insert(path);
+            }
+        }
+        if !directories.is_empty() {
+            files.extend(self.file_index.keys().map(String::as_str).filter(|file| {
+                !paths.contains(*file)
+                    && file
+                        .match_indices('/')
+                        .any(|(i, _)| directories.contains(&file[..i]))
+            }));
+        }
+        files
+    }
+
     #[inline]
     pub fn slice(&self, off: u32, len: u32) -> &str {
         let start = off as usize;
@@ -194,15 +255,16 @@ impl StringArena {
     }
 }
 
-struct ArenaBuilder {
-    arena: StringArena,
+#[derive(Debug)]
+pub(crate) struct ArenaBuilder {
+    pub(crate) arena: StringArena,
     sym_index: HashMap<String, u32>,
     detail_index: HashMap<String, u32>,
     kind_index: HashMap<String, u32>,
 }
 
 impl ArenaBuilder {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             arena: StringArena::default(),
             sym_index: HashMap::new(),
@@ -211,13 +273,31 @@ impl ArenaBuilder {
         }
     }
 
-    fn push_raw(&mut self, s: &str) -> (u32, u32) {
+    pub(crate) fn with_capacity(files: usize, syms: usize, text_bytes: usize) -> Self {
+        Self {
+            arena: StringArena {
+                text: String::with_capacity(text_bytes),
+                files: Vec::with_capacity(files),
+                syms: Vec::with_capacity(syms),
+                tails: Vec::with_capacity(syms),
+                details: Vec::with_capacity(16),
+                kinds: Vec::with_capacity(16),
+                file_index: HashMap::with_capacity(files),
+                tail_index: HashMap::with_capacity(syms),
+            },
+            sym_index: HashMap::with_capacity(syms),
+            detail_index: HashMap::with_capacity(16),
+            kind_index: HashMap::with_capacity(16),
+        }
+    }
+
+    pub(crate) fn push_raw(&mut self, s: &str) -> (u32, u32) {
         let off = self.arena.text.len() as u32;
         self.arena.text.push_str(s);
         (off, s.len() as u32)
     }
 
-    fn intern_file(&mut self, raw_path: &str) -> u32 {
+    pub(crate) fn intern_file(&mut self, raw_path: &str) -> u32 {
         let norm = normalized_path(raw_path);
         if let Some(&id) = self.arena.file_index.get(norm.as_ref()) {
             return id;
@@ -229,7 +309,7 @@ impl ArenaBuilder {
         id
     }
 
-    fn intern_tail(&mut self, tail: &str) -> u32 {
+    pub(crate) fn intern_tail(&mut self, tail: &str) -> u32 {
         if let Some(&id) = self.arena.tail_index.get(tail) {
             return id;
         }
@@ -240,7 +320,7 @@ impl ArenaBuilder {
         id
     }
 
-    fn intern_sym(&mut self, sym: &str) -> u32 {
+    pub(crate) fn intern_sym(&mut self, sym: &str) -> u32 {
         if let Some(&id) = self.sym_index.get(sym) {
             return id;
         }
@@ -257,7 +337,7 @@ impl ArenaBuilder {
         id
     }
 
-    fn intern_detail(&mut self, detail: &str) -> u32 {
+    pub(crate) fn intern_detail(&mut self, detail: &str) -> u32 {
         if let Some(&id) = self.detail_index.get(detail) {
             return id;
         }
@@ -268,7 +348,7 @@ impl ArenaBuilder {
         id
     }
 
-    fn intern_kind(&mut self, kind: &str) -> u32 {
+    pub(crate) fn intern_kind(&mut self, kind: &str) -> u32 {
         if let Some(&id) = self.kind_index.get(kind) {
             return id;
         }
@@ -298,13 +378,17 @@ impl CsrSemanticGraph {
     where
         I: IntoIterator<Item = &'a SemanticIndexSnapshot>,
     {
+        let snapshots: Vec<&SemanticIndexSnapshot> = snapshots.into_iter().collect();
+        let edge_capacity = snapshots.iter().map(|s| s.edges.len()).sum();
+        let export_capacity = snapshots.iter().map(|s| s.exports.len()).sum();
         let mut arena = ArenaBuilder::new();
         // Reserve detail id 0 for empty string.
         let _ = arena.intern_detail("");
 
-        let mut edges = Vec::new();
-        let mut exports = Vec::new();
-        let mut seen_edges = HashSet::new();
+        let mut edges = Vec::with_capacity(edge_capacity);
+        let mut exports = Vec::with_capacity(export_capacity);
+        let mut seen_edges: HashSet<_, EdgeIdBuildHasher> =
+            HashSet::with_capacity_and_hasher(edge_capacity, EdgeIdBuildHasher::default());
 
         for snap in snapshots {
             for e in &snap.edges {
@@ -361,14 +445,10 @@ impl CsrSemanticGraph {
 
         let mut tail_counts = vec![0u32; num_tails];
         let mut file_counts = vec![0u32; num_files];
-        let mut edge_tails = Vec::with_capacity(edges.len());
         for e in &edges {
             let tid = arena.sym_tail_id(e.to_sym) as usize;
             if tid < num_tails && !arena.sym_str(e.to_sym).trim().is_empty() {
                 tail_counts[tid] += 1;
-                edge_tails.push(tid as u32);
-            } else {
-                edge_tails.push(u32::MAX);
             }
             let fid = e.to_file as usize;
             if fid < num_files {
@@ -396,9 +476,9 @@ impl CsrSemanticGraph {
         let mut rev_file_edge_ids = vec![0u32; file_acc as usize];
         let mut file_cursor = rev_file_offsets[..num_files].to_vec();
 
-        for (idx, (e, &tid_raw)) in edges.iter().zip(edge_tails.iter()).enumerate() {
-            if tid_raw != u32::MAX {
-                let tid = tid_raw as usize;
+        for (idx, e) in edges.iter().enumerate() {
+            let tid = arena.sym_tail_id(e.to_sym) as usize;
+            if tid < num_tails && !arena.sym_str(e.to_sym).trim().is_empty() {
                 let pos = tail_cursor[tid] as usize;
                 rev_tail_edge_ids[pos] = idx as u32;
                 tail_cursor[tid] += 1;
@@ -481,230 +561,24 @@ impl CsrSemanticGraph {
             lang,
             config_hash,
             tree_stamp,
-            edges: (0..self.edges.len()).map(|i| self.materialize_edge(i)).collect(),
-            exports: self.exports.iter().map(|e| self.materialize_export(e)).collect(),
+            edges: (0..self.edges.len())
+                .map(|i| self.materialize_edge(i))
+                .collect(),
+            exports: self
+                .exports
+                .iter()
+                .map(|e| self.materialize_export(e))
+                .collect(),
         }
     }
 
     /// Encodes the CSR graph to a self-verifying binary blob (`magic + version + tables + blake3`).
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            64 + self.arena.text.len() + self.edges.len() * 30 + self.exports.len() * 32,
-        );
-        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
-        let push_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_le_bytes());
-        let push_spans = |buf: &mut Vec<u8>, spans: &[(u32, u32)]| {
-            push_u32(buf, spans.len() as u32);
-            for &(o, l) in spans {
-                push_u32(buf, o);
-                push_u32(buf, l);
-            }
-        };
-
-        out.extend_from_slice(CSR_MAGIC);
-        push_u32(&mut out, CSR_VERSION);
-        push_u32(&mut out, self.arena.text.len() as u32);
-        out.extend_from_slice(self.arena.text.as_bytes());
-        push_spans(&mut out, &self.arena.files);
-        push_spans(&mut out, &self.arena.tails);
-        push_spans(&mut out, &self.arena.details);
-        push_spans(&mut out, &self.arena.kinds);
-
-        push_u32(&mut out, self.arena.syms.len() as u32);
-        for s in &self.arena.syms {
-            push_u32(&mut out, s.full_off);
-            push_u32(&mut out, s.full_len);
-            push_u32(&mut out, s.tail_id);
-        }
-
-        push_u32(&mut out, self.edges.len() as u32);
-        for e in self.edges.iter() {
-            push_u32(&mut out, e.from_file);
-            push_u32(&mut out, e.from_sym);
-            push_u32(&mut out, e.to_file);
-            push_u32(&mut out, e.to_sym);
-            push_u32(&mut out, e.from_line);
-            push_u32(&mut out, e.to_line);
-            push_u16(&mut out, e.kind_src);
-            push_u32(&mut out, e.detail_id);
-        }
-
-        push_u32(&mut out, self.exports.len() as u32);
-        for exp in self.exports.iter() {
-            push_u32(&mut out, exp.file);
-            push_u32(&mut out, exp.sym);
-            push_u32(&mut out, exp.kind_id);
-            push_u32(&mut out, exp.sig_off);
-            push_u32(&mut out, exp.sig_len);
-            push_u32(&mut out, exp.hash_off);
-            push_u32(&mut out, exp.hash_len);
-            push_u32(&mut out, exp.line);
-        }
-
-        let digest = blake3::hash(&out);
-        out.extend_from_slice(digest.as_bytes());
-        out
+        encode_csr_parts(&self.arena, &self.edges, &self.exports)
     }
 
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        anyhow::ensure!(raw.len() >= 40, "CSR blob too short");
-        let (body, checksum) = raw.split_at(raw.len() - 32);
-        anyhow::ensure!(
-            blake3::hash(body).as_bytes() == checksum,
-            "CSR blob blake3 checksum mismatch"
-        );
-        anyhow::ensure!(body.get(0..4) == Some(&CSR_MAGIC[..]), "bad CSR magic");
-        let mut pos = 4usize;
-        let read_u32 = |pos: &mut usize| -> Result<u32> {
-            let end = pos.checked_add(4).context("CSR u32 overflow")?;
-            let slice = body.get(*pos..end).context("CSR truncated u32")?;
-            *pos = end;
-            Ok(u32::from_le_bytes(slice.try_into().unwrap()))
-        };
-        let read_u16 = |pos: &mut usize| -> Result<u16> {
-            let end = pos.checked_add(2).context("CSR u16 overflow")?;
-            let slice = body.get(*pos..end).context("CSR truncated u16")?;
-            *pos = end;
-            Ok(u16::from_le_bytes(slice.try_into().unwrap()))
-        };
-        let check_count = |pos: usize, n: usize, record: usize, table: &str| -> Result<()> {
-            anyhow::ensure!(
-                n.checked_mul(record)
-                    .is_some_and(|need| need <= body.len() - pos),
-                "CSR {table} count {n} exceeds blob size"
-            );
-            Ok(())
-        };
-        let read_spans = |pos: &mut usize, table: &str| -> Result<Vec<(u32, u32)>> {
-            let n = read_u32(pos)? as usize;
-            check_count(*pos, n, 8, table)?;
-            let mut out = Vec::with_capacity(n);
-            for _ in 0..n {
-                out.push((read_u32(pos)?, read_u32(pos)?));
-            }
-            Ok(out)
-        };
-
-        anyhow::ensure!(read_u32(&mut pos)? == CSR_VERSION, "unsupported CSR version");
-
-        let bytes_len = read_u32(&mut pos)? as usize;
-        let bytes = body
-            .get(pos..pos.checked_add(bytes_len).context("CSR arena length overflow")?)
-            .context("CSR truncated arena bytes")?;
-        let text = String::from_utf8(bytes.to_vec()).context("CSR arena is not valid UTF-8")?;
-        pos += bytes_len;
-
-        let files = read_spans(&mut pos, "files")?;
-        let tails = read_spans(&mut pos, "tails")?;
-        let details = read_spans(&mut pos, "details")?;
-        let kinds = read_spans(&mut pos, "kinds")?;
-
-        let sym_len = read_u32(&mut pos)? as usize;
-        check_count(pos, sym_len, 12, "syms")?;
-        let mut syms = Vec::with_capacity(sym_len);
-        for _ in 0..sym_len {
-            syms.push(SymEntry {
-                full_off: read_u32(&mut pos)?,
-                full_len: read_u32(&mut pos)?,
-                tail_id: read_u32(&mut pos)?,
-            });
-        }
-
-        let edge_len = read_u32(&mut pos)? as usize;
-        check_count(pos, edge_len, 30, "edges")?;
-        let mut edges = Vec::with_capacity(edge_len);
-        for _ in 0..edge_len {
-            edges.push(CompactEdge {
-                from_file: read_u32(&mut pos)?,
-                from_sym: read_u32(&mut pos)?,
-                to_file: read_u32(&mut pos)?,
-                to_sym: read_u32(&mut pos)?,
-                from_line: read_u32(&mut pos)?,
-                to_line: read_u32(&mut pos)?,
-                kind_src: read_u16(&mut pos)?,
-                detail_id: read_u32(&mut pos)?,
-            });
-        }
-
-        let exp_len = read_u32(&mut pos)? as usize;
-        check_count(pos, exp_len, 32, "exports")?;
-        let mut exports = Vec::with_capacity(exp_len);
-        for _ in 0..exp_len {
-            exports.push(CompactExport {
-                file: read_u32(&mut pos)?,
-                sym: read_u32(&mut pos)?,
-                kind_id: read_u32(&mut pos)?,
-                sig_off: read_u32(&mut pos)?,
-                sig_len: read_u32(&mut pos)?,
-                hash_off: read_u32(&mut pos)?,
-                hash_len: read_u32(&mut pos)?,
-                line: read_u32(&mut pos)?,
-            });
-        }
-        anyhow::ensure!(pos == body.len(), "CSR has trailing bytes after exports");
-
-        let span_ok = |off: u32, len: u32| {
-            (off as usize)
-                .checked_add(len as usize)
-                .is_some_and(|end| text.get(off as usize..end).is_some())
-        };
-        for (table, spans) in [
-            ("files", &files),
-            ("tails", &tails),
-            ("details", &details),
-            ("kinds", &kinds),
-        ] {
-            for (i, &(o, l)) in spans.iter().enumerate() {
-                anyhow::ensure!(span_ok(o, l), "CSR {table}[{i}] span is outside the arena");
-            }
-        }
-        for (i, s) in syms.iter().enumerate() {
-            anyhow::ensure!(
-                span_ok(s.full_off, s.full_len),
-                "CSR syms[{i}] span is outside the arena"
-            );
-            anyhow::ensure!(
-                (s.tail_id as usize) < tails.len(),
-                "CSR syms[{i}] tail_id out of range"
-            );
-        }
-        for (i, e) in edges.iter().enumerate() {
-            anyhow::ensure!(
-                (e.from_file as usize) < files.len() && (e.to_file as usize) < files.len(),
-                "CSR edges[{i}] file id out of range"
-            );
-            anyhow::ensure!(
-                (e.from_sym as usize) < syms.len() && (e.to_sym as usize) < syms.len(),
-                "CSR edges[{i}] symbol id out of range"
-            );
-            anyhow::ensure!(
-                (e.detail_id as usize) < details.len(),
-                "CSR edges[{i}] detail id out of range"
-            );
-        }
-        for (i, x) in exports.iter().enumerate() {
-            anyhow::ensure!(
-                (x.file as usize) < files.len()
-                    && (x.sym as usize) < syms.len()
-                    && (x.kind_id as usize) < kinds.len(),
-                "CSR exports[{i}] id out of range"
-            );
-            anyhow::ensure!(
-                span_ok(x.sig_off, x.sig_len) && span_ok(x.hash_off, x.hash_len),
-                "CSR exports[{i}] span is outside the arena"
-            );
-        }
-
-        let mut arena = StringArena {
-            text,
-            files,
-            syms,
-            tails,
-            details,
-            kinds,
-            file_index: HashMap::new(),
-            tail_index: HashMap::new(),
-        };
+        let (mut arena, edges, exports) = decode_csr_parts(raw)?;
         for (i, &(o, l)) in arena.files.iter().enumerate() {
             let s = arena.slice(o, l).to_string();
             arena.file_index.insert(s, i as u32);
@@ -713,8 +587,467 @@ impl CsrSemanticGraph {
             let s = arena.slice(o, l).to_string();
             arena.tail_index.insert(s, i as u32);
         }
-
         Ok(Self::build_indices(arena, edges, exports))
+    }
+}
+
+pub(crate) fn encode_csr_parts(
+    arena: &StringArena,
+    edges: &[CompactEdge],
+    exports: &[CompactExport],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + arena.text.len() + edges.len() * 30 + exports.len() * 32);
+    let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+    let push_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_le_bytes());
+    let push_spans = |buf: &mut Vec<u8>, spans: &[(u32, u32)]| {
+        push_u32(buf, spans.len() as u32);
+        for &(o, l) in spans {
+            push_u32(buf, o);
+            push_u32(buf, l);
+        }
+    };
+
+    out.extend_from_slice(CSR_MAGIC);
+    push_u32(&mut out, CSR_VERSION);
+    push_u32(&mut out, arena.text.len() as u32);
+    out.extend_from_slice(arena.text.as_bytes());
+    push_spans(&mut out, &arena.files);
+    push_spans(&mut out, &arena.tails);
+    push_spans(&mut out, &arena.details);
+    push_spans(&mut out, &arena.kinds);
+
+    push_u32(&mut out, arena.syms.len() as u32);
+    for s in &arena.syms {
+        push_u32(&mut out, s.full_off);
+        push_u32(&mut out, s.full_len);
+        push_u32(&mut out, s.tail_id);
+    }
+
+    push_u32(&mut out, edges.len() as u32);
+    for e in edges.iter() {
+        push_u32(&mut out, e.from_file);
+        push_u32(&mut out, e.from_sym);
+        push_u32(&mut out, e.to_file);
+        push_u32(&mut out, e.to_sym);
+        push_u32(&mut out, e.from_line);
+        push_u32(&mut out, e.to_line);
+        push_u16(&mut out, e.kind_src);
+        push_u32(&mut out, e.detail_id);
+    }
+
+    push_u32(&mut out, exports.len() as u32);
+    for exp in exports.iter() {
+        push_u32(&mut out, exp.file);
+        push_u32(&mut out, exp.sym);
+        push_u32(&mut out, exp.kind_id);
+        push_u32(&mut out, exp.sig_off);
+        push_u32(&mut out, exp.sig_len);
+        push_u32(&mut out, exp.hash_off);
+        push_u32(&mut out, exp.hash_len);
+        push_u32(&mut out, exp.line);
+    }
+
+    let digest = blake3::hash(&out);
+    out.extend_from_slice(digest.as_bytes());
+    out
+}
+
+pub(crate) fn decode_csr_parts(
+    raw: &[u8],
+) -> Result<(StringArena, Vec<CompactEdge>, Vec<CompactExport>)> {
+    anyhow::ensure!(raw.len() >= 40, "CSR blob too short");
+    let (body, checksum) = raw.split_at(raw.len() - 32);
+    anyhow::ensure!(
+        blake3::hash(body).as_bytes() == checksum,
+        "CSR blob blake3 checksum mismatch"
+    );
+    anyhow::ensure!(body.get(0..4) == Some(&CSR_MAGIC[..]), "bad CSR magic");
+    let mut pos = 4usize;
+    let read_u32 = |pos: &mut usize| -> Result<u32> {
+        let end = pos.checked_add(4).context("CSR u32 overflow")?;
+        let slice = body.get(*pos..end).context("CSR truncated u32")?;
+        *pos = end;
+        Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+    };
+    let read_u16 = |pos: &mut usize| -> Result<u16> {
+        let end = pos.checked_add(2).context("CSR u16 overflow")?;
+        let slice = body.get(*pos..end).context("CSR truncated u16")?;
+        *pos = end;
+        Ok(u16::from_le_bytes(slice.try_into().unwrap()))
+    };
+    let check_count = |pos: usize, n: usize, record: usize, table: &str| -> Result<()> {
+        anyhow::ensure!(
+            n.checked_mul(record)
+                .is_some_and(|need| need <= body.len() - pos),
+            "CSR {table} count {n} exceeds blob size"
+        );
+        Ok(())
+    };
+    let read_spans = |pos: &mut usize, table: &str| -> Result<Vec<(u32, u32)>> {
+        let n = read_u32(pos)? as usize;
+        check_count(*pos, n, 8, table)?;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push((read_u32(pos)?, read_u32(pos)?));
+        }
+        Ok(out)
+    };
+
+    anyhow::ensure!(
+        read_u32(&mut pos)? == CSR_VERSION,
+        "unsupported CSR version"
+    );
+
+    let bytes_len = read_u32(&mut pos)? as usize;
+    let bytes = body
+        .get(
+            pos..pos
+                .checked_add(bytes_len)
+                .context("CSR arena length overflow")?,
+        )
+        .context("CSR truncated arena bytes")?;
+    let text = String::from_utf8(bytes.to_vec()).context("CSR arena is not valid UTF-8")?;
+    pos += bytes_len;
+
+    let files = read_spans(&mut pos, "files")?;
+    let tails = read_spans(&mut pos, "tails")?;
+    let details = read_spans(&mut pos, "details")?;
+    let kinds = read_spans(&mut pos, "kinds")?;
+
+    let sym_len = read_u32(&mut pos)? as usize;
+    check_count(pos, sym_len, 12, "syms")?;
+    let mut syms = Vec::with_capacity(sym_len);
+    for _ in 0..sym_len {
+        syms.push(SymEntry {
+            full_off: read_u32(&mut pos)?,
+            full_len: read_u32(&mut pos)?,
+            tail_id: read_u32(&mut pos)?,
+        });
+    }
+
+    let edge_len = read_u32(&mut pos)? as usize;
+    check_count(pos, edge_len, 30, "edges")?;
+    let mut edges = Vec::with_capacity(edge_len);
+    for _ in 0..edge_len {
+        edges.push(CompactEdge {
+            from_file: read_u32(&mut pos)?,
+            from_sym: read_u32(&mut pos)?,
+            to_file: read_u32(&mut pos)?,
+            to_sym: read_u32(&mut pos)?,
+            from_line: read_u32(&mut pos)?,
+            to_line: read_u32(&mut pos)?,
+            kind_src: read_u16(&mut pos)?,
+            detail_id: read_u32(&mut pos)?,
+        });
+    }
+
+    let exp_len = read_u32(&mut pos)? as usize;
+    check_count(pos, exp_len, 32, "exports")?;
+    let mut exports = Vec::with_capacity(exp_len);
+    for _ in 0..exp_len {
+        exports.push(CompactExport {
+            file: read_u32(&mut pos)?,
+            sym: read_u32(&mut pos)?,
+            kind_id: read_u32(&mut pos)?,
+            sig_off: read_u32(&mut pos)?,
+            sig_len: read_u32(&mut pos)?,
+            hash_off: read_u32(&mut pos)?,
+            hash_len: read_u32(&mut pos)?,
+            line: read_u32(&mut pos)?,
+        });
+    }
+    anyhow::ensure!(pos == body.len(), "CSR has trailing bytes after exports");
+
+    let span_ok = |off: u32, len: u32| {
+        (off as usize)
+            .checked_add(len as usize)
+            .is_some_and(|end| text.get(off as usize..end).is_some())
+    };
+    for (table, spans) in [
+        ("files", &files),
+        ("tails", &tails),
+        ("details", &details),
+        ("kinds", &kinds),
+    ] {
+        for (i, &(o, l)) in spans.iter().enumerate() {
+            anyhow::ensure!(span_ok(o, l), "CSR {table}[{i}] span is outside the arena");
+        }
+    }
+    for (i, s) in syms.iter().enumerate() {
+        anyhow::ensure!(
+            span_ok(s.full_off, s.full_len),
+            "CSR syms[{i}] span is outside the arena"
+        );
+        anyhow::ensure!(
+            (s.tail_id as usize) < tails.len(),
+            "CSR syms[{i}] tail_id out of range"
+        );
+    }
+    for (i, e) in edges.iter().enumerate() {
+        anyhow::ensure!(
+            (e.from_file as usize) < files.len() && (e.to_file as usize) < files.len(),
+            "CSR edges[{i}] file id out of range"
+        );
+        anyhow::ensure!(
+            (e.from_sym as usize) < syms.len() && (e.to_sym as usize) < syms.len(),
+            "CSR edges[{i}] symbol id out of range"
+        );
+        anyhow::ensure!(
+            (e.detail_id as usize) < details.len(),
+            "CSR edges[{i}] detail id out of range"
+        );
+    }
+    for (i, x) in exports.iter().enumerate() {
+        anyhow::ensure!(
+            (x.file as usize) < files.len()
+                && (x.sym as usize) < syms.len()
+                && (x.kind_id as usize) < kinds.len(),
+            "CSR exports[{i}] id out of range"
+        );
+        anyhow::ensure!(
+            span_ok(x.sig_off, x.sig_len) && span_ok(x.hash_off, x.hash_len),
+            "CSR exports[{i}] span is outside the arena"
+        );
+    }
+
+    let arena = StringArena {
+        text,
+        files,
+        syms,
+        tails,
+        details,
+        kinds,
+        file_index: HashMap::new(),
+        tail_index: HashMap::new(),
+    };
+    Ok((arena, edges, exports))
+}
+
+#[derive(Default)]
+pub(crate) struct CsrDecodeScratch {
+    pub(crate) files: Vec<(u32, u32)>,
+    pub(crate) tails: Vec<(u32, u32)>,
+    pub(crate) details: Vec<(u32, u32)>,
+    pub(crate) kinds: Vec<(u32, u32)>,
+    pub(crate) syms: Vec<SymEntry>,
+    pub(crate) edges: Vec<CompactEdge>,
+    pub(crate) exports: Vec<CompactExport>,
+}
+
+pub(crate) struct BorrowedCsrParts<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) digest: [u8; 32],
+}
+
+impl<'a> BorrowedCsrParts<'a> {
+    #[inline]
+    pub(crate) fn slice(&self, off: u32, len: u32) -> &'a str {
+        let start = off as usize;
+        let end = start.saturating_add(len as usize);
+        self.text.get(start..end).unwrap_or("")
+    }
+}
+
+pub(crate) fn decode_csr_parts_into<'a>(
+    raw: &'a [u8],
+    scratch: &mut CsrDecodeScratch,
+) -> Result<BorrowedCsrParts<'a>> {
+    anyhow::ensure!(raw.len() >= 40, "CSR blob too short");
+    let (body, checksum) = raw.split_at(raw.len() - 32);
+    let computed = blake3::hash(body);
+    anyhow::ensure!(
+        computed.as_bytes() == checksum,
+        "CSR blob blake3 checksum mismatch"
+    );
+    anyhow::ensure!(body.get(0..4) == Some(&CSR_MAGIC[..]), "bad CSR magic");
+    let mut pos = 4usize;
+    let read_u32 = |pos: &mut usize| -> Result<u32> {
+        let end = pos.checked_add(4).context("CSR u32 overflow")?;
+        let slice = body.get(*pos..end).context("CSR truncated u32")?;
+        *pos = end;
+        Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+    };
+    let read_u16 = |pos: &mut usize| -> Result<u16> {
+        let end = pos.checked_add(2).context("CSR u16 overflow")?;
+        let slice = body.get(*pos..end).context("CSR truncated u16")?;
+        *pos = end;
+        Ok(u16::from_le_bytes(slice.try_into().unwrap()))
+    };
+    let check_count = |pos: usize, n: usize, record: usize, table: &str| -> Result<()> {
+        anyhow::ensure!(
+            n.checked_mul(record)
+                .is_some_and(|need| need <= body.len() - pos),
+            "CSR {table} count {n} exceeds blob size"
+        );
+        Ok(())
+    };
+    let read_spans_into = |pos: &mut usize, table: &str, out: &mut Vec<(u32, u32)>| -> Result<()> {
+        let n = read_u32(pos)? as usize;
+        check_count(*pos, n, 8, table)?;
+        out.clear();
+        out.reserve(n);
+        for _ in 0..n {
+            out.push((read_u32(pos)?, read_u32(pos)?));
+        }
+        Ok(())
+    };
+
+    anyhow::ensure!(
+        read_u32(&mut pos)? == CSR_VERSION,
+        "unsupported CSR version"
+    );
+
+    let bytes_len = read_u32(&mut pos)? as usize;
+    let bytes = body
+        .get(
+            pos..pos
+                .checked_add(bytes_len)
+                .context("CSR arena length overflow")?,
+        )
+        .context("CSR truncated arena bytes")?;
+    let text = std::str::from_utf8(bytes).context("CSR arena is not valid UTF-8")?;
+    pos += bytes_len;
+
+    read_spans_into(&mut pos, "files", &mut scratch.files)?;
+    read_spans_into(&mut pos, "tails", &mut scratch.tails)?;
+    read_spans_into(&mut pos, "details", &mut scratch.details)?;
+    read_spans_into(&mut pos, "kinds", &mut scratch.kinds)?;
+
+    let sym_len = read_u32(&mut pos)? as usize;
+    check_count(pos, sym_len, 12, "syms")?;
+    scratch.syms.clear();
+    scratch.syms.reserve(sym_len);
+    for _ in 0..sym_len {
+        scratch.syms.push(SymEntry {
+            full_off: read_u32(&mut pos)?,
+            full_len: read_u32(&mut pos)?,
+            tail_id: read_u32(&mut pos)?,
+        });
+    }
+
+    let edge_len = read_u32(&mut pos)? as usize;
+    check_count(pos, edge_len, 30, "edges")?;
+    scratch.edges.clear();
+    scratch.edges.reserve(edge_len);
+    for _ in 0..edge_len {
+        scratch.edges.push(CompactEdge {
+            from_file: read_u32(&mut pos)?,
+            from_sym: read_u32(&mut pos)?,
+            to_file: read_u32(&mut pos)?,
+            to_sym: read_u32(&mut pos)?,
+            from_line: read_u32(&mut pos)?,
+            to_line: read_u32(&mut pos)?,
+            kind_src: read_u16(&mut pos)?,
+            detail_id: read_u32(&mut pos)?,
+        });
+    }
+
+    let exp_len = read_u32(&mut pos)? as usize;
+    check_count(pos, exp_len, 32, "exports")?;
+    scratch.exports.clear();
+    scratch.exports.reserve(exp_len);
+    for _ in 0..exp_len {
+        scratch.exports.push(CompactExport {
+            file: read_u32(&mut pos)?,
+            sym: read_u32(&mut pos)?,
+            kind_id: read_u32(&mut pos)?,
+            sig_off: read_u32(&mut pos)?,
+            sig_len: read_u32(&mut pos)?,
+            hash_off: read_u32(&mut pos)?,
+            hash_len: read_u32(&mut pos)?,
+            line: read_u32(&mut pos)?,
+        });
+    }
+    anyhow::ensure!(pos == body.len(), "CSR has trailing bytes after exports");
+
+    let span_ok = |off: u32, len: u32| {
+        (off as usize)
+            .checked_add(len as usize)
+            .is_some_and(|end| text.get(off as usize..end).is_some())
+    };
+    for (table, spans) in [
+        ("files", &scratch.files),
+        ("tails", &scratch.tails),
+        ("details", &scratch.details),
+        ("kinds", &scratch.kinds),
+    ] {
+        for (i, &(o, l)) in spans.iter().enumerate() {
+            anyhow::ensure!(span_ok(o, l), "CSR {table}[{i}] span is outside the arena");
+        }
+    }
+    for (i, s) in scratch.syms.iter().enumerate() {
+        anyhow::ensure!(
+            span_ok(s.full_off, s.full_len),
+            "CSR syms[{i}] span is outside the arena"
+        );
+        anyhow::ensure!(
+            (s.tail_id as usize) < scratch.tails.len(),
+            "CSR syms[{i}] tail_id out of range"
+        );
+    }
+    for (i, e) in scratch.edges.iter().enumerate() {
+        anyhow::ensure!(
+            (e.from_file as usize) < scratch.files.len()
+                && (e.to_file as usize) < scratch.files.len(),
+            "CSR edges[{i}] file id out of range"
+        );
+        anyhow::ensure!(
+            (e.from_sym as usize) < scratch.syms.len() && (e.to_sym as usize) < scratch.syms.len(),
+            "CSR edges[{i}] symbol id out of range"
+        );
+        anyhow::ensure!(
+            (e.detail_id as usize) < scratch.details.len(),
+            "CSR edges[{i}] detail id out of range"
+        );
+    }
+    for (i, x) in scratch.exports.iter().enumerate() {
+        anyhow::ensure!(
+            (x.file as usize) < scratch.files.len()
+                && (x.sym as usize) < scratch.syms.len()
+                && (x.kind_id as usize) < scratch.kinds.len(),
+            "CSR exports[{i}] id out of range"
+        );
+        anyhow::ensure!(
+            span_ok(x.sig_off, x.sig_len) && span_ok(x.hash_off, x.hash_len),
+            "CSR exports[{i}] span is outside the arena"
+        );
+    }
+
+    Ok(BorrowedCsrParts {
+        text,
+        digest: *computed.as_bytes(),
+    })
+}
+
+pub use crate::segmented_csr::{
+    EncodedSegment, SegmentedDeltaPlan, SegmentedGraphBuilder, SegmentedSemanticGraph,
+};
+
+/// Returns the current process peak resident set size (RSS) in bytes when supported by the OS.
+pub fn current_peak_rss_bytes() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: `usage` points to valid zero-initialized `libc::rusage` memory.
+        let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+        if rc != 0 {
+            return 0;
+        }
+        // SAFETY: `getrusage` returned 0 and initialized `usage`.
+        let ru = unsafe { usage.assume_init() };
+        let maxrss = ru.ru_maxrss.max(0) as u64;
+        #[cfg(target_os = "macos")]
+        {
+            maxrss
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            maxrss.saturating_mul(1024)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        0
     }
 }
 
@@ -933,19 +1266,20 @@ mod tests {
     }
 
     fn sample_graph() -> CsrSemanticGraph {
-        let edge = |from_file: &str, from_symbol: &str, to_file: &str, to_symbol: &str, detail: &str| {
-            SemanticEdge {
-                from_file: from_file.into(),
-                from_symbol: from_symbol.into(),
-                from_line: 4,
-                to_file: to_file.into(),
-                to_symbol: to_symbol.into(),
-                to_line: 8,
-                kind: EdgeKind::Calls,
-                source: EdgeSource::SyntaxInferred,
-                detail: detail.into(),
-            }
-        };
+        let edge =
+            |from_file: &str, from_symbol: &str, to_file: &str, to_symbol: &str, detail: &str| {
+                SemanticEdge {
+                    from_file: from_file.into(),
+                    from_symbol: from_symbol.into(),
+                    from_line: 4,
+                    to_file: to_file.into(),
+                    to_symbol: to_symbol.into(),
+                    to_line: 8,
+                    kind: EdgeKind::Calls,
+                    source: EdgeSource::SyntaxInferred,
+                    detail: detail.into(),
+                }
+            };
         let snap = SemanticIndexSnapshot {
             worktree_id: "wt".into(),
             lang: "rust".into(),
@@ -953,8 +1287,20 @@ mod tests {
             tree_stamp: "t".into(),
             edges: vec![
                 edge("src/a.rs", "main", "src/b.rs", "crate::b::run", "direct"),
-                edge("src/b.rs", "crate::b::run", "src/c.rs", "crate::c::变量", "详情: héllo"),
-                edge("src/c.rs", "crate::c::变量", "src/b.rs", "crate::b::run", ""),
+                edge(
+                    "src/b.rs",
+                    "crate::b::run",
+                    "src/c.rs",
+                    "crate::c::变量",
+                    "详情: héllo",
+                ),
+                edge(
+                    "src/c.rs",
+                    "crate::c::变量",
+                    "src/b.rs",
+                    "crate::b::run",
+                    "",
+                ),
             ],
             exports: vec![ExportedSymbolSig {
                 file: "src/c.rs".into(),
@@ -981,10 +1327,16 @@ mod tests {
         assert_eq!(ds.exports, gs.exports);
         assert_eq!(ds.edges.len(), 3);
         for tail in ["run", "变量", "main"] {
-            assert_eq!(d.rev_tail_edges_by_name(tail), g.rev_tail_edges_by_name(tail));
+            assert_eq!(
+                d.rev_tail_edges_by_name(tail),
+                g.rev_tail_edges_by_name(tail)
+            );
         }
         for file in ["src/a.rs", "src/b.rs", "src/c.rs"] {
-            assert_eq!(d.rev_file_edges_by_name(file), g.rev_file_edges_by_name(file));
+            assert_eq!(
+                d.rev_file_edges_by_name(file),
+                g.rev_file_edges_by_name(file)
+            );
         }
         assert!(!d.rev_tail_edges_by_name("变量").is_empty());
         assert!(!d.rev_file_edges_by_name("src/b.rs").is_empty());
