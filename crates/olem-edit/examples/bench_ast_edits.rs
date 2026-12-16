@@ -53,7 +53,11 @@ impl RustFile {
                 fn_decl(k, mul)
             ));
         }
-        let file = Self { text, units, stride };
+        let file = Self {
+            text,
+            units,
+            stride,
+        };
         debug_assert_eq!(file.line_count(), HEADER_LINES + units * UNIT_LINES);
         file
     }
@@ -78,7 +82,11 @@ impl RustFile {
 }
 
 fn mul_for(k: usize, stride: usize) -> u32 {
-    if k.is_multiple_of(stride) && k / stride < 100 { 37 } else { 31 }
+    if k.is_multiple_of(stride) && k / stride < 100 {
+        37
+    } else {
+        31
+    }
 }
 
 fn fn_decl(k: usize, mul: u32) -> String {
@@ -105,11 +113,18 @@ fn new_fn_decl(k: usize) -> String {
 
 fn replace_once(haystack: &str, old: &str, new: &str) -> String {
     let hits = haystack.matches(old).count();
-    assert_eq!(hits, 1, "oracle target must be unique, found {hits}: {old:?}");
+    assert_eq!(
+        hits, 1,
+        "oracle target must be unique, found {hits}: {old:?}"
+    );
     haystack.replacen(old, new, 1)
 }
 
-fn block(target: impl Into<String>, replacement: impl Into<String>, replace_all: bool) -> TextBlock {
+fn block(
+    target: impl Into<String>,
+    replacement: impl Into<String>,
+    replace_all: bool,
+) -> TextBlock {
     TextBlock {
         target: target.into(),
         replacement: replacement.into(),
@@ -120,15 +135,27 @@ fn block(target: impl Into<String>, replacement: impl Into<String>, replace_all:
 }
 
 fn blocks_edit(blocks: Vec<TextBlock>) -> FileEdit {
-    FileEdit::ReplaceBlocks { path: PATH.into(), blocks, rev: None }
+    FileEdit::ReplaceBlocks {
+        path: PATH.into(),
+        blocks,
+        rev: None,
+    }
 }
 
 fn symbol_edit(symbol: impl Into<String>, replacement: impl Into<String>) -> FileEdit {
-    FileEdit::ReplaceSymbolBody { path: PATH.into(), symbol: symbol.into(), replacement: replacement.into() }
+    FileEdit::ReplaceSymbolBody {
+        path: PATH.into(),
+        symbol: symbol.into(),
+        replacement: replacement.into(),
+        rev: None,
+    }
 }
 
 fn request(edits: Vec<FileEdit>) -> ApplyRequest {
-    ApplyRequest { edits, ..Default::default() }
+    ApplyRequest {
+        edits,
+        ..Default::default()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -149,7 +176,13 @@ fn case_1k_single_fn() -> Case {
     let k = f.units / 2;
     let expected = replace_once(&f.text, &fn_decl(k, f.mul(k)), &new_fn_decl(k));
     let request = request(vec![symbol_edit(format!("fn_{k:05}"), new_fn_decl(k))]);
-    Case { name: "1k_single_fn", source: f, request, expected, reject_check: false }
+    Case {
+        name: "1k_single_fn",
+        source: f,
+        request,
+        expected,
+        reject_check: false,
+    }
 }
 
 fn case_10k_imports_and_adj() -> Case {
@@ -162,17 +195,29 @@ fn case_10k_imports_and_adj() -> Case {
     );
     let mut expected = replace_once(&f.text, IMPORTS, NEW_IMPORTS);
     expected = replace_once(&expected, &target, &replacement);
-    expected = replace_once(&expected, &fn_decl(k + 1, f.mul(k + 1)), &new_fn_decl(k + 1));
+    expected = replace_once(
+        &expected,
+        &fn_decl(k + 1, f.mul(k + 1)),
+        &new_fn_decl(k + 1),
+    );
     let request = request(vec![
         symbol_edit("imports", format!("{NEW_IMPORTS}\n")),
         blocks_edit(vec![block(target, replacement, false)]),
         symbol_edit(format!("fn_{:05}", k + 1), new_fn_decl(k + 1)),
     ]);
-    Case { name: "10k_imports_and_adj", source: f, request, expected, reject_check: false }
+    Case {
+        name: "10k_imports_and_adj",
+        source: f,
+        request,
+        expected,
+        reject_check: false,
+    }
 }
 
 fn scattered_units(f: &RustFile, n: usize, offset: usize) -> Vec<usize> {
-    (0..n).map(|i| (i * f.units / n + offset).min(f.units - 1)).collect()
+    (0..n)
+        .map(|i| (i * f.units / n + offset).min(f.units - 1))
+        .collect()
 }
 
 fn case_50k_10_cross_fn() -> Case {
@@ -190,7 +235,13 @@ fn case_50k_10_cross_fn() -> Case {
         blocks.push(block(target, replacement, false));
     }
     let request = request(vec![blocks_edit(blocks)]);
-    Case { name: "50k_10_cross_fn", source: f, request, expected, reject_check: true }
+    Case {
+        name: "50k_10_cross_fn",
+        source: f,
+        request,
+        expected,
+        reject_check: true,
+    }
 }
 
 fn case_100k_scattered_replace_all() -> Case {
@@ -198,8 +249,18 @@ fn case_100k_scattered_replace_all() -> Case {
     let hits = f.text.matches("wrapping_mul(37)").count();
     assert_eq!(hits, 100, "hot-site generator must yield exactly 100 sites");
     let expected = f.text.replace("wrapping_mul(37)", "wrapping_mul(39)");
-    let request = request(vec![blocks_edit(vec![block("wrapping_mul(37)", "wrapping_mul(39)", true)])]);
-    Case { name: "100k_100_scattered_replace_all", source: f, request, expected, reject_check: false }
+    let request = request(vec![blocks_edit(vec![block(
+        "wrapping_mul(37)",
+        "wrapping_mul(39)",
+        true,
+    )])]);
+    Case {
+        name: "100k_100_scattered_replace_all",
+        source: f,
+        request,
+        expected,
+        reject_check: false,
+    }
 }
 
 fn case_100k_scattered_multi_block() -> Case {
@@ -212,7 +273,13 @@ fn case_100k_scattered_multi_block() -> Case {
         blocks.push(block(tag_stmt(k), replacement, false));
     }
     let request = request(vec![blocks_edit(blocks)]);
-    Case { name: "100k_100_scattered_multi_block", source: f, request, expected, reject_check: false }
+    Case {
+        name: "100k_100_scattered_multi_block",
+        source: f,
+        request,
+        expected,
+        reject_check: false,
+    }
 }
 
 fn case_100k_scattered_lines() -> Case {
@@ -222,9 +289,17 @@ fn case_100k_scattered_lines() -> Case {
     let mut edits = Vec::new();
     for k in scattered_units(&f, 100, 2) {
         let line = f.tag_line(k);
-        assert_eq!(f.text.lines().nth(line - 1), Some(tag_stmt(k).as_str()), "tag_line formula");
+        assert_eq!(
+            f.text.lines().nth(line - 1),
+            Some(tag_stmt(k).as_str()),
+            "tag_line formula"
+        );
         let replacement = format!("    let tag = \"tag_{k:05}_ln\";");
-        expected = replace_once(&expected, &format!("{}\n", tag_stmt(k)), &format!("{replacement}\n"));
+        expected = replace_once(
+            &expected,
+            &format!("{}\n", tag_stmt(k)),
+            &format!("{replacement}\n"),
+        );
         edits.push(FileEdit::ReplaceLines {
             path: PATH.into(),
             start_line: line,
@@ -233,17 +308,32 @@ fn case_100k_scattered_lines() -> Case {
             rev: Some(rev.clone()),
         });
     }
-    Case { name: "100k_100_scattered_lines", source: f, request: request(edits), expected, reject_check: false }
+    Case {
+        name: "100k_100_scattered_lines",
+        source: f,
+        request: request(edits),
+        expected,
+        reject_check: false,
+    }
 }
 
 fn case_100k_full_replace() -> Case {
     let f = RustFile::new(100_000);
-    let expected = f.text.replace("wrapping_mul(31)", "wrapping_mul(33)").replace("rotate_left(3)", "rotate_left(5)");
+    let expected = f
+        .text
+        .replace("wrapping_mul(31)", "wrapping_mul(33)")
+        .replace("rotate_left(3)", "rotate_left(5)");
     let request = request(vec![blocks_edit(vec![
         block("wrapping_mul(31)", "wrapping_mul(33)", true),
         block("rotate_left(3)", "rotate_left(5)", true),
     ])]);
-    Case { name: "100k_full_replace", source: f, request, expected, reject_check: false }
+    Case {
+        name: "100k_full_replace",
+        source: f,
+        request,
+        expected,
+        reject_check: false,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -283,16 +373,32 @@ fn syntax_errors(text: &str) -> (usize, Option<(usize, usize, String)>) {
 }
 
 fn first_diff(a: &str, b: &str) -> String {
-    let idx = a.bytes().zip(b.bytes()).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
-    let line = a[..idx.min(a.len())].bytes().filter(|&c| c == b'\n').count() + 1;
+    let idx = a
+        .bytes()
+        .zip(b.bytes())
+        .position(|(x, y)| x != y)
+        .unwrap_or(a.len().min(b.len()));
+    let line = a[..idx.min(a.len())]
+        .bytes()
+        .filter(|&c| c == b'\n')
+        .count()
+        + 1;
     let ctx = |s: &str| {
         let lo = s[..idx.min(s.len())].rfind('\n').map_or(0, |p| p + 1);
         s[lo..].lines().take(3).collect::<Vec<_>>().join("\\n")
     };
-    format!("first difference at byte {idx} (L{line}): got {:?} expected {:?}", ctx(a), ctx(b))
+    format!(
+        "first difference at byte {idx} (L{line}): got {:?} expected {:?}",
+        ctx(a),
+        ctx(b)
+    )
 }
 
-fn run_once(root: &Path, source: &str, req: &ApplyRequest) -> anyhow::Result<(Duration, Duration, olem_proto::ApplyResponse)> {
+fn run_once(
+    root: &Path,
+    source: &str,
+    req: &ApplyRequest,
+) -> anyhow::Result<(Duration, Duration, olem_proto::ApplyResponse)> {
     fs::write(root.join(PATH), source)?;
     let start = Instant::now();
     let staged = prepare_edits(root, req)?;
@@ -304,17 +410,33 @@ fn run_once(root: &Path, source: &str, req: &ApplyRequest) -> anyhow::Result<(Du
 
 fn check_case(root: &Path, case: &Case) -> anyhow::Result<()> {
     let (src_errors, _) = syntax_errors(&case.source.text);
-    anyhow::ensure!(src_errors == 0, "{}: generated source must parse cleanly", case.name);
+    anyhow::ensure!(
+        src_errors == 0,
+        "{}: generated source must parse cleanly",
+        case.name
+    );
     let (_, _, resp) = run_once(root, &case.source.text, &case.request)?;
     anyhow::ensure!(
         resp.edit_status == EditStatus::Committed,
         "{}: expected Committed, got {:?}: {:?} {:?}",
-        case.name, resp.edit_status, resp.error, resp.failed_files
+        case.name,
+        resp.edit_status,
+        resp.error,
+        resp.failed_files
     );
     let after = fs::read_to_string(root.join(PATH))?;
-    anyhow::ensure!(after == case.expected, "{}: output mismatch, {}", case.name, first_diff(&after, &case.expected));
+    anyhow::ensure!(
+        after == case.expected,
+        "{}: output mismatch, {}",
+        case.name,
+        first_diff(&after, &case.expected)
+    );
     let (errors, first) = syntax_errors(&after);
-    anyhow::ensure!(errors == 0, "{}: committed text has {errors} syntax error node(s), first {first:?}", case.name);
+    anyhow::ensure!(
+        errors == 0,
+        "{}: committed text has {errors} syntax error node(s), first {first:?}",
+        case.name
+    );
     if case.reject_check {
         check_ast_rejections(root, case)?;
     }
@@ -327,10 +449,18 @@ fn check_ast_rejections(root: &Path, case: &Case) -> anyhow::Result<()> {
     let f = &case.source;
     let k = f.units / 3 + 1;
     let broken: [(&str, FileEdit); 3] = [
-        ("let_eq_semicolon", blocks_edit(vec![block(tag_stmt(k), "    let = ;", false)])),
+        (
+            "let_eq_semicolon",
+            blocks_edit(vec![block(tag_stmt(k), "    let = ;", false)]),
+        ),
         (
             "unclosed_brace",
-            symbol_edit(format!("fn_{k:05}"), format!("pub fn fn_{k:05}(x: u64) -> u64 {{\n    let y = x + 1;\n    if y > 2 {{\n        y\n")),
+            symbol_edit(
+                format!("fn_{k:05}"),
+                format!(
+                    "pub fn fn_{k:05}(x: u64) -> u64 {{\n    let y = x + 1;\n    if y > 2 {{\n        y\n"
+                ),
+            ),
         ),
         (
             "unbalanced_paren_lines",
@@ -350,11 +480,20 @@ fn check_ast_rejections(root: &Path, case: &Case) -> anyhow::Result<()> {
         anyhow::ensure!(
             resp.edit_status == EditStatus::AbortedAst,
             "{}: broken edit '{label}' must be AbortedAst, got {:?}: {:?}",
-            case.name, resp.edit_status, resp.error
+            case.name,
+            resp.edit_status,
+            resp.error
         );
-        anyhow::ensure!(fs::read_to_string(root.join(PATH))? == f.text, "{}: '{label}' modified the file", case.name);
+        anyhow::ensure!(
+            fs::read_to_string(root.join(PATH))? == f.text,
+            "{}: '{label}' modified the file",
+            case.name
+        );
     }
-    println!("  {} AST gate: 3/3 broken edits rejected with AbortedAst, file untouched", case.name);
+    println!(
+        "  {} AST gate: 3/3 broken edits rejected with AbortedAst, file untouched",
+        case.name
+    );
     Ok(())
 }
 
@@ -367,7 +506,11 @@ fn max_rss_mib() -> f64 {
             return f64::NAN;
         }
         let raw = usage.ru_maxrss as f64;
-        if cfg!(target_os = "macos") { raw / (1024.0 * 1024.0) } else { raw / 1024.0 }
+        if cfg!(target_os = "macos") {
+            raw / (1024.0 * 1024.0)
+        } else {
+            raw / 1024.0
+        }
     }
     #[cfg(not(unix))]
     {
@@ -382,7 +525,11 @@ fn ms(d: Duration) -> f64 {
 fn measure(root: &Path, case: &Case) -> anyhow::Result<()> {
     check_case(root, case)?;
     let (warm_prepare, warm_total, resp) = run_once(root, &case.source.text, &case.request)?;
-    anyhow::ensure!(resp.edit_status == EditStatus::Committed, "{}: warmup not committed", case.name);
+    anyhow::ensure!(
+        resp.edit_status == EditStatus::Committed,
+        "{}: warmup not committed",
+        case.name
+    );
     let runs = if warm_total > Duration::from_secs(5) {
         3
     } else if warm_total > Duration::from_millis(200) {
@@ -393,8 +540,16 @@ fn measure(root: &Path, case: &Case) -> anyhow::Result<()> {
     let (mut prepare, mut total) = (Vec::with_capacity(runs), Vec::with_capacity(runs));
     for _ in 0..runs {
         let (p, t, resp) = run_once(root, &case.source.text, &case.request)?;
-        anyhow::ensure!(resp.edit_status == EditStatus::Committed, "{}: timed run not committed", case.name);
-        anyhow::ensure!(fs::read(root.join(PATH))? == case.expected.as_bytes(), "{}: timed run output drifted", case.name);
+        anyhow::ensure!(
+            resp.edit_status == EditStatus::Committed,
+            "{}: timed run not committed",
+            case.name
+        );
+        anyhow::ensure!(
+            fs::read(root.join(PATH))? == case.expected.as_bytes(),
+            "{}: timed run output drifted",
+            case.name
+        );
         prepare.push(p);
         total.push(t);
     }
@@ -428,15 +583,27 @@ fn main() -> anyhow::Result<()> {
         ("1k_single_fn", case_1k_single_fn),
         ("10k_imports_and_adj", case_10k_imports_and_adj),
         ("50k_10_cross_fn", case_50k_10_cross_fn),
-        ("100k_100_scattered_replace_all", case_100k_scattered_replace_all),
-        ("100k_100_scattered_multi_block", case_100k_scattered_multi_block),
+        (
+            "100k_100_scattered_replace_all",
+            case_100k_scattered_replace_all,
+        ),
+        (
+            "100k_100_scattered_multi_block",
+            case_100k_scattered_multi_block,
+        ),
         ("100k_100_scattered_lines", case_100k_scattered_lines),
         ("100k_full_replace", case_100k_full_replace),
     ];
-    let selected: Vec<_> = builders.iter().filter(|(name, _)| name.contains(filter.as_str())).collect();
+    let selected: Vec<_> = builders
+        .iter()
+        .filter(|(name, _)| name.contains(filter.as_str()))
+        .collect();
     if selected.is_empty() {
         let names: Vec<_> = builders.iter().map(|(n, _)| *n).collect();
-        anyhow::bail!("no case matches filter {filter:?}; cases: {}", names.join(", "));
+        anyhow::bail!(
+            "no case matches filter {filter:?}; cases: {}",
+            names.join(", ")
+        );
     }
     let root = tempfile::tempdir()?;
     for (_, build) in selected {

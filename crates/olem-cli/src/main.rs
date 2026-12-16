@@ -1821,19 +1821,23 @@ async fn async_main(command: Commands) -> Result<()> {
                                 let op_res = engine.get_operation(&op_id).await;
                                 engine.shutdown().await;
                                 match op_res {
-                                    Ok(Some((in_progress, response))) => DaemonResponse::Operation {
-                                        op_id,
-                                        found: true,
-                                        in_progress,
-                                        response: Some(response),
-                                    },
+                                    Ok(Some((in_progress, response))) => {
+                                        DaemonResponse::Operation {
+                                            op_id,
+                                            found: true,
+                                            in_progress,
+                                            response: Some(response),
+                                        }
+                                    }
                                     Ok(None) => DaemonResponse::Operation {
                                         op_id,
                                         found: false,
                                         in_progress: false,
                                         response: None,
                                     },
-                                    Err(err) => DaemonResponse::Error { message: err.to_string() },
+                                    Err(err) => DaemonResponse::Error {
+                                        message: err.to_string(),
+                                    },
                                 }
                             }
                         }
@@ -3453,6 +3457,7 @@ mod tests {
                     path: "src/lib.rs".into(),
                     symbol: "v".into(),
                     replacement: "pub fn v() -> i32 { 2 }".into(),
+                    rev: None,
                 }],
                 verify: None,
                 best_effort: false,

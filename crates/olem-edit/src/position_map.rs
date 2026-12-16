@@ -118,8 +118,8 @@ impl UnchangedSpan {
 
     #[inline]
     fn with_left_seam(mut self, seam: SeamKind) -> Self {
-        self.len_and_seams =
-            (self.len_and_seams & !(0b11u64 << LEFT_SEAM_SHIFT)) | ((seam as u64) << LEFT_SEAM_SHIFT);
+        self.len_and_seams = (self.len_and_seams & !(0b11u64 << LEFT_SEAM_SHIFT))
+            | ((seam as u64) << LEFT_SEAM_SHIFT);
         self
     }
 
@@ -240,13 +240,8 @@ impl PositionMap {
         let lo = self.spans.partition_point(|s| s.current_end() < cur_start);
         let hi = lo + self.spans[lo..].partition_point(|s| s.current_start <= cur_end);
 
-        let mut replacement = [UnchangedSpan::new(
-            0,
-            0,
-            0,
-            SeamKind::Unedited,
-            SeamKind::Unedited,
-        ); 2];
+        let mut replacement =
+            [UnchangedSpan::new(0, 0, 0, SeamKind::Unedited, SeamKind::Unedited); 2];
         let mut rep_len = 0usize;
 
         for &s in &self.spans[lo..hi] {
@@ -326,7 +321,10 @@ impl PositionMap {
         }
 
         self.has_edits = true;
-        self.min_edit_pos = Some(self.min_edit_pos.map_or(first_start, |m| m.min(first_start)));
+        self.min_edit_pos = Some(
+            self.min_edit_pos
+                .map_or(first_start, |m| m.min(first_start)),
+        );
 
         let extra_cap = iter.size_hint().0.saturating_add(2);
         let mut out = Vec::with_capacity(self.spans.len().saturating_add(extra_cap));
@@ -692,9 +690,7 @@ impl PositionMap {
         if !self.has_edits {
             return Some((cur_start, cur_end));
         }
-        let idx = self
-            .spans
-            .partition_point(|s| s.current_start <= cur_start);
+        let idx = self.spans.partition_point(|s| s.current_start <= cur_start);
         if idx == 0 {
             return None;
         }
@@ -724,11 +720,7 @@ impl PositionMap {
 /// exponential (galloping) search starting at `hint` so sequential scans are `O(1)` amortized per
 /// query while sparse jumps are `O(log(K / N))`.
 #[inline]
-fn find_last_span_orig_le(
-    spans: &[UnchangedSpan],
-    hint: usize,
-    orig_s: usize,
-) -> Option<usize> {
+fn find_last_span_orig_le(spans: &[UnchangedSpan], hint: usize, orig_s: usize) -> Option<usize> {
     if spans[hint].original_start > orig_s {
         let idx = spans[..hint].partition_point(|s| s.original_start <= orig_s);
         return idx.checked_sub(1);

@@ -115,13 +115,24 @@ struct Plan {
 }
 
 fn split_lines(s: &str) -> Vec<String> {
-    if s.is_empty() { Vec::new() } else { s.split('\n').map(str::to_owned).collect() }
+    if s.is_empty() {
+        Vec::new()
+    } else {
+        s.split('\n').map(str::to_owned).collect()
+    }
 }
 
 impl Plan {
     fn new(path: &'static str, source: String) -> Self {
         let rev = rev_of(&source);
-        Self { path, source, rev, delta: 0, edits: Vec::new(), sims: Vec::new() }
+        Self {
+            path,
+            source,
+            rev,
+            delta: 0,
+            edits: Vec::new(),
+            sims: Vec::new(),
+        }
     }
 
     /// Steps must be planned in ascending, non-overlapping original line order so that the
@@ -131,20 +142,33 @@ impl Plan {
     }
 
     fn original(&self, a: usize, b: usize) -> Vec<String> {
-        self.source.lines().skip(a - 1).take(b - a + 1).map(str::to_owned).collect()
+        self.source
+            .lines()
+            .skip(a - 1)
+            .take(b - a + 1)
+            .map(str::to_owned)
+            .collect()
     }
 
     fn push_sim(&mut self, a: usize, b: usize, new: Vec<String>) {
         let old = self.original(a, b);
         let cur_start = self.cur(a);
         self.delta += new.len() as isize - old.len() as isize;
-        self.sims.push(Sim { cur_start, old, new });
+        self.sims.push(Sim {
+            cur_start,
+            old,
+            new,
+        });
     }
 
     /// Single-site `ReplaceBlocks` scoped to the current line range of original lines `a..=b`.
     fn blocks(&mut self, a: usize, b: usize, target: &str, replacement: &str) {
         let old = self.original(a, b).join("\n");
-        assert_eq!(old.matches(target).count(), 1, "block target must be unique inside its scope");
+        assert_eq!(
+            old.matches(target).count(),
+            1,
+            "block target must be unique inside its scope"
+        );
         self.edits.push(FileEdit::ReplaceBlocks {
             path: self.path.into(),
             blocks: vec![TextBlock {
@@ -176,6 +200,7 @@ impl Plan {
             path: self.path.into(),
             symbol: symbol.into(),
             replacement: decl.into(),
+            rev: None,
         });
         self.push_sim(a, b, split_lines(decl));
     }
@@ -198,7 +223,11 @@ impl Plan {
         let mut lines: Vec<String> = self.source.lines().map(str::to_owned).collect();
         for (i, sim) in self.sims.iter().enumerate() {
             let at = sim.cur_start - 1;
-            assert_eq!(&lines[at..at + sim.old.len()], &sim.old[..], "step {i}: planned coordinates drifted");
+            assert_eq!(
+                &lines[at..at + sim.old.len()],
+                &sim.old[..],
+                "step {i}: planned coordinates drifted"
+            );
             lines.splice(at..at + sim.old.len(), sim.new.iter().cloned());
         }
         let mut out = lines.join("\n");
@@ -209,7 +238,10 @@ impl Plan {
     }
 
     fn request(&self) -> ApplyRequest {
-        ApplyRequest { edits: self.edits.clone(), ..Default::default() }
+        ApplyRequest {
+            edits: self.edits.clone(),
+            ..Default::default()
+        }
     }
 }
 
@@ -218,13 +250,24 @@ impl Plan {
 // ---------------------------------------------------------------------------------------------
 
 fn plan_head_txt() -> Plan {
-    let source: String = (1..=100_000).map(|i| format!("row {i:06} alpha beta gamma\n")).collect();
+    let source: String = (1..=100_000)
+        .map(|i| format!("row {i:06} alpha beta gamma\n"))
+        .collect();
     let mut plan = Plan::new(TXT, source);
     for j in 0..50 {
         let a = 4 * j + 1;
-        plan.blocks(a, a, &format!("row {a:06} alpha"), &format!("row {a:06} ALPHA\nrow {a:06} inserted"));
+        plan.blocks(
+            a,
+            a,
+            &format!("row {a:06} alpha"),
+            &format!("row {a:06} ALPHA\nrow {a:06} inserted"),
+        );
         let l = 4 * j + 3;
-        plan.lines(l, l, &format!("row {l:06} replaced by an original-line edit"));
+        plan.lines(
+            l,
+            l,
+            &format!("row {l:06} replaced by an original-line edit"),
+        );
     }
     plan
 }
@@ -233,7 +276,12 @@ fn plan_head_rs() -> Plan {
     let mut plan = Plan::new(RS, rust_source((100_000 - HEADER_LINES) / UNIT_LINES));
     for k in 0..50 {
         let t = unit_tag_line(k);
-        plan.blocks(t, t, &tag_stmt(k), &format!("{}\n    let probe = (x, [1u8, 2], tag.len());", tag_stmt(k)));
+        plan.blocks(
+            t,
+            t,
+            &tag_stmt(k),
+            &format!("{}\n    let probe = (x, [1u8, 2], tag.len());", tag_stmt(k)),
+        );
         let b = unit_base_line(k);
         plan.lines(b, b, "    let base = x.wrapping_mul(43).rotate_left(3);");
     }
@@ -253,7 +301,12 @@ fn plan_interleaved(steps: usize, with_symbols: bool) -> Plan {
             0 | 2 | 4 | 6 => blocks_step(&mut plan, k),
             8 if !with_symbols => blocks_step(&mut plan, k),
             8 if (s / 10).is_multiple_of(2) => {
-                plan.replace_symbol(&format!("fn_{k:05}"), unit_fn_line(k), unit_fn_end_line(k), &new_fn_decl(k));
+                plan.replace_symbol(
+                    &format!("fn_{k:05}"),
+                    unit_fn_line(k),
+                    unit_fn_end_line(k),
+                    &new_fn_decl(k),
+                );
             }
             8 => {
                 plan.insert_before(
@@ -273,14 +326,24 @@ fn plan_interleaved(steps: usize, with_symbols: bool) -> Plan {
 
 fn blocks_step(plan: &mut Plan, k: usize) {
     let t = unit_tag_line(k);
-    plan.blocks(t, t, &tag_stmt(k), &format!("{}\n    let probe = (x, [1u8, 2], tag.len());", tag_stmt(k)));
+    plan.blocks(
+        t,
+        t,
+        &tag_stmt(k),
+        &format!("{}\n    let probe = (x, [1u8, 2], tag.len());", tag_stmt(k)),
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
 // Runner, oracle, measurement
 // ---------------------------------------------------------------------------------------------
 
-fn run_once(root: &Path, path: &str, source: &[u8], req: &ApplyRequest) -> anyhow::Result<(Duration, Duration, ApplyResponse)> {
+fn run_once(
+    root: &Path,
+    path: &str,
+    source: &[u8],
+    req: &ApplyRequest,
+) -> anyhow::Result<(Duration, Duration, ApplyResponse)> {
     fs::write(root.join(path), source)?;
     let start = Instant::now();
     let staged = prepare_edits(root, req)?;
@@ -291,13 +354,24 @@ fn run_once(root: &Path, path: &str, source: &[u8], req: &ApplyRequest) -> anyho
 }
 
 fn first_diff(a: &str, b: &str) -> String {
-    let idx = a.bytes().zip(b.bytes()).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+    let idx = a
+        .bytes()
+        .zip(b.bytes())
+        .position(|(x, y)| x != y)
+        .unwrap_or(a.len().min(b.len()));
     let line = a.as_bytes()[..idx].iter().filter(|&&c| c == b'\n').count() + 1;
     let ctx = |s: &str| {
-        let lo = s.as_bytes()[..idx.min(s.len())].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1);
+        let lo = s.as_bytes()[..idx.min(s.len())]
+            .iter()
+            .rposition(|&c| c == b'\n')
+            .map_or(0, |p| p + 1);
         String::from_utf8_lossy(&s.as_bytes()[lo..(lo + 160).min(s.len())]).into_owned()
     };
-    format!("first difference at byte {idx} (L{line}): got {:?} expected {:?}", ctx(a), ctx(b))
+    format!(
+        "first difference at byte {idx} (L{line}): got {:?} expected {:?}",
+        ctx(a),
+        ctx(b)
+    )
 }
 
 fn syntax_error_free(text: &str) -> bool {
@@ -313,7 +387,11 @@ fn max_rss_mib() -> f64 {
             return f64::NAN;
         }
         let raw = usage.ru_maxrss as f64;
-        if cfg!(target_os = "macos") { raw / (1024.0 * 1024.0) } else { raw / 1024.0 }
+        if cfg!(target_os = "macos") {
+            raw / (1024.0 * 1024.0)
+        } else {
+            raw / 1024.0
+        }
     }
     #[cfg(not(unix))]
     {
@@ -329,17 +407,29 @@ fn measure(root: &Path, name: &str, plan: &Plan) -> anyhow::Result<()> {
     let expected = plan.simulate();
     let req = plan.request();
     let is_rust = plan.path == RS;
-    anyhow::ensure!(!is_rust || syntax_error_free(&plan.source), "{name}: generated source must parse cleanly");
+    anyhow::ensure!(
+        !is_rust || syntax_error_free(&plan.source),
+        "{name}: generated source must parse cleanly"
+    );
     // Untimed oracle.
     let (_, _, resp) = run_once(root, plan.path, plan.source.as_bytes(), &req)?;
     anyhow::ensure!(
         resp.edit_status == EditStatus::Committed,
         "{name}: expected Committed, got {:?}: {:?} {:?}",
-        resp.edit_status, resp.error, resp.failed_files
+        resp.edit_status,
+        resp.error,
+        resp.failed_files
     );
     let after = fs::read_to_string(root.join(plan.path))?;
-    anyhow::ensure!(after == expected, "{name}: output mismatch, {}", first_diff(&after, &expected));
-    anyhow::ensure!(!is_rust || syntax_error_free(&after), "{name}: committed Rust text has syntax errors");
+    anyhow::ensure!(
+        after == expected,
+        "{name}: output mismatch, {}",
+        first_diff(&after, &expected)
+    );
+    anyhow::ensure!(
+        !is_rust || syntax_error_free(&after),
+        "{name}: committed Rust text has syntax errors"
+    );
     // Timed.
     let (warm_prepare, warm_total, _) = run_once(root, plan.path, plan.source.as_bytes(), &req)?;
     let runs = if warm_total > Duration::from_secs(5) {
@@ -352,8 +442,14 @@ fn measure(root: &Path, name: &str, plan: &Plan) -> anyhow::Result<()> {
     let (mut prepare, mut total) = (Vec::with_capacity(runs), Vec::with_capacity(runs));
     for _ in 0..runs {
         let (p, t, resp) = run_once(root, plan.path, plan.source.as_bytes(), &req)?;
-        anyhow::ensure!(resp.edit_status == EditStatus::Committed, "{name}: timed run not committed");
-        anyhow::ensure!(fs::read(root.join(plan.path))? == expected.as_bytes(), "{name}: timed run output drifted");
+        anyhow::ensure!(
+            resp.edit_status == EditStatus::Committed,
+            "{name}: timed run not committed"
+        );
+        anyhow::ensure!(
+            fs::read(root.join(plan.path))? == expected.as_bytes(),
+            "{name}: timed run output drifted"
+        );
         prepare.push(p);
         total.push(t);
     }
@@ -403,16 +499,33 @@ fn tblock(path: &str, target: &str, replacement: &str) -> FileEdit {
 }
 
 fn tlines(path: &str, rev: &str, a: usize, b: usize, replacement: &str) -> FileEdit {
-    FileEdit::ReplaceLines { path: path.into(), start_line: a, end_line: b, replacement: replacement.into(), rev: Some(rev.into()) }
+    FileEdit::ReplaceLines {
+        path: path.into(),
+        start_line: a,
+        end_line: b,
+        replacement: replacement.into(),
+        rev: Some(rev.into()),
+    }
 }
 
-fn expect_committed(root: &Path, label: &str, path: &str, source: &[u8], edits: Vec<FileEdit>, expected: &[u8]) -> anyhow::Result<()> {
-    let req = ApplyRequest { edits, ..Default::default() };
+fn expect_committed(
+    root: &Path,
+    label: &str,
+    path: &str,
+    source: &[u8],
+    edits: Vec<FileEdit>,
+    expected: &[u8],
+) -> anyhow::Result<()> {
+    let req = ApplyRequest {
+        edits,
+        ..Default::default()
+    };
     let (_, _, resp) = run_once(root, path, source, &req)?;
     anyhow::ensure!(
         resp.edit_status == EditStatus::Committed,
         "{label}: expected Committed, got {:?}: {:?}",
-        resp.edit_status, resp.error
+        resp.edit_status,
+        resp.error
     );
     let after = fs::read(root.join(path))?;
     anyhow::ensure!(
@@ -424,15 +537,28 @@ fn expect_committed(root: &Path, label: &str, path: &str, source: &[u8], edits: 
     Ok(())
 }
 
-fn expect_conflict(root: &Path, label: &str, path: &str, source: &[u8], edits: Vec<FileEdit>) -> anyhow::Result<()> {
-    let req = ApplyRequest { edits, ..Default::default() };
+fn expect_conflict(
+    root: &Path,
+    label: &str,
+    path: &str,
+    source: &[u8],
+    edits: Vec<FileEdit>,
+) -> anyhow::Result<()> {
+    let req = ApplyRequest {
+        edits,
+        ..Default::default()
+    };
     let (_, _, resp) = run_once(root, path, source, &req)?;
     anyhow::ensure!(
         resp.edit_status == EditStatus::AbortedConflict,
         "{label}: expected AbortedConflict, got {:?}: {:?}",
-        resp.edit_status, resp.error
+        resp.edit_status,
+        resp.error
     );
-    anyhow::ensure!(fs::read(root.join(path))? == source, "{label}: rejected request modified the file");
+    anyhow::ensure!(
+        fs::read(root.join(path))? == source,
+        "{label}: rejected request modified the file"
+    );
     Ok(())
 }
 
@@ -453,26 +579,70 @@ fn check_multiline_then_orig_lines(root: &Path) -> anyhow::Result<()> {
         tlines(TXT, &rev, 2, 2, "TWO"),
     ];
     let expected = "ONE\n1b\nTWO\nline03\nins_a\nins_b\nline04\nline05\nline06\nSEVEN\nline08\nnine\n9b\n9c\nTEN-ELEVEN\n";
-    expect_committed(root, "multiline_then_orig_lines/txt", TXT, src.as_bytes(), edits, expected.as_bytes())?;
+    expect_committed(
+        root,
+        "multiline_then_orig_lines/txt",
+        TXT,
+        src.as_bytes(),
+        edits,
+        expected.as_bytes(),
+    )?;
 
     // Rust: symbol-level multi-line insert, then an original-line edit further down.
     let src = rust_source(6);
     let rev = rev_of(&src);
-    let insert = "/// Inserted A.\npub const A: u64 = 1;\n\n/// Inserted B.\npub const B: u64 = 2;\n";
+    let insert =
+        "/// Inserted A.\npub const A: u64 = 1;\n\n/// Inserted B.\npub const B: u64 = 2;\n";
     let new_tag = "    let tag = \"tag_00003_orig_line\";";
     let edits = vec![
-        FileEdit::InsertBeforeSymbol { path: RS.into(), symbol: "fn_00001".into(), insert: insert.into() },
+        FileEdit::InsertBeforeSymbol {
+            path: RS.into(),
+            symbol: "fn_00001".into(),
+            insert: insert.into(),
+        },
         tlines(RS, &rev, unit_tag_line(3), unit_tag_line(3), new_tag),
-        FileEdit::ReplaceSymbolBody { path: RS.into(), symbol: "fn_00004".into(), replacement: new_fn_decl(4) },
-        tlines(RS, &rev, unit_base_line(5), unit_base_line(5), "    let base = x.wrapping_mul(7).rotate_left(1);"),
+        FileEdit::ReplaceSymbolBody {
+            path: RS.into(),
+            symbol: "fn_00004".into(),
+            replacement: new_fn_decl(4),
+            rev: None,
+        },
+        tlines(
+            RS,
+            &rev,
+            unit_base_line(5),
+            unit_base_line(5),
+            "    let base = x.wrapping_mul(7).rotate_left(1);",
+        ),
     ];
-    let mut expected = src.replacen("/// Computes value for item 00001.\n", &format!("{insert}/// Computes value for item 00001.\n"), 1);
+    let mut expected = src.replacen(
+        "/// Computes value for item 00001.\n",
+        &format!("{insert}/// Computes value for item 00001.\n"),
+        1,
+    );
     expected = expected.replacen(&tag_stmt(3), new_tag, 1);
     expected = expected.replacen(&fn_decl(4), &new_fn_decl(4), 1);
     let base5 = format!("{}\n{BASE_STMT}", tag_stmt(5));
-    expected = expected.replacen(&base5, &format!("{}\n    let base = x.wrapping_mul(7).rotate_left(1);", tag_stmt(5)), 1);
-    expect_committed(root, "multiline_then_orig_lines/rs", RS, src.as_bytes(), edits, expected.as_bytes())?;
-    anyhow::ensure!(syntax_error_free(&expected), "multiline_then_orig_lines/rs: expected text must parse");
+    expected = expected.replacen(
+        &base5,
+        &format!(
+            "{}\n    let base = x.wrapping_mul(7).rotate_left(1);",
+            tag_stmt(5)
+        ),
+        1,
+    );
+    expect_committed(
+        root,
+        "multiline_then_orig_lines/rs",
+        RS,
+        src.as_bytes(),
+        edits,
+        expected.as_bytes(),
+    )?;
+    anyhow::ensure!(
+        syntax_error_free(&expected),
+        "multiline_then_orig_lines/rs: expected text must parse"
+    );
     Ok(())
 }
 
@@ -480,63 +650,118 @@ fn check_conflict_rejections(root: &Path) -> anyhow::Result<()> {
     let src = twelve_lines();
     let rev = rev_of(&src);
     let bytes = src.as_bytes();
-    expect_conflict(root, "conflict/lines_over_replaced_block", TXT, bytes, vec![
-        tblock(TXT, "line05", "L5\nextra"),
-        tlines(TXT, &rev, 5, 5, "x"),
-    ])?;
-    expect_conflict(root, "conflict/lines_over_replaced_lines", TXT, bytes, vec![
-        tlines(TXT, &rev, 3, 4, "a"),
-        tblock(TXT, "line08", "B"),
-        tlines(TXT, &rev, 4, 4, "c"),
-    ])?;
-    expect_conflict(root, "conflict/lines_inside_deleted_range", TXT, bytes, vec![
-        tlines(TXT, &rev, 6, 7, ""),
-        tblock(TXT, "line10", "TEN"),
-        tlines(TXT, &rev, 7, 7, "z"),
-    ])?;
-    expect_conflict(root, "conflict/lines_straddling_deleted_range", TXT, bytes, vec![
-        tlines(TXT, &rev, 6, 7, ""),
-        tblock(TXT, "line10", "TEN"),
-        tlines(TXT, &rev, 5, 6, "z"),
-    ])?;
-    expect_conflict(root, "conflict/lines_over_block_that_inserted_lines", TXT, bytes, vec![
-        tblock(TXT, "line08\n", "line08\nNEW\n"),
-        tblock(TXT, "line01", "ONE"),
-        tlines(TXT, &rev, 8, 9, "z"),
-    ])?;
+    expect_conflict(
+        root,
+        "conflict/lines_over_replaced_block",
+        TXT,
+        bytes,
+        vec![
+            tblock(TXT, "line05", "L5\nextra"),
+            tlines(TXT, &rev, 5, 5, "x"),
+        ],
+    )?;
+    expect_conflict(
+        root,
+        "conflict/lines_over_replaced_lines",
+        TXT,
+        bytes,
+        vec![
+            tlines(TXT, &rev, 3, 4, "a"),
+            tblock(TXT, "line08", "B"),
+            tlines(TXT, &rev, 4, 4, "c"),
+        ],
+    )?;
+    expect_conflict(
+        root,
+        "conflict/lines_inside_deleted_range",
+        TXT,
+        bytes,
+        vec![
+            tlines(TXT, &rev, 6, 7, ""),
+            tblock(TXT, "line10", "TEN"),
+            tlines(TXT, &rev, 7, 7, "z"),
+        ],
+    )?;
+    expect_conflict(
+        root,
+        "conflict/lines_straddling_deleted_range",
+        TXT,
+        bytes,
+        vec![
+            tlines(TXT, &rev, 6, 7, ""),
+            tblock(TXT, "line10", "TEN"),
+            tlines(TXT, &rev, 5, 6, "z"),
+        ],
+    )?;
+    expect_conflict(
+        root,
+        "conflict/lines_over_block_that_inserted_lines",
+        TXT,
+        bytes,
+        vec![
+            tblock(TXT, "line08\n", "line08\nNEW\n"),
+            tblock(TXT, "line01", "ONE"),
+            tlines(TXT, &rev, 8, 9, "z"),
+        ],
+    )?;
     // Positive control: ranges abutting (not overlapping) the deleted range are accepted.
-    expect_committed(root, "conflict/abutting_control", TXT, bytes, vec![
-        tlines(TXT, &rev, 6, 7, ""),
-        tblock(TXT, "line10", "TEN"),
-        tlines(TXT, &rev, 8, 8, "EIGHT"),
-        tlines(TXT, &rev, 5, 5, "FIVE"),
-    ], b"line01\nline02\nline03\nline04\nFIVE\nEIGHT\nline09\nTEN\nline11\nline12\n")?;
+    expect_committed(
+        root,
+        "conflict/abutting_control",
+        TXT,
+        bytes,
+        vec![
+            tlines(TXT, &rev, 6, 7, ""),
+            tblock(TXT, "line10", "TEN"),
+            tlines(TXT, &rev, 8, 8, "EIGHT"),
+            tlines(TXT, &rev, 5, 5, "FIVE"),
+        ],
+        b"line01\nline02\nline03\nline04\nFIVE\nEIGHT\nline09\nTEN\nline11\nline12\n",
+    )?;
     Ok(())
 }
 
 fn check_unicode_crlf_fidelity(root: &Path) -> anyhow::Result<()> {
     let src = "héllo wörld\r\n世界 🌍 end\r\nline3 ✓\r\nlast行";
     let rev = rev_of(src);
-    expect_committed(root, "fidelity/crlf_unicode_no_trailing_lf", TXT, src.as_bytes(), vec![
-        tblock(TXT, "世界", "世界🎉\n新行"),
-        tlines(TXT, &rev, 3, 3, "LINE3 ✔"),
-        tlines(TXT, &rev, 4, 4, "最后一行"),
-    ], "héllo wörld\r\n世界🎉\r\n新行 🌍 end\r\nLINE3 ✔\r\n最后一行".as_bytes())?;
+    expect_committed(
+        root,
+        "fidelity/crlf_unicode_no_trailing_lf",
+        TXT,
+        src.as_bytes(),
+        vec![
+            tblock(TXT, "世界", "世界🎉\n新行"),
+            tlines(TXT, &rev, 3, 3, "LINE3 ✔"),
+            tlines(TXT, &rev, 4, 4, "最后一行"),
+        ],
+        "héllo wörld\r\n世界🎉\r\n新行 🌍 end\r\nLINE3 ✔\r\n最后一行".as_bytes(),
+    )?;
 
     let src = "α\nβγ\n😀 tail";
     let rev = rev_of(src);
-    expect_committed(root, "fidelity/lf_emoji_no_trailing_lf", TXT, src.as_bytes(), vec![
-        tblock(TXT, "β", "ββββ"),
-        tlines(TXT, &rev, 3, 3, "😎 done"),
-        tlines(TXT, &rev, 1, 1, "Ω"),
-    ], "Ω\nββββγ\n😎 done".as_bytes())?;
+    expect_committed(
+        root,
+        "fidelity/lf_emoji_no_trailing_lf",
+        TXT,
+        src.as_bytes(),
+        vec![
+            tblock(TXT, "β", "ββββ"),
+            tlines(TXT, &rev, 3, 3, "😎 done"),
+            tlines(TXT, &rev, 1, 1, "Ω"),
+        ],
+        "Ω\nββββγ\n😎 done".as_bytes(),
+    )?;
 
     let src = "a\r\nb\r\nc\r\n";
     let rev = rev_of(src);
-    expect_committed(root, "fidelity/crlf_multiline_replacement", TXT, src.as_bytes(), vec![
-        tlines(TXT, &rev, 2, 2, "B1\r\nB2"),
-        tblock(TXT, "c", "ç"),
-    ], "a\r\nB1\r\nB2\r\nç\r\n".as_bytes())?;
+    expect_committed(
+        root,
+        "fidelity/crlf_multiline_replacement",
+        TXT,
+        src.as_bytes(),
+        vec![tlines(TXT, &rev, 2, 2, "B1\r\nB2"), tblock(TXT, "c", "ç")],
+        "a\r\nB1\r\nB2\r\nç\r\n".as_bytes(),
+    )?;
     Ok(())
 }
 
@@ -550,24 +775,54 @@ enum Entry {
 fn main() -> anyhow::Result<()> {
     let filter = std::env::args().nth(1).unwrap_or_default();
     let entries: [(&str, Entry); 9] = [
-        ("check_multiline_then_orig_lines", Entry::Check(check_multiline_then_orig_lines)),
-        ("check_conflict_rejections", Entry::Check(check_conflict_rejections)),
-        ("check_unicode_crlf_fidelity", Entry::Check(check_unicode_crlf_fidelity)),
+        (
+            "check_multiline_then_orig_lines",
+            Entry::Check(check_multiline_then_orig_lines),
+        ),
+        (
+            "check_conflict_rejections",
+            Entry::Check(check_conflict_rejections),
+        ),
+        (
+            "check_unicode_crlf_fidelity",
+            Entry::Check(check_unicode_crlf_fidelity),
+        ),
         ("head_100k_x100_txt", Entry::Bench(plan_head_txt)),
         ("head_100k_x100_rs", Entry::Bench(plan_head_rs)),
-        ("interleaved_100", Entry::Bench(|| plan_interleaved(100, true))),
-        ("interleaved_1000", Entry::Bench(|| plan_interleaved(1_000, true))),
-        ("interleaved_2500", Entry::Bench(|| plan_interleaved(2_500, true))),
-        ("interleaved_nosym_2500", Entry::Bench(|| plan_interleaved(2_500, false))),
+        (
+            "interleaved_100",
+            Entry::Bench(|| plan_interleaved(100, true)),
+        ),
+        (
+            "interleaved_1000",
+            Entry::Bench(|| plan_interleaved(1_000, true)),
+        ),
+        (
+            "interleaved_2500",
+            Entry::Bench(|| plan_interleaved(2_500, true)),
+        ),
+        (
+            "interleaved_nosym_2500",
+            Entry::Bench(|| plan_interleaved(2_500, false)),
+        ),
     ];
     let exact = entries.iter().any(|(name, _)| *name == filter);
     let selected: Vec<_> = entries
         .iter()
-        .filter(|(name, _)| if exact { *name == filter } else { name.contains(filter.as_str()) })
+        .filter(|(name, _)| {
+            if exact {
+                *name == filter
+            } else {
+                name.contains(filter.as_str())
+            }
+        })
         .collect();
     if selected.is_empty() {
         let names: Vec<_> = entries.iter().map(|(n, _)| *n).collect();
-        anyhow::bail!("no case matches filter {filter:?}; cases: {}", names.join(", "));
+        anyhow::bail!(
+            "no case matches filter {filter:?}; cases: {}",
+            names.join(", ")
+        );
     }
     let root = tempfile::tempdir()?;
     for (name, entry) in selected {

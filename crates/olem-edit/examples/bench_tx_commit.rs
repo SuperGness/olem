@@ -239,13 +239,8 @@ fn run_commit_scenario(
         let prepared = prepare_edits(&worktree, &req)?;
         let prep_dur = t0.elapsed();
         let t1 = Instant::now();
-        let outcome = commit_prepared_edits_with_hooks(
-            prepared,
-            Some(&tx_dir),
-            Some(&meta),
-            None,
-            None,
-        )?;
+        let outcome =
+            commit_prepared_edits_with_hooks(prepared, Some(&tx_dir), Some(&meta), None, None)?;
         let commit_dur = t1.elapsed();
         let total_dur = t0.elapsed();
 
@@ -264,7 +259,10 @@ fn run_commit_scenario(
             .context("expected committed_journal_path when TxCommitMeta is provided")?;
         let mut magic = [0u8; 8];
         fs::File::open(cpath)?.read_exact(&mut magic)?;
-        assert_eq!(&magic, JOURNAL_MAGIC, "committed journal must carry OLEMJRN1 magic");
+        assert_eq!(
+            &magic, JOURNAL_MAGIC,
+            "committed journal must carry OLEMJRN1 magic"
+        );
         fs::remove_file(cpath)?;
 
         if round > 0 {
@@ -277,7 +275,10 @@ fn run_commit_scenario(
     // Untimed end-to-end integrity verification via streaming BLAKE3 hash check.
     for (idx, abs) in abs_paths.iter().enumerate() {
         let (len, actual_hash) = stream_file_len_and_blake3(abs)?;
-        assert_eq!(len, bytes_per_file as u64, "{label} size mismatch on file {idx}");
+        assert_eq!(
+            len, bytes_per_file as u64,
+            "{label} size mismatch on file {idx}"
+        );
         assert_eq!(
             actual_hash, expected_final_hashes[idx],
             "{label} final BLAKE3 content mismatch on file {idx}"
@@ -285,7 +286,12 @@ fn run_commit_scenario(
     }
     assert_tx_dir_clean(&tx_dir)?;
 
-    report_metrics(label, &mut prepare_samples, &mut commit_samples, &mut total_samples);
+    report_metrics(
+        label,
+        &mut prepare_samples,
+        &mut commit_samples,
+        &mut total_samples,
+    );
     Ok(())
 }
 
@@ -369,7 +375,10 @@ fn run_recovery_scenario(label: &str, timed_runs: usize) -> Result<()> {
 
         // Confirm dirty pre-recovery disk state: existing.rs modified, created.rs exists, journals pending.
         assert_ne!(fs::read(&existing_path)?, orig_content);
-        assert!(created_path.exists(), "created.rs must exist on disk prior to rollback");
+        assert!(
+            created_path.exists(),
+            "created.rs must exist on disk prior to rollback"
+        );
         assert!(orphan_prep.exists() && orphan_comm.exists());
 
         // 3. Time `recover_pending_journals` rolling back uncommitted changes & unlinking tmp artifacts.
@@ -379,10 +388,22 @@ fn run_recovery_scenario(label: &str, timed_runs: usize) -> Result<()> {
 
         assert!(!notes.is_empty(), "expected recovery rollback note");
         let (_, restored_hash) = stream_file_len_and_blake3(&existing_path)?;
-        assert_eq!(restored_hash, orig_hash, "existing.rs must roll back to exact original bytes");
-        assert!(!created_path.exists(), "created.rs must be removed on rollback");
-        assert!(!created_dir.exists(), "newly created directory nested_new must be removed on rollback");
-        assert!(!orphan_prep.exists() && !orphan_comm.exists(), "leftover .tmp files must be unlinked");
+        assert_eq!(
+            restored_hash, orig_hash,
+            "existing.rs must roll back to exact original bytes"
+        );
+        assert!(
+            !created_path.exists(),
+            "created.rs must be removed on rollback"
+        );
+        assert!(
+            !created_dir.exists(),
+            "newly created directory nested_new must be removed on rollback"
+        );
+        assert!(
+            !orphan_prep.exists() && !orphan_comm.exists(),
+            "leftover .tmp files must be unlinked"
+        );
         assert_tx_dir_clean(&tx_dir)?;
 
         if round > 0 {
@@ -392,7 +413,12 @@ fn run_recovery_scenario(label: &str, timed_runs: usize) -> Result<()> {
         }
     }
 
-    report_metrics(label, &mut prepare_samples, &mut recover_samples, &mut total_samples);
+    report_metrics(
+        label,
+        &mut prepare_samples,
+        &mut recover_samples,
+        &mut total_samples,
+    );
     Ok(())
 }
 

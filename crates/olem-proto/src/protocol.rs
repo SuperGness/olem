@@ -385,6 +385,8 @@ pub enum FileEdit {
         path: String,
         symbol: String,
         replacement: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev: Option<String>,
     },
     InsertBeforeSymbol {
         path: String,
@@ -485,11 +487,15 @@ impl<'de> Deserialize<'de> for FileEdit {
         }
         if (has_bounds && !flat_block && mode != "replace_lines")
             || (raw.replace_all && !flat_block)
-            || (raw.rev.is_some() && !matches!(mode, "replace_lines" | "replace_blocks"))
+            || (raw.rev.is_some()
+                && !matches!(
+                    mode,
+                    "replace_lines" | "replace_blocks" | "replace_symbol_body"
+                ))
             || (raw.overwrite && !matches!(mode, "create_file" | "create"))
         {
             return Err(invalid(
-                "use rev with line-range or target/blocks edits, replace_all with target/blocks[i], and overwrite with create",
+                "use rev with line-range, symbol, or target/blocks edits, replace_all with target/blocks[i], and overwrite with create",
             ));
         }
         let edit = match mode {
@@ -497,59 +503,144 @@ impl<'de> Deserialize<'de> for FileEdit {
                 let blocks = match raw.blocks.take() {
                     Some(blocks) => blocks,
                     None => vec![TextBlock {
-                        target: raw.target.take().ok_or_else(|| invalid("provide blocks or target"))?,
-                        replacement: raw.replacement.take().ok_or_else(|| invalid("missing replacement"))?,
+                        target: raw
+                            .target
+                            .take()
+                            .ok_or_else(|| invalid("provide blocks or target"))?,
+                        replacement: raw
+                            .replacement
+                            .take()
+                            .ok_or_else(|| invalid("missing replacement"))?,
                         start_line: raw.start_line,
                         end_line: raw.end_line,
                         replace_all: raw.replace_all,
                     }],
                 };
-                if blocks.is_empty() { return Err(invalid("blocks must contain at least one edit")); }
-                for (index, block) in blocks.iter().enumerate() {
-                    block.validate().map_err(|reason| invalid(&format!("blocks[{index}] {reason}")))?;
+                if blocks.is_empty() {
+                    return Err(invalid("blocks must contain at least one edit"));
                 }
-                FileEdit::ReplaceBlocks { path, blocks, rev: raw.rev.take() }
+                for (index, block) in blocks.iter().enumerate() {
+                    block
+                        .validate()
+                        .map_err(|reason| invalid(&format!("blocks[{index}] {reason}")))?;
+                }
+                FileEdit::ReplaceBlocks {
+                    path,
+                    blocks,
+                    rev: raw.rev.take(),
+                }
             }
             "replace_lines" => {
-                let start_line = raw.start_line.ok_or_else(|| invalid("missing start_line"))?;
+                let start_line = raw
+                    .start_line
+                    .ok_or_else(|| invalid("missing start_line"))?;
                 let end_line = raw.end_line.ok_or_else(|| invalid("missing end_line"))?;
                 if start_line == 0 || start_line > end_line {
                     return Err(invalid("expected 1 <= start_line <= end_line"));
                 }
-                let replacement = raw.replacement.take().ok_or_else(|| invalid("missing replacement"))?;
-                FileEdit::ReplaceLines { path, start_line, end_line, replacement, rev: raw.rev }
-            }
-            "create_file" | "create" => {
-                let create = raw.create.take().or_else(|| raw.replacement.take()).ok_or_else(|| invalid("missing create"))?;
-                FileEdit::CreateFile { path, create, overwrite: raw.overwrite }
-            }
-            "fast_apply_draft" | "fast_apply" | "draft" => {
-                let draft = raw.draft.take().or_else(|| raw.replacement.take()).ok_or_else(|| invalid("missing draft"))?;
-                FileEdit::FastApplyDraft { path, draft }
-            }
-            "replace_symbol_body" | "insert_before_symbol" | "insert_before" | "insert_after_symbol" | "insert_after" => {
-                let symbol = raw.symbol.take().filter(|name| !name.trim().is_empty()).ok_or_else(|| invalid("missing symbol"))?;
-                if mode == "replace_symbol_body" {
-                    let replacement = raw.replacement.take().ok_or_else(|| invalid("missing replacement"))?;
-                    FileEdit::ReplaceSymbolBody { path, symbol, replacement }
-                } else {
-                    let before = matches!(mode, "insert_before_symbol" | "insert_before");
-                    let insert = raw.insert.take()
-                        .or_else(|| if before { raw.insert_before.take() } else { raw.insert_after.take() })
-                        .or_else(|| raw.replacement.take()).ok_or_else(|| invalid("missing insert"))?;
-                    if before { FileEdit::InsertBeforeSymbol { path, symbol, insert } }
-                    else { FileEdit::InsertAfterSymbol { path, symbol, insert } }
+                let replacement = raw
+                    .replacement
+                    .take()
+                    .ok_or_else(|| invalid("missing replacement"))?;
+                FileEdit::ReplaceLines {
+                    path,
+                    start_line,
+                    end_line,
+                    replacement,
+                    rev: raw.rev,
                 }
             }
-            _ => return Err(invalid("expected target + replacement, blocks, symbol + replacement/insert_before/insert_after, create, draft or start_line + end_line + rev + replacement")),
+            "create_file" | "create" => {
+                let create = raw
+                    .create
+                    .take()
+                    .or_else(|| raw.replacement.take())
+                    .ok_or_else(|| invalid("missing create"))?;
+                FileEdit::CreateFile {
+                    path,
+                    create,
+                    overwrite: raw.overwrite,
+                }
+            }
+            "fast_apply_draft" | "fast_apply" | "draft" => {
+                let draft = raw
+                    .draft
+                    .take()
+                    .or_else(|| raw.replacement.take())
+                    .ok_or_else(|| invalid("missing draft"))?;
+                FileEdit::FastApplyDraft { path, draft }
+            }
+            "replace_symbol_body"
+            | "insert_before_symbol"
+            | "insert_before"
+            | "insert_after_symbol"
+            | "insert_after" => {
+                let symbol = raw
+                    .symbol
+                    .take()
+                    .filter(|name| !name.trim().is_empty())
+                    .ok_or_else(|| invalid("missing symbol"))?;
+                if mode == "replace_symbol_body" {
+                    let replacement = raw
+                        .replacement
+                        .take()
+                        .ok_or_else(|| invalid("missing replacement"))?;
+                    FileEdit::ReplaceSymbolBody {
+                        path,
+                        symbol,
+                        replacement,
+                        rev: raw.rev.take(),
+                    }
+                } else {
+                    let before = matches!(mode, "insert_before_symbol" | "insert_before");
+                    let insert = raw
+                        .insert
+                        .take()
+                        .or_else(|| {
+                            if before {
+                                raw.insert_before.take()
+                            } else {
+                                raw.insert_after.take()
+                            }
+                        })
+                        .or_else(|| raw.replacement.take())
+                        .ok_or_else(|| invalid("missing insert"))?;
+                    if before {
+                        FileEdit::InsertBeforeSymbol {
+                            path,
+                            symbol,
+                            insert,
+                        }
+                    } else {
+                        FileEdit::InsertAfterSymbol {
+                            path,
+                            symbol,
+                            insert,
+                        }
+                    }
+                }
+            }
+            _ => {
+                return Err(invalid(
+                    "expected target + replacement, blocks, symbol + replacement/insert_before/insert_after, create, draft or start_line + end_line + rev + replacement",
+                ));
+            }
         };
         for (field, present) in [
-            ("symbol", raw.symbol.is_some()), ("target", raw.target.is_some()), ("blocks", raw.blocks.is_some()),
-            ("create", raw.create.is_some()), ("draft", raw.draft.is_some()), ("replacement", raw.replacement.is_some()),
-            ("insert", raw.insert.is_some()), ("insert_before", raw.insert_before.is_some()), ("insert_after", raw.insert_after.is_some()),
+            ("symbol", raw.symbol.is_some()),
+            ("target", raw.target.is_some()),
+            ("blocks", raw.blocks.is_some()),
+            ("create", raw.create.is_some()),
+            ("draft", raw.draft.is_some()),
+            ("replacement", raw.replacement.is_some()),
+            ("insert", raw.insert.is_some()),
+            ("insert_before", raw.insert_before.is_some()),
+            ("insert_after", raw.insert_after.is_some()),
         ] {
             if present {
-                return Err(D::Error::custom(format!("conflicting field '{field}' for {mode}, specify one edit per object")));
+                return Err(D::Error::custom(format!(
+                    "conflicting field '{field}' for {mode}, specify one edit per object"
+                )));
             }
         }
         Ok(edit)
@@ -1505,7 +1596,10 @@ mod file_edit_inference_tests {
             r#"{"path":"a.rs","blocks":[{"target":"x","replacement":"y","start_line":7,"end_line":3}]}"#,
             r#"{"path":"a.rs","mode":"replace_lines","start_line":1,"end_line":1,"replacement":"x","target":"z"}"#,
         ] {
-            assert!(serde_json::from_str::<FileEdit>(invalid).is_err(), "accepted {invalid}");
+            assert!(
+                serde_json::from_str::<FileEdit>(invalid).is_err(),
+                "accepted {invalid}"
+            );
         }
     }
 

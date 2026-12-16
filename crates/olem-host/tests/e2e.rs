@@ -49,6 +49,7 @@ mod tests {
                 path: "src/calc.rs".into(),
                 symbol: "double".into(),
                 replacement: "pub fn double(x: i32) -> i32 { x * ".into(),
+                rev: None,
             }],
             verify: Some(VerifyScope::Affected),
             best_effort: false,
@@ -68,6 +69,7 @@ mod tests {
                 path: "src/calc.rs".into(),
                 symbol: "double".into(),
                 replacement: "pub fn double(x: i32) -> i32 {\n    x * 2\n}".into(),
+                rev: None,
             }],
             verify: Some(VerifyScope::Affected),
             best_effort: false,
@@ -75,7 +77,12 @@ mod tests {
         .await
         .unwrap();
     assert_eq!(ok_resp.edit_status, EditStatus::Committed);
-    assert_eq!(ok_resp.verify_status, VerifyStatus::Passed, "{:?}", ok_resp.verify_report);
+    assert_eq!(
+        ok_resp.verify_status,
+        VerifyStatus::Passed,
+        "{:?}",
+        ok_resp.verify_report
+    );
     let mut report = ok_resp
         .verify_report
         .expect("inline verify report expected");
@@ -83,13 +90,19 @@ mod tests {
     assert!(report.snapshot_isolated);
     let reusable = |r: &olem_proto::VerifyResponse| {
         olem_host::engine::verify_satisfies_requested_scope(
-            ok_resp.verify_status, Some(r), VerifyScope::Affected,
-            Some(&r.input_snapshot_id), Some(&r.plan_id),
+            ok_resp.verify_status,
+            Some(r),
+            VerifyScope::Affected,
+            Some(&r.input_snapshot_id),
+            Some(&r.plan_id),
         )
     };
     assert!(reusable(&report));
     report.snapshot_isolated = false;
-    assert!(!reusable(&report), "live dependencies can change with an identical plan and snapshot ID");
+    assert!(
+        !reusable(&report),
+        "live dependencies can change with an identical plan and snapshot ID"
+    );
 
     engine.shutdown().await;
 }
@@ -298,6 +311,7 @@ async fn inline_verify_infra_failure_preserves_committed_edit_status_and_readonl
                     path: "src/lib.rs".into(),
                     symbol: "val".into(),
                     replacement: "pub fn val() -> i32 { 99 }".into(),
+                    rev: None,
                 }],
                 verify: Some(VerifyScope::Affected),
                 best_effort: false,
@@ -513,7 +527,8 @@ mod tests {
     let apply_req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: Some("op-timeout-test-1".into()),
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/lib.rs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "pub fn answer() -> i32 {\n    1\n}".into(),
@@ -742,7 +757,8 @@ async fn apply_scope_upgrade_from_affected_to_full_reruns_full_verification() {
     let req_affected = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: Some("op-scope-upgrade-1".into()),
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "crates/a/src/lib.rs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "pub fn alpha() -> i32 { 1 }".into(),
@@ -826,6 +842,7 @@ async fn post_edit_cross_session_first_read_returns_body_not_false_cache_hit() {
                 path: "src/lib.rs".into(),
                 symbol: "kept".into(),
                 replacement: "pub fn kept() -> i32 { 2 }".into(),
+                rev: None,
             }],
             verify: None,
             best_effort: false,
@@ -926,7 +943,8 @@ async fn two_phase_timeout_persists_completed_verify_status_when_background_fini
     let apply_req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: Some("op-timeout-bg-1".into()),
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/lib.rs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "pub fn slow_val() -> i32 { 1 }".into(),
@@ -1050,7 +1068,8 @@ async fn apply_re_verifies_when_integration_test_changes_while_reusing_committed
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/lib.rs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "{ 1 }".into(),
@@ -1241,7 +1260,8 @@ async fn apply_re_verifies_when_only_script_exec_mode_changes() {
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/lib.rs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "{ 1 }".into(),
@@ -1383,7 +1403,8 @@ async fn apply_full_pass_does_not_mask_affected_failure_under_cargo_feature_unif
     let base_req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "crates/client/src/lib.rs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "{ 1 }".into(),
@@ -1506,7 +1527,8 @@ async fn apply_re_verifies_after_daemon_restart_when_verify_environment_changes(
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/lib.rs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "{ 1 }".into(),
@@ -1671,7 +1693,8 @@ async fn apply_retry_after_snapshot_change_skips_worktree_metadata_probe() {
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/lib.rs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "{ 1 }".into(),
@@ -1809,7 +1832,8 @@ async fn re_verify_timeout_marks_operation_in_progress_and_invalidates_stale_pas
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/lib.rs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "{ 1 }".into(),
@@ -1998,7 +2022,8 @@ async fn linked_worktrees_sharing_sqlite_preserve_independent_fingerprint_recove
     let make_req = |wt: &std::path::Path, op_id: Option<String>| ApplyRequest {
         worktree_root: Some(wt.to_path_buf()),
         op_id,
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/lib.rs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "{ 1 }".into(),
@@ -2171,7 +2196,8 @@ test('value equals three', () => assert.equal(value(), 3));\n";
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "{ return 1; }".into(),
@@ -2343,7 +2369,8 @@ test('value after release', async () => {{\n\
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "{ return 1; }".into(),
@@ -2489,7 +2516,8 @@ async fn sqlite_kv_write_fault_rolls_back_both_keys_and_reports_receipt_error_on
         let req = ApplyRequest {
             worktree_root: Some(root.clone()),
             op_id: None,
-            edits: vec![FileEdit::ReplaceBlocks { rev: None,
+            edits: vec![FileEdit::ReplaceBlocks {
+                rev: None,
                 path: "src/lib.rs".into(),
                 blocks: vec![olem_proto::TextBlock {
                     target: "{ 1 }".into(),
@@ -2545,7 +2573,8 @@ async fn sqlite_receipt_and_fingerprint_read_failures_reject_retries_and_report_
     let path = root.join("values.txt");
     fs::write(&path, "value = 1\n").unwrap();
     let req = ApplyRequest {
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "values.txt".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "value = 1".into(),
@@ -2604,7 +2633,9 @@ async fn sqlite_receipt_and_fingerprint_read_failures_reject_retries_and_report_
 
     let status = DaemonClient::send(
         &sock,
-        &DaemonRequest::GetOperation { op_id: op_id.clone() },
+        &DaemonRequest::GetOperation {
+            op_id: op_id.clone(),
+        },
     )
     .await
     .unwrap();
@@ -2700,7 +2731,8 @@ async fn concurrent_same_op_id_requests_waiting_on_tx_lock_apply_edit_once() {
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "    let count = 1;".into(),
@@ -2794,7 +2826,8 @@ async fn retry_with_same_op_id_after_transient_receipt_failure_backfills_without
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "    let count = 1;".into(),
@@ -2940,7 +2973,8 @@ test('value after release', async () => {{\n\
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "{ return 1; }".into(),
@@ -3138,7 +3172,8 @@ test('value equals two', () => assert.equal(value(), 2));\n",
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "{ return 1; }".into(),
@@ -3258,7 +3293,8 @@ async fn cross_process_retry_after_sqlite_receipt_fault_recovers_via_tx_receipt_
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "    let count = 1;".into(),
@@ -3387,7 +3423,8 @@ async fn cross_process_concurrent_verifications_under_sqlite_write_lock_preserve
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "{ return 1; }".into(),
@@ -3612,7 +3649,8 @@ async fn reusing_explicit_op_id_with_different_edits_or_worktree_returns_aborted
     let make_req = |wt: &std::path::Path, op_id: &str, old: &str, new: &str| ApplyRequest {
         worktree_root: Some(wt.to_path_buf()),
         op_id: Some(op_id.to_string()),
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: old.into(),
@@ -3746,7 +3784,8 @@ async fn stale_sqlite_fp_index_plus_failed_new_receipt_write_recovers_on_cross_p
     let make_implicit_req = || ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "    let count = 1;".into(),
@@ -3896,7 +3935,8 @@ async fn verify_start_sqlite_write_fault_returns_caller_outcome_without_overwrit
     let commit_req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "{ return 1; }".into(),
@@ -4093,7 +4133,8 @@ async fn three_boundary_commit_interruption_recovery_matrix() {
     let make_req = |root: &std::path::Path, op_id: Option<&str>| ApplyRequest {
         worktree_root: Some(root.to_path_buf()),
         op_id: op_id.map(str::to_string),
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "    let count = 1;".into(),
@@ -4373,7 +4414,8 @@ async fn commit_returns_op_id_quickly_under_sqlite_write_lock_and_backfills_afte
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "    let count = 1;".into(),
@@ -4563,7 +4605,8 @@ async fn concurrent_edit_and_verify_under_sqlite_lock_succeeds_without_snapshot_
     let verify_req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "    let count = 1;".into(),
@@ -4579,7 +4622,8 @@ async fn concurrent_edit_and_verify_under_sqlite_lock_succeeds_without_snapshot_
     let second_req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/second.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "    let count = 1;".into(),
@@ -4778,7 +4822,8 @@ async fn timed_out_disconnected_edit_request_is_cancelled_before_writing_to_disk
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "    let count = 1;".into(),
@@ -4957,7 +5002,8 @@ async fn verify_start_allocation_timeout_clears_preseeded_in_progress_and_retain
     let req = ApplyRequest {
         worktree_root: Some(root.clone()),
         op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks { rev: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            rev: None,
             path: "src/value.cjs".into(),
             blocks: vec![olem_proto::TextBlock {
                 target: "    let count = 1;".into(),

@@ -224,8 +224,17 @@ impl StagedFile {
     fn line_bounds_to_byte_range(&self, s: Option<usize>, e: Option<usize>) -> (usize, usize) {
         line_bounds_to_byte_range_indexed(&self.line_offsets, self.current_text.len(), s, e)
     }
-    fn original_line_bounds_to_byte_range(&self, s: Option<usize>, e: Option<usize>) -> (usize, usize) {
-        line_bounds_to_byte_range_indexed(&self.original_line_offsets, self.decoded.text.len(), s, e)
+    fn original_line_bounds_to_byte_range(
+        &self,
+        s: Option<usize>,
+        e: Option<usize>,
+    ) -> (usize, usize) {
+        line_bounds_to_byte_range_indexed(
+            &self.original_line_offsets,
+            self.decoded.text.len(),
+            s,
+            e,
+        )
     }
     fn original_line_count(&self) -> usize {
         line_count_from_offsets(&self.original_line_offsets, self.decoded.text.len())
@@ -241,12 +250,17 @@ impl StagedFile {
                 point_from_line_offsets(&self.line_offsets, end.min(self.current_text.len())),
             );
             tree.edit(&InputEdit {
-                start_byte: start, old_end_byte: end, new_end_byte: start + replacement.len(),
-                start_position: sp, old_end_position: oep, new_end_position: advance_point(sp, replacement),
+                start_byte: start,
+                old_end_byte: end,
+                new_end_byte: start + replacement.len(),
+                start_position: sp,
+                old_end_position: oep,
+                new_end_position: advance_point(sp, replacement),
             });
         }
         if self.track_position_map {
-            self.position_map.record_replace(start, end, replacement.len());
+            self.position_map
+                .record_replace(start, end, replacement.len());
         }
     }
 
@@ -266,7 +280,9 @@ impl StagedFile {
         &mut self,
         mut edits: impl DoubleEndedIterator<Item = Replacement<'a>> + ExactSizeIterator + Clone,
     ) {
-        if edits.len() == 0 { return; }
+        if edits.len() == 0 {
+            return;
+        }
         if edits.len() == 1 {
             let edit = edits.next().unwrap();
             let text = if edit.append_lf {
@@ -284,14 +300,19 @@ impl StagedFile {
             let deleted_len = edit.end - edit.start;
             let inserted_len = edit.text.len() + usize::from(edit.append_lf);
             size = size - deleted_len + inserted_len;
-            changed_bytes = changed_bytes.saturating_add(deleted_len).saturating_add(inserted_len);
+            changed_bytes = changed_bytes
+                .saturating_add(deleted_len)
+                .saturating_add(inserted_len);
         }
         if self.track_position_map {
-            self.position_map.record_replacements_batch(
-                edits
-                    .clone()
-                    .map(|edit| (edit.start, edit.end, edit.text.len() + usize::from(edit.append_lf))),
-            );
+            self.position_map
+                .record_replacements_batch(edits.clone().map(|edit| {
+                    (
+                        edit.start,
+                        edit.end,
+                        edit.text.len() + usize::from(edit.append_lf),
+                    )
+                }));
         }
         if edits.len() <= 256 && changed_bytes < orig_len / 2 {
             if let Some(tree) = self.syntax.current.as_mut() {
@@ -316,8 +337,11 @@ impl StagedFile {
             if self.syntax.cached_symbols.is_some() {
                 for edit in edits.clone().rev() {
                     let inserted_len = edit.text.len() + usize::from(edit.append_lf);
-                    self.syntax
-                        .record_symbol_dirty_edit(edit.start, edit.end, edit.start + inserted_len);
+                    self.syntax.record_symbol_dirty_edit(
+                        edit.start,
+                        edit.end,
+                        edit.start + inserted_len,
+                    );
                 }
             } else {
                 self.syntax.fallback_symbols = None;
@@ -433,8 +457,7 @@ impl StagedFile {
                             expand_root_child_bounds(new_tree, snapped_start, win_new_end);
                         let old_s = ns1;
                         let old_e = ne1.wrapping_add_signed(-byte_delta);
-                        let (os2, oe2) =
-                            expand_root_child_bounds(&cache.synced_tree, old_s, old_e);
+                        let (os2, oe2) = expand_root_child_bounds(&cache.synced_tree, old_s, old_e);
                         let next_new_start = os2;
                         let next_new_end = oe2.wrapping_add_signed(byte_delta).min(text_len);
                         let next_row = self
@@ -495,12 +518,11 @@ impl StagedFile {
 
                             #[cfg(debug_assertions)]
                             if text_len <= 16_384 {
-                                let expected =
-                                    olem_graph::outline::collect_symbol_spans_with_tree(
-                                        self.grammar,
-                                        &self.current_text,
-                                        new_tree,
-                                    );
+                                let expected = olem_graph::outline::collect_symbol_spans_with_tree(
+                                    self.grammar,
+                                    &self.current_text,
+                                    new_tree,
+                                );
                                 debug_assert_eq!(cache.spans.len(), expected.len());
                                 for (a, b) in cache.spans.iter().zip(expected.iter()) {
                                     debug_assert_eq!(
@@ -563,7 +585,9 @@ impl StagedFile {
         });
         &cache.spans
     }
-    fn find_symbols(&mut self, symbol: &str) -> Vec<SymbolSpan> { find_symbol_spans_in(self.symbols(), symbol) }
+    fn find_symbols(&mut self, symbol: &str) -> Vec<SymbolSpan> {
+        find_symbol_spans_in(self.symbols(), symbol)
+    }
     fn import_span(&mut self) -> Option<SymbolSpan> {
         self.syntax.refresh(&self.current_text);
         let tree = self.syntax.current.as_ref()?;
@@ -589,33 +613,71 @@ fn rebuild_line_offsets_in_place(out: &mut Vec<usize>, text: &str) {
     }
 }
 
-fn update_line_offsets_for_replace(line_offsets: &mut Vec<usize>, start: usize, end: usize, replacement: &str) {
+fn update_line_offsets_for_replace(
+    line_offsets: &mut Vec<usize>,
+    start: usize,
+    end: usize,
+    replacement: &str,
+) {
     let rm_start = line_offsets.partition_point(|&o| o <= start);
     let rm_end = line_offsets.partition_point(|&o| o <= end);
-    let inserted = replacement.bytes().enumerate().filter_map(|(i, b)| (b == b'\n').then_some(start + i + 1));
+    let inserted = replacement
+        .bytes()
+        .enumerate()
+        .filter_map(|(i, b)| (b == b'\n').then_some(start + i + 1));
     let delta = replacement.len() as isize - (end - start) as isize;
     if delta != 0 {
-        for o in &mut line_offsets[rm_end..] { *o = (*o as isize + delta) as usize; }
+        for o in &mut line_offsets[rm_end..] {
+            *o = (*o as isize + delta) as usize;
+        }
     }
     line_offsets.splice(rm_start..rm_end, inserted);
 }
 
 fn line_count_from_offsets(line_offsets: &[usize], text_len: usize) -> usize {
-    if text_len == 0 { 0 } else if line_offsets.last().copied() == Some(text_len) { line_offsets.len() - 1 } else { line_offsets.len() }
+    if text_len == 0 {
+        0
+    } else if line_offsets.last().copied() == Some(text_len) {
+        line_offsets.len() - 1
+    } else {
+        line_offsets.len()
+    }
 }
 
 fn point_from_line_offsets(line_offsets: &[usize], offset: usize) -> Point {
-    let row = line_offsets.partition_point(|&s| s <= offset).saturating_sub(1);
+    let row = line_offsets
+        .partition_point(|&s| s <= offset)
+        .saturating_sub(1);
     Point::new(row, offset.saturating_sub(line_offsets[row]))
 }
 
-fn line_bounds_to_byte_range_indexed(line_offsets: &[usize], text_len: usize, start_line: Option<usize>, end_line: Option<usize>) -> (usize, usize) {
-    if start_line.is_none() && end_line.is_none() { return (0, text_len); }
-    let (start_l, end_l) = (start_line.unwrap_or(1).max(1), end_line.unwrap_or(usize::MAX));
-    if end_l >= 1 && end_l < start_l { return (text_len, text_len); }
+fn line_bounds_to_byte_range_indexed(
+    line_offsets: &[usize],
+    text_len: usize,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> (usize, usize) {
+    if start_line.is_none() && end_line.is_none() {
+        return (0, text_len);
+    }
+    let (start_l, end_l) = (
+        start_line.unwrap_or(1).max(1),
+        end_line.unwrap_or(usize::MAX),
+    );
+    if end_l >= 1 && end_l < start_l {
+        return (text_len, text_len);
+    }
     let n_lines = line_count_from_offsets(line_offsets, text_len);
-    let start_byte = if start_l <= n_lines { line_offsets[start_l - 1] } else { text_len };
-    let end_byte = if end_l == 0 || end_l >= n_lines { text_len } else { line_offsets[end_l] };
+    let start_byte = if start_l <= n_lines {
+        line_offsets[start_l - 1]
+    } else {
+        text_len
+    };
+    let end_byte = if end_l == 0 || end_l >= n_lines {
+        text_len
+    } else {
+        line_offsets[end_l]
+    };
     (start_byte, end_byte.max(start_byte))
 }
 
@@ -725,11 +787,19 @@ fn write_journal_binary(file: &mut fs::File, journal: &TxJournal) -> Result<()> 
 #[cfg(test)]
 fn encode_journal_binary(journal: &TxJournal) -> Result<Vec<u8>> {
     let header = serde_json::to_vec(journal)?;
-    let payload_size: usize = journal.entries.iter().map(|entry| 4 + entry.original_bytes.len()).sum();
+    let payload_size: usize = journal
+        .entries
+        .iter()
+        .map(|entry| 4 + entry.original_bytes.len())
+        .sum();
     let mut out = Vec::with_capacity(48 + header.len() + payload_size);
     out.extend_from_slice(JOURNAL_BIN_MAGIC);
     out.resize(40, 0);
-    out.extend_from_slice(&u32::try_from(header.len()).context("journal header too large")?.to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(header.len())
+            .context("journal header too large")?
+            .to_le_bytes(),
+    );
     out.extend_from_slice(&header);
     out.extend_from_slice(&u32::try_from(journal.entries.len())?.to_le_bytes());
     for entry in &journal.entries {
@@ -746,7 +816,9 @@ fn encode_journal_binary(journal: &TxJournal) -> Result<Vec<u8>> {
 fn decode_journal_bytes(raw: &[u8]) -> Result<TxJournal> {
     if raw.len() >= 40 && &raw[..8] == JOURNAL_BIN_MAGIC {
         let body = &raw[40..];
-        if blake3::hash(body).as_bytes().as_slice() != &raw[8..40] { anyhow::bail!("corrupt binary journal checksum mismatch"); }
+        if blake3::hash(body).as_bytes().as_slice() != &raw[8..40] {
+            anyhow::bail!("corrupt binary journal checksum mismatch");
+        }
         let mut pos = 0usize;
         let read_u32 = |p: &mut usize| -> Result<usize> {
             anyhow::ensure!(*p + 4 <= body.len(), "truncated binary journal");
@@ -755,17 +827,26 @@ fn decode_journal_bytes(raw: &[u8]) -> Result<TxJournal> {
             Ok(v)
         };
         let hdr_len = read_u32(&mut pos)?;
-        anyhow::ensure!(pos + hdr_len <= body.len(), "truncated binary journal header");
+        anyhow::ensure!(
+            pos + hdr_len <= body.len(),
+            "truncated binary journal header"
+        );
         let mut journal: TxJournal = serde_json::from_slice(&body[pos..pos + hdr_len])?;
         pos += hdr_len;
-        anyhow::ensure!(read_u32(&mut pos)? == journal.entries.len(), "binary journal payload count mismatch");
+        anyhow::ensure!(
+            read_u32(&mut pos)? == journal.entries.len(),
+            "binary journal payload count mismatch"
+        );
         for entry in &mut journal.entries {
             let blen = read_u32(&mut pos)?;
             anyhow::ensure!(pos + blen <= body.len(), "truncated binary journal payload");
             entry.original_bytes = body[pos..pos + blen].to_vec();
             pos += blen;
         }
-        anyhow::ensure!(pos == body.len(), "unexpected trailing bytes in binary journal");
+        anyhow::ensure!(
+            pos == body.len(),
+            "unexpected trailing bytes in binary journal"
+        );
         return Ok(journal);
     }
     Ok(serde_json::from_slice::<TxJournal>(raw)?)
@@ -821,29 +902,55 @@ struct PreparedFiles {
     ast_diagnostics: Vec<AstDiagnostic>,
 }
 
-fn aborted_outcome(op_id: Option<String>, verify: bool, status: EditStatus, err: String, diags: Vec<AstDiagnostic>, failed: Vec<FailedFileEdit>) -> ApplyOutcome {
+fn aborted_outcome(
+    op_id: Option<String>,
+    verify: bool,
+    status: EditStatus,
+    err: String,
+    diags: Vec<AstDiagnostic>,
+    failed: Vec<FailedFileEdit>,
+) -> ApplyOutcome {
     ApplyOutcome {
         response: ApplyResponse {
-            op_id, edit_status: status,
-            verify_status: if verify { VerifyStatus::SkippedEditAborted } else { VerifyStatus::NotRequested },
-            files: vec![], failed_files: failed, ast_diagnostics: diags, error: Some(err), verify_report: None,
+            op_id,
+            edit_status: status,
+            verify_status: if verify {
+                VerifyStatus::SkippedEditAborted
+            } else {
+                VerifyStatus::NotRequested
+            },
+            files: vec![],
+            failed_files: failed,
+            ast_diagnostics: diags,
+            error: Some(err),
+            verify_report: None,
         },
-        post_apply_hashes: BTreeMap::new(), committed_journal_path: None,
+        post_apply_hashes: BTreeMap::new(),
+        committed_journal_path: None,
     }
 }
 
 pub type PostRenameHook<'a> = Option<&'a dyn Fn(usize, &str) -> Result<()>>;
 pub type PostCommitJournalHook<'a> = Option<&'a dyn Fn(&Path) -> Result<()>>;
 
-fn op_journal_key(op_id: &str) -> String { blake3::hash(op_id.as_bytes()).to_hex()[..32].to_string() }
-fn prepared_journal_path_for_op(tx_dir: &Path, op_id: &str) -> PathBuf { tx_dir.join(format!("prepared-{}.journal", op_journal_key(op_id))) }
-pub fn committed_journal_path_for_op(tx_dir: &Path, op_id: &str) -> PathBuf { tx_dir.join(format!("committed-{}.journal", op_journal_key(op_id))) }
+fn op_journal_key(op_id: &str) -> String {
+    blake3::hash(op_id.as_bytes()).to_hex()[..32].to_string()
+}
+fn prepared_journal_path_for_op(tx_dir: &Path, op_id: &str) -> PathBuf {
+    tx_dir.join(format!("prepared-{}.journal", op_journal_key(op_id)))
+}
+pub fn committed_journal_path_for_op(tx_dir: &Path, op_id: &str) -> PathBuf {
+    tx_dir.join(format!("committed-{}.journal", op_journal_key(op_id)))
+}
 
 fn read_journal_header_only(path: &Path) -> Result<Option<TxJournal>> {
     let mut file = match fs::File::open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => anyhow::bail!("failed to read transaction journal '{}': {err}", path.display()),
+        Err(err) => anyhow::bail!(
+            "failed to read transaction journal '{}': {err}",
+            path.display()
+        ),
     };
     let decode_res = (|| -> Result<TxJournal> {
         let mut prefix = [0u8; 40];
@@ -862,20 +969,28 @@ fn read_journal_header_only(path: &Path) -> Result<Option<TxJournal>> {
         let file_len = file.metadata()?.len();
         let expected_checksum = &prefix[8..40];
         let mut hasher = blake3::Hasher::new();
-        let read_exact_hashed =
-            |f: &mut fs::File, h: &mut blake3::Hasher, buf: &mut [u8], msg: &'static str| -> Result<()> {
-                f.read_exact(buf).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                        anyhow::anyhow!("{msg}")
-                    } else {
-                        anyhow::Error::new(e)
-                    }
-                })?;
-                h.update(buf);
-                Ok(())
-            };
+        let read_exact_hashed = |f: &mut fs::File,
+                                 h: &mut blake3::Hasher,
+                                 buf: &mut [u8],
+                                 msg: &'static str|
+         -> Result<()> {
+            f.read_exact(buf).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    anyhow::anyhow!("{msg}")
+                } else {
+                    anyhow::Error::new(e)
+                }
+            })?;
+            h.update(buf);
+            Ok(())
+        };
         let mut u32_buf = [0u8; 4];
-        read_exact_hashed(&mut file, &mut hasher, &mut u32_buf, "truncated binary journal")?;
+        read_exact_hashed(
+            &mut file,
+            &mut hasher,
+            &mut u32_buf,
+            "truncated binary journal",
+        )?;
         let hdr_len = u32::from_le_bytes(u32_buf) as usize;
         anyhow::ensure!(
             44u64.saturating_add(hdr_len as u64) <= file_len,
@@ -889,7 +1004,12 @@ fn read_journal_header_only(path: &Path) -> Result<Option<TxJournal>> {
             "truncated binary journal header",
         )?;
         let journal: TxJournal = serde_json::from_slice(&hdr_buf)?;
-        read_exact_hashed(&mut file, &mut hasher, &mut u32_buf, "truncated binary journal")?;
+        read_exact_hashed(
+            &mut file,
+            &mut hasher,
+            &mut u32_buf,
+            "truncated binary journal",
+        )?;
         let entry_count = u32::from_le_bytes(u32_buf) as usize;
         anyhow::ensure!(
             entry_count == journal.entries.len(),
@@ -897,7 +1017,12 @@ fn read_journal_header_only(path: &Path) -> Result<Option<TxJournal>> {
         );
         let mut scratch = [0u8; 64 * 1024];
         for _ in 0..entry_count {
-            read_exact_hashed(&mut file, &mut hasher, &mut u32_buf, "truncated binary journal")?;
+            read_exact_hashed(
+                &mut file,
+                &mut hasher,
+                &mut u32_buf,
+                "truncated binary journal",
+            )?;
             let mut rem = u32::from_le_bytes(u32_buf) as usize;
             while rem > 0 {
                 let step = rem.min(scratch.len());
@@ -922,7 +1047,10 @@ fn read_journal_header_only(path: &Path) -> Result<Option<TxJournal>> {
         Ok(journal)
     })();
     let journal = decode_res.map_err(|err| {
-        anyhow::anyhow!("failed to decode transaction journal '{}': {err}", path.display())
+        anyhow::anyhow!(
+            "failed to decode transaction journal '{}': {err}",
+            path.display()
+        )
     })?;
     Ok(Some(journal))
 }
@@ -990,7 +1118,10 @@ fn read_journal_for_recovery(path: &Path) -> Result<(TxJournal, bool)> {
         consumed += blen as u64;
         entry.original_bytes = buf;
     }
-    anyhow::ensure!(consumed == body_len, "unexpected trailing bytes in binary journal");
+    anyhow::ensure!(
+        consumed == body_len,
+        "unexpected trailing bytes in binary journal"
+    );
     Ok((journal, true))
 }
 
@@ -1017,7 +1148,10 @@ pub fn read_committed_journal(
         return Ok(None);
     };
     let receipt = journal.receipt.with_context(|| {
-        format!("failed to validate committed journal '{}': missing receipt", path.display())
+        format!(
+            "failed to validate committed journal '{}': missing receipt",
+            path.display()
+        )
     })?;
     validate_committed_receipt(&path, journal.op_id.as_deref(), &receipt)?;
     anyhow::ensure!(
@@ -1033,17 +1167,27 @@ pub fn list_committed_journals(tx_dir: &Path) -> Result<Vec<(PathBuf, TxCommitte
     let entries = match fs::read_dir(tx_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-        Err(err) => anyhow::bail!("failed to list transaction journals in '{}': {err}", tx_dir.display()),
+        Err(err) => anyhow::bail!(
+            "failed to list transaction journals in '{}': {err}",
+            tx_dir.display()
+        ),
     };
     let mut records = Vec::new();
     for entry in entries {
-        let path = entry.with_context(|| {
-            format!("failed to read transaction directory entry in '{}'", tx_dir.display())
-        })?.path();
+        let path = entry
+            .with_context(|| {
+                format!(
+                    "failed to read transaction directory entry in '{}'",
+                    tx_dir.display()
+                )
+            })?
+            .path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("journal") {
             continue;
         }
-        let committed_name = path.file_name().and_then(|name| name.to_str())
+        let committed_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("committed-"));
         let Some(journal) = read_journal_header_only(&path)? else {
             // A concurrent backfill may have already unlinked the journal.
@@ -1074,47 +1218,89 @@ pub fn list_committed_journals(tx_dir: &Path) -> Result<Vec<(PathBuf, TxCommitte
 pub fn apply_edits(root: &Path, request: &ApplyRequest) -> Result<ApplyResponse> {
     Ok(apply_edits_with_tx_and_hook(root, None, request, None)?.response)
 }
-pub fn apply_edits_with_tx(root: &Path, tx_dir: Option<&Path>, request: &ApplyRequest) -> Result<ApplyResponse> {
+pub fn apply_edits_with_tx(
+    root: &Path,
+    tx_dir: Option<&Path>,
+    request: &ApplyRequest,
+) -> Result<ApplyResponse> {
     Ok(apply_edits_with_tx_and_hook(root, tx_dir, request, None)?.response)
 }
-pub fn apply_edits_with_tx_and_hook(root: &Path, tx_dir: Option<&Path>, request: &ApplyRequest, post_rename_hook: PostRenameHook<'_>) -> Result<ApplyOutcome> {
+pub fn apply_edits_with_tx_and_hook(
+    root: &Path,
+    tx_dir: Option<&Path>,
+    request: &ApplyRequest,
+    post_rename_hook: PostRenameHook<'_>,
+) -> Result<ApplyOutcome> {
     apply_edits_with_tx_receipt_and_hooks(root, tx_dir, request, None, post_rename_hook, None)
 }
 pub fn apply_edits_with_tx_receipt_and_hooks(
-    root: &Path, tx_dir: Option<&Path>, request: &ApplyRequest, commit_meta: Option<&TxCommitMeta>,
-    post_rename_hook: PostRenameHook<'_>, post_commit_hook: PostCommitJournalHook<'_>,
+    root: &Path,
+    tx_dir: Option<&Path>,
+    request: &ApplyRequest,
+    commit_meta: Option<&TxCommitMeta>,
+    post_rename_hook: PostRenameHook<'_>,
+    post_commit_hook: PostCommitJournalHook<'_>,
 ) -> Result<ApplyOutcome> {
-    commit_prepared_edits_with_hooks(prepare_edits(root, request)?, tx_dir, commit_meta, post_rename_hook, post_commit_hook)
+    commit_prepared_edits_with_hooks(
+        prepare_edits(root, request)?,
+        tx_dir,
+        commit_meta,
+        post_rename_hook,
+        post_commit_hook,
+    )
 }
 
 pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedApply> {
     let verify_requested = request.verify.is_some();
     let make_aborted = |status, err, diags, failed| PreparedApply {
-        staged: Err(aborted_outcome(request.op_id.clone(), verify_requested, status, err, diags, failed)),
+        staged: Err(aborted_outcome(
+            request.op_id.clone(),
+            verify_requested,
+            status,
+            err,
+            diags,
+            failed,
+        )),
     };
     if request.edits.is_empty() {
-        return Ok(make_aborted(EditStatus::AbortedConflict, "edits list cannot be empty".into(), vec![], vec![]));
+        return Ok(make_aborted(
+            EditStatus::AbortedConflict,
+            "edits list cannot be empty".into(),
+            vec![],
+            vec![],
+        ));
     }
-    let canon_root = fs::canonicalize(root)
-        .with_context(|| format!("stage=prepare cannot resolve workspace '{}'", root.display()))?;
+    let canon_root = fs::canonicalize(root).with_context(|| {
+        format!(
+            "stage=prepare cannot resolve workspace '{}'",
+            root.display()
+        )
+    })?;
     let mut file_order = Vec::new();
     let mut edits_by_file = BTreeMap::new();
     for edit in &request.edits {
         let rel_path = match edit {
-            FileEdit::ReplaceSymbolBody { path, .. } | FileEdit::InsertBeforeSymbol { path, .. }
-            | FileEdit::InsertAfterSymbol { path, .. } | FileEdit::ReplaceBlocks { path, .. }
-            | FileEdit::ReplaceLines { path, .. } | FileEdit::CreateFile { path, .. }
+            FileEdit::ReplaceSymbolBody { path, .. }
+            | FileEdit::InsertBeforeSymbol { path, .. }
+            | FileEdit::InsertAfterSymbol { path, .. }
+            | FileEdit::ReplaceBlocks { path, .. }
+            | FileEdit::ReplaceLines { path, .. }
+            | FileEdit::CreateFile { path, .. }
             | FileEdit::FastApplyDraft { path, .. } => path,
         };
-        edits_by_file.entry(rel_path).or_insert_with(|| {
-            file_order.push(rel_path);
-            Vec::new()
-        }).push(edit);
+        edits_by_file
+            .entry(rel_path)
+            .or_insert_with(|| {
+                file_order.push(rel_path);
+                Vec::new()
+            })
+            .push(edit);
     }
 
     let mut prepared_owned: Vec<PreparedFile> = Vec::with_capacity(file_order.len());
     let (mut failed_files, mut all_ast_diagnostics) = (Vec::new(), Vec::new());
-    let mut shared_sidecar: Option<(Option<sidecar::SidecarConfig>, Option<std::time::Instant>)> = None;
+    let mut shared_sidecar: Option<(Option<sidecar::SidecarConfig>, Option<std::time::Instant>)> =
+        None;
 
     for rel_path in file_order {
         let file_edits = &edits_by_file[rel_path];
@@ -1123,32 +1309,62 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
             _ => (false, false),
         };
         let fail_err = |failed: &mut Vec<FailedFileEdit>, error: String| {
-            failed.push(FailedFileEdit { path: rel_path.clone(), error, ast_diagnostic: None });
+            failed.push(FailedFileEdit {
+                path: rel_path.clone(),
+                error,
+                ast_diagnostic: None,
+            });
         };
         let abs_path = match resolve_target_path(&canon_root, rel_path, first_is_create) {
             Ok(p) => p,
-            Err(e) => { fail_err(&mut failed_files, e.to_string()); continue; }
+            Err(e) => {
+                fail_err(&mut failed_files, e.to_string());
+                continue;
+            }
         };
         if is_sensitive_path(&abs_path) {
-            fail_err(&mut failed_files, format!("refusing to edit sensitive credential file '{rel_path}'"));
+            fail_err(
+                &mut failed_files,
+                format!("refusing to edit sensitive credential file '{rel_path}'"),
+            );
             continue;
         }
         let existed_before = match abs_path.try_exists() {
             Ok(exists) => exists,
-            Err(err) => { fail_err(&mut failed_files, format!("cannot inspect '{rel_path}': {err}")); continue; }
+            Err(err) => {
+                fail_err(
+                    &mut failed_files,
+                    format!("cannot inspect '{rel_path}': {err}"),
+                );
+                continue;
+            }
         };
         if first_is_create && existed_before && !first_overwrite {
-            fail_err(&mut failed_files, format!("target file '{rel_path}' already exists (set overwrite=true to replace)"));
+            fail_err(
+                &mut failed_files,
+                format!("target file '{rel_path}' already exists (set overwrite=true to replace)"),
+            );
             continue;
         }
         let (original_bytes, original_mode, decoded, original_hash) = if existed_before {
             let (bytes, meta) = match olem_proto::read_regular_file_with_metadata(&abs_path) {
                 Ok(pair) => pair,
-                Err(e) => { fail_err(&mut failed_files, format!("failed to read '{rel_path}': {e}")); continue; }
+                Err(e) => {
+                    fail_err(
+                        &mut failed_files,
+                        format!("failed to read '{rel_path}': {e}"),
+                    );
+                    continue;
+                }
             };
             let dec = DecodedFile::from_bytes(&bytes);
             if dec.had_decode_errors {
-                fail_err(&mut failed_files, format!("refusing lossy edit on binary or non-roundtrip-decodable file '{rel_path}'"));
+                fail_err(
+                    &mut failed_files,
+                    format!(
+                        "refusing lossy edit on binary or non-roundtrip-decodable file '{rel_path}'"
+                    ),
+                );
                 continue;
             }
             let hash = blake3::hash(&bytes).to_hex().to_string();
@@ -1196,9 +1412,16 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
         while edit_idx < file_edits.len() {
             if matches!(file_edits[edit_idx], FileEdit::ReplaceLines { .. }) {
                 let run_start = edit_idx;
-                while edit_idx < file_edits.len() && matches!(file_edits[edit_idx], FileEdit::ReplaceLines { .. }) { edit_idx += 1; }
+                while edit_idx < file_edits.len()
+                    && matches!(file_edits[edit_idx], FileEdit::ReplaceLines { .. })
+                {
+                    edit_idx += 1;
+                }
                 staged_file.track_position_map = edit_idx < file_edits.len() || needs_ast_gate;
-                if let Err(e) = apply_line_replacements_batch(&mut staged_file, &file_edits[run_start..edit_idx]) {
+                if let Err(e) = apply_line_replacements_batch(
+                    &mut staged_file,
+                    &file_edits[run_start..edit_idx],
+                ) {
                     edit_err = Some(e.to_string());
                     break;
                 }
@@ -1208,14 +1431,31 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
             edit_idx += 1;
             staged_file.track_position_map = edit_idx < file_edits.len() || needs_ast_gate;
             let res = match edit {
-                FileEdit::ReplaceSymbolBody { symbol, replacement, .. } => apply_symbol_replacement(&mut staged_file, symbol, replacement),
-                FileEdit::InsertBeforeSymbol { symbol, insert, .. } => apply_symbol_insert(&mut staged_file, symbol, insert, true),
-                FileEdit::InsertAfterSymbol { symbol, insert, .. } => apply_symbol_insert(&mut staged_file, symbol, insert, false),
-                FileEdit::ReplaceBlocks { blocks, .. } => apply_block_replacements(&mut staged_file, blocks),
+                FileEdit::ReplaceSymbolBody {
+                    symbol,
+                    replacement,
+                    ..
+                } => apply_symbol_replacement(&mut staged_file, symbol, replacement),
+                FileEdit::InsertBeforeSymbol { symbol, insert, .. } => {
+                    apply_symbol_insert(&mut staged_file, symbol, insert, true)
+                }
+                FileEdit::InsertAfterSymbol { symbol, insert, .. } => {
+                    apply_symbol_insert(&mut staged_file, symbol, insert, false)
+                }
+                FileEdit::ReplaceBlocks { blocks, .. } => {
+                    apply_block_replacements(&mut staged_file, blocks)
+                }
                 FileEdit::ReplaceLines { .. } => unreachable!(),
-                FileEdit::CreateFile { create, overwrite, .. } => {
-                    if !*overwrite && (staged_file.existed_before || staged_file.position_map.has_edits()) {
-                        Err(anyhow::anyhow!("target file '{}' already exists (set overwrite=true to replace)", staged_file.rel_path))
+                FileEdit::CreateFile {
+                    create, overwrite, ..
+                } => {
+                    if !*overwrite
+                        && (staged_file.existed_before || staged_file.position_map.has_edits())
+                    {
+                        Err(anyhow::anyhow!(
+                            "target file '{}' already exists (set overwrite=true to replace)",
+                            staged_file.rel_path
+                        ))
                     } else {
                         let norm = normalize_lf(create);
                         staged_file.replace_range(0, staged_file.current_text.len(), &norm);
@@ -1225,25 +1465,53 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
                 FileEdit::FastApplyDraft { draft, .. } => {
                     let (cfg_opt, deadline_opt) = shared_sidecar.get_or_insert_with(|| {
                         let cfg = sidecar::SidecarConfig::from_env_or_repo(&canon_root);
-                        let dl = cfg.as_ref().and_then(|c| sidecar::compute_request_deadline(c).ok());
+                        let dl = cfg
+                            .as_ref()
+                            .and_then(|c| sidecar::compute_request_deadline(c).ok());
                         (cfg, dl)
                     });
                     match (cfg_opt.as_ref(), *deadline_opt) {
-                        (None, _) => Err(anyhow::anyhow!("fast_apply_draft unavailable: no inference sidecar configured")),
-                        (_, None) => Err(anyhow::anyhow!("fast_apply_draft sidecar merge failed: invalid sidecar timeout")),
-                        (Some(cfg), Some(dl)) => sidecar::merge_fast_apply_draft_with_deadline(cfg, &staged_file.rel_path, &staged_file.current_text, draft, dl)
-                            .map(|m| staged_file.replace_range(0, staged_file.current_text.len(), &normalize_lf(&m)))
-                            .map_err(|e| anyhow::anyhow!("fast_apply_draft sidecar merge failed: {e:#}")),
+                        (None, _) => Err(anyhow::anyhow!(
+                            "fast_apply_draft unavailable: no inference sidecar configured"
+                        )),
+                        (_, None) => Err(anyhow::anyhow!(
+                            "fast_apply_draft sidecar merge failed: invalid sidecar timeout"
+                        )),
+                        (Some(cfg), Some(dl)) => sidecar::merge_fast_apply_draft_with_deadline(
+                            cfg,
+                            &staged_file.rel_path,
+                            &staged_file.current_text,
+                            draft,
+                            dl,
+                        )
+                        .map(|m| {
+                            staged_file.replace_range(
+                                0,
+                                staged_file.current_text.len(),
+                                &normalize_lf(&m),
+                            )
+                        })
+                        .map_err(|e| {
+                            anyhow::anyhow!("fast_apply_draft sidecar merge failed: {e:#}")
+                        }),
                     }
                 }
             };
-            if let Err(e) = res { edit_err = Some(e.to_string()); break; }
+            if let Err(e) = res {
+                edit_err = Some(e.to_string());
+                break;
+            }
         }
-        if let Some(err) = edit_err { fail_err(&mut failed_files, err); continue; }
+        if let Some(err) = edit_err {
+            fail_err(&mut failed_files, err);
+            continue;
+        }
 
         let mut snap_notes = Vec::new();
         let mut ast_diag = check_ast_regression(&mut staged_file);
-        if ast_diag.is_some() && let Some(notes) = try_snap_trailing_closers(&mut staged_file, file_edits) {
+        if ast_diag.is_some()
+            && let Some(notes) = try_snap_trailing_closers(&mut staged_file, file_edits)
+        {
             snap_notes = notes;
             ast_diag = None;
         }
@@ -1253,14 +1521,30 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
             } else if file_edits.iter().any(|ed| matches!(ed, FileEdit::ReplaceLines { .. })) {
                 "\nHint: verify inclusive start_line..=end_line bounds against surrounding closing braces in the snippet above, or use {\"path\": \"...\", \"target\": \"<old lines>\", \"replacement\": \"<new lines>\"}."
             } else { "" };
-            let msg = format!("AST syntax gate rejected '{}' at L{}:{} ({}): newly introduced syntax error{hint}", diag.path, diag.line, diag.column, diag.kind);
+            let msg = format!(
+                "AST syntax gate rejected '{}' at L{}:{} ({}): newly introduced syntax error{hint}",
+                diag.path, diag.line, diag.column, diag.kind
+            );
             all_ast_diagnostics.push(diag.clone());
-            failed_files.push(FailedFileEdit { path: rel_path.clone(), error: msg, ast_diagnostic: Some(diag) });
+            failed_files.push(FailedFileEdit {
+                path: rel_path.clone(),
+                error: msg,
+                ast_diagnostic: Some(diag),
+            });
             continue;
         }
-        let new_bytes = match staged_file.decoded.try_encode_text(&staged_file.current_text) {
+        let new_bytes = match staged_file
+            .decoded
+            .try_encode_text(&staged_file.current_text)
+        {
             Ok(b) => b,
-            Err(err) => { fail_err(&mut failed_files, format!("encoding check failed for '{rel_path}': {err}")); continue; }
+            Err(err) => {
+                fail_err(
+                    &mut failed_files,
+                    format!("encoding check failed for '{rel_path}': {err}"),
+                );
+                continue;
+            }
         };
         let new_hash = blake3::hash(&new_bytes).to_hex().to_string();
         let (changed_ranges, modified_symbols) = compute_post_edit_locations(&mut staged_file);
@@ -1304,7 +1588,12 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
     if !failed_files.is_empty() && (!request.best_effort || prepared_owned.is_empty()) {
         if let Some(c) = failed_files.iter().find(|f| f.ast_diagnostic.is_none()) {
             let msg = c.error.clone();
-            return Ok(make_aborted(EditStatus::AbortedConflict, msg, vec![], failed_files));
+            return Ok(make_aborted(
+                EditStatus::AbortedConflict,
+                msg,
+                vec![],
+                failed_files,
+            ));
         }
         return Ok(make_aborted(
             EditStatus::AbortedAst,
@@ -1314,34 +1603,62 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
     }
     Ok(PreparedApply {
         staged: Ok(PreparedFiles {
-            op_id: request.op_id.clone(), verify_requested, canon_root, files: prepared_owned,
-            failed_files, ast_diagnostics: all_ast_diagnostics,
+            op_id: request.op_id.clone(),
+            verify_requested,
+            canon_root,
+            files: prepared_owned,
+            failed_files,
+            ast_diagnostics: all_ast_diagnostics,
         }),
     })
 }
 
 pub fn commit_prepared_edits_with_hooks(
-    prepared: PreparedApply, tx_dir: Option<&Path>, commit_meta: Option<&TxCommitMeta>,
-    post_rename_hook: PostRenameHook<'_>, post_commit_hook: PostCommitJournalHook<'_>,
+    prepared: PreparedApply,
+    tx_dir: Option<&Path>,
+    commit_meta: Option<&TxCommitMeta>,
+    post_rename_hook: PostRenameHook<'_>,
+    post_commit_hook: PostCommitJournalHook<'_>,
 ) -> Result<ApplyOutcome> {
     let PreparedFiles {
-        op_id: request_id, verify_requested, canon_root, files: mut prepared_owned,
-        mut failed_files, ast_diagnostics: all_ast_diagnostics,
+        op_id: request_id,
+        verify_requested,
+        canon_root,
+        files: mut prepared_owned,
+        mut failed_files,
+        ast_diagnostics: all_ast_diagnostics,
     } = match prepared.staged {
         Ok(s) => s,
         Err(outcome) => return Ok(outcome),
     };
     for file in &prepared_owned {
         if let Err(err) = validate_prepared_file(&canon_root, file) {
-            failed_files.push(FailedFileEdit { path: file.rel_path.clone(), error: err.to_string(), ast_diagnostic: None });
-            return Ok(aborted_outcome(request_id, verify_requested, EditStatus::AbortedConflict, err.to_string(), all_ast_diagnostics, failed_files));
+            failed_files.push(FailedFileEdit {
+                path: file.rel_path.clone(),
+                error: err.to_string(),
+                ast_diagnostic: None,
+            });
+            return Ok(aborted_outcome(
+                request_id,
+                verify_requested,
+                EditStatus::AbortedConflict,
+                err.to_string(),
+                all_ast_diagnostics,
+                failed_files,
+            ));
         }
     }
 
-    let (mut journal_entries, mut summaries, mut post_apply_hashes) = (Vec::with_capacity(prepared_owned.len()), Vec::with_capacity(prepared_owned.len()), BTreeMap::new());
+    let (mut journal_entries, mut summaries, mut post_apply_hashes) = (
+        Vec::with_capacity(prepared_owned.len()),
+        Vec::with_capacity(prepared_owned.len()),
+        BTreeMap::new(),
+    );
     for file in &mut prepared_owned {
         let mut created_dirs = Vec::new();
-        if !file.existed_before && let Some(mut cur) = file.abs_path.parent().map(Path::to_path_buf) {
+        if !file.existed_before
+            && let Some(mut cur) = file.abs_path.parent().map(Path::to_path_buf)
+        {
             while !cur.exists() && cur.starts_with(&canon_root) && cur != canon_root {
                 created_dirs.push(cur.clone());
                 let Some(p) = cur.parent() else { break };
@@ -1349,24 +1666,49 @@ pub fn commit_prepared_edits_with_hooks(
             }
         }
         journal_entries.push(TxJournalEntry {
-            rel_path: file.rel_path.clone(), abs_path: file.abs_path.clone(), existed_before: file.existed_before,
-            original_hash: file.original_hash.clone(), target_new_hash: file.new_hash.clone(), original_mode: file.original_mode,
-            created_dirs, original_bytes: std::mem::take(&mut file.original_bytes),
+            rel_path: file.rel_path.clone(),
+            abs_path: file.abs_path.clone(),
+            existed_before: file.existed_before,
+            original_hash: file.original_hash.clone(),
+            target_new_hash: file.new_hash.clone(),
+            original_mode: file.original_mode,
+            created_dirs,
+            original_bytes: std::mem::take(&mut file.original_bytes),
         });
         post_apply_hashes.insert(file.rel_path.clone(), file.new_hash.clone());
         summaries.push(file.summary.clone());
     }
 
-    let op_id = commit_meta.map(|m| m.op_id.clone()).or_else(|| request_id.clone());
+    let op_id = commit_meta
+        .map(|m| m.op_id.clone())
+        .or_else(|| request_id.clone());
     let final_response = if failed_files.is_empty() {
-        ApplyResponse { op_id, edit_status: EditStatus::Committed, verify_status: VerifyStatus::NotRequested, files: summaries, failed_files: vec![], ast_diagnostics: vec![], error: None, verify_report: None }
+        ApplyResponse {
+            op_id,
+            edit_status: EditStatus::Committed,
+            verify_status: VerifyStatus::NotRequested,
+            files: summaries,
+            failed_files: vec![],
+            ast_diagnostics: vec![],
+            error: None,
+            verify_report: None,
+        }
     } else {
         let (committed_n, total) = (summaries.len(), summaries.len() + failed_files.len());
         ApplyResponse {
-            op_id, edit_status: EditStatus::PartiallyCommitted,
-            verify_status: if verify_requested { VerifyStatus::SkippedPartialCommit } else { VerifyStatus::NotRequested },
-            files: summaries, failed_files: failed_files.clone(), ast_diagnostics: all_ast_diagnostics,
-            error: Some(format!("partially committed {committed_n}/{total} file(s); fix failed_files only (do NOT re-apply committed files)")),
+            op_id,
+            edit_status: EditStatus::PartiallyCommitted,
+            verify_status: if verify_requested {
+                VerifyStatus::SkippedPartialCommit
+            } else {
+                VerifyStatus::NotRequested
+            },
+            files: summaries,
+            failed_files: failed_files.clone(),
+            ast_diagnostics: all_ast_diagnostics,
+            error: Some(format!(
+                "partially committed {committed_n}/{total} file(s); fix failed_files only (do NOT re-apply committed files)"
+            )),
             verify_report: None,
         }
     };
@@ -1374,24 +1716,60 @@ pub fn commit_prepared_edits_with_hooks(
     let tx_id = olem_proto::next_unique_id("tx");
     let journal_path = if let Some(dir) = tx_dir {
         fs::create_dir_all(dir)?;
-        let (jpath, committed_target, state, op_id_field, receipt) = if let Some(meta) = commit_meta {
-            let in_progress = final_response.edit_status == EditStatus::Committed && verify_requested;
+        let (jpath, committed_target, state, op_id_field, receipt) = if let Some(meta) = commit_meta
+        {
+            let in_progress =
+                final_response.edit_status == EditStatus::Committed && verify_requested;
             let rec = TxCommittedReceipt {
-                op_id: meta.op_id.clone(), worktree_root: canon_root.clone(), edits_fingerprint: meta.edits_fingerprint.clone(),
-                post_apply_hashes: post_apply_hashes.clone(), in_progress,
-                active_verify_instance: if in_progress { meta.active_verify_instance.clone() } else { String::new() },
-                active_verify_pid: if in_progress { meta.active_verify_pid } else { 0 },
-                response: final_response.clone(), updated_at_secs: meta.updated_at_secs,
+                op_id: meta.op_id.clone(),
+                worktree_root: canon_root.clone(),
+                edits_fingerprint: meta.edits_fingerprint.clone(),
+                post_apply_hashes: post_apply_hashes.clone(),
+                in_progress,
+                active_verify_instance: if in_progress {
+                    meta.active_verify_instance.clone()
+                } else {
+                    String::new()
+                },
+                active_verify_pid: if in_progress {
+                    meta.active_verify_pid
+                } else {
+                    0
+                },
+                response: final_response.clone(),
+                updated_at_secs: meta.updated_at_secs,
             };
-            (prepared_journal_path_for_op(dir, &meta.op_id), Some(committed_journal_path_for_op(dir, &meta.op_id)), None, Some(meta.op_id.clone()), Some(rec))
+            (
+                prepared_journal_path_for_op(dir, &meta.op_id),
+                Some(committed_journal_path_for_op(dir, &meta.op_id)),
+                None,
+                Some(meta.op_id.clone()),
+                Some(rec),
+            )
         } else {
-            (dir.join(format!("{tx_id}.journal")), None, Some("prepared".into()), request_id.clone(), None)
+            (
+                dir.join(format!("{tx_id}.journal")),
+                None,
+                Some("prepared".into()),
+                request_id.clone(),
+                None,
+            )
         };
-        let journal = TxJournal { tx_id: tx_id.clone(), op_id: op_id_field, state, worktree_root: canon_root.clone(), entries: journal_entries, receipt };
+        let journal = TxJournal {
+            tx_id: tx_id.clone(),
+            op_id: op_id_field,
+            state,
+            worktree_root: canon_root.clone(),
+            entries: journal_entries,
+            receipt,
+        };
         let prep_tmp = dir.join(format!(".preparing-{tx_id}.tmp"));
         let stage_res = (|| -> Result<()> {
             {
-                let mut jf = fs::OpenOptions::new().write(true).create_new(true).open(&prep_tmp)?;
+                let mut jf = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&prep_tmp)?;
                 write_journal_binary(&mut jf, &journal)?;
                 sync_temp_file_ordered(&jf)?;
             }
@@ -1401,45 +1779,88 @@ pub fn commit_prepared_edits_with_hooks(
         journal_entries = journal.entries;
         if let Err(err) = stage_res {
             let _ = fs::remove_file(&prep_tmp);
-            return Err(err).with_context(|| format!("tx_id={tx_id} stage=prepare journal={}", jpath.display()));
+            return Err(err).with_context(|| {
+                format!("tx_id={tx_id} stage=prepare journal={}", jpath.display())
+            });
         }
         Some((dir.to_path_buf(), jpath, committed_target))
-    } else { None };
+    } else {
+        None
+    };
 
     let mut parent_dirs = BTreeSet::<PathBuf>::new();
     for (idx, file) in prepared_owned.iter().enumerate() {
         if let Err(err) = write_file_atomically(&canon_root, file) {
             let rb = rollback_journal_entries(&canon_root, &journal_entries[..idx]);
             let mut errs = rb.errors;
-            if errs.is_empty() && let Some((ref dir, ref jpath, _)) = journal_path {
-                if let Err(e) = fs::remove_file(jpath) { errs.push(format!("journal unlink '{}': {e}", jpath.display())); }
-                else if let Err(e) = sync_dir_checked(dir) { errs.push(format!("tx_dir sync '{}': {e}", dir.display())); }
+            if errs.is_empty()
+                && let Some((ref dir, ref jpath, _)) = journal_path
+            {
+                if let Err(e) = fs::remove_file(jpath) {
+                    errs.push(format!("journal unlink '{}': {e}", jpath.display()));
+                } else if let Err(e) = sync_dir_checked(dir) {
+                    errs.push(format!("tx_dir sync '{}': {e}", dir.display()));
+                }
             }
-            let mut msg = format!("atomic commit aborted on '{}' tx_id={tx_id} stage=publish completed={idx}: {err:#}", file.rel_path);
-            if !rb.warnings.is_empty() { msg.push_str(&format!(" | rollback warnings: {}", rb.warnings.join("; "))); }
+            let mut msg = format!(
+                "atomic commit aborted on '{}' tx_id={tx_id} stage=publish completed={idx}: {err:#}",
+                file.rel_path
+            );
+            if !rb.warnings.is_empty() {
+                msg.push_str(&format!(" | rollback warnings: {}", rb.warnings.join("; ")));
+            }
             if !errs.is_empty() {
-                anyhow::bail!("{msg} | CRITICAL rollback/journal persistence failure: {}", errs.join("; "));
+                anyhow::bail!(
+                    "{msg} | CRITICAL rollback/journal persistence failure: {}",
+                    errs.join("; ")
+                );
             }
-            return Ok(aborted_outcome(request_id, verify_requested, EditStatus::AbortedConflict, msg, vec![], failed_files));
+            return Ok(aborted_outcome(
+                request_id,
+                verify_requested,
+                EditStatus::AbortedConflict,
+                msg,
+                vec![],
+                failed_files,
+            ));
         }
         // Persist both the file and any newly created directory entries, children first.
         parent_dirs.extend(file.abs_path.parent().map(Path::to_path_buf));
-        parent_dirs.extend(journal_entries[idx].created_dirs.iter().filter_map(|dir| dir.parent().map(Path::to_path_buf)));
-        if let Some(hook) = post_rename_hook { hook(idx, &file.rel_path)?; }
+        parent_dirs.extend(
+            journal_entries[idx]
+                .created_dirs
+                .iter()
+                .filter_map(|dir| dir.parent().map(Path::to_path_buf)),
+        );
+        if let Some(hook) = post_rename_hook {
+            hook(idx, &file.rel_path)?;
+        }
     }
 
     let finalize_res: Result<Option<PathBuf>> = (|| {
         let last_idx = parent_dirs.len().saturating_sub(1);
         for (i, pdir) in parent_dirs.iter().rev().enumerate() {
-            let res = if journal_path.is_none() && i == last_idx { sync_dir_checked(pdir) } else { sync_dir_ordered(pdir) };
+            let res = if journal_path.is_none() && i == last_idx {
+                sync_dir_checked(pdir)
+            } else {
+                sync_dir_ordered(pdir)
+            };
             res.with_context(|| format!("failed to fsync parent dir '{}'", pdir.display()))?;
         }
         if let Some((_, ref jpath, ref committed_target)) = journal_path {
             let ret = if let Some(cpath) = committed_target {
-                fs::rename(jpath, cpath).with_context(|| format!("failed to mark journal committed '{}' -> '{}'", jpath.display(), cpath.display()))?;
+                fs::rename(jpath, cpath).with_context(|| {
+                    format!(
+                        "failed to mark journal committed '{}' -> '{}'",
+                        jpath.display(),
+                        cpath.display()
+                    )
+                })?;
                 Some(cpath.clone())
             } else {
-                fs::remove_file(jpath).with_context(|| format!("failed to unlink committed journal '{}'", jpath.display()))?;
+                fs::remove_file(jpath).with_context(|| {
+                    format!("failed to unlink committed journal '{}'", jpath.display())
+                })?;
                 None
             };
             return Ok(ret);
@@ -1451,14 +1872,26 @@ pub fn commit_prepared_edits_with_hooks(
         Ok(cpath) => cpath,
         Err(fin_err) => {
             let mut rb = rollback_journal_entries(&canon_root, &journal_entries);
-            if rb.errors.is_empty() && let Some((dir, jpath, _)) = &journal_path {
+            if rb.errors.is_empty()
+                && let Some((dir, jpath, _)) = &journal_path
+            {
                 if let Err(err) = fs::remove_file(jpath) {
-                    rb.errors.push(format!("failed to remove prepared journal '{}': {err}", jpath.display()));
+                    rb.errors.push(format!(
+                        "failed to remove prepared journal '{}': {err}",
+                        jpath.display()
+                    ));
                 } else if let Err(err) = sync_dir_checked(dir) {
-                    rb.errors.push(format!("failed to sync journal directory '{}': {err:#}", dir.display()));
+                    rb.errors.push(format!(
+                        "failed to sync journal directory '{}': {err:#}",
+                        dir.display()
+                    ));
                 }
             }
-            anyhow::bail!("transaction durability finalization failed tx_id={tx_id} stage=finalize ({fin_err:#}), rollback_errors={:?}, rollback_warnings={:?}", rb.errors, rb.warnings);
+            anyhow::bail!(
+                "transaction durability finalization failed tx_id={tx_id} stage=finalize ({fin_err:#}), rollback_errors={:?}, rollback_warnings={:?}",
+                rb.errors,
+                rb.warnings
+            );
         }
     };
     // The marker is already visible. Rolling files back here would contradict the receipt.
@@ -1468,22 +1901,36 @@ pub fn commit_prepared_edits_with_hooks(
             final_response.op_id, dir.display()
         ))?;
     }
-    if let (Some(hook), Some(cpath)) = (post_commit_hook, committed_journal_path.as_ref()) { hook(cpath)?; }
-    Ok(ApplyOutcome { response: final_response, post_apply_hashes, committed_journal_path })
+    if let (Some(hook), Some(cpath)) = (post_commit_hook, committed_journal_path.as_ref()) {
+        hook(cpath)?;
+    }
+    Ok(ApplyOutcome {
+        response: final_response,
+        post_apply_hashes,
+        committed_journal_path,
+    })
 }
 
 pub fn recover_pending_journals(tx_dir: &Path) -> Result<Vec<String>> {
-    if !tx_dir.try_exists()? { return Ok(vec![]); }
+    if !tx_dir.try_exists()? {
+        return Ok(vec![]);
+    }
     let (mut notes, mut errors, mut unlinked_any) = (Vec::new(), Vec::new(), false);
     for entry in fs::read_dir(tx_dir)? {
         let path = entry?.path();
         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let ext = path.extension().and_then(|e| e.to_str());
-        if ext == Some("tmp") && (fname.starts_with(".preparing-") || fname.starts_with(".committed-")) {
-            if fs::remove_file(&path).is_ok() { unlinked_any = true; }
+        if ext == Some("tmp")
+            && (fname.starts_with(".preparing-") || fname.starts_with(".committed-"))
+        {
+            if fs::remove_file(&path).is_ok() {
+                unlinked_any = true;
+            }
             continue;
         }
-        if ext != Some("journal") || fname.starts_with("committed-") { continue; }
+        if ext != Some("journal") || fname.starts_with("committed-") {
+            continue;
+        }
         let (mut journal, is_binary) = match read_journal_for_recovery(&path) {
             Ok(pair) => pair,
             Err(e) => {
@@ -1496,13 +1943,19 @@ pub fn recover_pending_journals(tx_dir: &Path) -> Result<Vec<String>> {
                 continue;
             }
         };
-        if journal.state.as_deref() == Some("committed") { continue; }
+        if journal.state.as_deref() == Some("committed") {
+            continue;
+        }
         // Legacy JSON journals may use a workspace alias such as /var on macOS.
         // Normalize only the root, never follow a redirected directory below it.
         if !is_binary {
             let root = &journal.worktree_root;
-            let canon = fs::canonicalize(root)
-                .with_context(|| format!("stage=recover cannot resolve workspace for '{}'", path.display()))?;
+            let canon = fs::canonicalize(root).with_context(|| {
+                format!(
+                    "stage=recover cannot resolve workspace for '{}'",
+                    path.display()
+                )
+            })?;
             for entry in &mut journal.entries {
                 for p in std::iter::once(&mut entry.abs_path).chain(&mut entry.created_dirs) {
                     if let Ok(suffix) = p.strip_prefix(root) {
@@ -1512,31 +1965,50 @@ pub fn recover_pending_journals(tx_dir: &Path) -> Result<Vec<String>> {
             }
             journal.worktree_root = canon;
         }
-        if let Some(entry) = journal.entries.iter().find(|entry| entry.existed_before
-            && blake3::hash(&entry.original_bytes).to_hex().as_str() != entry.original_hash) {
-            errors.push(format!("corrupt journal '{}' original hash mismatch for '{}'", path.display(), entry.rel_path));
+        if let Some(entry) = journal.entries.iter().find(|entry| {
+            entry.existed_before
+                && blake3::hash(&entry.original_bytes).to_hex().as_str() != entry.original_hash
+        }) {
+            errors.push(format!(
+                "corrupt journal '{}' original hash mismatch for '{}'",
+                path.display(),
+                entry.rel_path
+            ));
             continue;
         }
         let rb = rollback_journal_entries(&journal.worktree_root, &journal.entries);
         if !rb.errors.is_empty() {
-            errors.extend(rb.errors.into_iter().map(|e| format!("stage=recover tx_id={}: {e}", journal.tx_id)));
+            errors.extend(
+                rb.errors
+                    .into_iter()
+                    .map(|e| format!("stage=recover tx_id={}: {e}", journal.tx_id)),
+            );
             continue;
         }
         notes.push(format!("recovered journal {}", journal.tx_id));
         notes.extend(rb.warnings);
         match fs::remove_file(&path) {
             Ok(()) => unlinked_any = true,
-            Err(e) => errors.push(format!("failed to remove recovered journal '{}': {e}", path.display())),
+            Err(e) => errors.push(format!(
+                "failed to remove recovered journal '{}': {e}",
+                path.display()
+            )),
         }
     }
     if unlinked_any && let Err(e) = sync_dir_checked(tx_dir) {
         errors.push(format!("failed to sync tx_dir '{}': {e}", tx_dir.display()));
     }
-    anyhow::ensure!(errors.is_empty(), "journal recovery incomplete: {}", errors.join("; "));
+    anyhow::ensure!(
+        errors.is_empty(),
+        "journal recovery incomplete: {}",
+        errors.join("; ")
+    );
     Ok(notes)
 }
 
-fn short_hash(h: &str) -> String { h.get(..16).unwrap_or(h).to_string() }
+fn short_hash(h: &str) -> String {
+    h.get(..16).unwrap_or(h).to_string()
+}
 
 fn sync_dir_ordered(dir: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
@@ -1552,8 +2024,10 @@ fn sync_dir_ordered(dir: &Path) -> Result<()> {
 fn sync_dir_checked(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        let d = fs::File::open(dir).with_context(|| format!("failed to open directory '{}' for fsync", dir.display()))?;
-        d.sync_all().with_context(|| format!("failed to fsync directory '{}'", dir.display()))?;
+        let d = fs::File::open(dir)
+            .with_context(|| format!("failed to open directory '{}' for fsync", dir.display()))?;
+        d.sync_all()
+            .with_context(|| format!("failed to fsync directory '{}'", dir.display()))?;
     }
     #[cfg(not(unix))]
     let _ = dir;
@@ -1562,33 +2036,67 @@ fn sync_dir_checked(dir: &Path) -> Result<()> {
 
 fn get_unix_mode(perms: &fs::Permissions) -> u32 {
     #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; perms.mode() }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.mode()
+    }
     #[cfg(not(unix))]
-    { let _ = perms; 0o644 }
+    {
+        let _ = perms;
+        0o644
+    }
 }
 
 fn apply_unix_mode(file: &fs::File, mode: u32) -> std::io::Result<()> {
     #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; file.set_permissions(fs::Permissions::from_mode(mode)) }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(mode))
+    }
     #[cfg(not(unix))]
-    { let _ = (file, mode); Ok(()) }
+    {
+        let _ = (file, mode);
+        Ok(())
+    }
 }
 
 fn resolve_target_path(canon_root: &Path, rel: &str, allow_missing: bool) -> Result<PathBuf> {
-    let candidate = if Path::new(rel).is_absolute() { PathBuf::from(rel) } else { canon_root.join(rel) };
-    if candidate.try_exists().with_context(|| format!("cannot inspect target '{rel}'"))? {
-        let canon = fs::canonicalize(&candidate).with_context(|| format!("failed to canonicalize '{rel}'"))?;
-        anyhow::ensure!(canon.starts_with(canon_root), "path '{rel}' escapes workspace root");
+    let candidate = if Path::new(rel).is_absolute() {
+        PathBuf::from(rel)
+    } else {
+        canon_root.join(rel)
+    };
+    if candidate
+        .try_exists()
+        .with_context(|| format!("cannot inspect target '{rel}'"))?
+    {
+        let canon = fs::canonicalize(&candidate)
+            .with_context(|| format!("failed to canonicalize '{rel}'"))?;
+        anyhow::ensure!(
+            canon.starts_with(canon_root),
+            "path '{rel}' escapes workspace root"
+        );
         return Ok(canon);
     }
     anyhow::ensure!(allow_missing, "target file '{rel}' does not exist");
     let mut ancestor = candidate.parent();
     while let Some(anc) = ancestor {
-        if anc.try_exists().with_context(|| format!("cannot inspect parent of '{rel}'"))? {
+        if anc
+            .try_exists()
+            .with_context(|| format!("cannot inspect parent of '{rel}'"))?
+        {
             let canon_anc = fs::canonicalize(anc)?;
-            anyhow::ensure!(canon_anc.starts_with(canon_root), "path '{rel}' escapes workspace root");
+            anyhow::ensure!(
+                canon_anc.starts_with(canon_root),
+                "path '{rel}' escapes workspace root"
+            );
             let suffix = candidate.strip_prefix(anc)?;
-            anyhow::ensure!(!suffix.components().any(|c| matches!(c, std::path::Component::ParentDir)), "path '{rel}' contains '..' components");
+            anyhow::ensure!(
+                !suffix
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)),
+                "path '{rel}' contains '..' components"
+            );
             return Ok(canon_anc.join(suffix));
         }
         ancestor = anc.parent();
@@ -1606,8 +2114,12 @@ fn line_slice_indexed<'a>(text: &'a str, offsets: &[usize], idx: usize) -> &'a s
     }
 }
 
-fn indexed_lines<'a>(text: &'a str, offsets: &'a [usize]) -> impl DoubleEndedIterator<Item = &'a str> + Clone {
-    (0..line_count_from_offsets(offsets, text.len())).map(move |i| line_slice_indexed(text, offsets, i))
+fn indexed_lines<'a>(
+    text: &'a str,
+    offsets: &'a [usize],
+) -> impl DoubleEndedIterator<Item = &'a str> + Clone {
+    (0..line_count_from_offsets(offsets, text.len()))
+        .map(move |i| line_slice_indexed(text, offsets, i))
 }
 
 fn compute_post_edit_locations(file: &mut StagedFile) -> (Vec<String>, Vec<String>) {
@@ -1667,13 +2179,47 @@ fn compute_post_edit_locations(file: &mut StagedFile) -> (Vec<String>, Vec<Strin
     } else {
         format!("L{start_line}-L{end_line}")
     };
-    let syms = file
+    let old_sym_fingerprints: std::collections::HashSet<(String, [u8; 32])> =
+        olem_graph::collect_symbol_spans(file.grammar, &file.decoded.text)
+            .into_iter()
+            .filter(|s| s.kind != "impl")
+            .filter_map(|s| {
+                let body = file.decoded.text.get(s.start_byte..s.end_byte)?;
+                Some((s.qualified_name, *blake3::hash(body.as_bytes()).as_bytes()))
+            })
+            .collect();
+    let overlapping: Vec<(String, usize, usize, usize, usize)> = file
         .symbols()
         .iter()
         .filter(|s| s.kind != "impl" && s.start_line <= end_line && s.end_line >= start_line)
-        .take(8)
-        .map(|s| format!("{} (L{}-L{})", s.qualified_name, s.start_line, s.end_line))
+        .map(|s| {
+            (
+                s.qualified_name.clone(),
+                s.start_line,
+                s.end_line,
+                s.start_byte,
+                s.end_byte,
+            )
+        })
         .collect();
+    let mut syms: Vec<String> = overlapping
+        .iter()
+        .filter(|(qname, _, _, sb, eb)| {
+            file.current_text.get(*sb..*eb).is_none_or(|body| {
+                !old_sym_fingerprints
+                    .contains(&(qname.clone(), *blake3::hash(body.as_bytes()).as_bytes()))
+            })
+        })
+        .take(8)
+        .map(|(qname, sl, el, _, _)| format!("{qname} (L{sl}-L{el})"))
+        .collect();
+    if syms.is_empty() {
+        syms = overlapping
+            .into_iter()
+            .take(8)
+            .map(|(qname, sl, el, _, _)| format!("{qname} (L{sl}-L{el})"))
+            .collect();
+    }
     (vec![range], syms)
 }
 
@@ -1681,30 +2227,54 @@ fn find_import_insert_offset(grammar: GrammarId, text: &str) -> usize {
     let mut pos = 0usize;
     for seg in text.split_inclusive('\n') {
         let t = seg.trim();
-        let keep = t.is_empty() || t.starts_with("#!") || t.starts_with("//!")
+        let keep = t.is_empty()
+            || t.starts_with("#!")
+            || t.starts_with("//!")
             || (grammar == GrammarId::Rust && t.starts_with("#!["))
             || (matches!(grammar, GrammarId::Go | GrammarId::Java) && t.starts_with("package "));
-        if keep { pos += seg.len(); } else { break; }
+        if keep {
+            pos += seg.len();
+        } else {
+            break;
+        }
     }
     pos
 }
 
 fn format_symbol_not_found_err(file: &mut StagedFile, symbol: &str) -> String {
-    let available: Vec<String> = file.symbols().iter().take(12).map(|s| format!("{} (L{}-L{})", s.qualified_name, s.start_line, s.end_line)).collect();
+    let available: Vec<String> = file
+        .symbols()
+        .iter()
+        .take(12)
+        .map(|s| format!("{} (L{}-L{})", s.qualified_name, s.start_line, s.end_line))
+        .collect();
     let lower = symbol.to_ascii_lowercase();
     let extra = if lower.contains("import") || lower.contains("use") {
-        format!("\nHint: use symbol=\"imports\" to edit the top-of-file import block.\nFile header:\n{}", numbered_context_snippet_indexed(&file.current_text, &file.line_offsets, 4, 4))
-    } else { String::new() };
-    format!("symbol '{symbol}' not found in '{}'. Available symbols: [{}]{extra}", file.rel_path, available.join(", "))
+        format!(
+            "\nHint: use symbol=\"imports\" to edit the top-of-file import block.\nFile header:\n{}",
+            numbered_context_snippet_indexed(&file.current_text, &file.line_offsets, 4, 4)
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "symbol '{symbol}' not found in '{}'. Available symbols: [{}]{extra}",
+        file.rel_path,
+        available.join(", ")
+    )
 }
 
 fn insert_imports_at_top(file: &mut StagedFile, text: &str) {
     let pos = find_import_insert_offset(file.grammar, &file.current_text);
     let mut payload = String::new();
-    if pos > 0 && !file.current_text[..pos].ends_with('\n') { payload.push('\n'); }
+    if pos > 0 && !file.current_text[..pos].ends_with('\n') {
+        payload.push('\n');
+    }
     payload.push_str(text.trim_end_matches('\n'));
     payload.push('\n');
-    if pos < file.current_text.len() && !file.current_text[pos..].starts_with('\n') { payload.push('\n'); }
+    if pos < file.current_text.len() && !file.current_text[pos..].starts_with('\n') {
+        payload.push('\n');
+    }
     file.replace_range(pos, pos, &payload);
 }
 
@@ -1714,8 +2284,17 @@ fn find_unique_symbol(file: &mut StagedFile, symbol: &str) -> Result<olem_graph:
         anyhow::bail!("{}", format_symbol_not_found_err(file, symbol));
     }
     if spans.len() > 1 {
-        let desc: Vec<String> = spans.iter().map(|s| format!("{} (L{}-L{})", s.qualified_name, s.start_line, s.end_line)).collect();
-        anyhow::bail!("ambiguous symbol '{}' in '{}': matched {} spans [{}]; specify a qualified name", symbol, file.rel_path, spans.len(), desc.join(", "));
+        let desc: Vec<String> = spans
+            .iter()
+            .map(|s| format!("{} (L{}-L{})", s.qualified_name, s.start_line, s.end_line))
+            .collect();
+        anyhow::bail!(
+            "ambiguous symbol '{}' in '{}': matched {} spans [{}]; specify a qualified name",
+            symbol,
+            file.rel_path,
+            spans.len(),
+            desc.join(", ")
+        );
     }
     Ok(spans.into_iter().next().unwrap())
 }
@@ -1724,26 +2303,42 @@ fn apply_symbol_replacement(file: &mut StagedFile, symbol: &str, replacement: &s
     let normalized_rep = replacement.replace("\r\n", "\n");
     if symbol == "imports" || symbol == "__imports__" {
         if let Some(span) = file.import_span() {
-            file.replace_range(span.start_byte, span.end_byte, normalized_rep.trim_end_matches('\n'));
+            file.replace_range(
+                span.start_byte,
+                span.end_byte,
+                normalized_rep.trim_end_matches('\n'),
+            );
         } else {
             insert_imports_at_top(file, &normalized_rep);
         }
         return Ok(());
     }
     let span = find_unique_symbol(file, symbol)?;
-    let (attr_start_byte, _) =
-        leading_attributed_start_byte_with_offsets(&file.current_text, &file.line_offsets, span.start_byte);
-    let sym_line_start_byte = file.current_text[..span.start_byte].rfind('\n').map_or(0, |i| i + 1);
+    let (attr_start_byte, _) = leading_attributed_start_byte_with_offsets(
+        &file.current_text,
+        &file.line_offsets,
+        span.start_byte,
+    );
+    let sym_line_start_byte = file.current_text[..span.start_byte]
+        .rfind('\n')
+        .map_or(0, |i| i + 1);
     let line_indent = &file.current_text[sym_line_start_byte..span.start_byte];
-    let is_pure_indent = !line_indent.is_empty() && line_indent.chars().all(|c| c == ' ' || c == '\t');
+    let is_pure_indent =
+        !line_indent.is_empty() && line_indent.chars().all(|c| c == ' ' || c == '\t');
     let mut final_rep = normalized_rep;
-    if final_rep.ends_with('\n') && file.current_text.as_bytes().get(span.end_byte) == Some(&b'\n') {
+    if final_rep.ends_with('\n') && file.current_text.as_bytes().get(span.end_byte) == Some(&b'\n')
+    {
         final_rep.pop();
     }
     let rep_trimmed = final_rep.trim_start_matches([' ', '\t']);
-    let rep_has_doc_or_attr = ["///", "/**", "#[", "@"].iter().any(|p| rep_trimmed.starts_with(p));
+    let rep_has_doc_or_attr = ["///", "/**", "#[", "@"]
+        .iter()
+        .any(|p| rep_trimmed.starts_with(p));
     let effective_start = if attr_start_byte < sym_line_start_byte && rep_has_doc_or_attr {
-        if !final_rep.starts_with([' ', '\t']) && is_pure_indent && file.current_text[attr_start_byte..].starts_with(line_indent) {
+        if !final_rep.starts_with([' ', '\t'])
+            && is_pure_indent
+            && file.current_text[attr_start_byte..].starts_with(line_indent)
+        {
             final_rep = format!("{line_indent}{final_rep}");
         }
         attr_start_byte
@@ -1757,18 +2352,46 @@ fn apply_symbol_replacement(file: &mut StagedFile, symbol: &str, replacement: &s
 }
 
 fn looks_like_declaration_start(rep: &str) -> bool {
-    let first_code = rep.lines().map(str::trim)
+    let first_code = rep
+        .lines()
+        .map(str::trim)
         .find(|l| !l.is_empty() && !["//", "#", "/*", "*", "@"].iter().any(|p| l.starts_with(p)))
         .unwrap_or("");
     const DECL_PREFIXES: &[&str] = &[
-        "pub ", "pub(", "async ", "unsafe ", "const ", "extern ", "fn ", "struct ", "enum ",
-        "trait ", "impl", "type ", "static ", "mod ", "def ", "class ", "function ", "export ",
-        "interface ", "func ", "public ", "private ", "protected ", "default ",
+        "pub ",
+        "pub(",
+        "async ",
+        "unsafe ",
+        "const ",
+        "extern ",
+        "fn ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "impl",
+        "type ",
+        "static ",
+        "mod ",
+        "def ",
+        "class ",
+        "function ",
+        "export ",
+        "interface ",
+        "func ",
+        "public ",
+        "private ",
+        "protected ",
+        "default ",
     ];
     DECL_PREFIXES.iter().any(|p| first_code.starts_with(p))
 }
 
-fn apply_symbol_insert(file: &mut StagedFile, symbol: &str, insert: &str, before: bool) -> Result<()> {
+fn apply_symbol_insert(
+    file: &mut StagedFile,
+    symbol: &str,
+    insert: &str,
+    before: bool,
+) -> Result<()> {
     let normalized_ins = insert.replace("\r\n", "\n");
     let span = if symbol == "imports" || symbol == "__imports__" {
         match file.import_span() {
@@ -1783,7 +2406,12 @@ fn apply_symbol_insert(file: &mut StagedFile, symbol: &str, insert: &str, before
     };
     let (pos, mut payload) = if before {
         (
-            leading_attributed_start_byte_with_offsets(&file.current_text, &file.line_offsets, span.start_byte).0,
+            leading_attributed_start_byte_with_offsets(
+                &file.current_text,
+                &file.line_offsets,
+                span.start_byte,
+            )
+            .0,
             normalized_ins,
         )
     } else {
@@ -1791,11 +2419,15 @@ fn apply_symbol_insert(file: &mut StagedFile, symbol: &str, insert: &str, before
             .find('\n')
             .map_or(file.current_text.len(), |nl| span.end_byte + nl + 1);
         let mut p = String::new();
-        if line_end > 0 && !file.current_text[..line_end].ends_with('\n') { p.push('\n'); }
+        if line_end > 0 && !file.current_text[..line_end].ends_with('\n') {
+            p.push('\n');
+        }
         p.push_str(&normalized_ins);
         (line_end, p)
     };
-    if !payload.ends_with('\n') { payload.push('\n'); }
+    if !payload.ends_with('\n') {
+        payload.push('\n');
+    }
     file.replace_range(pos, pos, &payload);
     Ok(())
 }
@@ -1810,23 +2442,25 @@ fn format_block_failure_context(
     if total_lines == 0 {
         return "\nActual file is empty.".into();
     }
-    let center = hint_line.map(|h| h.clamp(1, total_lines)).unwrap_or_else(|| {
-        let toks: Vec<&str> = target
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("")
-            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .filter(|t| t.len() >= 2)
-            .collect();
-        if toks.is_empty() {
-            return 1;
-        }
-        indexed_lines(text, line_offsets)
-            .enumerate()
-            .max_by_key(|(_, l)| toks.iter().filter(|t| l.contains(**t)).count())
-            .map_or(1, |(i, _)| i + 1)
-    });
+    let center = hint_line
+        .map(|h| h.clamp(1, total_lines))
+        .unwrap_or_else(|| {
+            let toks: Vec<&str> = target
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("")
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .filter(|t| t.len() >= 2)
+                .collect();
+            if toks.is_empty() {
+                return 1;
+            }
+            indexed_lines(text, line_offsets)
+                .enumerate()
+                .max_by_key(|(_, l)| toks.iter().filter(|t| l.contains(**t)).count())
+                .map_or(1, |(i, _)| i + 1)
+        });
     format!(
         "\nActual file lines near L{}-L{}:\n{}",
         center.saturating_sub(2).max(1),
@@ -1840,53 +2474,124 @@ struct BlockMatches {
     tolerant: bool,
 }
 
-fn resolve_block_spans(file: &StagedFile, idx: usize, block: &TextBlock, target: &str) -> Result<BlockMatches> {
+fn resolve_block_spans(
+    file: &StagedFile,
+    idx: usize,
+    block: &TextBlock,
+    target: &str,
+) -> Result<BlockMatches> {
     const MAX_DRIFT_LINES: usize = 50;
     let check_ambiguity = |hits: &[(usize, usize)], kind: &str| -> Result<()> {
         if hits.len() > 1 && !block.replace_all {
-            let mut locations = hits.iter().take(12)
+            let mut locations = hits
+                .iter()
+                .take(12)
                 .map(|&(s, _)| format!("L{}", file.byte_offset_to_line(s)))
-                .collect::<Vec<_>>().join(", ");
-            if hits.len() > 12 { locations.push_str(", ..."); }
-            anyhow::bail!("ambiguous {kind} in '{}' (block #{idx}): matched {} occurrences at [{locations}]; provide more context, line bounds, or replace_all=true{}",
-                file.rel_path, hits.len(), format_block_failure_context(&file.current_text, &file.line_offsets, target, block.start_line));
+                .collect::<Vec<_>>()
+                .join(", ");
+            if hits.len() > 12 {
+                locations.push_str(", ...");
+            }
+            anyhow::bail!(
+                "ambiguous {kind} in '{}' (block #{idx}): matched {} occurrences at [{locations}]; provide more context, line bounds, or replace_all=true{}",
+                file.rel_path,
+                hits.len(),
+                format_block_failure_context(
+                    &file.current_text,
+                    &file.line_offsets,
+                    target,
+                    block.start_line
+                )
+            );
         }
         Ok(())
     };
     let (scope_start, scope_end) = file.line_bounds_to_byte_range(block.start_line, block.end_line);
-    let exact_hits: Vec<_> = file.current_text[scope_start..scope_end].match_indices(target)
-        .map(|(o, _)| (scope_start + o, scope_start + o + target.len())).collect();
+    let exact_hits: Vec<_> = file.current_text[scope_start..scope_end]
+        .match_indices(target)
+        .map(|(o, _)| (scope_start + o, scope_start + o + target.len()))
+        .collect();
     if !exact_hits.is_empty() {
         check_ambiguity(&exact_hits, "target")?;
-        return Ok(BlockMatches { ranges: exact_hits, tolerant: false });
+        return Ok(BlockMatches {
+            ranges: exact_hits,
+            tolerant: false,
+        });
     }
-    let tolerant_hits = find_whitespace_tolerant_matches(&file.current_text, &file.line_offsets, target, block.start_line, block.end_line);
+    let tolerant_hits = find_whitespace_tolerant_matches(
+        &file.current_text,
+        &file.line_offsets,
+        target,
+        block.start_line,
+        block.end_line,
+    );
     if !tolerant_hits.is_empty() {
         check_ambiguity(&tolerant_hits, "whitespace-tolerant match")?;
-        return Ok(BlockMatches { ranges: tolerant_hits, tolerant: true });
+        return Ok(BlockMatches {
+            ranges: tolerant_hits,
+            tolerant: true,
+        });
     }
     if block.start_line.is_some() || block.end_line.is_some() {
         let hint_line = block.start_line.or(block.end_line).unwrap_or(1);
         let mut full_exact = file.current_text.match_indices(target);
-        if let Some((pos, _)) = full_exact.next() && full_exact.next().is_none()
-            && file.byte_offset_to_line(pos).abs_diff(hint_line) <= MAX_DRIFT_LINES {
-            return Ok(BlockMatches { ranges: vec![(pos, pos + target.len())], tolerant: false });
+        if let Some((pos, _)) = full_exact.next()
+            && full_exact.next().is_none()
+            && file.byte_offset_to_line(pos).abs_diff(hint_line) <= MAX_DRIFT_LINES
+        {
+            return Ok(BlockMatches {
+                ranges: vec![(pos, pos + target.len())],
+                tolerant: false,
+            });
         }
-        let full_tol = find_whitespace_tolerant_matches(&file.current_text, &file.line_offsets, target, None, None);
-        if full_tol.len() == 1 && file.byte_offset_to_line(full_tol[0].0).abs_diff(hint_line) <= MAX_DRIFT_LINES {
-            return Ok(BlockMatches { ranges: full_tol, tolerant: true });
+        let full_tol = find_whitespace_tolerant_matches(
+            &file.current_text,
+            &file.line_offsets,
+            target,
+            None,
+            None,
+        );
+        if full_tol.len() == 1
+            && file.byte_offset_to_line(full_tol[0].0).abs_diff(hint_line) <= MAX_DRIFT_LINES
+        {
+            return Ok(BlockMatches {
+                ranges: full_tol,
+                tolerant: true,
+            });
         }
     }
-    let sym_hint = if !target.contains('\n') && (target.contains("::") || ["impl ", "fn ", "pub fn "].iter().any(|p| target.starts_with(p))) {
+    let sym_hint = if !target.contains('\n')
+        && (target.contains("::")
+            || ["impl ", "fn ", "pub fn "]
+                .iter()
+                .any(|p| target.starts_with(p)))
+    {
         "\nHint: 'target' matches literal source lines; to replace a function/type by name, use {\"path\": \"...\", \"symbol\": \"...\", \"replacement\": \"...\"} instead."
-    } else { "" };
-    anyhow::bail!("target block #{idx} not found in '{}' (tried exact, whitespace-tolerant, and <=50-line drift recovery){sym_hint}{}", file.rel_path, format_block_failure_context(&file.current_text, &file.line_offsets, target, block.start_line));
+    } else {
+        ""
+    };
+    anyhow::bail!(
+        "target block #{idx} not found in '{}' (tried exact, whitespace-tolerant, and <=50-line drift recovery){sym_hint}{}",
+        file.rel_path,
+        format_block_failure_context(
+            &file.current_text,
+            &file.line_offsets,
+            target,
+            block.start_line
+        )
+    );
 }
 
 fn apply_block_replacements(file: &mut StagedFile, blocks: &[TextBlock]) -> Result<()> {
-    anyhow::ensure!(!blocks.is_empty(), "empty blocks list for '{}'", file.rel_path);
+    anyhow::ensure!(
+        !blocks.is_empty(),
+        "empty blocks list for '{}'",
+        file.rel_path
+    );
     for (idx, block) in blocks.iter().enumerate() {
-        block.validate().map_err(|reason| anyhow::anyhow!("{} blocks[{idx}] {reason}", file.rel_path))?;
+        block
+            .validate()
+            .map_err(|reason| anyhow::anyhow!("{} blocks[{idx}] {reason}", file.rel_path))?;
         let target = normalize_lf(&block.target);
         let replacement = normalize_lf(&block.replacement);
         let hits = resolve_block_spans(file, idx, block, &target)?;
@@ -1904,7 +2609,9 @@ fn apply_block_replacements(file: &mut StagedFile, blocks: &[TextBlock]) -> Resu
     Ok(())
 }
 
-fn short_rev(hash: &str) -> String { hash.chars().take(6).collect() }
+fn short_rev(hash: &str) -> String {
+    hash.chars().take(6).collect()
+}
 
 fn infer_blocks_reread_range_for_text(text: &str, blocks: &[TextBlock]) -> (usize, usize) {
     let line_offsets = build_line_offsets(text);
@@ -1946,7 +2653,10 @@ fn infer_blocks_reread_range_for_text(text: &str, blocks: &[TextBlock]) -> (usiz
         }
     }
     if min_l <= max_l && min_l != usize::MAX {
-        (min_l.saturating_sub(5).max(1), max_l.saturating_add(5).min(total))
+        (
+            min_l.saturating_sub(5).max(1),
+            max_l.saturating_add(5).min(total),
+        )
     } else {
         (1, total.min(60))
     }
@@ -1962,7 +2672,12 @@ fn validate_file_edit_revisions(
     let current = short_rev(original_hash);
     for edit in file_edits {
         let rev = match edit {
-            FileEdit::ReplaceLines { start_line, end_line, rev, .. } => {
+            FileEdit::ReplaceLines {
+                start_line,
+                end_line,
+                rev,
+                ..
+            } => {
                 let Some(rev_s) = rev.as_deref().map(str::trim).filter(|r| !r.is_empty()) else {
                     anyhow::bail!(
                         "line-range edit needs \"rev\" from the \"=== Slice … rev=xxxxxx ===\" header of the read that showed these lines; re-read \"{rel_path}:{start_line}-{end_line}\" or use {{path,target,replacement}}"
@@ -1970,11 +2685,16 @@ fn validate_file_edit_revisions(
                 };
                 rev_s
             }
-            FileEdit::ReplaceBlocks { rev: Some(raw_rev), .. } => {
+            FileEdit::ReplaceBlocks {
+                rev: Some(raw_rev), ..
+            }
+            | FileEdit::ReplaceSymbolBody {
+                rev: Some(raw_rev), ..
+            } => {
                 let rev_s = raw_rev.trim();
                 if rev_s.is_empty() {
                     anyhow::bail!(
-                        "invalid blank \"rev\" for \"{rel_path}\": omit \"rev\" for unversioned target/blocks edits, or pass the 6-char hex revision from the \"=== Slice … rev=xxxxxx ===\" header"
+                        "invalid blank \"rev\" for \"{rel_path}\": omit \"rev\" for unversioned target/blocks/symbol edits, or pass the 6-char hex revision from the \"=== Slice … rev=xxxxxx ===\" header"
                     );
                 }
                 rev_s
@@ -1982,31 +2702,79 @@ fn validate_file_edit_revisions(
             _ => continue,
         };
         if !existed_before || !rev.eq_ignore_ascii_case(&current) {
-            anyhow::ensure!(rev.len() == 6 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
-                "invalid rev for '{rel_path}': re-read the file and pass the 6 hex digits from its slice header");
+            anyhow::ensure!(
+                rev.len() == 6 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid rev for '{rel_path}': re-read the file and pass the 6 hex digits from its slice header"
+            );
             let (start, end) = match edit {
-                FileEdit::ReplaceLines { start_line, end_line, .. } => (*start_line, *end_line),
-                FileEdit::ReplaceBlocks { blocks, .. } => infer_blocks_reread_range_for_text(decoded_text, blocks),
+                FileEdit::ReplaceLines {
+                    start_line,
+                    end_line,
+                    ..
+                } => (*start_line, *end_line),
+                FileEdit::ReplaceBlocks { blocks, .. } => {
+                    infer_blocks_reread_range_for_text(decoded_text, blocks)
+                }
+                FileEdit::ReplaceSymbolBody { symbol, .. } => {
+                    let total = decoded_text.lines().count().max(1);
+                    olem_graph::collect_symbol_spans(
+                        GrammarId::from_path(Path::new(rel_path)),
+                        decoded_text,
+                    )
+                    .into_iter()
+                    .find(|s| s.qualified_name == *symbol || s.name == *symbol)
+                    .map(|s| {
+                        let st = s.start_line.max(1);
+                        (st, s.end_line.clamp(st, total))
+                    })
+                    .unwrap_or((1, total.min(60)))
+                }
                 _ => unreachable!(),
             };
-            anyhow::bail!("stale rev {rev} (file is now {current}): \"{rel_path}\" changed since it was read; re-read \"{rel_path}:{start}-{end}\"");
+            anyhow::bail!(
+                "stale rev {rev} (file is now {current}): \"{rel_path}\" changed since it was read; re-read \"{rel_path}:{start}-{end}\""
+            );
         }
     }
     Ok(())
 }
 
-const SNAP_CLOSERS: &[&str] = &["}", "};", "},", "})", "});", "}),", ")", ");", "),", "]", "];", "],"];
+const SNAP_CLOSERS: &[&str] = &[
+    "}", "};", "},", "})", "});", "}),", ")", ");", "),", "]", "];", "],",
+];
 
-fn try_snap_trailing_closers(file: &mut StagedFile, file_edits: &[&FileEdit]) -> Option<Vec<String>> {
-    if !file_edits.iter().all(|e| matches!(e, FileEdit::ReplaceLines { .. })) { return None; }
+fn try_snap_trailing_closers(
+    file: &mut StagedFile,
+    file_edits: &[&FileEdit],
+) -> Option<Vec<String>> {
+    if !file_edits
+        .iter()
+        .all(|e| matches!(e, FileEdit::ReplaceLines { .. }))
+    {
+        return None;
+    }
     let line_count = file.original_line_count();
     let (mut notes, mut owned) = (Vec::new(), Vec::with_capacity(file_edits.len()));
     for edit in file_edits {
-        let FileEdit::ReplaceLines { path, start_line, end_line, replacement, rev } = edit else { return None };
+        let FileEdit::ReplaceLines {
+            path,
+            start_line,
+            end_line,
+            replacement,
+            rev,
+        } = edit
+        else {
+            return None;
+        };
         let mut end = *end_line;
         if end < line_count {
             let norm = normalize_lf(replacement);
-            let last = norm.trim_end_matches('\n').rsplit('\n').next().unwrap_or("").trim_end();
+            let last = norm
+                .trim_end_matches('\n')
+                .rsplit('\n')
+                .next()
+                .unwrap_or("")
+                .trim_end();
             let (s, e) = file.original_line_bounds_to_byte_range(Some(end + 1), Some(end + 1));
             let next = file.decoded.text[s..e].trim_end();
             if last == next && SNAP_CLOSERS.contains(&last.trim()) {
@@ -2014,37 +2782,70 @@ fn try_snap_trailing_closers(file: &mut StagedFile, file_edits: &[&FileEdit]) ->
                 end += 1;
             }
         }
-        owned.push(FileEdit::ReplaceLines { path: path.clone(), start_line: *start_line, end_line: end, replacement: replacement.clone(), rev: rev.clone() });
+        owned.push(FileEdit::ReplaceLines {
+            path: path.clone(),
+            start_line: *start_line,
+            end_line: end,
+            replacement: replacement.clone(),
+            rev: rev.clone(),
+        });
     }
-    if notes.is_empty() { return None; }
+    if notes.is_empty() {
+        return None;
+    }
     file.current_text = file.decoded.text.clone();
     file.line_offsets = file.original_line_offsets.clone();
     file.position_map.reset();
     file.track_position_map = true;
     file.syntax.reset_to_baseline(&file.decoded.text);
     let refs: Vec<&FileEdit> = owned.iter().collect();
-    (apply_line_replacements_batch(file, &refs).is_ok() && check_ast_regression(file).is_none()).then_some(notes)
+    (apply_line_replacements_batch(file, &refs).is_ok() && check_ast_regression(file).is_none())
+        .then_some(notes)
 }
 
 fn apply_line_replacements_batch(file: &mut StagedFile, edits: &[&FileEdit]) -> Result<()> {
     let (path, line_count) = (&file.rel_path, file.original_line_count());
     let mut batch = Vec::with_capacity(edits.len());
     for edit in edits {
-        let FileEdit::ReplaceLines { start_line, end_line, replacement, .. } = edit else { continue };
-        anyhow::ensure!(*start_line >= 1 && *start_line <= *end_line && *end_line <= line_count, "line range L{start_line}-L{end_line} is out of range for '{path}' ({line_count} lines)");
-        let (old_s, old_e) = file.original_line_bounds_to_byte_range(Some(*start_line), Some(*end_line));
-        let append_lf = !replacement.is_empty() && !replacement.ends_with('\n')
+        let FileEdit::ReplaceLines {
+            start_line,
+            end_line,
+            replacement,
+            ..
+        } = edit
+        else {
+            continue;
+        };
+        anyhow::ensure!(
+            *start_line >= 1 && *start_line <= *end_line && *end_line <= line_count,
+            "line range L{start_line}-L{end_line} is out of range for '{path}' ({line_count} lines)"
+        );
+        let (old_s, old_e) =
+            file.original_line_bounds_to_byte_range(Some(*start_line), Some(*end_line));
+        let append_lf = !replacement.is_empty()
+            && !replacement.ends_with('\n')
             && file.decoded.text[old_s..old_e].ends_with('\n');
-        batch.push((old_s, old_e, (start_line, end_line), normalize_lf(replacement), append_lf));
+        batch.push((
+            old_s,
+            old_e,
+            (start_line, end_line),
+            normalize_lf(replacement),
+            append_lf,
+        ));
     }
     batch.sort_by_key(|(s, e, ..)| (*s, *e));
     if let Some(pair) = batch.windows(2).find(|pair| pair[0].1 > pair[1].0) {
-        let line = file.original_line_offsets.partition_point(|&offset| offset <= pair[1].0);
-        anyhow::bail!("{path} line range starting at L{line} overlaps an earlier edit in this request");
+        let line = file
+            .original_line_offsets
+            .partition_point(|&offset| offset <= pair[1].0);
+        anyhow::bail!(
+            "{path} line range starting at L{line} overlaps an earlier edit in this request"
+        );
     }
 
-    if let Err(conflict_idx) =
-        file.position_map.map_original_ranges_in_place(&mut batch, |(s, e, ..)| (s, e))
+    if let Err(conflict_idx) = file
+        .position_map
+        .map_original_ranges_in_place(&mut batch, |(s, e, ..)| (s, e))
     {
         let (_, _, (first, last), ..) = batch[conflict_idx];
         anyhow::bail!(
@@ -2052,12 +2853,23 @@ fn apply_line_replacements_batch(file: &mut StagedFile, edits: &[&FileEdit]) -> 
         );
     }
     file.replace_ranges_batch(batch.iter().map(|&(start, end, _, ref text, append_lf)| {
-        Replacement { start, end, text, append_lf }
+        Replacement {
+            start,
+            end,
+            text,
+            append_lf,
+        }
     }));
     Ok(())
 }
 
-fn find_whitespace_tolerant_matches(text: &str, line_offsets: &[usize], target: &str, start_line: Option<usize>, end_line: Option<usize>) -> Vec<(usize, usize)> {
+fn find_whitespace_tolerant_matches(
+    text: &str,
+    line_offsets: &[usize],
+    target: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Vec<(usize, usize)> {
     let pattern: Vec<_> = target.lines().map(str::trim).collect();
     let first = start_line.unwrap_or(1).saturating_sub(1);
     let total = line_count_from_offsets(line_offsets, text.len());
@@ -2091,18 +2903,33 @@ fn find_whitespace_tolerant_matches(text: &str, line_offsets: &[usize], target: 
 fn char_col_at_byte(text: &str, line_offsets: &[usize], row: usize, byte_offset: usize) -> usize {
     let ls = line_offsets.get(row).copied().unwrap_or(0);
     let mut end = byte_offset.min(text.len());
-    while end > ls && !text.is_char_boundary(end) { end -= 1; }
+    while end > ls && !text.is_char_boundary(end) {
+        end -= 1;
+    }
     text[ls..end].chars().count() + 1
 }
 
-fn collect_syntax_errors(root: Node<'_>, text: &str, line_offsets: &[usize], out: &mut Vec<SyntaxErrorSite>) {
+fn collect_syntax_errors(
+    root: Node<'_>,
+    text: &str,
+    line_offsets: &[usize],
+    out: &mut Vec<SyntaxErrorSite>,
+) {
     walk_preorder(root, |node, _| {
-        if !node.is_missing() && !node.is_error() { return node.has_error(); }
+        if !node.is_missing() && !node.is_error() {
+            return node.has_error();
+        }
         let pos = node.start_position();
         out.push(SyntaxErrorSite {
-            start_byte: node.start_byte(), end_byte: node.end_byte(), line: pos.row + 1,
+            start_byte: node.start_byte(),
+            end_byte: node.end_byte(),
+            line: pos.row + 1,
             column: char_col_at_byte(text, line_offsets, pos.row, node.start_byte()),
-            kind: if node.is_missing() { format!("MISSING({})", node.kind()) } else { "ERROR".into() },
+            kind: if node.is_missing() {
+                format!("MISSING({})", node.kind())
+            } else {
+                "ERROR".into()
+            },
         });
         false
     });
@@ -2158,7 +2985,12 @@ fn script_errors(text: &str) -> std::result::Result<Vec<SyntaxErrorSite>, usize>
             continue;
         }
         let first = sites.len();
-        collect_syntax_errors(tree.root_node(), body, &build_line_offsets(body), &mut sites);
+        collect_syntax_errors(
+            tree.root_node(),
+            body,
+            &build_line_offsets(body),
+            &mut sites,
+        );
         for site in &mut sites[first..] {
             site.line += block.start_line_offset;
             site.start_byte += block.body_start_byte;
@@ -2189,59 +3021,74 @@ fn parser_error_diagnostic(file: &StagedFile, line: usize) -> AstDiagnostic {
 }
 
 fn check_ast_regression(file: &mut StagedFile) -> Option<AstDiagnostic> {
-    let (baseline, current, delim_regressed) = if matches!(file.grammar, GrammarId::Vue | GrammarId::Svelte) {
-        let current = match script_errors(&file.current_text) {
-            Ok(sites) => sites,
-            Err(line) => return Some(parser_error_diagnostic(file, line)),
+    let (baseline, current, delim_regressed) =
+        if matches!(file.grammar, GrammarId::Vue | GrammarId::Svelte) {
+            let current = match script_errors(&file.current_text) {
+                Ok(sites) => sites,
+                Err(line) => return Some(parser_error_diagnostic(file, line)),
+            };
+            if current.is_empty() {
+                return None;
+            }
+            let baseline = match script_errors(&file.decoded.text) {
+                Ok(sites) => sites,
+                Err(line) => return Some(parser_error_diagnostic(file, line)),
+            };
+            (baseline, current, false)
+        } else {
+            if !file.syntax.grammar_supported {
+                return None;
+            }
+            file.syntax.refresh(&file.current_text);
+            let Some(new_tree) = file.syntax.current.as_ref() else {
+                let first = file.position_map.first_edit_current_offset();
+                let line = file.byte_offset_to_line(first).max(1);
+                return Some(parser_error_diagnostic(file, line));
+            };
+            if file.syntax.baseline_parsed && file.syntax.baseline.is_none() {
+                let first = file.position_map.first_edit_current_offset();
+                let line = file.byte_offset_to_line(first).max(1);
+                return Some(parser_error_diagnostic(file, line));
+            }
+            if !new_tree.root_node().has_error() {
+                return None;
+            }
+            file.syntax.ensure_baseline(&file.decoded.text);
+            let (Some(old_tree), Some(new_tree)) =
+                (file.syntax.baseline.as_ref(), file.syntax.current.as_ref())
+            else {
+                let first = file.position_map.first_edit_current_offset();
+                let line = file.byte_offset_to_line(first).max(1);
+                return Some(parser_error_diagnostic(file, line));
+            };
+            let mut current = Vec::new();
+            collect_syntax_errors(
+                new_tree.root_node(),
+                &file.current_text,
+                &file.line_offsets,
+                &mut current,
+            );
+            let new_imbalance = delimiter_imbalance(file.grammar, new_tree, &file.current_text);
+            if current.is_empty() && new_imbalance == [0, 0, 0] {
+                return None;
+            }
+            let mut baseline = Vec::new();
+            collect_syntax_errors(
+                old_tree.root_node(),
+                &file.decoded.text,
+                &file.original_line_offsets,
+                &mut baseline,
+            );
+            let regressed = new_imbalance
+                .iter()
+                .zip(delimiter_imbalance(
+                    file.grammar,
+                    old_tree,
+                    &file.decoded.text,
+                ))
+                .any(|(&new, old)| new > old);
+            (baseline, current, regressed)
         };
-        if current.is_empty() {
-            return None;
-        }
-        let baseline = match script_errors(&file.decoded.text) {
-            Ok(sites) => sites,
-            Err(line) => return Some(parser_error_diagnostic(file, line)),
-        };
-        (baseline, current, false)
-    } else {
-        if !file.syntax.grammar_supported {
-            return None;
-        }
-        file.syntax.refresh(&file.current_text);
-        let Some(new_tree) = file.syntax.current.as_ref() else {
-            let first = file.position_map.first_edit_current_offset();
-            let line = file.byte_offset_to_line(first).max(1);
-            return Some(parser_error_diagnostic(file, line));
-        };
-        if file.syntax.baseline_parsed && file.syntax.baseline.is_none() {
-            let first = file.position_map.first_edit_current_offset();
-            let line = file.byte_offset_to_line(first).max(1);
-            return Some(parser_error_diagnostic(file, line));
-        }
-        if !new_tree.root_node().has_error() {
-            return None;
-        }
-        file.syntax.ensure_baseline(&file.decoded.text);
-        let (Some(old_tree), Some(new_tree)) =
-            (file.syntax.baseline.as_ref(), file.syntax.current.as_ref())
-        else {
-            let first = file.position_map.first_edit_current_offset();
-            let line = file.byte_offset_to_line(first).max(1);
-            return Some(parser_error_diagnostic(file, line));
-        };
-        let mut current = Vec::new();
-        collect_syntax_errors(new_tree.root_node(), &file.current_text, &file.line_offsets, &mut current);
-        let new_imbalance = delimiter_imbalance(file.grammar, new_tree, &file.current_text);
-        if current.is_empty() && new_imbalance == [0, 0, 0] {
-            return None;
-        }
-        let mut baseline = Vec::new();
-        collect_syntax_errors(old_tree.root_node(), &file.decoded.text, &file.original_line_offsets, &mut baseline);
-        let regressed = new_imbalance
-            .iter()
-            .zip(delimiter_imbalance(file.grammar, old_tree, &file.decoded.text))
-            .any(|(&new, old)| new > old);
-        (baseline, current, regressed)
-    };
     if current.is_empty() && !delim_regressed {
         return None;
     }
@@ -2249,7 +3096,9 @@ fn check_ast_regression(file: &mut StagedFile) -> Option<AstDiagnostic> {
     for site in &baseline {
         let range = (site.start_byte, site.end_byte);
         let original = &file.decoded.text[site.start_byte..site.end_byte];
-        *previous.entry((range, site.kind.as_str(), original)).or_insert(0usize) += 1;
+        *previous
+            .entry((range, site.kind.as_str(), original))
+            .or_insert(0usize) += 1;
     }
     let offending = current.iter().find(|site| {
         let Some(range) = file
@@ -2271,14 +3120,29 @@ fn check_ast_regression(file: &mut StagedFile) -> Option<AstDiagnostic> {
         (site.line, site.column, site.kind.clone(), current.len())
     } else if delim_regressed {
         let first = file.position_map.first_edit_current_offset();
-        (file.byte_offset_to_line(first), 1, "DELIMITER_IMBALANCE".into(), current.len().max(baseline.len() + 1))
+        (
+            file.byte_offset_to_line(first),
+            1,
+            "DELIMITER_IMBALANCE".into(),
+            current.len().max(baseline.len() + 1),
+        )
     } else {
         return None;
     };
     Some(AstDiagnostic {
-        path: file.rel_path.clone(), grammar: file.grammar, baseline_errors: baseline.len(),
-        new_errors, line, column, kind,
-        context_snippet: numbered_context_snippet_indexed(&file.current_text, &file.line_offsets, line, 5),
+        path: file.rel_path.clone(),
+        grammar: file.grammar,
+        baseline_errors: baseline.len(),
+        new_errors,
+        line,
+        column,
+        kind,
+        context_snippet: numbered_context_snippet_indexed(
+            &file.current_text,
+            &file.line_offsets,
+            line,
+            5,
+        ),
     })
 }
 
@@ -2305,15 +3169,22 @@ fn numbered_context_snippet_indexed(
     let mut out = String::new();
     for (idx, line) in safe.lines().enumerate() {
         let ln = start + idx + 1;
-        out.push_str(&format!("{}{ln}|{line}\n", if ln == center_line { ">" } else { " " }));
+        out.push_str(&format!(
+            "{}{ln}|{line}\n",
+            if ln == center_line { ">" } else { " " }
+        ));
     }
     out.trim_end().to_string()
 }
 
 fn sync_temp_file_ordered(f: &fs::File) -> std::io::Result<()> {
-    if std::env::var("OLEM_STRICT_FSYNC").ok().as_deref() == Some("1") { return f.sync_all(); }
+    if std::env::var("OLEM_STRICT_FSYNC").ok().as_deref() == Some("1") {
+        return f.sync_all();
+    }
     #[cfg(target_os = "macos")]
-    if unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(f), libc::F_BARRIERFSYNC) } == 0 { return Ok(()); }
+    if unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(f), libc::F_BARRIERFSYNC) } == 0 {
+        return Ok(());
+    }
     f.sync_all()
 }
 
@@ -2340,7 +3211,9 @@ fn hash_reader_blake3(file: &mut fs::File) -> std::io::Result<blake3::Hash> {
     Ok(hasher.finalize())
 }
 
-fn open_and_hash_regular_nofollow(path: &Path) -> std::io::Result<Option<(blake3::Hash, u64, u32)>> {
+fn open_and_hash_regular_nofollow(
+    path: &Path,
+) -> std::io::Result<Option<(blake3::Hash, u64, u32)>> {
     let mut file = match open_file_nonblocking(path, true) {
         Ok(f) => f,
         #[cfg(unix)]
@@ -2360,36 +3233,71 @@ fn open_and_hash_regular_nofollow(path: &Path) -> std::io::Result<Option<(blake3
 
 fn validate_prepared_file(canon_root: &Path, file: &PreparedFile) -> Result<()> {
     let resolved = resolve_target_path(canon_root, &file.rel_path, !file.existed_before)?;
-    anyhow::ensure!(resolved == file.abs_path && !is_sensitive_path(&resolved), "concurrent target path change detected on '{}'", file.rel_path);
+    anyhow::ensure!(
+        resolved == file.abs_path && !is_sensitive_path(&resolved),
+        "concurrent target path change detected on '{}'",
+        file.rel_path
+    );
     if file.existed_before {
         let mut f = open_file_nonblocking(&resolved, false)
             .with_context(|| format!("failed to open '{}' for validation", file.rel_path))?;
         let meta = f
             .metadata()
             .with_context(|| format!("failed to stat '{}' for validation", file.rel_path))?;
-        anyhow::ensure!(meta.is_file(), "'{}' is not a regular file", resolved.display());
-        let (exp_m, cur_m) = (file.original_mode & 0o7777, get_unix_mode(&meta.permissions()) & 0o7777);
-        anyhow::ensure!(cur_m == exp_m, "concurrent external permission change detected on '{}' ({exp_m:o} -> {cur_m:o}) before rename", file.rel_path);
+        anyhow::ensure!(
+            meta.is_file(),
+            "'{}' is not a regular file",
+            resolved.display()
+        );
+        let (exp_m, cur_m) = (
+            file.original_mode & 0o7777,
+            get_unix_mode(&meta.permissions()) & 0o7777,
+        );
+        anyhow::ensure!(
+            cur_m == exp_m,
+            "concurrent external permission change detected on '{}' ({exp_m:o} -> {cur_m:o}) before rename",
+            file.rel_path
+        );
         let cur_hash = hash_reader_blake3(&mut f)
             .with_context(|| format!("failed to read '{}' for validation", file.rel_path))?;
-        anyhow::ensure!(cur_hash.to_hex().as_str() == file.original_hash, "concurrent external modification detected on '{}' before rename", file.rel_path);
+        anyhow::ensure!(
+            cur_hash.to_hex().as_str() == file.original_hash,
+            "concurrent external modification detected on '{}' before rename",
+            file.rel_path
+        );
     } else {
         match fs::symlink_metadata(&resolved) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err).with_context(|| format!("cannot check target '{}'", file.rel_path)),
-            Ok(_) => anyhow::bail!("concurrent external file creation detected on '{}' before rename", file.rel_path),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("cannot check target '{}'", file.rel_path));
+            }
+            Ok(_) => anyhow::bail!(
+                "concurrent external file creation detected on '{}' before rename",
+                file.rel_path
+            ),
         }
     }
     Ok(())
 }
 
 fn write_file_atomically(canon_root: &Path, file: &PreparedFile) -> Result<()> {
-    let parent = file.abs_path.parent().ok_or_else(|| anyhow::anyhow!("target file has no parent directory"))?;
+    let parent = file
+        .abs_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("target file has no parent directory"))?;
     fs::create_dir_all(parent)?;
-    let tmp_path = parent.join(format!(".olem-atomic-stage-{}-{}.tmp", std::process::id(), olem_proto::next_unique_id("")));
+    let tmp_path = parent.join(format!(
+        ".olem-atomic-stage-{}-{}.tmp",
+        std::process::id(),
+        olem_proto::next_unique_id("")
+    ));
     let res = (|| -> Result<()> {
         {
-            let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
             f.write_all(&file.new_bytes)?;
             apply_unix_mode(&f, file.original_mode)?;
             sync_temp_file_ordered(&f)?;
@@ -2400,12 +3308,18 @@ fn write_file_atomically(canon_root: &Path, file: &PreparedFile) -> Result<()> {
         } else {
             fs::hard_link(&tmp_path, &file.abs_path).context("exclusive file creation failed")?;
             if let Err(err) = fs::remove_file(&tmp_path) {
-                olem_proto::log_daemon_event("warn", "apply_temp_cleanup", &format!("{}: {err}", tmp_path.display()));
+                olem_proto::log_daemon_event(
+                    "warn",
+                    "apply_temp_cleanup",
+                    &format!("{}: {err}", tmp_path.display()),
+                );
             }
         }
         Ok(())
     })();
-    if res.is_err() { let _ = fs::remove_file(&tmp_path); }
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
     res
 }
 
@@ -2415,30 +3329,54 @@ fn rollback_journal_entries(root: &Path, entries: &[TxJournalEntry]) -> Rollback
         match fs::symlink_metadata(&entry.abs_path) {
             Ok(meta) if meta.is_file() => {}
             Ok(_) => {
-                outcome.warnings.push(format!("preserved non-regular file '{}' during rollback", entry.rel_path));
+                outcome.warnings.push(format!(
+                    "preserved non-regular file '{}' during rollback",
+                    entry.rel_path
+                ));
                 continue;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if entry.existed_before { outcome.warnings.push(format!("target '{}' was externally removed before rollback", entry.rel_path)); }
+                if entry.existed_before {
+                    outcome.warnings.push(format!(
+                        "target '{}' was externally removed before rollback",
+                        entry.rel_path
+                    ));
+                }
                 continue;
             }
-            Err(e) => { outcome.errors.push(format!("failed to stat '{}' during rollback: {e}", entry.rel_path)); continue; }
+            Err(e) => {
+                outcome.errors.push(format!(
+                    "failed to stat '{}' during rollback: {e}",
+                    entry.rel_path
+                ));
+                continue;
+            }
         }
         // A parent directory may have been replaced between publication and recovery.
         // A matching content hash alone does not establish ownership of the new path.
         let Some(parent) = entry.abs_path.parent() else {
-            outcome.errors.push(format!("missing parent directory for '{}' during rollback", entry.rel_path));
+            outcome.errors.push(format!(
+                "missing parent directory for '{}' during rollback",
+                entry.rel_path
+            ));
             continue;
         };
         let norm_parent = match fs::canonicalize(parent) {
             Ok(path) => path,
             Err(err) => {
-                outcome.errors.push(format!("cannot resolve parent of '{}' during rollback: {err}", entry.rel_path));
+                outcome.errors.push(format!(
+                    "cannot resolve parent of '{}' during rollback: {err}",
+                    entry.rel_path
+                ));
                 continue;
             }
         };
-        if !parent.starts_with(root) || norm_parent != parent
-            || entry.created_dirs.iter().any(|dir| dir == root || !dir.starts_with(root) || !parent.starts_with(dir))
+        if !parent.starts_with(root)
+            || norm_parent != parent
+            || entry
+                .created_dirs
+                .iter()
+                .any(|dir| dir == root || !dir.starts_with(root) || !parent.starts_with(dir))
         {
             outcome.errors.push(format!("unsafe rollback path for '{}': check workspace and parent directories before retrying recovery", entry.rel_path));
             continue;
@@ -2446,34 +3384,55 @@ fn rollback_journal_entries(root: &Path, entries: &[TxJournalEntry]) -> Rollback
         let (disk_hash, disk_len, cur_m) = match open_and_hash_regular_nofollow(&entry.abs_path) {
             Ok(Some(info)) => info,
             Ok(None) => {
-                outcome.warnings.push(format!("preserved non-regular file '{}' during rollback", entry.rel_path));
+                outcome.warnings.push(format!(
+                    "preserved non-regular file '{}' during rollback",
+                    entry.rel_path
+                ));
                 continue;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if entry.existed_before {
-                    outcome.warnings.push(format!("target '{}' was externally removed before rollback", entry.rel_path));
+                    outcome.warnings.push(format!(
+                        "target '{}' was externally removed before rollback",
+                        entry.rel_path
+                    ));
                 }
                 continue;
             }
             Err(e) => {
-                outcome.errors.push(format!("failed to read '{}' during rollback: {e}", entry.rel_path));
+                outcome.errors.push(format!(
+                    "failed to read '{}' during rollback: {e}",
+                    entry.rel_path
+                ));
                 continue;
             }
         };
         let (disk_hash_hex, exp_m) = (disk_hash.to_hex(), entry.original_mode & 0o7777);
-        if entry.existed_before && disk_hash_hex.as_str() == entry.original_hash && cur_m == exp_m { continue; }
-        if disk_hash_hex.as_str() != entry.target_new_hash {
-            outcome.warnings.push(format!("preserved concurrent user version of '{}' during three-state rollback", entry.rel_path));
+        if entry.existed_before && disk_hash_hex.as_str() == entry.original_hash && cur_m == exp_m {
             continue;
         }
-        let mode_ok = if entry.existed_before { cur_m == exp_m } else { (cur_m & 0o777) == (exp_m & 0o777) };
+        if disk_hash_hex.as_str() != entry.target_new_hash {
+            outcome.warnings.push(format!(
+                "preserved concurrent user version of '{}' during three-state rollback",
+                entry.rel_path
+            ));
+            continue;
+        }
+        let mode_ok = if entry.existed_before {
+            cur_m == exp_m
+        } else {
+            (cur_m & 0o777) == (exp_m & 0o777)
+        };
         if !mode_ok {
             outcome.warnings.push(format!("preserved concurrent user permission change on '{}' ({exp_m:o} -> {cur_m:o}) during three-state rollback", entry.rel_path));
             continue;
         }
         if !entry.existed_before {
             if let Err(e) = fs::remove_file(&entry.abs_path) {
-                outcome.errors.push(format!("failed to unlink newly created '{}' during rollback: {e}", entry.rel_path));
+                outcome.errors.push(format!(
+                    "failed to unlink newly created '{}' during rollback: {e}",
+                    entry.rel_path
+                ));
                 continue;
             }
             dirty_parents.insert(norm_parent);
@@ -2485,17 +3444,27 @@ fn rollback_journal_entries(root: &Path, entries: &[TxJournalEntry]) -> Rollback
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => break,
                     Err(err) => {
-                        outcome.errors.push(format!("failed to remove directory '{}' during rollback: {err}", dir.display()));
+                        outcome.errors.push(format!(
+                            "failed to remove directory '{}' during rollback: {err}",
+                            dir.display()
+                        ));
                         break;
                     }
                 }
             }
             continue;
         }
-        let tmp = parent.join(format!(".olem-atomic-stage-rb-{}-{}.tmp", std::process::id(), olem_proto::next_unique_id("")));
+        let tmp = parent.join(format!(
+            ".olem-atomic-stage-rb-{}-{}.tmp",
+            std::process::id(),
+            olem_proto::next_unique_id("")
+        ));
         let restore_res = (|| -> Result<()> {
             {
-                let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?;
                 f.write_all(&entry.original_bytes)?;
                 apply_unix_mode(&f, entry.original_mode)?;
                 sync_temp_file_ordered(&f)?;
@@ -2504,18 +3473,33 @@ fn rollback_journal_entries(root: &Path, entries: &[TxJournalEntry]) -> Rollback
             match open_and_hash_regular_nofollow(&entry.abs_path)? {
                 Some((now_hash, now_len, now_m))
                     if now_m == cur_m && now_len == disk_len && now_hash == disk_hash => {}
-                _ => anyhow::bail!("target changed while staging rollback, preserved concurrent version"),
+                _ => anyhow::bail!(
+                    "target changed while staging rollback, preserved concurrent version"
+                ),
             }
             fs::rename(&tmp, &entry.abs_path)?;
             Ok(())
         })();
         match restore_res {
-            Ok(()) => { dirty_parents.insert(norm_parent); }
-            Err(e) => { let _ = fs::remove_file(&tmp); outcome.errors.push(format!("failed to restore '{}' during rollback: {e}", entry.rel_path)); }
+            Ok(()) => {
+                dirty_parents.insert(norm_parent);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                outcome.errors.push(format!(
+                    "failed to restore '{}' during rollback: {e}",
+                    entry.rel_path
+                ));
+            }
         }
     }
     for parent in dirty_parents {
-        if let Err(e) = sync_dir_checked(&parent) { outcome.errors.push(format!("failed to sync parent dir '{}' during rollback: {e}", parent.display())); }
+        if let Err(e) = sync_dir_checked(&parent) {
+            outcome.errors.push(format!(
+                "failed to sync parent dir '{}' during rollback: {e}",
+                parent.display()
+            ));
+        }
     }
     outcome
 }
@@ -2526,10 +3510,31 @@ mod tests {
     use tempfile::tempdir;
 
     fn run_edits(root: &Path, edits: Vec<FileEdit>) -> ApplyResponse {
-        apply_edits(root, &ApplyRequest { op_id: None, worktree_root: None, edits, verify: None, best_effort: false }).unwrap()
+        apply_edits(
+            root,
+            &ApplyRequest {
+                op_id: None,
+                worktree_root: None,
+                edits,
+                verify: None,
+                best_effort: false,
+            },
+        )
+        .unwrap()
     }
-    fn blk(target: &str, replacement: &str, start_line: Option<usize>, end_line: Option<usize>) -> TextBlock {
-        TextBlock { target: target.into(), replacement: replacement.into(), start_line, end_line, replace_all: false }
+    fn blk(
+        target: &str,
+        replacement: &str,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+    ) -> TextBlock {
+        TextBlock {
+            target: target.into(),
+            replacement: replacement.into(),
+            start_line,
+            end_line,
+            replace_all: false,
+        }
     }
 
     #[cfg(unix)]
@@ -2537,15 +3542,28 @@ mod tests {
     fn edit_targeting_a_fifo_fails_fast_instead_of_blocking() {
         let dir = tempdir().unwrap();
         let root = dir.path().to_path_buf();
-        assert!(std::process::Command::new("mkfifo").arg(root.join("pipe.fifo")).status().unwrap().success());
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(root.join("pipe.fifo"))
+                .status()
+                .unwrap()
+                .success()
+        );
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let resp = run_edits(&root, vec![FileEdit::ReplaceBlocks {
-                path: "pipe.fifo".into(), blocks: vec![blk("a", "b", None, None)], rev: None,
-            }]);
+            let resp = run_edits(
+                &root,
+                vec![FileEdit::ReplaceBlocks {
+                    path: "pipe.fifo".into(),
+                    blocks: vec![blk("a", "b", None, None)],
+                    rev: None,
+                }],
+            );
             let _ = tx.send(resp);
         });
-        let resp = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("apply on a FIFO must not hang");
+        let resp = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("apply on a FIFO must not hang");
         assert_ne!(resp.edit_status, EditStatus::Committed);
         let errors = format!("{resp:?}");
         assert!(errors.contains("not a regular file"), "{errors}");
@@ -2556,7 +3574,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("data.txt");
         let source = "first\n  a\n  a\n  a\n  b\nlast\n";
-        assert!(find_whitespace_tolerant_matches("a\nb\n", &[0, 2, 4], "a\nb", Some(usize::MAX), None).is_empty());
+        assert!(
+            find_whitespace_tolerant_matches("a\nb\n", &[0, 2, 4], "a\nb", Some(usize::MAX), None)
+                .is_empty()
+        );
         fs::write(&path, source).unwrap();
         let block = FileEdit::ReplaceBlocks {
             path: "data.txt".into(),
@@ -2564,8 +3585,11 @@ mod tests {
             rev: None,
         };
         let lines = |end_line| FileEdit::ReplaceLines {
-            path: "data.txt".into(), start_line: 1, end_line,
-            replacement: "updated".into(), rev: Some(short_rev(&blake3::hash(source.as_bytes()).to_hex())),
+            path: "data.txt".into(),
+            start_line: 1,
+            end_line,
+            replacement: "updated".into(),
+            rev: Some(short_rev(&blake3::hash(source.as_bytes()).to_hex())),
         };
         let conflict = run_edits(dir.path(), vec![block.clone(), lines(6)]);
         assert_eq!(conflict.edit_status, EditStatus::AbortedConflict);
@@ -2582,28 +3606,41 @@ mod tests {
         let workers = 12;
         let barrier = std::sync::Barrier::new(workers);
         let winners = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers).map(|index| {
-                let ready = &barrier;
-                scope.spawn(move || {
-                    let create = format!("writer-{index}\n").repeat(256);
-                    let request = ApplyRequest {
-                        edits: vec![FileEdit::CreateFile {
-                            path: "winner.txt".into(), create: create.clone(), overwrite: false,
-                        }], ..Default::default()
-                    };
-                    let prepared = prepare_edits(root, &request).unwrap();
-                    ready.wait();
-                    let result = commit_prepared_edits_with_hooks(prepared, None, None, None, None).unwrap();
-                    match result.response.edit_status {
-                        EditStatus::Committed => Some(create),
-                        EditStatus::AbortedConflict => None,
-                        other => panic!("unexpected outcome {other:?}"),
-                    }
+            let handles: Vec<_> = (0..workers)
+                .map(|index| {
+                    let ready = &barrier;
+                    scope.spawn(move || {
+                        let create = format!("writer-{index}\n").repeat(256);
+                        let request = ApplyRequest {
+                            edits: vec![FileEdit::CreateFile {
+                                path: "winner.txt".into(),
+                                create: create.clone(),
+                                overwrite: false,
+                            }],
+                            ..Default::default()
+                        };
+                        let prepared = prepare_edits(root, &request).unwrap();
+                        ready.wait();
+                        let result =
+                            commit_prepared_edits_with_hooks(prepared, None, None, None, None)
+                                .unwrap();
+                        match result.response.edit_status {
+                            EditStatus::Committed => Some(create),
+                            EditStatus::AbortedConflict => None,
+                            other => panic!("unexpected outcome {other:?}"),
+                        }
+                    })
                 })
-            }).collect();
-            handles.into_iter().filter_map(|handle| handle.join().unwrap()).collect::<Vec<_>>()
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
         });
-        assert_eq!(winners, [fs::read_to_string(root.join("winner.txt")).unwrap()]);
+        assert_eq!(
+            winners,
+            [fs::read_to_string(root.join("winner.txt")).unwrap()]
+        );
         assert_eq!(fs::read_dir(root).unwrap().count(), 1);
     }
 
@@ -2616,21 +3653,57 @@ mod tests {
         fs::write(&a_path, "pub fn a() -> i32 { 1 }\n").unwrap();
         fs::write(&b_path, "pub fn b() -> i32 { 2 }\n").unwrap();
         let req = ApplyRequest {
-            op_id: Some("op-crash-1".into()), worktree_root: None, verify: None, best_effort: false,
+            op_id: Some("op-crash-1".into()),
+            worktree_root: None,
+            verify: None,
+            best_effort: false,
             edits: vec![
-                FileEdit::ReplaceBlocks { path: "src/a.rs".into(), blocks: vec![blk("{ 1 }", "{ 10 }", None, None)], rev: None },
-                FileEdit::CreateFile { path: "src/newdir/c.rs".into(), create: "pub fn c() -> i32 { 3 }\n".into(), overwrite: false },
-                FileEdit::ReplaceBlocks { path: "src/b.rs".into(), blocks: vec![blk("{ 2 }", "{ 20 }", None, None)], rev: None },
+                FileEdit::ReplaceBlocks {
+                    path: "src/a.rs".into(),
+                    blocks: vec![blk("{ 1 }", "{ 10 }", None, None)],
+                    rev: None,
+                },
+                FileEdit::CreateFile {
+                    path: "src/newdir/c.rs".into(),
+                    create: "pub fn c() -> i32 { 3 }\n".into(),
+                    overwrite: false,
+                },
+                FileEdit::ReplaceBlocks {
+                    path: "src/b.rs".into(),
+                    blocks: vec![blk("{ 2 }", "{ 20 }", None, None)],
+                    rev: None,
+                },
             ],
         };
-        let hook = |idx: usize, _: &str| if idx == 1 { anyhow::bail!("simulated power loss") } else { Ok(()) };
+        let hook = |idx: usize, _: &str| {
+            if idx == 1 {
+                anyhow::bail!("simulated power loss")
+            } else {
+                Ok(())
+            }
+        };
         assert!(apply_edits_with_tx_and_hook(root, Some(&tx_dir), &req, Some(&hook)).is_err());
-        assert_eq!(fs::read_to_string(&a_path).unwrap(), "pub fn a() -> i32 { 10 }\n");
+        assert_eq!(
+            fs::read_to_string(&a_path).unwrap(),
+            "pub fn a() -> i32 { 10 }\n"
+        );
         assert!(root.join("src/newdir/c.rs").exists());
-        let jfiles: Vec<_> = fs::read_dir(&tx_dir).unwrap().flatten().filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("journal")).collect();
-        assert!(jfiles.len() == 1 && fs::read(jfiles[0].path()).unwrap().starts_with(JOURNAL_BIN_MAGIC));
+        let jfiles: Vec<_> = fs::read_dir(&tx_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("journal"))
+            .collect();
+        assert!(
+            jfiles.len() == 1
+                && fs::read(jfiles[0].path())
+                    .unwrap()
+                    .starts_with(JOURNAL_BIN_MAGIC)
+        );
         assert!(!recover_pending_journals(&tx_dir).unwrap().is_empty());
-        assert_eq!(fs::read_to_string(&a_path).unwrap(), "pub fn a() -> i32 { 1 }\n");
+        assert_eq!(
+            fs::read_to_string(&a_path).unwrap(),
+            "pub fn a() -> i32 { 1 }\n"
+        );
         assert!(!root.join("src/newdir/c.rs").exists() && !root.join("src/newdir").exists());
 
         // Legacy JSON journals store the original bytes inline. Reject damaged originals before rollback.
@@ -2647,7 +3720,12 @@ mod tests {
                 "created_dirs": [], "original_bytes": [1]}]
         });
         fs::write(&journal, legacy.to_string()).unwrap();
-        assert!(recover_pending_journals(&tx_dir).unwrap_err().to_string().contains("original hash mismatch"));
+        assert!(
+            recover_pending_journals(&tx_dir)
+                .unwrap_err()
+                .to_string()
+                .contains("original hash mismatch")
+        );
         assert_eq!(fs::read(&a_path).unwrap(), changed);
         legacy["entries"][0]["original_bytes"] = serde_json::json!(original);
         fs::write(&journal, legacy.to_string()).unwrap();
@@ -2659,10 +3737,24 @@ mod tests {
     fn preserves_crlf_bom_and_gb18030_encoding_and_whitespace_tolerant_blocks() {
         let dir = tempdir().unwrap();
         let crlf_path = dir.path().join("win.rs");
-        fs::write(&crlf_path, "\u{feff}pub fn f() -> i32 {\r\n    let x = 1;\r\n    x\r\n}\r\n").unwrap();
-        let resp = run_edits(dir.path(), vec![FileEdit::ReplaceBlocks {
-            path: "win.rs".into(), blocks: vec![blk("let x = 1;\nx", "    let x = 42;\n    x", Some(1), Some(4))], rev: None,
-        }]);
+        fs::write(
+            &crlf_path,
+            "\u{feff}pub fn f() -> i32 {\r\n    let x = 1;\r\n    x\r\n}\r\n",
+        )
+        .unwrap();
+        let resp = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "win.rs".into(),
+                blocks: vec![blk(
+                    "let x = 1;\nx",
+                    "    let x = 42;\n    x",
+                    Some(1),
+                    Some(4),
+                )],
+                rev: None,
+            }],
+        );
         assert_eq!(resp.edit_status, EditStatus::Committed, "{resp:?}");
         let raw = fs::read(&crlf_path).unwrap();
         assert!(raw.starts_with(&[0xEF, 0xBB, 0xBF]));
@@ -2675,22 +3767,47 @@ mod tests {
         let dir = tempdir().unwrap();
         let go_file = dir.path().join("srv.go");
         fs::write(&go_file, "package srv\n\ntype Server struct{}\ntype Client struct{}\n\nfunc (s *Server) Close() error {\n\treturn nil\n}\n\nfunc (c *Client) Close() error {\n\treturn nil\n}\n").unwrap();
-        let resp = run_edits(dir.path(), vec![FileEdit::ReplaceSymbolBody {
-            path: "srv.go".into(), symbol: "Server.Close".into(),
-            replacement: "func (s *Server) Close() error {\n\tprintln(\"ok\")\n\treturn nil\n}".into(),
-        }]);
-        assert!(resp.edit_status == EditStatus::Committed && fs::read_to_string(&go_file).unwrap().contains("println(\"ok\")"));
-        let stale = run_edits(dir.path(), vec![FileEdit::ReplaceLines {
-            path: "srv.go".into(), start_line: 1, end_line: 1, replacement: "package other".into(), rev: Some("000000".into()),
-        }]);
+        let resp = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceSymbolBody {
+                path: "srv.go".into(),
+                symbol: "Server.Close".into(),
+                replacement: "func (s *Server) Close() error {\n\tprintln(\"ok\")\n\treturn nil\n}"
+                    .into(),
+                rev: None,
+            }],
+        );
+        assert!(
+            resp.edit_status == EditStatus::Committed
+                && fs::read_to_string(&go_file)
+                    .unwrap()
+                    .contains("println(\"ok\")")
+        );
+        let stale = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceLines {
+                path: "srv.go".into(),
+                start_line: 1,
+                end_line: 1,
+                replacement: "package other".into(),
+                rev: Some("000000".into()),
+            }],
+        );
         assert_eq!(stale.edit_status, EditStatus::AbortedConflict);
     }
 
-    const SNAP_BASE: &str = "pub fn f(x: i32) -> i32 {\n    if x > 0 {\n        return x + 1;\n    }\n    0\n}\n";
+    const SNAP_BASE: &str =
+        "pub fn f(x: i32) -> i32 {\n    if x > 0 {\n        return x + 1;\n    }\n    0\n}\n";
 
     fn snap_edit(end_line: usize, replacement: &str) -> FileEdit {
         let rev = short_rev(&blake3::hash(SNAP_BASE.as_bytes()).to_hex());
-        FileEdit::ReplaceLines { path: "s.rs".into(), start_line: 3, end_line, replacement: replacement.into(), rev: Some(rev) }
+        FileEdit::ReplaceLines {
+            path: "s.rs".into(),
+            start_line: 3,
+            end_line,
+            replacement: replacement.into(),
+            rev: Some(rev),
+        }
     }
 
     #[test]
@@ -2698,9 +3815,15 @@ mod tests {
         let dir = tempdir().unwrap();
         let file = dir.path().join("s.rs");
         fs::write(&file, SNAP_BASE).unwrap();
-        let resp = run_edits(dir.path(), vec![snap_edit(3, "        return x + 2;\n    }")]);
+        let resp = run_edits(
+            dir.path(),
+            vec![snap_edit(3, "        return x + 2;\n    }")],
+        );
         assert_eq!(resp.edit_status, EditStatus::Committed, "{resp:?}");
-        assert_eq!(fs::read_to_string(&file).unwrap(), "pub fn f(x: i32) -> i32 {\n    if x > 0 {\n        return x + 2;\n    }\n    0\n}\n");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "pub fn f(x: i32) -> i32 {\n    if x > 0 {\n        return x + 2;\n    }\n    0\n}\n"
+        );
         assert_eq!(resp.files[0].notes.len(), 1, "{resp:?}");
     }
 
@@ -2709,7 +3832,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let file = dir.path().join("s.rs");
         fs::write(&file, SNAP_BASE).unwrap();
-        let resp = run_edits(dir.path(), vec![snap_edit(4, "        return x + 2;\n    }")]);
+        let resp = run_edits(
+            dir.path(),
+            vec![snap_edit(4, "        return x + 2;\n    }")],
+        );
         assert_eq!(resp.edit_status, EditStatus::Committed, "{resp:?}");
         assert!(resp.files[0].notes.is_empty());
     }
@@ -2719,7 +3845,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let file = dir.path().join("s.rs");
         fs::write(&file, SNAP_BASE).unwrap();
-        let broken = run_edits(dir.path(), vec![snap_edit(3, "        let = ;\n        return x + 2;\n    }")]);
+        let broken = run_edits(
+            dir.path(),
+            vec![snap_edit(
+                3,
+                "        let = ;\n        return x + 2;\n    }",
+            )],
+        );
         assert_eq!(broken.edit_status, EditStatus::AbortedAst, "{broken:?}");
         assert_eq!(fs::read_to_string(&file).unwrap(), SNAP_BASE);
         let indent = run_edits(dir.path(), vec![snap_edit(3, "        return x + 2;\n  }")]);
@@ -2733,26 +3865,66 @@ mod tests {
         let rs_file = dir.path().join("broken_base.rs");
         let baseline = "fn broken_existing() {\n    let = ;\n}\n\npub fn healthy(x: i32) -> i32 {\n    if x > 0 {\n        return x + 1;\n    }\n    0\n}\n";
         fs::write(&rs_file, baseline).unwrap();
-        let bad_brace = run_edits(dir.path(), vec![FileEdit::ReplaceBlocks {
-            path: "broken_base.rs".into(), blocks: vec![blk("    if x > 0 {\n        return x + 1;\n    }", "    if x > 0 {\n        return x + 1;", None, None)], rev: None,
-        }]);
-        assert!(bad_brace.edit_status == EditStatus::AbortedAst && fs::read_to_string(&rs_file).unwrap() == baseline);
-        let coalesced = run_edits(dir.path(), vec![FileEdit::ReplaceBlocks {
-            path: "broken_base.rs".into(), blocks: vec![blk("    let = ;", "    let = ; let ??? = ((", None, None)], rev: None,
-        }]);
+        let bad_brace = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "broken_base.rs".into(),
+                blocks: vec![blk(
+                    "    if x > 0 {\n        return x + 1;\n    }",
+                    "    if x > 0 {\n        return x + 1;",
+                    None,
+                    None,
+                )],
+                rev: None,
+            }],
+        );
+        assert!(
+            bad_brace.edit_status == EditStatus::AbortedAst
+                && fs::read_to_string(&rs_file).unwrap() == baseline
+        );
+        let coalesced = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "broken_base.rs".into(),
+                blocks: vec![blk("    let = ;", "    let = ; let ??? = ((", None, None)],
+                rev: None,
+            }],
+        );
         assert_eq!(coalesced.edit_status, EditStatus::AbortedAst);
-        let valid = run_edits(dir.path(), vec![FileEdit::ReplaceBlocks {
-            path: "broken_base.rs".into(), blocks: vec![blk("return x + 1;", "return x + 2;", None, None)], rev: None,
-        }]);
-        assert!(valid.edit_status == EditStatus::Committed && fs::read_to_string(&rs_file).unwrap().contains("return x + 2;"));
+        let valid = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "broken_base.rs".into(),
+                blocks: vec![blk("return x + 1;", "return x + 2;", None, None)],
+                rev: None,
+            }],
+        );
+        assert!(
+            valid.edit_status == EditStatus::Committed
+                && fs::read_to_string(&rs_file)
+                    .unwrap()
+                    .contains("return x + 2;")
+        );
 
-        let nested = format!("fn nested() {{ let _ = {}1{}; }}\nfn after() {{}}\n", "(".repeat(12_000), ")".repeat(12_000));
+        let nested = format!(
+            "fn nested() {{ let _ = {}1{}; }}\nfn after() {{}}\n",
+            "(".repeat(12_000),
+            ")".repeat(12_000)
+        );
         fs::write(&rs_file, &nested).unwrap();
-        let edited = run_edits(dir.path(), vec![FileEdit::ReplaceBlocks {
-            path: "broken_base.rs".into(), blocks: vec![blk("1", "2", None, None)], rev: None,
-        }]);
+        let edited = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "broken_base.rs".into(),
+                blocks: vec![blk("1", "2", None, None)],
+                rev: None,
+            }],
+        );
         assert_eq!(edited.edit_status, EditStatus::Committed, "{edited:?}");
-        assert_eq!(fs::read_to_string(rs_file).unwrap(), nested.replace('1', "2"));
+        assert_eq!(
+            fs::read_to_string(rs_file).unwrap(),
+            nested.replace('1', "2")
+        );
     }
 
     #[test]
@@ -2761,22 +3933,40 @@ mod tests {
         let vue_file = dir.path().join("Card.vue");
         let baseline = "<template>\n  <div>hi</div>\n</template>\n<script lang=\"ts\">\nexport function compute(x: number): number {\n  return x + 1;\n}\n</script>\n";
         fs::write(&vue_file, baseline).unwrap();
-        let broken = run_edits(dir.path(), vec![FileEdit::ReplaceBlocks {
-            path: "Card.vue".into(),
-            blocks: vec![blk("return x + 1;", "return x + ((;", None, None)],
-            rev: None,
-        }]);
+        let broken = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceBlocks {
+                path: "Card.vue".into(),
+                blocks: vec![blk("return x + 1;", "return x + ((;", None, None)],
+                rev: None,
+            }],
+        );
         assert_eq!(broken.edit_status, EditStatus::AbortedAst);
         assert_eq!(fs::read_to_string(&vue_file).unwrap(), baseline);
-        assert!(broken.ast_diagnostics.iter().any(|d| d.line >= 5 && d.line <= 7), "{:?}", broken.ast_diagnostics);
+        assert!(
+            broken
+                .ast_diagnostics
+                .iter()
+                .any(|d| d.line >= 5 && d.line <= 7),
+            "{:?}",
+            broken.ast_diagnostics
+        );
 
-        let fixed = run_edits(dir.path(), vec![FileEdit::ReplaceSymbolBody {
-            path: "Card.vue".into(),
-            symbol: "compute".into(),
-            replacement: "function compute(x: number): number {\n  return x + 2;\n}".into(),
-        }]);
+        let fixed = run_edits(
+            dir.path(),
+            vec![FileEdit::ReplaceSymbolBody {
+                path: "Card.vue".into(),
+                symbol: "compute".into(),
+                replacement: "function compute(x: number): number {\n  return x + 2;\n}".into(),
+                rev: None,
+            }],
+        );
         assert_eq!(fixed.edit_status, EditStatus::Committed);
-        assert!(fs::read_to_string(&vue_file).unwrap().contains("return x + 2;"));
+        assert!(
+            fs::read_to_string(&vue_file)
+                .unwrap()
+                .contains("return x + 2;")
+        );
     }
 
     #[test]
@@ -2786,14 +3976,23 @@ mod tests {
             let source = "<script>\nconst first = ;\nconst second = 2;\n</script>\n";
             let file = dir.path().join(name);
             fs::write(&file, source).unwrap();
-            let response = run_edits(dir.path(), vec![FileEdit::ReplaceBlocks {
-                path: name.into(),
-                blocks: vec![blk("first = ;", "first = 1;", None, None), blk("second = 2;", "second = ;", None, None)],
-                rev: None,
-            }]);
+            let response = run_edits(
+                dir.path(),
+                vec![FileEdit::ReplaceBlocks {
+                    path: name.into(),
+                    blocks: vec![
+                        blk("first = ;", "first = 1;", None, None),
+                        blk("second = 2;", "second = ;", None, None),
+                    ],
+                    rev: None,
+                }],
+            );
             assert_eq!(response.edit_status, EditStatus::AbortedAst, "{response:?}");
             let diag = &response.ast_diagnostics[0];
-            assert_eq!((diag.baseline_errors, diag.new_errors, diag.line), (1, 1, 3));
+            assert_eq!(
+                (diag.baseline_errors, diag.new_errors, diag.line),
+                (1, 1, 3)
+            );
             assert_eq!(fs::read_to_string(file).unwrap(), source);
         }
     }
@@ -2841,7 +4040,10 @@ mod tests {
                 },
             ],
         );
-        assert_eq!(multi_same_file_stale.edit_status, EditStatus::AbortedConflict);
+        assert_eq!(
+            multi_same_file_stale.edit_status,
+            EditStatus::AbortedConflict
+        );
         assert_eq!(fs::read_to_string(&file).unwrap(), src);
 
         // 3. Valid rev + ambiguous target is still rejected
@@ -2895,7 +4097,12 @@ mod tests {
             vec![FileEdit::ReplaceBlocks {
                 path: "handlers.rs".into(),
                 blocks: vec![
-                    blk("pub fn a() -> i32 {\n    100\n}", "pub fn a() -> i32 {\n    101\n}", None, None),
+                    blk(
+                        "pub fn a() -> i32 {\n    100\n}",
+                        "pub fn a() -> i32 {\n    101\n}",
+                        None,
+                        None,
+                    ),
                     blk("    100\n}", "    102\n}", None, None),
                 ],
                 rev: Some(rev3.clone()),
@@ -2924,8 +4131,16 @@ mod tests {
             ],
         );
         assert_eq!(multi_rollback.edit_status, EditStatus::AbortedConflict);
-        assert_eq!(fs::read_to_string(&file).unwrap(), post_r2_src, "handlers.rs must roll back when peer.rs has stale rev");
-        assert_eq!(fs::read_to_string(&peer).unwrap(), peer_src, "peer.rs must stay untouched on stale rev");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            post_r2_src,
+            "handlers.rs must roll back when peer.rs has stale rev"
+        );
+        assert_eq!(
+            fs::read_to_string(&peer).unwrap(),
+            peer_src,
+            "peer.rs must stay untouched on stale rev"
+        );
 
         // 8. Explicit blank/whitespace rev on target/blocks is rejected as parameter error, while omitted rev succeeds
         for blank in ["", "   ", "\t\n"] {
@@ -3027,7 +4242,10 @@ mod tests {
             write_journal_binary(&mut jf, &journal).unwrap();
         }
         let streamed_bytes = fs::read(&jpath).unwrap();
-        assert_eq!(streamed_bytes, expected_bytes, "streamed journal must match OLEMJRN1 byte-for-byte");
+        assert_eq!(
+            streamed_bytes, expected_bytes,
+            "streamed journal must match OLEMJRN1 byte-for-byte"
+        );
 
         let decoded = decode_journal_bytes(&streamed_bytes).unwrap();
         assert_eq!(decoded.entries.len(), 3);
@@ -3038,7 +4256,10 @@ mod tests {
         // 1. Truncated / half-written binary journals at various offsets must fail without modifying target files
         for cut in [8usize, 39, 40, 42, 60, expected_bytes.len() - 1] {
             fs::write(&jpath, &expected_bytes[..cut]).unwrap();
-            assert!(recover_pending_journals(&tx_dir).is_err(), "cut={cut} must fail");
+            assert!(
+                recover_pending_journals(&tx_dir).is_err(),
+                "cut={cut} must fail"
+            );
             assert_eq!(fs::read(&canon_a).unwrap(), new_a);
             assert_eq!(fs::read(&canon_b).unwrap(), new_b);
         }
@@ -3056,7 +4277,10 @@ mod tests {
             corrupted[flip_pos] ^= 0x01;
             fs::write(&jpath, &corrupted).unwrap();
             let err = recover_pending_journals(&tx_dir).unwrap_err().to_string();
-            assert!(err.contains("checksum mismatch"), "unexpected err at {flip_pos}: {err}");
+            assert!(
+                err.contains("checksum mismatch"),
+                "unexpected err at {flip_pos}: {err}"
+            );
             assert_eq!(fs::read(&canon_a).unwrap(), new_a);
             assert_eq!(fs::read(&canon_b).unwrap(), new_b);
         }
@@ -3116,6 +4340,7 @@ mod tests {
                     path: "lib.rs".into(),
                     symbol: "imports".into(),
                     replacement: "use std::collections::{BTreeMap, HashMap};\nuse std::fmt;".into(),
+                    rev: None,
                 },
                 FileEdit::InsertBeforeSymbol {
                     path: "lib.rs".into(),
@@ -3126,6 +4351,7 @@ mod tests {
                     path: "lib.rs".into(),
                     symbol: "func_7".into(),
                     replacement: "/// Updated doc for func_7\n#[inline]\npub fn func_7(x: i32) -> i32 {\n    x * 7\n}".into(),
+                    rev: None,
                 },
             ],
         );
@@ -3133,8 +4359,14 @@ mod tests {
         let after = fs::read_to_string(&rs_path).unwrap();
         assert!(after.starts_with("use std::collections::{BTreeMap, HashMap};\nuse std::fmt;\n\n"));
         assert_eq!(after.matches("let v = x + 100;").count(), 12);
-        assert!(after.contains("pub const EXTRA_5: i32 = 5;\n/// Doc for func_5\n#[inline]\npub fn func_5"));
-        assert!(after.contains("/// Updated doc for func_7\n#[inline]\npub fn func_7(x: i32) -> i32 {\n    x * 7\n}"));
+        assert!(
+            after.contains(
+                "pub const EXTRA_5: i32 = 5;\n/// Doc for func_5\n#[inline]\npub fn func_5"
+            )
+        );
+        assert!(after.contains(
+            "/// Updated doc for func_7\n#[inline]\npub fn func_7(x: i32) -> i32 {\n    x * 7\n}"
+        ));
         assert!(!after.contains("/// Doc for func_7\n"));
         let reparsed = olem_graph::parse_tree(GrammarId::Rust, &after).unwrap();
         assert!(!reparsed.root_node().has_error());
@@ -3154,9 +4386,18 @@ mod tests {
                 rev: None,
             }],
         );
-        assert_eq!(mass_resp.edit_status, EditStatus::Committed, "{mass_resp:?}");
+        assert_eq!(
+            mass_resp.edit_status,
+            EditStatus::Committed,
+            "{mass_resp:?}"
+        );
         let after_mass = fs::read_to_string(&rs_path).unwrap();
-        assert!(!olem_graph::parse_tree(GrammarId::Rust, &after_mass).unwrap().root_node().has_error());
+        assert!(
+            !olem_graph::parse_tree(GrammarId::Rust, &after_mass)
+                .unwrap()
+                .root_node()
+                .has_error()
+        );
 
         // Broken edit inside a moderate batch is caught by AST gate without modifying disk
         let bad_batch = run_edits(
@@ -3164,8 +4405,18 @@ mod tests {
             vec![FileEdit::ReplaceBlocks {
                 path: "lib.rs".into(),
                 blocks: vec![
-                    blk("pub fn func_1(x: i32)", "pub fn func_1(x: i64) -> i32 { 1 } //", None, None),
-                    blk("pub fn func_3(x: i32) -> i32 {", "pub fn func_3(x: i32) -> i32 { let = ;", None, None),
+                    blk(
+                        "pub fn func_1(x: i32)",
+                        "pub fn func_1(x: i64) -> i32 { 1 } //",
+                        None,
+                        None,
+                    ),
+                    blk(
+                        "pub fn func_3(x: i32) -> i32 {",
+                        "pub fn func_3(x: i32) -> i32 { let = ;",
+                        None,
+                        None,
+                    ),
                 ],
                 rev: None,
             }],
@@ -3204,7 +4455,8 @@ mod tests {
         assert!(missing_current.syntax.grammar_supported);
         missing_current.syntax.current = None;
         missing_current.syntax.dirty = false;
-        let diag = check_ast_regression(&mut missing_current).expect("must fail closed when current tree is None");
+        let diag = check_ast_regression(&mut missing_current)
+            .expect("must fail closed when current tree is None");
         assert_eq!(diag.kind, "PARSER_ERROR");
 
         // 2. Supported grammar with baseline == None must also fail closed with PARSER_ERROR
@@ -3225,7 +4477,8 @@ mod tests {
             syntax: StagedSyntax::new(GrammarId::Rust, src),
         };
         missing_baseline.syntax.baseline = None;
-        let diag_base = check_ast_regression(&mut missing_baseline).expect("must fail closed when baseline tree is None");
+        let diag_base = check_ast_regression(&mut missing_baseline)
+            .expect("must fail closed when baseline tree is None");
         assert_eq!(diag_base.kind, "PARSER_ERROR");
 
         // 3. Grammars without ts_language (PlainText, Json, Toml, Markdown) skip cleanly
@@ -3245,7 +4498,11 @@ mod tests {
                     rev: None,
                 }],
             );
-            assert_eq!(resp.edit_status, EditStatus::Committed, "failed on {name}: {resp:?}");
+            assert_eq!(
+                resp.edit_status,
+                EditStatus::Committed,
+                "failed on {name}: {resp:?}"
+            );
         }
     }
 
@@ -3253,19 +4510,36 @@ mod tests {
     fn indexed_context_snippet_matches_reference_across_edge_cases() {
         fn reference_snippet(text: &str, center_line: usize, radius: usize) -> String {
             let lines: Vec<&str> = text.lines().collect();
-            if lines.is_empty() { return String::new(); }
-            let (start, end) = (center_line.saturating_sub(radius + 1), (center_line + radius).min(lines.len()));
-            if start >= end { return String::new(); }
+            if lines.is_empty() {
+                return String::new();
+            }
+            let (start, end) = (
+                center_line.saturating_sub(radius + 1),
+                (center_line + radius).min(lines.len()),
+            );
+            if start >= end {
+                return String::new();
+            }
             let (safe, _) = olem_firewall::redact_secrets_keep_lines(&lines[start..end].join("\n"));
             let mut out = String::new();
             for (idx, line) in safe.lines().enumerate() {
                 let ln = start + idx + 1;
-                out.push_str(&format!("{}{ln}|{line}\n", if ln == center_line { ">" } else { " " }));
+                out.push_str(&format!(
+                    "{}{ln}|{line}\n",
+                    if ln == center_line { ">" } else { " " }
+                ));
             }
             out.trim_end().to_string()
         }
 
-        for sample in ["", "\n", "single", "a\n\nb\n", "one\r\ntwo\r\n\r\nfour", &"line\n".repeat(200)] {
+        for sample in [
+            "",
+            "\n",
+            "single",
+            "a\n\nb\n",
+            "one\r\ntwo\r\n\r\nfour",
+            &"line\n".repeat(200),
+        ] {
             let offsets = build_line_offsets(sample);
             for center in [1, 2, 3, 50, 200, 500] {
                 for radius in [0, 2, 5] {
@@ -3312,8 +4586,18 @@ mod tests {
                 },
             ],
         );
-        assert_eq!(crossing.edit_status, EditStatus::AbortedConflict, "{crossing:?}");
-        assert!(crossing.error.as_deref().unwrap_or("").contains("L1-L4 overlaps an earlier edit"));
+        assert_eq!(
+            crossing.edit_status,
+            EditStatus::AbortedConflict,
+            "{crossing:?}"
+        );
+        assert!(
+            crossing
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("L1-L4 overlaps an earlier edit")
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), source);
 
         // Non-crossing ReplaceLines on L1..=L1 and L4..=L4 (outside the modified L2..=L3 block) commit cleanly.
@@ -3346,8 +4630,15 @@ mod tests {
                 },
             ],
         );
-        assert_eq!(non_crossing.edit_status, EditStatus::Committed, "{non_crossing:?}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "FIRST\nline2\nline3\nFOURTH\n");
+        assert_eq!(
+            non_crossing.edit_status,
+            EditStatus::Committed,
+            "{non_crossing:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "FIRST\nline2\nline3\nFOURTH\n"
+        );
 
         // Pure zero-width insertion (`InsertAfterSymbol`) followed by deleting those exact inserted bytes:
         // neither `fn two` nor `fn three` lost any original bytes, yet crossing the seam L2-L3 must abort,
@@ -3379,8 +4670,18 @@ mod tests {
                 },
             ],
         );
-        assert_eq!(pure_crossing.edit_status, EditStatus::AbortedConflict, "{pure_crossing:?}");
-        assert!(pure_crossing.error.as_deref().unwrap_or("").contains("L2-L3 overlaps an earlier edit"));
+        assert_eq!(
+            pure_crossing.edit_status,
+            EditStatus::AbortedConflict,
+            "{pure_crossing:?}"
+        );
+        assert!(
+            pure_crossing
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("L2-L3 overlaps an earlier edit")
+        );
         assert_eq!(fs::read_to_string(&rs_path).unwrap(), rs_src);
 
         let pure_abutting = run_edits(
@@ -3412,7 +4713,11 @@ mod tests {
                 },
             ],
         );
-        assert_eq!(pure_abutting.edit_status, EditStatus::Committed, "{pure_abutting:?}");
+        assert_eq!(
+            pure_abutting.edit_status,
+            EditStatus::Committed,
+            "{pure_abutting:?}"
+        );
         assert_eq!(
             fs::read_to_string(&rs_path).unwrap(),
             "pub fn one() {}\npub fn two() { let _ = 2; }\npub fn three() { let _ = 3; }\npub fn four() {}\n"
@@ -3438,12 +4743,17 @@ mod tests {
                 rev: None,
             }],
         );
-        assert_eq!(clean_resp.edit_status, EditStatus::Committed, "{clean_resp:?}");
+        assert_eq!(
+            clean_resp.edit_status,
+            EditStatus::Committed,
+            "{clean_resp:?}"
+        );
 
         // Even when a Bash script has a pre-existing localized syntax error (`has_error() == true`),
         // adding valid `$(...)`, `${...}`, and `case` arms must not trip DELIMITER_IMBALANCE.
         let broken_sh = dir.path().join("partial.sh");
-        let broken_src = "#!/usr/bin/env bash\nbroken() { for in a; do :; done; }\n\nrun_ok() {\n  echo hi\n}\n";
+        let broken_src =
+            "#!/usr/bin/env bash\nbroken() { for in a; do :; done; }\n\nrun_ok() {\n  echo hi\n}\n";
         fs::write(&broken_sh, broken_src).unwrap();
         let partial_ok = run_edits(
             dir.path(),
@@ -3458,7 +4768,11 @@ mod tests {
                 rev: None,
             }],
         );
-        assert_eq!(partial_ok.edit_status, EditStatus::Committed, "{partial_ok:?}");
+        assert_eq!(
+            partial_ok.edit_status,
+            EditStatus::Committed,
+            "{partial_ok:?}"
+        );
     }
 
     #[test]
@@ -3478,7 +4792,11 @@ mod tests {
             }],
         );
         assert_eq!(stale.edit_status, EditStatus::AbortedConflict);
-        assert_eq!(PARSE_CALL_COUNT.with(|c| c.get()), 0, "stale rev must not invoke parser");
+        assert_eq!(
+            PARSE_CALL_COUNT.with(|c| c.get()),
+            0,
+            "stale rev must not invoke parser"
+        );
 
         let blank_json: FileEdit = serde_json::from_str(
             r#"{"path":"fast_fail.rs","target":"x + 1","replacement":"x + 2","rev":"   "}"#,
@@ -3486,7 +4804,11 @@ mod tests {
         .unwrap();
         let blank = run_edits(dir.path(), vec![blank_json]);
         assert_eq!(blank.edit_status, EditStatus::AbortedConflict);
-        assert_eq!(PARSE_CALL_COUNT.with(|c| c.get()), 0, "blank rev must not invoke parser");
+        assert_eq!(
+            PARSE_CALL_COUNT.with(|c| c.get()),
+            0,
+            "blank rev must not invoke parser"
+        );
 
         let missing_block = run_edits(
             dir.path(),
@@ -3539,14 +4861,25 @@ mod tests {
             op_id: Some("op-stream-hdr-1".into()),
             edits: vec![FileEdit::ReplaceBlocks {
                 path: "large.txt".into(),
-                blocks: vec![blk("UNIQUE_HEADER_MARKER", "UPDATED_HEADER_MARKER", Some(1), Some(1))],
+                blocks: vec![blk(
+                    "UNIQUE_HEADER_MARKER",
+                    "UPDATED_HEADER_MARKER",
+                    Some(1),
+                    Some(1),
+                )],
                 rev: None,
             }],
             ..Default::default()
         };
-        let outcome =
-            apply_edits_with_tx_receipt_and_hooks(root, Some(&tx_dir), &req, Some(&meta), None, None)
-                .unwrap();
+        let outcome = apply_edits_with_tx_receipt_and_hooks(
+            root,
+            Some(&tx_dir),
+            &req,
+            Some(&meta),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(outcome.response.edit_status, EditStatus::Committed);
         let cpath = outcome.committed_journal_path.unwrap();
 
@@ -3566,5 +4899,109 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("checksum mismatch"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn post_edit_modified_symbols_excludes_untouched_middle_symbols_between_top_and_bottom_edits() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = "\
+pub struct Record {
+    pub a: i64,
+}
+
+pub const UNTOUCHED_CONST: i64 = 1;
+
+pub fn untouched_helper_1(x: i64) -> i64 {
+    x + 1
+}
+
+pub fn untouched_helper_2(x: i64) -> i64 {
+    x + 2
+}
+
+pub fn target_fn(x: i64) -> i64 {
+    x * 2
+}
+
+#[test]
+fn bottom_test() {
+    assert_eq!(target_fn(2), 4);
+}
+";
+        fs::write(root.join("sample.rs"), src).unwrap();
+        let req = ApplyRequest {
+            edits: vec![FileEdit::ReplaceBlocks {
+                path: "sample.rs".into(),
+                blocks: vec![
+                    blk(
+                        "    pub a: i64,\n}",
+                        "    pub a: i64,\n    pub b: i64,\n}",
+                        None,
+                        None,
+                    ),
+                    blk(
+                        "    assert_eq!(target_fn(2), 4);",
+                        "    assert_eq!(target_fn(3), 6);",
+                        None,
+                        None,
+                    ),
+                ],
+                rev: None,
+            }],
+            ..Default::default()
+        };
+        let resp = apply_edits(root, &req).unwrap();
+        assert_eq!(resp.edit_status, EditStatus::Committed);
+        let syms = &resp.files[0].modified_symbols;
+        assert!(
+            syms.iter().any(|s| s.starts_with("Record (L")),
+            "Record must be reported: {syms:?}"
+        );
+        assert!(
+            syms.iter().any(|s| s.starts_with("bottom_test (L")),
+            "bottom_test must be reported: {syms:?}"
+        );
+        assert!(
+            !syms.iter().any(|s| s.contains("UNTOUCHED_CONST") || s.contains("untouched_helper")),
+            "untouched middle symbols must not pollute modified_symbols: {syms:?}"
+        );
+    }
+
+    #[test]
+    fn replace_symbol_body_honors_optional_rev_and_rejects_stale_rev() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = "pub fn compute(x: i32) -> i32 {\n    x + 1\n}\n";
+        fs::write(root.join("calc.rs"), src).unwrap();
+        let good_rev = short_rev(&blake3::hash(src.as_bytes()).to_hex());
+
+        let stale = run_edits(
+            root,
+            vec![FileEdit::ReplaceSymbolBody {
+                path: "calc.rs".into(),
+                symbol: "compute".into(),
+                replacement: "pub fn compute(x: i32) -> i32 {\n    x + 2\n}".into(),
+                rev: Some("000000".into()),
+            }],
+        );
+        assert_eq!(stale.edit_status, EditStatus::AbortedConflict);
+        assert!(
+            stale.failed_files[0].error.contains("stale rev"),
+            "{:?}",
+            stale.failed_files
+        );
+
+        let ok = run_edits(
+            root,
+            vec![FileEdit::ReplaceSymbolBody {
+                path: "calc.rs".into(),
+                symbol: "compute".into(),
+                replacement: "pub fn compute(x: i32) -> i32 {\n    x + 2\n}".into(),
+                rev: Some(good_rev),
+            }],
+        );
+        assert_eq!(ok.edit_status, EditStatus::Committed, "{ok:?}");
+        assert!(fs::read_to_string(root.join("calc.rs")).unwrap().contains("x + 2"));
     }
 }

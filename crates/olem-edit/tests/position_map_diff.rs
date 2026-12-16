@@ -27,7 +27,11 @@ impl ReferenceEditLog {
 
     /// Verbatim from `lib.rs:1483`.
     fn first_edit_pos(&self) -> usize {
-        self.edits_log.iter().map(|edit| edit.pos).min().unwrap_or(0)
+        self.edits_log
+            .iter()
+            .map(|edit| edit.pos)
+            .min()
+            .unwrap_or(0)
     }
 
     /// Verbatim from `lib.rs:112`.
@@ -79,7 +83,8 @@ impl ReferenceEditLog {
             let mut previous = run.iter().rev().peekable();
             let (mut removed, mut added) = (0usize, 0usize);
             for (start, end, idx) in &mut batch {
-                while let Some(edit) = previous.next_if(|edit| edit.pos + edit.deleted_len <= *start)
+                while let Some(edit) =
+                    previous.next_if(|edit| edit.pos + edit.deleted_len <= *start)
                 {
                     removed += edit.deleted_len;
                     added += edit.inserted_len;
@@ -104,9 +109,7 @@ impl ReferenceEditLog {
         let (mut start, mut end) = (cur_start, cur_end);
         for edit in self.edits_log.iter().rev() {
             let inserted_end = edit.pos + edit.inserted_len;
-            if (start == end || edit.inserted_len == 0)
-                && start <= inserted_end
-                && end >= edit.pos
+            if (start == end || edit.inserted_len == 0) && start <= inserted_end && end >= edit.pos
             {
                 return None;
             }
@@ -245,7 +248,10 @@ fn assert_invariants_and_oracles(
         }
         for (os, oe) in single_candidates {
             let pm_single = pm.map_original_range(os, oe);
-            let ref_single = oracle.map_original_ranges_batch(&[(os, oe)]).ok().map(|v| v[0]);
+            let ref_single = oracle
+                .map_original_ranges_batch(&[(os, oe)])
+                .ok()
+                .map(|v| v[0]);
             assert_eq!(
                 pm_single, ref_single,
                 "seq={seq_id} round={round_id}: forward single ({os}, {oe}) mismatch"
@@ -285,9 +291,7 @@ fn assert_invariants_and_oracles(
                 (Err(pm_idx), Err(ref_idx)) => {
                     // The reported conflicting range must genuinely conflict individually in the oracle.
                     assert!(
-                        oracle
-                            .map_original_ranges_batch(&[batch[pm_idx]])
-                            .is_err(),
+                        oracle.map_original_ranges_batch(&[batch[pm_idx]]).is_err(),
                         "seq={seq_id} round={round_id}: pm reported non-conflicting index {pm_idx} in {batch:?} (ref_idx={ref_idx})"
                     );
                 }
@@ -431,14 +435,8 @@ fn never_merges_across_insert_then_delete_back_or_zero_op_seam() {
 
     // Spanning L1..L2 (0..12) or (4..8) across the seam MUST fail with conflict!
     assert_eq!(pm.map_original_range(0, 12), None);
-    assert_eq!(
-        pm.map_original_ranges_batch(&[(0, 6), (4, 8)]),
-        Err(1)
-    );
-    assert_eq!(
-        oracle.map_original_ranges_batch(&[(0, 6), (4, 8)]),
-        Err(1)
-    );
+    assert_eq!(pm.map_original_ranges_batch(&[(0, 6), (4, 8)]), Err(1));
+    assert_eq!(oracle.map_original_ranges_batch(&[(0, 6), (4, 8)]), Err(1));
 
     // Reverse mapping: deleting back had `inserted_len == 0`, so non-empty ERRORs touching 6
     // from either left (2..6) or right (6..10) MUST return None!
@@ -587,7 +585,10 @@ fn unicode_crlf_and_large_galloping_batch_mapping() {
     type RawEdit = (usize, usize, usize);
     let unedited_cases: &[(usize, &[RawEdit])] = &[
         (20, &[(0, 0, 3), (5, 7, 2), (20, 20, 4)]),
-        (20, &[(0, 0, 3), (0, 4, 0), (4, 8, 5), (15, 20, 0), (20, 20, 2)]),
+        (
+            20,
+            &[(0, 0, 3), (0, 4, 0), (4, 8, 5), (15, 20, 0), (20, 20, 2)],
+        ),
         (12, &[(0, 6, 0), (6, 12, 0)]),
         (12, &[(0, 6, 4), (6, 12, 0)]),
         (16, &[(4, 4, 0), (4, 4, 3), (10, 12, 0), (12, 12, 5)]),
