@@ -1,143 +1,168 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 640" width="1080" height="640" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 668" width="1200" height="668" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif">
   <defs>
-    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0B0F19"/>
-      <stop offset="100%" stop-color="#111827"/>
+    <linearGradient id="archBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#08090B"/>
+      <stop offset="100%" stop-color="#0C0F14"/>
     </linearGradient>
-    <linearGradient id="cyanBorder" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#06B6D4"/>
-      <stop offset="100%" stop-color="#3B82F6"/>
+    <linearGradient id="protoBorder" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#3CCF7F"/>
     </linearGradient>
-    <linearGradient id="emeraldBorder" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#10B981"/>
-      <stop offset="100%" stop-color="#06B6D4"/>
+    <linearGradient id="daemonBorder" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3CCF7F"/>
+      <stop offset="100%" stop-color="#1E7A4C"/>
     </linearGradient>
-    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8"/>
+    <pattern id="archGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.8" fill="#FFFFFF" fill-opacity="0.045"/>
+    </pattern>
+    <marker id="archArrBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#58A6FF"/>
     </marker>
-    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34D399"/>
+    <marker id="archArrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#3CCF7F"/>
     </marker>
   </defs>
 
-  <!-- Card Background -->
-  <rect x="0" y="0" width="1080" height="640" rx="16" fill="url(#bgGrad)" stroke="#1E293B" stroke-width="2"/>
+  <!-- Outer Frame -->
+  <rect x="1" y="1" width="1198" height="666" rx="18" fill="url(#archBg)" stroke="#1E242D" stroke-width="2"/>
+  <rect x="2" y="2" width="1196" height="664" rx="17" fill="url(#archGrid)"/>
 
   <!-- Header -->
-  <text x="40" y="42" fill="#F8FAFC" font-size="20" font-weight="700">Olem 系统架构图 · Single-Binary Cross-Host Engine</text>
-  <text x="1040" y="42" fill="#94A3B8" font-size="13" text-anchor="end">Rust 2024 · 9 Crates · Single Binary · Zero Runtime Deps</text>
-  <line x1="40" y1="56" x2="1040" y2="56" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="44" y="42" fill="#F1F2ED" font-size="19" font-weight="700">Olem 系统分层架构</text>
+  <text x="226" y="42" fill="#787F78" font-size="13" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">Single-Binary Cross-Host Architecture</text>
+  <text x="1156" y="42" fill="#8A918A" font-size="12" text-anchor="end" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">Rust 2024 (1.96+) · 9 Crates · ~21.5 MB Static Binary · Zero Runtime Deps</text>
+  <line x1="44" y1="60" x2="1156" y2="60" stroke="#1C222B" stroke-width="1.2"/>
 
-  <!-- Layer 1: AI Hosts -->
-  <text x="40" y="84" fill="#38BDF8" font-size="12" font-weight="700" letter-spacing="1">HOST ADAPTERS · 多宿主接入层</text>
+  <!-- ================= LAYER 1: HOST INTEGRATION ================= -->
+  <text x="44" y="84" fill="#58A6FF" font-size="11" font-weight="700" letter-spacing="1" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">LAYER 1 · MULTI-HOST ADAPTERS (olem-host::installer)</text>
+  <text x="1156" y="84" fill="#787F78" font-size="11" text-anchor="end">支持全局 (--global) 与仓库级 (--target-dir) 事务化配置写入</text>
 
-  <rect x="40" y="96" width="232" height="74" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
-  <text x="56" y="122" fill="#F1F5F9" font-size="15" font-weight="700">Claude Code</text>
-  <rect x="176" y="107" width="82" height="20" rx="10" fill="#0F2942" stroke="#0284C7" stroke-width="1"/>
-  <text x="217" y="121" fill="#38BDF8" font-size="11" text-anchor="middle">MCP + Hooks</text>
-  <text x="56" y="144" fill="#94A3B8" font-size="11.5">SessionStart L0 注入 · PreToolUse</text>
-  <text x="56" y="160" fill="#64748B" font-size="11">PostToolUse · PreCompact 状态重置</text>
-  <rect x="296" y="96" width="232" height="74" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
-  <text x="312" y="122" fill="#F1F5F9" font-size="15" font-weight="700">Codex CLI</text>
-  <rect x="436" y="107" width="78" height="20" rx="10" fill="#0F2942" stroke="#0284C7" stroke-width="1"/>
-  <text x="475" y="121" fill="#38BDF8" font-size="11" text-anchor="middle">MCP + Skill</text>
-  <text x="312" y="144" fill="#94A3B8" font-size="11.5">.codex/config.toml · SKILL.md</text>
-  <text x="312" y="160" fill="#64748B" font-size="11">CLI 直调 olem exec / exec-slice</text>
-  <rect x="552" y="96" width="232" height="74" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
-  <text x="568" y="122" fill="#F1F5F9" font-size="15" font-weight="700">Antigravity</text>
-  <rect x="692" y="107" width="78" height="20" rx="10" fill="#0F2942" stroke="#0284C7" stroke-width="1"/>
-  <text x="731" y="121" fill="#38BDF8" font-size="11" text-anchor="middle">MCP + Hook</text>
-  <text x="568" y="144" fill="#94A3B8" font-size="11.5">PreInvocation 识别 /compact</text>
-  <text x="568" y="160" fill="#64748B" font-size="11">压缩后注入连续性账本</text>
-  <rect x="808" y="96" width="232" height="74" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
-  <text x="824" y="122" fill="#F1F5F9" font-size="15" font-weight="700">DeepSeek DSH</text>
-  <rect x="944" y="107" width="82" height="20" rx="10" fill="#0F2942" stroke="#0284C7" stroke-width="1"/>
-  <text x="985" y="121" fill="#38BDF8" font-size="11" text-anchor="middle">MCP + Patch</text>
-  <text x="824" y="144" fill="#94A3B8" font-size="11.5">.dsh/olem.patch.yml · AGENTS.md</text>
-  <text x="824" y="160" fill="#64748B" font-size="11">Profile 注入 · L0 map 指令</text>
+  <!-- Host Card 1: Claude Code -->
+  <rect x="44" y="96" width="263" height="82" rx="10" fill="#10141A" stroke="#242D39" stroke-width="1.3"/>
+  <text x="60" y="121" fill="#F1F2ED" font-size="14.5" font-weight="700">Claude Code</text>
+  <rect x="195" y="106" width="98" height="20" rx="5" fill="#0F2238" stroke="#1E446B" stroke-width="1"/>
+  <text x="244" y="120" fill="#58A6FF" font-size="10.5" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">MCP + 4 Hooks</text>
+  <text x="60" y="143" fill="#B3B7B0" font-size="11.5">.mcp.json (alwaysLoad) · CLAUDE.md</text>
+  <text x="60" y="162" fill="#787F78" font-size="11">SessionStart · Pre/PostToolUse · PreCompact</text>
+
+  <!-- Host Card 2: Codex CLI -->
+  <rect x="327" y="96" width="263" height="82" rx="10" fill="#10141A" stroke="#242D39" stroke-width="1.3"/>
+  <text x="343" y="121" fill="#F1F2ED" font-size="14" font-weight="700">Codex CLI</text>
+  <rect x="458" y="106" width="118" height="20" rx="5" fill="#0F2238" stroke="#1E446B" stroke-width="1"/>
+  <text x="517" y="120" fill="#58A6FF" font-size="10.5" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">MCP + Hooks + CLI</text>
+  <text x="343" y="143" fill="#B3B7B0" font-size="11">config.toml · hooks.json · AGENTS.md</text>
+  <text x="343" y="162" fill="#787F78" font-size="11">生命周期 Hook · CLI 降级 exec / exec-slice</text>
+
+  <!-- Host Card 3: Antigravity -->
+  <rect x="610" y="96" width="263" height="82" rx="10" fill="#10141A" stroke="#242D39" stroke-width="1.3"/>
+  <text x="626" y="121" fill="#F1F2ED" font-size="14" font-weight="700">Google Antigravity</text>
+  <rect x="767" y="106" width="92" height="20" rx="5" fill="#0F2238" stroke="#1E446B" stroke-width="1"/>
+  <text x="813" y="120" fill="#58A6FF" font-size="10.5" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">Native Plugin</text>
+  <text x="626" y="143" fill="#B3B7B0" font-size="11">plugins/olem (plugin · mcp_config · hooks)</text>
+  <text x="626" y="162" fill="#787F78" font-size="11">/compact 连续性账本 · 二进制更新空闲退出</text>
+
+  <!-- Host Card 4: DeepSeek Harness -->
+  <rect x="893" y="96" width="263" height="82" rx="10" fill="#10141A" stroke="#242D39" stroke-width="1.3"/>
+  <text x="909" y="121" fill="#F1F2ED" font-size="14" font-weight="700">DeepSeek Harness</text>
+  <rect x="1048" y="106" width="94" height="20" rx="5" fill="#0F2238" stroke="#1E446B" stroke-width="1"/>
+  <text x="1095" y="120" fill="#58A6FF" font-size="10.5" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">MCP + Overlay</text>
+  <text x="909" y="143" fill="#B3B7B0" font-size="11">olem.patch.yml · SKILL.md · AGENTS.md</text>
+  <text x="909" y="162" fill="#787F78" font-size="11">instructions 注入 L0 · 保留 !!js 无损写 Profile</text>
+
   <!-- Arrows Layer 1 -> Layer 2 -->
-  <line x1="156" y1="170" x2="156" y2="202" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
-  <line x1="412" y1="170" x2="412" y2="202" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
-  <line x1="668" y1="170" x2="668" y2="202" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
-  <line x1="924" y1="170" x2="924" y2="202" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+  <line x1="175" y1="178" x2="175" y2="206" stroke="#58A6FF" stroke-width="1.6" marker-end="url(#archArrBlue)"/>
+  <line x1="458" y1="178" x2="458" y2="206" stroke="#58A6FF" stroke-width="1.6" marker-end="url(#archArrBlue)"/>
+  <line x1="741" y1="178" x2="741" y2="206" stroke="#58A6FF" stroke-width="1.6" marker-end="url(#archArrBlue)"/>
+  <line x1="1024" y1="178" x2="1024" y2="206" stroke="#58A6FF" stroke-width="1.6" marker-end="url(#archArrBlue)"/>
 
-  <!-- Layer 2: Protocol & Context Firewall -->
-  <rect x="40" y="206" width="1000" height="84" rx="12" fill="#0F172A" stroke="url(#cyanBorder)" stroke-width="1.8"/>
-  <text x="60" y="231" fill="#22D3EE" font-size="14" font-weight="700">超紧凑 stdio MCP 协议层 &amp; olem-firewall 上下文防火墙</text>
-  <text x="1020" y="231" fill="#38BDF8" font-size="12" font-weight="600" text-anchor="end">5 个紧凑工具 · lite / full / ultra 动态裁剪</text>
+  <!-- ================= LAYER 2: PROTOCOL GATEWAY & CONTEXT FIREWALL ================= -->
+  <rect x="44" y="210" width="1112" height="102" rx="12" fill="#0D131C" stroke="url(#protoBorder)" stroke-width="1.6"/>
+  <text x="64" y="234" fill="#58A6FF" font-size="13.5" font-weight="700">LAYER 2 · 协议网关与上下文防火墙 (olem-proto · olem-firewall)</text>
+  <text x="1136" y="234" fill="#7FDCA5" font-size="11.5" font-weight="600" text-anchor="end" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">Schema: lite 1,905 B · full 2,482 B ≤ 2.7 KB Budget</text>
 
-  <!-- 5 Tool Pills -->
-  <rect x="60" y="244" width="132" height="32" rx="6" fill="#162238" stroke="#1E3A5F"/>
-  <text x="126" y="264" fill="#E2E8F0" font-size="12" font-weight="600" text-anchor="middle">olem_explore</text>
+  <!-- 5 MCP Tool Pills -->
+  <rect x="64" y="248" width="126" height="32" rx="6" fill="#0F1F18" stroke="#226341" stroke-width="1.1"/>
+  <text x="127" y="268" fill="#E2E8F0" font-size="12" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem_explore</text>
 
-  <rect x="202" y="244" width="124" height="32" rx="6" fill="#162238" stroke="#1E3A5F"/>
-  <text x="264" y="264" fill="#E2E8F0" font-size="12" font-weight="600" text-anchor="middle">olem_apply</text>
+  <rect x="198" y="248" width="116" height="32" rx="6" fill="#0F1F18" stroke="#226341" stroke-width="1.1"/>
+  <text x="256" y="268" fill="#E2E8F0" font-size="12" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem_apply</text>
 
-  <rect x="336" y="244" width="124" height="32" rx="6" fill="#162238" stroke="#1E3A5F"/>
-  <text x="398" y="264" fill="#E2E8F0" font-size="12" font-weight="600" text-anchor="middle">olem_verify</text>
+  <rect x="322" y="248" width="120" height="32" rx="6" fill="#0F1F18" stroke="#226341" stroke-width="1.1"/>
+  <text x="382" y="268" fill="#E2E8F0" font-size="12" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem_verify</text>
 
-  <rect x="470" y="244" width="128" height="32" rx="6" fill="#172554" stroke="#2563EB"/>
-  <text x="534" y="264" fill="#93C5FD" font-size="12" font-weight="600" text-anchor="middle">olem_impact</text>
+  <rect x="450" y="248" width="122" height="32" rx="6" fill="#102038" stroke="#2563EB" stroke-width="1.1"/>
+  <text x="511" y="268" fill="#93C5FD" font-size="12" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem_impact</text>
 
-  <rect x="608" y="244" width="148" height="32" rx="6" fill="#172554" stroke="#2563EB"/>
-  <text x="682" y="264" fill="#93C5FD" font-size="12" font-weight="600" text-anchor="middle">olem_code_mode</text>
+  <rect x="580" y="248" width="144" height="32" rx="6" fill="#102038" stroke="#2563EB" stroke-width="1.1"/>
+  <text x="652" y="268" fill="#93C5FD" font-size="12" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem_code_mode</text>
 
-  <rect x="768" y="244" width="252" height="32" rx="6" fill="#06281E" stroke="#059669"/>
-  <text x="894" y="264" fill="#6EE7B7" font-size="11.5" font-weight="600" text-anchor="middle">敏感凭据脱敏 · 日志折叠 · &gt;8KB FTS5 溢出</text>
+  <!-- Context Firewall Pill -->
+  <rect x="736" y="248" width="400" height="32" rx="6" fill="#0B1E15" stroke="#1E6B43" stroke-width="1.1"/>
+  <text x="936" y="268" fill="#7FDCA5" font-size="11.5" font-weight="600" text-anchor="middle">敏感路径阻断 · 凭据脱敏 · 日志蒸馏 · &gt;8 KB FTS5 溢出 · U 型重排</text>
+
+  <text x="64" y="298" fill="#787F78" font-size="11">绿色工具在全部模式（lite / full / ultra）启用，蓝色工具在 full / ultra 启用；响应按宿主预算（DSH 7.7 KB · AGY 9.5 KB · Codex 30 KB · Claude 46 KB）无损收敛。</text>
 
   <!-- Arrow Layer 2 -> Layer 3 -->
-  <line x1="540" y1="290" x2="540" y2="322" stroke="#34D399" stroke-width="2" marker-end="url(#arrowEmerald)"/>
+  <line x1="600" y1="312" x2="600" y2="340" stroke="#3CCF7F" stroke-width="2" marker-end="url(#archArrGreen)"/>
 
-  <!-- Layer 3: Daemon & Store -->
-  <rect x="40" y="326" width="1000" height="68" rx="12" fill="#0D1F1C" stroke="url(#emeraldBorder)" stroke-width="1.8"/>
-  <text x="60" y="352" fill="#34D399" font-size="14.5" font-weight="700">仓库级守护进程与共享存储 (olem-host Daemon + olem-store SQLite WAL)</text>
-  <text x="1020" y="352" fill="#6EE7B7" font-size="12" font-weight="600" text-anchor="end">多工作树共享 · 跨工作树 AST 缓存</text>
-  <text x="60" y="376" fill="#A7F3D0" font-size="12">Git Common-Dir 多工作树选主锁 · Unix Domain Socket · 单写队列 SQLite WAL · Porter + Trigram FTS5 · Session 读去重账本 · olem gain 双层遥测</text>
+  <!-- ================= LAYER 3: REPOSITORY DAEMON & WAL STORE ================= -->
+  <rect x="44" y="344" width="1112" height="72" rx="12" fill="#0C1712" stroke="url(#daemonBorder)" stroke-width="1.6"/>
+  <text x="64" y="370" fill="#3CCF7F" font-size="13.5" font-weight="700">LAYER 3 · 仓库级守护进程与持久化存储 (olem-host Daemon · olem-store SQLite WAL)</text>
+  <text x="1136" y="370" fill="#7FDCA5" font-size="11.5" font-weight="600" text-anchor="end">多工作树共享单份索引 · 支持 --global 跨仓动态路由</text>
+  <text x="64" y="395" fill="#B3B7B0" font-size="11.5">Git common-dir 选主锁 (flock / LockFileEx) · Unix Domain Socket / Named Pipe · SQLite WAL 单写队列 · Porter + Trigram 双分词 FTS5 · 交付确认读去重账本 · 双层遥测</text>
 
   <!-- Arrows Layer 3 -> Layer 4 -->
-  <line x1="158" y1="394" x2="158" y2="428" stroke="#34D399" stroke-width="1.6" marker-end="url(#arrowEmerald)"/>
-  <line x1="412" y1="394" x2="412" y2="428" stroke="#34D399" stroke-width="1.6" marker-end="url(#arrowEmerald)"/>
-  <line x1="668" y1="394" x2="668" y2="428" stroke="#34D399" stroke-width="1.6" marker-end="url(#arrowEmerald)"/>
-  <line x1="922" y1="394" x2="922" y2="428" stroke="#34D399" stroke-width="1.6" marker-end="url(#arrowEmerald)"/>
+  <line x1="175" y1="416" x2="175" y2="444" stroke="#3CCF7F" stroke-width="1.6" marker-end="url(#archArrGreen)"/>
+  <line x1="458" y1="416" x2="458" y2="444" stroke="#3CCF7F" stroke-width="1.6" marker-end="url(#archArrGreen)"/>
+  <line x1="741" y1="416" x2="741" y2="444" stroke="#3CCF7F" stroke-width="1.6" marker-end="url(#archArrGreen)"/>
+  <line x1="1024" y1="416" x2="1024" y2="444" stroke="#3CCF7F" stroke-width="1.6" marker-end="url(#archArrGreen)"/>
 
-  <!-- Layer 4: Core Subsystems (4 Columns) -->
+  <!-- ================= LAYER 4: CORE SUBSYSTEMS (4 COLUMNS) ================= -->
   <!-- Col 1: olem-graph -->
-  <rect x="40" y="432" width="236" height="176" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
-  <text x="56" y="458" fill="#38BDF8" font-size="14" font-weight="700">olem-graph 语法与影响面</text>
-  <text x="56" y="482" fill="#CBD5E1" font-size="11.5">• 10 语言 Tree-sitter + ast-grep</text>
-  <text x="56" y="502" fill="#CBD5E1" font-size="11.5">• L0 项目地图 / L1 符号大纲</text>
-  <text x="56" y="522" fill="#CBD5E1" font-size="11.5">• Rust / TS / SCIP 二跳调用图</text>
-  <text x="56" y="542" fill="#CBD5E1" font-size="11.5">• 函数内控制+数据流逆向切片</text>
-  <text x="56" y="562" fill="#CBD5E1" font-size="11.5">• Git 历史共变 (DTO↔SQL)</text>
-  <text x="56" y="588" fill="#64748B" font-size="11">Trigram 倒排索引 · OS 文件监听增量刷新</text>
+  <rect x="44" y="448" width="263" height="172" rx="10" fill="#10141A" stroke="#242D39" stroke-width="1.3"/>
+  <text x="60" y="473" fill="#58A6FF" font-size="13.5" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem-graph</text>
+  <text x="150" y="473" fill="#E2E8F0" font-size="13" font-weight="700">检索与影响面</text>
+  <text x="60" y="497" fill="#B3B7B0" font-size="11.5">• 10 语言 Tree-sitter + ast-grep</text>
+  <text x="60" y="517" fill="#B3B7B0" font-size="11.5">• L0 项目拓扑地图 / L1 符号大纲</text>
+  <text x="60" y="537" fill="#B3B7B0" font-size="11.5">• 多语言二跳调用图 + SCIP 精确叠加</text>
+  <text x="60" y="557" fill="#B3B7B0" font-size="11.5">• 函数内控制流 / 数据流逆向切片</text>
+  <text x="60" y="577" fill="#B3B7B0" font-size="11.5">• Git 历史共变挖掘（如 DTO ↔ SQL）</text>
+  <text x="60" y="603" fill="#787F78" font-size="10.5">FSEvents / inotify 增量刷新与租约回退</text>
 
   <!-- Col 2: olem-edit -->
-  <rect x="294" y="432" width="236" height="176" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
-  <text x="310" y="458" fill="#A78BFA" font-size="14" font-weight="700">olem-edit 事务化编辑</text>
-  <text x="310" y="482" fill="#CBD5E1" font-size="11.5">• 符号级替换与容错块替换</text>
-  <text x="310" y="502" fill="#CBD5E1" font-size="11.5">• 落盘前 Tree-sitter AST 门禁</text>
-  <text x="310" y="522" fill="#CBD5E1" font-size="11.5">• Prepared 事务日志 + fsync</text>
-  <text x="310" y="542" fill="#CBD5E1" font-size="11.5">• 三态冲突回滚与崩溃重启恢复</text>
-  <text x="310" y="562" fill="#CBD5E1" font-size="11.5">• 保留编码/换行/0755 可执行位</text>
-  <text x="310" y="588" fill="#64748B" font-size="11">语法损坏时目标文件零改动</text>
+  <rect x="327" y="448" width="263" height="172" rx="10" fill="#10141A" stroke="#242D39" stroke-width="1.3"/>
+  <text x="343" y="473" fill="#A78BFA" font-size="13.5" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem-edit</text>
+  <text x="424" y="473" fill="#E2E8F0" font-size="13" font-weight="700">原子事务编辑</text>
+  <text x="343" y="497" fill="#B3B7B0" font-size="11.5">• 行范围 + rev 乐观锁 / 符号级替换</text>
+  <text x="343" y="517" fill="#B3B7B0" font-size="11.5">• 落盘前 Tree-sitter AST 语法门禁</text>
+  <text x="343" y="537" fill="#B3B7B0" font-size="11.5">• Prepared 事务日志 + fsync + rename</text>
+  <text x="343" y="557" fill="#B3B7B0" font-size="11.5">• 崩溃重启哈希校验与精准事务回滚</text>
+  <text x="343" y="577" fill="#B3B7B0" font-size="11.5">• 无损保留字符编码、换行符与权限位</text>
+  <text x="343" y="603" fill="#787F78" font-size="10.5">语法或版本冲突时目标文件零字节改动</text>
 
   <!-- Col 3: olem-verify -->
-  <rect x="548" y="432" width="236" height="176" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
-  <text x="564" y="458" fill="#34D399" font-size="14" font-weight="700">olem-verify 隔离验证</text>
-  <text x="564" y="482" fill="#CBD5E1" font-size="11.5">• APFS clonefile CoW 快照隔离</text>
-  <text x="564" y="502" fill="#CBD5E1" font-size="11.5">• macOS Seatbelt / Linux Landlock</text>
-  <text x="564" y="522" fill="#CBD5E1" font-size="11.5">• 受影响测试集选择 + 并发污染检测</text>
-  <text x="564" y="542" fill="#CBD5E1" font-size="11.5">• 失败测试 ≤1.5 KB DAP 栈帧快照</text>
-  <text x="564" y="562" fill="#CBD5E1" font-size="11.5">• Ultra 并行变异测试 (4 变异/3s)</text>
-  <text x="564" y="588" fill="#64748B" font-size="11">并发修改自动标记 tainted</text>
+  <rect x="610" y="448" width="263" height="172" rx="10" fill="#10141A" stroke="#242D39" stroke-width="1.3"/>
+  <text x="626" y="473" fill="#3CCF7F" font-size="13.5" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem-verify</text>
+  <text x="722" y="473" fill="#E2E8F0" font-size="13" font-weight="700">快照隔离验证</text>
+  <text x="626" y="497" fill="#B3B7B0" font-size="11.5">• APFS clonefile / reflink CoW 快照</text>
+  <text x="626" y="517" fill="#B3B7B0" font-size="11.5">• macOS Seatbelt / Linux Landlock 围栏</text>
+  <text x="626" y="537" fill="#B3B7B0" font-size="11.5">• 默认禁网策略与受影响测试集筛选</text>
+  <text x="626" y="557" fill="#B3B7B0" font-size="11.5">• 失败用例附加 ≤1.5 KB DAP 栈帧快照</text>
+  <text x="626" y="577" fill="#B3B7B0" font-size="11.5">• ultra 模式核心模块并行变异测试</text>
+  <text x="626" y="603" fill="#787F78" font-size="10.5">原仓零污染 · 并发修改自动标记 tainted</text>
 
-  <!-- Col 4: olem-sandbox + sidecar -->
-  <rect x="802" y="432" width="238" height="176" rx="10" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
-  <text x="818" y="458" fill="#FBBF24" font-size="14" font-weight="700">Sandbox &amp; 可选推理侧车</text>
-  <text x="818" y="482" fill="#CBD5E1" font-size="11.5">• Oxc 转译 TS → QuickJS 独立进程</text>
-  <text x="818" y="502" fill="#CBD5E1" font-size="11.5">• 64MB JS / 128MB 双层托管堆配额</text>
-  <text x="818" y="522" fill="#CBD5E1" font-size="11.5">• 500ms 协作取消 / 650ms 强杀</text>
-  <text x="818" y="542" fill="#CBD5E1" font-size="11.5">• 可选 HTTP/1.1 本地侧车接入:</text>
-  <text x="818" y="562" fill="#94A3B8" font-size="11">  vLLM · SGLang · MLX · MindIE</text>
-  <text x="818" y="588" fill="#64748B" font-size="11">无侧车时自动隐藏 draft/warp_grep</text>
+  <!-- Col 4: olem-sandbox -->
+  <rect x="893" y="448" width="263" height="172" rx="10" fill="#10141A" stroke="#242D39" stroke-width="1.3"/>
+  <text x="909" y="473" fill="#F2C879" font-size="13.5" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem-sandbox</text>
+  <text x="1014" y="473" fill="#E2E8F0" font-size="13" font-weight="700">沙箱与推理侧车</text>
+  <text x="909" y="497" fill="#B3B7B0" font-size="11.5">• Oxc 转译 TS → 独立 QuickJS Worker</text>
+  <text x="909" y="517" fill="#B3B7B0" font-size="11.5">• 64 MB JS 堆 / 128 MB 进程双层配额</text>
+  <text x="909" y="537" fill="#B3B7B0" font-size="11.5">• 500 ms 协作式中断 / 650 ms 进程回收</text>
+  <text x="909" y="557" fill="#B3B7B0" font-size="11.5">• 可选本地 HTTP/1.1 推理侧车接入：</text>
+  <text x="909" y="577" fill="#8A918A" font-size="11" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">  vLLM · SGLang · MLX · MindIE</text>
+  <text x="909" y="603" fill="#787F78" font-size="10.5">未配置侧车时自动裁剪关联 Schema 字段</text>
+
+  <!-- Bottom CLI Entrypoint Strip -->
+  <rect x="44" y="630" width="1112" height="24" rx="6" fill="#0C0F14" stroke="#1C222B" stroke-width="1"/>
+  <text x="600" y="646" fill="#8A918A" font-size="11" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem-cli 统一二进制入口：setup · install · doctor · mcp · daemon · hook · explore · apply · verify · exec · gain · update · gc · audit-licenses</text>
 </svg>

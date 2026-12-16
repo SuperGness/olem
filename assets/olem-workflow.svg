@@ -1,0 +1,173 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 636" width="1200" height="636" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif">
+  <defs>
+    <linearGradient id="wfBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#08090B"/>
+      <stop offset="100%" stop-color="#0C0F14"/>
+    </linearGradient>
+    <pattern id="wfGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.8" fill="#FFFFFF" fill-opacity="0.045"/>
+    </pattern>
+    <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#3CCF7F"/>
+    </marker>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#58A6FF"/>
+    </marker>
+    <marker id="arrViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#A78BFA"/>
+    </marker>
+    <marker id="arrCoral" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#FF7B61"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="1" y="1" width="1198" height="634" rx="18" fill="url(#wfBg)" stroke="#1E242D" stroke-width="2"/>
+  <rect x="2" y="2" width="1196" height="632" rx="17" fill="url(#wfGrid)"/>
+
+  <!-- Header -->
+  <text x="44" y="42" fill="#F1F2ED" font-size="19" font-weight="700">端到端请求流转与确定性验证闭环</text>
+  <text x="342" y="42" fill="#787F78" font-size="12.5" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">Execution &amp; Verification Lifecycle</text>
+
+  <!-- Legend -->
+  <g transform="translate(766, 28)" font-size="11.5" fill="#B3B7B0">
+    <circle cx="8" cy="9" r="4" fill="#3CCF7F"/>
+    <text x="18" y="13">主干执行流</text>
+    <circle cx="104" cy="9" r="4" fill="#58A6FF"/>
+    <text x="114" y="13">防火墙与去重</text>
+    <circle cx="212" cy="9" r="4" fill="#A78BFA"/>
+    <text x="222" y="13">内存事务编辑</text>
+    <circle cx="318" cy="9" r="4" fill="#FF7B61"/>
+    <text x="328" y="13">门禁拦截回退</text>
+  </g>
+
+  <line x1="44" y1="62" x2="1156" y2="62" stroke="#1C222B" stroke-width="1.2"/>
+
+  <!-- ================= PHASE TIER 1: READ, ANALYZE & SANITIZE ================= -->
+  <text x="44" y="88" fill="#58A6FF" font-size="11" font-weight="700" letter-spacing="1" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">PHASE I · SESSION BOOTSTRAP, BATCHED RETRIEVAL &amp; CONTEXT FIREWALL</text>
+
+  <!-- STEP 01 -->
+  <rect x="44" y="102" width="334" height="186" rx="12" fill="#10141A" stroke="#242D39" stroke-width="1.4"/>
+  <rect x="60" y="118" width="66" height="20" rx="5" fill="#0D2217" stroke="#226341" stroke-width="1"/>
+  <text x="93" y="132" fill="#3CCF7F" font-size="10.5" font-weight="700" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">STEP 01</text>
+  <text x="362" y="132" fill="#787F78" font-size="11" text-anchor="end" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">Hook / MCP Init</text>
+
+  <text x="60" y="158" fill="#F1F2ED" font-size="15" font-weight="700">会话引导与守护进程就绪</text>
+  <text x="60" y="182" fill="#B3B7B0" font-size="12">• 注入 1~2 KB <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">L0</tspan> 项目地图（目录与核心入口符号）</text>
+  <text x="60" y="203" fill="#B3B7B0" font-size="12">• 按 Git <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">common-dir</tspan> 选主连接单写 WAL 守护进程</text>
+  <text x="60" y="224" fill="#B3B7B0" font-size="12">• 多工作树共享同一份 FTS5 倒排索引与 AST 缓存</text>
+  <text x="60" y="245" fill="#B3B7B0" font-size="12">• 按运行模式暴露精简工具集（Schema ≤ 2.5 KB）</text>
+
+  <rect x="60" y="258" width="302" height="19" rx="4" fill="#0B0E12"/>
+  <text x="68" y="271.5" fill="#3CCF7F" font-size="10.5" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">L0 构建 ~12 ms · 免除盲目枚举目录树</text>
+
+  <!-- Arrow 01 -> 02 -->
+  <line x1="378" y1="195" x2="424" y2="195" stroke="#3CCF7F" stroke-width="1.8" marker-end="url(#arrGreen)"/>
+  <text x="401" y="185" fill="#787F78" font-size="10" text-anchor="middle">批量请求</text>
+
+  <!-- STEP 02 -->
+  <rect x="430" y="102" width="348" height="186" rx="12" fill="#10141A" stroke="#242D39" stroke-width="1.4"/>
+  <rect x="446" y="118" width="66" height="20" rx="5" fill="#0D2217" stroke="#226341" stroke-width="1"/>
+  <text x="479" y="132" fill="#3CCF7F" font-size="10.5" font-weight="700" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">STEP 02</text>
+  <text x="762" y="132" fill="#787F78" font-size="11" text-anchor="end" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">explore · impact · code_mode</text>
+
+  <text x="446" y="158" fill="#F1F2ED" font-size="15" font-weight="700">并发检索、波及分析与沙箱编排</text>
+  <text x="446" y="182" fill="#B3B7B0" font-size="12">• 单次并发 ≤20 条词法/正则/AST 查询与 ≤40 份大纲</text>
+  <text x="446" y="203" fill="#B3B7B0" font-size="12">• 二跳精确/推断调用边、受影响测试、逆向切片、共变</text>
+  <text x="446" y="224" fill="#B3B7B0" font-size="12">• QuickJS 只读沙箱支持单次往返执行多步 TS 编排</text>
+  <text x="446" y="245" fill="#B3B7B0" font-size="12">• 交付确认后登记会话已读账本，未变行仅回缓存提示</text>
+
+  <rect x="446" y="258" width="316" height="19" rx="4" fill="#0B0E12"/>
+  <text x="454" y="271.5" fill="#3CCF7F" font-size="10.5" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">附带源码版本锁 rev · 同版本二读字节 −98.9%</text>
+
+  <!-- Arrow 02 -> 03 -->
+  <line x1="778" y1="195" x2="824" y2="195" stroke="#58A6FF" stroke-width="1.8" marker-end="url(#arrBlue)"/>
+  <text x="801" y="185" fill="#787F78" font-size="10" text-anchor="middle">原始响应</text>
+
+  <!-- STEP 03 -->
+  <rect x="830" y="102" width="326" height="186" rx="12" fill="#0E1520" stroke="#1E446B" stroke-width="1.5"/>
+  <rect x="846" y="118" width="66" height="20" rx="5" fill="#0F2642" stroke="#2563EB" stroke-width="1"/>
+  <text x="879" y="132" fill="#58A6FF" font-size="10.5" font-weight="700" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">STEP 03</text>
+  <text x="1140" y="132" fill="#58A6FF" font-size="11" text-anchor="end" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem-firewall</text>
+
+  <text x="846" y="158" fill="#F1F2ED" font-size="15" font-weight="700">上下文防火墙净化与预算收敛</text>
+  <text x="846" y="182" fill="#B3B7B0" font-size="12">• 阻断 <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">.env*</tspan> 与私钥读取，实时脱敏 API Key / Token</text>
+  <text x="846" y="203" fill="#B3B7B0" font-size="12">• 按宿主窗口裁剪（DSH 7.7 KB ~ Claude 46 KB）</text>
+  <text x="846" y="224" fill="#B3B7B0" font-size="12">• 超预算切片生成可复用 <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">read_files</tspan> 续读请求</text>
+  <text x="846" y="245" fill="#B3B7B0" font-size="12">• &gt;8 KB 长输出转存 FTS5，返回摘要与 <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">spill_id</tspan></text>
+
+  <rect x="846" y="258" width="294" height="19" rx="4" fill="#090E16"/>
+  <text x="854" y="271.5" fill="#58A6FF" font-size="10.5" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">U 型注意力重排 · 实测 1,136 次调用 0 硬截断</text>
+
+  <!-- ================= S-CONNECTOR PHASE I -> PHASE II ================= -->
+  <path d="M 993 288 L 993 316 L 22 316 L 22 463 L 40 463" fill="none" stroke="#A78BFA" stroke-width="1.8" marker-end="url(#arrViolet)"/>
+  <rect x="384" y="303" width="432" height="26" rx="13" fill="#151224" stroke="#4C3585" stroke-width="1.2"/>
+  <text x="600" y="320" fill="#DDD6FE" font-size="11.5" font-weight="600" text-anchor="middle">模型基于完整波及面与源码版本 rev 提交多文件编辑请求 (olem_apply)</text>
+
+  <!-- ================= PHASE TIER 2: TRANSACTIONAL EDIT & ISOLATED VERIFY ================= -->
+  <text x="44" y="354" fill="#3CCF7F" font-size="11" font-weight="700" letter-spacing="1" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">PHASE II · AST-GATED TRANSACTIONAL EDIT &amp; COW ISOLATED VERIFICATION</text>
+
+  <!-- STEP 04 -->
+  <rect x="44" y="368" width="334" height="190" rx="12" fill="#13111C" stroke="#463578" stroke-width="1.4"/>
+  <rect x="60" y="384" width="66" height="20" rx="5" fill="#1E1638" stroke="#6D4AFF" stroke-width="1"/>
+  <text x="93" y="398" fill="#A78BFA" font-size="10.5" font-weight="700" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">STEP 04</text>
+  <text x="362" y="398" fill="#A78BFA" font-size="11" text-anchor="end" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">In-Memory Gate</text>
+
+  <text x="60" y="424" fill="#F1F2ED" font-size="15" font-weight="700">乐观锁校验与落盘前 AST 门禁</text>
+  <text x="60" y="448" fill="#B3B7B0" font-size="12">• 逐文件核对 <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">rev</tspan>，外部已并发改动则立即拒绝</text>
+  <text x="60" y="469" fill="#B3B7B0" font-size="12">• 内存合并行范围或符号级补丁，保持编码与换行</text>
+  <text x="60" y="490" fill="#B3B7B0" font-size="12">• Tree-sitter 增量解析，拦截新增 <tspan fill="#FF8A6E" font-family="'SF Mono', 'JetBrains Mono', monospace">ERROR / MISSING</tspan></text>
+  <text x="60" y="511" fill="#B3B7B0" font-size="12">• 门禁失败立即中止事务，附错误上下文退回模型</text>
+
+  <rect x="60" y="525" width="302" height="19" rx="4" fill="#1C1114" stroke="#5C2626" stroke-width="0.8"/>
+  <text x="68" y="538.5" fill="#FF8A6E" font-size="10.5" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">语法损坏 ~10 ms 拦截 · 所有目标文件零改动</text>
+
+  <!-- Arrow 04 -> 05 -->
+  <line x1="378" y1="463" x2="424" y2="463" stroke="#3CCF7F" stroke-width="1.8" marker-end="url(#arrGreen)"/>
+  <text x="401" y="453" fill="#3CCF7F" font-size="10" font-weight="600" text-anchor="middle">门禁通过</text>
+
+  <!-- STEP 05 -->
+  <rect x="430" y="368" width="322" height="190" rx="12" fill="#10141A" stroke="#242D39" stroke-width="1.4"/>
+  <rect x="446" y="384" width="66" height="20" rx="5" fill="#0D2217" stroke="#226341" stroke-width="1"/>
+  <text x="479" y="398" fill="#3CCF7F" font-size="10.5" font-weight="700" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">STEP 05</text>
+  <text x="736" y="398" fill="#787F78" font-size="11" text-anchor="end" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem-edit WAL Txn</text>
+
+  <text x="446" y="424" fill="#F1F2ED" font-size="15" font-weight="700">可恢复事务日志与原子落盘</text>
+  <text x="446" y="448" fill="#B3B7B0" font-size="12">• <tspan fill="#3CCF7F" font-family="'SF Mono', 'JetBrains Mono', monospace">1. prepare</tspan>：记录变更前后哈希与事务日志</text>
+  <text x="446" y="469" fill="#B3B7B0" font-size="12">• <tspan fill="#3CCF7F" font-family="'SF Mono', 'JetBrains Mono', monospace">2. fsync</tspan>：暂存文件刷盘并保留可执行权限位</text>
+  <text x="446" y="490" fill="#B3B7B0" font-size="12">• <tspan fill="#3CCF7F" font-family="'SF Mono', 'JetBrains Mono', monospace">3. check &amp; rename</tspan>：复核基线后原子替换</text>
+  <text x="446" y="511" fill="#B3B7B0" font-size="12">• 异常崩溃重启后仅回滚本事务，保留他人修改</text>
+
+  <rect x="446" y="525" width="290" height="19" rx="4" fill="#0B0E12"/>
+  <text x="454" y="538.5" fill="#3CCF7F" font-size="10.5" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">三态冲突核对 · 同步签发新一代文件 rev</text>
+
+  <!-- Arrow 05 -> 06 -->
+  <line x1="752" y1="463" x2="798" y2="463" stroke="#3CCF7F" stroke-width="1.8" marker-end="url(#arrGreen)"/>
+  <text x="775" y="453" fill="#787F78" font-size="10" text-anchor="middle">内联验证</text>
+
+  <!-- STEP 06 -->
+  <rect x="804" y="368" width="352" height="190" rx="12" fill="#0C1612" stroke="#1E563B" stroke-width="1.5"/>
+  <rect x="820" y="384" width="66" height="20" rx="5" fill="#0D291B" stroke="#3CCF7F" stroke-width="1"/>
+  <text x="853" y="398" fill="#3CCF7F" font-size="10.5" font-weight="700" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">STEP 06</text>
+  <text x="1140" y="398" fill="#3CCF7F" font-size="11" text-anchor="end" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem_verify</text>
+
+  <text x="820" y="424" fill="#F1F2ED" font-size="15" font-weight="700">写时复制快照与系统写围栏验证</text>
+  <text x="820" y="448" fill="#B3B7B0" font-size="12">• 构建 APFS <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">clonefile</tspan> / Linux <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">reflink</tspan> 隔离副本</text>
+  <text x="820" y="469" fill="#B3B7B0" font-size="12">• 启用 Seatbelt / Landlock 写围栏与默认禁网策略</text>
+  <text x="820" y="490" fill="#B3B7B0" font-size="12">• 折叠构建与通过噪音（−96.9%），附加 DAP 栈帧</text>
+  <text x="820" y="511" fill="#B3B7B0" font-size="12">• <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">ultra</tspan> 模式并行运行变异测试，检出伪通过断言</text>
+
+  <rect x="820" y="525" width="320" height="19" rx="4" fill="#08100C"/>
+  <text x="828" y="538.5" fill="#3CCF7F" font-size="10.5" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">原工作区零构建污染 · 并发改动自动标记 tainted</text>
+
+  <!-- ================= CLOSED-LOOP FEEDBACK & COMPLETION RAIL ================= -->
+  <!-- Failure / Retry Feedback Loop from Step 06 back to Step 04 -->
+  <path d="M 936 558 L 936 596 L 211 596 L 211 562" fill="none" stroke="#FF7B61" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrCoral)"/>
+  <rect x="336" y="583" width="474" height="24" rx="12" fill="#1C1112" stroke="#5C2626" stroke-width="1"/>
+  <text x="573" y="599" fill="#FF9B85" font-size="11" font-weight="600" text-anchor="middle">验证失败闭环：提炼失败断言、DAP 局部变量快照与错误附近代码切片 → 迭代修复</text>
+
+  <!-- Pass Outcome Badge -->
+  <path d="M 1070 558 L 1070 581" fill="none" stroke="#3CCF7F" stroke-width="1.8"/>
+  <rect x="984" y="581" width="172" height="28" rx="14" fill="#0D2619" stroke="#3CCF7F" stroke-width="1.3"/>
+  <text x="1070" y="599" fill="#3CCF7F" font-size="11.5" font-weight="700" text-anchor="middle">✓ 验证通过 · 交付完成</text>
+</svg>

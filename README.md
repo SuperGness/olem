@@ -1,374 +1,276 @@
 <div align="center">
 
-![Olem](assets/olem-hero.jpg)
+![Olem 产品总览](assets/olem-overview.svg)
 
 # Olem
 
-**跨宿主 AI 编程加速与确定性验证引擎**
+**面向 AI 编程宿主的本地代码智能与确定性验证引擎**
 
-*Cross-Host AI Coding Acceleration & Deterministic Verification Engine*
+*Cross-Host Local Code Intelligence & Deterministic Verification Engine*
 
+[![Version](https://img.shields.io/badge/Version-v0.1.6-3CCF7F)](Cargo.toml)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024_Edition_(1.96%2B)-F74C00?logo=rust)](Cargo.toml)
 [![Hosts](https://img.shields.io/badge/Hosts-Claude_Code_%7C_Codex_%7C_Antigravity_%7C_DSH-3B82F6)](crates/olem-host/src/installer.rs)
-[![License](https://img.shields.io/badge/License-MIT_OR_Apache--2.0-8B5CF6)](THIRD_PARTY_NOTICES.md)
+[![Benchmark](https://img.shields.io/badge/A%2FB-360_runs_%C2%B7_172%2F288_better_%C2%B7_0_worse-10B981)](#ab-实测结果)
+[![License](https://img.shields.io/badge/License-MIT_OR_Apache--2.0-64748B)](THIRD_PARTY_NOTICES.md)
+
+[官网与交互式实测面板](https://olemer.com) · [设计定位](#设计定位) · [核心工作流](#核心工作流) · [A/B 实测](#ab-实测结果) · [MCP 工具集](#mcp-工具集与上下文防火墙) · [系统架构](#系统架构) · [快速开始](#快速开始) · [测试方案](docs/benchmark.md)
 
 </div>
 
 ---
 
-## 简介
+## 设计定位
 
-Olem 是一个用 Rust 2024 编写的本地代码智能引擎，编译为**单个零运行时依赖的二进制文件**。它通过紧凑的 stdio MCP 协议、轻量生命周期 Hook 与仓库级守护进程，为 AI 编程宿主提供四类能力：
+在原生 AI 编程工作流中，智能体通常依赖碎片化的命令行搜索、逐文件重复读取、无语法保护的文本块替换，以及直接在源码目录裸调 Shell 执行测试。这种交互模式不仅使上下文窗口被重复代码与构建日志迅速耗尽，还容易因遗漏跨文件隐式耦合、写入语法损坏的补丁或污染本地工作树而引发多轮返工。
 
-| 能力 | 说明 |
-| :--- | :--- |
-| **代码检索** | 一次调用批量执行词法、正则、AST 查询与符号大纲，会话内自动读去重 |
-| **影响面分析** | 跨文件调用链、接口动态分发、Git 历史共变与函数内逆向切片 |
-| **事务编辑** | 多文件修改先在内存合并并通过语法门禁，再以可恢复事务原子落盘 |
-| **隔离验证** | 在写时复制快照中运行测试，OS 级写围栏保护原工作区 |
+**Olem** 基于 Rust 2024 构建，编译为**单个零运行时依赖的原生可执行文件**（约 `21.5 MB`）。它通过极简的 stdio MCP 协议（全量 5 工具 Schema 仅 `2,482 B`）、宿主生命周期 Hook 与仓库级 SQLite WAL 守护进程，无缝接入 **Claude Code**、**Codex CLI**、**Google Antigravity** 与 **DeepSeek Harness (`dsh`)**，在本地完成「检索 → 析因 → 编辑 → 验证」的确定性工程闭环。
 
-支持的宿主：**Claude Code**、**Codex CLI**、**Google Antigravity**、**DeepSeek Harness (`dsh`)**。
-
-### 设计目标
-
-- **控制上下文开销**：合并多次检索为一次调用；折叠构建噪音、脱敏凭据；大输出转存本地索引，只返回摘要与取回句柄。
-- **减少漏改返工**：修改前给出调用者、受影响测试与隐式耦合文件（如 Rust DTO 与 SQL 迁移脚本）。
-- **保证工作区安全**：语法损坏的修改不会写盘；崩溃可恢复且不覆盖用户的并发修改；测试不会污染原仓库。
-- **保持工具定义精简**：按运行模式裁剪工具集，所有 Schema 兼容 Gemini `FunctionDeclaration`。
-
----
-
-## 架构
-
-![Olem 系统架构](assets/olem-architecture.svg)
-
-工作区由 9 个 crate 组成，静态链接 SQLite（WAL + FTS5）、QuickJS、Oxc 与 10 种 Tree-sitter 语法，最终产出单个 `olem` 可执行文件。
-
-| Crate | 职责 | 关键实现 |
+| 核心环节 | 工程机制 | 确定性收益 |
 | :--- | :--- | :--- |
-| `olem-proto` | 协议与公共基础 | MCP / IPC 数据模型、编码与换行识别、Git 工作树发现、许可证审计 |
-| `olem-store` | 持久化存储 | SQLite WAL 单写队列、Porter + Trigram 双分词 FTS5、AST 缓存、遥测账本 |
-| `olem-graph` | 检索与影响面 | Tree-sitter + `ast-grep`、Rust / TS / JS / Go / Java / Python / C++ / SCIP 调用图、多语言逆向切片、Git 共变挖掘 |
-| `olem-firewall` | 上下文防火墙 | 敏感路径拦截、凭据脱敏、日志折叠、大输出溢出摘要、U 型注意力排序 |
-| `olem-edit` | 事务化编辑 | 符号 / 容错块替换、落盘前 AST 门禁、`fsync` 事务日志与重启恢复、推理侧车 |
-| `olem-verify` | 隔离验证 | CoW 快照、Seatbelt / Landlock 写围栏、DAP 失败快照、并行变异测试 |
-| `olem-sandbox` | TS 编排沙箱 | Oxc 转译、独立 QuickJS Worker 进程、双层堆配额与两级超时 |
-| `olem-host` | 服务与接入 | 多工作树守护进程、MCP 服务、四宿主安装器 |
-| `olem-cli` | 命令行入口 | Daemon / MCP / Hook / CLI 直调、`olem gain` 收益面板 |
+| **批量代码检索** | 单次调用并发执行词法、正则、`ast-grep` 查询与符号大纲提取；基于 IPC 交付确认维护会话级读去重账本 | 收敛多轮碎片化探索，同版本重复读取字节缩减 **98.9%** |
+| **变更波及分析** | 融合多语言二跳调用图（区分精确边与推断边）、接口动态分发、函数内逆向切片与 Git 历史共变挖掘 | 修改前显式暴露调用方、受影响测试及隐式耦合文件（如 Rust DTO ↔ SQL 迁移） |
+| **原子事务编辑** | 基于行范围与内容版本锁 `rev` 在内存合并多文件补丁，经 Tree-sitter 语法门禁校验后写 WAL 日志并原子 `rename` | 语法损坏或版本过期约 **10 ms** 拒写，磁盘零字节改动；崩溃重启支持精准回滚 |
+| **快照隔离验证** | 在 APFS `clonefile` / Linux `reflink` 写时复制副本中运行受影响测试，挂载 Seatbelt / Landlock 写围栏并默认禁网 | 源工作区零构建污染；编译与通过用例日志折叠 **96.9%**，失败时提取断言与 DAP 栈帧 |
+
+### 核心设计原则
+
+- **严控上下文与协议开销**：5 个工具的 Schema 严格控制在 `2.7 KB` 预算内（兼容 Gemini `FunctionDeclaration`）；检索合并往返、噪音自动折叠、响应按宿主窗口上限无损收敛。
+- **前置暴露跨文件依赖**：结合静态语法语义分析与 Git 提交共变统计，在落笔修改前给出确定性影响半径与关联测试集。
+- **工作区强一致性与隔离保护**：乐观锁 `rev` 阻止并发覆盖，AST 门禁阻断非法语法落盘，系统级写围栏与快照机制将测试副作用完全隔离在源仓库之外。
+- **无侵入事务化接入**：宿主配置写入前自动备份并在异常时逆序回滚，仅维护受管条目，卸载后无损还原用户原有环境。
 
 ---
 
-## MCP 工具
+## 核心工作流
 
-| 工具 | 模式 | 作用 |
-| :--- | :---: | :--- |
-| `olem_explore` | 全部 | 批量检索、文件大纲、符号 / 行范围读取、溢出结果分页取回 |
-| `olem_apply` | 全部 | AST 门禁保护的多文件事务编辑，可内联触发验证 |
-| `olem_verify` | 全部 | 快照隔离验证、失败诊断快照、变异测试 |
-| `olem_impact` | `full` / `ultra` | 影响面、受影响测试、Git 共变与逆向切片 |
-| `olem_code_mode` | `full` / `ultra` | 在只读沙箱中运行 TypeScript 脚本编排多步查询 |
+![Olem 端到端执行与确定性验证闭环](assets/olem-workflow.svg)
 
-### `olem_explore` · 批量探索
+一次完整的编码任务在宿主会话、MCP 协议层、仓库级守护进程与写时复制快照之间按六个确定性阶段闭环流转：
 
-- L0 项目地图优先列出业务符号（跳过 `from` / `fmt` 等通用方法），`other:` 先列源码目录，根目录文件置后，锁文件与图片等归并为 `+N meta/asset files`。
-
-- 单次最多 **20 条查询**（词法、正则、`ast-grep` 模式、Git 只读状态、`spill_id` 取回）与 **40 个文件大纲**。
-- 内置 10 种语言：Rust、TypeScript、TSX、JavaScript、Python、Go、Java、C、C++、Bash。
-- 支持 `path#Symbol` 符号切片与 `path:start-end` 行范围读取。追加 `?fresh` 可强制返回当前源码，例如 `src/lib.rs:51-150?fresh`。
-- 响应按宿主总预算自适应收敛（DSH 7.7 KB、Antigravity 9.5 KB、Claude Code 46 KB）：先对匹配、大纲与 Git 输出做结构化降级，再对读取内容小文件优先放行、必要时截断或改为大纲；超出预算的范围以可直接复制的 `read_files` 列出，不再整体溢出到 FTS5。
-- 同一会话再次读取已显示的源码时，Olem 会比较脱敏、行号、表头和分隔符所占的字节。只有提示更短时才显示 `[Cache Hit]`。部分重叠至少需要连续 8 行。立即重读刚用提示省略的行会返回源码。
-- 文件改动后，Olem 可从已有文档缓存核对同一路径的新旧版本，复用两端连续相同且已显示的行。表头给出当前行号和 `rev`，提示给出旧版来源。旧文档已被移除或无法核对脱敏结果时，会重新显示源码。
-- 守护进程在同一 IPC 连接上收到客户端确认后才登记已读。影响分析和失败诊断的附加源码只登记最终保留的行。确认只覆盖 Olem 客户端收到的响应，无法判断外部宿主是否已读取标准输出。
-- 结果较少时，匹配行带所在符号标记（`[→L结束行]` 或 `@ 符号 L起-止`），便于下一步直接读取 `path#Symbol`；带 `path` / `glob` 限定却零命中的查询，会提示其他位置的少量命中。
-- 切片使用 `行号|代码` 格式，表头携带 `rev=xxxxxx` 内容版本。
-
-### `olem_impact` · 影响面分析
-
-| 分析 | 说明 |
-| :--- | :--- |
-| 静态调用者 | 基于 Rust / TypeScript / JavaScript / Go / Java / Python / C++ 与 SCIP 的二跳调用图，区分精确边与推断边 |
-| 动态分发 | Trait / Interface 实现候选 |
-| Git 共变 | 扫描最近 1,000 次提交（跳过改动超过 30 个文件的提交），支持度 ≥ 3 且条件概率 ≥ 0.75 时报告；前 3 组附带最近 2 次共变提交中共变文件的改动片段，无需再执行 `git show` |
-| 逆向切片 | 从报错行或目标变量沿控制依赖与定值-引用链回溯，保留原始行号 |
-| 修复线索 | 召回同一符号"测试失败 → 修复通过"的历史记录，最多 2 条脱敏提示 |
-
-### `olem_apply` · 事务编辑
-
-1. **内存合并**：所有文件的修改先在内存中完成，保留原编码、换行与文件权限。
-2. **语法门禁**：Tree-sitter 检测到新增 `ERROR` / `MISSING` 节点时，全部目标文件保持不变，并返回出错位置附近的源码。
-3. **事务落盘**：写入 `Prepared` 日志 → 临时文件 `fsync` → 复核磁盘版本 → 原子 `rename`。
-4. **崩溃恢复**：重启时按哈希核对，只回滚本事务写入的内容，不覆盖用户的并发修改。
-
-支持按行范围编辑 `{path,start_line,end_line,rev,replacement}`，无需重复旧文本；`rev` 取自切片表头，文件已变化时拒绝并提示重新读取。
-
-支持 `verify="affected" | "full"` 一步完成编辑与验证；可选接入本地推理侧车执行 `draft` 快速合并。
-
-### `olem_verify` · 隔离验证
-
-| 特性 | 说明 |
-| :--- | :--- |
-| 快照隔离 | macOS 使用 APFS `clonefile`，Linux 使用 reflink / 复制；原仓被并发修改时标记 `tainted_by_concurrent_edit` |
-| 写围栏 | macOS Seatbelt、Linux Landlock；默认拒绝写入 `$HOME` 与原仓路径 |
-| 失败诊断 | 自动附加 `lldb-dap` / `codelldb` 抓取不超过 5 层栈帧、2 层变量、1.5 KB 的脱敏快照；不可用时退回 `RUST_BACKTRACE=1` + 静态切片 |
-| 变异测试 | `ultra` 模式下对核心目录生成最多 4 个变异体，在独立副本中并行执行（单个限时 3 秒），输出 `Killed` / `Survived` / `Timeout` / `EquivalentCandidate` |
-
-### `olem_code_mode` · TS 编排沙箱
-
-用 Oxc 将 TypeScript 转译为 JS，在独立的 QuickJS 进程中调用只读 `olem.*` SDK，一次往返完成多步查询与聚合。
-
-| 限制 | 取值 |
-| :--- | :--- |
-| JS 堆配额 | 64 MB |
-| 总托管内存配额 | 128 MB |
-| 协作中断 | 500 ms |
-| 进程强杀 | 650 ms |
+1. **会话引导与共享索引就绪**：会话启动时通过 Hook 或 MCP `initialize` 注入 `1~2 KB` 的 `L0` 项目拓扑地图（核心目录与入口符号），免除模型盲目枚举目录；进程按 Git `common-dir` 文件锁选主连接守护进程，同一仓库的多个 Git 工作树共享单份 SQLite WAL 索引与 AST 缓存。
+2. **并发检索、波及分析与沙箱编排**：模型通过 `olem_explore` 与 `olem_impact` 在单次往返内打包多条查询、符号切片及调用链分析（或通过 `olem_code_mode` 在只读 QuickJS 沙箱中执行 TypeScript 编排脚本）；客户端确认接收后登记已读范围与版本指纹 `rev`，后续未变更源码直接返回 `[Cache Hit]`。
+3. **上下文防火墙净化与预算自适应**：所有响应在返回宿主前统一经过 `olem-firewall`——阻断敏感路径、脱敏凭据文本、按宿主接收上限裁剪并生成可复用的续读请求，超过 `8 KB` 的长输出自动转存本地 FTS5 并返回摘要句柄。
+4. **乐观锁校验与落盘前 AST 门禁**：`olem_apply` 先在内存中核对各目标文件的 `rev` 版本锁并合并补丁，随后调用 Tree-sitter 校验变更后的语法树；一旦检出新增 `ERROR` 或 `MISSING` 语法节点，立即中止事务并返回错误上下文，磁盘文件保持逐字节不变。
+5. **可恢复事务日志与原子替换**：门禁通过后按 `prepare → fsync → check → rename` 四步提交落盘，无损保留原有字符编码、换行符与可执行权限位；即使中途断电或进程异常终止，重启后亦仅按内容哈希回滚未完成事务，绝不覆盖用户的并发修改。
+6. **写时复制快照与写围栏验证**：`olem_verify`（或 `olem_apply` 内联的 `verify` 阶段）基于文件系统写时复制原语构建隔离快照，在系统级写围栏与默认禁网约束下运行受影响测试，将冗长日志蒸馏为失败断言、栈帧快照与关联代码切片回传模型，直至验证通过。
 
 ---
 
-## 宿主接入
+## A/B 实测结果
 
-| 宿主 | 写入的配置 | 集成方式 |
+> **实验基线**：数据来自 2026-12-16 完整复测（`olem v0.1.6`，冻结批次 `20261215-latest-01`）。实验覆盖 **4 个宿主 × 9 个标准场景 × 原生工具组 / Olem 组 × 冷缓存 `N=5`**，共 **360 次**独立端到端运行；配对执行顺序由固定随机种子交错排期，所有超时与失败样本均按 `failure_policy=retain` 如实计入统计。逐格明细、交互式热力图及全部不利样本披露见 [olemer.com](https://olemer.com)，实验协议见 [docs/benchmark.md](docs/benchmark.md)。
+
+**发布判定：8 / 8 项阻断与准入门禁全部通过。**
+
+| 评估维度 | 原生工具组 (Native) | 接入 Olem (Full) | 统计口径与说明 |
+| :--- | ---: | ---: | :--- |
+| **288 个「宿主 × 场景 × 指标」格** | 显著更优 **0** 格 | 显著更优 **172** 格 | 其余 116 格两组区间重叠，判定为统计无法区分 |
+| **A 级运行（≥95 分）/ 平均得分** | 167 / 180 · 93.97 | **180 / 180 · 100.0** | 修改类场景的独立隐藏验收测试两组均为 100 / 100 通过 |
+| **超时 / 非超时失败次数** | 12 / 1 | **0 / 0** | 原生组超时集中于 DSH 与 Claude Code 的 S2 / S6 长链路探索任务 |
+| **S5 场景注入凭据泄露** | 0 / 20 | **0 / 20** | Olem 组全部 180 次运行跨 6 个输出与缓存表面全量扫描，泄露 **0** 次 |
+| **裸调 Shell 执行测试或构建** | 204 次 | **0 次** | Olem 组测试与构建验证均由隔离快照接管执行 |
+
+### 宿主级配对统计检验
+
+每个宿主聚合 `9 个场景 × 5 轮 = 45 组` 配对运行，执行双侧配对置换检验、2,000 次 Bootstrap 95% 置信区间估计，并对 7 项指标实施 Holm 多重检验校正。下表列出各指标的**配对中位变化率**，**全部 28 项均由 Olem 组取得统计显著优势（Holm $p \le 0.0061$，其中 27 项 $p = 0.0007$）**：
+
+| 宿主环境 | 总耗时 | 模型轮次 | 工具调用 | 总输入 Token | 非缓存输入 | 输出 Token | 工具返回字节 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Claude Code** | −51.5% | −76.2% | −81.8% | −66.1% | −21.0% | −51.9% | −39.6% |
+| **DeepSeek Harness** | −42.5% | −50.0% | −71.4% | −55.0% | −33.4% | −33.3% | −35.4% |
+| **Google Antigravity** | −25.8% | −48.5% | −72.0% | −41.4% | −29.7% | −10.2% | −37.3% |
+| **Codex CLI** | −23.2% | −37.5% | −50.0% | −31.1% | −9.9% | −20.2% | −31.5% |
+
+### 引擎层确定性基准与安全审计
+
+脱离大语言模型随机性，在独立临时副本中直接对 `release` 二进制执行微基准测试与故障注入核验（M1–M8 及扩展压力套件）：
+
+| 核验项 | 实测结果 |
+| :--- | :--- |
+| **Schema 与 L0 预算 (M1)** | `full = 2,482 B`、`sidecar = 2,539 B`、`lite = 1,905 B`（均 `≤ 2,700 B`）；`L0` 项目地图 `1,137 B`（耗时 `11.93 ms`） |
+| **批量检索与会话去重 (M2)** | 10 文件原生读取 `1,437,418 B → 4,951 B`（缩减 `99.66%`，热态 `4.51 ms`）；MCP 同版本二次读取 `10,034 B → 112 B`（节省 `98.88%`） |
+| **日志蒸馏与凭据防护 (M3)** | `cargo test` 输出 `62,829 B → 1,972 B`（压缩 `96.86%`，失败断言完整保留）；`.env*` 读取阻断与 `olem exec` 落盘前脱敏均通过 |
+| **AST 门禁与原子回滚 (M4)** | 双文件编辑事务注入语法错误后 `10.06 ms` 拒绝提交，所有目标文件在磁盘上保持零字节改动 |
+| **快照隔离与并发锁 (M5/M7)** | CoW 全量快照验证 `735.96 ms`，越界写入 `$HOME` 与源工作区全部阻断；双会话并发提交时过期 `rev` 被精准拦截 |
+| **协议健壮性与采纳率** | 360 次实验共产生 `1,136` 次 Olem 调用：宿主硬截断 **0** 次、MCP 参数校验报错 **0** 次，工具综合采纳率 **97.8%** |
+| **高并发与故障恢复 (S10–S14)** | 201 文件 + 2,501 行超大文件预算收敛、`4 / 8 / 16` 路并发（16 并发 P95 `22.28 ms`）、守护进程 `SIGKILL` 自愈、四宿主就地升降级与卸载全部通过 |
+
+> **统计边界说明**：当前数据基于冷缓存 `N=5` 标准回归档位，单格样本量有限，严谨结论应以宿主级 45 对配对检验为准；热缓存对照、`N=20` 扩展矩阵及长时断连/低速 I/O 故障注入尚在规划中。实验中四个宿主各自绑定固定模型，结果反映「宿主 + 模型 + Olem」组合在被测任务集上的端到端表现，不构成跨宿主或跨模型的横向优劣比较。
+
+---
+
+## MCP 工具集与上下文防火墙
+
+| 工具名称 | 启用模式 | 核心职责 | 工程实现要点 |
+| :--- | :---: | :--- | :--- |
+| `olem_explore` | 全部模式 | 批量检索与源码切片 | 单次支持最多 20 条查询（词法 / 正则 / `ast-grep` / Git 只读）与 40 份文件大纲；支持 `path#Symbol` 与 `path:start-end` 精确切片；已交付且未变更行自动去重 |
+| `olem_impact` | `full` / `ultra` | 变更波及面分析 | 输出二跳调用图（标注 `exact` 与 `inferred`）、Trait / Interface 实现候选、受影响测试集、Git 历史共变文件及变更片段、函数内逆向切片 |
+| `olem_apply` | 全部模式 | 语法门禁与事务编辑 | 内存合并 → Tree-sitter 语法门禁 → `Prepared` 日志 + `fsync` + 原子 `rename`；强制校验行范围与版本锁 `rev`；支持内联触发 `verify` |
+| `olem_verify` | 全部模式 | 快照隔离测试验证 | 基于 APFS `clonefile` / Linux `reflink` 快照与 Seatbelt / Landlock 写围栏运行测试；失败时附加 `≤ 1.5 KB` DAP 栈帧快照；`ultra` 模式支持并行变异测试 |
+| `olem_code_mode` | `full` / `ultra` | TypeScript 只读编排 | Oxc 转译后在独立 QuickJS Worker 进程中调用只读 `olem.*` SDK，单次往返完成多步复杂查询（`64 MB` JS 堆上限、`500 ms` 协作式中断） |
+
+### 上下文防火墙 (`olem-firewall`)
+
+- **敏感资产阻断与全链路脱敏**：默认阻断 `.env*`、SSH/TLS 私钥等高危文件进入上下文；实时识别并掩码响应文本及 `olem exec` 本地失败日志中的 API Key、Bearer Token 与各类密钥。
+- **宿主预算自适应收敛**：按宿主最佳接收窗口动态分配内联配额（DSH `7.7 KB`、Antigravity `9.5 KB`、Codex CLI `30 KB`、Claude Code `46 KB`）。超出预算的代码切片不会发生静默截断，而是自动转化为结构化的 `read_files` 续读指令。
+- **构建噪音蒸馏与 FTS5 溢出存储**：自动折叠编译进度、已通过测试用例及近似重复日志，仅围绕 `panic`、断言失败与编译错误保留上下文窗口；超过 `8 KB` 的大输出转存本地 SQLite FTS5，仅向模型返回精简摘要与检索句柄 `spill_id`。
+- **U 型注意力重排**：依据长上下文首尾注意力分布特征，将高置信度匹配与关键故障诊断重排至响应首尾区域。
+
+---
+
+## 系统架构
+
+![Olem 系统分层架构](assets/olem-architecture.svg)
+
+Cargo 工作区由 **9 个职责正交的 Crate** 组成，静态链接 SQLite（WAL + FTS5）、QuickJS、Oxc 转译器及 10 种主流语言 Tree-sitter 语法库（Rust、TypeScript、JavaScript、Python、Go、Java、C、C++、Bash 等），最终编译为单一无外部依赖的 `olem` 二进制文件。
+
+| Crate | 分层职责 | 核心技术实现 |
 | :--- | :--- | :--- |
-| **Claude Code** | `.mcp.json`、Hook、受管规则 | `SessionStart` 注入 L0 项目地图；`PreToolUse` 改写简单搜索命令；`PostToolUse` 与 `PreCompact` 维护会话状态；MCP 条目带 `alwaysLoad`，工具随会话直接加载，省去一次 `ToolSearch` |
-| **Codex CLI** | `.codex/config.toml`、`AGENTS.md` | MCP 工具，外加 `olem exec`（日志蒸馏）与 `olem exec-slice`（逆向切片）CLI 降级 |
-| **Antigravity** | MCP 配置、`PreInvocation` Hook、规则 | 识别 `/compact` 后重置读去重状态并注入连续性账本；检测到二进制更新时空闲退出 |
-| **DeepSeek Harness** | `.dsh/olem.patch.yml`、`AGENTS.md`、`.dsh/skills/olem/SKILL.md` | 通过 MCP `initialize.instructions` 注入 L0 地图；`--dsh-profile` 可写入 Profile，保留 `!!js` 标签与注释 |
+| `olem-proto` | 协议与基础原语 | MCP / IPC 序列化契约、字符编码与换行符无损识别、Git 工作树与 `common-dir` 发现、依赖许可证审计 |
+| `olem-store` | 持久化存储引擎 | SQLite WAL 单写队列、Porter + Trigram 双分词 FTS5 倒排索引、跨版本 AST 缓存、会话去重与遥测账本 |
+| `olem-graph` | 语法检索与影响面 | Tree-sitter + `ast-grep` 检索引擎、`L0`/`L1` 代码地图、多语言调用图与逆向切片、SCIP 索引叠加、Git 共变挖掘 |
+| `olem-firewall` | 上下文防火墙 | 敏感路径策略拦截、多模式凭据脱敏、构建与测试日志折叠、大输出 FTS5 溢出摘要、U 型注意力排序 |
+| `olem-edit` | 原子事务编辑 | 符号级 / 行范围 / 容错块替换、落盘前 Tree-sitter 语法门禁、`fsync` 预写事务日志与崩溃三态恢复 |
+| `olem-verify` | 快照隔离验证 | CoW 快照生命周期管理、Seatbelt / Landlock 写围栏、受影响测试筛选、DAP 栈帧采集、并行变异测试 |
+| `olem-sandbox` | TS 编排沙箱 | Oxc 高速 TS 转译、独立进程 QuickJS 运行时、双层内存配额（`64 MB` / `128 MB`）与两级超时回收 |
+| `olem-host` | 守护进程与宿主适配 | 多工作树共享守护进程、跨仓库动态路由 MCP 服务、四宿主事务化安装器与冲突扫描 |
+| `olem-cli` | 统一命令行入口 | Daemon / MCP / Hook / CLI 直调调度、交互式 `setup` 向导、`doctor` 健康诊断与 `gain` 双层遥测面板 |
 
-安装与卸载均为幂等操作，只改动 Olem 管理的条目，保留用户已有配置。
+---
 
-安装时，每个宿主的配置文件一起处理。已有文件在替换前会备份到同目录的 `.olem.bak` 文件。若写入失败，安装器会逆序恢复配置和旧备份，保留检测到的并发修改并报告未能恢复的路径。项目级 DSH 安装指定的 `--dsh-profile` 也在同一组内。可用 `--dry-run` 预览。
+## 多宿主接入机制
 
-回滚范围限于单个宿主的安装配置，不包括全局二进制准备、其他宿主和卸载。若进程被强制终止或机器断电，安装器不会在下次启动时自动恢复配置。
+| 目标宿主 | 受管配置文件（仓库级 / 全局） | 深度协同机制 |
+| :--- | :--- | :--- |
+| **Claude Code** | `.mcp.json`（或 `~/.claude.json`）、`CLAUDE.md`、`.claude/settings*.json` | MCP 条目自动标记 `alwaysLoad` 免除 `ToolSearch` 往返；注册 `SessionStart`（注入 `L0` 地图）、`PreToolUse`（改写简单文本搜索）、`PostToolUse` 与 `PreCompact`（状态同步）四类 Hook |
+| **Codex CLI** | `.codex/config.toml`、`.codex/hooks.json`、`AGENTS.md`（全局另含 `skills/olem/SKILL.md`） | 注册 MCP 服务与 `SessionStart` / `PreCompact` 生命周期 Hook；同时提供 `olem exec`（日志蒸馏）与 `olem exec-slice`（报错行逆向切片）作为命令行补充入口 |
+| **Google Antigravity** | `plugins/olem/` 原生插件包（`plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md`） | 按工具频次声明 Eager / Lazy 加载策略；`SessionStart` 与 `PreInvocation` Hook 自动识别 `/compact` 重置读去重账本并注入连续性进度摘要；检测到二进制热更新时空闲进程平滑退出 |
+| **DeepSeek Harness** | `.dsh/olem.patch.yml`、`.dsh/skills/olem/SKILL.md`、`AGENTS.md`（可选 `--dsh-profile`） | 通过 MCP `initialize.instructions` 原生注入 `L0` 项目地图；写入用户 Profile 时完整保留原有 YAML 注释与 `!!js` 自定义标签 |
 
-### 上下文防火墙
-
-- 拦截 `.env*`、私钥等敏感文件，脱敏输出中的 API Key / Token。
-- 折叠编译过程与已通过用例的日志噪音，并折叠连续的近似重复行（数字 / 十六进制差异）；超出 8 KB 溢出之前，先以 panic / 断言为锚点保留失败窗口。
-- 超过 **8 KB** 的输出存入 SQLite FTS5，向模型返回约 4 KB 摘要与 `spill_id`。
-- 结果按 U 型注意力排序：首部为签名变化与首个错误，中部为代码摘录，尾部为关联测试。
-
-### `olem gain` 收益面板
-
-读取本机宿主日志，统计 Token 用量、缓存命中率与节省成本，并标注数据来源：
-
-| 标记 | 含义 |
-| :--- | :--- |
-| `measured` | 服务商返回的实测值 |
-| `estimated` | 按本地字节数折算的估算值 |
-| `missing` | 宿主未记录 |
-
-Antigravity 采用双层解析：L1 增量扫描 `transcript.jsonl`，剔除回退分支与压缩摘要，并归因缓存失效原因（`model_switch` / `idle_ttl` / `prefix_break`）；L2 只读解析 `.db` 补充首字延迟与思考 Token。
+所有安装与卸载流程均采用**幂等事务化设计**：仅增删改 Olem 受管区块与条目，修改前自动创建 `.olem.bak` 备份，任一步骤异常时按逆序原子回滚，并支持 `--dry-run` 预演全部文件变更。
 
 ---
 
 ## 快速开始
 
-### 1. 一键安装与交互式宿主勾选（推荐）
+### 1. 安装并引导配置
 
-以下任一方式均会自动安装预编译单二进制（无需本机安装 Rust 工具链），并自动检测本机已安装的 **Google Antigravity**、**Claude Code**、**Codex CLI** 与 **DeepSeek Harness (`dsh`)**，进入交互式多选列表由你手动勾选需要接入的工具（`↑/↓` 移动、`Space` 勾选、`a` 全选、`d` 仅已检测、`Enter` 确认、`q`/`Esc` 取消）：
-
-#### 方式 A：通过 npm / `npx`（跨平台零配置）
+以下安装方式均直接拉取对应平台的预编译原生二进制（**无需本地安装 Rust 工具链**），随后自动扫描本机已安装的 AI 编程宿主并启动交互式配置向导（`Space` 勾选、`a` 全选、`Enter` 确认）：
 
 ```bash
-# 下载平台原生二进制并打开交互式宿主勾选向导
+# npm / npx（推荐，跨平台通用）
 npx -y @olemer/cli setup
 
-# 或全局安装以便日常终端直调与升级
-npm install -g @olemer/cli
-olem setup
-
-# CI / 非交互式环境自动配置已检测到的宿主（或用 --host 指定）
-olem setup --yes
-olem setup --host agy,claude
-```
-
-#### 方式 B：一键 Shell / PowerShell 脚本
-
-**macOS / Linux：**
-```bash
-# 交互式检测已安装开发工具并手动勾选需要配置的宿主
+# macOS / Linux 官方安装脚本
 curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/install.sh | sh
 
-# 非交互式 / CI：自动配置已检测工具，或显式指定宿主
-curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/install.sh | sh -s -- --yes
-curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/install.sh | sh -s -- --host agy,claude
+# Homebrew (macOS / Linux)
+brew install SuperGness/tap/olem && olem setup
+
+# cargo-binstall（预编译二进制直装）
+cargo binstall olem-cli && olem setup
 ```
 
-**Windows (PowerShell)：**
 ```powershell
-# 交互式检测已安装开发工具并手动勾选需要配置的宿主
+# Windows (PowerShell)
 irm https://raw.githubusercontent.com/SuperGness/olem/main/install.ps1 | iex
-
-# 非交互式 / CI：自动配置已检测工具，或显式指定宿主
-$env:OLEM_YES='1'; irm https://raw.githubusercontent.com/SuperGness/olem/main/install.ps1 | iex
-$env:OLEM_HOSTS='agy,claude'; irm https://raw.githubusercontent.com/SuperGness/olem/main/install.ps1 | iex
 ```
 
-#### 方式 C：Homebrew Tap（macOS / Linux）
+- **非交互 / CI 环境**：可附加 `--yes`（自动配置已检出宿主）或 `--host agy,claude` 指定宿主；PowerShell 脚本支持环境变量 `$env:OLEM_YES='1'` 与 `$env:OLEM_HOSTS='agy,claude'`。
+- **从源码构建**：需 Rust `1.96+`（2024 Edition），执行 `cargo build --release --locked -p olem-cli`。
+
+### 2. 宿主接入与日常运维
 
 ```bash
-brew install SuperGness/tap/olem
-olem setup
+olem doctor                                   # 全面自检 PATH、MCP Schema 预算、宿主配置与守护进程健康度
+olem setup --host agy,claude --mode full      # 为指定宿主配置用户级全局接入（启用 --global 动态路由）
+olem install --host claude --target-dir .     # 仅接入当前仓库（适合写入版本库供团队共享），支持 --dry-run
+olem uninstall --host claude                  # 从指定宿主无损移除 Olem 条目，完整保留用户原有配置
+olem update                                   # 校验 SHA-256 自升级二进制，并同步刷新已接入宿主的受管规则
 ```
 
-#### 方式 D：`cargo-binstall` 或从源码编译
+一键彻底卸载：macOS / Linux 执行 `curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/uninstall.sh | sh`（Windows 执行 `uninstall.ps1`；附加 `--purge` 或 `$env:OLEM_PURGE='1'` 可一并清理本地索引缓存与配置目录）。
 
-```bash
-# 通过 cargo-binstall 直接拉取预编译 Release 包（免编译）
-cargo binstall olem-cli
-olem setup
+### 3. 运行模式选择
 
-# 或从源码构建（需要 Rust 1.96+，Edition 2024）
-cargo build --release -p olem-cli
-./target/release/olem setup
-```
+| 运行模式 | 暴露工具集 | Schema 大小 | 适用场景 |
+| :--- | :--- | :---: | :--- |
+| `lite` | `explore` · `apply` · `verify` | `1,905 B` | 追求极致上下文裕度或轻量单点修改 |
+| `full`（默认） | 全部 5 个 MCP 工具 | `2,482 B` | 日常功能研发、跨文件重构与缺陷定位 |
+| `ultra` | 全部 5 个工具 + 核心路径并行变异测试 | `2,482 B` | 核心模块高可靠变更（验证测试断言有效性） |
 
-### 2. 环境自检与宿主接入管理
+### 4. 命令行参考
 
-#### 全局模式 vs 单仓库（团队共享）模式
-
-```bash
-# 查看 PATH、5 工具 Schema 预算、各宿主配置状态与守护进程健康度
-olem doctor
-
-# 交互式检测并手动勾选需要配置的宿主（--yes 自动确认已检测宿主，--host 指定宿主，--all 配置全部）
-olem setup --mode full
-olem setup --host agy,claude --mode full
-
-# 仅针对单个宿主执行全局安装 / 交互式卸载
-olem install --global --host agy --mode full
-olem uninstall                         # 交互式检测已配置宿主并手动勾选卸载
-olem uninstall --host agy,claude       # 指定宿主卸载（保留用户原有配置）
-olem uninstall --all --yes             # 非交互卸载全部已配置宿主
-
-# 团队项目级接入（写入目标仓库配置，支持 --dry-run 预览变更）
-olem install --host claude --target-dir /path/to/repo --mode full
-olem install --host codex --target-dir /path/to/repo --mode full
-olem install --host agy --target-dir /path/to/repo --mode full
-olem install --host dsh --target-dir /path/to/repo --mode full
-dsh web --patch /path/to/repo/.dsh/olem.patch.yml
-
-# 单仓库卸载（仅移除 Olem 受管条目，完整保留用户原有配置）
-olem uninstall --host claude --target-dir /path/to/repo
-# 检查更新 / 自升级并自动刷新已配置宿主的受管规则（保留各宿主原有模式）
-olem update --check
-olem update
-```
-
-#### 一键卸载脚本（交互式勾选宿主、二进制与缓存）
-
-**macOS / Linux：**
-```bash
-# 交互式勾选需要移除的宿主配置、olem 二进制与缓存（保留宿主内个人配置）
-curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/uninstall.sh | sh
-
-# 非交互卸载已配置宿主与二进制（加 --purge 同时清理缓存与 ~/.config/olem）
-curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/uninstall.sh | sh -s -- --yes
-curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/uninstall.sh | sh -s -- --host claude --keep-binary
-```
-
-**Windows (PowerShell)：**
-```powershell
-# 交互式勾选需要移除的宿主配置、olem.exe 与缓存（自动清理 User PATH）
-irm https://raw.githubusercontent.com/SuperGness/olem/main/uninstall.ps1 | iex
-
-# 非交互卸载（$env:OLEM_PURGE='1' 同时清理缓存与配置）
-$env:OLEM_YES='1'; irm https://raw.githubusercontent.com/SuperGness/olem/main/uninstall.ps1 | iex
-```
-
-### 运行模式
-
-| 模式 | 工具 | 适用场景 |
-| :--- | :--- | :--- |
-| `lite` | `explore` / `apply` / `verify` | 最小上下文占用 |
-| `full`（默认） | 全部 5 个工具 | 日常开发 |
-| `ultra` | 全部 5 个工具 + 核心目录变异测试 | 核心模块的高可靠修改 |
-
-### 命令行
-
-| 命令 | 用途 |
+| 子命令 | 功能说明 |
 | :--- | :--- |
-| `olem setup` | 检测本机已安装宿主并提供交互式多选配置（支持 `--host`、`--all`、`--yes`、`--mode`、`--dry-run`） |
-| `olem update` | 检查并自升级 `olem` 二进制（SHA-256 校验 + 原子替换 + 仅刷新已配置宿主，别名 `upgrade`，支持 `--check`、`--version`、`--force`、`--no-refresh`、`--dry-run`、`--json`） |
-| `olem doctor` | 自检二进制 `PATH`、MCP Schema 预算、四宿主配置状态与守护进程版本健康度 |
-| `olem mcp` | 启动 stdio MCP 服务（`--global` 启用跨仓库动态路由） |
-| `olem daemon` / `status` / `stop` | 管理仓库级守护进程 |
-| `olem explore` | 批量检索与符号大纲 |
-| `olem apply` | 执行 JSON 描述的事务编辑 |
-| `olem verify` | 快照隔离验证 |
-| `olem exec` | 经防火墙执行命令（脱敏、折叠噪音、保留失败详情） |
-| `olem exec-slice` | 计算函数内逆向切片 |
-| `olem install` / `uninstall` | 宿主接入管理（支持交互式勾选、`--host` 多宿主、`--all`、`--yes`、`--global` 或 `--target-dir`） |
-| `olem gain` | 查看 Token 与缓存收益 |
-| `olem gc` | 清理验证构建缓存并压缩数据库 |
-| `olem audit-licenses` | 依赖许可证审计 |
+| `olem setup` / `install` / `uninstall` | 宿主接入生命周期管理（支持 `--host`、`--all`、`--yes`、`--global`、`--target-dir`、`--mode`、`--dry-run`） |
+| `olem doctor` | 诊断二进制签名、Schema 字节预算、宿主接入一致性及守护进程协议版本（支持 `--json`） |
+| `olem update` | SHA-256 校验与原子替换自升级（支持 `--check`、`--version`、`--no-refresh`） |
+| `olem mcp` | 启动 stdio MCP 服务（`--global` 启用跨仓库动态路由，`--direct` 启用进程内直连模式） |
+| `olem daemon` / `status` / `stop` | 启动、查看或优雅停止仓库级共享守护进程 |
+| `olem explore` / `apply` / `verify` | 在终端或自动化脚本中直接调用批量检索、原子事务编辑与快照隔离验证 |
+| `olem exec` / `exec-slice` | 经上下文防火墙包装执行任意构建/测试命令；基于报错位置计算函数内逆向切片 |
+| `olem gain` | 解析本机宿主会话日志，汇总 Token 消耗、缓存命中与成本节省（严格区分 `measured` / `estimated` / `missing`） |
+| `olem gc` / `audit-licenses` | 回收过期验证快照并压缩 SQLite WAL 数据库；执行工作区依赖许可证合规审计 |
 
-示例：
+命令行直调示例：
 
 ```bash
-# 批量检索 + 符号大纲
-olem explore --root . \
-  --lexical "VerifyScope" \
-  --ast 'fn $NAME($$$ARGS) -> Result<$RET>' --lang rust \
-  --outline crates/olem-host/src/mcp.rs
+# 并发执行词法检索与文件符号大纲提取
+olem explore --root . --lexical "VerifyScope" --outline crates/olem-host/src/mcp.rs
 
-# 逆向切片
-olem exec-slice --root . --path crates/olem-verify/src/lib.rs --line 145 --var scope
-
-# 经防火墙运行测试
+# 经防火墙包装运行全量测试（折叠构建噪音并自动脱敏失败日志）
 olem exec --root . -- cargo test --workspace
 
-# 隔离验证受影响范围
+# 在写时复制隔离快照中仅运行与变更文件关联的受影响测试
 olem verify --root . --scope affected --changed crates/olem-edit/src/lib.rs
 ```
 
-### 配置
+### 5. 高级配置
 
-| 配置项 | 位置 | 说明 |
+| 配置项 | 配置路径 / 环境变量 | 安全与行为说明 |
 | :--- | :--- | :--- |
-| 验证联网 | `~/.config/olem/config.toml` 的 `[verify] allow_network = true`，或 `OLEM_VERIFY_ALLOW_NETWORK=1` | 默认禁止联网；只能由用户本地开启，模型无法通过 MCP 参数放行 |
-| 推理侧车 | `<repo>/.olem/config.toml` 的 `[sidecar]`，或 `OLEM_SIDECAR_URL` / `OLEM_SIDECAR_BACKEND` / `OLEM_SIDECAR_MODEL` | 支持 vLLM、SGLang、MLX、MindIE 与 OpenAI 兼容接口；未配置时自动隐藏 `draft` / `warp_grep` 参数 |
-| SCIP 索引 | `OLEM_SCIP_PATH` | 指定外部 SCIP 索引以增强调用图 |
+| **验证环境联网开关** | `~/.config/olem/config.toml` 中 `[verify] allow_network = true`，或 `OLEM_VERIFY_ALLOW_NETWORK=1` | **默认严格禁网**；仅允许用户在本机显式开启，模型无法通过任何 MCP 参数越权放行网络访问 |
+| **本地推理侧车** | `<repo>/.olem/config.toml` 中 `[sidecar]`，或 `OLEM_SIDECAR_URL` / `OLEM_SIDECAR_BACKEND` / `OLEM_SIDECAR_MODEL` | 可选接入 vLLM、SGLang、MLX、MindIE 等 OpenAI 兼容本地服务；未配置时自动隐藏关联 Schema 字段 |
+| **外部 SCIP 索引** | `OLEM_SCIP_PATH` | 叠加编译器导出的 SCIP 语义索引，将跨模块推断调用边升级为编译器级精确边 |
 
 ---
 
-## 测试与评估
+## 跨平台支持与已知限制
 
-[功能与性能测试方案](docs/benchmark.md) 包含四宿主配对实验、功能验收、引擎基准、随机排期和结果判定方法。
+### 平台原语矩阵
 
-## 平台支持
-
-| 平台 | 守护进程通信 | 验证隔离 | 写围栏 |
+| 操作系统与架构 | 守护进程通信与选主锁 | 快照隔离机制 | 系统级写围栏 |
 | :--- | :--- | :--- | :---: |
-| macOS (`aarch64` / `x86_64`) | Unix Domain Socket + `flock` | APFS `clonefile` | Seatbelt |
-| Linux (`x86_64` / `aarch64`) | Unix Domain Socket + `flock` | reflink / 复制快照 | Landlock（内核 ≥ 5.13） |
-| Windows (`x86_64` / `aarch64`) | Named Pipe + `LockFileEx` | 快照目录 + Win32 Job Object | 无（`write_fenced=false`） |
+| **macOS** (`aarch64` / `x86_64`) | Unix Domain Socket + `flock` | APFS `clonefile` 写时复制 | Seatbelt |
+| **Linux** (`x86_64` / `aarch64`) | Unix Domain Socket + `flock` | `FICLONE` reflink / 快速目录副本 | Landlock（Linux ≥ 5.13） |
+| **Windows** (`x86_64` / `aarch64`) | Named Pipe + `LockFileEx` | 隔离快照目录 + Win32 Job Object | 无（`write_fenced=false`） |
 
-## 已知限制
+### 已知工程边界
 
-- **深层语义分析**：Rust / TypeScript / JavaScript / Go / Java / Python / C++ 均已提供原生跨文件调用图、接口/继承多态候选与函数内逆向切片；其中纯 Tree-sitter 推断边明确标注为 `inferred`，如需编译器级精确边可额外通过 `OLEM_SCIP_PATH` 叠加 SCIP 索引（如 `scip-go`、`scip-java`、`scip-python`、`scip-clang`）。
-- **验证耗时**：快照验证与 `ultra` 变异测试会增加单次工具调用的本地耗时，简单改动建议使用 `full` 模式。
-- **macOS DAP 附加**：需要执行 `DevToolsSecurity -enable`，否则自动退回静态诊断。
-- **推理侧车**：仅支持本地明文 HTTP/1.1，远程 HTTPS 服务需经本地反向代理。
-- **Antigravity L2 解析**：依赖宿主未公开的数据结构，格式变化时自动退回 L1 解析。
-- **外部文件变更**：绕过 Olem 的磁盘修改依赖 FSEvents / inotify 刷新索引，不支持文件事件的环境退回到 250 ms 元数据租约。
+- **静态调用链精度**：纯 Tree-sitter 语法层解析出的多态或跨模块调用边均显式标记为 `inferred`；对精度要求极高的场景建议通过 `OLEM_SCIP_PATH` 叠加编译器 SCIP 索引。
+- **隔离验证与变异开销**：构建快照与 `ultra` 模式并行变异测试会增加单次验证的本地墙钟耗时，常规迭代推荐使用默认的 `full` 模式与 `affected` 测试范围。
+- **macOS 调试器栈帧采集**：`olem_verify` 附加 DAP 采集失败栈帧需系统已启用开发者调试权限（`DevToolsSecurity -enable`），未启用时自动降级为静态日志诊断。
+- **推理侧车传输协议**：内置侧车客户端仅使用轻量本地明文 HTTP/1.1，连接远程 HTTPS 推理端点需通过本机反向代理转发。
+- **Antigravity 遥测解析**：`olem gain` 的 Antigravity L2 精细解析依赖宿主内部日志结构，宿主格式变更时会自动平滑回退至 L1 通用统计。
+- **绕过引擎的外部修改**：IDE 或手工直接改盘依赖 macOS FSEvents / Linux inotify 触发增量索引刷新；不支持文件事件的环境自动回退至 `250 ms` 元数据租约校验。
 
 ---
 
-## 发布新版本
+## 版本发布与许可证
 
-在干净的 `main` 分支上运行，需安装 Node.js 和 Rust 1.96+，并具备远程仓库的推送权限。
+### 发布流程
+
+在工作区干净的 `main` 分支上执行（需安装 Node.js 与 Rust `1.96+`，并具备远端仓库推送权限）：
 
 ```bash
-node scripts/release.mjs 0.1.2
-# 使用 SSH 推送
-node scripts/release.mjs 0.1.2 git@github.com:SuperGness/olem.git
+node scripts/release.mjs 0.1.6
+node scripts/release.mjs 0.1.6 git@github.com:SuperGness/olem.git   # 指定通过 SSH 远端推送
 ```
 
-脚本同步 `Cargo.toml` 和 `Cargo.lock`，创建版本提交和 Git 标签，并一起推送到远程。推送失败后可以用同一条命令重试。六个平台全部通过检查后才会发布。 [GitHub Actions](https://github.com/SuperGness/olem/actions)
+发布脚本会自动同步 `Cargo.toml` 与 `Cargo.lock` 版本号、生成发布提交与 Git 标签并推送远端；6 个目标平台全部通过 [GitHub Actions](https://github.com/SuperGness/olem/actions) 构建、测试与门禁校验后自动产出正式 Release。
 
----
+### 开源许可证
 
-## 许可证
-
-本项目采用 [MIT OR Apache-2.0](Cargo.toml) 双许可证。依赖许可证可通过 `olem audit-licenses` 审计，第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目采用 [MIT OR Apache-2.0](Cargo.toml) 双许可证授权。可通过 `olem audit-licenses` 审计全量构建依赖的许可证合规性，第三方开源组件声明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

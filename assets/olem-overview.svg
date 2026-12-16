@@ -1,0 +1,189 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#08090B"/>
+      <stop offset="55%" stop-color="#0B0E12"/>
+      <stop offset="100%" stop-color="#090C10"/>
+    </linearGradient>
+    <radialGradient id="coreGlow" cx="44%" cy="52%" r="42%">
+      <stop offset="0%" stop-color="#3CCF7F" stop-opacity="0.13"/>
+      <stop offset="55%" stop-color="#3CCF7F" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#3CCF7F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="emeraldStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3CCF7F"/>
+      <stop offset="100%" stop-color="#1E7A4C"/>
+    </linearGradient>
+    <linearGradient id="flowLeft" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#3CCF7F" stop-opacity="0.9"/>
+    </linearGradient>
+    <linearGradient id="flowRight" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3CCF7F" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#3CCF7F" stop-opacity="0.45"/>
+    </linearGradient>
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.85" fill="#FFFFFF" fill-opacity="0.05"/>
+    </pattern>
+  </defs>
+
+  <!-- Outer Instrument Frame -->
+  <rect x="1" y="1" width="1198" height="498" rx="18" fill="url(#bgGrad)" stroke="#1E242D" stroke-width="2"/>
+  <rect x="2" y="2" width="1196" height="496" rx="17" fill="url(#dotGrid)"/>
+  <rect x="2" y="2" width="1196" height="496" rx="17" fill="url(#coreGlow)"/>
+
+  <!-- Top Brand & Positioning Bar -->
+  <g transform="translate(44, 26)">
+    <!-- Official Nested Hexagon Mark -->
+    <rect x="0" y="0" width="48" height="48" rx="12" fill="#0D1913" stroke="#1E563B" stroke-width="1.2"/>
+    <g transform="translate(8, 8) scale(0.5)">
+      <path d="M32 5 55.5 18.5v27L32 59 8.5 45.5v-27z" fill="none" stroke="#3CCF7F" stroke-width="5" stroke-linejoin="round"/>
+      <path d="M32 19 43.5 25.5v13L32 45l-11.5-6.5v-13z" fill="#3CCF7F"/>
+    </g>
+
+    <text x="64" y="22" fill="#F1F2ED" font-size="25" font-weight="800" letter-spacing="1.5">OLEM</text>
+    <rect x="156" y="4" width="136" height="22" rx="6" fill="#0D1D15" stroke="#225E40" stroke-width="1"/>
+    <text x="224" y="19" fill="#3CCF7F" font-size="11.5" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">v0.1.6 · Rust 2024</text>
+
+    <text x="64" y="44" fill="#B3B7B0" font-size="13.5" font-weight="500">面向 AI 编程宿主的本地代码智能与确定性验证引擎</text>
+  </g>
+
+  <g text-anchor="end">
+    <text x="1156" y="46" fill="#3CCF7F" font-size="11.5" font-weight="700" letter-spacing="0.8" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">SINGLE NATIVE BINARY · ZERO RUNTIME DEPS</text>
+    <text x="1156" y="69" fill="#787F78" font-size="11.5" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">Schema ≤ 2.5 KB  |  SQLite WAL + FTS5  |  10 Tree-sitter Grammars</text>
+  </g>
+
+  <line x1="44" y1="92" x2="1156" y2="92" stroke="#1C222B" stroke-width="1.2"/>
+
+  <!-- ================= ZONE 1: AI HOSTS (LEFT) ================= -->
+  <text x="44" y="118" fill="#58A6FF" font-size="11" font-weight="700" letter-spacing="1" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">01 · MULTI-HOST ADAPTERS</text>
+
+  <!-- Host 1 -->
+  <rect x="44" y="132" width="264" height="54" rx="10" fill="#10141A" stroke="#232B36" stroke-width="1.2"/>
+  <text x="60" y="155" fill="#F1F2ED" font-size="13.5" font-weight="700">Claude Code</text>
+  <rect x="196" y="140" width="98" height="19" rx="5" fill="#0F2238" stroke="#1E446B" stroke-width="1"/>
+  <text x="245" y="153.5" fill="#58A6FF" font-size="10.5" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">MCP + 4 Hooks</text>
+  <text x="60" y="174" fill="#8A918A" font-size="11">alwaysLoad 免检索 · L0 注入 · 搜索改写</text>
+
+  <!-- Host 2 -->
+  <rect x="44" y="196" width="264" height="54" rx="10" fill="#10141A" stroke="#232B36" stroke-width="1.2"/>
+  <text x="60" y="219" fill="#F1F2ED" font-size="13.5" font-weight="700">Codex CLI</text>
+  <rect x="196" y="204" width="98" height="19" rx="5" fill="#0F2238" stroke="#1E446B" stroke-width="1"/>
+  <text x="245" y="217.5" fill="#58A6FF" font-size="10.5" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">MCP + Hooks</text>
+  <text x="60" y="238" fill="#8A918A" font-size="11">config.toml · hooks.json · olem exec</text>
+
+  <!-- Host 3 -->
+  <rect x="44" y="260" width="264" height="54" rx="10" fill="#10141A" stroke="#232B36" stroke-width="1.2"/>
+  <text x="60" y="283" fill="#F1F2ED" font-size="13.5" font-weight="700">Google Antigravity</text>
+  <rect x="196" y="268" width="98" height="19" rx="5" fill="#0F2238" stroke="#1E446B" stroke-width="1"/>
+  <text x="245" y="281.5" fill="#58A6FF" font-size="10.5" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">Native Plugin</text>
+  <text x="60" y="302" fill="#8A918A" font-size="11">plugins/olem · /compact 连续性账本</text>
+
+  <!-- Host 4 -->
+  <rect x="44" y="324" width="264" height="54" rx="10" fill="#10141A" stroke="#232B36" stroke-width="1.2"/>
+  <text x="60" y="347" fill="#F1F2ED" font-size="13.5" font-weight="700">DeepSeek Harness</text>
+  <rect x="196" y="332" width="98" height="19" rx="5" fill="#0F2238" stroke="#1E446B" stroke-width="1"/>
+  <text x="245" y="345.5" fill="#58A6FF" font-size="10.5" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">MCP + Overlay</text>
+  <text x="60" y="366" fill="#8A918A" font-size="11">olem.patch.yml · L0 指令 · Profile 合并</text>
+
+  <!-- Flow Curves Left -> Center -->
+  <path d="M 308 159 C 344 159, 344 255, 378 255" fill="none" stroke="url(#flowLeft)" stroke-width="1.8"/>
+  <path d="M 308 223 C 340 223, 344 255, 378 255" fill="none" stroke="url(#flowLeft)" stroke-width="1.8"/>
+  <path d="M 308 287 C 340 287, 344 255, 378 255" fill="none" stroke="url(#flowLeft)" stroke-width="1.8"/>
+  <path d="M 308 351 C 344 351, 344 255, 378 255" fill="none" stroke="url(#flowLeft)" stroke-width="1.8"/>
+  <circle cx="378" cy="255" r="4" fill="#3CCF7F"/>
+
+  <!-- ================= ZONE 2: OLEM CORE ENGINE (CENTER) ================= -->
+  <rect x="378" y="116" width="320" height="262" rx="14" fill="#0C1310" stroke="url(#emeraldStroke)" stroke-width="1.8"/>
+  <text x="538" y="141" fill="#3CCF7F" font-size="11" font-weight="700" letter-spacing="1.2" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">OLEM REPOSITORY ENGINE</text>
+  <text x="538" y="162" fill="#F1F2ED" font-size="15" font-weight="700" text-anchor="middle">本地守护进程与上下文防火墙</text>
+
+  <!-- Core Module A -->
+  <rect x="396" y="176" width="284" height="56" rx="9" fill="#101915" stroke="#1E4631" stroke-width="1"/>
+  <text x="410" y="197" fill="#7FDCA5" font-size="12.5" font-weight="700">上下文防火墙 · Context Firewall</text>
+  <text x="410" y="217" fill="#9CA39C" font-size="11">阻断敏感路径 · 凭据脱敏 · 日志蒸馏 · 宿主预算收敛</text>
+
+  <!-- Core Module B -->
+  <rect x="396" y="240" width="284" height="56" rx="9" fill="#101915" stroke="#1E4631" stroke-width="1"/>
+  <text x="410" y="261" fill="#7FDCA5" font-size="12.5" font-weight="700">多工作树共享存储 · Shared WAL Store</text>
+  <text x="410" y="281" fill="#9CA39C" font-size="11">SQLite WAL · 双分词 FTS5 · AST 缓存 · 会话读去重</text>
+
+  <!-- Core Module C -->
+  <rect x="396" y="304" width="284" height="56" rx="9" fill="#101915" stroke="#1E4631" stroke-width="1"/>
+  <text x="410" y="325" fill="#F2C879" font-size="12.5" font-weight="700">只读编排沙箱 · Code Mode Sandbox</text>
+  <text x="410" y="345" fill="#9CA39C" font-size="11">Oxc 转译 TS → QuickJS 独立进程 · 单次往返多步聚合</text>
+
+  <!-- Flow Curves Center -> Right -->
+  <circle cx="698" cy="255" r="4" fill="#3CCF7F"/>
+  <path d="M 698 255 C 732 255, 732 159, 766 159" fill="none" stroke="url(#flowRight)" stroke-width="1.8"/>
+  <path d="M 698 255 C 728 255, 732 223, 766 223" fill="none" stroke="url(#flowRight)" stroke-width="1.8"/>
+  <path d="M 698 255 C 728 255, 732 287, 766 287" fill="none" stroke="url(#flowRight)" stroke-width="1.8"/>
+  <path d="M 698 255 C 732 255, 732 351, 766 351" fill="none" stroke="url(#flowRight)" stroke-width="1.8"/>
+
+  <!-- ================= ZONE 3: 4 DETERMINISTIC CAPABILITIES (RIGHT) ================= -->
+  <text x="766" y="118" fill="#3CCF7F" font-size="11" font-weight="700" letter-spacing="1" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">02 · CLOSED-LOOP CAPABILITIES</text>
+  <text x="1156" y="118" fill="#787F78" font-size="11" text-anchor="end">查 · 析 · 改 · 验 确定性闭环</text>
+
+  <!-- Capability 1: Explore -->
+  <rect x="766" y="132" width="390" height="54" rx="10" fill="#10141A" stroke="#232B36" stroke-width="1.2"/>
+  <rect x="780" y="145" width="28" height="28" rx="7" fill="#0D2217" stroke="#226341" stroke-width="1"/>
+  <text x="794" y="164" fill="#3CCF7F" font-size="13" font-weight="700" text-anchor="middle">查</text>
+  <text x="820" y="154" fill="#F1F2ED" font-size="13.5" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem_explore</text>
+  <text x="928" y="154" fill="#B3B7B0" font-size="12.5" font-weight="600">批量代码检索与切片</text>
+  <text x="820" y="174" fill="#8A918A" font-size="11">单次并发 20 条词法 / 正则 / AST 查询 · 会话增量读去重</text>
+
+  <!-- Capability 2: Impact -->
+  <rect x="766" y="196" width="390" height="54" rx="10" fill="#10141A" stroke="#232B36" stroke-width="1.2"/>
+  <rect x="780" y="209" width="28" height="28" rx="7" fill="#0F2238" stroke="#1E4B7A" stroke-width="1"/>
+  <text x="794" y="228" fill="#58A6FF" font-size="13" font-weight="700" text-anchor="middle">析</text>
+  <text x="820" y="218" fill="#F1F2ED" font-size="13.5" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem_impact</text>
+  <text x="922" y="218" fill="#B3B7B0" font-size="12.5" font-weight="600">多维变更波及面分析</text>
+  <text x="820" y="238" fill="#8A918A" font-size="11">二跳精确/推断调用图 · 动态分发 · 逆向切片 · Git 共变</text>
+
+  <!-- Capability 3: Apply -->
+  <rect x="766" y="260" width="390" height="54" rx="10" fill="#10141A" stroke="#232B36" stroke-width="1.2"/>
+  <rect x="780" y="273" width="28" height="28" rx="7" fill="#1B1530" stroke="#4C3585" stroke-width="1"/>
+  <text x="794" y="292" fill="#A78BFA" font-size="13" font-weight="700" text-anchor="middle">改</text>
+  <text x="820" y="282" fill="#F1F2ED" font-size="13.5" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem_apply</text>
+  <text x="914" y="282" fill="#B3B7B0" font-size="12.5" font-weight="600">语法门禁与原子事务编辑</text>
+  <text x="820" y="302" fill="#8A918A" font-size="11">行号 + rev 乐观锁 · Tree-sitter 落盘校验 · 崩溃恢复</text>
+
+  <!-- Capability 4: Verify -->
+  <rect x="766" y="324" width="390" height="54" rx="10" fill="#10141A" stroke="#232B36" stroke-width="1.2"/>
+  <rect x="780" y="337" width="28" height="28" rx="7" fill="#0D2217" stroke="#226341" stroke-width="1"/>
+  <text x="794" y="356" fill="#3CCF7F" font-size="13" font-weight="700" text-anchor="middle">验</text>
+  <text x="820" y="346" fill="#F1F2ED" font-size="13.5" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem_verify</text>
+  <text x="922" y="346" fill="#B3B7B0" font-size="12.5" font-weight="600">快照隔离与写围栏验证</text>
+  <text x="820" y="366" fill="#8A918A" font-size="11">APFS / reflink 写时复制副本 · Seatbelt / Landlock 围栏</text>
+
+  <!-- ================= BOTTOM TELEMETRY STRIP (360-RUN A/B BENCHMARK) ================= -->
+  <rect x="44" y="400" width="1112" height="74" rx="12" fill="#0D1014" stroke="#1E2630" stroke-width="1.2"/>
+
+  <!-- KPI 1 -->
+  <text x="68" y="431" fill="#3CCF7F" font-size="21" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">−31% ~ −66%</text>
+  <text x="68" y="451" fill="#D5D8D2" font-size="12" font-weight="600">总输入 Token 配对中位降幅</text>
+  <text x="68" y="466" fill="#787F78" font-size="10.5">四宿主双侧置换检验 Holm p ≤ 0.0007</text>
+
+  <line x1="322" y1="414" x2="322" y2="460" stroke="#1E2630" stroke-width="1.2"/>
+
+  <!-- KPI 2 -->
+  <text x="346" y="431" fill="#3CCF7F" font-size="21" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">−50% ~ −82%</text>
+  <text x="346" y="451" fill="#D5D8D2" font-size="12" font-weight="600">工具调用次数配对中位降幅</text>
+  <text x="346" y="466" fill="#787F78" font-size="10.5">1,136 次 Olem 调用 · 宿主硬截断 0 次</text>
+
+  <line x1="600" y1="414" x2="600" y2="460" stroke="#1E2630" stroke-width="1.2"/>
+
+  <!-- KPI 3 -->
+  <text x="624" y="431" fill="#F1F2ED" font-size="21" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">172 / 288</text>
+  <rect x="754" y="413" width="72" height="20" rx="5" fill="#0D2217" stroke="#226341" stroke-width="1"/>
+  <text x="790" y="427" fill="#3CCF7F" font-size="10.5" font-weight="700" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">0 WORSE</text>
+  <text x="624" y="451" fill="#D5D8D2" font-size="12" font-weight="600">指标格显著更优（原生更优 0 格）</text>
+  <text x="624" y="466" fill="#787F78" font-size="10.5">4 宿主 × 9 场景 × 冷缓存 N=5 共 360 次实测</text>
+
+  <line x1="884" y1="414" x2="884" y2="460" stroke="#1E2630" stroke-width="1.2"/>
+
+  <!-- KPI 4 -->
+  <text x="908" y="431" fill="#3CCF7F" font-size="21" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">180 / 180</text>
+  <text x="908" y="451" fill="#D5D8D2" font-size="12" font-weight="600">A 级运行 · 0 超时 · 0 凭据泄露</text>
+  <text x="908" y="466" fill="#787F78" font-size="10.5">平均得分 100.0 · 发布门禁 8 / 8 项全通过</text>
+</svg>
