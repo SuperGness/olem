@@ -106,7 +106,11 @@ fn is_doc_or_prose_path(path: &str) -> bool {
     if norm.starts_with("docs/") || norm.starts_with("doc/") || norm.starts_with("site/") {
         return true;
     }
-    let fname = norm.rsplit('/').next().unwrap_or(&norm).to_ascii_lowercase();
+    let fname = norm
+        .rsplit('/')
+        .next()
+        .unwrap_or(&norm)
+        .to_ascii_lowercase();
     matches!(
         fname.as_str(),
         "readme" | "changelog" | "license" | "contributing"
@@ -121,8 +125,7 @@ fn is_doc_or_prose_path(path: &str) -> bool {
 }
 
 fn is_test_scope_name(name: &str) -> bool {
-    name.split("::")
-        .any(|seg| matches!(seg, "tests" | "test"))
+    name.split("::").any(|seg| matches!(seg, "tests" | "test"))
 }
 
 fn is_test_or_bench_match(m: &SearchMatch) -> bool {

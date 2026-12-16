@@ -54,7 +54,8 @@ pub fn extract_sfc_script_blocks(source: &str) -> Vec<EmbeddedScriptBlock> {
             break;
         };
         let body_end = body_start + rel_close;
-        let grammar = if open_header.contains("lang=\"tsx\"") || open_header.contains("lang='tsx'") {
+        let grammar = if open_header.contains("lang=\"tsx\"") || open_header.contains("lang='tsx'")
+        {
             GrammarId::Tsx
         } else if open_header.contains("lang=\"ts\"")
             || open_header.contains("lang='ts'")
@@ -173,7 +174,9 @@ pub fn collect_symbol_spans_with_tree(
     let mut out = Vec::new();
     let mut scopes: Vec<(u32, String)> = Vec::new();
     walk_preorder(tree.root_node(), |node, depth| {
-        if !node.is_named() { return false; }
+        if !node.is_named() {
+            return false;
+        }
         while scopes.last().is_some_and(|(level, _)| *level >= depth) {
             scopes.pop();
         }
@@ -186,14 +189,22 @@ pub fn collect_symbol_spans_with_tree(
     out
 }
 
-pub fn walk_preorder<'tree>(root: Node<'tree>, mut visit_children: impl FnMut(Node<'tree>, u32) -> bool) {
+pub fn walk_preorder<'tree>(
+    root: Node<'tree>,
+    mut visit_children: impl FnMut(Node<'tree>, u32) -> bool,
+) {
     let mut cursor = root.walk();
+    let mut depth = 0u32;
     loop {
-        if visit_children(cursor.node(), cursor.depth()) && cursor.goto_first_child() {
+        if visit_children(cursor.node(), depth) && cursor.goto_first_child() {
+            depth += 1;
             continue;
         }
         while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() { return; }
+            if !cursor.goto_parent() {
+                return;
+            }
+            depth -= 1;
         }
     }
 }
@@ -284,11 +295,7 @@ pub fn find_symbol_spans_in(spans: &[SymbolSpan], symbol: &str) -> Vec<SymbolSpa
             .collect();
     }
 
-    spans
-        .iter()
-        .filter(|s| s.name == target)
-        .cloned()
-        .collect()
+    spans.iter().filter(|s| s.name == target).cloned().collect()
 }
 
 /// Finds all symbol byte ranges matching `symbol` (either simple name or qualified `Parent::name`).
@@ -537,9 +544,25 @@ fn collect_generic_code_spans(source: &str) -> Vec<SymbolSpan> {
     let starts = line_starts_table(source);
     let mut decls: Vec<(usize, String, String, String)> = Vec::new();
     const MODIFIERS: &[&str] = &[
-        "public", "private", "protected", "internal", "fileprivate", "open", "static", "final",
-        "abstract", "sealed", "override", "virtual", "async", "suspend", "inline", "data",
-        "partial", "readonly", "export",
+        "public",
+        "private",
+        "protected",
+        "internal",
+        "fileprivate",
+        "open",
+        "static",
+        "final",
+        "abstract",
+        "sealed",
+        "override",
+        "virtual",
+        "async",
+        "suspend",
+        "inline",
+        "data",
+        "partial",
+        "readonly",
+        "export",
     ];
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
@@ -571,7 +594,9 @@ fn collect_generic_code_spans(source: &str) -> Vec<SymbolSpan> {
             "func" | "fun" | "def" | "function" => "function",
             _ => continue,
         };
-        let Some(raw_name) = tokens.next() else { continue };
+        let Some(raw_name) = tokens.next() else {
+            continue;
+        };
         let name: String = raw_name
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | ':'))
@@ -651,7 +676,9 @@ fn collect_sfc_spans(source: &str) -> Vec<SymbolSpan> {
                 cursor = after;
                 continue;
             }
-            let Some(gt) = lower[after..].find('>') else { break };
+            let Some(gt) = lower[after..].find('>') else {
+                break;
+            };
             let tag_end = after + gt;
             if lower[open_pos..=tag_end].ends_with("/>") {
                 cursor = tag_end + 1;
@@ -706,11 +733,23 @@ fn collect_markdown_spans(source: &str) -> Vec<SymbolSpan> {
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") {
-            in_fence = if in_fence == Some('`') { None } else if in_fence.is_none() { Some('`') } else { in_fence };
+            in_fence = if in_fence == Some('`') {
+                None
+            } else if in_fence.is_none() {
+                Some('`')
+            } else {
+                in_fence
+            };
             continue;
         }
         if trimmed.starts_with("~~~") {
-            in_fence = if in_fence == Some('~') { None } else if in_fence.is_none() { Some('~') } else { in_fence };
+            in_fence = if in_fence == Some('~') {
+                None
+            } else if in_fence.is_none() {
+                Some('~')
+            } else {
+                in_fence
+            };
             continue;
         }
         if in_fence.is_some() {
@@ -830,7 +869,12 @@ fn collect_toml_spans(source: &str) -> Vec<SymbolSpan> {
         {
             let name = rest[..end].trim();
             if !name.is_empty() {
-                sections.push((idx + 1, name.to_string(), "array_table".into(), clip_sig(trimmed)));
+                sections.push((
+                    idx + 1,
+                    name.to_string(),
+                    "array_table".into(),
+                    clip_sig(trimmed),
+                ));
             }
         } else if let Some(rest) = trimmed.strip_prefix('[')
             && let Some(end) = rest.find(']')
@@ -933,7 +977,12 @@ fn collect_sql_spans(source: &str) -> Vec<SymbolSpan> {
                 let tu = tokens[ti].to_ascii_uppercase();
                 if matches!(
                     tu.as_str(),
-                    "OR" | "REPLACE" | "TEMP" | "TEMPORARY" | "UNIQUE" | "MATERIALIZED" | "RECURSIVE"
+                    "OR" | "REPLACE"
+                        | "TEMP"
+                        | "TEMPORARY"
+                        | "UNIQUE"
+                        | "MATERIALIZED"
+                        | "RECURSIVE"
                 ) {
                     ti += 1;
                     continue;
@@ -1287,33 +1336,105 @@ mod p1_outline_tests {
     fn vue_svelte_md_json_toml_yaml_sql_outlines_work() {
         let vue = "<template>\n  <div>{{ count }}</div>\n</template>\n<script setup lang=\"ts\">\nexport function increment(v: number): number {\n  return v + 1;\n}\n</script>\n";
         let vue_out = extract_outline("App.vue", GrammarId::Vue, vue);
-        let inc = vue_out.symbols.iter().find(|s| s.name == "increment").expect("increment symbol");
+        let inc = vue_out
+            .symbols
+            .iter()
+            .find(|s| s.name == "increment")
+            .expect("increment symbol");
         assert_eq!(inc.start_line, 5);
         assert!(vue_out.symbols.iter().any(|s| s.name == "template"));
 
         let md = "# Intro\nHello\n```md\n# FakeHeading\n```\n## Usage\nRun olem\n";
         let md_out = extract_outline("README.md", GrammarId::Markdown, md);
-        assert!(md_out.symbols.iter().any(|s| s.name == "Intro" && s.start_line == 1));
-        assert!(md_out.symbols.iter().any(|s| s.name == "Usage" && s.start_line == 6));
+        assert!(
+            md_out
+                .symbols
+                .iter()
+                .any(|s| s.name == "Intro" && s.start_line == 1)
+        );
+        assert!(
+            md_out
+                .symbols
+                .iter()
+                .any(|s| s.name == "Usage" && s.start_line == 6)
+        );
         assert!(!md_out.symbols.iter().any(|s| s.name == "FakeHeading"));
 
-        let json_src = "{\n  \"name\": \"olem\",\n  \"scripts\": {\n    \"dev\": \"vite\"\n  }\n}\n";
+        let json_src =
+            "{\n  \"name\": \"olem\",\n  \"scripts\": {\n    \"dev\": \"vite\"\n  }\n}\n";
         let json_out = extract_outline("package.json", GrammarId::Json, json_src);
-        assert!(json_out.symbols.iter().any(|s| s.name == "scripts" && s.start_line == 3));
+        assert!(
+            json_out
+                .symbols
+                .iter()
+                .any(|s| s.name == "scripts" && s.start_line == 3)
+        );
 
         let toml_src = "[workspace]\nmembers = []\n\n[profile.release]\nlto = \"fat\"\n";
         let toml_out = extract_outline("Cargo.toml", GrammarId::Toml, toml_src);
-        assert!(toml_out.symbols.iter().any(|s| s.name == "workspace" && s.start_line == 1));
-        assert!(toml_out.symbols.iter().any(|s| s.name == "profile.release" && s.start_line == 4));
+        assert!(
+            toml_out
+                .symbols
+                .iter()
+                .any(|s| s.name == "workspace" && s.start_line == 1)
+        );
+        assert!(
+            toml_out
+                .symbols
+                .iter()
+                .any(|s| s.name == "profile.release" && s.start_line == 4)
+        );
 
         let yaml_src = "services:\n  api:\n    image: app\nvolumes:\n  data: {}\n";
         let yaml_out = extract_outline("compose.yaml", GrammarId::Yaml, yaml_src);
-        assert!(yaml_out.symbols.iter().any(|s| s.name == "services" && s.start_line == 1));
-        assert!(yaml_out.symbols.iter().any(|s| s.name == "volumes" && s.start_line == 4));
+        assert!(
+            yaml_out
+                .symbols
+                .iter()
+                .any(|s| s.name == "services" && s.start_line == 1)
+        );
+        assert!(
+            yaml_out
+                .symbols
+                .iter()
+                .any(|s| s.name == "volumes" && s.start_line == 4)
+        );
 
         let sql_src = "CREATE TABLE IF NOT EXISTS settlements (\n  id BIGINT PRIMARY KEY\n);\nCREATE OR REPLACE FUNCTION calc_fee(x INT) RETURNS INT AS $$\n  SELECT x;\n$$ LANGUAGE sql;\n";
         let sql_out = extract_outline("001.sql", GrammarId::Sql, sql_src);
-        assert!(sql_out.symbols.iter().any(|s| s.name == "settlements" && s.start_line == 1 && s.end_line == 3));
-        assert!(sql_out.symbols.iter().any(|s| s.name == "calc_fee" && s.start_line == 4));
+        assert!(
+            sql_out
+                .symbols
+                .iter()
+                .any(|s| s.name == "settlements" && s.start_line == 1 && s.end_line == 3)
+        );
+        assert!(
+            sql_out
+                .symbols
+                .iter()
+                .any(|s| s.name == "calc_fee" && s.start_line == 4)
+        );
+    }
+
+    #[test]
+    fn walk_preorder_depth_matches_parent_hops() {
+        let src = "mod a {\n    mod b {\n        mod c {\n            mod d {\n                pub fn deep() -> u8 { 1 }\n            }\n            fn sibling() {}\n        }\n        impl S { fn m(&self) { let x = [1, 2]; } }\n    }\n    fn top() {}\n}\nfn last() {}\n";
+        let tree = crate::grammars::parse_tree(GrammarId::Rust, src).expect("parse");
+        let mut visited = 0usize;
+        let mut max_depth = 0u32;
+        walk_preorder(tree.root_node(), |node, depth| {
+            let mut hops = 0u32;
+            let mut cur = node;
+            while let Some(parent) = cur.parent() {
+                hops += 1;
+                cur = parent;
+            }
+            assert_eq!(depth, hops, "node kind {}", node.kind());
+            visited += 1;
+            max_depth = max_depth.max(depth);
+            true
+        });
+        assert!(visited > 50);
+        assert!(max_depth >= 8);
     }
 }

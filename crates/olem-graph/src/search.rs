@@ -368,7 +368,11 @@ fn decode_file_bytes_owned(mut bytes: Vec<u8>) -> Option<String> {
     let utf16_bom = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
     let has_utf8_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
     if !utf16_bom {
-        let body = if has_utf8_bom { &bytes[3..] } else { &bytes[..] };
+        let body = if has_utf8_bom {
+            &bytes[3..]
+        } else {
+            &bytes[..]
+        };
         if memchr::memchr(0, body).is_some() {
             return None;
         }
@@ -390,8 +394,7 @@ fn decode_file_bytes_owned(mut bytes: Vec<u8>) -> Option<String> {
         return (memchr::memchr(0, dec.text.as_bytes()).is_none()).then_some(dec.text);
     }
     let dec = DecodedFile::from_bytes(&bytes);
-    (!dec.had_decode_errors && memchr::memchr(0, dec.text.as_bytes()).is_none())
-        .then_some(dec.text)
+    (!dec.had_decode_errors && memchr::memchr(0, dec.text.as_bytes()).is_none()).then_some(dec.text)
 }
 
 #[allow(dead_code)]
@@ -604,7 +607,8 @@ fn is_walk_entry_fresh(canon_root: &Path, is_root_walk: bool, entry: &CachedWalk
     }
     entry.verified_epoch.store(cur_epoch, Ordering::Relaxed);
     entry.verified_ms.store(now_ms, Ordering::Relaxed);
-    if is_root_walk && entry.watched_dirs.len() >= WALK_WATCH_MIN_DIRS
+    if is_root_walk
+        && entry.watched_dirs.len() >= WALK_WATCH_MIN_DIRS
         && let crate::fswatch::WatchDelta::Events { latest_seq, .. }
         | crate::fswatch::WatchDelta::Overflow(latest_seq) =
             crate::fswatch::query_watch_delta(canon_root, entry.watch_seq.load(Ordering::Relaxed))
@@ -1794,6 +1798,7 @@ fn resolve_git_object_types(
 #[derive(Clone, Copy)]
 enum GitEqValue {
     Any,
+    NonFlag,
     Digits,
     DigitsComma,
     DigitsPercent,
@@ -1807,6 +1812,7 @@ impl GitEqValue {
         }
         match self {
             GitEqValue::Any => true,
+            GitEqValue::NonFlag => !value.starts_with('-'),
             GitEqValue::Digits => value.bytes().all(|b| b.is_ascii_digit()),
             GitEqValue::DigitsComma => value.bytes().all(|b| b.is_ascii_digit() || b == b','),
             GitEqValue::DigitsPercent => {
@@ -1831,102 +1837,318 @@ struct GitOptSpec {
 }
 
 const GIT_DIFF_FLAGS: &[&str] = &[
-    "-p", "-u", "--patch", "-s", "--no-patch", "--stat", "--numstat", "--shortstat",
-    "--name-only", "--name-status", "--raw", "--summary", "--compact-summary",
-    "--patch-with-stat", "--patch-with-raw", "--cached", "--staged", "--merge-base", "-M",
-    "--find-renames", "--find-copies", "--find-copies-harder", "--no-renames", "-w", "-b",
-    "--ignore-all-space", "--ignore-space-change", "--ignore-space-at-eol",
-    "--ignore-cr-at-eol", "--ignore-blank-lines", "--minimal", "--patience", "--histogram",
-    "-R", "--full-index", "--abbrev", "-W", "--function-context", "--cc", "-m", "--no-color",
-    "--no-ext-diff", "--no-textconv", "--exit-code", "--quiet", "--dirstat",
-    "--no-diff-merges", "--first-parent",
+    "-p",
+    "-u",
+    "--patch",
+    "-s",
+    "--no-patch",
+    "--stat",
+    "--numstat",
+    "--shortstat",
+    "--name-only",
+    "--name-status",
+    "--raw",
+    "--summary",
+    "--compact-summary",
+    "--patch-with-stat",
+    "--patch-with-raw",
+    "--cached",
+    "--staged",
+    "--merge-base",
+    "-M",
+    "--find-renames",
+    "--find-copies",
+    "--find-copies-harder",
+    "--no-renames",
+    "-w",
+    "-b",
+    "--ignore-all-space",
+    "--ignore-space-change",
+    "--ignore-space-at-eol",
+    "--ignore-cr-at-eol",
+    "--ignore-blank-lines",
+    "--minimal",
+    "--patience",
+    "--histogram",
+    "-R",
+    "--full-index",
+    "--abbrev",
+    "-W",
+    "--function-context",
+    "--cc",
+    "-m",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--exit-code",
+    "--quiet",
+    "--dirstat",
+    "--no-diff-merges",
+    "--first-parent",
 ];
 const GIT_DIFF_EQ: GitEqTable = &[
-    ("--unified=", GitEqValue::Digits), ("--stat=", GitEqValue::DigitsComma),
-    ("--stat-width=", GitEqValue::Digits), ("--stat-name-width=", GitEqValue::Digits),
-    ("--stat-count=", GitEqValue::Digits), ("--abbrev=", GitEqValue::Digits),
-    ("--find-renames=", GitEqValue::DigitsPercent), ("--find-copies=", GitEqValue::DigitsPercent),
-    ("--diff-filter=", GitEqValue::Any), ("--diff-algorithm=", GitEqValue::Any),
-    ("--inter-hunk-context=", GitEqValue::Digits), ("--dirstat=", GitEqValue::Any),
-    ("--diff-merges=", GitEqValue::OneOf(&[
-        "off", "none", "on", "m", "first-parent", "1", "separate", "combined", "c", "dense-combined", "cc",
-    ])),
+    ("--unified=", GitEqValue::Digits),
+    ("--stat=", GitEqValue::DigitsComma),
+    ("--stat-width=", GitEqValue::Digits),
+    ("--stat-name-width=", GitEqValue::Digits),
+    ("--stat-count=", GitEqValue::Digits),
+    ("--abbrev=", GitEqValue::Digits),
+    ("--find-renames=", GitEqValue::DigitsPercent),
+    ("--find-copies=", GitEqValue::DigitsPercent),
+    ("--diff-filter=", GitEqValue::Any),
+    ("--diff-algorithm=", GitEqValue::Any),
+    ("--inter-hunk-context=", GitEqValue::Digits),
+    ("--dirstat=", GitEqValue::Any),
+    (
+        "--diff-merges=",
+        GitEqValue::OneOf(&[
+            "off",
+            "none",
+            "on",
+            "m",
+            "first-parent",
+            "1",
+            "separate",
+            "combined",
+            "c",
+            "dense-combined",
+            "cc",
+        ]),
+    ),
 ];
 const GIT_DIFF_ATTACHED: GitAttachedTable = &[
-    ("-U", GitEqValue::Digits), ("-M", GitEqValue::DigitsPercent), ("-l", GitEqValue::Digits),
+    ("-U", GitEqValue::Digits),
+    ("-M", GitEqValue::DigitsPercent),
+    ("-l", GitEqValue::Digits),
 ];
 const GIT_LOG_FLAGS: &[&str] = &[
-    "--oneline", "--all", "--branches", "--tags", "--remotes", "--merges", "--no-merges",
-    "--reverse", "--follow", "--decorate", "--no-decorate", "--abbrev-commit",
-    "--no-abbrev-commit", "--date-order", "--topo-order", "--author-date-order",
-    "--full-history", "--simplify-merges", "--simplify-by-decoration", "--left-right",
-    "--cherry-pick", "--cherry", "--cherry-mark", "--boundary", "--no-walk", "--source",
-    "--parents", "--children", "--ancestry-path", "--dense", "--sparse", "-i",
-    "--regexp-ignore-case", "-E", "--extended-regexp", "-F", "--fixed-strings",
-    "--invert-grep", "--all-match", "--pretty", "--relative-date", "--no-notes",
+    "--oneline",
+    "--all",
+    "--branches",
+    "--tags",
+    "--remotes",
+    "--merges",
+    "--no-merges",
+    "--reverse",
+    "--follow",
+    "--decorate",
+    "--no-decorate",
+    "--abbrev-commit",
+    "--no-abbrev-commit",
+    "--date-order",
+    "--topo-order",
+    "--author-date-order",
+    "--full-history",
+    "--simplify-merges",
+    "--simplify-by-decoration",
+    "--left-right",
+    "--cherry-pick",
+    "--cherry",
+    "--cherry-mark",
+    "--boundary",
+    "--no-walk",
+    "--source",
+    "--parents",
+    "--children",
+    "--ancestry-path",
+    "--dense",
+    "--sparse",
+    "-i",
+    "--regexp-ignore-case",
+    "-E",
+    "--extended-regexp",
+    "-F",
+    "--fixed-strings",
+    "--invert-grep",
+    "--all-match",
+    "--pretty",
+    "--relative-date",
+    "--no-notes",
 ];
 const GIT_LOG_EQ: GitEqTable = &[
-    ("--max-count=", GitEqValue::Digits), ("--skip=", GitEqValue::Digits),
-    ("--since=", GitEqValue::Any), ("--after=", GitEqValue::Any), ("--until=", GitEqValue::Any),
-    ("--before=", GitEqValue::Any), ("--author=", GitEqValue::Any),
-    ("--committer=", GitEqValue::Any), ("--grep=", GitEqValue::Any), ("--date=", GitEqValue::Any),
-    ("--format=", GitEqValue::Any), ("--pretty=", GitEqValue::Any),
-    ("--decorate=", GitEqValue::Any), ("--min-parents=", GitEqValue::Digits),
-    ("--max-parents=", GitEqValue::Digits), ("--branches=", GitEqValue::Any),
-    ("--tags=", GitEqValue::Any), ("--remotes=", GitEqValue::Any), ("--glob=", GitEqValue::Any),
+    ("--max-count=", GitEqValue::Digits),
+    ("--skip=", GitEqValue::Digits),
+    ("--since=", GitEqValue::Any),
+    ("--after=", GitEqValue::Any),
+    ("--until=", GitEqValue::Any),
+    ("--before=", GitEqValue::Any),
+    ("--author=", GitEqValue::Any),
+    ("--committer=", GitEqValue::Any),
+    ("--grep=", GitEqValue::Any),
+    ("--date=", GitEqValue::Any),
+    ("--format=", GitEqValue::Any),
+    ("--pretty=", GitEqValue::Any),
+    ("--decorate=", GitEqValue::Any),
+    ("--min-parents=", GitEqValue::Digits),
+    ("--max-parents=", GitEqValue::Digits),
+    ("--branches=", GitEqValue::Any),
+    ("--tags=", GitEqValue::Any),
+    ("--remotes=", GitEqValue::Any),
+    ("--glob=", GitEqValue::Any),
     ("--exclude=", GitEqValue::Any),
 ];
-const GIT_LOG_ATTACHED: GitAttachedTable = &[("-n", GitEqValue::Digits)];
-const GIT_LOG_NEXT: GitEqTable = &[("-n", GitEqValue::Digits)];
+const GIT_LOG_ATTACHED: GitAttachedTable = &[
+    ("-n", GitEqValue::Digits),
+    ("-S", GitEqValue::Any),
+    ("-G", GitEqValue::Any),
+];
+const GIT_LOG_NEXT: GitEqTable = &[
+    ("-n", GitEqValue::Digits),
+    ("-S", GitEqValue::NonFlag),
+    ("-G", GitEqValue::NonFlag),
+    ("--grep", GitEqValue::NonFlag),
+];
 const GIT_BLAME_FLAGS: &[&str] = &[
-    "-w", "-M", "-e", "--show-email", "-s", "-l", "-t", "-f", "--show-name", "-n",
-    "--show-number", "-p", "--porcelain", "--line-porcelain", "--root", "-b", "--first-parent",
+    "-w",
+    "-M",
+    "-e",
+    "--show-email",
+    "-s",
+    "-l",
+    "-t",
+    "-f",
+    "--show-name",
+    "-n",
+    "--show-number",
+    "-p",
+    "--porcelain",
+    "--line-porcelain",
+    "--root",
+    "-b",
+    "--first-parent",
     "--minimal",
 ];
 const GIT_BLAME_EQ: GitEqTable = &[
-    ("--date=", GitEqValue::Any), ("--abbrev=", GitEqValue::Digits), ("--since=", GitEqValue::Any),
+    ("--date=", GitEqValue::Any),
+    ("--abbrev=", GitEqValue::Digits),
+    ("--since=", GitEqValue::Any),
 ];
 const GIT_BLAME_ATTACHED: GitAttachedTable = &[("-M", GitEqValue::DigitsPercent)];
 const GIT_STATUS_FLAGS: &[&str] = &[
-    "-s", "--short", "-b", "--branch", "--porcelain", "--long", "--show-stash",
-    "--ahead-behind", "--no-ahead-behind", "--renames", "--no-renames", "--ignored", "-u",
-    "-uno", "-unormal", "-uall", "--untracked-files", "-sb", "-bs",
+    "-s",
+    "--short",
+    "-b",
+    "--branch",
+    "--porcelain",
+    "--long",
+    "--show-stash",
+    "--ahead-behind",
+    "--no-ahead-behind",
+    "--renames",
+    "--no-renames",
+    "--ignored",
+    "-u",
+    "-uno",
+    "-unormal",
+    "-uall",
+    "--untracked-files",
+    "-sb",
+    "-bs",
 ];
 const GIT_STATUS_EQ: GitEqTable = &[
     ("--porcelain=", GitEqValue::OneOf(&["v1", "1"])),
-    ("--untracked-files=", GitEqValue::OneOf(&["no", "normal", "all"])),
-    ("--ignored=", GitEqValue::OneOf(&["traditional", "no", "matching"])),
+    (
+        "--untracked-files=",
+        GitEqValue::OneOf(&["no", "normal", "all"]),
+    ),
+    (
+        "--ignored=",
+        GitEqValue::OneOf(&["traditional", "no", "matching"]),
+    ),
     ("--find-renames=", GitEqValue::DigitsPercent),
 ];
 const GIT_REV_PARSE_FLAGS: &[&str] = &[
-    "--show-toplevel", "--abbrev-ref", "--short", "--verify", "--is-inside-work-tree",
-    "--is-inside-git-dir", "--is-bare-repository", "--is-shallow-repository", "--show-prefix",
-    "--show-cdup", "--git-dir", "--git-common-dir", "--absolute-git-dir", "--symbolic",
-    "--symbolic-full-name", "--all", "--quiet", "-q", "--show-superproject-working-tree",
-    "--show-object-format", "--branches", "--tags", "--remotes",
+    "--show-toplevel",
+    "--abbrev-ref",
+    "--short",
+    "--verify",
+    "--is-inside-work-tree",
+    "--is-inside-git-dir",
+    "--is-bare-repository",
+    "--is-shallow-repository",
+    "--show-prefix",
+    "--show-cdup",
+    "--git-dir",
+    "--git-common-dir",
+    "--absolute-git-dir",
+    "--symbolic",
+    "--symbolic-full-name",
+    "--all",
+    "--quiet",
+    "-q",
+    "--show-superproject-working-tree",
+    "--show-object-format",
+    "--branches",
+    "--tags",
+    "--remotes",
 ];
 const GIT_REV_PARSE_EQ: GitEqTable = &[
-    ("--short=", GitEqValue::Digits), ("--abbrev-ref=", GitEqValue::OneOf(&["strict", "loose"])),
-    ("--branches=", GitEqValue::Any), ("--tags=", GitEqValue::Any), ("--remotes=", GitEqValue::Any),
-    ("--glob=", GitEqValue::Any), ("--exclude=", GitEqValue::Any),
+    ("--short=", GitEqValue::Digits),
+    ("--abbrev-ref=", GitEqValue::OneOf(&["strict", "loose"])),
+    ("--branches=", GitEqValue::Any),
+    ("--tags=", GitEqValue::Any),
+    ("--remotes=", GitEqValue::Any),
+    ("--glob=", GitEqValue::Any),
+    ("--exclude=", GitEqValue::Any),
 ];
 const GIT_LS_FILES_FLAGS: &[&str] = &[
-    "-s", "--stage", "-m", "--modified", "-o", "--others", "-d", "--deleted", "-i", "--ignored",
-    "-u", "--unmerged", "-k", "--killed", "-c", "--cached", "--exclude-standard", "--full-name",
-    "--abbrev", "--directory", "--no-empty-directory", "--deduplicate", "--recurse-submodules",
-    "--error-unmatch", "--eol",
+    "-s",
+    "--stage",
+    "-m",
+    "--modified",
+    "-o",
+    "--others",
+    "-d",
+    "--deleted",
+    "-i",
+    "--ignored",
+    "-u",
+    "--unmerged",
+    "-k",
+    "--killed",
+    "-c",
+    "--cached",
+    "--exclude-standard",
+    "--full-name",
+    "--abbrev",
+    "--directory",
+    "--no-empty-directory",
+    "--deduplicate",
+    "--recurse-submodules",
+    "--error-unmatch",
+    "--eol",
 ];
 const GIT_LS_FILES_EQ: GitEqTable = &[
-    ("--abbrev=", GitEqValue::Digits), ("--exclude=", GitEqValue::Any),
+    ("--abbrev=", GitEqValue::Digits),
+    ("--exclude=", GitEqValue::Any),
 ];
 const GIT_LS_FILES_NEXT: GitEqTable = &[("-x", GitEqValue::Any)];
 const GIT_LS_TREE_FLAGS: &[&str] = &[
-    "-d", "-r", "-t", "-l", "--long", "--name-only", "--name-status", "--full-name",
-    "--full-tree", "--abbrev", "-rd", "-dr", "-rt", "-rl", "-lr",
+    "-d",
+    "-r",
+    "-t",
+    "-l",
+    "--long",
+    "--name-only",
+    "--name-status",
+    "--full-name",
+    "--full-tree",
+    "--abbrev",
+    "-rd",
+    "-dr",
+    "-rt",
+    "-rl",
+    "-lr",
 ];
 const GIT_LS_TREE_EQ: GitEqTable = &[("--abbrev=", GitEqValue::Digits)];
 const GIT_CHECK_IGNORE_FLAGS: &[&str] = &[
-    "-v", "--verbose", "-n", "--non-matching", "--no-index", "-q", "--quiet",
+    "-v",
+    "--verbose",
+    "-n",
+    "--non-matching",
+    "--no-index",
+    "-q",
+    "--quiet",
 ];
 
 fn git_opt_spec(sub: &str) -> Option<GitOptSpec> {
@@ -2327,8 +2549,8 @@ fn execute_readonly_git(
         }
         combined.push_str(&stderr);
     }
-    let ok_status = out.success
-        || (sub == "check-ignore" && out.exit_code == 1 && stderr.trim().is_empty());
+    let ok_status =
+        out.success || (sub == "check-ignore" && out.exit_code == 1 && stderr.trim().is_empty());
     if !ok_status {
         return Err(sanitize_git_error_text(
             &format!(
@@ -2756,187 +2978,190 @@ fn execute_query_group_single_pass(
         .iter()
         .any(|q| matches!(q.matcher, CompiledMatcher::Ast { .. }));
 
-    type ScannedFileBatchItem = (usize, Option<Arc<str>>, Vec<(usize, usize)>, Vec<PerQueryFileHits>);
-    let scan_one =
-        |(file_idx, q_mask): (usize, u64), active: &[bool]| -> Option<ScannedFileBatchItem> {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return None;
-            }
-            let f_entry = &files[file_idx];
-            let (text_arc, line_ends, file_stamp) =
-                load_cached_search_entry_with_stamp(&f_entry.abs_path)?;
-            let search_str: &str = text_arc.as_ref();
-            let query_enabled =
-                |qi: usize| -> bool { active[qi] && (qi >= 64 || (q_mask & (1u64 << qi)) != 0) };
+    type ScannedFileBatchItem = (
+        usize,
+        Option<Arc<str>>,
+        Vec<(usize, usize)>,
+        Vec<PerQueryFileHits>,
+    );
+    let scan_one = |(file_idx, q_mask): (usize, u64),
+                    active: &[bool]|
+     -> Option<ScannedFileBatchItem> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
+        let f_entry = &files[file_idx];
+        let (text_arc, line_ends, file_stamp) =
+            load_cached_search_entry_with_stamp(&f_entry.abs_path)?;
+        let search_str: &str = text_arc.as_ref();
+        let query_enabled =
+            |qi: usize| -> bool { active[qi] && (qi >= 64 || (q_mask & (1u64 << qi)) != 0) };
 
-            let search_bytes = search_str.as_bytes();
-            let file_slot = grammar_slot(f_entry.grammar);
-            let mut ast_ready_mask: u64 = 0;
-            let mut ast_ready_any = false;
-            if has_any_ast
-                && let Some(slot) = file_slot
-            {
-                for (qi, q) in queries.iter().enumerate() {
-                    if !query_enabled(qi) {
-                        continue;
-                    }
-                    if let CompiledMatcher::Ast {
-                        target_grammar,
-                        patterns_by_slot,
-                        required_literals,
-                    } = &q.matcher
-                        && target_grammar.is_none_or(|tg| tg == f_entry.grammar)
-                        && patterns_by_slot[slot].is_some()
-                        && required_literals
-                            .iter()
-                            .all(|lit| memchr::memmem::find(search_bytes, lit.as_bytes()).is_some())
-                    {
-                        ast_ready_any = true;
-                        if qi < 64 {
-                            ast_ready_mask |= 1u64 << qi;
-                        }
-                    }
-                }
-            }
-            let ast_grep_doc = if ast_ready_any {
-                AstLang::from_grammar(f_entry.grammar).and_then(|al| {
-                    let tree = load_cached_parsed_tree(
-                        &f_entry.abs_path,
-                        file_stamp,
-                        f_entry.grammar,
-                        search_str,
-                    )?;
-                    Some(ast_grep_core::AstGrep::doc(
-                        ast_grep_core::tree_sitter::StrDoc {
-                            src: search_str.to_string(),
-                            lang: al,
-                            tree,
-                        },
-                    ))
-                })
-            } else {
-                None
-            };
-
-            let mut hits_opt: Option<Vec<PerQueryFileHits>> = None;
-
-            // Run every active query through the same per-query engine as solo execution so batched
-            // queries NEVER diverge from solo execution (including multiline `\n`/`\s` regexes).
+        let search_bytes = search_str.as_bytes();
+        let file_slot = grammar_slot(f_entry.grammar);
+        let mut ast_ready_mask: u64 = 0;
+        let mut ast_ready_any = false;
+        if has_any_ast && let Some(slot) = file_slot {
             for (qi, q) in queries.iter().enumerate() {
                 if !query_enabled(qi) {
                     continue;
                 }
-                let cap = q.max_results;
-                match &q.matcher {
-                    CompiledMatcher::PlainLiteral => {
-                        if memchr::memmem::find(search_bytes, q.pattern_raw.as_bytes()).is_none() {
-                            continue;
-                        }
-                        let hits =
-                            hits_opt.get_or_insert_with(|| vec![PerQueryFileHits::default(); q_len]);
-                        run_single_plain_literal_with_lines(
-                            &q.pattern_raw,
-                            search_str,
-                            &line_ends,
-                            q.output_mode,
-                            cap,
-                            &mut hits[qi],
-                        );
+                if let CompiledMatcher::Ast {
+                    target_grammar,
+                    patterns_by_slot,
+                    required_literals,
+                } = &q.matcher
+                    && target_grammar.is_none_or(|tg| tg == f_entry.grammar)
+                    && patterns_by_slot[slot].is_some()
+                    && required_literals
+                        .iter()
+                        .all(|lit| memchr::memmem::find(search_bytes, lit.as_bytes()).is_some())
+                {
+                    ast_ready_any = true;
+                    if qi < 64 {
+                        ast_ready_mask |= 1u64 << qi;
                     }
-                    CompiledMatcher::Text {
+                }
+            }
+        }
+        let ast_grep_doc = if ast_ready_any {
+            AstLang::from_grammar(f_entry.grammar).and_then(|al| {
+                let tree = load_cached_parsed_tree(
+                    &f_entry.abs_path,
+                    file_stamp,
+                    f_entry.grammar,
+                    search_str,
+                )?;
+                Some(ast_grep_core::AstGrep::doc(
+                    ast_grep_core::tree_sitter::StrDoc {
+                        src: search_str.to_string(),
+                        lang: al,
+                        tree,
+                    },
+                ))
+            })
+        } else {
+            None
+        };
+
+        let mut hits_opt: Option<Vec<PerQueryFileHits>> = None;
+
+        // Run every active query through the same per-query engine as solo execution so batched
+        // queries NEVER diverge from solo execution (including multiline `\n`/`\s` regexes).
+        for (qi, q) in queries.iter().enumerate() {
+            if !query_enabled(qi) {
+                continue;
+            }
+            let cap = q.max_results;
+            match &q.matcher {
+                CompiledMatcher::PlainLiteral => {
+                    if memchr::memmem::find(search_bytes, q.pattern_raw.as_bytes()).is_none() {
+                        continue;
+                    }
+                    let hits =
+                        hits_opt.get_or_insert_with(|| vec![PerQueryFileHits::default(); q_len]);
+                    run_single_plain_literal_with_lines(
+                        &q.pattern_raw,
+                        search_str,
+                        &line_ends,
+                        q.output_mode,
+                        cap,
+                        &mut hits[qi],
+                    );
+                }
+                CompiledMatcher::Text {
+                    matcher,
+                    safe_whole_file_prefilter,
+                    ..
+                } => {
+                    if *safe_whole_file_prefilter
+                        && !matcher.is_match(search_bytes).unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let mut local_hits = PerQueryFileHits::default();
+                    run_single_text_query_on_slice(
                         matcher,
-                        safe_whole_file_prefilter,
-                        ..
-                    } => {
-                        if *safe_whole_file_prefilter
-                            && !matcher.is_match(search_bytes).unwrap_or(false)
-                        {
-                            continue;
-                        }
-                        let mut local_hits = PerQueryFileHits::default();
-                        run_single_text_query_on_slice(
-                            matcher,
-                            *safe_whole_file_prefilter,
-                            search_str,
-                            &f_entry.rel_path,
-                            q.output_mode,
-                            cap,
-                            &mut local_hits,
-                        );
-                        if local_hits.count > 0 {
-                            let hits = hits_opt
-                                .get_or_insert_with(|| vec![PerQueryFileHits::default(); q_len]);
-                            hits[qi] = local_hits;
-                        }
+                        *safe_whole_file_prefilter,
+                        search_str,
+                        &f_entry.rel_path,
+                        q.output_mode,
+                        cap,
+                        &mut local_hits,
+                    );
+                    if local_hits.count > 0 {
+                        let hits = hits_opt
+                            .get_or_insert_with(|| vec![PerQueryFileHits::default(); q_len]);
+                        hits[qi] = local_hits;
                     }
-                    CompiledMatcher::Ast {
-                        target_grammar,
-                        patterns_by_slot,
-                        required_literals,
-                    } => {
-                        let eligible = if qi < 64 {
-                            (ast_ready_mask & (1u64 << qi)) != 0
-                        } else {
-                            target_grammar.is_none_or(|tg| tg == f_entry.grammar)
-                                && required_literals.iter().all(|lit| {
-                                    memchr::memmem::find(search_bytes, lit.as_bytes()).is_some()
-                                })
-                        };
-                        if !eligible {
-                            continue;
-                        }
-                        let Some(slot) = file_slot else {
-                            continue;
-                        };
-                        let Some(ref pattern) = patterns_by_slot[slot] else {
-                            continue;
-                        };
-                        let Some(ref grep) = ast_grep_doc else {
-                            continue;
-                        };
-                        for m in grep.root().find_all(pattern) {
-                            let hits = hits_opt
-                                .get_or_insert_with(|| vec![PerQueryFileHits::default(); q_len]);
-                            let slot_out = &mut hits[qi];
-                            slot_out.count += 1;
-                            if q.output_mode == SearchOutputMode::Content
-                                && slot_out.matches.len() < cap
-                            {
-                                let pos = m.start_pos();
-                                let snippet =
-                                    m.text().lines().next().unwrap_or("").trim().to_string();
-                                slot_out.matches.push(SearchMatch {
-                                    scope: None,
-                                    path: f_entry.rel_path.clone(),
-                                    line: pos.line() + 1,
-                                    column: pos.column(m.get_node()) + 1,
-                                    text: snippet,
-                                });
-                            }
+                }
+                CompiledMatcher::Ast {
+                    target_grammar,
+                    patterns_by_slot,
+                    required_literals,
+                } => {
+                    let eligible = if qi < 64 {
+                        (ast_ready_mask & (1u64 << qi)) != 0
+                    } else {
+                        target_grammar.is_none_or(|tg| tg == f_entry.grammar)
+                            && required_literals.iter().all(|lit| {
+                                memchr::memmem::find(search_bytes, lit.as_bytes()).is_some()
+                            })
+                    };
+                    if !eligible {
+                        continue;
+                    }
+                    let Some(slot) = file_slot else {
+                        continue;
+                    };
+                    let Some(ref pattern) = patterns_by_slot[slot] else {
+                        continue;
+                    };
+                    let Some(ref grep) = ast_grep_doc else {
+                        continue;
+                    };
+                    for m in grep.root().find_all(pattern) {
+                        let hits = hits_opt
+                            .get_or_insert_with(|| vec![PerQueryFileHits::default(); q_len]);
+                        let slot_out = &mut hits[qi];
+                        slot_out.count += 1;
+                        if q.output_mode == SearchOutputMode::Content
+                            && slot_out.matches.len() < cap
+                        {
+                            let pos = m.start_pos();
+                            let snippet = m.text().lines().next().unwrap_or("").trim().to_string();
+                            slot_out.matches.push(SearchMatch {
+                                scope: None,
+                                path: f_entry.rel_path.clone(),
+                                line: pos.line() + 1,
+                                column: pos.column(m.get_node()) + 1,
+                                text: snippet,
+                            });
                         }
                     }
                 }
             }
+        }
 
-            let hits_for_file = hits_opt?;
-            if hits_for_file.iter().all(|h| h.count == 0) {
-                return None;
-            }
-            let has_lines = hits_for_file
-                .iter()
-                .any(|h| h.first_span.is_some() || !h.matches.is_empty());
-            let inline_test_ranges = if has_lines && f_entry.grammar == GrammarId::Rust {
-                rust_cfg_test_line_ranges(search_str)
-            } else {
-                Vec::new()
-            };
-            let retain_text = if should_retain_chunk_text(&hits_for_file, queries, query_enabled) {
-                Some(text_arc)
-            } else {
-                None
-            };
-            Some((file_idx, retain_text, inline_test_ranges, hits_for_file))
+        let hits_for_file = hits_opt?;
+        if hits_for_file.iter().all(|h| h.count == 0) {
+            return None;
+        }
+        let has_lines = hits_for_file
+            .iter()
+            .any(|h| h.first_span.is_some() || !h.matches.is_empty());
+        let inline_test_ranges = if has_lines && f_entry.grammar == GrammarId::Rust {
+            rust_cfg_test_line_ranges(search_str)
+        } else {
+            Vec::new()
         };
+        let retain_text = if should_retain_chunk_text(&hits_for_file, queries, query_enabled) {
+            Some(text_arc)
+        } else {
+            None
+        };
+        Some((file_idx, retain_text, inline_test_ranges, hits_for_file))
+    };
 
     let mut total_matches_by_q = vec![0usize; q_len];
     let mut count_truncated_by_q = vec![false; q_len];
@@ -3001,8 +3226,7 @@ fn execute_query_group_single_pass(
                                 } else if !fh.matches.is_empty() {
                                     let needed = pool_cap - collected.len();
                                     for m in fh.matches.iter().take(needed) {
-                                        collected_tests
-                                            .push(line_in_ranges(m.line, test_ranges));
+                                        collected_tests.push(line_in_ranges(m.line, test_ranges));
                                         collected.push(m.clone());
                                     }
                                 }
@@ -3166,7 +3390,8 @@ fn rust_cfg_test_line_ranges(text: &str) -> Vec<(usize, usize)> {
                            in_raw_string: &mut Option<usize>,
                            count_braces: bool,
                            brace_depth: &mut i32,
-                           saw_open_brace: &mut bool| -> bool {
+                           saw_open_brace: &mut bool|
+     -> bool {
         let bytes = slice.as_bytes();
         let n = bytes.len();
         let mut i = 0;
@@ -3552,7 +3777,11 @@ fn execute_files_query(
                 .map(|score| (score, e.rel_path.len(), e.rel_path.as_str()))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(b.2)));
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(b.2))
+    });
     let total = scored.len();
     let files = scored
         .into_iter()
@@ -3598,7 +3827,10 @@ fn is_fallback_stopword(tok: &str) -> bool {
 }
 
 fn extract_multiword_tokens(pattern: &str) -> Vec<String> {
-    if !pattern.chars().any(|c| c.is_whitespace() || c == '_' || c == '-') {
+    if !pattern
+        .chars()
+        .any(|c| c.is_whitespace() || c == '_' || c == '-')
+    {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -3631,7 +3863,11 @@ fn score_fallback_file(rel_path: &str, text: &str, tokens: &[String]) -> Vec<(i3
     let mut path_mask = 0u32;
     for (ti, tok) in tokens.iter().enumerate() {
         let before = hits.len();
-        hits.extend(lower_text.match_indices(tok.as_str()).map(|(pos, _)| (pos, ti as u8)));
+        hits.extend(
+            lower_text
+                .match_indices(tok.as_str())
+                .map(|(pos, _)| (pos, ti as u8)),
+        );
         if hits.len() > before {
             text_mask |= 1 << ti;
         }
@@ -3674,18 +3910,20 @@ fn score_fallback_file(rel_path: &str, text: &str, tokens: &[String]) -> Vec<(i3
         }
         let line_hits = line_mask.count_ones() as i32;
         if best_in_file.len() == 2
-            && distinct_file_hits * 45 + line_hits * 55 + path_hits * 20 + 80 + aux_penalty <= best_in_file[1].0
+            && distinct_file_hits * 45 + line_hits * 55 + path_hits * 20 + 80 + aux_penalty
+                <= best_in_file[1].0
         {
             continue;
         }
         let first_byte = first_pos - line_start;
         let rank_bonus = match crate::rank::match_line_rank(orig_line) {
-            0 => 80, // definition
-            1 => 25, // code
-            2 => 5,  // import
+            0 => 80,  // definition
+            1 => 25,  // code
+            2 => 5,   // import
             _ => -20, // comment
         };
-        let score = distinct_file_hits * 45 + line_hits * 55 + path_hits * 20 + rank_bonus + aux_penalty;
+        let score =
+            distinct_file_hits * 45 + line_hits * 55 + path_hits * 20 + rank_bonus + aux_penalty;
         // Lines arrive in order, so earlier lines win ties.
         let rank = best_in_file.partition_point(|entry| entry.0 >= score);
         if rank < 2 {
@@ -3756,7 +3994,9 @@ fn fallback_multiword_lexical_search_with_stats(
             tris
         })
         .collect();
-    let long: Vec<usize> = (0..tokens.len()).filter(|&i| !per_q[i].is_empty()).collect();
+    let long: Vec<usize> = (0..tokens.len())
+        .filter(|&i| !per_q[i].is_empty())
+        .collect();
     let short_count = (tokens.len() - long.len()) as u32;
     let text_masks: Option<Vec<u64>> = if sub_path.is_none()
         && glob.is_none()
@@ -3787,7 +4027,10 @@ fn fallback_multiword_lexical_search_with_stats(
                 .filter_map(|i| {
                     let rel_path = &walked[i].rel_path;
                     let path_lower = rel_path.to_ascii_lowercase();
-                    let path_all = tokens.iter().filter(|t| path_lower.contains(t.as_str())).count() as u32;
+                    let path_all = tokens
+                        .iter()
+                        .filter(|t| path_lower.contains(t.as_str()))
+                        .count() as u32;
                     let mut path_long = 0u64;
                     for (j, &ti) in long.iter().enumerate() {
                         if path_lower.contains(tokens[ti].as_str()) {
@@ -3799,8 +4042,16 @@ fn fallback_multiword_lexical_search_with_stats(
                     if ub_text == 0 || ub_distinct < 2 {
                         return None;
                     }
-                    let aux_penalty = if crate::map::is_aux_or_archive_rel(rel_path) { -60 } else { 0 };
-                    let ub_score = ub_distinct as i32 * 45 + ub_text as i32 * 55 + path_all as i32 * 20 + 80 + aux_penalty;
+                    let aux_penalty = if crate::map::is_aux_or_archive_rel(rel_path) {
+                        -60
+                    } else {
+                        0
+                    };
+                    let ub_score = ub_distinct as i32 * 45
+                        + ub_text as i32 * 55
+                        + path_all as i32 * 20
+                        + 80
+                        + aux_penalty;
                     Some((ub_score, i))
                 })
                 .collect();
@@ -3809,7 +4060,11 @@ fn fallback_multiword_lexical_search_with_stats(
         }
         None => (0..walked.len()).map(|i| (i32::MAX, i)).collect(),
     };
-    let chunk_len = if text_masks.is_some() { FALLBACK_CHUNK_FILES } else { ordered.len().max(1) };
+    let chunk_len = if text_masks.is_some() {
+        FALLBACK_CHUNK_FILES
+    } else {
+        ordered.len().max(1)
+    };
 
     let mut scored: Vec<(i32, SearchMatch)> = Vec::new();
     let mut files_scored = 0usize;
@@ -3854,7 +4109,10 @@ fn fallback_multiword_lexical_search_with_stats(
             .then_with(|| a.1.line.cmp(&b.1.line))
     });
     scored.truncate(k);
-    Ok((scored.into_iter().map(|(_, m)| m).collect(), (ordered.len(), files_scored)))
+    Ok((
+        scored.into_iter().map(|(_, m)| m).collect(),
+        (ordered.len(), files_scored),
+    ))
 }
 
 fn override_matches_entry(
@@ -3916,7 +4174,9 @@ fn collect_walk_files(
                         fallback = Some(res);
                     }
                 }
-                fallback.ok_or_else(|| anyhow::anyhow!("path '{p}' is outside workspace or does not exist"))?
+                fallback.ok_or_else(|| {
+                    anyhow::anyhow!("path '{p}' is outside workspace or does not exist")
+                })?
             }
         },
         None => canon_root.to_path_buf(),
@@ -3988,9 +4248,8 @@ fn collect_walk_files(
     let search_in_node_modules = search_root
         .components()
         .any(|c| c.as_os_str() == "node_modules");
-    let explicit_host_dir = |dir_name: &str| {
-        search_root.components().any(|c| c.as_os_str() == dir_name)
-    };
+    let explicit_host_dir =
+        |dir_name: &str| search_root.components().any(|c| c.as_os_str() == dir_name);
     let (in_codex, in_claude, in_dsh, in_agents) = (
         explicit_host_dir(".codex"),
         explicit_host_dir(".claude"),
@@ -4298,7 +4557,11 @@ mod tests {
                 2 => 5,
                 _ => -20,
             };
-            let score = distinct_file_hits * 45 + line_hits * 55 + path_hits * 20 + rank_bonus + aux_penalty;
+            let score = distinct_file_hits * 45
+                + line_hits * 55
+                + path_hits * 20
+                + rank_bonus
+                + aux_penalty;
             let rank = best_in_file.partition_point(|entry| entry.0 >= score);
             if rank < 2 {
                 best_in_file.truncate(1);
@@ -4343,7 +4606,13 @@ mod tests {
     fn outline_of_a_fifo_path_reports_a_note_instead_of_blocking() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
-        assert!(std::process::Command::new("mkfifo").arg(root.join("pipe.fifo")).status().unwrap().success());
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(root.join("pipe.fifo"))
+                .status()
+                .unwrap()
+                .success()
+        );
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let resp = execute_explore(
@@ -4360,20 +4629,35 @@ mod tests {
             .expect("outline of a FIFO must not hang")
             .unwrap();
         let rendered = format!("{:?}", resp.results);
-        assert!(rendered.contains("not a regular file") && rendered.contains("pipe.fifo"), "{rendered}");
+        assert!(
+            rendered.contains("not a regular file") && rendered.contains("pipe.fifo"),
+            "{rendered}"
+        );
     }
 
     #[test]
     fn search_finds_matches_in_files_with_invalid_utf8_bytes() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("latin1.rs"), b"// caf\xe9 comment\nfn NEEDLE_LATIN() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("latin1.rs"),
+            b"// caf\xe9 comment\nfn NEEDLE_LATIN() {}\n",
+        )
+        .unwrap();
         std::fs::write(
             dir.path().join("gbk.rs"),
             b"// \xb1\xe4\xc1\xbf \xd5\xe2\xca\xc7\xd6\xd0\xce\xc4\nfn NEEDLE_GBK() {}\n",
         )
         .unwrap();
-        std::fs::write(dir.path().join("nul.rs"), b"fn NEEDLE_NUL() {}\n\0\0binary\n").unwrap();
-        std::fs::write(dir.path().join("utf8.rs"), "// h\u{e9}llo\nfn NEEDLE_UTF8() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("nul.rs"),
+            b"fn NEEDLE_NUL() {}\n\0\0binary\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("utf8.rs"),
+            "// h\u{e9}llo\nfn NEEDLE_UTF8() {}\n",
+        )
+        .unwrap();
         for query in [
             ExploreQuery::Lexical {
                 pattern: "NEEDLE".into(),
@@ -4409,17 +4693,42 @@ mod tests {
             paths.sort();
             assert_eq!(paths, ["gbk.rs", "latin1.rs", "utf8.rs"], "{matches:?}");
             let latin1 = matches.iter().find(|m| m.path == "latin1.rs").unwrap();
-            assert!(latin1.text.contains("fn NEEDLE_LATIN() {}"), "{}", latin1.text);
+            assert!(
+                latin1.text.contains("fn NEEDLE_LATIN() {}"),
+                "{}",
+                latin1.text
+            );
         }
     }
 
     #[test]
     fn token_fallback_scoring_matches_reference_on_generated_files() {
         const WORDS: &[&str] = &[
-            "run", "runtime", "Run", "RUNTIME", "alpha", "Beta", "beta", "ab", "AB", "x1", "gamma",
-            "héllo", "变量", "fn", "pub fn", "use", "//", "#", "foo_bar", "unrelated", "",
+            "run",
+            "runtime",
+            "Run",
+            "RUNTIME",
+            "alpha",
+            "Beta",
+            "beta",
+            "ab",
+            "AB",
+            "x1",
+            "gamma",
+            "héllo",
+            "变量",
+            "fn",
+            "pub fn",
+            "use",
+            "//",
+            "#",
+            "foo_bar",
+            "unrelated",
+            "",
         ];
-        const TOKENS: &[&str] = &["run", "runtime", "alpha", "beta", "ab", "x1", "gamma", "llo"];
+        const TOKENS: &[&str] = &[
+            "run", "runtime", "alpha", "beta", "ab", "x1", "gamma", "llo",
+        ];
         const PATHS: &[&str] = &[
             "src/main.rs",
             "src/run_tests.rs",
@@ -4455,7 +4764,11 @@ mod tests {
             let got = score_fallback_file(path, &text, &tokens);
             let want = score_fallback_file_reference(path, &text, &tokens);
             non_empty += usize::from(!want.is_empty());
-            assert_eq!(got.len(), want.len(), "case {case}: {text:?} {tokens:?} {path}");
+            assert_eq!(
+                got.len(),
+                want.len(),
+                "case {case}: {text:?} {tokens:?} {path}"
+            );
             for ((gs, gm), (ws, wm)) in got.iter().zip(&want) {
                 assert_eq!(gs, ws, "case {case} score: {text:?} {tokens:?} {path}");
                 assert_eq!(gm.path, wm.path, "case {case}");
@@ -4485,11 +4798,20 @@ mod tests {
                 format!("filler line {i} common shared text\n").as_bytes(),
             );
         }
-        write_old("special/latin1_idx.rs", b"// caf\xe9 comment\nfn zq_latin_unique_marker() {}\n");
-        write_old("special/both.txt", b"zebra and quartz together\nzebra again\n");
+        write_old(
+            "special/latin1_idx.rs",
+            b"// caf\xe9 comment\nfn zq_latin_unique_marker() {}\n",
+        );
+        write_old(
+            "special/both.txt",
+            b"zebra and quartz together\nzebra again\n",
+        );
         write_old("special/zebra_only.txt", b"zebra alone here\n");
         write_old("special/quartz_only.txt", b"quartz alone here\n");
-        write_old("special/zebra_in_path_quartz.txt", b"mentions quartz only\n");
+        write_old(
+            "special/zebra_in_path_quartz.txt",
+            b"mentions quartz only\n",
+        );
         write_old("special/qz_pair.txt", b"zebra with qz marker\n");
         write_old("special/short_pair.txt", b"qz and xy markers with quartz\n");
         write_old("special/pair_zq.txt", b"zebra quartz\n");
@@ -4497,10 +4819,16 @@ mod tests {
         write_old("special/pair_zw.txt", b"walrus zebra\n");
         write_old("special/single_w.txt", b"walrus alone\n");
         for i in 0..40 {
-            write_old(&format!("stop_full/f_{i:03}.txt"), b"fn stopalpha stopbeta() {}\n");
+            write_old(
+                &format!("stop_full/f_{i:03}.txt"),
+                b"fn stopalpha stopbeta() {}\n",
+            );
         }
         for i in 0..300 {
-            write_old(&format!("stopbeta_dir/p_{i:03}.txt"), b"fn stopalpha() {}\n");
+            write_old(
+                &format!("stopbeta_dir/p_{i:03}.txt"),
+                b"fn stopalpha() {}\n",
+            );
         }
         for i in 0..250 {
             write_old(
@@ -4509,7 +4837,10 @@ mod tests {
             );
         }
         for i in 0..100 {
-            write_old(&format!("aa/vendor/tiebeta_b_{i:03}.txt"), b"fn tiealpha() {}\n");
+            write_old(
+                &format!("aa/vendor/tiebeta_b_{i:03}.txt"),
+                b"fn tiealpha() {}\n",
+            );
         }
 
         let redacted = Mutex::new(Vec::new());
@@ -4551,7 +4882,11 @@ mod tests {
             let mut scored: Vec<(i32, SearchMatch)> = Vec::new();
             for entry in walked.iter() {
                 if let Some(text) = load_cached_search_text(&entry.abs_path) {
-                    scored.extend(score_fallback_file_reference(&entry.rel_path, &text, &tokens));
+                    scored.extend(score_fallback_file_reference(
+                        &entry.rel_path,
+                        &text,
+                        &tokens,
+                    ));
                 }
             }
             scored.sort_by(|a, b| {
@@ -4569,8 +4904,13 @@ mod tests {
         };
         let check = |pattern: &str, k: usize| -> (usize, usize) {
             let (got, stats) =
-                fallback_multiword_lexical_search_with_stats(&root, pattern, None, None, k, None).unwrap();
-            assert_eq!(key(&got), key(&brute(pattern, k)), "pattern {pattern:?} k={k}");
+                fallback_multiword_lexical_search_with_stats(&root, pattern, None, None, k, None)
+                    .unwrap();
+            assert_eq!(
+                key(&got),
+                key(&brute(pattern, k)),
+                "pattern {pattern:?} k={k}"
+            );
             stats
         };
         let ks = [1usize, 5, 12, 30];
@@ -4585,14 +4925,28 @@ mod tests {
                 check(pattern, k);
             }
             if pattern == "zebra quartz" {
-                let got = fallback_multiword_lexical_search(&root, pattern, None, None, 30, None).unwrap();
+                let got = fallback_multiword_lexical_search(&root, pattern, None, None, 30, None)
+                    .unwrap();
                 assert!(!got.is_empty(), "vacuous pruning test");
             }
         }
 
         let vocab = [
-            "zebra", "quartz", "walrus", "qz", "xy", "common", "shared", "filler", "stopalpha",
-            "stopbeta", "tiealpha", "tiebeta", "special", "markers", "alone",
+            "zebra",
+            "quartz",
+            "walrus",
+            "qz",
+            "xy",
+            "common",
+            "shared",
+            "filler",
+            "stopalpha",
+            "stopbeta",
+            "tiealpha",
+            "tiebeta",
+            "special",
+            "markers",
+            "alone",
         ];
         let mut rng = XorShift(0x2545_F491_4F6C_DD1D);
         for _ in 0..40 {
@@ -4611,10 +4965,16 @@ mod tests {
 
         for k in ks {
             let (candidates, scored) = check("stopalpha stopbeta", k);
-            assert!(scored < candidates, "k={k}: early stop must skip files ({scored}/{candidates})");
+            assert!(
+                scored < candidates,
+                "k={k}: early stop must skip files ({scored}/{candidates})"
+            );
         }
         let (candidates, scored) = check("tiealpha tiebeta", 30);
-        assert_eq!(scored, candidates, "files that can tie the k-th score must still be scored");
+        assert_eq!(
+            scored, candidates,
+            "files that can tie the k-th score must still be scored"
+        );
     }
 
     #[test]
@@ -4638,7 +4998,11 @@ mod tests {
     fn explore_keeps_all_matches_when_content_limit_is_near_usize_max() {
         let dir = tempfile::tempdir().unwrap();
         let match_count = 300;
-        std::fs::write(dir.path().join("sample.rs"), "// needle\n".repeat(match_count)).unwrap();
+        std::fs::write(
+            dir.path().join("sample.rs"),
+            "// needle\n".repeat(match_count),
+        )
+        .unwrap();
         let queries = [usize::MAX / 4 + 1, usize::MAX]
             .into_iter()
             .map(|cap| ExploreQuery::Lexical {
@@ -4761,7 +5125,11 @@ mod tests {
                         "query[{i}] MUST match at least once (multiline regexes must never drop to 0 in batches!)"
                     );
                     assert_eq!(bt, st, "batch vs solo total_matches diverged at query[{i}]");
-                    assert_eq!(bm.len(), sm.len(), "batch vs solo matches len diverged at query[{i}]");
+                    assert_eq!(
+                        bm.len(),
+                        sm.len(),
+                        "batch vs solo matches len diverged at query[{i}]"
+                    );
                     for m in bm {
                         assert!(
                             m.text.len() <= MAX_MATCH_LINE_BYTES + 16,
@@ -4957,5 +5325,87 @@ pub fn after_tests_dedup() {}
                 ExploreResultItem::Matches { query_index, total_matches: 1, .. } if *query_index == expected_qi
             ));
         }
+    }
+
+    #[test]
+    fn readonly_git_log_allows_pickaxe_s_and_g_while_rejecting_flag_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["config", "user.name", "Test"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["config", "user.email", "t@t.local"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(root.join("lib.rs"), "pub fn pickaxe_marker() {}\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "lib.rs"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-q", "-m", "add pickaxe_marker"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let ok_req = ExploreRequest {
+            queries: vec![
+                ExploreQuery::Git {
+                    args: "log --all --oneline -S pickaxe_marker -- lib.rs".into(),
+                },
+                ExploreQuery::Git {
+                    args: "log --oneline -Spickaxe_marker -- lib.rs".into(),
+                },
+                ExploreQuery::Git {
+                    args: "log --oneline -G pickaxe_.* -- lib.rs".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let ok_resp = execute_explore(root, &ok_req).unwrap();
+        for (idx, item) in ok_resp.results.iter().enumerate() {
+            assert!(
+                matches!(item, ExploreResultItem::Git { output, .. } if output.contains("add pickaxe_marker")),
+                "expected pickaxe query #{idx} to succeed, got: {item:?}"
+            );
+        }
+
+        let bad_req = ExploreRequest {
+            queries: vec![ExploreQuery::Git {
+                args: "log --oneline -S --evil".into(),
+            }],
+            ..Default::default()
+        };
+        let bad_resp = execute_explore(root, &bad_req).unwrap();
+        assert!(
+            matches!(&bad_resp.results[0], ExploreResultItem::Error { message, .. } if message.contains("disallowed git option")),
+            "flag-like value after -S must be rejected: {:?}",
+            bad_resp.results[0]
+        );
     }
 }

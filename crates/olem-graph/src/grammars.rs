@@ -18,14 +18,22 @@ pub fn dynamic_grammar_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(d));
     }
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        return Some(PathBuf::from(home).join(".cache").join("olem").join("grammars"));
+        return Some(
+            PathBuf::from(home)
+                .join(".cache")
+                .join("olem")
+                .join("grammars"),
+        );
     }
     None
 }
 
 fn dynamic_grammar_spec(grammar: GrammarId) -> Option<(&'static [&'static str], &'static str)> {
     match grammar {
-        GrammarId::CSharp => Some((&["tree-sitter-c_sharp", "tree-sitter-csharp"], "tree_sitter_c_sharp")),
+        GrammarId::CSharp => Some((
+            &["tree-sitter-c_sharp", "tree-sitter-csharp"],
+            "tree_sitter_c_sharp",
+        )),
         GrammarId::Kotlin => Some((&["tree-sitter-kotlin"], "tree_sitter_kotlin")),
         GrammarId::Swift => Some((&["tree-sitter-swift"], "tree_sitter_swift")),
         GrammarId::Ruby => Some((&["tree-sitter-ruby"], "tree_sitter_ruby")),
@@ -42,7 +50,11 @@ fn try_load_dynamic_ts_language(grammar: GrammarId) -> Option<TSLanguage> {
     if !dir.is_dir() {
         return None;
     }
-    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let ext = if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
     let sym_c = CString::new(sym_name).ok()?;
 
     for base in lib_names {
@@ -265,8 +277,8 @@ impl Language for AstLang {
     fn build_pattern(&self, builder: &PatternBuilder) -> Result<Pattern, PatternError> {
         let lang = *self;
         builder.build(|src| {
-            let tree = parse_tree(lang.0, src)
-                .ok_or_else(|| "failed to parse AST pattern".to_string())?;
+            let tree =
+                parse_tree(lang.0, src).ok_or_else(|| "failed to parse AST pattern".to_string())?;
             Ok(StrDoc {
                 src: src.to_string(),
                 lang,
@@ -296,22 +308,64 @@ mod tests {
     #[test]
     fn pooled_parse_tree_matches_fresh_parser_across_all_grammars_and_after_errors() {
         let cases = [
-            (GrammarId::Rust, "fn broken( { {", "pub fn add(a: i32, b: i32) -> i32 { a + b }"),
-            (GrammarId::TypeScript, "function ( {", "export function greet(s: string): string { return s; }"),
-            (GrammarId::Tsx, "const x = <div", "export const App = () => <span>ok</span>;"),
-            (GrammarId::JavaScript, "function ( {", "export function run(x) { return x + 1; }"),
-            (GrammarId::Python, "def broken(:", "def calc(x):\n    return x * 2\n"),
-            (GrammarId::Go, "package main\nfunc (", "package main\nfunc Add(a int) int { return a }\n"),
-            (GrammarId::Java, "class {", "class Box { int get() { return 1; } }"),
-            (GrammarId::C, "int f( {", "int add(int a, int b) { return a + b; }"),
-            (GrammarId::Cpp, "namespace {", "namespace demo { int f(int x) { return x; } }"),
+            (
+                GrammarId::Rust,
+                "fn broken( { {",
+                "pub fn add(a: i32, b: i32) -> i32 { a + b }",
+            ),
+            (
+                GrammarId::TypeScript,
+                "function ( {",
+                "export function greet(s: string): string { return s; }",
+            ),
+            (
+                GrammarId::Tsx,
+                "const x = <div",
+                "export const App = () => <span>ok</span>;",
+            ),
+            (
+                GrammarId::JavaScript,
+                "function ( {",
+                "export function run(x) { return x + 1; }",
+            ),
+            (
+                GrammarId::Python,
+                "def broken(:",
+                "def calc(x):\n    return x * 2\n",
+            ),
+            (
+                GrammarId::Go,
+                "package main\nfunc (",
+                "package main\nfunc Add(a int) int { return a }\n",
+            ),
+            (
+                GrammarId::Java,
+                "class {",
+                "class Box { int get() { return 1; } }",
+            ),
+            (
+                GrammarId::C,
+                "int f( {",
+                "int add(int a, int b) { return a + b; }",
+            ),
+            (
+                GrammarId::Cpp,
+                "namespace {",
+                "namespace demo { int f(int x) { return x; } }",
+            ),
             (GrammarId::Bash, "if [[", "run_task() {\n  echo ok\n}\n"),
         ];
         for (grammar, broken_src, valid_src) in cases {
             let _ = parse_tree(grammar, broken_src).unwrap();
-            let pooled = parse_tree(grammar, valid_src).unwrap().root_node().to_sexp();
+            let pooled = parse_tree(grammar, valid_src)
+                .unwrap()
+                .root_node()
+                .to_sexp();
             let fresh = fresh_parse_sexp(grammar, valid_src);
-            assert_eq!(pooled, fresh, "sexp mismatch after error recovery for {grammar:?}");
+            assert_eq!(
+                pooled, fresh,
+                "sexp mismatch after error recovery for {grammar:?}"
+            );
         }
     }
 }

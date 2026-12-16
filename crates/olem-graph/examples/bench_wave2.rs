@@ -349,6 +349,10 @@ fn main() -> anyhow::Result<()> {
         "crates/core/src/target_a.rs".to_string(),
         "crates/core/src/target_b.rs".to_string(),
     ];
+    let cold_start = Instant::now();
+    let cold_result = compute_cochanges(cc_dir.path(), &targets)?;
+    let cold_us = cold_start.elapsed().as_secs_f64() * 1_000_000.0;
+    assert!(!cold_result.is_empty());
     let mut cc_samples = Vec::new();
     for r in 0..9 {
         let t0 = Instant::now();
@@ -359,7 +363,10 @@ fn main() -> anyhow::Result<()> {
             cc_samples.push(dt);
         }
     }
-    println!("cochange_80_commits_us={:.1}", median_us(cc_samples));
+    println!(
+        "cochange_80_commits_cold_us={cold_us:.1}\ncochange_80_commits_hot_us={:.1}",
+        median_us(cc_samples)
+    );
 
     // 7. Mixed batch (lexical + regex + git status) vs sum of solo (search) + solo (git) on 600-file repo
     let _ = Command::new("git")
@@ -367,10 +374,7 @@ fn main() -> anyhow::Result<()> {
         .current_dir(dir.path())
         .output();
     let search_only_req = ExploreRequest {
-        queries: vec![
-            batch_req.queries[0].clone(),
-            batch_req.queries[1].clone(),
-        ],
+        queries: vec![batch_req.queries[0].clone(), batch_req.queries[1].clone()],
         ..Default::default()
     };
     let git_only_req = ExploreRequest {

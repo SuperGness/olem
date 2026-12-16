@@ -440,8 +440,9 @@ impl RootTrigramIndex {
         let stop_df = ((n_files / 2) as u32).max(64);
         let mut stamps: Vec<Option<FileStamp>> = Vec::with_capacity(n_files);
         let mut oversize_fids: Vec<u32> = Vec::new();
-        let mut shard_maps: Vec<FxHashMap32<u32, PostingBuilder>> =
-            (0..TRIGRAM_BUILD_SHARDS).map(|_| FxHashMap32::default()).collect();
+        let mut shard_maps: Vec<FxHashMap32<u32, PostingBuilder>> = (0..TRIGRAM_BUILD_SHARDS)
+            .map(|_| FxHashMap32::default())
+            .collect();
 
         for (batch_idx, chunk) in files.chunks(TRIGRAM_BUILD_FILE_BATCH).enumerate() {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -1438,8 +1439,7 @@ pub(crate) fn query_candidate_files(
     };
 
     let mut root_mask_map: FxHashMap32<usize, u64> = FxHashMap32::default();
-    let dirty_indices: FxHashSet32<usize> =
-        rec.dirty_entries.iter().map(|&(ri, _)| ri).collect();
+    let dirty_indices: FxHashSet32<usize> = rec.dirty_entries.iter().map(|&(ri, _)| ri).collect();
 
     // Evaluate overlay dirty/added/oversize files using their exact extracted trigram sets!
     for &(dirty_ri, ref spec) in &rec.dirty_entries {
@@ -1498,7 +1498,8 @@ pub(crate) fn query_candidate_files(
 
         let arena_bytes = idx.arena.as_slice();
         let (first_off, first_len) = selective_slices[0];
-        let first_bytes = &arena_bytes[first_off as usize..(first_off as usize + first_len as usize)];
+        let first_bytes =
+            &arena_bytes[first_off as usize..(first_off as usize + first_len as usize)];
         decode_posting_list(first_bytes, &mut acc_postings);
 
         for &(off, len) in &selective_slices[1..] {
@@ -1738,9 +1739,7 @@ mod tests {
         }
         let mut tris: Vec<u32> = tb
             .windows(3)
-            .filter(|w| {
-                !w.iter().any(|&b| b == b'\n' || b == b'\r')
-            })
+            .filter(|w| !w.iter().any(|&b| b == b'\n' || b == b'\r'))
             .map(|w| pack_trigram_lower(w[0], w[1], w[2]))
             .collect();
         tris.sort_unstable();
