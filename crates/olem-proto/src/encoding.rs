@@ -89,7 +89,8 @@ impl DecodedFile {
 
         // Single-pass fast path for valid UTF-8 (with or without BOM): avoids re-validating via
         // `encoding_rs` and avoids allocating a discarded intermediate `String` on pure-CRLF files.
-        if (has_utf8_bom || (!bytes.starts_with(&[0xFF, 0xFE]) && !bytes.starts_with(&[0xFE, 0xFF])))
+        if (has_utf8_bom
+            || (!bytes.starts_with(&[0xFF, 0xFE]) && !bytes.starts_with(&[0xFE, 0xFF])))
             && let Ok(valid) = std::str::from_utf8(body)
         {
             let had_decode_errors = body.contains(&0);
@@ -118,7 +119,8 @@ impl DecodedFile {
             };
         }
 
-        let (encoding, slice, has_utf8_bom, mut had_decode_errors) = select_non_fast_encoding(bytes);
+        let (encoding, slice, has_utf8_bom, mut had_decode_errors) =
+            select_non_fast_encoding(bytes);
 
         let (cow, decode_err) = encoding.decode_without_bom_handling(slice);
         if decode_err {

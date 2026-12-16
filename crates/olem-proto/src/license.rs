@@ -34,7 +34,10 @@ impl fmt::Display for LicenseAuditError {
         match self {
             Self::EmptyExpression => write!(f, "empty license expression"),
             Self::UnexpectedToken(tok) => {
-                write!(f, "unexpected token '{tok}' while parsing license expression")
+                write!(
+                    f,
+                    "unexpected token '{tok}' while parsing license expression"
+                )
             }
             Self::UnclosedParen => write!(f, "unclosed parenthesis in license expression"),
             Self::Disallowed { expression } => {

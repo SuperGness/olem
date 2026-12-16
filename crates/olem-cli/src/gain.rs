@@ -2472,7 +2472,11 @@ mod tests {
         let canon_sess = fs::canonicalize(&sess_path).unwrap();
         let dsh_wm_key = format!("gain-dsh-v1:{}", canon_sess.to_string_lossy());
         assert!(
-            store.load_log_watermark(&dsh_wm_key).await.unwrap().is_some(),
+            store
+                .load_log_watermark(&dsh_wm_key)
+                .await
+                .unwrap()
+                .is_some(),
             "DSH session watermark must be persisted in log_watermarks"
         );
         let (m2, _) = parse_dsh_logs_cached(&dsh_dir, Some(&store)).await;
@@ -2514,11 +2518,18 @@ mod tests {
         let enr1 = enrich_agy_conversation_db_cached(&conv_db, Some(&store))
             .await
             .unwrap();
-        assert_eq!((enr1.thinking_tokens, enr1.visible_output_tokens), (111, 222));
+        assert_eq!(
+            (enr1.thinking_tokens, enr1.visible_output_tokens),
+            (111, 222)
+        );
         let canon_db = fs::canonicalize(&conv_db).unwrap();
         let l2_wm_key = format!("gain-agy-l2-v1:{}", canon_db.to_string_lossy());
         assert!(
-            store.load_log_watermark(&l2_wm_key).await.unwrap().is_some(),
+            store
+                .load_log_watermark(&l2_wm_key)
+                .await
+                .unwrap()
+                .is_some(),
             "Layer-2 conversation DB watermark must be persisted in log_watermarks"
         );
         let enr2 = enrich_agy_conversation_db_cached(&conv_db, Some(&store))
@@ -2535,7 +2546,10 @@ mod tests {
         let enr3 = enrich_agy_conversation_db_cached(&conv_db, Some(&store))
             .await
             .unwrap();
-        assert_eq!((enr3.thinking_tokens, enr3.visible_output_tokens), (444, 666));
+        assert_eq!(
+            (enr3.thinking_tokens, enr3.visible_output_tokens),
+            (444, 666)
+        );
         drop(conn);
         store.shutdown().await;
     }
