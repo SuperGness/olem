@@ -15,6 +15,8 @@ pub const DSH_TOTAL_INLINE_CAP_BYTES: usize = 7_700;
 pub const AGY_TOTAL_INLINE_CAP_BYTES: usize = 9_500;
 /// Claude Code persists MCP text results above 50,000 chars to a file.
 pub const CLAUDE_TOTAL_INLINE_CAP_BYTES: usize = 46_000;
+/// Codex CLI middle-truncates tool outputs above ~10,000 tokens (~35-38 KB of code).
+pub const CODEX_TOTAL_INLINE_CAP_BYTES: usize = 30_000;
 /// Fallback total budget for hosts that do not truncate tool output.
 pub const DEFAULT_TOTAL_INLINE_CAP_BYTES: usize = 56 * 1024;
 pub const DEFAULT_SLICE_INLINE_CAP_BYTES: usize = 48 * 1024;
@@ -64,8 +66,9 @@ impl HostKind {
         match self {
             Self::Dsh => Some(DSH_TOTAL_INLINE_CAP_BYTES),
             Self::Agy => Some(AGY_TOTAL_INLINE_CAP_BYTES),
+            Self::Codex => Some(CODEX_TOTAL_INLINE_CAP_BYTES),
             Self::Claude => Some(CLAUDE_TOTAL_INLINE_CAP_BYTES),
-            Self::Codex | Self::Auto => None,
+            Self::Auto => None,
         }
     }
 }

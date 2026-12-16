@@ -6091,6 +6091,81 @@ mod tests {
         assert!(!first_explore_text(&srv).await.contains("[olem L0 map]"));
     }
 
+    #[tokio::test]
+    async fn codex_explore_caps_under_30kb_and_delivers_deferred_slices_without_false_cache_hit() {
+        assert_eq!(
+            HostKind::Codex.total_inline_cap_bytes(),
+            Some(olem_proto::CODEX_TOTAL_INLINE_CAP_BYTES)
+        );
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"codex_cap_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        for name in ["f1", "f2", "f3"] {
+            let mut body = String::new();
+            for i in 1..=400 {
+                body.push_str(&format!(
+                    "pub fn {name}_line_{i}() -> usize {{ {i} * 1234567 }} // filler_padding_line\n"
+                ));
+            }
+            std::fs::write(root.join(format!("src/{name}.rs")), body).unwrap();
+        }
+        let srv = OlemMcpServer::direct_with_options(
+            OlemEngine::open(root).unwrap(),
+            OlemMode::Full,
+            HostKind::Codex,
+        );
+        let McpCallOutcome::Ok(resp1) = srv
+            .handle_tool_call(
+                "olem_explore",
+                call_args(json!({
+                    "read_files": [
+                        "src/f1.rs:1-400",
+                        "src/f2.rs:1-400",
+                        "src/f3.rs:1-400"
+                    ]
+                })),
+            )
+            .await
+        else {
+            panic!("expected Ok on first codex explore");
+        };
+        assert!(
+            resp1.len() <= olem_proto::CODEX_TOTAL_INLINE_CAP_BYTES,
+            "codex explore exceeded 30 KB cap: {} B",
+            resp1.len()
+        );
+        assert!(
+            resp1.contains("deferred (budget)"),
+            "expected deferred budget note in resp1 tail: {}",
+            &resp1[resp1.len().saturating_sub(400)..]
+        );
+
+        let McpCallOutcome::Ok(resp2) = srv
+            .handle_tool_call(
+                "olem_explore",
+                call_args(json!({
+                    "read_files": ["src/f3.rs:350-400"]
+                })),
+            )
+            .await
+        else {
+            panic!("expected Ok on deferred followup codex explore");
+        };
+        assert!(
+            !resp2.contains("[Cache Hit]"),
+            "deferred slice must not falsely hit session cache: {resp2}"
+        );
+        assert!(
+            resp2.contains("f3_line_395"),
+            "expected actual content from deferred f3 slice: {resp2}"
+        );
+    }
+
     fn git_ok(root: &Path, args: &[&str]) {
         let st = std::process::Command::new("git")
             .args(args)
