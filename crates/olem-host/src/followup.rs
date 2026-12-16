@@ -7,6 +7,27 @@ use std::path::Path;
 const FAILING_TEST_READ_MAX_SPAN: usize = 45;
 const FAILING_TEST_READ_TAIL_LINES: usize = 5;
 
+fn is_strict_relative_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.starts_with('/') || raw.starts_with('\\') {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    let path = Path::new(raw);
+    !path.is_absolute()
+        && !path.has_root()
+        && !path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+}
+
 /// Builds a `path:start-end` read spec covering the failing test body from verify diagnostics.
 pub(crate) fn failing_test_read_spec(
     diag: &olem_proto::FailureDiagnosticSnapshot,
@@ -15,12 +36,7 @@ pub(crate) fn failing_test_read_spec(
         let file = f.file.as_deref()?;
         Some((file, f.line?))
     })?;
-    let path = Path::new(file);
-    if path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    if !is_strict_relative_path(file) {
         return None;
     }
     let from_frames = diag
@@ -53,18 +69,10 @@ fn read_text_regular_file(path: &Path) -> Option<String> {
 }
 
 fn is_safe_rel_workspace_file(root: &Path, rel: &str) -> bool {
-    if rel.is_empty() {
+    if !is_strict_relative_path(rel) {
         return false;
     }
-    let path = Path::new(rel);
-    if path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return false;
-    }
-    root.join(path).is_file()
+    root.join(rel).is_file()
 }
 
 fn is_small_file_candidate_meta(root: &Path, rel: &str, max_bytes: u64) -> bool {
@@ -535,6 +543,9 @@ fn extract_output_file_line_sites(root: &Path, output: &str) -> Vec<(String, usi
     let mut sites = Vec::new();
     let mut in_warning_block = false;
     for raw_line in output.lines() {
+        if raw_line.starts_with("$ ") {
+            continue;
+        }
         let trimmed = raw_line.trim();
         if is_warning_header_line(trimmed) {
             in_warning_block = true;
@@ -1489,6 +1500,13 @@ mod tests {
         );
         let abs = diag(vec![frame(Some("/x/t.rs"), Some(10))], &["L2: fn t() {"]);
         assert_eq!(failing_test_read_spec(&abs), None);
+        let win_drive = diag(
+            vec![frame(Some("C:\\x\\t.rs"), Some(10))],
+            &["L2: fn t() {"],
+        );
+        assert_eq!(failing_test_read_spec(&win_drive), None);
+        let win_root = diag(vec![frame(Some("\\x\\t.rs"), Some(10))], &["L2: fn t() {"]);
+        assert_eq!(failing_test_read_spec(&win_root), None);
         let wide = diag(vec![frame(Some("t.rs"), Some(204))], &["L100: fn t() {"]);
         assert_eq!(failing_test_read_spec(&wide), None);
         let lone = diag(vec![frame(Some("t.rs"), Some(204))], &[]);

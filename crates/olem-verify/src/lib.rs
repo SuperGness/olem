@@ -57,6 +57,27 @@ pub type FreezeWindowHook<'a> = Option<&'a (dyn Fn(&Path) + Send + Sync)>;
 
 /// Validates shell command syntax via `tree-sitter-bash` before execution.
 pub fn check_shell_syntax(cmd: &str) -> ShellCheckResult {
+    check_shell_syntax_for_platform(cmd, cfg!(windows))
+}
+
+fn check_shell_syntax_for_platform(cmd: &str, windows: bool) -> ShellCheckResult {
+    if cmd.contains('\0') {
+        return ShellCheckResult {
+            command: cmd.into(),
+            valid: false,
+            error: Some("shell command contains NUL byte".into()),
+        };
+    }
+    if windows && cmd.contains(['\r', '\n']) {
+        return ShellCheckResult {
+            command: cmd.into(),
+            valid: false,
+            error: Some(
+                "multiline shell commands are not supported on Windows cmd.exe; pass separate commands or join with '&&'"
+                    .into(),
+            ),
+        };
+    }
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return ShellCheckResult {
@@ -1068,10 +1089,37 @@ fn collect_python_affected_tests(work_root: &Path, changed_files: &[String]) -> 
 }
 
 const UNITTEST_INLINE_MAX_FILES: usize = 64;
-const UNITTEST_INLINE_MAX_BYTES: usize = 8192;
+const UNITTEST_INLINE_MAX_BYTES: usize = 4096;
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
 
 fn build_python_unittest_command(py: &str, files: &[String]) -> String {
-    let script_arg = dap::quote_shell_arg(PYTHON_UNITTEST_RUNNER_SCRIPT);
+    let b64 = encode_base64(PYTHON_UNITTEST_RUNNER_SCRIPT.as_bytes());
+    let script_arg = format!(
+        "\"import base64;exec(compile(base64.b64decode('{b64}'),'<olem-unittest>','exec'),{{'__name__':'__main__'}})\""
+    );
     let approx_bytes: usize = files.iter().map(|f| f.len() + 3).sum();
     if files.len() > UNITTEST_INLINE_MAX_FILES || approx_bytes > UNITTEST_INLINE_MAX_BYTES {
         let mut h = blake3::Hasher::new();
@@ -2223,6 +2271,11 @@ fn wrap_unix_shell_pipefail(shell_cmd: &str) -> String {
     format!("(set -o pipefail) 2>/dev/null && set -o pipefail\n{shell_cmd}")
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn format_windows_cmd_raw_arg(shell_cmd: &str) -> String {
+    format!("\"{shell_cmd}\"")
+}
+
 fn build_sandboxed_command(spec: &SandboxSpec, shell_cmd: &str) -> tokio::process::Command {
     if spec.seatbelt_profile.is_some() {
         build_sandboxed_argv_command(
@@ -2230,18 +2283,27 @@ fn build_sandboxed_command(spec: &SandboxSpec, shell_cmd: &str) -> tokio::proces
             OsStr::new("/bin/sh"),
             &["-c".into(), wrap_unix_shell_pipefail(shell_cmd)],
         )
-    } else if cfg!(windows) {
-        build_sandboxed_argv_command(
-            spec,
-            OsStr::new("cmd.exe"),
-            &["/d".into(), "/s".into(), "/c".into(), shell_cmd.into()],
-        )
     } else {
-        build_sandboxed_argv_command(
-            spec,
-            OsStr::new("sh"),
-            &["-c".into(), wrap_unix_shell_pipefail(shell_cmd)],
-        )
+        #[cfg(windows)]
+        {
+            // `cmd.exe /s /c` strips only the outer leading/trailing quotes and does not
+            // understand MSVC `\"` escaping emitted by `Command::arg`. Passing the shell
+            // string via `raw_arg` preserves internal quotes and whitespace boundaries.
+            let mut c = tokio::process::Command::new("cmd.exe");
+            c.arg("/d")
+                .arg("/s")
+                .arg("/c")
+                .raw_arg(format_windows_cmd_raw_arg(shell_cmd));
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            build_sandboxed_argv_command(
+                spec,
+                OsStr::new("sh"),
+                &["-c".into(), wrap_unix_shell_pipefail(shell_cmd)],
+            )
+        }
     }
 }
 
@@ -2428,6 +2490,15 @@ pub(crate) async fn execute_command_unqueued(
     canon_target_dir: &Path,
     timeout_dur: Duration,
 ) -> Result<CommandRunResult> {
+    anyhow::ensure!(
+        !cmd_str.contains('\0'),
+        "verification command contains NUL byte"
+    );
+    #[cfg(windows)]
+    anyhow::ensure!(
+        !cmd_str.contains(['\r', '\n']),
+        "multiline verification commands are not supported on Windows cmd.exe"
+    );
     execute_process_without_queue(
         spec,
         build_sandboxed_command(spec, cmd_str),
@@ -6818,6 +6889,8 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    const TEST_PY_BIN: &str = if cfg!(windows) { "python" } else { "python3" };
+
     #[cfg(unix)]
     async fn test_run(root: &Path, command: &str, timeout: Duration) -> CommandRunResult {
         let spec = SandboxSpec {
@@ -7509,9 +7582,9 @@ mod tests {
     async fn explicit_commands_parse_nonzero_test_count_without_failing_non_test_commands() {
         let dir = tempdir().unwrap();
         let test_req = VerifyRequest {
-            commands: vec![
-                "printf 'test result: ok. 6 passed; 0 failed; 0 ignored\\ntest result: ok. 2 passed; 0 failed; 0 ignored\\n' # cargo test".into(),
-            ],
+            commands: vec![format!(
+                "{TEST_PY_BIN} -c \"print('test result: ok. 6 passed; 0 failed; 0 ignored'); print('test result: ok. 2 passed; 0 failed; 0 ignored'); 'cargo test'\""
+            )],
             ..Default::default()
         };
         let resp = run_verify(dir.path(), &test_req, None).await.unwrap();
@@ -7519,7 +7592,7 @@ mod tests {
         assert_eq!(resp.executed_test_count, Some(8));
 
         let non_test_req = VerifyRequest {
-            commands: vec!["printf 'ok\\n' # cargo check".into()],
+            commands: vec![format!("{TEST_PY_BIN} -c \"print('ok'); 'cargo check'\"")],
             ..Default::default()
         };
         let resp2 = run_verify(dir.path(), &non_test_req, None).await.unwrap();
@@ -7587,16 +7660,28 @@ mod tests {
         fs::create_dir_all(root.join("apps/web/src")).unwrap();
         fs::write(root.join("apps/web/tsconfig.json"), "{}\n").unwrap();
         // Local offline fake `tsc` checking for `TYPE_ERROR` token inside apps/web/src/dto.ts
-        let fake_tsc = root.join("apps/web/node_modules/.bin/tsc");
-        fs::write(
-            &fake_tsc,
-            "#!/bin/sh\nif grep -q 'TYPE_ERROR' src/dto.ts; then\n  echo 'src/dto.ts(1,1): error TS2322: Type string is not assignable to number.' >&2\n  exit 2\nfi\nexit 0\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
+        #[cfg(not(windows))]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&fake_tsc, fs::Permissions::from_mode(0o755)).unwrap();
+            let fake_tsc = root.join("apps/web/node_modules/.bin/tsc");
+            fs::write(
+                &fake_tsc,
+                "#!/bin/sh\nif grep -q 'TYPE_ERROR' src/dto.ts; then\n  echo 'src/dto.ts(1,1): error TS2322: Type string is not assignable to number.' >&2\n  exit 2\nfi\nexit 0\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&fake_tsc, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        #[cfg(windows)]
+        {
+            let fake_tsc = root.join("apps/web/node_modules/.bin/tsc.cmd");
+            fs::write(
+                &fake_tsc,
+                "@echo off\r\nfindstr /C:\"TYPE_ERROR\" src\\dto.ts >nul\r\nif %errorlevel% equ 0 (\r\n  echo src/dto.ts^(1,1^): error TS2322: Type string is not assignable to number. 1>&2\r\n  exit /b 2\r\n)\r\nexit /b 0\r\n",
+            )
+            .unwrap();
         }
         fs::write(
             root.join("apps/web/src/dto.ts"),
@@ -7604,8 +7689,13 @@ mod tests {
         )
         .unwrap();
 
+        let tsc_cmd = if cfg!(windows) {
+            "cd apps/web && node_modules\\.bin\\tsc.cmd --noEmit"
+        } else {
+            "cd apps/web && ./node_modules/.bin/tsc --noEmit"
+        };
         let req = VerifyRequest {
-            commands: vec!["cd apps/web && ./node_modules/.bin/tsc --noEmit".into()],
+            commands: vec![tsc_cmd.into()],
             ..Default::default()
         };
         let fail_resp = run_verify(&root, &req, None).await.unwrap();
@@ -7692,7 +7782,7 @@ mod tests {
             f.set_modified(old_mtime).unwrap();
         }
         let req = VerifyRequest {
-            commands: vec!["printf 'ok\\n'".into()],
+            commands: vec!["echo ok".into()],
             ..Default::default()
         };
         let r1 = run_verify(&root, &req, None).await.unwrap();
@@ -8372,8 +8462,8 @@ mod tests {
             &VerifyRequest {
                 scope: VerifyScope::Full,
                 commands: vec![
-                    "printf 'Checking app v0.1.0\\n' # cargo check".into(),
-                    "printf 'No test files found, exiting with code 0\\n' # npx vitest run --passWithNoTests".into(),
+                    format!("{TEST_PY_BIN} -c \"print('Checking app v0.1.0'); 'cargo check'\""),
+                    format!("{TEST_PY_BIN} -c \"print('No test files found, exiting with code 0'); 'npx vitest run --passWithNoTests'\""),
                 ],
                 ..Default::default()
             },
@@ -8398,9 +8488,8 @@ mod tests {
             &VerifyRequest {
                 scope: VerifyScope::Full,
                 commands: vec![
-                    "printf 'Checking app v0.1.0\\n' # cargo check".into(),
-                    "sh -c 'printf \"collected 0 items\\n\"; exit 5' # pytest -k no_such_case"
-                        .into(),
+                    format!("{TEST_PY_BIN} -c \"print('Checking app v0.1.0'); 'cargo check'\""),
+                    format!("{TEST_PY_BIN} -c \"import sys; print('collected 0 items'); 'pytest -k no_such_case'; sys.exit(5)\""),
                 ],
                 ..Default::default()
             },
@@ -8417,9 +8506,8 @@ mod tests {
             &VerifyRequest {
                 scope: VerifyScope::Full,
                 commands: vec![
-                    "printf 'test result: ok. 4 passed; 0 failed; 0 ignored\\n' # cargo test --lib"
-                        .into(),
-                    "printf 'Ran 3 tests in 0.001s\\n\\nOK\\n' # python3 -m unittest".into(),
+                    format!("{TEST_PY_BIN} -c \"print('test result: ok. 4 passed; 0 failed; 0 ignored'); 'cargo test --lib'\""),
+                    format!("{TEST_PY_BIN} -c \"print('Ran 3 tests in 0.001s'); print(''); print('OK'); 'unittest'\""),
                 ],
                 ..Default::default()
             },
@@ -8590,7 +8678,7 @@ mod tests {
         let warm = run_verify(
             &root,
             &VerifyRequest {
-                commands: vec!["printf 'ok\\n'".into()],
+                commands: vec!["echo ok".into()],
                 ..Default::default()
             },
             None,
@@ -8647,5 +8735,93 @@ mod tests {
                 "sandbox allowed tampering with .snap-manifest.json!"
             );
         }
+    }
+
+    #[test]
+    fn windows_cmd_raw_arg_and_multiline_precheck_guard_against_quoting_and_truncation() {
+        assert_eq!(
+            format_windows_cmd_raw_arg(r#"node -e "process.exit(7)""#),
+            r#""node -e "process.exit(7)"""#
+        );
+        assert_eq!(
+            format_windows_cmd_raw_arg(r#"node args.cjs "one two" "process.exit(7)""#),
+            r#""node args.cjs "one two" "process.exit(7)"""#
+        );
+        assert!(check_shell_syntax_for_platform(r#"node -e "process.exit(7)""#, true).valid);
+        assert!(!check_shell_syntax_for_platform("echo ok\nexit 7", true).valid);
+        assert!(!check_shell_syntax_for_platform("echo ok\r\nexit 7", true).valid);
+        assert!(!check_shell_syntax_for_platform("echo ok\0exit 7", false).valid);
+    }
+
+    #[tokio::test]
+    async fn explicit_quoted_node_commands_preserve_argv_and_exit_code() {
+        if !Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("args.cjs"),
+            "console.error('ARGV=' + JSON.stringify(process.argv.slice(2))); process.exit(7);\n",
+        )
+        .unwrap();
+
+        let quoted_fail = run_verify(
+            root,
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                commands: vec![r#"node -e "process.exit(7)""#.into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !quoted_fail.passed && quoted_fail.exit_code == 7,
+            "quoted node -e exit(7) must fail with exit 7, got: {quoted_fail:?}"
+        );
+
+        let quoted_argv = run_verify(
+            root,
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                commands: vec![r#"node args.cjs "one two" "process.exit(7)""#.into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !quoted_argv.passed
+                && quoted_argv.exit_code == 7
+                && quoted_argv
+                    .output
+                    .contains(r#"ARGV=["one two","process.exit(7)"]"#),
+            "quoted argv must preserve spaces without residual quotes, got: {}",
+            quoted_argv.output
+        );
+
+        let quoted_ok = run_verify(
+            root,
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                commands: vec![r#"node -e "console.log('compile ok')""#.into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            quoted_ok.passed && quoted_ok.exit_code == 0 && quoted_ok.output.contains("compile ok"),
+            "quoted node -e print must actually execute JS, got: {}",
+            quoted_ok.output
+        );
     }
 }

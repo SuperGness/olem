@@ -2052,7 +2052,7 @@ async fn async_main(command: Commands) -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&resp)?);
             if !resp.passed {
-                std::process::exit(1);
+                std::process::exit(cli_failure_exit_code(resp.exit_code));
             }
         }
         Commands::Exec { root, command } => {
@@ -2266,6 +2266,16 @@ fn run_license_audit(
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn cli_failure_exit_code(exit_code: i32) -> i32 {
+    if cfg!(windows) {
+        if exit_code != 0 { exit_code } else { 1 }
+    } else if exit_code > 0 && (exit_code & 0xff) != 0 {
+        exit_code & 0xff
+    } else {
+        1
+    }
 }
 
 fn is_safe_line_truncation_filter(rhs_raw: &str) -> bool {
@@ -3540,5 +3550,16 @@ mod malloc_reexec_tests {
         assert!(!needs_malloc_reexec(Some("verify"), None));
         assert!(!needs_malloc_reexec(Some("__code-mode-worker"), None));
         assert!(!needs_malloc_reexec(None, None));
+    }
+
+    #[test]
+    fn cli_failure_exit_code_preserves_nonzero_and_never_wraps_to_zero() {
+        assert_eq!(super::cli_failure_exit_code(7), 7);
+        assert_eq!(super::cli_failure_exit_code(101), 101);
+        assert_eq!(super::cli_failure_exit_code(0), 1);
+        assert_eq!(super::cli_failure_exit_code(-1), 1);
+        if !cfg!(windows) {
+            assert_eq!(super::cli_failure_exit_code(256), 1);
+        }
     }
 }

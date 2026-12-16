@@ -1575,11 +1575,15 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
                 .is_some_and(|first| cleaned.contains(first));
             let need_slice = !diag.source_slice.is_empty() && !shown;
             let reason_head = diag.reason.split('|').next().unwrap_or(&diag.reason).trim();
+            let generic_empty_fallback = diag.frames.is_empty()
+                && diag.failed_test.is_none()
+                && (reason_head.is_empty() || reason_head == "test verification failed");
             let redundant_fallback = diag.diagnostic_source
                 == olem_proto::DiagnosticSource::FallbackBacktraceSlice
                 && !has_locals
                 && !need_slice
-                && (focused.contains("panicked at ")
+                && (generic_empty_fallback
+                    || focused.contains("panicked at ")
                     || (!reason_head.is_empty() && focused.contains(reason_head)));
             if !redundant_fallback {
                 let mut d = format!("diagnostic ({:?}): {}", diag.diagnostic_source, diag.reason);
@@ -5559,6 +5563,8 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    const TEST_PY_BIN: &str = if cfg!(windows) { "python" } else { "python3" };
+
     fn assert_arrays_have_items(v: &Value, path: &str) {
         match v {
             Value::Object(map) => {
@@ -5964,7 +5970,7 @@ mod tests {
         let out = srv
             .handle_tool_call(
                 "olem_verify",
-                call_args(json!({ "commands": ["printf \"thread 't' panicked at src/lib.rs:2:5:\\n\"; exit 1"] })),
+                call_args(json!({ "commands": [format!("{TEST_PY_BIN} -c \"import sys; print('thread \\x27t\\x27 panicked at src/lib.rs:2:5:'); sys.exit(1)\"")] })),
             )
             .await;
         let McpCallOutcome::ToolError(txt) = out else {
@@ -7282,7 +7288,7 @@ mod tests {
             .handle_tool_call(
                 "olem_verify",
                 call_args(
-                    json!({ "scope": "full", "commands": ["python3 -c \"print('compile ok')\""] }),
+                    json!({ "scope": "full", "commands": [format!("{TEST_PY_BIN} -c \"print('compile ok')\"")] }),
                 ),
             )
             .await
@@ -7305,7 +7311,7 @@ mod tests {
         let zero_out = srv
             .handle_tool_call(
                 "olem_verify",
-                call_args(json!({ "scope": "full", "commands": ["python3 -m unittest -k no_such_case_xyz"] })),
+                call_args(json!({ "scope": "full", "commands": [format!("{TEST_PY_BIN} -m unittest -k no_such_case_xyz")] })),
             )
             .await;
         let McpCallOutcome::ToolError(zero_txt) = zero_out else {
@@ -8308,6 +8314,79 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("[E_INVALID_QUERY]")
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_verify_quoted_node_failure_and_silent_fail_diagnostics() {
+        if !std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("fail.cjs"), "process.exit(7);\n").unwrap();
+        std::fs::write(
+            root.join("args.cjs"),
+            "console.error('ARGV=' + JSON.stringify(process.argv.slice(2))); process.exit(7);\n",
+        )
+        .unwrap();
+        let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
+
+        let McpCallOutcome::ToolError(quoted_txt) = srv
+            .handle_tool_call(
+                "olem_verify",
+                call_args(json!({
+                    "scope": "full",
+                    "commands": [r#"node -e "process.exit(7)""#]
+                })),
+            )
+            .await
+        else {
+            panic!("quoted node exit(7) must fail as ToolError");
+        };
+        assert!(quoted_txt.contains("exit=7"), "{quoted_txt}");
+
+        let McpCallOutcome::ToolError(fail_txt) = srv
+            .handle_tool_call(
+                "olem_verify",
+                call_args(json!({
+                    "scope": "full",
+                    "commands": ["node fail.cjs"]
+                })),
+            )
+            .await
+        else {
+            panic!("node fail.cjs must fail as ToolError");
+        };
+        assert!(fail_txt.contains("exit=7"), "{fail_txt}");
+        assert!(
+            !fail_txt.contains("diagnostic (FallbackBacktraceSlice)"),
+            "silent exit-7 failure must not emit noisy fallback diagnostic: {fail_txt}"
+        );
+
+        let McpCallOutcome::ToolError(argv_txt) = srv
+            .handle_tool_call(
+                "olem_verify",
+                call_args(json!({
+                    "scope": "full",
+                    "commands": [r#"node args.cjs "one two" "process.exit(7)""#]
+                })),
+            )
+            .await
+        else {
+            panic!("node args.cjs must fail as ToolError");
+        };
+        assert!(
+            argv_txt.contains(r#"ARGV=["one two","process.exit(7)"]"#),
+            "MCP verify must preserve quoted argv: {argv_txt}"
+        );
+        assert!(
+            !argv_txt.contains("diagnostic (FallbackBacktraceSlice)"),
+            "generic empty fallback diagnostic must be omitted: {argv_txt}"
         );
     }
 }

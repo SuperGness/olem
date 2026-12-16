@@ -935,7 +935,40 @@ pub(crate) fn quote_shell_arg(arg: &str) -> String {
     {
         arg.to_string()
     } else {
-        format!("'{}'", arg.replace('\'', "'\\''"))
+        #[cfg(windows)]
+        {
+            let mut out = String::with_capacity(arg.len() + 2);
+            out.push('"');
+            let mut backslashes = 0usize;
+            for ch in arg.chars() {
+                match ch {
+                    '\\' => backslashes += 1,
+                    '"' => {
+                        for _ in 0..(backslashes * 2 + 1) {
+                            out.push('\\');
+                        }
+                        out.push('"');
+                        backslashes = 0;
+                    }
+                    _ => {
+                        for _ in 0..backslashes {
+                            out.push('\\');
+                        }
+                        backslashes = 0;
+                        out.push(ch);
+                    }
+                }
+            }
+            for _ in 0..(backslashes * 2) {
+                out.push('\\');
+            }
+            out.push('"');
+            out
+        }
+        #[cfg(not(windows))]
+        {
+            format!("'{}'", arg.replace('\'', "'\\''"))
+        }
     }
 }
 
@@ -1168,8 +1201,15 @@ fn extract_failed_test_name(toolchain: &str, output: &str) -> Option<String> {
     }
 }
 
+fn is_verify_cmd_echo_line(line: &str) -> bool {
+    line.starts_with("$ ")
+}
+
 fn extract_failure_reason(output: &str) -> String {
-    let lines: Vec<&str> = output.lines().collect();
+    let lines: Vec<&str> = output
+        .lines()
+        .filter(|l| !is_verify_cmd_echo_line(l))
+        .collect();
     for (idx, line) in lines.iter().enumerate() {
         if line.contains("panicked at") {
             let next = lines
@@ -1203,7 +1243,10 @@ fn extract_failure_reason(output: &str) -> String {
 
 fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
     let (mut ws_frames, mut other_frames, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
-    let lines: Vec<&str> = output.lines().collect();
+    let lines: Vec<&str> = output
+        .lines()
+        .filter(|l| !is_verify_cmd_echo_line(l))
+        .collect();
 
     for line in &lines {
         if let Some(pos) = line.find("panicked at ")
@@ -1377,7 +1420,11 @@ fn resolve_workspace_suffix_path(snap_path: &Path, candidate: &str) -> Option<St
         .replace('\\', "/")
         .trim_start_matches("./")
         .to_string();
-    if cand.is_empty() || Path::new(&cand).is_absolute() {
+    if cand.is_empty()
+        || cand.starts_with('/')
+        || Path::new(&cand).is_absolute()
+        || Path::new(&cand).has_root()
+    {
         return None;
     }
     if snap_path.join(&cand).is_file() {
@@ -1889,5 +1936,28 @@ mod tests {
             );
             assert!(!snap3.source_slice.is_empty());
         }
+    }
+
+    #[test]
+    fn fallback_diagnostics_ignore_command_echo_lines() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+
+        let silent_fail = "$ node fail.cjs\n";
+        assert_eq!(
+            extract_failure_reason(silent_fail),
+            "test verification failed"
+        );
+        assert!(parse_backtrace_frames(silent_fail, root).is_empty());
+
+        let cmd_with_panic_literal =
+            "$ python -c \"print('thread panicked at src/lib.rs:1:1:')\"\n";
+        assert_eq!(
+            extract_failure_reason(cmd_with_panic_literal),
+            "test verification failed"
+        );
+        assert!(parse_backtrace_frames(cmd_with_panic_literal, root).is_empty());
     }
 }
