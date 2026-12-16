@@ -112,7 +112,10 @@ fn has_bare_carriage_return(s: &str) -> bool {
     false
 }
 
-fn normalize_ansi_and_cr(raw_input: &str) -> Cow<'_, str> {
+/// Removes ANSI control sequences and collapses bare carriage-return progress updates before
+/// callers perform secret detection. This keeps escape sequences from splitting credential
+/// prefixes or breaking word-boundary checks.
+pub fn normalize_ansi_and_cr(raw_input: &str) -> Cow<'_, str> {
     let no_ansi = if raw_input.as_bytes().contains(&0x1b) {
         patterns().ansi.replace_all(raw_input, "")
     } else {
@@ -720,7 +723,8 @@ pub fn focus_failure_windows(text: &str, max_bytes: usize) -> String {
 
 fn extract_file_groups(folded_text: &str) -> Vec<(String, Vec<&str>)> {
     let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
-    let mut index_by_path: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut index_by_path: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
     let mut cur_group: Option<usize> = None;
 
     for line in folded_text.lines() {
@@ -1006,7 +1010,8 @@ mod tests {
 
     #[test]
     fn redacts_secrets_and_folds_verbose_build_noise() {
-        let raw = "Compiling foo\n".repeat(400) + "error[E0308]: mismatched types with key sk-proj-1234567890abcdefghijklmnopqrstuvwxyzABCD\n";
+        let raw = "Compiling foo\n".repeat(400)
+            + "error[E0308]: mismatched types with key sk-proj-1234567890abcdefghijklmnopqrstuvwxyzABCD\n";
         let (safe, n) = redact_secrets(&raw);
         assert!(n >= 1 && !safe.contains("sk-proj-1234567890"));
         let focused = focus_failure_windows(&safe, 512);
@@ -1024,7 +1029,12 @@ mod tests {
         );
         let folded = redact_and_fold_log(raw);
         assert_eq!(folded.raw_bytes, raw.len());
-        assert!(folded.redaction_count >= 4, "expected >=4 redactions, got {}: {}", folded.redaction_count, folded.text);
+        assert!(
+            folded.redaction_count >= 4,
+            "expected >=4 redactions, got {}: {}",
+            folded.redaction_count,
+            folded.text
+        );
         for leaked in [
             "hunter2222",
             "sk-proj-1234567890",
@@ -1032,23 +1042,37 @@ mod tests {
             "sk-proj-9999999999",
             "trailing_cr_secret",
         ] {
-            assert!(!folded.text.contains(leaked), "leaked {leaked} in:\n{}", folded.text);
+            assert!(
+                !folded.text.contains(leaked),
+                "leaked {leaked} in:\n{}",
+                folded.text
+            );
         }
-        assert!(folded.text.contains("status: done"), "final CR segment preserved");
+        assert!(
+            folded.text.contains("status: done"),
+            "final CR segment preserved"
+        );
     }
 
     #[test]
     fn bounded_summary_preserves_u_shaped_bottom_test_result_under_truncation() {
         let mut body = String::new();
         for i in 0..80 {
-            let _ = writeln!(body, "crates/pkg_{i:02}/src/lib.rs:{}: warning: unused item {i}", i + 10);
+            let _ = writeln!(
+                body,
+                "crates/pkg_{i:02}/src/lib.rs:{}: warning: unused item {i}",
+                i + 10
+            );
         }
         for i in 0..12 {
             let _ = writeln!(body, "test suite::failing_case_{i} ... FAILED");
         }
         body.push_str("error[E0308]: mismatched types in crates/pkg_00/src/lib.rs:12\n");
         for i in 0..120 {
-            let _ = writeln!(body, "detail_context_line_{i}: expected usize, found &str in expression_{i}");
+            let _ = writeln!(
+                body,
+                "detail_context_line_{i}: expected usize, found &str in expression_{i}"
+            );
         }
         body.push_str("test result: FAILED. 42 passed; 12 failed; 0 ignored\n");
         assert!(body.len() > FIREWALL_SPILL_THRESHOLD_BYTES);
@@ -1071,9 +1095,15 @@ mod tests {
             ],
         };
         let summary = build_bounded_summary(&body, Some(("sp-1", 4)), Some(&rrf));
-        assert!(summary.contains("--- File Skeleton (80 files, lossless) ---"), "{summary}");
+        assert!(
+            summary.contains("--- File Skeleton (80 files, lossless) ---"),
+            "{summary}"
+        );
         assert!(summary.contains("--- First Error Context ---"), "{summary}");
-        assert!(summary.contains("--- Associated Tests & Summary ---"), "{summary}");
+        assert!(
+            summary.contains("--- Associated Tests & Summary ---"),
+            "{summary}"
+        );
         assert!(
             summary.ends_with("test result: FAILED. 42 passed; 12 failed; 0 ignored"),
             "bottom U-shaped test result must survive truncation:\n{summary}"

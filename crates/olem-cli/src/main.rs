@@ -986,13 +986,15 @@ const MAX_EXEC_TEE_BYTES: usize = 16 * 1024 * 1024;
 const EXEC_TEE_TRUNC_NOTICE: &[u8] = b"\n[olem exec: raw failure tee truncated at 16 MiB limit]\n";
 const EXEC_READ_BYTES: usize = 16 * 1024;
 const EXEC_PARTIAL_LINE_BYTES: usize = 64 * 1024;
+static NEXT_EXEC_TEE_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct ExecTee {
-    writer: std::io::BufWriter<std::fs::File>,
+    path: std::path::PathBuf,
+    raw: Vec<u8>,
     max_bytes: usize,
-    written_bytes: usize,
     truncated: bool,
     dirty: bool,
+    last_flushed_len: usize,
 }
 
 impl ExecTee {
@@ -1005,18 +1007,19 @@ impl ExecTee {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        options.open(path).ok()?;
         Some(Self {
-            writer: std::io::BufWriter::with_capacity(64 * 1024, options.open(path).ok()?),
+            path: path.to_path_buf(),
+            raw: Vec::new(),
             max_bytes,
-            written_bytes: 0,
             truncated: false,
             dirty: false,
+            last_flushed_len: 0,
         })
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) {
-        use std::io::Write as _;
-        if bytes.is_empty() || self.truncated || self.written_bytes >= self.max_bytes {
+        if bytes.is_empty() || self.truncated || self.raw.len() >= self.max_bytes {
             return;
         }
         let notice = if self.max_bytes >= EXEC_TEE_TRUNC_NOTICE.len() {
@@ -1025,29 +1028,87 @@ impl ExecTee {
             &[]
         };
         let data_cap = self.max_bytes.saturating_sub(notice.len());
-        if self.written_bytes.saturating_add(bytes.len()) <= data_cap {
-            if self.writer.write_all(bytes).is_ok() {
-                self.written_bytes += bytes.len();
-                self.dirty = true;
-            }
+        if self.raw.len().saturating_add(bytes.len()) <= data_cap {
+            self.raw.extend_from_slice(bytes);
+            self.dirty = true;
             return;
         }
-        let avail = data_cap.saturating_sub(self.written_bytes);
-        if avail > 0 && self.writer.write_all(&bytes[..avail]).is_ok() {
-            self.written_bytes += avail;
+        let avail = data_cap.saturating_sub(self.raw.len());
+        if avail > 0 {
+            self.raw.extend_from_slice(&bytes[..avail]);
             self.dirty = true;
         }
-        if !notice.is_empty() && self.writer.write_all(notice).is_ok() {
-            self.written_bytes += notice.len();
+        if !notice.is_empty() {
+            self.raw.extend_from_slice(notice);
             self.dirty = true;
         }
         self.truncated = true;
     }
 
+    fn flush_if_due(&mut self) {
+        const LARGE_TEE_BYTES: usize = 512 * 1024;
+        const LARGE_TEE_FLUSH_STEP: usize = 512 * 1024;
+        if self.raw.len() >= LARGE_TEE_BYTES
+            && self.raw.len().saturating_sub(self.last_flushed_len) < LARGE_TEE_FLUSH_STEP
+            && !self.truncated
+        {
+            return;
+        }
+        self.flush();
+    }
+
     fn flush(&mut self) {
+        if !std::mem::take(&mut self.dirty) {
+            return;
+        }
+        // Keep the on-disk tee sanitized even while the child process is still running.
+        // Raw bytes remain in memory only, so a crash or an external reader cannot recover
+        // credentials from `.git/olem/tee/last-fail.log`.
+        let raw = String::from_utf8_lossy(&self.raw);
+        let normalized = olem_firewall::normalize_ansi_and_cr(&raw);
+        let (safe, _) = olem_firewall::redact_secrets_keep_lines(&normalized);
         use std::io::Write as _;
-        if std::mem::take(&mut self.dirty) {
-            let _ = self.writer.flush();
+        let Some(parent) = self.path.parent() else {
+            return;
+        };
+        let name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("last-fail.log");
+        let nonce = NEXT_EXEC_TEE_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_path = parent.join(format!(".{name}.tmp-{}-{nonce}", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let write_ok = options
+            .open(&temp_path)
+            .and_then(|mut file| {
+                file.write_all(safe.as_bytes())?;
+                file.flush()
+            })
+            .is_ok();
+        let committed = if write_ok {
+            #[cfg(windows)]
+            let _ = std::fs::remove_file(&self.path);
+            if std::fs::rename(&temp_path, &self.path).is_err() {
+                let _ = std::fs::remove_file(&temp_path);
+                false
+            } else {
+                true
+            }
+        } else {
+            let _ = std::fs::remove_file(&temp_path);
+            false
+        };
+        if committed {
+            self.last_flushed_len = self.raw.len();
+        } else {
+            self.dirty = true;
         }
     }
 }
@@ -1284,7 +1345,9 @@ fn redact_tail_with_context(ctx: &LogTailContext, tail: &str) -> String {
     if has_diff && let Some(after) = strip_first_line(rest) {
         rest = after;
     }
-    if yaml.is_some() && let Some(after) = strip_first_line(rest) {
+    if yaml.is_some()
+        && let Some(after) = strip_first_line(rest)
+    {
         rest = after;
     }
     if has_pem {
@@ -1550,6 +1613,12 @@ impl ExecSink {
         }
     }
 
+    fn flush_tee_if_due(&mut self) {
+        if let Some(tee) = &mut self.tee {
+            tee.flush_if_due();
+        }
+    }
+
     fn finish(mut self) -> (String, bool) {
         self.end_stream(0);
         self.end_stream(1);
@@ -1653,7 +1722,7 @@ async fn capture_exec_pipes(
                     }
                 }
             }
-            _ = tee_tick.tick() => sink.flush_tee(),
+            _ = tee_tick.tick() => sink.flush_tee_if_due(),
         }
     }
     sink.flush_tee();
@@ -2887,7 +2956,10 @@ mod tests {
         let (combined, tee_written) = flood_sink.finish();
 
         assert!(tee_written);
-        assert!(combined.starts_with(early_err), "head root-cause must survive");
+        assert!(
+            combined.starts_with(early_err),
+            "head root-cause must survive"
+        );
         assert!(
             combined.contains("[olem exec: omitted "),
             "middle omission marker expected"
@@ -2930,6 +3002,29 @@ mod tests {
     }
 
     #[test]
+    fn exec_tee_redacts_secrets_before_persisting_failure_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let tee_path = dir.path().join("tee").join("secret.log");
+        let mut sink = ExecSink::new_with_limits(&tee_path, 4096, 4096, 4096);
+        sink.push(0, b"API_KEY=sk-test-secret-123\npassword: plain-secret\n");
+        sink.push_notice("\n[olem exec] command failed\n");
+        let _ = sink.finish();
+        let text = std::fs::read_to_string(&tee_path).unwrap();
+        assert!(
+            !text.contains("sk-test-secret-123"),
+            "tee leaked API key: {text:?}"
+        );
+        assert!(
+            !text.contains("plain-secret"),
+            "tee leaked password: {text:?}"
+        );
+        assert!(
+            text.contains(olem_firewall::REDACTED_MARKER),
+            "tee was not redacted: {text:?}"
+        );
+    }
+
+    #[test]
     fn log_tail_context_strips_synthetic_prefixes_and_redacts_split_secrets() {
         // 1. Bearer context with benign tail -> synthetic `Bearer` MUST NOT leak!
         let mut ctx_bearer = LogTailContext::default();
@@ -2945,7 +3040,10 @@ mod tests {
         );
         assert!(!out_token.contains("Bearer"), "{out_token:?}");
         assert!(!out_token.contains("eyJhbGci"), "{out_token:?}");
-        assert!(out_token.contains(olem_firewall::REDACTED_MARKER), "{out_token:?}");
+        assert!(
+            out_token.contains(olem_firewall::REDACTED_MARKER),
+            "{out_token:?}"
+        );
         assert!(out_token.ends_with("ok\n"), "{out_token:?}");
 
         // 3. Diff + YAML block scalar context -> continuation secret redacted AND synthetic `@@ -1 +1 @@` + `password: |` stripped!
@@ -2959,7 +3057,10 @@ mod tests {
         );
         assert!(!out_yaml.contains("@@ -1 +1 @@"), "{out_yaml:?}");
         assert!(!out_yaml.contains("password: |"), "{out_yaml:?}");
-        assert!(!out_yaml.contains("super_secret_continuation_value"), "{out_yaml:?}");
+        assert!(
+            !out_yaml.contains("super_secret_continuation_value"),
+            "{out_yaml:?}"
+        );
         assert!(
             out_yaml.contains(&format!("+    {}", olem_firewall::REDACTED_MARKER)),
             "{out_yaml:?}"
@@ -2981,15 +3082,27 @@ mod tests {
         sink.push(0, b"early error marker\n");
         sink.push(0, b"@@ -1,4 +1,6 @@\n");
         sink.push(0, b"+  password: |\n");
-        sink.push(0, b"+    evicted_secret_1_padding_padding_padding_padding_padding\n");
-        sink.push(0, b"+    evicted_secret_2_padding_padding_padding_padding_padding\n");
+        sink.push(
+            0,
+            b"+    evicted_secret_1_padding_padding_padding_padding_padding\n",
+        );
+        sink.push(
+            0,
+            b"+    evicted_secret_2_padding_padding_padding_padding_padding\n",
+        );
         sink.push(0, b"+    surviving_tail_secret_value\n");
         sink.push(0, b"+  port: 8080\n");
         let (combined, _) = sink.finish();
         assert!(combined.contains("early error marker"));
-        assert!(!combined.contains("surviving_tail_secret_value"), "{combined}");
+        assert!(
+            !combined.contains("surviving_tail_secret_value"),
+            "{combined}"
+        );
         assert!(!combined.contains("@@ -1 +1 @@"), "{combined}");
-        assert!(combined.contains(olem_firewall::REDACTED_MARKER), "{combined}");
+        assert!(
+            combined.contains(olem_firewall::REDACTED_MARKER),
+            "{combined}"
+        );
 
         // 5b. End-to-end ExecSink truncation when `@@ -1,4 +1,6 @@` and `+  password: |` were evicted in middle:
         // tail continuation secret is redacted AND neither `@@ -1 +1 @@` nor `password: |` leaks!
@@ -2997,15 +3110,24 @@ mod tests {
         sink2.push(0, b"early error marker line 1\n");
         sink2.push(0, b"@@ -1,4 +1,6 @@\n");
         sink2.push(0, b"+  password: |\n");
-        sink2.push(0, b"+    evicted_middle_secret_padding_padding_padding_padding\n");
+        sink2.push(
+            0,
+            b"+    evicted_middle_secret_padding_padding_padding_padding\n",
+        );
         sink2.push(0, b"+    surviving_tail_secret_value_two\n");
         sink2.push(0, b"+  port: 9090\n");
         let (combined2, _) = sink2.finish();
         assert!(combined2.contains("early error marker line 1"));
-        assert!(!combined2.contains("surviving_tail_secret_value_two"), "{combined2}");
+        assert!(
+            !combined2.contains("surviving_tail_secret_value_two"),
+            "{combined2}"
+        );
         assert!(!combined2.contains("@@ -1 +1 @@"), "{combined2}");
         assert!(!combined2.contains("password: |"), "{combined2}");
-        assert!(combined2.contains(olem_firewall::REDACTED_MARKER), "{combined2}");
+        assert!(
+            combined2.contains(olem_firewall::REDACTED_MARKER),
+            "{combined2}"
+        );
     }
 
     #[test]

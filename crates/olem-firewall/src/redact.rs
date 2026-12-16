@@ -391,7 +391,9 @@ fn follows_as_call_path_or_generic(rest_after: &str) -> bool {
     let Some(generic) = rest_after.strip_prefix('<') else {
         return false;
     };
-    match generic.find('>') {
+    const GENERIC_CLOSE_LOOKAHEAD_BYTES: usize = 512;
+    let window = &generic.as_bytes()[..generic.len().min(GENERIC_CLOSE_LOOKAHEAD_BYTES)];
+    match window.iter().position(|&b| b == b'>') {
         Some(end) => !generic[end + 1..]
             .chars()
             .next()
@@ -849,10 +851,14 @@ mod tests {
         for i in 0..500 {
             clean_log.push_str(&format!("test suite::case_{i} ... ok\n"));
         }
-        clean_log.push_str("test result: ok. 500 passed; 0 failed; 0 ignored\n500 passing (12ms)\n");
+        clean_log
+            .push_str("test result: ok. 500 passed; 0 failed; 0 ignored\n500 passing (12ms)\n");
         let (cow, count) = redact_secrets_cow(&clean_log);
         assert_eq!(count, 0);
-        assert!(matches!(cow, Cow::Borrowed(_)), "clean 'passed'/'passing' log must borrow without regex allocation");
+        assert!(
+            matches!(cow, Cow::Borrowed(_)),
+            "clean 'passed'/'passing' log must borrow without regex allocation"
+        );
 
         for sample in [
             "pass = \"s3cr3t-value-99\"",
@@ -866,7 +872,42 @@ mod tests {
             "Authorization: Bearer sk-proj-1234567890abcdefghijklmnop",
         ] {
             let (redacted, n) = redact_secrets(sample);
-            assert!(n >= 1 && redacted.contains(REDACTED_MARKER), "failed to redact: {sample} -> {redacted}");
+            assert!(
+                n >= 1 && redacted.contains(REDACTED_MARKER),
+                "failed to redact: {sample} -> {redacted}"
+            );
         }
+    }
+
+    #[test]
+    fn type_annotations_with_generics_are_not_redacted() {
+        let (_, n) = redact_secrets("token: Vec<u8>,\n");
+        assert_eq!(n, 0);
+        let (_, n) =
+            redact_secrets("    token: HashMap<\n        String,\n        Value,\n    >,\n");
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn unclosed_generic_does_not_mask_later_secret() {
+        let (out, n) = redact_secrets("token: Foo<bar\npassword = \"hunter2-secret\"\n");
+        assert!(n >= 1);
+        assert!(!out.contains("hunter2-secret"));
+    }
+
+    #[test]
+    fn unclosed_generic_lines_redact_in_bounded_time() {
+        let input: String = (0..60_000)
+            .map(|i| format!("token: Foo{i}<bar\n"))
+            .collect();
+        let started = std::time::Instant::now();
+        let (out, n) = redact_secrets(&input);
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(n, 0);
+        assert_eq!(out, input);
     }
 }

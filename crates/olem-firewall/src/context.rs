@@ -102,7 +102,9 @@ impl ContextRedactor {
             let end = line_offsets.get(idx + 1).copied().unwrap_or(text.len());
             Some(text[start..end].trim_end_matches(['\r', '\n']))
         };
-        let win_start = start_line.saturating_sub(1).saturating_sub(REDACTION_CONTEXT_LINES);
+        let win_start = start_line
+            .saturating_sub(1)
+            .saturating_sub(REDACTION_CONTEXT_LINES);
         let win_end = end_line
             .saturating_add(REDACTION_CONTEXT_LINES)
             .min(line_offsets.len());
@@ -127,7 +129,8 @@ impl ContextRedactor {
             .copied()
             .unwrap_or(cap_end);
         let mut numbered = String::with_capacity(
-            cap_end.saturating_sub(cap_start) + end_line.saturating_sub(start_line).saturating_add(1) * 8,
+            cap_end.saturating_sub(cap_start)
+                + end_line.saturating_sub(start_line).saturating_add(1) * 8,
         );
         if redaction_count == 0 {
             for lineno in start_line..=end_line {
