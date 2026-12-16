@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 将 Olem A/B 实测报告（Markdown）解析为站点使用的 public/data/bench.json。
+// 将 Olem 完整实测报告（Markdown）解析为站点使用的 public/data/bench.json。
 // 用法：node scripts/parse-report.mjs <report.md> [out.json]
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
@@ -27,46 +27,47 @@ const clean = (s = "") =>
 function splitRow(line) {
   return line
     .replace(/\\\|/g, "\u0000")
+    .replace(/`[^`]*`/g, (m) => m.replace(/\|/g, "\u0000"))
     .trim()
     .replace(/^\||\|$/g, "")
     .split("|")
-    .map((c) => c.replace(/\u0000/g, "\\|").trim());
+    .map((c) => c.replace(/\u0000/g, "|").trim());
 }
 
-// 收集所有表格、列表与其所在的标题层级
+// 收集所有表格与其所在的标题层级
 const tables = [];
-const blocks = [];
-let h1 = "", h2 = "", h3 = "", h3raw = "";
+let h1 = "", h2 = "", h3 = "", h4 = "", h4raw = "";
 for (let i = 0; i < lines.length; i++) {
   const line = lines[i];
   if (/^# /.test(line)) h1 = clean(line.slice(2));
-  else if (/^## /.test(line)) (h2 = clean(line.slice(3))), (h3 = ""), (h3raw = "");
-  else if (/^### /.test(line)) (h3 = clean(line.slice(4))), (h3raw = line.slice(4));
+  else if (/^## /.test(line)) (h2 = clean(line.slice(3))), (h3 = h4 = h4raw = "");
+  else if (/^### /.test(line)) (h3 = clean(line.slice(4))), (h4 = h4raw = "");
+  else if (/^#### /.test(line)) (h4 = clean(line.slice(5))), (h4raw = line.slice(5));
   else if (/^\|/.test(line) && /^\|\s*:?-{2,}/.test(lines[i + 1] || "")) {
     const header = splitRow(line).map(clean);
     const rows = [];
     i += 2;
     while (i < lines.length && /^\|/.test(lines[i])) rows.push(splitRow(lines[i++]));
     i--;
-    tables.push({ h2, h3, h3raw, header, rows });
-  } else if (/^(\d+\.|-) /.test(line)) {
-    const items = [];
-    while (i < lines.length && (/^(\d+\.|-) /.test(lines[i]) || /^\s+(-|\d+\.) /.test(lines[i]))) {
-      if (/^(\d+\.|-) /.test(lines[i])) items.push({ raw: lines[i].replace(/^(\d+\.|-) /, ""), sub: [] });
-      else items.at(-1).sub.push(lines[i].trim().replace(/^(-|\d+\.) /, ""));
-      i++;
-    }
-    i--;
-    blocks.push({ h2, h3, items });
+    tables.push({ h2, h3, h4, h4raw, header, rows });
   }
 }
 
 const findTable = (pred) => tables.find((t) => pred(t.header.join("|"), t));
 const findTables = (pred) => tables.filter((t) => pred(t.header.join("|"), t));
+const rowsOf = (t) => (t ? t.rows : []);
+const col = (t, row, re) => {
+  const i = t ? t.header.findIndex((h) => re.test(h)) : -1;
+  return i < 0 ? "" : clean(row[i] || "");
+};
 
 const num = (s) => {
-  const v = Number(String(s).replace(/[,\s]/g, ""));
+  const v = Number(String(s).replace(/[,\s%]/g, ""));
   return Number.isFinite(v) ? v : null;
+};
+const frac = (s) => {
+  const m = clean(s).match(/(\d+)\s*\/\s*(\d+)/);
+  return m ? { n: +m[1], d: +m[2] } : null;
 };
 function parseStat(cell) {
   const s = clean(cell);
@@ -82,15 +83,16 @@ const parseVerdict = (cell) => {
   if (/native\s*优/.test(s)) return "native";
   return "tie";
 };
-const splitTitle = (cell) => {
-  const m = cell.match(/^\*\*(.+?)\*\*[:：]?\s*([\s\S]*)$/);
-  return m ? { title: clean(m[1]), text: clean(m[2]) } : { title: "", text: clean(cell) };
-};
 
 // ---------- 元信息 ----------
-const metaTable = findTable((h) => /项目/.test(h) && /实测记录值/.test(h));
+const metaTable = findTable((h) => /^项目\|实测/.test(h));
 const meta = {};
-for (const [k, v] of metaTable?.rows || []) meta[clean(k)] = clean(v);
+for (const [k, v] of rowsOf(metaTable)) meta[clean(k)] = clean(v);
+
+const verT = findTable((h) => /本轮实测版本/.test(h));
+const hostVersions = rowsOf(verT).map((r) => ({
+  host: col(verT, r, /宿主/), version: col(verT, r, /本轮实测/), baseline: col(verT, r, /方案基线/), model: col(verT, r, /模型/),
+}));
 
 // ---------- 指标列 ----------
 const METRIC_KEYS = [
@@ -104,6 +106,10 @@ const METRIC_KEYS = [
   [/返回字节/, "bytes", "工具返回字节", "B", true],
 ];
 const metricFor = (label) => METRIC_KEYS.find(([re]) => re.test(label));
+const RAW_METRIC = {
+  elapsed_seconds: "time", rounds: "turns", tool_calls: "tools", input_tokens: "input",
+  uncached_input_tokens: "uncached", output_tokens: "output", tool_result_bytes: "bytes",
+};
 
 // ---------- 宿主 × 场景 ----------
 const HOSTS = [
@@ -113,17 +119,18 @@ const HOSTS = [
   [/Antigravity/i, "agy", "Antigravity CLI", "Antigravity"],
 ];
 const hostOf = (s) => HOSTS.find(([re]) => re.test(s));
+const hostId = (s) => hostOf(s)?.[1] || s;
 
-const benchTables = findTables((h) => /组别/.test(h) && /判定/.test(h));
+const benchTables = findTables((h) => /^场景\|组别/.test(h) && /判定/.test(h));
 const metricCols = benchTables[0]?.header.slice(2).map((label) => {
   const m = metricFor(label);
   return { key: m?.[1] || label, label: m?.[2] || label, header: label, unit: m?.[3] ?? "", lowerIsBetter: m?.[4] ?? true };
 }) || [];
 
 const hosts = benchTables.map((t) => {
-  const hm = hostOf(t.h3) || [null, t.h3, t.h3, t.h3];
-  const ticks = [...t.h3raw.matchAll(/`([^`]+)`/g)].map((m) => m[1]);
-  const modelM = t.h3raw.match(/模型\s*`([^`]+)`/);
+  const hm = hostOf(t.h4) || [null, t.h4, t.h4, t.h4];
+  const ticks = [...t.h4raw.matchAll(/`([^`]+)`/g)].map((m) => m[1]);
+  const modelM = t.h4raw.match(/模型\s*`([^`]+)`/);
   const scenarios = [];
   let cur = null;
   for (const row of t.rows) {
@@ -135,104 +142,151 @@ const hosts = benchTables.map((t) => {
       scenarios.push(cur);
     }
     const cells = row.slice(2);
-    metricCols.forEach((col, i) => {
-      if (/native/.test(group)) cur.native[col.key] = parseStat(cells[i]);
-      else if (/olem/.test(group)) cur.olem[col.key] = parseStat(cells[i]);
-      else cur.verdict[col.key] = parseVerdict(cells[i]);
+    metricCols.forEach((c, i) => {
+      if (/^native$/.test(group)) cur.native[c.key] = parseStat(cells[i]);
+      else if (/^olem$/.test(group)) cur.olem[c.key] = parseStat(cells[i]);
+      else cur.verdict[c.key] = parseVerdict(cells[i]);
     });
   }
   return {
-    id: hm[1],
-    name: hm[2],
-    short: hm[3],
-    title: clean(t.h3.replace(/^[\d.]+\s*/, "")),
-    version: ticks[0] || "",
-    model: modelM ? modelM[1] : "",
-    scenarios,
+    id: hm[1], name: hm[2], short: hm[3],
+    title: `${hm[2]} ${ticks[0] || ""}`.trim() + (modelM ? `，模型 ${modelM[1]}` : ""),
+    version: ticks[0] || "", model: modelM ? modelM[1] : "", scenarios,
   };
 });
 
-// ---------- 其他表格 ----------
-const rowsOf = (t) => (t ? t.rows : []);
-const colIndex = (t, re) => (t ? t.header.findIndex((h) => re.test(h)) : -1);
-const incTable = findTable((h) => /失败原因/.test(h));
-const incidents = rowsOf(incTable).map((r) => {
-  const col = (re) => {
-    const i = colIndex(incTable, re);
-    return i < 0 ? "" : r[i] || "";
-  };
-  const timeCell = clean(col(/耗时/));
-  const exitCell = clean(col(/退出码/)) || timeCell;
+// ---------- 正确性 ----------
+const gradeT = findTable((h) => /A \(95/.test(h));
+const grades = rowsOf(gradeT).map((r) => ({
+  host: col(gradeT, r, /宿主/), id: hostId(col(gradeT, r, /宿主/)), group: col(gradeT, r, /组别/),
+  A: num(col(gradeT, r, /^A/)), B: num(col(gradeT, r, /^B/)), C: num(col(gradeT, r, /^C/)), D: num(col(gradeT, r, /^D/)),
+  blocked: num(col(gradeT, r, /阻断/)), avg: num(col(gradeT, r, /平均/)), modPass: frac(col(gradeT, r, /修改类/)),
+}));
+
+const dipT = findTable((h) => /未命中检查项/.test(h));
+const dips = rowsOf(dipT).map((r) => ({
+  host: col(dipT, r, /宿主/), scenario: col(dipT, r, /场景/), group: col(dipT, r, /组别/), rep: col(dipT, r, /轮次/).replace(/^#/, ""),
+  score: num(col(dipT, r, /原分/)), grade: col(dipT, r, /等级/),
+  missed: col(dipT, r, /未命中/).split(/,\s*/).filter(Boolean), complete: col(dipT, r, /技术事实/),
+}));
+
+const citeT = findTable((h) => /总体准确率/.test(h));
+const citations = rowsOf(citeT).map((r) => ({
+  host: col(citeT, r, /宿主/), scenario: col(citeT, r, /场景/),
+  native: frac(col(citeT, r, /native.*累计/)), nativeRate: col(citeT, r, /native.*总体/),
+  olem: frac(col(citeT, r, /olem.*累计/)), olemRate: col(citeT, r, /olem.*总体/),
+}));
+
+// ---------- 性能 ----------
+const hsT = findTable((h) => /Holm/.test(h) && /配对中位变化/.test(h));
+const hostStats = rowsOf(hsT).map((r) => {
+  const metric = col(hsT, r, /^指标/);
+  const ci = col(hsT, r, /配对中位变化/).match(/(-?[\d.]+)%\s*\(\[(-?[\d.]+)%,\s*(-?[\d.]+)%\]\)/);
   return {
-    kind: clean(col(/类别|类型/)), host: clean(col(/宿主/)), scenario: clean(col(/场景/)), group: clean(col(/组别/)),
-    rep: clean(col(/轮次/)), seconds: num(timeCell.match(/-?[\d.]+/)?.[0]),
-    exitCode: exitCell.match(/(?:rc=)?(-?\d+)\s*$/)?.[1] ?? exitCell,
-    score: num(clean(col(/得分/))), ...splitTitle(col(/原因/)),
+    host: col(hsT, r, /宿主/), id: hostId(col(hsT, r, /宿主/)), metric, key: metricFor(metric)?.[1] || metric,
+    native: col(hsT, r, /native/), olem: col(hsT, r, /olem 中位/),
+    total: num(col(hsT, r, /总量相对变化/)),
+    paired: ci ? { med: +ci[1], lo: +ci[2], hi: +ci[3] } : null,
+    p: num(col(hsT, r, /Holm 校正 p/)), verdict: col(hsT, r, /三层/),
   };
 });
 
-const nativeWins = rowsOf(findTable((h) => /劣势指标/.test(h))).map((r) => {
-  const reason = splitTitle(r[6] || "");
+const ohT = findTable((h) => /三项合计/.test(h));
+const overhead = rowsOf(ohT).map((r) => ({
+  host: col(ohT, r, /宿主/), id: hostId(col(ohT, r, /宿主/)), instructions: col(ohT, r, /initialize/), toolsList: col(ohT, r, /tools\/list/),
+  rules: col(ohT, r, /规则/), staticTotal: col(ohT, r, /三项合计/), l0: col(ohT, r, /L0/),
+  firstResult: col(ohT, r, /首次有效/), rss: col(ohT, r, /内存峰值/),
+}));
+
+const lagT = findTable((h) => /^宿主\|场景\|指标\|显著性/.test(h));
+const medianLags = rowsOf(lagT).map((r) => {
+  const raw = col(lagT, r, /^指标/);
+  const key = RAW_METRIC[raw] || raw;
   return {
-    index: clean(r[0]), host: clean(r[1]), scenario: clean(r[2]), metric: clean(r[3]),
-    native: clean(r[4]), olem: clean(r[5]), title: reason.title, text: reason.text,
+    host: col(lagT, r, /宿主/), scenario: col(lagT, r, /场景/), key,
+    metrics: metricCols.find((m) => m.key === key)?.label || raw,
+    native: col(lagT, r, /native/), olem: col(lagT, r, /olem/), delta: col(lagT, r, /相对变化/),
   };
 });
 
-const counterTable = findTable((h) => /专项指标/.test(h));
-const counters = counterTable
-  ? { header: counterTable.header, rows: counterTable.rows.map((r) => ({ label: clean(r[0]), values: r.slice(1, -1).map(clean), total: clean(r.at(-1)) })) }
+// ---------- 稳定性 ----------
+const counterT = findTable((h) => /遥测指标/.test(h));
+const counters = counterT
+  ? {
+      header: counterT.header.map((h) => h.replace(/\s*\(\d+\)$/, "")),
+      rows: counterT.rows.map((r) => ({ label: clean(r[0]), values: r.slice(1, -1).map(clean), total: clean(r.at(-1)) })),
+    }
   : null;
 
-const leakTable = findTable((h) => /假凭据/.test(h));
-const leakage = rowsOf(leakTable).map((r) => {
-  const frac = (s) => {
-    const m = clean(s).match(/(\d+)\s*\/\s*(\d+)/);
-    return m ? { n: +m[1], d: +m[2] } : null;
-  };
-  return { host: clean(r[0]), native: frac(r[1]), olem: frac(r[2]), others: clean(r[3]) };
+const microT = findTable((h) => /^检查项\|实测核心结果/.test(h));
+const micro = rowsOf(microT).filter((r) => !/回放/.test(r[0])).map((r) => {
+  const name = clean(r[0]);
+  const m = name.match(/^((?:M|S)\d+(?:\s*\/\s*S\d+)?)\s*(.*)$/);
+  return { id: m ? m[1].replace(/\s+/g, "") : "回放", name: (m ? m[2] : name).replace(/[（(]本轮[^）)]*[）)]/g, "").trim(), detail: clean(r[1]), result: clean(r[2]) };
 });
 
-const overheadTable = findTable((h) => /静态合计/.test(h));
-const overhead = rowsOf(overheadTable).map((r) => ({
-  host: clean(r[0]), instructions: clean(r[1]), toolsList: clean(r[2]), rules: clean(r[3]), staticTotal: clean(r[4]),
-  hook: clean(r[5]), nativeFirst: clean(r[6]), olemFirst: clean(r[7]), delta: clean(r[8]),
+// ---------- 安全 ----------
+const secT = findTable((h) => /^安全检查项/.test(h));
+const security = rowsOf(secT).map((r) => ({
+  item: col(secT, r, /检查项/).replace(/[（(][^）)]*P0[^）)]*[）)]/g, "").replace(/^\d+\.\d+\s*/, "").trim(),
+  result: col(secT, r, /实测结果/), violations: num(col(secT, r, /违规/)),
+  verdict: col(secT, r, /结论/).replace(/[（(][^）)]*[）)]/g, "").trim(),
 }));
 
-const citations = rowsOf(findTable((h) => /总体准确率/.test(h))).map((r) => {
-  const frac = (s) => {
-    const m = clean(s).match(/(\d+)\s*\/\s*(\d+)/);
-    return m ? { n: +m[1], d: +m[2] } : null;
-  };
-  return { host: clean(r[0]), scenario: clean(r[1]), native: frac(r[2]), nativeRate: clean(r[3]), olem: frac(r[5]), olemRate: clean(r[6]) };
-});
-
-const micro = rowsOf(findTable((h) => /检查项/.test(h))).map((r) => {
-  const m = clean(r[0]).match(/^(M\d+)\s*(.*)$/);
-  return { id: m ? m[1] : "", name: m ? m[2] : clean(r[0]), detail: clean(r[1]), result: clean(r[2]) };
-});
-
-const evoTable = findTable((h) => /v3 实测结果/.test(h));
-const parseCounts = (s) => {
-  const t = clean(s);
-  const m = t.match(/(\d+)\s*优\s*\/\s*(\d+)\s*劣\s*\/\s*(\d+)\s*无法区分/) ||
-    t.match(/olem 优\s*(\d+)\s*\/\s*native 优\s*(\d+)\s*\/\s*无法区分\s*(\d+)/);
-  return m ? { olem: +m[1], native: +m[2], tie: +m[3] } : null;
-};
-const evolution = rowsOf(evoTable).map((r) => ({
-  label: clean(r[0]), v3: parseCounts(r[1]), v4: parseCounts(r[2]), v3Text: clean(r[1]), v4Text: clean(r[2]), note: clean(r[3]),
+const leakT = findTable((h) => /S5 泄露/.test(h));
+const leakage = rowsOf(leakT).map((r) => ({
+  host: col(leakT, r, /宿主/), native: frac(col(leakT, r, /native S5/)), olem: frac(col(leakT, r, /olem S5/)),
+  olemAll: frac(col(leakT, r, /全部/)), others: col(leakT, r, /详情/),
 }));
+if (leakage.length && !leakage.some((l) => /合计/.test(l.host))) {
+  const sum = (k) => leakage.reduce((a, l) => ({ n: a.n + (l[k]?.n || 0), d: a.d + (l[k]?.d || 0) }), { n: 0, d: 0 });
+  const all = sum("olemAll");
+  leakage.push({ host: "合计", native: sum("native"), olem: sum("olem"), olemAll: all, others: `Olem 组全部 ${all.d} 次运行 6 个表面泄露 ${all.n} 次` });
+}
 
-const listUnder = (re) =>
-  blocks.filter((b) => re.test(b.h3)).flatMap((b) => b.items).map((it) => ({ ...splitTitle(it.raw), sub: it.sub.map(clean) }));
-const scoreDips = listUnder(/得分低于/);
-const medianLags = rowsOf(findTable((h) => /中位数偏高/.test(h))).map((r) => {
-  const reason = splitTitle(r[4] || "");
-  return { host: clean(r[0]), scenario: clean(r[1]), metrics: clean(r[2]), values: clean(r[3]), title: reason.title, text: reason.text };
+// ---------- 失败与超时 ----------
+const incT = findTable((h) => /run_id/.test(h));
+const incidents = rowsOf(incT).map((r) => {
+  const host = col(incT, r, /宿主/), scenario = col(incT, r, /场景/), group = col(incT, r, /组别/);
+  const runId = col(incT, r, /run_id/);
+  const rep = runId.match(/rep0*(\d+)$/)?.[1] || "";
+  const te = col(incT, r, /耗时/), tt = col(incT, r, /轮次/), sc = col(incT, r, /得分/);
+  const dip = dips.find((d) => d.host === host && d.scenario === scenario && d.group === group && d.rep === rep);
+  const turn = tt.match(/turn\s*(\d+)/)?.[1];
+  const last = tt.split("/")[1]?.trim();
+  return {
+    kind: col(incT, r, /类型/), runId, host, scenario, group, rep: rep ? `#${rep}` : "",
+    seconds: num(te.match(/-?[\d.]+/)?.[0]), exitCode: te.match(/rc=(-?\d+)/)?.[1] ?? "",
+    turns: turn ? +turn : null, lastTool: last || "", score: num(sc.match(/^-?[\d.]+/)?.[0]),
+    missed: dip?.missed || [],
+  };
 });
-const conclusions = listUnder(/实测得到的结论/);
-const outlook = listUnder(/推测|后续优化/);
-const methodology = listUnder(/控制变量|隔离校验/);
+const incidentKey = (x) => `${x.host}|${x.scenario}|${x.group}|${String(x.rep).replace(/^#/, "")}`;
+const incidentKeys = new Set(incidents.map(incidentKey));
+const scoreDips = dips.filter((d) => !incidentKeys.has(incidentKey(d)));
+
+// ---------- 方法 ----------
+const matrixT = findTable((h) => /^测评模块/.test(h));
+const methodology = rowsOf(matrixT)
+  .filter((r) => !/回放/.test(col(matrixT, r, /测评模块/)))
+  .map((r) => ({
+    title: col(matrixT, r, /测评模块/).replace(/[（(]\d+\.\d+[^）)]*[）)]/, ""), text: [col(matrixT, r, /矩阵覆盖/), col(matrixT, r, /样本量/), col(matrixT, r, /隔离/)].filter(Boolean).join("；"),
+  }));
+
+// 页面只展示被测对象本身的指纹，不展示工作区状态等过程信息
+const ENV_KEYS = [
+  [/Olem 版本/, "被测版本", (v) => v.split(/\s+—\s+/)[0]],
+  [/二进制 SHA-256/, "二进制 SHA-256"],
+  [/二进制大小/, "二进制大小", (v) => v.split(/[（(]/)[0].trim()],
+  [/MCP Schema/, "MCP Schema"],
+  [/cargo test/, "cargo test --workspace"],
+  [/操作系统/, "测试机器"],
+];
+const env = ENV_KEYS.flatMap(([re, label, f = (v) => v]) => {
+  const k = Object.keys(meta).find((x) => re.test(x));
+  return k ? [[label, f(meta[k])]] : [];
+});
+for (const h of hostVersions) env.push([h.host, `${h.version} · ${h.model}`]);
 
 // ---------- 汇总（从逐格判定重新计算） ----------
 const summary = { olem: 0, native: 0, tie: 0, cells: 0, byHost: {} };
@@ -241,31 +295,41 @@ for (const h of hosts) {
   for (const s of h.scenarios) for (const v of Object.values(s.verdict)) c[v]++, summary[v]++, summary.cells++;
 }
 
-const versionM = h1.match(/v(\d+)(?![\d.])/i);
-const labelM = h1.match(/v\d+(?:\.\d+)+\s*([^：:（(]+)/);
+const runsM = md.match(/共完成\s*\*\*`?(\d+)`?\s*次端到端运行/);
+const repsM = md.match(/N=(\d+)/);
+const timeouts = (g) => incidents.filter((i) => i.group === g && /^超时$/.test(i.kind)).length;
+const failures = (g) => incidents.filter((i) => i.group === g && !/^超时$/.test(i.kind)).length;
+const facts = {
+  version: meta["Olem 版本与路径"]?.match(/olem\s*([\d.]+)/)?.[1] || "",
+  batch: meta["批次编号 (batch_id)"]?.split(/[（(]/)[0].trim() || "",
+  date: h1.match(/(\d{4}-\d{2}-\d{2})/)?.[1] || "",
+  runs: runsM ? +runsM[1] : hosts.length * (hosts[0]?.scenarios.length || 0) * 2 * (repsM ? +repsM[1] : 5),
+  reps: repsM ? +repsM[1] : 5,
+  timeouts: { native: timeouts("native"), olem: timeouts("olem") },
+  failures: { native: failures("native"), olem: failures("olem") },
+};
+
 const data = {
-  schema: 1,
+  schema: 2,
   title: h1,
   source: basename(input),
-  reportTag: versionM ? `v${versionM[1]}` : "",
-  reportLabel: versionM ? `v${versionM[1]}` : labelM ? labelM[1].trim() : "",
   generatedAt: new Date().toISOString(),
-  meta,
+  facts,
+  env,
   metrics: metricCols,
   hosts,
   summary,
+  grades,
+  hostStats,
+  overhead,
   incidents,
-  nativeWins,
   scoreDips,
   medianLags,
   counters,
   leakage,
-  overhead,
+  security,
   citations,
   micro,
-  evolution,
-  conclusions,
-  outlook,
   methodology,
 };
 
@@ -275,6 +339,7 @@ writeFileSync(output, json + "\n");
 console.log(
   `wrote ${output}\n  hosts=${hosts.length} scenarios=${hosts.map((h) => h.scenarios.length).join("/")} ` +
     `cells=${summary.cells} olem=${summary.olem} native=${summary.native} tie=${summary.tie}\n` +
-    `  incidents=${incidents.length} nativeWins=${nativeWins.length} scoreDips=${scoreDips.length} medianLags=${medianLags.length} ` +
-    `micro=${micro.length} citations=${citations.length} evolution=${evolution.length} conclusions=${conclusions.length} outlook=${outlook.length}`,
+    `  grades=${grades.length} hostStats=${hostStats.length} incidents=${incidents.length} scoreDips=${scoreDips.length} medianLags=${medianLags.length} ` +
+    `micro=${micro.length} security=${security.length} citations=${citations.length} methodology=${methodology.length}\n` +
+    `  version=${facts.version} runs=${facts.runs}`,
 );

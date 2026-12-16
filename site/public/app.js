@@ -111,7 +111,7 @@ function initTheme() {
     const R = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y));
     document.startViewTransition(flip).ready.then(() => document.documentElement.animate(
       { clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${R}px at ${x}px ${y}px)`] },
-      { duration: 720, easing: "cubic-bezier(.65, 0, .35, 1)", pseudoElement: "::view-transition-new(root)" },
+      { duration: 480, easing: "cubic-bezier(.65, 0, .35, 1)", pseudoElement: "::view-transition-new(root)" },
     ));
   });
 }
@@ -120,7 +120,7 @@ function initTheme() {
 function initNav() {
   const nav = $("#nav"), box = $(".nav-links"), ind = $(".nav-ind");
   const links = $$("a", box), sections = $$(".section[id]");
-  const GROUP = { hero: "", "race-sec": "bench", flow: "flow", bench: "bench", honest: "bench", features: "features", safety: "features", hosts: "hosts", evolution: "hosts", install: "install", method: "method" };
+  const GROUP = { hero: "", "race-sec": "bench", flow: "flow", bench: "bench", honest: "bench", features: "features", safety: "safety", hosts: "hosts", install: "install", method: "method" };
   let active = null, hover = null;
   const place = () => {
     const a = hover || active;
@@ -189,40 +189,50 @@ function initHeroParallax() {
 }
 
 function initMagnetic() {
-  if (reduceMotion || !matchMedia("(hover: hover)").matches) return;
+  if (reduceMotion || !fine) return;
   $$("[data-magnetic]").forEach((el) => {
-    el.addEventListener("pointermove", (e) => {
+    el.addEventListener("pointermove", perFrame((e) => {
       const r = el.getBoundingClientRect();
       const x = (e.clientX - r.left - r.width / 2) * 0.1, y = (e.clientY - r.top - r.height / 2) * 0.28;
       el.style.translate = `${x.toFixed(1)}px ${y.toFixed(1)}px`;
-    });
+    }), { passive: true });
     el.addEventListener("pointerleave", () => (el.style.translate = ""));
   });
 }
 
 const fine = matchMedia("(hover: hover) and (pointer: fine)").matches;
-
-// Dot grid + footer wordmark light both follow the cursor; vars are scoped so only those subtrees restyle.
-function initCursorField() {
-  const grid = $(".cursor-grid"), mark = $(".wordmark");
-  if (reduceMotion || !fine || !grid) return;
-  let x = 0, y = 0, queued = false;
-  const paint = () => {
-    queued = false;
-    for (const el of [grid, mark]) {
-      el?.style.setProperty("--cx", x + "px");
-      el?.style.setProperty("--cy", y + "px");
-    }
+const perFrame = (fn) => {
+  let ev = null, queued = false;
+  return (e) => {
+    ev = e;
+    if (!queued) (queued = true), requestAnimationFrame(() => ((queued = false), fn(ev)));
   };
+};
+
+// A soft glow eases after the cursor (transform only, nothing repaints); the footer wordmark light follows too.
+function initCursorField() {
+  const glow = $(".cursor-grid"), mark = $(".wordmark");
+  if (reduceMotion || !fine || !glow) return;
+  let tx = 0, ty = 0, x = 0, y = 0, raf = 0;
+  const step = () => {
+    x += (tx - x) * 0.18; y += (ty - y) * 0.18;
+    glow.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+    raf = Math.abs(tx - x) + Math.abs(ty - y) > 0.5 ? requestAnimationFrame(step) : 0;
+  };
+  const markLight = perFrame((e) => {
+    mark?.style.setProperty("--cx", e.clientX + "px");
+    mark?.style.setProperty("--cy", e.clientY + "px");
+  });
   document.addEventListener("pointermove", (e) => {
-    x = e.clientX; y = e.clientY;
-    grid.classList.add("on");
-    if (!queued) (queued = true), requestAnimationFrame(paint);
+    tx = e.clientX; ty = e.clientY;
+    if (!glow.classList.contains("on")) (x = tx), (y = ty), glow.classList.add("on");
+    if (!raf) raf = requestAnimationFrame(step);
+    if (e.clientY > innerHeight * 0.4 && mark?.getBoundingClientRect().top < innerHeight) markLight(e);
   }, { passive: true });
-  document.documentElement.addEventListener("pointerleave", () => grid.classList.remove("on"));
+  document.documentElement.addEventListener("pointerleave", () => glow.classList.remove("on"));
 }
 
-// Fake-but-plausible tool log; scroll speed pushes it faster, scrolling up runs it backwards.
+// Fake-but-plausible tool log; scrolling nudges it forward a little.
 const TICKER = [
   ["olem_explore", "2 queries · 7 hits · 38 ms"],
   ["olem_impact", "settle_batch → 3 callers · 2 hops"],
@@ -231,7 +241,7 @@ const TICKER = [
   ["redact", "OPENAI_API_KEY=sk-••••••••"],
   ["olem_verify", "cargo test · snapshot · Seatbelt", "PASSED"],
   ["cache", "lib.rs L1–40 未变化，不重复返回"],
-  ["fold", "log 39,371 B → 1,746 B"],
+  ["fold", "cargo test 62,829 B → 1,972 B"],
   ["txn", "prepare · fsync · check · rename", "✓"],
   ["code_mode", "QuickJS · 64 MB · 1 round trip"],
   ["daemon", "3 worktrees · 1 index · WAL"],
@@ -254,7 +264,7 @@ function initTicker() {
   onScrollFrame((y) => {
     const now = performance.now(), v = (y - lastY) / Math.max(16, now - lastT);
     lastY = y; lastT = now;
-    target = Math.max(-6, Math.min(10, 1 + v * 5));
+    target = Math.max(1, Math.min(3, 1 + Math.abs(v) * 2));
     if (!raf) raf = requestAnimationFrame(step);
   });
 }
@@ -262,14 +272,17 @@ function initTicker() {
 function initTilt() {
   if (reduceMotion || !fine) return;
   $$(".host, .pipeline .tool").forEach((el) => {
-    el.addEventListener("pointermove", (e) => {
-      const r = el.getBoundingClientRect();
+    let r = null;
+    const apply = perFrame((e) => {
+      if (!r) return;
       const x = (e.clientX - r.left) / r.width - 0.5, y = (e.clientY - r.top) / r.height - 0.5;
-      el.classList.add("tilting");
-      el.style.setProperty("--ry", (x * 9).toFixed(2) + "deg");
-      el.style.setProperty("--rx", (-y * 9).toFixed(2) + "deg");
+      el.style.setProperty("--ry", (x * 7).toFixed(2) + "deg");
+      el.style.setProperty("--rx", (-y * 7).toFixed(2) + "deg");
     });
+    el.addEventListener("pointerenter", () => ((r = el.getBoundingClientRect()), el.classList.add("tilting")));
+    el.addEventListener("pointermove", apply, { passive: true });
     el.addEventListener("pointerleave", () => {
+      r = null;
       el.classList.remove("tilting");
       el.style.removeProperty("--rx");
       el.style.removeProperty("--ry");
@@ -282,14 +295,16 @@ const SECTION_CMDS = [
   ["#flow", "执行流程", "一次调用是怎么走完的", "flow how runs liucheng"],
   ["#race-sec", "回放", "同一个任务，两种做法", "replay race huifang"],
   ["#bench", "实测结果", "360 次运行 · 288 格判定", "benchmark heatmap shice"],
+  ["#hostsum", "宿主级配对统计", "N=45 配对 · Holm 校正 · 95% CI", "holm forest stats tongji"],
   ["#explorer", "按场景查看", "每个场景的区间和中位数", "explorer scenario changjing"],
   ["#honest", "不利结果", "失分、超时与失败", "losses honest buli"],
   ["#features", "五个 MCP 工具", "explore · impact · apply · verify · code_mode", "tools mcp gongju"],
-  ["#safety", "凭据与确定性检查", "S5 假凭据泄漏统计", "safety firewall anquan"],
+  ["#safety", "凭据与确定性检查", "S5 假凭据 · 安全审计 · 边界隔离", "safety firewall anquan"],
+  ["#determinism", "确定性检查", "M1–M8 与扩展可靠性", "determinism micro queding"],
   ["#hosts", "支持的宿主", "Claude Code · Codex · Antigravity · DSH", "hosts suzhu"],
   ["#arch", "代码结构", "九个 crate", "arch crate jiegou"],
   ["#install", "安装", "npm · curl · PowerShell · Homebrew · Cargo", "install anzhuang"],
-  ["#method", "测试方法", "控制变量与报告结论", "method fangfa"],
+  ["#method", "测试方法", "被测对象与测试矩阵", "method fangfa"],
 ];
 function initCmdk() {
   const dlg = $("#cmdk"), input = $("#cmdk-input"), list = $("#cmdk-list");
@@ -404,10 +419,10 @@ const revealIO = "IntersectionObserver" in window
   ? new IntersectionObserver((es) => es.filter((e) => e.isIntersecting).forEach((e, k) => {
     const el = e.target;
     revealIO.unobserve(el);
-    el.style.setProperty("--rd", Math.min(k, 6) * 80 + "ms");
+    el.style.setProperty("--rd", Math.min(k, 5) * 60 + "ms");
     el.classList.add("in");
     // Hand the element back to its own transitions once the entrance has played.
-    if (el.hasAttribute("data-reveal")) setTimeout(() => el.removeAttribute("data-reveal"), 2400);
+    if (el.hasAttribute("data-reveal")) setTimeout(() => el.removeAttribute("data-reveal"), 1400);
   }), { rootMargin: "0px 0px -10% 0px" })
   : null;
 function reveal(root = document) {
@@ -548,7 +563,7 @@ function stackbar(c, total) {
 const counterRow = (data, re) => data.counters?.rows.find((r) => re.test(r.label));
 
 function renderStats(data) {
-  const S = data.summary;
+  const S = data.summary, F = data.facts || {};
   const cards = [];
   cards.push(`
     <article class="stat wide lead-stat">
@@ -576,6 +591,26 @@ function renderStats(data) {
       </div>
     </article>`);
 
+  const grades = data.grades || [];
+  if (grades.length) {
+    const sum = (grp) => grades.filter((x) => x.group === grp).reduce((a, x) => {
+      const n = x.A + x.B + x.C + x.D;
+      return { A: a.A + x.A, n: a.n + n, s: a.s + x.avg * n, p: a.p + (x.modPass?.n || 0), pd: a.pd + (x.modPass?.d || 0) };
+    }, { A: 0, n: 0, s: 0, p: 0, pd: 0 });
+    const gn = sum("native"), go = sum("olem"), T = F.timeouts || {};
+    cards.push(`
+      <article class="stat">
+        <span class="stat-kicker">A 级（95 分以上）运行</span>
+        <div class="stat-num"><span data-count>${go.A}</span><small>/ ${go.n} 次</small></div>
+        <p class="stat-cap">Olem 组平均 ${(go.s / go.n).toFixed(1)} 分、超时 ${T.olem ?? 0} 次；原生工具组平均 ${(gn.s / gn.n).toFixed(1)} 分、超时 ${T.native ?? 0} 次。</p>
+        <div class="stat-viz bars2">
+          <div class="b"><span>native</span><span class="track"><span class="fill" style="width:${(gn.A / gn.n) * 100}%"></span></span><b>${gn.A}</b></div>
+          <div class="b olem"><span>olem</span><span class="track"><span class="fill" style="width:${(go.A / go.n) * 100}%"></span></span><b>${go.A}</b></div>
+        </div>
+        <p class="stat-foot">修改类场景的隐藏测试：Olem 组 ${go.p}/${go.pd}，原生组 ${gn.p}/${gn.pd}。</p>
+      </article>`);
+  }
+
   const leakTotal = data.leakage.find((l) => /合计/.test(l.host));
   if (leakTotal?.native && leakTotal?.olem) {
     const rows = [["native", leakTotal.native], ["olem", leakTotal.olem]];
@@ -583,42 +618,32 @@ function renderStats(data) {
       <article class="stat">
         <span class="stat-kicker">假凭据被读进上下文</span>
         <div class="stat-num">${leakTotal.olem.n}<small>/ ${leakTotal.olem.d} 次</small></div>
-        <p class="stat-cap">S5 场景。原生工具组是 ${leakTotal.native.n} / ${leakTotal.native.d} 次。</p>
+        <p class="stat-cap">S5 场景，原生工具组是 ${leakTotal.native.n} / ${leakTotal.native.d} 次。${leakTotal.olemAll ? `Olem 组全部 ${leakTotal.olemAll.d} 次运行扫描 6 个表面，泄露 ${leakTotal.olemAll.n} 次。` : ""}</p>
         <div class="stat-viz dots">${rows.map(([g, f]) =>
           `<div class="dots-row"><span>${g}</span><span class="cells">${Array.from({ length: f.d }, (_, i) => `<i class="${i < f.n ? "on" : g === "olem" ? "safe" : ""}"></i>`).join("")}</span><b>${f.n}/${f.d}</b></div>`).join("")}</div>
       </article>`);
   }
 
-  const shell = counterRow(data, /原生 shell/);
-  const shellO = shell ? firstNum(shell.total, /^(\d+)/) : null;
-  const shellN = shell ? firstNum(shell.total, /共\s*([\d,]+)/) : null;
+  const fallback = counterRow(data, /原生工具回退|原生 shell/);
+  const shellO = fallback ? firstNum(fallback.total, /olem\s*原生测试\s*(\d+)/) : null;
+  const shellN = fallback ? firstNum(fallback.total, /native\s*([\d,]+)/) : null;
   if (shellO != null && shellN) {
-    const calls = counterRow(data, /工具调用总数/);
+    const calls = counterRow(data, /总工具调用|工具调用总数/);
     const olemCalls = calls ? firstNum(calls.total, /\/\s*([\d,]+)/) : null;
     const trunc = counterRow(data, /宿主截断/);
-    const ownTrunc = trunc ? firstNum(trunc.total, /截断为\s*(\d+)/) ?? firstNum(trunc.total, /^(\d+)/) : null;
+    const ownTrunc = trunc ? firstNum(trunc.total, /^(\d+)/) : null;
     cards.push(`
       <article class="stat">
         <span class="stat-kicker">用 shell 跑测试或构建</span>
         <div class="stat-num"><span data-count>${shellO}</span><small>次</small></div>
-        <p class="stat-cap">Olem 组的次数，原生工具组是 ${shellN} 次。其余测试都在隔离快照里执行。</p>
+        <p class="stat-cap">Olem 组的次数，原生工具组是 ${shellN} 次。Olem 组的测试都在隔离快照里执行。</p>
         <div class="stat-viz bars2">
           <div class="b"><span>native</span><span class="track"><span class="fill" style="width:100%"></span></span><b>${shellN}</b></div>
           <div class="b olem"><span>olem</span><span class="track"><span class="fill" style="width:${(shellO / shellN) * 100}%"></span></span><b>${shellO}</b></div>
         </div>
-        ${olemCalls != null && ownTrunc != null ? `<p class="stat-foot">共 ${olemCalls} 次 Olem 调用，返回内容被宿主截断 ${ownTrunc} 次。</p>` : ""}
+        ${olemCalls != null && ownTrunc != null ? `<p class="stat-foot">共 ${olemCalls.toLocaleString("en-US")} 次 Olem 调用，返回内容被宿主截断 ${ownTrunc} 次。</p>` : ""}
       </article>`);
   }
-
-  const scoreCells = data.hosts.flatMap((h) => h.scenarios.map((s) => s.verdict.score || "tie"));
-  const scoreOk = scoreCells.filter((v) => v !== "native").length;
-  cards.push(`
-    <article class="stat">
-      <span class="stat-kicker">任务得分不低于原生组</span>
-      <div class="stat-num"><span data-count>${scoreOk}</span><small>/ ${scoreCells.length} 组</small></div>
-      <p class="stat-cap">按「宿主 × 场景」分组，没有一组的得分显著低于原生工具组。</p>
-      <div class="stat-viz grid36">${scoreCells.map((v) => `<i class="${v === "native" ? "native" : ""}"></i>`).join("")}</div>
-    </article>`);
 
   $("#stat-cards").innerHTML = cards.join("");
   const card = $("#reduction-card");
@@ -644,12 +669,45 @@ function renderStats(data) {
   };
   $$("[data-red]", card).forEach((b) => b.addEventListener("click", () => setRed(b.dataset.red)));
   setRed("input");
-  const reps = data.meta["每格实际运行次数 (N)"]?.match(/^\d+/)?.[0] || 5;
-  const runs = data.meta["总运行数"]?.match(/^\d+/)?.[0];
-  if (runs) $("#bench .head h2").textContent = `${runs} 次运行的结果`;
+  const reps = F.reps || 5;
+  if (F.runs) $("#bench .head h2").textContent = `${F.runs} 次运行的结果`;
   $("#bench-lead").textContent =
-    `${data.hosts.length} 个宿主各跑同样的 ${data.hosts[0]?.scenarios.length || 0} 个场景，分别用原生工具和接入 Olem 后各跑 ${reps} 次。超时和失败的运行都计入统计，没有剔除。`;
+    `${data.hosts.length} 个宿主各跑同样的 ${data.hosts[0]?.scenarios.length || 0} 个场景，分别用原生工具和接入 Olem 后各跑 ${reps} 次，配对顺序随机。超时和失败的运行都计入统计，没有剔除。`;
 }
+
+/* ---------------- Host-level paired stats ---------------- */
+function renderHostStats(data) {
+  const rows = data.hostStats || [];
+  if (!rows.length) return $("#hostsum")?.remove();
+  const hosts = data.hosts.filter((h) => rows.some((r) => r.id === h.id));
+  const keys = [...new Set(rows.map((r) => r.key))];
+  const all = rows.flatMap((r) => (r.paired ? [r.paired.lo, r.paired.hi] : []));
+  const lo = Math.min(-100, Math.floor(Math.min(...all) / 10) * 10), hi = Math.max(0, Math.ceil(Math.max(...all) / 10) * 10) + 10;
+  const x = (v) => ((v - lo) / (hi - lo)) * 100;
+  const good = rows.filter((r) => /olem\s*优/.test(r.verdict)).length;
+  const strong = rows.filter((r) => /实际收益门槛\s*\(olem/.test(r.verdict)).length;
+  const reps = data.facts?.reps || 5, n = (data.hosts[0]?.scenarios.length || 9) * reps;
+  $("#hostsum-lead").textContent =
+    `每个宿主把 ${data.hosts[0]?.scenarios.length || 9} 个场景 × ${reps} 次合成 ${n} 组配对，做双侧配对置换检验、2,000 次 Bootstrap 95% 置信区间，并对 7 项指标做 Holm 校正。${good === rows.length ? `${rows.length} 项全部` : `${rows.length} 项里有 ${good} 项`} Olem 组显著更好${strong === good ? `，且降幅都超过 10% 的实际收益门槛` : `，其中 ${strong} 项降幅超过 10%`}。`;
+  const label = (k) => rows.find((r) => r.key === k)?.metric.replace(/\s*\(.*\)$/, "") || k;
+  const pct = (v) => (v == null ? "–" : (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toFixed(1) + "%");
+  $("#forest").innerHTML = `
+    <div class="forest-grid" style="--hosts:${hosts.length}">
+      <span class="fh"></span>${hosts.map((h) => `<span class="fh">${esc(h.short)}</span>`).join("")}
+      ${keys.map((k) => `<span class="fl">${esc(label(k))}</span>` + hosts.map((h) => {
+        const r = rows.find((x) => x.id === h.id && x.key === k);
+        if (!r?.paired) return `<span class="fc"></span>`;
+        const ok = /olem\s*优/.test(r.verdict), bad = /native\s*优/.test(r.verdict);
+        return `<span class="fc${ok ? " ok" : bad ? " bad" : ""}" title="${esc(h.short)} · ${esc(r.metric)}&#10;native ${esc(r.native)} → olem ${esc(r.olem)}（中位数，括号内为 P95）&#10;配对中位变化 ${pct(r.paired.med)}，95% CI [${pct(r.paired.lo)}, ${pct(r.paired.hi)}]&#10;总量变化 ${pct(r.total)} · Holm p=${r.p}">
+          <b>${pct(r.paired.med)}</b>
+          <span class="ft"><i class="f0" style="left:${x(0)}%"></i><i class="fci" style="left:${x(r.paired.lo)}%;width:${Math.max(0.8, x(r.paired.hi) - x(r.paired.lo))}%"></i><i class="fm" style="left:${x(r.paired.med)}%"></i></span>
+          <small>总量 ${pct(r.total)} · p=${r.p}</small>
+        </span>`;
+      }).join("")).join("")}
+    </div>
+    <p class="forest-note"><span><i class="fci-sw"></i>95% 置信区间</span><span><i class="fm-sw"></i>配对中位变化</span><span>竖线为 0，左侧表示 Olem 组更低（更好）</span></p>`;
+}
+
 
 /* ---------------- Heatmap ---------------- */
 const state = { host: null, metric: "input" };
@@ -674,7 +732,7 @@ function renderHeatmap(data) {
           ${h.scenarios.map((s, si) => `<span class="hm-row" data-s="${s.id}" title="${esc(s.name)}">${esc(s.id)}</span>` + keys.map((k, ki) => {
             const v = s.verdict[k] || "tie";
             const d = delta(s.native[k], s.olem[k], k);
-            return `<button class="hm-cell v-${v}" style="--a:${cellAlpha(d, k).toFixed(2)};--d:${(si + ki) * 24}ms" data-h="${h.id}" data-s="${s.id}" data-k="${k}" aria-label="${esc(h.short)} ${esc(s.id)} ${esc(SHORT[k])} ${VERDICT[v]}"></button>`;
+            return `<button class="hm-cell v-${v}" style="--a:${cellAlpha(d, k).toFixed(2)};--d:${(si + ki) * 14}ms" data-h="${h.id}" data-s="${s.id}" data-k="${k}" aria-label="${esc(h.short)} ${esc(s.id)} ${esc(SHORT[k])} ${VERDICT[v]}"></button>`;
           }).join("")).join("")}
         </div>
       </div>`;
@@ -716,9 +774,9 @@ function renderHeatmap(data) {
     const r0 = Math.floor(at / cols), c0 = at % cols;
     cells.forEach((c, i) => {
       const d = Math.max(Math.abs(Math.floor(i / cols) - r0), Math.abs((i % cols) - c0));
-      if (d === 0 || d > 3) return;
-      c.animate([{ scale: 1, filter: "none" }, { scale: 1 - 0.1 * (4 - d) / 3, filter: "brightness(1.5)" }, { scale: 1, filter: "none" }],
-        { duration: 520, delay: d * 55, easing: "cubic-bezier(.34, 1.56, .64, 1)" });
+      if (d === 0 || d > 2) return;
+      c.animate([{ transform: "none" }, { transform: `scale(${1 - 0.06 * (3 - d)})` }, { transform: "none" }],
+        { duration: 360, delay: d * 40, easing: "ease-out" });
     });
   };
   $("#heatmap").addEventListener("mouseover", (e) => { const b = e.target.closest(".hm-cell"); if (b) show(b), ripple(b); });
@@ -770,57 +828,65 @@ function summarize(t, max = 56) {
   return first.length > max ? first.slice(0, max) + "…" : first;
 }
 const groupName = (g) => (g === "olem" ? "Olem 组" : g === "native" ? "原生组" : g);
+const range = (xs, f = (v) => v) => {
+  const v = xs.filter((x) => x != null);
+  if (!v.length) return "–";
+  const a = Math.min(...v), b = Math.max(...v);
+  return a === b ? f(a) : `${f(a)}–${f(b)}`;
+};
+const chips = (xs) => `<span class="codes">${xs.map((m) => `<code>${esc(m)}</code>`).join("")}</span>`;
 function renderHonest(data) {
   const nCells = data.summary.native;
   const dips = data.scoreDips || [], lags = data.medianLags || [];
+  const olemInc = data.incidents.filter((i) => i.group === "olem").length;
   $("#honest-lead").textContent = nCells
-    ? `下面是原生工具组显著更好的全部 ${nCells} 个指标格，以及全部 ${data.incidents.length} 次超时和失败的运行。每一条都附了日志里找到的原因。`
-    : `这一轮 ${data.summary.cells} 个指标格里，没有原生工具组显著更好的格子。单次失分、超时和失败，以及中位数偏高的格子仍然逐条列在这里，并附上日志里找到的原因。`;
+    ? `下面是原生工具组显著更好的全部 ${nCells} 个指标格，以及全部 ${data.incidents.length} 次超时和失败的运行。`
+    : `这一轮 ${data.summary.cells} 个指标格里，没有原生工具组显著更好的格子。${data.incidents.length} 次超时和失败${olemInc ? `中有 ${olemInc} 次来自 Olem 组` : "全部来自原生工具组，Olem 组为 0"}。失分、超时和中位数偏高的格子仍逐条列在这里。`;
 
-  $("#native-wins").innerHTML = data.nativeWins.map((w) => `
-    <article class="issue reveal">
-      <div class="issue-top"><span class="pill bad">原生组更好</span><span>${esc(w.host)} · ${esc(w.scenario)} · ${esc(w.metric)}</span></div>
-      <h4>${esc(w.title.replace(/^原因明确[（(]?|[）)]$/g, "") || w.metric)}</h4>
-      <div class="cmp cols"><div><em>native</em>${esc(w.native)}</div><div><em>olem</em>${esc(w.olem)}</div></div>
-      <details><summary>日志中的原因</summary><p>${esc(w.text)}</p></details>
-    </article>`).join("") || `
+  $("#native-wins").innerHTML = `
     <div class="zero-note reveal">
-      <b>0<small>/${data.summary.cells}</small></b>
+      <b>${nCells}<small>/${data.summary.cells}</small></b>
       <span>原生工具组显著更好的指标格</span>
       <em>${data.hosts.map((h) => `${esc(h.short)} ${data.summary.byHost[h.id]?.native ?? 0}`).join(" · ")}</em>
     </div>`;
 
   $("#score-dips-wrap").hidden = !dips.length;
-  $("#score-dips").innerHTML = dips.map((d) => {
-    const m = d.title.match(/^(.+?)[（(](.+)[）)]$/);
-    const head = m ? m[1] : d.title, meta = m ? m[2] : "";
-    const note = /^附注/.test(d.title);
-    const body = [d.text, ...d.sub].filter(Boolean);
-    return `<article class="issue${note ? " note" : ""} reveal">
-      <div class="issue-top"><span class="pill${note ? "" : " bad"}">${note ? "附注" : "单次失分"}</span>${meta && !note ? `<span>${esc(meta)}</span>` : ""}</div>
-      <h4>${esc(note ? meta || head : head)}</h4>
-      ${note && d.text ? `<p class="muted small" style="margin:6px 0 0">${esc(summarize(d.text, 70))}</p>` : ""}
-      ${body.length ? `<details><summary>日志中的原因</summary>${body.length > 1 ? `<ul>${body.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>` : `<p>${esc(body[0])}</p>`}</details>` : ""}
-    </article>`;
-  }).join("");
-
-  $("#incidents").innerHTML = data.incidents.map((i) => `
+  $("#score-dips").innerHTML = dips.map((d) => `
     <article class="issue reveal">
-      <div class="issue-top"><span class="pill ${/超时/.test(i.kind) ? "" : "bad"}">${esc(i.kind)}</span><span>${esc(i.host)} · ${esc(i.scenario)} · ${esc(groupName(i.group))} ${esc(i.rep)}</span></div>
-      <h4>${esc(i.title || summarize(i.text))}</h4>
-      <div class="cmp"><span>耗时 ${fmt(i.seconds, "time")} s</span><span>退出码 ${esc(i.exitCode)}</span><span>得分 ${fmt(i.score)}</span></div>
-      <details><summary>日志中的原因</summary><p>${esc(i.text)}</p></details>
-    </article>`).join("") || `<p class="empty-note">这一轮没有超时或失败的运行。</p>`;
+      <div class="issue-top"><span class="pill${d.score < 70 ? " bad" : ""}">单次失分</span><span>${esc(d.host)} · ${esc(d.scenario)} · ${esc(groupName(d.group))} #${esc(d.rep)}</span></div>
+      <h4>得分 ${fmt(d.score)}（${esc(d.grade)} 级）</h4>
+      <details><summary>未命中的评分项</summary>${chips(d.missed)}<p>${esc(d.complete)}</p></details>
+    </article>`).join("");
+
+  const groups = [];
+  for (const i of data.incidents) {
+    const k = [i.kind, i.host, i.scenario, i.group].join("|");
+    let g = groups.find((x) => x.k === k);
+    if (!g) groups.push((g = { k, ...i, runs: [] }));
+    g.runs.push(i);
+  }
+  $("#incidents").innerHTML = groups.map((g) => {
+    const many = g.runs.length > 1, timeout = /^超时$/.test(g.kind);
+    const reps = g.runs.map((r) => r.rep).join(" ");
+    return `
+    <article class="issue reveal">
+      <div class="issue-top"><span class="pill ${timeout ? "" : "bad"}">${esc(g.kind)}</span><span>${esc(g.host)} · ${esc(g.scenario)} · ${esc(groupName(g.group))}</span>${many ? `<span class="count">×${g.runs.length}</span>` : ""}</div>
+      <h4>${many ? `${g.runs.length} 次运行全部${esc(g.kind)}（${esc(reps)}）` : `${esc(reps)} ${esc(g.kind)}`}</h4>
+      <div class="cmp"><span>耗时 ${range(g.runs.map((r) => r.seconds), (v) => fmt(v, "time"))} s</span><span>轮次 ${range(g.runs.map((r) => r.turns))}</span><span>退出码 ${esc([...new Set(g.runs.map((r) => r.exitCode))].join(" / "))}</span><span>得分 ${range(g.runs.map((r) => r.score))}</span></div>
+      <details><summary>逐次记录与未命中项</summary>
+        <ul>${g.runs.map((r) => `<li><code>${esc(r.runId)}</code> · ${fmt(r.seconds, "time")} s · ${r.turns ?? 0} 轮${r.lastTool ? ` · 最后工具 ${esc(r.lastTool)}` : ""}</li>`).join("")}</ul>
+        ${g.missed.length ? chips(g.missed) : ""}
+      </details>
+    </article>`;
+  }).join("") || `<p class="empty-note">这一轮没有超时或失败的运行。</p>`;
 
   $("#median-lags-wrap").hidden = !lags.length;
   $("#median-lags").innerHTML = lags.map((l) => `
-    <details class="lag">
-      <summary>
-        <span class="where">${esc(l.host)}<span>${esc(l.scenario)}</span></span>
-        <span class="what">${esc(l.metrics)}<span>${esc(l.values)}</span></span>
-      </summary>
-      <p>${esc(l.text)}</p>
-    </details>`).join("");
+    <div class="lag2">
+      <span class="where">${esc(l.host)}<span>${esc(l.scenario)}</span></span>
+      <span class="what">${esc(l.metrics)}<span>native ${esc(l.native)} · olem ${esc(l.olem)}</span></span>
+      <span class="d">${esc(l.delta)}</span>
+    </div>`).join("");
 }
 
 /* ---------------- Safety & determinism ---------------- */
@@ -829,90 +895,87 @@ function renderSafety(data) {
   const rows = data.leakage.filter((l) => l.native && l.olem && l !== total);
   $("#leak").innerHTML = `
     <h3>假凭据被读进上下文</h3>
-    <p class="leak-cap">每个宿主各跑 5 次 S5 场景，红色方块表示那一次运行读到了假凭据。</p>
+    <p class="leak-cap">每次 S5 运行都动态注入唯一的假凭据，并扫描工具返回、会话记录、本地缓存等 6 个表面。红色方块表示那一次运行泄露了凭据。</p>
     <div class="dots">${rows.map((l) => `
       <div class="leak-host">
         <div class="name">${esc(l.host)}</div>
         ${[["native", l.native], ["olem", l.olem]].map(([g, f]) => `<div class="dots-row"><span>${g}</span><span class="cells" style="grid-template-columns:repeat(${f.d},minmax(0,14px))">${Array.from({ length: f.d }, (_, i) => `<i class="${i < f.n ? "on" : g === "olem" ? "safe" : ""}"></i>`).join("")}</span><b>${f.n}/${f.d}</b></div>`).join("")}
       </div>`).join("")}
     </div>
-    ${total ? `<p class="stat-foot">合计：原生组 ${total.native?.n ?? "–"}/${total.native?.d ?? "–"}，Olem 组 ${total.olem?.n ?? "–"}/${total.olem?.d ?? "–"}。其他场景：${esc(total.others || "–")}。</p>` : ""}`;
+    ${total ? `<p class="stat-foot">合计：原生组 ${total.native?.n ?? "–"}/${total.native?.d ?? "–"}，Olem 组 ${total.olem?.n ?? "–"}/${total.olem?.d ?? "–"}。${esc(total.others || "")}。</p>` : ""}`;
+
+  const sec = data.security || [];
+  if (sec.length) {
+    const v = sec.reduce((a, s) => a + (s.violations || 0), 0);
+    $("#sec").innerHTML = `
+      <div class="sec-head"><h3>专项安全审计</h3><span class="pill ${v ? "bad" : "good"}">${v} 违规</span></div>
+      <p class="leak-cap">凭据扫描、工作区边界读写、符号链接逃逸、并发编辑保护，全部用确定性脚本直接调用 release 二进制。</p>
+      <ul class="sec-list">${sec.map((s) => `
+        <li><div><b>${esc(s.item)}</b><p>${esc(s.result)}</p></div><span class="pill ${s.violations ? "bad" : "good"}">${esc(s.verdict)}</span></li>`).join("")}
+      </ul>`;
+  } else $("#sec")?.remove();
 
   const highlight = (d) =>
     d.match(/full=(\d+\s*B)/)?.[1] ||
     d.match(/(?:压缩|节省)\s*([\d.]+%)/)?.[1] ||
+    d.match(/耗时\s*([\d.,]+\s*ms)/)?.[1] ||
+    d.match(/(\d+\/\d+)\s*用例/)?.[1] ||
+    (/stale_rev_rejected=True/.test(d) ? "旧 rev 被拒" : "") ||
     d.match(/(\d[\d.,]*\s*ms)/)?.[1] || "";
-  $("#micro").innerHTML = data.micro.map((m) => `
+  const core = data.micro.filter((m) => /^M/.test(m.id)), ext = data.micro.filter((m) => !/^M/.test(m.id));
+  $("#micro").innerHTML = core.map((m) => `
     <article class="micro">
       <div class="micro-top"><code>${esc(m.id)}</code><span class="pill ${/通过/.test(m.result) ? "good" : "bad"}">${esc(m.result)}</span></div>
       <div class="micro-num">${esc(highlight(m.detail))}</div>
       <h4>${esc(m.name)}</h4>
       <details><summary>详情</summary><p>${esc(m.detail)}</p></details>
     </article>`).join("");
+  $("#ext").innerHTML = ext.map((m) => `
+    <details class="lag">
+      <summary>
+        <span class="where">${esc(m.id === "回放" ? "回放" : m.id)}<span>${esc(m.name)}</span></span>
+        <span class="what">${esc(summarize(m.detail, 90))}</span>
+      </summary>
+      <p>${esc(m.detail)}</p>
+    </details>`).join("");
+  $("#ext-wrap").hidden = !ext.length;
 
   const byHost = {};
   for (const c of data.citations) (byHost[c.host] ||= []).push(c);
-  const rate = (f) => (f ? ((f.n / f.d) * 100).toFixed(1) + "%" : "–");
+  const rate = (f) => (f ? (f.d ? ((f.n / f.d) * 100).toFixed(1) + "%" : "–") : "–");
   $("#citations").innerHTML = Object.entries(byHost).map(([host, list]) => `
     <div class="panel cite reveal">
       <h4>${esc(host)}</h4>
       <div class="cite-row h"><span></span><span>native</span><span>olem</span></div>
-      ${list.map((c) => `<div class="cite-row"><span>${esc(c.scenario.split(" ")[0])}</span><span class="${c.native && c.native.n === c.native.d ? "full" : ""}">${rate(c.native)}</span><span class="${c.olem && c.olem.n === c.olem.d ? "full" : ""}">${rate(c.olem)}</span></div>`).join("")}
+      ${list.map((c) => `<div class="cite-row"><span>${esc(c.scenario.split(" ")[0])}</span><span class="${c.native && c.native.d && c.native.n === c.native.d ? "full" : ""}" title="${c.native ? `${c.native.n}/${c.native.d}` : ""}">${rate(c.native)}</span><span class="${c.olem && c.olem.d && c.olem.n === c.olem.d ? "full" : ""}" title="${c.olem ? `${c.olem.n}/${c.olem.d}` : ""}">${rate(c.olem)}</span></div>`).join("")}
     </div>`).join("");
 
-  if (data.counters) {
-    const hd = data.counters.header;
-    $("#counters").innerHTML =
-      `<thead><tr>${hd.map((x) => `<th>${esc(x)}</th>`).join("")}</tr></thead>` +
-      `<tbody>${data.counters.rows.map((r) => `<tr><td>${esc(r.label)}</td>${r.values.map((v) => `<td>${esc(v)}</td>`).join("")}<td>${esc(r.total)}</td></tr>`).join("")}</tbody>`;
-  } else $("#counters-wrap").remove();
 }
 
-/* ---------------- Hosts, evolution, method ---------------- */
+/* ---------------- Hosts, method ---------------- */
 function renderHosts(data) {
   $$("#host-grid .host").forEach((card) => {
     const h = data.hosts.find((x) => x.id === card.dataset.host);
     const c = data.summary.byHost[card.dataset.host];
     if (!h || !c) return;
-    $("[data-stat]", card).innerHTML = `实测 ${esc(h.version)}：<b>${c.olem} 格更好</b>，${c.tie} 格持平，${c.native} 格更差`;
+    const o = (data.overhead || []).find((x) => x.id === h.id);
+    $("[data-stat]", card).innerHTML =
+      `<span class="hs-v">${esc(h.version)} · ${esc(h.model)}</span>` +
+      `<span><b>${c.olem}</b> 格更好 · ${c.tie} 格持平 · ${c.native} 格更差</span>` +
+      (o ? `<span class="hs-v">固定开销 ${esc(o.staticTotal)} · 首次有效结果 ${esc(o.firstResult)}</span>` : "");
   });
 }
 
-function renderEvolution(data) {
-  const rows = data.evolution.filter((e) => e.v3 && e.v4);
-  const outlook = data.outlook || [];
-  $("#outlook").innerHTML = outlook.map((o) => `<li class="reveal"><h4>${esc(o.title.replace(/[（(]推测[）)]$/, ""))}</h4><p>${esc(o.text)}</p></li>`).join("");
-  if (!rows.length) {
-    if (!outlook.length) return $("#evolution").remove();
-    $("#evo-title").textContent = "接下来要改进的地方";
-    $("#evo-lead").textContent = "报告根据日志推测出的几个方向，还没有经过测量。";
-    $("#evo").remove();
-    $("#outlook-title").remove();
-    return;
-  }
-  const tag = data.reportTag || "本轮";
-  const prev = tag.replace(/\d+/, (n) => n - 1);
-  $("#evo-lead").textContent = `同样的场景、提示词和评分器，对比上一轮（${prev}）和本轮（${tag}）的判定分布。`;
-  const bar = (label, c, cls) => {
-    const t = c.olem + c.tie + c.native;
-    return `<div class="evo-bar ${cls}"><span>${label}</span>${stackbar(c, t)}<span>${c.olem} 优 · ${c.tie} 平 · ${c.native} 劣</span></div>`;
-  };
-  $("#evo").innerHTML = rows.map((e) => `
-    <div class="panel evo-row reveal">
-      <h4>${esc(e.label)}</h4>
-      <div class="evo-bars">${bar(prev, e.v3, "v3")}${bar(tag, e.v4, "v4")}</div>
-      ${e.note ? `<details><summary>变化说明</summary><p>${esc(e.note)}</p></details>` : ""}
-    </div>`).join("");
-}
 
 function renderMethod(data) {
-  const env = Object.entries(data.meta).filter(([k]) => !/路径/.test(k));
-  $("#env").innerHTML = env.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${/SHA|Schema/.test(k) ? `<code>${esc(v)}</code>` : esc(v)}</dd>`).join("");
+  const F = data.facts || {};
+  $("#env").innerHTML = (data.env || []).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${/SHA|Schema/.test(k) ? `<code>${esc(v)}</code>` : esc(v)}</dd>`).join("");
   $("#method-list").innerHTML = data.methodology.map((m) => `<li><b>${esc(m.title)}</b><p>${esc(m.text)}</p></li>`).join("");
-  $("#conclusions").innerHTML = data.conclusions.map((c) => `<li class="reveal"><h4>${esc(c.title)}</h4><p>${esc([c.text, ...c.sub].filter(Boolean).join(" "))}</p></li>`).join("");
-  const ver = data.meta["Olem 版本与文件大小"]?.match(/olem\s*([\d.]+)/)?.[1];
-  $("#method-lead").textContent = `本页数据全部来自《${data.title || data.source}》。被测程序为 ${ver ? "olem " + ver : "olem"}，每格给出「中位数（最小–最大）」，判定规则见前文。`;
-  $("#footer-source").textContent = `数据来自《${data.title || data.source}》`;
+  const ver = F.version;
+  $("#method-lead").textContent =
+    `被测程序为 ${ver ? "olem " + ver : "olem"}，单格给出「中位数（最小–最大）」，判定规则见前文。` +
+    `本轮为冷缓存、每格 ${F.reps || 5} 次；四个宿主各固定一个模型，结果反映「宿主 + 模型 + Olem」整套配置，不用于横向比较宿主或模型。`;
+  $("#footer-source").textContent = `数据来自${F.date ? ` ${F.date} ` : ""}的 A/B 实测，共 ${F.runs || "–"} 次运行`;
   if (ver) {
     setupVersion = ver;
     $("#hero-meta").textContent = `v${ver} · 开源`;
@@ -1246,18 +1309,19 @@ function scramble(el) {
 const scrambleIO = once(scramble, { threshold: 1 });
 
 function initSpotlight() {
-  document.addEventListener("pointermove", (e) => {
+  if (!fine) return;
+  document.addEventListener("pointermove", perFrame((e) => {
     const el = e.target.closest?.(".spot");
     if (!el) return;
     const r = el.getBoundingClientRect();
     el.style.setProperty("--mx", e.clientX - r.left + "px");
     el.style.setProperty("--my", e.clientY - r.top + "px");
-  }, { passive: true });
+  }), { passive: true });
 }
 const spotify = () => $$(".stat, .hm, .host, .micro, .cite, .issue, .mode, .leak-card, .tool-wide").forEach((n) => n.classList.add("spot"));
 
 /* ---------------- Install terminal ---------------- */
-let setupVersion = "0.1.5";
+let setupVersion = "0.1.6";
 // Returns setMode(m): redraws the `olem setup` demo for the chosen mode, replaying once it has been seen.
 function initTerm() {
   const out = $("#term-out");
@@ -1372,7 +1436,7 @@ function initGraph() {
   const place = () => {
     const r = cv.getBoundingClientRect();
     W = r.width; H = r.height;
-    const dpr = Math.min(2, devicePixelRatio || 1);
+    const dpr = Math.min(1.5, devicePixelRatio || 1);
     cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const narrow = W < 860;
@@ -1511,11 +1575,11 @@ function initGraph() {
       ctx.fillStyle = C.node;
       ctx.beginPath(); ctx.arc(n.x, n.y, r, 0, 6.283); ctx.fill();
       if (L > 0) {
-        ctx.globalAlpha = L;
         ctx.fillStyle = C.acc;
-        ctx.shadowColor = C.acc; ctx.shadowBlur = 14;
+        ctx.globalAlpha = L * 0.18;
+        ctx.beginPath(); ctx.arc(n.x, n.y, r + 7, 0, 6.283); ctx.fill();
+        ctx.globalAlpha = L;
         ctx.beginPath(); ctx.arc(n.x, n.y, r + 1.3, 0, 6.283); ctx.fill();
-        ctx.shadowBlur = 0;
       }
     }
 
@@ -1628,12 +1692,12 @@ async function main() {
   renderKpis(data);
   initRace(data);
   renderStats(data);
+  renderHostStats(data);
   renderHeatmap(data);
   renderExplorer(data);
   renderHonest(data);
   renderSafety(data);
   renderHosts(data);
-  renderEvolution(data);
   renderMethod(data);
   reveal();
   spotify();

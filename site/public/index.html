@@ -6,7 +6,7 @@
   <title>Olem · 少读一半代码，照样改对</title>
   <meta name="description" content="Olem 是用 Rust 编写的单文件程序，以 MCP 服务接入 Claude Code、Codex CLI、Antigravity 与 DeepSeek Harness，提供批量检索、调用链分析、带语法检查的多文件编辑和隔离测试。">
   <meta property="og:title" content="Olem · AI 编程工具的本地代码引擎">
-  <meta property="og:description" content="4 个宿主、9 个场景、360 次运行的 A/B 实测，包括不利结果。">
+  <meta property="og:description" content="4 个宿主、9 个场景、360 次运行的 A/B 实测：288 个指标格中 172 格显著更好、0 格更差，包括不利结果。">
   <meta name="theme-color" content="#08090b">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
@@ -32,6 +32,7 @@
         <a href="#flow">流程</a>
         <a href="#bench">实测</a>
         <a href="#features">工具</a>
+        <a href="#safety">安全</a>
         <a href="#hosts">宿主</a>
         <a href="#install">安装</a>
         <a href="#method">方法</a>
@@ -184,6 +185,14 @@
         </header>
         <div class="stat-grid reveal" id="stat-cards"></div>
 
+        <div class="block" id="hostsum">
+          <div class="block-head" data-reveal>
+            <h3>宿主级配对统计</h3>
+            <p id="hostsum-lead">每个宿主的全部场景合在一起做配对检验，统计检验力比单格更高。</p>
+          </div>
+          <div class="panel forest reveal" id="forest"></div>
+        </div>
+
         <div class="block" id="matrix">
           <div class="block-head" data-reveal>
             <h3 id="matrix-title">288 个指标格的判定</h3>
@@ -238,7 +247,7 @@
         <div class="block" id="median-lags-wrap">
           <div class="block-head" data-reveal>
             <h3>中位数偏高，但统计上无法区分</h3>
-            <p>这些格子里 Olem 组的中位数略高，但两组区间重叠，不算劣势。数值格式为「原生 vs Olem」。</p>
+            <p>这些格子里 Olem 组的中位数略高，但两组区间重叠，不算劣势。数值为「中位数（最小–最大）」，右侧是相对原生组的变化。</p>
           </div>
           <div class="lag-list" id="median-lags"></div>
         </div>
@@ -251,7 +260,7 @@
         <header class="head">
           <p class="tag" data-reveal="blur"><i></i><span data-scramble>TOOLS</span></p>
           <h2 data-reveal="split">五个 MCP 工具</h2>
-          <p class="lead" data-reveal="blur">查、析、改、验四步，外加一个把它们串起来的编排工具。工具集按运行模式裁剪，全部 Schema 合计不超过 1.8 KB，兼容 Gemini 的 <code>FunctionDeclaration</code>。</p>
+          <p class="lead" data-reveal="blur">查、析、改、验四步，外加一个把它们串起来的编排工具。工具集按运行模式裁剪，5 个工具的 Schema 合计不超过 2.7 KB，兼容 Gemini 的 <code>FunctionDeclaration</code>。</p>
         </header>
         <div class="pipeline" id="pipeline">
           <article class="tool" data-reveal data-step="0">
@@ -296,7 +305,7 @@ api/mod.rs:19   dyn    <span class="s">inferred</span>
 <span class="m">fence     Seatbelt</span>
 <span class="r">FAILED cargo test (exit 101)</span>
   panicked ledger.rs:41:5
-<span class="g">log 39,371 B → 1,746 B</span></pre>
+<span class="g">log 62,829 B → 1,972 B</span></pre>
           </article>
         </div>
 
@@ -343,11 +352,12 @@ api/mod.rs:19   dyn    <span class="s">inferred</span>
               <div class="ui ui-budget">
                 <div class="b"><span>DSH</span><i style="--w:17%"></i><em>7.7 KB</em></div>
                 <div class="b"><span>Antigravity</span><i style="--w:21%"></i><em>9.5 KB</em></div>
+                <div class="b"><span>Codex CLI</span><i style="--w:65%"></i><em>30 KB</em></div>
                 <div class="b"><span>Claude Code</span><i style="--w:100%"></i><em>46 KB</em></div>
               </div>
             </div>
             <h3>按宿主控制返回大小</h3>
-            <p>每个宿主能接收的返回长度不同。超出的部分不会被截掉，而是整理成一条可以直接复用的 <code>read_files</code> 请求。</p>
+            <p>每个宿主能接收的返回长度不同。超出的部分不会被截掉，而是整理成一条可以直接复用的 <code>read_files</code> 请求。实测 1,136 次 Olem 调用，被宿主截断 0 次。</p>
           </article>
           <article class="detail" data-reveal>
             <div class="ill">
@@ -385,11 +395,22 @@ api/mod.rs:19   dyn    <span class="s">inferred</span>
         <header class="head">
           <p class="tag" data-reveal="blur"><i></i><span data-scramble>SAFETY</span></p>
           <h2 data-reveal="split">凭据与确定性检查</h2>
-          <p class="lead" data-reveal="blur">S5 场景在仓库里放了几份假凭据，统计它们有没有出现在工具返回或会话记录里。确定性检查不经过模型，直接对程序做基准测试和核对。</p>
+          <p class="lead" data-reveal="blur">S5 场景在仓库里注入唯一的假凭据，统计它们有没有出现在任何输出里。确定性检查不经过模型，直接对 release 二进制做基准测试和核对。</p>
         </header>
         <div class="safety-grid">
           <div class="panel leak-card" id="leak" data-reveal></div>
-          <div class="micro-grid reveal" id="micro"></div>
+          <div class="panel leak-card sec-card" id="sec" data-reveal></div>
+        </div>
+        <div class="block" id="determinism">
+          <div class="block-head" data-reveal>
+            <h3>确定性检查</h3>
+            <p>M1–M8 覆盖 Schema 预算、批量探索去重、日志压缩、AST 原子回滚、快照围栏、调用链、并发 <code>rev</code> 保护和参数校验，在独立临时副本里执行，不调用模型。</p>
+          </div>
+          <div class="micro-grid four reveal" id="micro"></div>
+          <div id="ext-wrap">
+            <h3 class="h3 mt" data-reveal>扩展可靠性</h3>
+            <div class="lag-list" id="ext"></div>
+          </div>
         </div>
         <div class="block">
           <div class="block-head" data-reveal>
@@ -398,10 +419,6 @@ api/mod.rs:19   dyn    <span class="s">inferred</span>
           </div>
           <div class="cite-grid" id="citations"></div>
         </div>
-        <details class="panel counters" id="counters-wrap" data-reveal>
-          <summary><span>Olem 组的专项计数</span><span class="muted">展开</span></summary>
-          <div class="table-scroll"><table class="table" id="counters"></table></div>
-        </details>
       </div>
     </section>
 
@@ -477,20 +494,6 @@ args = ["mcp"]
       </div>
     </section>
 
-    <!-- 演进 / 计划 -->
-    <section class="section" id="evolution">
-      <div class="wrap">
-        <header class="head">
-          <p class="tag" data-reveal="blur"><i></i><span data-scramble>NEXT</span></p>
-          <h2 data-reveal="split" id="evo-title">和上一版对比</h2>
-          <p class="lead" id="evo-lead" data-reveal="blur">同样的场景、提示词和评分器，对比上一轮与本轮的判定分布。</p>
-        </header>
-        <div class="evo" id="evo"></div>
-        <h3 class="h3 mt" data-reveal id="outlook-title">下一步 <span class="muted small">根据日志推测，尚未测量</span></h3>
-        <ol class="outlook" id="outlook"></ol>
-      </div>
-    </section>
-
     <!-- 安装 -->
     <section class="section band" id="install">
       <div class="wrap install-grid">
@@ -544,12 +547,10 @@ args = ["mcp"]
             <dl class="kv" id="env"></dl>
           </div>
           <div data-reveal>
-            <h3 class="h3" data-reveal>控制变量</h3>
+            <h3 class="h3" data-reveal>测试矩阵与隔离设计</h3>
             <ul class="method-list" id="method-list"></ul>
           </div>
         </div>
-        <h3 class="h3 mt" data-reveal>报告结论</h3>
-        <ol class="conclusions" id="conclusions"></ol>
       </div>
     </section>
   </main>
