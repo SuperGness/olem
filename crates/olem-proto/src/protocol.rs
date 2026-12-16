@@ -348,6 +348,10 @@ pub struct ExploreResponse {
     /// secret values never included), shared across budget estimation, IPC, and final rendering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redacted_section: Option<String>,
+    /// Internal IPC acknowledgement token. It is absent for direct calls and is
+    /// consumed by the daemon client before the response is exposed to MCP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_commit_token: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1420,6 +1424,14 @@ pub enum DaemonRequest {
         session_id: String,
         request: ExploreRequest,
     },
+    ExploreSessionAck {
+        session_id: String,
+        token: u64,
+        /// For MCP attachments only, confirm the source lines kept by the
+        /// enclosing tool's renderer. An empty list confirms no lines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivered: Option<Vec<(String, usize, usize)>>,
+    },
     IndexWorktree {
         worktree_root: PathBuf,
     },
@@ -1522,6 +1534,22 @@ pub enum DaemonResponse {
     Error {
         message: String,
     },
+}
+
+impl DaemonResponse {
+    /// Acknowledge a complete, decoded response on the stream that carried it.
+    pub fn take_explore_ack(&mut self, request: &DaemonRequest) -> Option<DaemonRequest> {
+        let (DaemonRequest::ExploreSession { session_id, .. }, Self::Explore(response)) =
+            (request, self)
+        else {
+            return None;
+        };
+        Some(DaemonRequest::ExploreSessionAck {
+            token: response.session_commit_token.take()?,
+            session_id: session_id.clone(),
+            delivered: None,
+        })
+    }
 }
 
 #[cfg(test)]

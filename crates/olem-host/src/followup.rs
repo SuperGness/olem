@@ -42,7 +42,7 @@ pub(crate) fn failing_test_read_spec(
         .then(|| format!("{file}:{start}-{end}"))
 }
 
-pub(crate) const AUTO_ATTACH_SLICE_BUDGET_CAP_BYTES: usize = 6 * 1024;
+pub(crate) const AUTO_ATTACH_SLICE_BUDGET_CAP_BYTES: usize = 8 * 1024;
 const IMPACT_SMALL_WHOLE_FILE_MAX_BYTES: u64 = 3_600;
 const IMPACT_SMALL_WHOLE_FILE_MAX_LINES: usize = 90;
 const VERIFY_SMALL_WHOLE_FILE_MAX_BYTES: u64 = 2_800;
@@ -131,6 +131,10 @@ fn merge_line_windows(
                 continue;
             }
         }
+        let s = windows.last().map_or(s, |&(_, last_e)| s.max(last_e + 1));
+        if s > e {
+            continue;
+        }
         if windows.len() >= max_windows {
             break;
         }
@@ -163,8 +167,7 @@ pub(crate) fn impact_followup_slice_requests(
         {
             continue;
         }
-        let is_external =
-            !req.paths.iter().any(|p| p == &e.from_file) && e.from_file != e.to_file;
+        let is_external = !req.paths.iter().any(|p| p == &e.from_file) && e.from_file != e.to_file;
         if e.from_symbol == "<module>" {
             if is_external {
                 if !module_lines.contains_key(&e.from_file) {
@@ -243,7 +246,7 @@ pub(crate) fn impact_followup_slice_requests(
         if let Some(int_l) = internal_lines.get(target) {
             target_lines.extend(int_l.iter().copied());
         }
-        let target_fallback = merge_line_windows(&target_lines, 12, 22, 12, 70, 2);
+        let target_fallback = merge_line_windows(&target_lines, 12, 22, 12, 90, 2);
         let sym_hint = req.symbols.first().cloned();
         if is_small_file_candidate_meta(root, target, IMPACT_SMALL_WHOLE_FILE_MAX_BYTES) {
             seen_files.insert(target.clone());
@@ -281,7 +284,10 @@ pub(crate) fn impact_followup_slice_requests(
         .map(|t| match t.split_once("::") {
             Some((p, rest)) => (
                 p.trim(),
-                rest.rsplit("::").next().map(str::trim).filter(|s| !s.is_empty()),
+                rest.rsplit("::")
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
             ),
             None => (t.trim(), None),
         })
@@ -292,7 +298,11 @@ pub(crate) fn impact_followup_slice_requests(
                     || (sym.is_some() && is_small_file_candidate_meta(root, p, 256 * 1024)))
         })
         .collect();
-    let caller_cap = if eligible_affected_tests.is_empty() { 6 } else { 5 };
+    let caller_cap = if eligible_affected_tests.is_empty() {
+        6
+    } else {
+        5
+    };
 
     let push_test_slice_request =
         |requests: &mut Vec<SliceRequest>, test_path: &str, test_sym: Option<&str>| {
@@ -340,12 +350,18 @@ pub(crate) fn impact_followup_slice_requests(
         }
     };
 
-    for file in external_order.iter().take(3) {
-        let lines = external_lines.get(file).map(Vec::as_slice).unwrap_or_default();
+    for file in external_order.iter().take(4) {
+        let lines = external_lines
+            .get(file)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         push_caller(file, lines, caller_cap);
     }
     for file in internal_order.iter().take(1) {
-        let lines = internal_lines.get(file).map(Vec::as_slice).unwrap_or_default();
+        let lines = internal_lines
+            .get(file)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         push_caller(file, lines, caller_cap);
     }
 
@@ -421,7 +437,7 @@ pub(crate) fn impact_followup_slice_requests(
             })
         || resp.co_changes.iter().any(|c| c.examples.is_empty());
 
-    let max_total_requests = if attach_cochange_slices { 7 } else { 6 };
+    let max_total_requests = if attach_cochange_slices { 8 } else { 6 };
     if attach_cochange_slices {
         let mut co_added = 0usize;
         for c in resp
@@ -737,7 +753,10 @@ fn extract_import_module_hints(file_text: &str, called: &[String]) -> Vec<String
         }
         for tok in t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
             if tok.len() >= 2
-                && !matches!(tok, "use" | "pub" | "crate" | "super" | "self" | "import" | "from" | "as")
+                && !matches!(
+                    tok,
+                    "use" | "pub" | "crate" | "super" | "self" | "import" | "from" | "as"
+                )
                 && !called.iter().any(|id| id == tok)
                 && !modules.iter().any(|m| m == tok)
             {
@@ -750,13 +769,48 @@ fn extract_import_module_hints(file_text: &str, called: &[String]) -> Vec<String
 
 fn failure_hint_tokens(resp: &VerifyResponse) -> Vec<String> {
     const STOP: &[&str] = &[
-        "test", "tests", "assert", "assertion", "failed", "failure", "error", "expected",
-        "actual", "left", "right", "line", "must", "with", "from", "into", "that", "this",
-        "true", "false", "none", "some", "thread", "panicked", "running", "result", "cargo",
-        "target", "debug", "deps", "exit", "code", "status", "output", "warning",
+        "test",
+        "tests",
+        "assert",
+        "assertion",
+        "failed",
+        "failure",
+        "error",
+        "expected",
+        "actual",
+        "left",
+        "right",
+        "line",
+        "must",
+        "with",
+        "from",
+        "into",
+        "that",
+        "this",
+        "true",
+        "false",
+        "none",
+        "some",
+        "thread",
+        "panicked",
+        "running",
+        "result",
+        "cargo",
+        "target",
+        "debug",
+        "deps",
+        "exit",
+        "code",
+        "status",
+        "output",
+        "warning",
     ];
     let mut raw = String::new();
-    if let Some(ft) = resp.diagnostic_snapshot.as_ref().and_then(|d| d.failed_test.as_deref()) {
+    if let Some(ft) = resp
+        .diagnostic_snapshot
+        .as_ref()
+        .and_then(|d| d.failed_test.as_deref())
+    {
         raw.push_str(ft);
         raw.push(' ');
     }
@@ -857,17 +911,18 @@ fn resolve_prod_callees_for_identifiers(
         if meta.len() == 0 || meta.len() > 128 * 1024 {
             continue;
         }
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let hinted = mod_hints.iter().any(|m| m == stem);
         prod_candidates.push((!hinted, meta.len(), rel));
         if prod_candidates.len() >= 120 {
             break;
         }
     }
-    prod_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    prod_candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
 
     type ProdCalleeMatch = (usize, bool, usize, u64, String, String, usize, usize);
     let mut matches: Vec<ProdCalleeMatch> = Vec::new();
@@ -889,7 +944,10 @@ fn resolve_prod_callees_for_identifiers(
         let Some(sym) = hit_sym else {
             continue;
         };
-        let (s, e) = (sym.start_line.max(1), sym.end_line.min(sym.start_line.max(1) + 59));
+        let (s, e) = (
+            sym.start_line.max(1),
+            sym.end_line.min(sym.start_line.max(1) + 59),
+        );
         let spec = if byte_len > 0
             && byte_len <= VERIFY_SMALL_WHOLE_FILE_MAX_BYTES
             && outline.total_lines <= VERIFY_SMALL_WHOLE_FILE_MAX_LINES
@@ -898,7 +956,10 @@ fn resolve_prod_callees_for_identifiers(
         } else {
             format!("{rel}:{s}-{e}")
         };
-        let stem = Path::new(&rel).file_stem().and_then(|x| x.to_str()).unwrap_or("");
+        let stem = Path::new(&rel)
+            .file_stem()
+            .and_then(|x| x.to_str())
+            .unwrap_or("");
         let hint_hits = candidate_failure_hint_hits(stem, &sym.name, failure_tokens);
         let span = sym.end_line.saturating_sub(sym.start_line) + 1;
         matches.push((hint_hits, not_hinted, span, byte_len, rel, spec, s, e));
@@ -979,7 +1040,11 @@ fn suspect_prod_specs_for_failing_tests(
             let lines: Vec<&str> = text.lines().collect();
             let from = s.saturating_sub(1).min(lines.len());
             let to = (*e).min(lines.len());
-            if from < to { lines[from..to].join("\n") } else { String::new() }
+            if from < to {
+                lines[from..to].join("\n")
+            } else {
+                String::new()
+            }
         } else {
             text.clone()
         };
@@ -1083,8 +1148,12 @@ pub(crate) fn verify_failure_slice_requests(
     }
 
     let failure_tokens = failure_hint_tokens(resp);
-    let suspect_prod_specs =
-        suspect_prod_specs_for_failing_tests(root, &aligned_test_windows, &prod_files, &failure_tokens);
+    let suspect_prod_specs = suspect_prod_specs_for_failing_tests(
+        root,
+        &aligned_test_windows,
+        &prod_files,
+        &failure_tokens,
+    );
 
     let mut requests: Vec<SliceRequest> = Vec::new();
     let mut seen_spec_files: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1324,7 +1393,9 @@ pub(crate) fn attachable_slices(resp: ExploreResponse) -> Vec<FileSliceResult> {
         .filter(|slice| {
             !slice.cache_hit
                 && !slice.content.is_empty()
-                && !["[Error]", "[Redirect]", "[Cache Hit]"].iter().any(|p| slice.content.starts_with(p))
+                && !["[Error]", "[Redirect]", "[Cache Hit]"]
+                    .iter()
+                    .any(|p| slice.content.starts_with(p))
         })
         .collect()
 }
@@ -1424,7 +1495,6 @@ mod tests {
         assert_eq!(failing_test_read_spec(&lone), None);
     }
 
-
     #[test]
     fn impact_followup_read_specs_selects_external_callers_and_cochanges() {
         let dir = tempfile::tempdir().unwrap();
@@ -1504,11 +1574,20 @@ mod tests {
                 "web/types/settlement.ts",
             ]
         );
-        assert_eq!(reqs[0].max_whole_file_lines, Some(IMPACT_SMALL_WHOLE_FILE_MAX_LINES));
+        assert_eq!(
+            reqs[0].max_whole_file_lines,
+            Some(IMPACT_SMALL_WHOLE_FILE_MAX_LINES)
+        );
         assert_eq!(reqs[0].symbol.as_deref(), Some("compute_net"));
-        assert_eq!(reqs[1].max_whole_file_lines, Some(IMPACT_SMALL_WHOLE_FILE_MAX_LINES));
+        assert_eq!(
+            reqs[1].max_whole_file_lines,
+            Some(IMPACT_SMALL_WHOLE_FILE_MAX_LINES)
+        );
         assert_eq!((reqs[2].start_line, reqs[2].end_line), (Some(68), Some(98)));
-        assert_eq!(reqs[3].max_whole_file_lines, Some(IMPACT_SMALL_WHOLE_FILE_MAX_LINES));
+        assert_eq!(
+            reqs[3].max_whole_file_lines,
+            Some(IMPACT_SMALL_WHOLE_FILE_MAX_LINES)
+        );
     }
 
     #[test]
@@ -1572,14 +1651,24 @@ mod tests {
 
         let reqs = verify_failure_slice_requests(root, &resp);
         let paths: Vec<&str> = reqs.iter().map(|r| r.path.as_str()).collect();
-        assert_eq!(paths, vec!["src/rollup.rs", "src/pagination.rs", "tests/suite.rs"]);
-        assert_eq!(reqs[0].max_whole_file_lines, Some(VERIFY_SMALL_WHOLE_FILE_MAX_LINES));
-        assert_eq!(reqs[1].max_whole_file_lines, Some(VERIFY_SMALL_WHOLE_FILE_MAX_LINES));
+        assert_eq!(
+            paths,
+            vec!["src/rollup.rs", "src/pagination.rs", "tests/suite.rs"]
+        );
+        assert_eq!(
+            reqs[0].max_whole_file_lines,
+            Some(VERIFY_SMALL_WHOLE_FILE_MAX_LINES)
+        );
+        assert_eq!(
+            reqs[1].max_whole_file_lines,
+            Some(VERIFY_SMALL_WHOLE_FILE_MAX_LINES)
+        );
         assert_eq!(reqs[2].fallback_ranges, vec![(103, 133)]);
     }
 
     #[test]
-    fn apply_failure_read_specs_attaches_fresh_slices_for_failed_edits_and_inline_verify_failures() {
+    fn apply_failure_read_specs_attaches_fresh_slices_for_failed_edits_and_inline_verify_failures()
+    {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -1642,7 +1731,10 @@ mod tests {
         assert_eq!(failed_reqs.len(), 2);
         assert_eq!(failed_reqs[0].path, "src/small.rs");
         assert!(failed_reqs[0].fresh);
-        assert_eq!(failed_reqs[0].max_whole_file_lines, Some(IMPACT_SMALL_WHOLE_FILE_MAX_LINES));
+        assert_eq!(
+            failed_reqs[0].max_whole_file_lines,
+            Some(IMPACT_SMALL_WHOLE_FILE_MAX_LINES)
+        );
         assert_eq!(failed_reqs[1].path, "src/big.rs");
         assert!(failed_reqs[1].fresh);
         assert_eq!(
@@ -1690,11 +1782,15 @@ mod tests {
                 diagnostic_snapshot: None,
                 mutation_report: None,
                 persistence_warning: None,
-            phase_timings: None,
+                phase_timings: None,
             }),
         };
-        let vf_reqs = apply_failure_slice_requests(root, &ApplyRequest::default(), &verify_failed_resp);
-        assert_eq!(vf_reqs.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), vec!["src/small.rs"]);
+        let vf_reqs =
+            apply_failure_slice_requests(root, &ApplyRequest::default(), &verify_failed_resp);
+        assert_eq!(
+            vf_reqs.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            vec!["src/small.rs"]
+        );
     }
 
     #[test]
@@ -1777,7 +1873,8 @@ assertion `left == right` failed
             "1-hop suspect production file must be attached: {reqs:?}"
         );
         assert!(
-            reqs.iter().any(|r| r.path == "tests/suite.rs" && !r.fallback_ranges.is_empty()),
+            reqs.iter()
+                .any(|r| r.path == "tests/suite.rs" && !r.fallback_ranges.is_empty()),
             "failing test slice must be attached with aligned fallback window: {reqs:?}"
         );
     }
@@ -1833,7 +1930,11 @@ assertion `left == right` failed
             reqs.iter().any(|r| r.path == "src/audit.rs"),
             "small <module>-edge file must be attached: {reqs:?}"
         );
-        assert_eq!(reqs.first().map(|r| r.path.as_str()), Some("src/core.rs"), "small edit target must come first: {reqs:?}");
+        assert_eq!(
+            reqs.first().map(|r| r.path.as_str()),
+            Some("src/core.rs"),
+            "small edit target must come first: {reqs:?}"
+        );
     }
 
     #[test]
@@ -1845,9 +1946,17 @@ assertion `left == right` failed
         std::fs::create_dir_all(root.join("tests")).unwrap();
         std::fs::create_dir_all(root.join("web/types")).unwrap();
         std::fs::write(root.join("crates/core/src/settlement.rs"), "pub struct SettlementRecord { pub id: i64 }\npub fn build_settlement_record() -> SettlementRecord { SettlementRecord { id: 1 } }\n").unwrap();
-        std::fs::write(root.join("crates/api/src/handlers.rs"), "pub fn h() { let _ = build_settlement_record(); }\n").unwrap();
+        std::fs::write(
+            root.join("crates/api/src/handlers.rs"),
+            "pub fn h() { let _ = build_settlement_record(); }\n",
+        )
+        .unwrap();
         std::fs::write(root.join("tests/api_test.rs"), "#[test] fn t() {}\n").unwrap();
-        std::fs::write(root.join("web/types/settlement.ts"), "export interface SettlementRecordDto { id: number; }\n").unwrap();
+        std::fs::write(
+            root.join("web/types/settlement.ts"),
+            "export interface SettlementRecordDto { id: number; }\n",
+        )
+        .unwrap();
 
         let mut resp = synthetic_impact(0);
         resp.exact_edges = vec![olem_proto::SemanticEdge {
@@ -1898,7 +2007,10 @@ assertion `left == right` failed
             ..Default::default()
         };
         let s3_reqs = impact_followup_slice_requests(root, &s3_req, &resp);
-        assert!(s3_reqs.iter().any(|r| r.path == "web/types/settlement.ts"), "{s3_reqs:?}");
+        assert!(
+            s3_reqs.iter().any(|r| r.path == "web/types/settlement.ts"),
+            "{s3_reqs:?}"
+        );
     }
 
     #[test]
@@ -1977,7 +2089,7 @@ assertion `left == right` failed
                 diagnostic_snapshot: None,
                 mutation_report: None,
                 persistence_warning: None,
-            phase_timings: None,
+                phase_timings: None,
             }),
         };
         let reqs = apply_failure_slice_requests(root, &req, &resp);
@@ -2051,9 +2163,18 @@ assertion `left == right` failed
             phase_timings: None,
         };
         let reqs = verify_failure_slice_requests(root, &resp);
-        assert!(reqs.iter().any(|r| r.path == "src/pipeline.rs"), "1-hop pipeline missing: {reqs:?}");
-        assert!(reqs.iter().any(|r| r.path == "src/rounding.rs"), "2-hop rounding helper must outrank smaller cap.rs via failure context: {reqs:?}");
-        assert!(reqs.iter().any(|r| r.path == "tests/noisy.rs"), "failing test missing: {reqs:?}");
+        assert!(
+            reqs.iter().any(|r| r.path == "src/pipeline.rs"),
+            "1-hop pipeline missing: {reqs:?}"
+        );
+        assert!(
+            reqs.iter().any(|r| r.path == "src/rounding.rs"),
+            "2-hop rounding helper must outrank smaller cap.rs via failure context: {reqs:?}"
+        );
+        assert!(
+            reqs.iter().any(|r| r.path == "tests/noisy.rs"),
+            "failing test missing: {reqs:?}"
+        );
     }
 
     #[test]
@@ -2103,8 +2224,14 @@ assertion `left == right` failed
         let reqs = apply_failure_slice_requests(root, &req, &resp);
         assert_eq!(reqs.len(), 1);
         assert!(reqs[0].fresh);
-        let &(s, e) = reqs[0].fallback_ranges.first().expect("expected fallback window");
-        assert!(s <= 85 && e >= 85, "fallback range ({s}, {e}) must include anchor line 85");
+        let &(s, e) = reqs[0]
+            .fallback_ranges
+            .first()
+            .expect("expected fallback window");
+        assert!(
+            s <= 85 && e >= 85,
+            "fallback range ({s}, {e}) must include anchor line 85"
+        );
     }
 
     #[test]
@@ -2116,7 +2243,9 @@ assertion `left == right` failed
         std::fs::write(root.join("src/lib.rs"), "pub fn core_api() -> i32 { 1 }\n").unwrap();
         let mut big_it = String::new();
         for i in 1..=220 {
-            big_it.push_str(&format!("#[test] fn filler_case_{i}() {{ assert_eq!({i}, {i}); }}\n"));
+            big_it.push_str(&format!(
+                "#[test] fn filler_case_{i}() {{ assert_eq!({i}, {i}); }}\n"
+            ));
         }
         big_it.push_str("#[test]\nfn core_api_roundtrip() {\n    assert_eq!(1, 1);\n}\n");
         assert!(big_it.len() > IMPACT_SMALL_WHOLE_FILE_MAX_BYTES as usize);
@@ -2136,5 +2265,18 @@ assertion `left == right` failed
             .find(|r| r.path == "tests/big_it.rs")
             .expect("expected >3600B affected test with symbol to be attached");
         assert_eq!(test_req.symbol.as_deref(), Some("core_api_roundtrip"));
+    }
+
+    #[test]
+    fn merge_line_windows_keeps_adjacent_unmerged_windows_strictly_disjoint() {
+        // Lines [12, 42, 62] with max_span=70: (1, 64) cannot merge with (50, 84) since 84-1=83>70,
+        // so the second window must be clamped to (65, 84) with zero overlap.
+        let wins = merge_line_windows(&[12, 42, 62], 12, 22, 12, 70, 2);
+        assert_eq!(wins, vec![(1, 64), (65, 84)]);
+        assert!(wins[0].1 < wins[1].0);
+
+        // With max_span=90, [12, 42, 62, 375] merges the header group into (1, 84) and reserves slot 2 for tests (363, 397).
+        let wins90 = merge_line_windows(&[12, 42, 62, 375], 12, 22, 12, 90, 2);
+        assert_eq!(wins90, vec![(1, 84), (363, 397)]);
     }
 }

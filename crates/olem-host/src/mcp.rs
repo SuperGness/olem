@@ -1,12 +1,11 @@
 use anyhow::Result;
-use olem_firewall::{
-    order_u_shaped, redact_secrets, redact_secrets_keep_lines,
-};
+use olem_firewall::{order_u_shaped, redact_secrets, redact_secrets_keep_lines};
 use olem_proto::{
-    ApplyRequest, ApplyResponse, CodeModeRequest, CodeModeStatus,
-    DEFAULT_TOTAL_INLINE_CAP_BYTES, DaemonRequest, DaemonResponse, EditStatus, ExploreRequest,
-    ExploreResponse, ExploreResultItem, FileSliceResult, HostKind, ImpactRequest, ImpactResponse, Lock, OlemMode,
-    SliceRequest, VerifyRequest, VerifyResponse, VerifyScope, VerifyStatus,
+    ApplyRequest, ApplyResponse, CodeModeRequest, CodeModeStatus, DEFAULT_TOTAL_INLINE_CAP_BYTES,
+    DaemonRequest, DaemonResponse, EditStatus, ExploreRequest, ExploreResponse, ExploreResultItem,
+    FileSliceResult, HostKind, ImpactRequest, ImpactResponse, Lock, MAX_EXPLORE_OUTLINES,
+    MAX_EXPLORE_QUERIES, MAX_EXPLORE_SLICES, OlemMode, SliceRequest, VerifyRequest, VerifyResponse,
+    VerifyScope, VerifyStatus,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -17,8 +16,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::daemon::{DaemonClient, DaemonSessionClient};
-use crate::engine::OlemEngine;
+use crate::daemon::{DaemonClient, DaemonSessionClient, PendingExploreAck};
+use crate::engine::{OlemEngine, PendingSliceCommit};
 use crate::followup::{
     AUTO_ATTACH_SLICE_BUDGET_CAP_BYTES, apply_failure_slice_requests, attachable_slices,
     impact_followup_slice_requests, verify_failure_slice_requests,
@@ -63,7 +62,10 @@ pub struct BinarySignature {
 impl BinarySignature {
     pub fn from_path(path: &Path) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
-        Some(Self { modified: meta.modified().ok(), len: meta.len() })
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
     }
 }
 
@@ -80,7 +82,12 @@ fn is_commentary_key(k: &str) -> bool {
 }
 
 fn strip_host_wrapper_fields(args: &mut JsonObject) {
-    for key in ["toolSummary", "waitForPreviousTools", "sandbox_permissions", "justification"] {
+    for key in [
+        "toolSummary",
+        "waitForPreviousTools",
+        "sandbox_permissions",
+        "justification",
+    ] {
         args.remove(key);
     }
     args.retain(|k, v| !(is_commentary_key(k) && (v.is_string() || v.is_null())));
@@ -95,7 +102,10 @@ fn check_keys(obj: &JsonObject, allowed: &[&str], ctx: &str, example: &str) -> R
         if !allowed.contains(&k.as_str()) {
             return Err(fail_fast_err(
                 "E_UNKNOWN_FIELD",
-                &format!("unknown field '{k}' in {ctx} (allowed: {})", allowed.join(", ")),
+                &format!(
+                    "unknown field '{k}' in {ctx} (allowed: {})",
+                    allowed.join(", ")
+                ),
                 example,
             ));
         }
@@ -140,7 +150,10 @@ fn normalize_explore_query(obj: &mut JsonObject, kind: &str) -> String {
                 }
             }
             if kind == "ast"
-                && obj.get("pattern").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
+                && obj
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
                 && let Some(p) = obj
                     .get("path")
                     .and_then(Value::as_str)
@@ -162,7 +175,9 @@ fn normalize_explore_query(obj: &mut JsonObject, kind: &str) -> String {
         }
         "outline" => {
             if let Some(Value::String(p)) = obj.remove("path")
-                && let Value::Array(a) = obj.entry("paths").or_insert_with(|| Value::Array(Vec::new()))
+                && let Value::Array(a) = obj
+                    .entry("paths")
+                    .or_insert_with(|| Value::Array(Vec::new()))
                 && !a.iter().any(|x| x.as_str() == Some(p.as_str()))
             {
                 a.push(Value::String(p));
@@ -199,7 +214,11 @@ fn expand_rev_guarded_line_blocks(edits: &mut Vec<Value>) {
             out.push(edit);
             continue;
         };
-        let Some(path) = obj.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(path) = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             out.push(edit);
             continue;
         };
@@ -307,7 +326,7 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
     }
     match tool {
         "olem_explore" => {
-            const EX: &str = r#"{"queries":[{"kind":"lexical","pattern":"fn main","path":"src"}],"read_files":["src/lib.rs:1-40"]}"#;
+            const EX: &str = r#"{"queries":[{"kind":"lexical","pattern":"my_fn","path":"src","max_results":10}],"read_files":["src/lib.rs:1-40"]}"#;
             if let Some(raw_path) = args.get("path").cloned() {
                 match raw_path {
                     Value::Null => {
@@ -323,12 +342,21 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                         {
                             let prefix_slash = format!("{}/", top_path.trim_end_matches('/'));
                             for q in queries.iter_mut() {
-                                let Some(qobj) = q.as_object_mut() else { continue };
-                                let qkind = qobj.get("kind").and_then(Value::as_str).unwrap_or("lexical");
+                                let Some(qobj) = q.as_object_mut() else {
+                                    continue;
+                                };
+                                let qkind = qobj
+                                    .get("kind")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("lexical");
                                 match qkind {
                                     "lexical" | "regex" | "ast" => {
-                                        if !qobj.contains_key("path") && !qobj.contains_key("paths") {
-                                            qobj.insert("path".into(), Value::String(top_path.clone()));
+                                        if !qobj.contains_key("path") && !qobj.contains_key("paths")
+                                        {
+                                            qobj.insert(
+                                                "path".into(),
+                                                Value::String(top_path.clone()),
+                                            );
                                         }
                                         applied = true;
                                     }
@@ -336,14 +364,23 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                                         let pat_scoped = qobj
                                             .get("pattern")
                                             .and_then(Value::as_str)
-                                            .is_some_and(|p| p == top_path || p.starts_with(&prefix_slash));
-                                        if !qobj.contains_key("path") && !qobj.contains_key("paths") && !pat_scoped {
-                                            qobj.insert("path".into(), Value::String(top_path.clone()));
+                                            .is_some_and(|p| {
+                                                p == top_path || p.starts_with(&prefix_slash)
+                                            });
+                                        if !qobj.contains_key("path")
+                                            && !qobj.contains_key("paths")
+                                            && !pat_scoped
+                                        {
+                                            qobj.insert(
+                                                "path".into(),
+                                                Value::String(top_path.clone()),
+                                            );
                                         }
                                         applied = true;
                                     }
                                     "outline"
-                                        if !qobj.contains_key("paths") && !qobj.contains_key("path") =>
+                                        if !qobj.contains_key("paths")
+                                            && !qobj.contains_key("path") =>
                                     {
                                         qobj.insert("paths".into(), json!([top_path.clone()]));
                                         applied = true;
@@ -354,7 +391,11 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                         } else {
                             let no_targets = ["read_files", "read_slices", "outline_paths"]
                                 .iter()
-                                .all(|k| args.get(*k).and_then(Value::as_array).is_none_or(Vec::is_empty));
+                                .all(|k| {
+                                    args.get(*k)
+                                        .and_then(Value::as_array)
+                                        .is_none_or(Vec::is_empty)
+                                });
                             if no_targets {
                                 args.insert("read_files".into(), json!([top_path]));
                                 applied = true;
@@ -367,46 +408,325 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                     _ => {}
                 }
             }
+            if let Some(Value::Array(queries)) = args.get_mut("queries") {
+                let mut lifted_files: Vec<Value> = Vec::new();
+                let mut lifted_slices: Vec<Value> = Vec::new();
+                let mut kept_queries: Vec<Value> = Vec::with_capacity(queries.len());
+                let orig_queries_len = queries.len();
+                for (i, mut q) in queries.drain(..).enumerate() {
+                    if let Some(obj) = q.as_object_mut() {
+                        let k = obj.get("kind").and_then(Value::as_str);
+                        let is_text_kind = k.is_none_or(|s| matches!(s, "lexical" | "regex"));
+                        let empty_pat = obj
+                            .get("pattern")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| p.trim().is_empty());
+                        let non_root_path = obj
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|p| !matches!(*p, "" | "." | "./"))
+                            .map(str::to_string);
+                        let valid_max = obj.get("max_results").and_then(Value::as_u64) != Some(0);
+                        let keys_ok = obj.keys().all(|key| {
+                            matches!(
+                                key.as_str(),
+                                "kind"
+                                    | "pattern"
+                                    | "path"
+                                    | "glob"
+                                    | "case_sensitive"
+                                    | "word"
+                                    | "output_mode"
+                                    | "max_results"
+                            )
+                        });
+                        if is_text_kind && empty_pat && valid_max && keys_ok
+                            && let Some(p) = non_root_path
+                        {
+                            let leaf = p.rsplit('/').next().unwrap_or(&p);
+                            if leaf.contains('.') && !p.contains(['*', '?', '{', '[']) {
+                                let end = obj
+                                    .get("max_results")
+                                    .and_then(Value::as_u64)
+                                    .filter(|&n| n >= 1)
+                                    .map_or(45, |n| (n * 20).clamp(45, 80));
+                                lifted_files.push(Value::String(format!("{p}:1-{end}")));
+                                continue;
+                            } else if orig_queries_len >= 2 {
+                                obj.insert("kind".into(), Value::String("files".into()));
+                                obj.insert("pattern".into(), Value::String("*".into()));
+                            }
+                        }
+                    }
+                    let is_read_kind = q.as_object().and_then(|o| o.get("kind")).and_then(Value::as_str).is_some_and(|k| {
+                        matches!(
+                            k,
+                            "read_files" | "read_file" | "file" | "read" | "slice" | "read_slices"
+                        )
+                    });
+                    if !is_read_kind {
+                        kept_queries.push(q);
+                        continue;
+                    }
+                    let obj = q.as_object().expect("checked above");
+                    check_keys(
+                        obj,
+                        &[
+                            "kind",
+                            "path",
+                            "paths",
+                            "files",
+                            "read_files",
+                            "start_line",
+                            "end_line",
+                            "symbol",
+                            "fresh",
+                        ],
+                        &format!("queries[{i}]"),
+                        EX,
+                    )?;
+                    let fresh_flag = obj.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+                    let has_slice_opts = obj.contains_key("start_line")
+                        || obj.contains_key("end_line")
+                        || obj.contains_key("symbol");
+                    let has_multi_paths = ["paths", "files", "read_files"]
+                        .iter()
+                        .any(|k| obj.get(*k).is_some_and(Value::is_array));
+                    if has_slice_opts && !has_multi_paths {
+                        let mut sobj = JsonObject::new();
+                        for k in ["path", "start_line", "end_line", "symbol", "fresh"] {
+                            if let Some(v) = obj.get(k) {
+                                sobj.insert(k.into(), v.clone());
+                            }
+                        }
+                        lifted_slices.push(Value::Object(sobj));
+                    } else {
+                        let mut push_spec = |raw: &str| {
+                            let s = raw.trim();
+                            if s.is_empty() {
+                                return;
+                            }
+                            let spec = if fresh_flag && !s.contains("?fresh") && !s.contains("&fresh") {
+                                format!("{s}?fresh")
+                            } else {
+                                s.to_string()
+                            };
+                            lifted_files.push(Value::String(spec));
+                        };
+                        if let Some(p) = obj.get("path").and_then(Value::as_str) {
+                            push_spec(p);
+                        }
+                        for key in ["paths", "files", "read_files"] {
+                            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                                for item in arr {
+                                    if let Some(p) = item.as_str() {
+                                        push_spec(p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                *queries = kept_queries;
+                let queries_empty = queries.is_empty();
+                if !lifted_files.is_empty() {
+                    if let Value::Array(rf) = args
+                        .entry("read_files")
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                    {
+                        rf.extend(lifted_files);
+                    }
+                }
+                if !lifted_slices.is_empty() {
+                    if let Value::Array(rs) = args
+                        .entry("read_slices")
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                    {
+                        rs.extend(lifted_slices);
+                    }
+                }
+                if queries_empty {
+                    args.remove("queries");
+                }
+            }
+            if let Some(top_fresh) = args.remove("fresh") {
+                match top_fresh {
+                    Value::Null | Value::Bool(false) => {}
+                    Value::Bool(true) => {
+                        if let Some(Value::Array(rf)) = args.get_mut("read_files") {
+                            for item in rf.iter_mut() {
+                                if let Value::String(s) = item
+                                    && !s.contains("?fresh")
+                                    && !s.contains("&fresh")
+                                {
+                                    s.push_str("?fresh");
+                                }
+                            }
+                        }
+                        if let Some(Value::Array(rs)) = args.get_mut("read_slices") {
+                            for item in rs.iter_mut() {
+                                if let Some(sobj) = item.as_object_mut() {
+                                    sobj.entry("fresh").or_insert(Value::Bool(true));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(fail_fast_err(
+                            "E_INVALID_ARGS",
+                            "top-level 'fresh' in olem_explore must be a boolean",
+                            EX,
+                        ));
+                    }
+                }
+            }
+            if let Some(top_git_args) = args.remove("git_args") {
+                match top_git_args {
+                    Value::Null => {}
+                    Value::String(ref s) if s.trim().is_empty() => {}
+                    Value::String(ga) => {
+                        let q_entry = args
+                            .entry("queries")
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if let Value::Array(queries) = q_entry {
+                            queries.push(json!({ "kind": "git", "args": ga }));
+                        } else {
+                            return Err(fail_fast_err(
+                                "E_INVALID_ARGS",
+                                "'queries' in olem_explore must be an array",
+                                EX,
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(fail_fast_err(
+                            "E_INVALID_ARGS",
+                            "top-level 'git_args' in olem_explore must be a string",
+                            EX,
+                        ));
+                    }
+                }
+            }
             check_keys(
                 args,
-                &["queries", "outline_paths", "read_slices", "read_files", "max_inline_bytes", "worktree_root", "warp_grep", "internal_peek"],
+                &[
+                    "queries",
+                    "outline_paths",
+                    "read_slices",
+                    "read_files",
+                    "max_inline_bytes",
+                    "worktree_root",
+                    "warp_grep",
+                    "internal_peek",
+                ],
                 "olem_explore",
                 EX,
             )?;
+            let query_count = args
+                .get("queries")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            anyhow::ensure!(
+                query_count <= MAX_EXPLORE_QUERIES,
+                "[E_TOO_MANY_QUERIES] queries has {query_count} items; max supported per request is {MAX_EXPLORE_QUERIES}"
+            );
+            let slice_count = args
+                .get("read_slices")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+                + args
+                    .get("read_files")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+            anyhow::ensure!(
+                slice_count <= MAX_EXPLORE_SLICES,
+                "[E_TOO_MANY_SLICES] read_slices/read_files has {slice_count} items; max supported per request is {MAX_EXPLORE_SLICES}"
+            );
+            let mut outline_count = args
+                .get("outline_paths")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            if let Some(paths) = args.get("outline_paths").and_then(Value::as_array) {
+                for (i, path) in paths.iter().enumerate() {
+                    anyhow::ensure!(
+                        path.as_str().is_some_and(|s| !s.trim().is_empty()),
+                        "[E_BLANK_OUTLINE_PATH] outline_paths[{i}] must be a non-empty relative path"
+                    );
+                }
+            }
+            anyhow::ensure!(
+                outline_count <= MAX_EXPLORE_OUTLINES,
+                "[E_TOO_MANY_OUTLINES] outline paths has {outline_count} items; max supported per request is {MAX_EXPLORE_OUTLINES}"
+            );
             if let Some(Value::Array(queries)) = args.get_mut("queries") {
                 for (i, q) in queries.iter_mut().enumerate() {
                     let obj = q.as_object_mut().ok_or_else(|| {
-                        fail_fast_err("E_INVALID_QUERY", &format!("queries[{i}] must be a JSON object"), r#"{"kind":"lexical","pattern":"target"}"#)
+                        fail_fast_err(
+                            "E_INVALID_QUERY",
+                            &format!("queries[{i}] must be a JSON object"),
+                            r#"{"kind":"lexical","pattern":"target"}"#,
+                        )
                     })?;
                     if !obj.contains_key("kind") {
-                        let has_pat = obj.get("pattern").is_some_and(Value::is_string) || obj.get("query").is_some_and(Value::is_string);
-                        let has_other = ["args", "spill_id", "paths", "lang"].iter().any(|k| obj.contains_key(*k));
+                        let has_pat = obj.get("pattern").is_some_and(Value::is_string)
+                            || obj.get("query").is_some_and(Value::is_string);
+                        let has_other = ["args", "spill_id", "paths", "lang"]
+                            .iter()
+                            .any(|k| obj.contains_key(*k));
                         if has_pat && !has_other {
                             obj.insert("kind".into(), Value::String("lexical".into()));
                         } else {
                             return Err(fail_fast_err(
                                 "E_MISSING_QUERY_KIND",
-                                &format!("queries[{i}] requires explicit \"kind\" (lexical|regex|ast|files|git|outline|spill)"),
+                                &format!(
+                                    "queries[{i}] requires explicit \"kind\" (lexical|regex|ast|files|git|outline|spill)"
+                                ),
                                 r#"{"kind":"lexical","pattern":"foo"} or {"kind":"git","args":"status --short"}"#,
                             ));
                         }
                     }
-                    let raw_kind = obj.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
+                    let raw_kind = obj
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     let kind = normalize_explore_query(obj, raw_kind.as_str());
                     let kind = kind.as_str();
                     let (allowed, ex): (&[&str], &str) = match kind {
                         "lexical" | "regex" => (
-                            &["kind", "pattern", "path", "glob", "case_sensitive", "word", "output_mode", "max_results"],
+                            &[
+                                "kind",
+                                "pattern",
+                                "path",
+                                "glob",
+                                "case_sensitive",
+                                "word",
+                                "output_mode",
+                                "max_results",
+                            ],
                             r#"{"kind":"lexical","pattern":"foo","path":"src"}"#,
                         ),
-                        "ast" => (&["kind", "pattern", "lang", "path", "glob", "max_results"], r#"{"kind":"ast","pattern":"fn $N()","lang":"rust"}"#),
-                        "git" => (&["kind", "args"], r#"{"kind":"git","args":"status --short"}"#),
-                        "outline" => (&["kind", "paths"], r#"{"kind":"outline","paths":["src/lib.rs"]}"#),
+                        "ast" => (
+                            &["kind", "pattern", "lang", "path", "glob", "max_results"],
+                            r#"{"kind":"ast","pattern":"fn $N()","lang":"rust"}"#,
+                        ),
+                        "git" => (
+                            &["kind", "args"],
+                            r#"{"kind":"git","args":"status --short"}"#,
+                        ),
+                        "outline" => (
+                            &["kind", "paths"],
+                            r#"{"kind":"outline","paths":["src/lib.rs"]}"#,
+                        ),
                         "spill" => (
                             &["kind", "spill_id", "query", "offset", "limit"],
                             r#"{"kind":"spill","spill_id":"spill-...","pattern":"error"}"#,
                         ),
-                        "files" => (&["kind", "pattern", "path", "glob", "max_results"], r#"{"kind":"files","pattern":"mcp.rs"}"#),
+                        "files" => (
+                            &["kind", "pattern", "path", "glob", "max_results"],
+                            r#"{"kind":"files","pattern":"mcp.rs"}"#,
+                        ),
                         other => {
                             return Err(fail_fast_err(
                                 "E_INVALID_QUERY_KIND",
@@ -415,28 +735,158 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                             ));
                         }
                     };
-                    check_keys(obj, allowed, &format!("queries[{i}] ({kind})"), ex)?;
+                    let example = match kind {
+                        "lexical" | "regex"
+                            if obj.contains_key("start_line") || obj.contains_key("end_line") =>
+                        {
+                            r#"Use read_files for line ranges: {"queries":[{"kind":"regex","pattern":"foo","path":"src"}],"read_files":["src/lib.rs:1-40"]}"#
+                        }
+                        "outline" if obj.contains_key("pattern") => {
+                            r#"Separate the outline and search: {"queries":[{"kind":"outline","paths":["src/lib.rs"]},{"kind":"lexical","pattern":"foo","path":"src/lib.rs"}]}"#
+                        }
+                        _ => ex,
+                    };
+                    check_keys(obj, allowed, &format!("queries[{i}] ({kind})"), example)?;
+                    if matches!(kind, "lexical" | "regex" | "ast")
+                        && obj
+                            .get("pattern")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| p.trim().is_empty())
+                    {
+                        return Err(fail_fast_err(
+                            "E_EMPTY_PATTERN",
+                            &format!(
+                                "queries[{i}].pattern is empty; an empty {kind} pattern matches every line"
+                            ),
+                            ex,
+                        ));
+                    }
+                    if matches!(kind, "lexical" | "regex" | "ast" | "files")
+                        && obj.get("max_results").and_then(Value::as_u64) == Some(0)
+                    {
+                        return Err(fail_fast_err(
+                            "E_INVALID_MAX_RESULTS",
+                            &format!(
+                                "queries[{i}].max_results must be >= 1; omit it for the default"
+                            ),
+                            ex,
+                        ));
+                    }
+                    if kind == "outline" {
+                        let paths =
+                            obj.get("paths").and_then(Value::as_array).ok_or_else(|| {
+                                fail_fast_err(
+                                    "E_INVALID_OUTLINE_PATHS",
+                                    &format!(
+                                        "queries[{i}] (outline) requires non-empty 'paths' array"
+                                    ),
+                                    r#"{"kind":"outline","paths":["src/lib.rs"]}"#,
+                                )
+                            })?;
+                        anyhow::ensure!(
+                            !paths.is_empty(),
+                            "[E_INVALID_OUTLINE_PATHS] queries[{i}] (outline) requires a non-empty 'paths' array"
+                        );
+                        for (j, path) in paths.iter().enumerate() {
+                            anyhow::ensure!(
+                                path.as_str().is_some_and(|s| !s.trim().is_empty()),
+                                "[E_BLANK_OUTLINE_PATH] queries[{i}].paths[{j}] must be a non-empty relative path"
+                            );
+                        }
+                        outline_count = outline_count.saturating_add(paths.len());
+                    }
+                    if kind == "git" && !obj.contains_key("args") {
+                        return Err(fail_fast_err(
+                            "E_INVALID_QUERY",
+                            &format!(
+                                "queries[{i}] (git) requires 'args' starting with a read-only subcommand"
+                            ),
+                            ex,
+                        ));
+                    }
                 }
             }
+            anyhow::ensure!(
+                outline_count <= MAX_EXPLORE_OUTLINES,
+                "[E_TOO_MANY_OUTLINES] outline paths has {outline_count} items; max supported per request is {MAX_EXPLORE_OUTLINES}"
+            );
             if let Some(Value::Array(slices)) = args.get("read_slices") {
                 for (i, s) in slices.iter().enumerate() {
                     let obj = s.as_object().ok_or_else(|| {
-                        fail_fast_err("E_INVALID_SLICE", &format!("read_slices[{i}] must be a JSON object"), r#"{"path":"src/lib.rs","start_line":1,"end_line":40}"#)
+                        fail_fast_err(
+                            "E_INVALID_SLICE",
+                            &format!("read_slices[{i}] must be a JSON object"),
+                            r#"{"path":"src/lib.rs","start_line":1,"end_line":40}"#,
+                        )
                     })?;
-                    check_keys(obj, &["path", "start_line", "end_line", "symbol", "fresh"], &format!("read_slices[{i}]"), r#"{"path":"src/lib.rs","start_line":1,"end_line":40}"#)?;
+                    check_keys(
+                        obj,
+                        &["path", "start_line", "end_line", "symbol", "fresh"],
+                        &format!("read_slices[{i}]"),
+                        r#"{"path":"src/lib.rs","start_line":1,"end_line":40}"#,
+                    )?;
                 }
             }
             Ok(())
         }
         "olem_apply" => {
             const EX: &str = r#"{"edits":[{"path":"src/lib.rs","start_line":10,"end_line":20,"rev":"a1b2c3","replacement":"new"}],"verify":"affected"}"#;
-            check_keys(args, &["edits", "best_effort", "verify", "op_id", "worktree_root"], "olem_apply", EX)?;
+            check_keys(
+                args,
+                &["edits", "best_effort", "verify", "op_id", "worktree_root"],
+                "olem_apply",
+                EX,
+            )?;
+            let mut lifted_verify: Option<Value> = None;
+            if let Some(Value::Array(edits_arr)) = args.get_mut("edits") {
+                for edit in edits_arr.iter_mut() {
+                    if let Some(obj) = edit.as_object_mut()
+                        && let Some(ev) = obj.remove("verify")
+                        && !ev.is_null()
+                    {
+                        match &lifted_verify {
+                            None => lifted_verify = Some(ev),
+                            Some(prev) if prev == &ev => {}
+                            Some(_) => {
+                                return Err(fail_fast_err(
+                                    "E_INVALID_VERIFY_SCOPE",
+                                    "conflicting 'verify' values across edits[]; pass 'verify' once at top level of olem_apply",
+                                    EX,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(lv) = lifted_verify {
+                match args.get("verify") {
+                    None | Some(Value::Null) => {
+                        args.insert("verify".into(), lv);
+                    }
+                    Some(existing) if existing == &lv => {}
+                    Some(_) => {
+                        return Err(fail_fast_err(
+                            "E_INVALID_VERIFY_SCOPE",
+                            "conflicting 'verify' values between top level and edits[]; pass 'verify' once at top level of olem_apply",
+                            EX,
+                        ));
+                    }
+                }
+            }
             if let Some(v) = args.get("verify").cloned() {
                 match v {
                     Value::Null => {
                         args.remove("verify");
                     }
                     Value::String(ref s) if matches!(s.as_str(), "affected" | "full") => {}
+                    Value::String(ref s)
+                        if matches!(
+                            s.trim().to_ascii_lowercase().as_str(),
+                            "all" | "workspace" | "suite" | "whole"
+                        ) =>
+                    {
+                        args.insert("verify".into(), Value::String("full".into()));
+                    }
                     Value::String(s) => {
                         return Err(fail_fast_err(
                             "E_INVALID_VERIFY_SCOPE",
@@ -459,18 +909,38 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                 .get_mut("edits")
                 .and_then(Value::as_array_mut)
                 .filter(|a| !a.is_empty())
-                .ok_or_else(|| fail_fast_err("E_EMPTY_EDITS", "olem_apply requires a non-empty 'edits' array", EX))?;
+                .ok_or_else(|| {
+                    fail_fast_err(
+                        "E_EMPTY_EDITS",
+                        "olem_apply requires a non-empty 'edits' array",
+                        EX,
+                    )
+                })?;
             expand_rev_guarded_line_blocks(edits);
             for (i, edit) in edits.iter_mut().enumerate() {
                 let obj = edit.as_object_mut().ok_or_else(|| {
-                    fail_fast_err("E_INVALID_EDIT", &format!("edits[{i}] must be a JSON object"), EX)
+                    fail_fast_err(
+                        "E_INVALID_EDIT",
+                        &format!("edits[{i}] must be a JSON object"),
+                        EX,
+                    )
                 })?;
                 if obj.get("overwrite").and_then(Value::as_bool) == Some(true)
                     && !obj.contains_key("create")
                     && obj.get("replacement").is_some_and(Value::is_string)
-                    && !["target", "blocks", "symbol", "start_line", "end_line", "insert", "insert_before", "insert_after", "draft"]
-                        .iter()
-                        .any(|k| obj.contains_key(*k))
+                    && ![
+                        "target",
+                        "blocks",
+                        "symbol",
+                        "start_line",
+                        "end_line",
+                        "insert",
+                        "insert_before",
+                        "insert_after",
+                        "draft",
+                    ]
+                    .iter()
+                    .any(|k| obj.contains_key(*k))
                     && let Some(rep) = obj.remove("replacement")
                 {
                     obj.insert("create".into(), rep);
@@ -478,14 +948,36 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                 if obj.contains_key("content") {
                     return Err(fail_fast_err(
                         "E_AMBIGUOUS_APPLY_EDIT",
-                        &format!("edits[{i}] uses unsupported field 'content'; Olem refuses to guess between line-range edit and full-file overwrite"),
+                        &format!(
+                            "edits[{i}] uses unsupported field 'content'; Olem refuses to guess between line-range edit and full-file overwrite"
+                        ),
                         r#"{"path":"a.rs","target":"old","replacement":"new"} OR {"path":"a.rs","create":"full text","overwrite":true}"#,
                     ));
                 }
-                if !["replacement", "target", "blocks", "insert", "insert_before", "insert_after", "create", "draft"].iter().any(|k| obj.contains_key(*k)) {
+                if ![
+                    "replacement",
+                    "target",
+                    "blocks",
+                    "insert",
+                    "insert_before",
+                    "insert_after",
+                    "create",
+                    "draft",
+                ]
+                .iter()
+                .any(|k| obj.contains_key(*k))
+                {
                     let path = obj.get("path").and_then(Value::as_str).unwrap_or("?");
-                    let keys = obj.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
-                    let example = if obj.contains_key("overwrite") { r#"{"path":"a.rs","create":"<full file text>","overwrite":true}"# } else { EX };
+                    let keys = obj
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let example = if obj.contains_key("overwrite") {
+                        r#"{"path":"a.rs","create":"<full file text>","overwrite":true}"#
+                    } else {
+                        EX
+                    };
                     return Err(fail_fast_err(
                         "E_EDIT_WITHOUT_CONTENT",
                         &format!("edits[{i}] ('{path}') has no content field (got: {keys})"),
@@ -495,9 +987,22 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                 check_keys(
                     obj,
                     &[
-                        "mode", "path", "symbol", "replacement", "target", "start_line", "end_line",
-                        "replace_all", "insert", "insert_before", "insert_after", "blocks", "rev",
-                        "create", "overwrite", "draft",
+                        "mode",
+                        "path",
+                        "symbol",
+                        "replacement",
+                        "target",
+                        "start_line",
+                        "end_line",
+                        "replace_all",
+                        "insert",
+                        "insert_before",
+                        "insert_after",
+                        "blocks",
+                        "rev",
+                        "create",
+                        "overwrite",
+                        "draft",
                     ],
                     &format!("edits[{i}]"),
                     EX,
@@ -516,15 +1021,30 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                     ));
                 }
                 if obj.contains_key("create")
-                    && ["start_line", "end_line", "target", "symbol", "blocks"].iter().any(|k| obj.contains_key(*k))
+                    && ["start_line", "end_line", "target", "symbol", "blocks"]
+                        .iter()
+                        .any(|k| obj.contains_key(*k))
                 {
                     return Err(fail_fast_err(
                         "E_CONFLICTING_EDIT_MODE",
-                        &format!("edits[{i}] combines 'create' with line/target/symbol fields; separate file creation from in-place replacement"),
+                        &format!(
+                            "edits[{i}] combines 'create' with line/target/symbol fields; separate file creation from in-place replacement"
+                        ),
                         r#"{"path":"new.rs","create":"...","overwrite":true}"#,
                     ));
                 }
-                if obj.contains_key("blocks") && (obj.contains_key("start_line") || obj.contains_key("end_line")) {
+                if obj.contains_key("blocks") && obj.get("target").is_some_and(|v| !v.is_null()) {
+                    return Err(fail_fast_err(
+                        "E_CONFLICTING_EDIT_MODE",
+                        &format!(
+                            "edits[{i}] combines 'target' and 'blocks'; keep target and replacement only inside blocks, or omit blocks for a single replacement"
+                        ),
+                        r#"{"path":"a.rs","target":"old","replacement":"new"} OR {"path":"a.rs","blocks":[{"target":"old","replacement":"new"}]}"#,
+                    ));
+                }
+                if obj.contains_key("blocks")
+                    && (obj.contains_key("start_line") || obj.contains_key("end_line"))
+                {
                     return Err(fail_fast_err(
                         "E_BLOCKS_OUTER_LINE_BOUNDS",
                         &format!(
@@ -549,18 +1069,24 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                                 r#"{"target":"old","replacement":"new"}"#,
                             )
                         })?;
-                        let has_target = ["target", "old_string", "old_text"]
-                            .iter()
-                            .any(|k| bobj.get(*k).and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
+                        let has_target = ["target", "old_string", "old_text"].iter().any(|k| {
+                            bobj.get(*k)
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty())
+                        });
                         if !has_target {
-                            let hint = if bobj.contains_key("start_line") || bobj.contains_key("end_line") {
+                            let hint = if bobj.contains_key("start_line")
+                                || bobj.contains_key("end_line")
+                            {
                                 "; for line-range edits without 'target', include 'rev' from === Slice … rev=xxxxxx === (or pass top-level {\"path\":\"...\",\"start_line\":1,\"end_line\":5,\"rev\":\"...\",\"replacement\":\"...\"})"
                             } else {
                                 ""
                             };
                             return Err(fail_fast_err(
                                 "E_MISSING_BLOCK_TARGET",
-                                &format!("edits[{i}].blocks[{j}] is missing required non-empty field 'target'{hint}"),
+                                &format!(
+                                    "edits[{i}].blocks[{j}] is missing required non-empty field 'target'{hint}"
+                                ),
                                 r#"{"path":"src/lib.rs","blocks":[{"target":"old text","replacement":"new text"}]}"#,
                             ));
                         }
@@ -570,7 +1096,9 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                         if !has_rep {
                             return Err(fail_fast_err(
                                 "E_MISSING_BLOCK_REPLACEMENT",
-                                &format!("edits[{i}].blocks[{j}] is missing required string field 'replacement'"),
+                                &format!(
+                                    "edits[{i}].blocks[{j}] is missing required string field 'replacement'"
+                                ),
                                 r#"{"path":"src/lib.rs","blocks":[{"target":"old text","replacement":"new text"}]}"#,
                             ));
                         }
@@ -582,7 +1110,27 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
         "olem_verify" => {
             const EX: &str = r#"{"scope":"affected","changed_files":["src/lib.rs"]}"#;
             args.remove("run_checks");
-            check_keys(args, &["scope", "changed_files", "commands", "mutate", "worktree_root", "allow_network"], "olem_verify", EX)?;
+            if let Some(Value::String(s)) = args.get("scope").cloned()
+                && matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "all" | "workspace" | "suite" | "whole"
+                )
+            {
+                args.insert("scope".into(), Value::String("full".into()));
+            }
+            check_keys(
+                args,
+                &[
+                    "scope",
+                    "changed_files",
+                    "commands",
+                    "mutate",
+                    "worktree_root",
+                    "allow_network",
+                ],
+                "olem_verify",
+                EX,
+            )?;
             if let Some(v) = args.get("allow_network") {
                 match v.as_bool() {
                     Some(false) => {}
@@ -606,19 +1154,48 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
         }
         "olem_impact" => {
             const EX: &str = r#"{"symbols":["my_fn"],"paths":["src/lib.rs"]}"#;
-            if args.contains_key("queries") || args.contains_key("read_files") || args.contains_key("outline_paths") {
+            if args.contains_key("queries")
+                || args.contains_key("read_files")
+                || args.contains_key("outline_paths")
+            {
                 return Err(fail_fast_err(
                     "E_WRONG_TOOL_FOR_QUERIES",
                     "olem_impact analyzes callers/co-changes for 'symbols'/'paths' and does not accept 'queries'/'read_files'; call 'olem_explore' for search queries or file slices",
                     r#"olem_explore: {"queries":[{"kind":"lexical","pattern":"my_fn"}]} | olem_impact: {"symbols":["my_fn"],"paths":["src/lib.rs"]}"#,
                 ));
             }
-            check_keys(args, &["symbols", "paths", "line", "var", "error_hint", "run_checks", "worktree_root"], "olem_impact", EX)?;
-            let syms_len = args.get("symbols").and_then(Value::as_array).map_or(0, Vec::len);
-            let paths_len = args.get("paths").and_then(Value::as_array).map_or(0, Vec::len);
-            let has_hint = args.get("error_hint").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+            check_keys(
+                args,
+                &[
+                    "symbols",
+                    "paths",
+                    "line",
+                    "var",
+                    "error_hint",
+                    "run_checks",
+                    "worktree_root",
+                ],
+                "olem_impact",
+                EX,
+            )?;
+            let syms_len = args
+                .get("symbols")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let paths_len = args
+                .get("paths")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let has_hint = args
+                .get("error_hint")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
             if syms_len == 0 && paths_len == 0 && !has_hint {
-                return Err(fail_fast_err("E_EMPTY_IMPACT_TARGET", "olem_impact requires at least one of 'symbols', 'paths', or 'error_hint'", EX));
+                return Err(fail_fast_err(
+                    "E_EMPTY_IMPACT_TARGET",
+                    "olem_impact requires at least one of 'symbols', 'paths', or 'error_hint'",
+                    EX,
+                ));
             }
             if (args.contains_key("line") || args.contains_key("var")) && paths_len != 1 {
                 return Err(fail_fast_err(
@@ -628,11 +1205,16 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                 ));
             }
             for (key, hint) in [
-                ("symbols", "the symbol name, e.g. \"run_verify\" or \"Type::method\""),
+                (
+                    "symbols",
+                    "the symbol name, e.g. \"run_verify\" or \"Type::method\"",
+                ),
                 ("paths", "a workspace-relative file path"),
             ] {
                 if let Some(items) = args.get(key).and_then(Value::as_array)
-                    && let Some(i) = items.iter().position(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+                    && let Some(i) = items
+                        .iter()
+                        .position(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
                 {
                     return Err(fail_fast_err(
                         "E_BLANK_IMPACT_TARGET",
@@ -654,9 +1236,22 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
         }
         "olem_code_mode" => {
             const EX: &str = r#"{"code":"return olem.outline(['src/lib.rs']);"}"#;
-            check_keys(args, &["code", "max_output_bytes", "worktree_root"], "olem_code_mode", EX)?;
-            if args.get("code").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
-                return Err(fail_fast_err("E_MISSING_CODE", "olem_code_mode requires a non-empty 'code' string", EX));
+            check_keys(
+                args,
+                &["code", "max_output_bytes", "worktree_root"],
+                "olem_code_mode",
+                EX,
+            )?;
+            if args
+                .get("code")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(fail_fast_err(
+                    "E_MISSING_CODE",
+                    "olem_code_mode requires a non-empty 'code' string",
+                    EX,
+                ));
             }
             Ok(())
         }
@@ -670,7 +1265,11 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
 
 fn next_mcp_session_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
-    format!("mcp-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))
+    format!(
+        "mcp-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 pub fn tool_definitions_for_mode(mode: OlemMode) -> Vec<McpToolDef> {
@@ -681,27 +1280,40 @@ pub fn tool_definitions_with_sidecar(mode: OlemMode, sidecar_active: bool) -> Ve
     tool_definitions_with_options(mode, sidecar_active, false)
 }
 
-pub fn tool_definitions_with_options(mode: OlemMode, sidecar_active: bool, dynamic_root: bool) -> Vec<McpToolDef> {
+pub fn tool_definitions_with_options(
+    mode: OlemMode,
+    sidecar_active: bool,
+    dynamic_root: bool,
+) -> Vec<McpToolDef> {
     let mut explore_props = serde_json::Map::from_iter([
-        ("queries".into(), json!({
-            "type": "array",
-            "description": "lexical|regex|ast|files|git|outline|spill",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "kind": { "type": "string", "enum": ["lexical", "regex", "ast", "files", "git", "outline", "spill"] },
-                    "pattern": { "type": "string" },
-                    "path": { "type": "string" },
-                    "glob": { "type": "string" },
-                    "args": { "type": "string" },
-                    "paths": { "type": "array", "items": { "type": "string" } },
-                    "spill_id": { "type": "string" },
-                    "max_results": { "type": "integer" }
+        (
+            "queries".into(),
+            json!({
+                "type": "array",
+                "description": "Search: pattern,path; git: args; outline: paths",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["lexical", "regex", "ast", "files", "git", "outline", "spill"] },
+                        "pattern": { "type": "string" },
+                        "path": { "type": "string" },
+                        "glob": { "type": "string" },
+                        "args": { "type": "string" },
+                        "paths": { "type": "array", "items": { "type": "string" } },
+                        "spill_id": { "type": "string" },
+                        "max_results": { "type": "integer" }
+                    }
                 }
-            }
-        })),
-        ("outline_paths".into(), json!({ "type": "array", "items": { "type": "string" } })),
-        ("read_files".into(), json!({ "type": "array", "description": "path[:s-e|#Sym][?fresh]", "items": { "type": "string" } })),
+            }),
+        ),
+        (
+            "outline_paths".into(),
+            json!({ "type": "array", "items": { "type": "string" } }),
+        ),
+        (
+            "read_files".into(),
+            json!({ "type": "array", "description": "path[:s-e|#Sym][?fresh]", "items": { "type": "string" } }),
+        ),
     ]);
     if sidecar_active {
         explore_props.insert("warp_grep".into(), json!({ "type": "boolean" }));
@@ -720,35 +1332,53 @@ pub fn tool_definitions_with_options(mode: OlemMode, sidecar_active: bool, dynam
         ("rev".into(), json!({ "type": "string" })),
         ("create".into(), json!({ "type": "string" })),
         ("overwrite".into(), json!({ "type": "boolean" })),
-        ("blocks".into(), json!({
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": ["target", "replacement"],
-                "properties": {
-                    "target": { "type": "string" },
-                    "replacement": { "type": "string" },
-                    "start_line": { "type": "integer" },
-                    "end_line": { "type": "integer" },
-                    "replace_all": { "type": "boolean" }
+        (
+            "blocks".into(),
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["target", "replacement"],
+                    "properties": {
+                        "target": { "type": "string" },
+                        "replacement": { "type": "string" },
+                        "start_line": { "type": "integer" },
+                        "end_line": { "type": "integer" },
+                        "replace_all": { "type": "boolean" }
+                    }
                 }
-            }
-        })),
+            }),
+        ),
     ]);
     if sidecar_active {
         edit_props.insert("draft".into(), json!({ "type": "string" }));
     }
 
     let mut apply_props = serde_json::Map::from_iter([
-        ("edits".into(), json!({ "type": "array", "items": { "type": "object", "required": ["path"], "properties": edit_props } })),
+        (
+            "edits".into(),
+            json!({ "type": "array", "items": { "type": "object", "required": ["path"], "properties": edit_props } }),
+        ),
         ("best_effort".into(), json!({ "type": "boolean" })),
         ("op_id".into(), json!({ "type": "string" })),
-        ("verify".into(), json!({ "type": "string", "enum": ["affected", "full"] })),
+        (
+            "verify".into(),
+            json!({ "type": "string", "enum": ["affected", "full"] }),
+        ),
     ]);
     let mut verify_props = serde_json::Map::from_iter([
-        ("scope".into(), json!({ "type": "string", "enum": ["affected", "full"] })),
-        ("changed_files".into(), json!({ "type": "array", "items": { "type": "string" } })),
-        ("commands".into(), json!({ "type": "array", "items": { "type": "string" } })),
+        (
+            "scope".into(),
+            json!({ "type": "string", "enum": ["affected", "full"] }),
+        ),
+        (
+            "changed_files".into(),
+            json!({ "type": "array", "items": { "type": "string" } }),
+        ),
+        (
+            "commands".into(),
+            json!({ "type": "array", "items": { "type": "string" } }),
+        ),
         ("mutate".into(), json!({ "type": "boolean" })),
     ]);
     if dynamic_root {
@@ -759,12 +1389,13 @@ pub fn tool_definitions_with_options(mode: OlemMode, sidecar_active: bool, dynam
     let mut tools = vec![
         McpToolDef::new(
             "olem_explore",
-            "Search, outlines, slices.",
+            "Search/outlines/slices.",
             json!({ "type": "object", "properties": explore_props }),
-        ).read_only(),
+        )
+        .read_only(),
         McpToolDef::new(
             "olem_apply",
-            "Atomic AST-gated edits.",
+            "AST-gated edits: line+rev, target, or blocks.",
             json!({
                 "type": "object",
                 "required": ["edits"],
@@ -773,7 +1404,7 @@ pub fn tool_definitions_with_options(mode: OlemMode, sidecar_active: bool, dynam
         ),
         McpToolDef::new(
             "olem_verify",
-            "Isolated snapshot verify.",
+            "Snapshot test/check.",
             json!({
                 "type": "object",
                 "properties": verify_props
@@ -783,8 +1414,14 @@ pub fn tool_definitions_with_options(mode: OlemMode, sidecar_active: bool, dynam
 
     if mode != OlemMode::Lite {
         let mut impact_props = serde_json::Map::from_iter([
-            ("symbols".into(), json!({ "type": "array", "items": { "type": "string" } })),
-            ("paths".into(), json!({ "type": "array", "items": { "type": "string" } })),
+            (
+                "symbols".into(),
+                json!({ "type": "array", "items": { "type": "string" } }),
+            ),
+            (
+                "paths".into(),
+                json!({ "type": "array", "items": { "type": "string" } }),
+            ),
             ("line".into(), json!({ "type": "integer" })),
             ("var".into(), json!({ "type": "string" })),
             ("error_hint".into(), json!({ "type": "string" })),
@@ -800,7 +1437,7 @@ pub fn tool_definitions_with_options(mode: OlemMode, sidecar_active: bool, dynam
         }
         tools.push(McpToolDef::new(
             "olem_impact",
-            "Callers, co-change, line slice.",
+            "Callers, co-changes, slice.",
             json!({
                 "type": "object",
                 "properties": impact_props
@@ -808,7 +1445,7 @@ pub fn tool_definitions_with_options(mode: OlemMode, sidecar_active: bool, dynam
         ));
         tools.push(McpToolDef::new(
             "olem_code_mode",
-            "TS: olem.explore/search, olem.outline, callers, slice, ast.",
+            "Sync TS (no await): olem.explore/search, olem.outline, callers/slice/ast.",
             json!({
                 "type": "object",
                 "required": ["code"],
@@ -832,7 +1469,11 @@ fn format_cmds_backticked(targets: &[String]) -> String {
     if targets.is_empty() {
         "`<none>`".to_string()
     } else {
-        targets.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(" && ")
+        targets
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(" && ")
     }
 }
 
@@ -842,9 +1483,14 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
     let secs = v.duration_ms as f64 / 1000.0;
 
     if v.tainted_by_concurrent_edit {
-        lines.push("verify: TAINTED — files changed during verification; re-run olem_verify".into());
+        lines
+            .push("verify: TAINTED — files changed during verification; re-run olem_verify".into());
     } else if v.zero_tests_executed {
-        let uncov = if v.uncovered_scope.is_empty() { "none listed".into() } else { v.uncovered_scope.join(", ") };
+        let uncov = if v.uncovered_scope.is_empty() {
+            "none listed".into()
+        } else {
+            v.uncovered_scope.join(", ")
+        };
         lines.push(format!(
             "[E_ZERO_TESTS_MATCHED] verify: ZERO tests executed for {cmds} (tests=0, uncovered: {uncov}) — run automatic scope=\"full\" or a filter matching >=1 test"
         ));
@@ -877,7 +1523,11 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
         .into_iter()
         .flatten()
         .collect();
-        let flag_str = if flags.is_empty() { String::new() } else { format!(", {}", flags.join(", ")) };
+        let flag_str = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", flags.join(", "))
+        };
         let (header_label, stop_note) = if is_explicit {
             (
                 "verify PASSED (explicit commands only)",
@@ -903,7 +1553,10 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
             "{header_label}: {cmds} [scope={scope_str}, verified={verified_str}, {uncov_str}] → {cnt} ({secs:.1}s{flag_str}){stop_note}"
         ));
     } else {
-        lines.push(format!("verify FAILED: {cmds} exit={} ({secs:.1}s)", v.exit_code));
+        lines.push(format!(
+            "verify FAILED: {cmds} exit={} ({secs:.1}s)",
+            v.exit_code
+        ));
         let cleaned = strip_zero_test_cargo_blocks(strip_verify_internal_banners(&v.output));
         let focused = if !cleaned.trim().is_empty() {
             let f = olem_firewall::focus_failure_windows(cleaned.trim(), 3_000);
@@ -922,10 +1575,12 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
                 .is_some_and(|first| cleaned.contains(first));
             let need_slice = !diag.source_slice.is_empty() && !shown;
             let reason_head = diag.reason.split('|').next().unwrap_or(&diag.reason).trim();
-            let redundant_fallback = diag.diagnostic_source == olem_proto::DiagnosticSource::FallbackBacktraceSlice
+            let redundant_fallback = diag.diagnostic_source
+                == olem_proto::DiagnosticSource::FallbackBacktraceSlice
                 && !has_locals
                 && !need_slice
-                && (focused.contains("panicked at ") || (!reason_head.is_empty() && focused.contains(reason_head)));
+                && (focused.contains("panicked at ")
+                    || (!reason_head.is_empty() && focused.contains(reason_head)));
             if !redundant_fallback {
                 let mut d = format!("diagnostic ({:?}): {}", diag.diagnostic_source, diag.reason);
                 if let Some(ref ft) = diag.failed_test {
@@ -965,7 +1620,10 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
                         diag.source_slice.join("\n")
                     ));
                 } else {
-                    lines.push(format!("  slice:\n    {}", diag.source_slice.join("\n    ")));
+                    lines.push(format!(
+                        "  slice:\n    {}",
+                        diag.source_slice.join("\n    ")
+                    ));
                 }
             }
         }
@@ -979,7 +1637,11 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
         lines.push(format!("shell_check invalid `{}`: {err}", sc.command));
     }
     if let Some(ref mr) = v.mutation_report {
-        lines.push(olem_verify::mutation::format_mutation_summary_line(mr).trim_end().to_string());
+        lines.push(
+            olem_verify::mutation::format_mutation_summary_line(mr)
+                .trim_end()
+                .to_string(),
+        );
     }
     if let Some(ref warn) = v.persistence_warning {
         lines.push(format!("warning: {warn}"));
@@ -1024,7 +1686,10 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
         VerifyStatus::TaintedByConcurrentEdit => "TAINTED",
         VerifyStatus::InfraError => "INFRA_ERROR",
     };
-    let op_suffix = resp.op_id.as_deref().map_or_else(String::new, |id| format!(" op={id}"));
+    let op_suffix = resp
+        .op_id
+        .as_deref()
+        .map_or_else(String::new, |id| format!(" op={id}"));
     let mut lines = Vec::new();
     lines.push(format!(
         "{status_word} {} file(s) [disk={disk_tag}, verify={verify_tag}]{op_suffix}",
@@ -1048,10 +1713,17 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
         lines.push(
             "disk_state: edits ARE already committed on disk (do NOT re-submit the same olem_apply); fix the failing code/test or run olem_verify".into(),
         );
-    } else if matches!(resp.edit_status, EditStatus::AbortedAst | EditStatus::AbortedConflict) {
-        lines.push("disk_state: 0 files modified on disk; fix the rejected edit(s) and re-apply".into());
+    } else if matches!(
+        resp.edit_status,
+        EditStatus::AbortedAst | EditStatus::AbortedConflict
+    ) {
+        lines.push(
+            "disk_state: 0 files modified on disk; fix the rejected edit(s) and re-apply".into(),
+        );
     } else if resp.edit_status == EditStatus::PartiallyCommitted {
-        lines.push("disk_state: committed files are saved on disk; only re-apply failed_files".into());
+        lines.push(
+            "disk_state: committed files are saved on disk; only re-apply failed_files".into(),
+        );
     }
 
     // Emit verification summary, failure diagnostics, and recovery commands BEFORE the per-file list
@@ -1094,7 +1766,11 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
     };
 
     let details_line = had_failure
-        .then(|| resp.op_id.as_deref().map(|id| format!("details: olem status --op {id}")))
+        .then(|| {
+            resp.op_id
+                .as_deref()
+                .map(|id| format!("details: olem status --op {id}"))
+        })
         .flatten();
 
     if let Some(cap) = max_bytes {
@@ -1104,7 +1780,10 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
         if verify_line.len() > max_verify_bytes {
             let cut = truncate_utf8_bytes_clean(&verify_line, max_verify_bytes.saturating_sub(48));
             verify_line = format!("{cut}\n… [verify log truncated to fit budget]");
-            if let Some(sid) = resp.verify_report.as_ref().and_then(|v| v.spill_id.as_deref())
+            if let Some(sid) = resp
+                .verify_report
+                .as_ref()
+                .and_then(|v| v.spill_id.as_deref())
                 && !verify_line.contains(sid)
             {
                 verify_line.push_str(&format!("\nspill_id={sid}"));
@@ -1180,10 +1859,10 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
                 .map(String::as_str)
                 .filter(|s| !(has_tests_mod && s.starts_with("tests::")))
                 .collect();
-            if filtered.len() <= 4 {
+            if filtered.len() <= 6 {
                 filtered.join(", ")
             } else {
-                format!("{}, +{} more", filtered[..3].join(", "), filtered.len() - 3)
+                format!("{}, +{} more", filtered[..5].join(", "), filtered.len() - 5)
             }
         } else {
             f.changed_ranges.join(",")
@@ -1201,10 +1880,9 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
 
     if let Some(cap) = max_bytes {
         let mut out = lines.join("\n");
-        let op_hint = resp
-            .op_id
-            .as_deref()
-            .map_or_else(String::new, |id| format!("; run `olem status --op {id}` for full receipt"));
+        let op_hint = resp.op_id.as_deref().map_or_else(String::new, |id| {
+            format!("; run `olem status --op {id}` for full receipt")
+        });
 
         if !failed_entries.is_empty() {
             let committed_reserve = if file_entries.is_empty() {
@@ -1372,7 +2050,10 @@ pub(crate) fn format_not_shown_list<S: AsRef<str>>(omitted: &[(S, usize)]) -> St
     out
 }
 
-fn write_not_shown_list<W: fmt::Write + ?Sized, S: AsRef<str>>(out: &mut W, omitted: &[(S, usize)]) -> fmt::Result {
+fn write_not_shown_list<W: fmt::Write + ?Sized, S: AsRef<str>>(
+    out: &mut W,
+    omitted: &[(S, usize)],
+) -> fmt::Result {
     for (i, (path, n)) in omitted.iter().take(MAX_NOT_SHOWN_PATHS).enumerate() {
         if i > 0 {
             out.write_str(", ")?;
@@ -1380,7 +2061,11 @@ fn write_not_shown_list<W: fmt::Write + ?Sized, S: AsRef<str>>(out: &mut W, omit
         write!(out, "{} (+{n})", path.as_ref())?;
     }
     if omitted.len() > MAX_NOT_SHOWN_PATHS {
-        write!(out, ", (+{} more files)", omitted.len() - MAX_NOT_SHOWN_PATHS)?;
+        write!(
+            out,
+            ", (+{} more files)",
+            omitted.len() - MAX_NOT_SHOWN_PATHS
+        )?;
     }
     Ok(())
 }
@@ -1413,59 +2098,114 @@ pub(crate) fn outline_text_len(o: &olem_proto::FileOutline) -> usize {
     c.0
 }
 
+/// Total rendered bytes (including section separators) of outlines not suppressed
+/// by a co-requested full raw source slice.
+pub(crate) fn visible_outlines_bytes(
+    results: &[ExploreResultItem],
+    is_suppressed: impl Fn(&str) -> bool,
+) -> usize {
+    let mut total = TextByteCount::default();
+    for item in results {
+        let ExploreResultItem::Outlines { outlines } = item else {
+            continue;
+        };
+        let mut tip_emitted = false;
+        for outline in outlines.iter().filter(|o| !is_suppressed(&o.path)) {
+            let _ = write_outline_section(&mut total, outline, &mut tip_emitted);
+            total.0 += 2;
+        }
+    }
+    total.0
+}
+
 pub(crate) fn render_explore_item_text(item: &ExploreResultItem) -> Option<String> {
     let mut out = String::new();
     write_explore_item_text(&mut out, item).ok()?.then_some(out)
 }
 
-fn write_explore_item_text<W: fmt::Write + ?Sized>(out: &mut W, item: &ExploreResultItem) -> Result<bool, fmt::Error> {
+fn write_explore_item_text<W: fmt::Write + ?Sized>(
+    out: &mut W,
+    item: &ExploreResultItem,
+) -> Result<bool, fmt::Error> {
     match item {
-        ExploreResultItem::Matches { query_index, pattern, total_matches, count_truncated, matches, files, not_shown } => {
+        ExploreResultItem::Matches {
+            query_index,
+            pattern,
+            total_matches,
+            count_truncated,
+            matches,
+            files,
+            not_shown,
+        } => {
             let plus = if *count_truncated { "+" } else { "" };
-            write!(out, "=== Matches [q#{query_index} pattern=\"{pattern}\" total={total_matches}{plus}] ===")?;
+            write!(
+                out,
+                "=== Matches [q#{query_index} pattern=\"{pattern}\" total={total_matches}{plus}] ==="
+            )?;
             if !files.is_empty() {
                 append_archive_capped_lines(out, files, |f| f.as_str(), |o, f| write!(o, "\n{f}"))?;
             } else {
                 let mut last_path = "";
                 let mut last_scope: Option<&olem_proto::MatchScope> = None;
-                append_archive_capped_lines(out, matches, |m| m.path.as_str(), |out, m| {
-                    if last_path != m.path {
-                        write!(out, "\n{}", m.path)?;
-                        last_path = &m.path;
-                        last_scope = None;
-                    }
-                    let trimmed = m.text.trim_start();
-                    let (mut suffix_container, mut suffix_end) = (None, None);
-                    match &m.scope {
-                        Some(sc) if m.line == sc.start_line => {
-                            suffix_container = sc.name.rsplit_once("::").map(|(c, _)| c).filter(|c| !c.is_empty() && !trimmed.contains(c));
-                            suffix_end = (sc.end_line > sc.start_line).then_some(sc.end_line);
-                            last_scope = Some(sc);
+                append_archive_capped_lines(
+                    out,
+                    matches,
+                    |m| m.path.as_str(),
+                    |out, m| {
+                        if last_path != m.path {
+                            write!(out, "\n{}", m.path)?;
+                            last_path = &m.path;
+                            last_scope = None;
                         }
-                        Some(sc) => {
-                            if last_scope != Some(sc) {
-                                write!(out, "\n  @ {} (def L{}, L{}-{})", sc.name, sc.start_line, sc.start_line, sc.end_line)?;
+                        let trimmed = m.text.trim_start();
+                        let (mut suffix_container, mut suffix_end) = (None, None);
+                        match &m.scope {
+                            Some(sc) if m.line == sc.start_line => {
+                                suffix_container = sc
+                                    .name
+                                    .rsplit_once("::")
+                                    .map(|(c, _)| c)
+                                    .filter(|c| !c.is_empty() && !trimmed.contains(c));
+                                suffix_end = (sc.end_line > sc.start_line).then_some(sc.end_line);
                                 last_scope = Some(sc);
                             }
+                            Some(sc) => {
+                                if last_scope != Some(sc) {
+                                    write!(
+                                        out,
+                                        "\n  @ {} (def L{}, L{}-{})",
+                                        sc.name, sc.start_line, sc.start_line, sc.end_line
+                                    )?;
+                                    last_scope = Some(sc);
+                                }
+                            }
+                            None => last_scope = None,
                         }
-                        None => last_scope = None,
-                    }
-                    write!(out, "\n  {}: {}", m.line, trimmed)?;
-                    match (suffix_container, suffix_end) {
-                        (Some(c), Some(end)) => write!(out, " [in {c} →L{end}]"),
-                        (Some(c), None) => write!(out, " [in {c}]"),
-                        (None, Some(end)) => write!(out, " [→L{end}]"),
-                        (None, None) => Ok(()),
-                    }
-                })?;
+                        write!(out, "\n  {}: {}", m.line, trimmed)?;
+                        match (suffix_container, suffix_end) {
+                            (Some(c), Some(end)) => write!(out, " [in {c} →L{end}]"),
+                            (Some(c), None) => write!(out, " [in {c}]"),
+                            (None, Some(end)) => write!(out, " [→L{end}]"),
+                            (None, None) => Ok(()),
+                        }
+                    },
+                )?;
             }
             if !not_shown.is_empty() && files.is_empty() {
-                write!(out, "\n[q#{query_index}: showing {}/{total_matches} matches (max_results, definitions first). Not shown: ", matches.len())?;
+                write!(
+                    out,
+                    "\n[q#{query_index}: showing {}/{total_matches} matches (max_results, definitions first). Not shown: ",
+                    matches.len()
+                )?;
                 write_not_shown_list(out, not_shown)?;
                 out.write_str(". Narrow with path/glob or a more specific pattern.]")?;
             }
         }
-        ExploreResultItem::Git { query_index, args, output } => write!(out, "=== Git [q#{query_index} git {args}] ===\n{output}")?,
+        ExploreResultItem::Git {
+            query_index,
+            args,
+            output,
+        } => write!(out, "=== Git [q#{query_index} git {args}] ===\n{output}")?,
         ExploreResultItem::Outlines { outlines } => {
             if outlines.is_empty() {
                 return Ok(false);
@@ -1490,13 +2230,32 @@ fn write_explore_item_text<W: fmt::Write + ?Sized>(out: &mut W, item: &ExploreRe
             }
         }
         ExploreResultItem::Spill(page) => {
-            write!(out, "=== SpillPage [spill_id={} offset={}/{}] ===", page.spill_id, page.offset, page.total_chunks)?;
+            write!(
+                out,
+                "=== SpillPage [spill_id={} offset={}/{}] ===",
+                page.spill_id, page.offset, page.total_chunks
+            )?;
             for ch in &page.chunks {
-                write!(out, "\n--- chunk #{} (score={:.2}) ---\n{}", ch.chunk_index, ch.score, ch.content)?;
+                write!(
+                    out,
+                    "\n--- chunk #{} (score={:.2}) ---\n{}",
+                    ch.chunk_index, ch.score, ch.content
+                )?;
             }
         }
-        ExploreResultItem::Spilled { label, spill_id, summary, .. } => write!(out, "=== {label} [Spill spill_id={spill_id}] ===\n{summary}")?,
-        ExploreResultItem::Error { query_index, message } => write!(out, "=== Error [q#{query_index}] ===\n{message}")?,
+        ExploreResultItem::Spilled {
+            label,
+            spill_id,
+            summary,
+            ..
+        } => write!(
+            out,
+            "=== {label} [Spill spill_id={spill_id}] ===\n{summary}"
+        )?,
+        ExploreResultItem::Error {
+            query_index,
+            message,
+        } => write!(out, "=== Error [q#{query_index}] ===\n{message}")?,
         ExploreResultItem::Note { text } => out.write_str(text)?,
     }
     Ok(true)
@@ -1525,13 +2284,20 @@ pub(crate) fn render_slice_section(s: &olem_proto::FileSliceResult) -> String {
     out
 }
 
-fn write_slice_section<W: fmt::Write + ?Sized>(out: &mut W, s: &olem_proto::FileSliceResult) -> fmt::Result {
+fn write_slice_section<W: fmt::Write + ?Sized>(
+    out: &mut W,
+    s: &olem_proto::FileSliceResult,
+) -> fmt::Result {
     if s.cache_hit {
-        write!(out, "=== Slice {}:L{}-L{} ({}L", s.path, s.start_line, s.end_line, s.total_lines)?;
+        write!(
+            out,
+            "=== Slice {}:L{}-L{} ({}L",
+            s.path, s.start_line, s.end_line, s.total_lines
+        )?;
         if let Some(rev) = &s.rev {
             write!(out, ", rev={rev}")?;
         }
-        write!(out, ", cache_hit=true, saved={}B) ===", s.saved_bytes)?;
+        out.write_str(", cache_hit=true) ===")?;
     } else {
         let is_full = s.total_lines > 0
             && s.start_line == 1
@@ -1557,8 +2323,18 @@ fn write_slice_section<W: fmt::Write + ?Sized>(out: &mut W, s: &olem_proto::File
     Ok(())
 }
 
-fn write_outline_section<W: fmt::Write + ?Sized>(out: &mut W, o: &olem_proto::FileOutline, tip_emitted: &mut bool) -> fmt::Result {
-    write!(out, "=== Outline {} ({}, {}L) ===", o.path, o.grammar.as_str(), o.total_lines)?;
+fn write_outline_section<W: fmt::Write + ?Sized>(
+    out: &mut W,
+    o: &olem_proto::FileOutline,
+    tip_emitted: &mut bool,
+) -> fmt::Result {
+    write!(
+        out,
+        "=== Outline {} ({}, {}L) ===",
+        o.path,
+        o.grammar.as_str(),
+        o.total_lines
+    )?;
     for s in &o.symbols {
         out.write_char('\n')?;
         write_outline_symbol_line(out, s)?;
@@ -1576,12 +2352,20 @@ fn write_outline_section<W: fmt::Write + ?Sized>(out: &mut W, o: &olem_proto::Fi
     Ok(())
 }
 
-fn write_outline_symbol_line<W: fmt::Write + ?Sized>(out: &mut W, s: &olem_proto::SymbolEntry) -> fmt::Result {
+fn write_outline_symbol_line<W: fmt::Write + ?Sized>(
+    out: &mut W,
+    s: &olem_proto::SymbolEntry,
+) -> fmt::Result {
     write!(out, "  L{}", s.start_line)?;
     if s.start_line != s.end_line {
         write!(out, "-{}", s.end_line)?;
     }
-    let sig = s.signature.trim_end().strip_suffix('{').unwrap_or(s.signature.trim_end()).trim_end();
+    let sig = s
+        .signature
+        .trim_end()
+        .strip_suffix('{')
+        .unwrap_or(s.signature.trim_end())
+        .trim_end();
     let last_seg = s.name.rsplit("::").next().unwrap_or(&s.name);
     if sig.is_empty() || !sig.contains(last_seg) {
         write!(out, " [{}] {}", s.kind, s.name)?;
@@ -1677,15 +2461,18 @@ pub(crate) fn serialize_code_mode_bounded(
             }
 
             let output_escaped_budget = cap.saturating_sub(base_without_output);
-            let (short_out, _) = truncate_str_by_json_escaped_bytes(&full_output, output_escaped_budget);
+            let (short_out, _) =
+                truncate_str_by_json_escaped_bytes(&full_output, output_escaped_budget);
             resp.output = short_out.to_string();
             serialized = serde_json::to_string(&resp)?;
 
             if serialized.len() > cap && !resp.output.is_empty() {
                 let deficit = serialized.len() - cap;
                 let cur_esc = json_escaped_str_len(&resp.output);
-                let (trimmed, _) =
-                    truncate_str_by_json_escaped_bytes(&resp.output, cur_esc.saturating_sub(deficit));
+                let (trimmed, _) = truncate_str_by_json_escaped_bytes(
+                    &resp.output,
+                    cur_esc.saturating_sub(deficit),
+                );
                 resp.output = trimmed.to_string();
                 serialized = serde_json::to_string(&resp)?;
             }
@@ -1718,12 +2505,21 @@ fn extract_safe_dotenv_keys(root: &Path, rel_path: &str) -> Option<Vec<String>> 
         return None;
     }
     let canon_root = std::fs::canonicalize(root).ok()?;
-    let canon = std::fs::canonicalize(if p.is_absolute() { p.to_path_buf() } else { canon_root.join(p) }).ok()?;
+    let canon = std::fs::canonicalize(if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        canon_root.join(p)
+    })
+    .ok()?;
     if !canon.starts_with(&canon_root) {
         return None;
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(&canon).ok()?.take(16 * 1024).read_to_end(&mut bytes).ok()?;
+    std::fs::File::open(&canon)
+        .ok()?
+        .take(16 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
     let text = std::str::from_utf8(&bytes).ok()?;
     let mut keys = Vec::new();
     for raw_line in text.lines() {
@@ -1731,13 +2527,20 @@ fn extract_safe_dotenv_keys(root: &Path, rel_path: &str) -> Option<Vec<String>> 
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let body = trimmed.strip_prefix("export ").map(str::trim_start).unwrap_or(trimmed);
-        let Some((k_raw, _)) = body.split_once('=') else { continue };
+        let body = trimmed
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let Some((k_raw, _)) = body.split_once('=') else {
+            continue;
+        };
         let key = k_raw.trim();
         if !key.is_empty()
             && key.len() <= 64
             && key.as_bytes()[0].is_ascii_uppercase()
-            && key.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
             && redact_secrets(key).1 == 0
             && !keys.iter().any(|k| k == key)
         {
@@ -1787,7 +2590,9 @@ fn batch_git_dotenv_statuses(root: &Path, rels: &[String]) -> HashMap<String, St
         if with_stdin {
             cmd.stdin(std::process::Stdio::piped());
         } else {
-            cmd.arg("--").args(&norm_rels).stdin(std::process::Stdio::null());
+            cmd.arg("--")
+                .args(&norm_rels)
+                .stdin(std::process::Stdio::null());
         }
         cmd.spawn().ok()
     };
@@ -1810,7 +2615,9 @@ fn batch_git_dotenv_statuses(root: &Path, rels: &[String]) -> HashMap<String, St
     }
 
     let wait_git = |c: Option<std::process::Child>| -> Option<(Option<i32>, Vec<u8>)> {
-        c?.wait_with_output().ok().map(|o| (o.status.code(), o.stdout))
+        c?.wait_with_output()
+            .ok()
+            .map(|o| (o.status.code(), o.stdout))
     };
 
     let in_index_set = wait_git(index_child)
@@ -1830,7 +2637,11 @@ fn batch_git_dotenv_statuses(root: &Path, rels: &[String]) -> HashMap<String, St
     let mut out = HashMap::with_capacity(rels.len());
     for (orig, norm) in rels.iter().zip(norm_rels.iter()) {
         let on_disk = root.join(norm).is_file();
-        let disk_tag = if on_disk { "present on disk" } else { "not on disk" };
+        let disk_tag = if on_disk {
+            "present on disk"
+        } else {
+            "not on disk"
+        };
         let in_index = in_index_set.contains(norm);
         let in_head = in_head_set.contains(norm);
         let ignore_tag = if !ignore_checked {
@@ -1882,11 +2693,16 @@ fn sibling_dotenv_template_note(
         } else {
             format!("{parent}/{tpl_name}")
         };
-        if redacted_paths.iter().any(|x| x.replace('\\', "/") == tpl_rel) || !root.join(&tpl_rel).is_file() {
+        if redacted_paths
+            .iter()
+            .any(|x| x.replace('\\', "/") == tpl_rel)
+            || !root.join(&tpl_rel).is_file()
+        {
             continue;
         }
         if let Some(tpl_keys) = extract_safe_dotenv_keys(root, &tpl_rel) {
-            let same_set = tpl_keys.len() == keys.len() && tpl_keys.iter().all(|k| keys.contains(k));
+            let same_set =
+                tpl_keys.len() == keys.len() && tpl_keys.iter().all(|k| keys.contains(k));
             if same_set {
                 notes.push(format!("{tpl_rel} has identical keys"));
             } else {
@@ -1896,7 +2712,11 @@ fn sibling_dotenv_template_note(
                     .filter(|k| !keys.iter().any(|x| x == k))
                     .collect();
                 if extra.is_empty() {
-                    notes.push(format!("{tpl_rel} has subset of keys ({}/{})", tpl_keys.len(), keys.len()));
+                    notes.push(format!(
+                        "{tpl_rel} has subset of keys ({}/{})",
+                        tpl_keys.len(),
+                        keys.len()
+                    ));
                 } else {
                     notes.push(format!("{tpl_rel} additional keys: {}", extra.join(", ")));
                 }
@@ -1910,13 +2730,21 @@ fn sibling_dotenv_template_note(
     }
 }
 
-pub(crate) fn format_redacted_paths_section(redacted_paths: &[String], root: Option<&Path>) -> Option<String> {
+pub(crate) fn format_redacted_paths_section(
+    redacted_paths: &[String],
+    root: Option<&Path>,
+) -> Option<String> {
     if redacted_paths.is_empty() {
         return None;
     }
     let dotenv_entries: Vec<(String, Option<Vec<String>>)> = redacted_paths
         .iter()
-        .map(|rp| (rp.clone(), root.and_then(|r| extract_safe_dotenv_keys(r, rp))))
+        .map(|rp| {
+            (
+                rp.clone(),
+                root.and_then(|r| extract_safe_dotenv_keys(r, rp)),
+            )
+        })
         .collect();
     let status_targets: Vec<String> = dotenv_entries
         .iter()
@@ -1946,13 +2774,19 @@ pub(crate) fn format_redacted_paths_section(redacted_paths: &[String], root: Opt
             None => rp,
         })
         .collect();
-    Some(format!("[Redacted sensitive paths: {}]", formatted.join(", ")))
+    Some(format!(
+        "[Redacted sensitive paths: {}]",
+        formatted.join(", ")
+    ))
 }
 
 pub fn render_explore_mcp_text_for_root(resp: &ExploreResponse, root: Option<&Path>) -> String {
     let mut parts = Vec::new();
     if let Some(ref sid) = resp.spill_id {
-        parts.push(format!("[Spill spill_id={sid}]\n{}", resp.summary.as_deref().unwrap_or("")));
+        parts.push(format!(
+            "[Spill spill_id={sid}]\n{}",
+            resp.summary.as_deref().unwrap_or("")
+        ));
     } else if let Some(ref body) = resp.summary {
         parts.push(body.clone());
     }
@@ -1962,7 +2796,11 @@ pub fn render_explore_mcp_text_for_root(resp: &ExploreResponse, root: Option<&Pa
             .clone()
             .or_else(|| format_redacted_paths_section(&resp.redacted_paths, root)),
     );
-    if parts.is_empty() { "[No explore results]".into() } else { parts.join("\n\n") }
+    if parts.is_empty() {
+        "[No explore results]".into()
+    } else {
+        parts.join("\n\n")
+    }
 }
 
 fn strip_zero_test_cargo_blocks(raw: &str) -> String {
@@ -1975,7 +2813,11 @@ fn strip_zero_test_cargo_blocks(raw: &str) -> String {
             while j < src.len() && src[j].trim().is_empty() {
                 j += 1;
             }
-            if j < src.len() && src[j].trim().starts_with("test result: ok. 0 passed; 0 failed;") {
+            if j < src.len()
+                && src[j]
+                    .trim()
+                    .starts_with("test result: ok. 0 passed; 0 failed;")
+            {
                 i = j + 1;
                 while i < src.len() && src[i].trim().is_empty() {
                     i += 1;
@@ -2029,8 +2871,17 @@ fn format_grouped_semantic_edges<'a>(
 ) -> Vec<String> {
     let mut groups: Vec<GroupedImpactEdge<'a>> = Vec::new();
     let mut mod_idx: HashMap<(olem_proto::EdgeSource, &'a str, &'a str), usize> = HashMap::new();
-    let mut call_idx: HashMap<(olem_proto::EdgeSource, &'a str, &'a str, &'a str, usize, &'a str), usize> =
-        HashMap::new();
+    let mut call_idx: HashMap<
+        (
+            olem_proto::EdgeSource,
+            &'a str,
+            &'a str,
+            &'a str,
+            usize,
+            &'a str,
+        ),
+        usize,
+    > = HashMap::new();
 
     for e in edges {
         if e.from_symbol == "<module>" {
@@ -2054,9 +2905,21 @@ fn format_grouped_semantic_edges<'a>(
             }
         } else {
             let edge_hop2 = is_hop2_detail(&e.detail);
-            let key = (e.source, e.from_file.as_str(), e.from_symbol.as_str(), e.to_file.as_str(), e.to_line, e.to_symbol.as_str());
+            let key = (
+                e.source,
+                e.from_file.as_str(),
+                e.from_symbol.as_str(),
+                e.to_file.as_str(),
+                e.to_line,
+                e.to_symbol.as_str(),
+            );
             if let Some(&idx) = call_idx.get(&key) {
-                if let GroupedImpactEdge::Call { from_lines, is_hop2, .. } = &mut groups[idx] {
+                if let GroupedImpactEdge::Call {
+                    from_lines,
+                    is_hop2,
+                    ..
+                } = &mut groups[idx]
+                {
                     if !from_lines.contains(&e.from_line) {
                         from_lines.push(e.from_line);
                     }
@@ -2081,7 +2944,12 @@ fn format_grouped_semantic_edges<'a>(
     let covered: Vec<(&str, &str, &str)> = groups
         .iter()
         .filter_map(|g| match g {
-            GroupedImpactEdge::Call { from_file, to_file, to_symbol, .. } => Some((*from_file, *to_file, *to_symbol)),
+            GroupedImpactEdge::Call {
+                from_file,
+                to_file,
+                to_symbol,
+                ..
+            } => Some((*from_file, *to_file, *to_symbol)),
             _ => None,
         })
         .collect();
@@ -2167,13 +3035,21 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
     }
 
     if !resp.signature_changes.is_empty() {
-        top.push(format!("=== Signature Changes ({}) ===\n{}", resp.signature_changes.len(), resp.signature_changes.join("\n")));
+        top.push(format!(
+            "=== Signature Changes ({}) ===\n{}",
+            resp.signature_changes.len(),
+            resp.signature_changes.join("\n")
+        ));
     }
     if !resp.co_changes.is_empty() {
         let mut dedup: Vec<&olem_proto::CoChangeMatch> = Vec::new();
         let mut idx_by_pair: HashMap<(&str, &str), usize> = HashMap::new();
         for c in &resp.co_changes {
-            let key = if c.target_file <= c.co_file { (c.target_file.as_str(), c.co_file.as_str()) } else { (c.co_file.as_str(), c.target_file.as_str()) };
+            let key = if c.target_file <= c.co_file {
+                (c.target_file.as_str(), c.co_file.as_str())
+            } else {
+                (c.co_file.as_str(), c.target_file.as_str())
+            };
             if let Some(&idx) = idx_by_pair.get(&key) {
                 let cur = dedup[idx];
                 if (c.confidence.to_bits(), c.support) > (cur.confidence.to_bits(), cur.support) {
@@ -2188,7 +3064,10 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
         let lines: Vec<String> = dedup
             .iter()
             .map(|c| {
-                let mut entry = format!("  ! {} <-> {} (support={}/{}, conf={:.2})", c.target_file, c.co_file, c.support, c.total_target_commits, c.confidence);
+                let mut entry = format!(
+                    "  ! {} <-> {} (support={}/{}, conf={:.2})",
+                    c.target_file, c.co_file, c.support, c.total_target_commits, c.confidence
+                );
                 if show_examples {
                     for ex in &c.examples {
                         entry.push_str(&format!("\n      e.g. {} {}", ex.commit, ex.subject));
@@ -2200,7 +3079,11 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
                 entry
             })
             .collect();
-        let scanned = dedup.iter().map(|c| c.total_target_commits).max().unwrap_or(0);
+        let scanned = dedup
+            .iter()
+            .map(|c| c.total_target_commits)
+            .max()
+            .unwrap_or(0);
         top.push(format!(
             "=== Git Co-Changes ({}) — historically modified together across {} target commits; verify schema/type coupling before co-editing (skip git log/show) ===\n{}",
             lines.len(),
@@ -2209,13 +3092,27 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
         ));
     }
     if !resp.exact_edges.is_empty() {
-        let lines = format_grouped_semantic_edges("exact", resp.exact_edges.iter(), Some(&hop2_targets));
-        top.push(format!("=== Exact Callers ({}) ===\n{}", lines.len(), lines.join("\n")));
+        let lines =
+            format_grouped_semantic_edges("exact", resp.exact_edges.iter(), Some(&hop2_targets));
+        top.push(format!(
+            "=== Exact Callers ({}) ===\n{}",
+            lines.len(),
+            lines.join("\n")
+        ));
     }
     if let Some(ref sl) = resp.slice {
-        let sl_lines: Vec<String> = sl.lines.iter().map(|l| format!("  L{} [{:?}]: {}", l.line, l.reason, l.text)).collect();
-        let rev_suffix = sl.rev.as_deref().map_or_else(String::new, |r| format!(", rev={r}"));
-        let tot_suffix = sl.total_lines.map_or_else(String::new, |t| format!(", {t}L"));
+        let sl_lines: Vec<String> = sl
+            .lines
+            .iter()
+            .map(|l| format!("  L{} [{:?}]: {}", l.line, l.reason, l.text))
+            .collect();
+        let rev_suffix = sl
+            .rev
+            .as_deref()
+            .map_or_else(String::new, |r| format!(", rev={r}"));
+        let tot_suffix = sl
+            .total_lines
+            .map_or_else(String::new, |t| format!(", {t}L"));
         top.push(format!(
             "=== Backward Slice {}:L{} ({}{tot_suffix}{rev_suffix}) ===\n{}",
             sl.path,
@@ -2238,7 +3135,10 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
                 full_files.insert(s.path.as_str());
             }
             let cov = if is_full { "full" } else { "partial" };
-            let rev_s = s.rev.as_deref().map_or_else(String::new, |r| format!(", rev={r}"));
+            let rev_s = s
+                .rev
+                .as_deref()
+                .map_or_else(String::new, |r| format!(", rev={r}"));
             descriptors.push(format!(
                 "{} ({cov} L{}-{}/{}{rev_s})",
                 s.path, s.start_line, s.end_line, s.total_lines
@@ -2250,6 +3150,16 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
             .chain(resp.inferred_edges.iter())
             .chain(resp.dynamic_candidates.iter())
             .any(|e| e.source != olem_proto::EdgeSource::GitCoChange);
+        let span_covers = |file: &str, line: usize| -> bool {
+            full_files.contains(file)
+                || (line > 0
+                    && resp.caller_slices.iter().any(|s| {
+                        !s.content.contains("… [")
+                            && s.path == file
+                            && s.start_line <= line
+                            && line <= s.end_line
+                    }))
+        };
         let all_callers_covered = has_non_cochange_edges
             && resp
                 .exact_edges
@@ -2257,9 +3167,12 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
                 .chain(resp.inferred_edges.iter())
                 .chain(resp.dynamic_candidates.iter())
                 .filter(|e| e.source != olem_proto::EdgeSource::GitCoChange)
-                .all(|e| full_files.contains(e.from_file.as_str()) && full_files.contains(e.to_file.as_str()));
+                .all(|e| {
+                    span_covers(e.from_file.as_str(), e.from_line)
+                        && span_covers(e.to_file.as_str(), e.to_line)
+                });
         let guidance = if all_callers_covered {
-            "exhaustive 1-hop & 2-hop workspace callers covered; edit full slices directly via olem_apply without follow-up olem_explore"
+            "exhaustive 1-hop & 2-hop workspace callers covered (unshown lines/files have 0 references); edit attached slices directly via olem_apply without follow-up olem_explore"
         } else {
             "edit full slices directly via olem_apply without re-reading; query only uncovered callers"
         };
@@ -2275,23 +3188,54 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
     if !resp.inferred_edges.is_empty() {
         let lines = format_grouped_semantic_edges(
             "inferred",
-            resp.inferred_edges.iter().filter(|e| resp.co_changes.is_empty() || e.source != olem_proto::EdgeSource::GitCoChange),
+            resp.inferred_edges.iter().filter(|e| {
+                resp.co_changes.is_empty() || e.source != olem_proto::EdgeSource::GitCoChange
+            }),
             Some(&hop2_targets),
         );
         if !lines.is_empty() {
-            middle.push(format!("=== Inferred Edges ({}) ===\n{}", lines.len(), lines.join("\n")));
+            middle.push(format!(
+                "=== Inferred Edges ({}) ===\n{}",
+                lines.len(),
+                lines.join("\n")
+            ));
         }
     }
     if !resp.dynamic_candidates.is_empty() {
-        let lines: Vec<String> = resp.dynamic_candidates.iter().map(|e| format!("  [dynamic] {} -> {} ({})", e.from_symbol, e.to_symbol, e.from_file)).collect();
-        middle.push(format!("=== Dynamic Candidates ({}) ===\n{}", resp.dynamic_candidates.len(), lines.join("\n")));
+        let lines: Vec<String> = resp
+            .dynamic_candidates
+            .iter()
+            .map(|e| {
+                format!(
+                    "  [dynamic] {} -> {} ({})",
+                    e.from_symbol, e.to_symbol, e.from_file
+                )
+            })
+            .collect();
+        middle.push(format!(
+            "=== Dynamic Candidates ({}) ===\n{}",
+            resp.dynamic_candidates.len(),
+            lines.join("\n")
+        ));
     }
     if !resp.historical_hints.is_empty() {
-        let lines: Vec<String> = resp.historical_hints.iter().map(|h| format!("  [{}] {} (basis: {})", h.symbol, h.hint, h.match_basis)).collect();
-        middle.push(format!("=== Historical Fix Hints ({}) ===\n{}", resp.historical_hints.len(), lines.join("\n")));
+        let lines: Vec<String> = resp
+            .historical_hints
+            .iter()
+            .map(|h| format!("  [{}] {} (basis: {})", h.symbol, h.hint, h.match_basis))
+            .collect();
+        middle.push(format!(
+            "=== Historical Fix Hints ({}) ===\n{}",
+            resp.historical_hints.len(),
+            lines.join("\n")
+        ));
     }
     if !resp.affected_tests.is_empty() {
-        bottom.push(format!("=== Associated Tests ({}) ===\n  {}", resp.affected_tests.len(), resp.affected_tests.join("\n  ")));
+        bottom.push(format!(
+            "=== Associated Tests ({}) ===\n  {}",
+            resp.affected_tests.len(),
+            resp.affected_tests.join("\n  ")
+        ));
     }
     if !resp.suggested_checks.is_empty() {
         let filter_non_runnable = !resp.caller_slices.is_empty() && !has_cochange_slice;
@@ -2299,15 +3243,25 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
         let lines: Vec<String> = resp
             .suggested_checks
             .iter()
-            .filter(|c| !filter_non_runnable || c.command.as_deref().is_some_and(|cmd| !cmd.is_empty()))
+            .filter(|c| {
+                !filter_non_runnable || c.command.as_deref().is_some_and(|cmd| !cmd.is_empty())
+            })
             .map(|c| match c.command.as_deref() {
-                Some(cmd) if !cmd.is_empty() && compact_reasons => format!("  [{}] {}: `{}`", c.kind, c.target, cmd),
-                Some(cmd) if !cmd.is_empty() => format!("  [{}] {}: `{}` ({})", c.kind, c.target, cmd, c.reason),
+                Some(cmd) if !cmd.is_empty() && compact_reasons => {
+                    format!("  [{}] {}: `{}`", c.kind, c.target, cmd)
+                }
+                Some(cmd) if !cmd.is_empty() => {
+                    format!("  [{}] {}: `{}` ({})", c.kind, c.target, cmd, c.reason)
+                }
                 _ => format!("  [{}] {} ({})", c.kind, c.target, c.reason),
             })
             .collect();
         if !lines.is_empty() {
-            bottom.push(format!("=== Suggested Checks ({}) ===\n{}", lines.len(), lines.join("\n")));
+            bottom.push(format!(
+                "=== Suggested Checks ({}) ===\n{}",
+                lines.len(),
+                lines.join("\n")
+            ));
         }
     }
     if let Some(ref vr) = resp.verify_report {
@@ -2315,9 +3269,17 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
     }
 
     let rendered = order_u_shaped(top, middle, bottom);
-    let warnings: Vec<String> = resp.warnings.iter().map(|w| format!("[Warning] {w}")).collect();
+    let warnings: Vec<String> = resp
+        .warnings
+        .iter()
+        .map(|w| format!("[Warning] {w}"))
+        .collect();
     if rendered.trim().is_empty() {
-        if warnings.is_empty() { "[No callers, co-changes, or affected tests found]".into() } else { warnings.join("\n") }
+        if warnings.is_empty() {
+            "[No callers, co-changes, or affected tests found]".into()
+        } else {
+            warnings.join("\n")
+        }
     } else if warnings.is_empty() {
         rendered
     } else {
@@ -2433,14 +3395,22 @@ fn render_impact_u_shaped_capped_with_delivered(
     for p in IMPACT_SACRIFICE_ORDER {
         order.extend((0..sections.len()).filter(|&i| sections[i].0.starts_with(p)));
     }
-    order.extend((0..sections.len()).filter(|&i| !IMPACT_SACRIFICE_ORDER.iter().any(|p| sections[i].0.starts_with(p))));
+    order.extend((0..sections.len()).filter(|&i| {
+        !IMPACT_SACRIFICE_ORDER
+            .iter()
+            .any(|p| sections[i].0.starts_with(p))
+    }));
     // Reserve small slack for `(full ...)` -> `(partial Lx-Ly/NL)` header & prelude rewrites.
     let mut total = rendered.len();
     for &i in &order {
         if total <= cap || sections[i].1.is_empty() {
             continue;
         }
-        let rewrite_slack = if sections[i].0.starts_with("=== Slice ") { 24 } else { 0 };
+        let rewrite_slack = if sections[i].0.starts_with("=== Slice ") {
+            24
+        } else {
+            0
+        };
         let note_cost = impact_more_lines_note(sections[i].1.len()).len() + 1 + rewrite_slack;
         let mut dropped = 0usize;
         while total + note_cost * usize::from(dropped == 0) > cap && !sections[i].1.is_empty() {
@@ -2483,20 +3453,27 @@ fn render_impact_u_shaped_capped_with_delivered(
             if let (Some(s_l), Some(e_l), Some(tot_l)) = (first_l, last_l, total_l) {
                 let is_full = note.is_none() && s_l == 1 && e_l >= tot_l;
                 let cov = if is_full { "full" } else { "partial" };
-                let rev_s = rev_opt.as_deref().map_or_else(String::new, |r| format!(", rev={r}"));
+                let rev_s = rev_opt
+                    .as_deref()
+                    .map_or_else(String::new, |r| format!(", rev={r}"));
                 if note.is_some() {
-                    *header = format!("=== Slice {path}:L{s_l}-L{e_l} ({cov} {s_l}-{e_l}/{tot_l}L{rev_s}) ===");
+                    *header = format!(
+                        "=== Slice {path}:L{s_l}-L{e_l} ({cov} {s_l}-{e_l}/{tot_l}L{rev_s}) ==="
+                    );
                 }
                 delivered_slice_descs.push(format!("{path} ({cov} L{s_l}-{e_l}/{tot_l}{rev_s})"));
                 delivered_spans.push((path, s_l, e_l));
             } else if body.is_empty()
                 && let Some(tot_l) = total_l
             {
-                let rev_s = rev_opt.as_deref().map_or_else(String::new, |r| format!(", rev={r}"));
+                let rev_s = rev_opt
+                    .as_deref()
+                    .map_or_else(String::new, |r| format!(", rev={r}"));
                 *header = format!("=== Slice {path}:L0-L0 (partial 0/{tot_l}L{rev_s}) ===");
             }
         }
     }
+    let any_slice_truncated = notes.iter().any(Option::is_some);
     let mut lines: Vec<String> = prelude
         .into_iter()
         .filter_map(|l| {
@@ -2504,8 +3481,15 @@ fn render_impact_u_shaped_capped_with_delivered(
                 if delivered_slice_descs.is_empty() {
                     None
                 } else {
+                    let guidance = if !any_slice_truncated
+                        && l.contains("exhaustive 1-hop & 2-hop workspace callers covered")
+                    {
+                        "exhaustive 1-hop & 2-hop workspace callers covered (unshown lines/files have 0 references); edit attached slices directly via olem_apply without follow-up olem_explore"
+                    } else {
+                        "edit full slices directly via olem_apply without re-reading; query only uncovered callers"
+                    };
                     Some(format!(
-                        "[Source slices attached below with rev for: {} — edit full slices directly via olem_apply without re-reading; query only uncovered callers]",
+                        "[Source slices attached below with rev for: {} — {guidance}]",
                         delivered_slice_descs.join(", ")
                     ))
                 }
@@ -2638,7 +3622,10 @@ fn route_path_stamp(path: &Path) -> Option<RoutePathStamp> {
     Some(RoutePathStamp {
         canonical: std::fs::canonicalize(path).ok()?,
         created: meta.created().ok(),
-        file_signature: meta.is_file().then(|| BinarySignature { modified: meta.modified().ok(), len: meta.len() }),
+        file_signature: meta.is_file().then(|| BinarySignature {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        }),
         #[cfg(unix)]
         device_inode: {
             use std::os::unix::fs::MetadataExt;
@@ -2658,11 +3645,21 @@ impl WorkspaceIdentity {
             repo.git_dir.join("commondir"),
         ];
         paths.extend(repo.worktree_root.ancestors().map(|p| p.join(".git")));
-        Self(paths.into_iter().map(|p| { let s = route_path_stamp(&p); (p, s) }).collect())
+        Self(
+            paths
+                .into_iter()
+                .map(|p| {
+                    let s = route_path_stamp(&p);
+                    (p, s)
+                })
+                .collect(),
+        )
     }
 
     fn is_current(&self) -> bool {
-        self.0.iter().all(|(p, stamp)| route_path_stamp(p) == *stamp)
+        self.0
+            .iter()
+            .all(|(p, stamp)| route_path_stamp(p) == *stamp)
     }
 }
 
@@ -2707,8 +3704,12 @@ impl WorkspaceRuntime {
             WorkspaceBackend::Managed(client) => {
                 client.clear_pooled_stream();
                 let live_ep = olem_proto::discover_repo(&client.root).socket_path();
-                let detach = DaemonRequest::DetachSession { session_id: client.session_id.clone() };
-                if DaemonClient::send(&live_ep, &detach).await.is_err() && live_ep != client.socket_path {
+                let detach = DaemonRequest::DetachSession {
+                    session_id: client.session_id.clone(),
+                };
+                if DaemonClient::send(&live_ep, &detach).await.is_err()
+                    && live_ep != client.socket_path
+                {
                     let _ = DaemonClient::send(&client.socket_path, &detach).await;
                 }
             }
@@ -2873,9 +3874,18 @@ impl DynamicDaemonRouter {
         .await;
     }
 
-    pub fn resolve_worktree(&self, explicit_wt: Option<&Path>, hint_path: Option<&Path>) -> PathBuf {
+    pub fn resolve_worktree(
+        &self,
+        explicit_wt: Option<&Path>,
+        hint_path: Option<&Path>,
+    ) -> PathBuf {
         if let Some(wt) = explicit_wt {
-            return olem_proto::discover_repo_fast(if wt.is_file() { wt.parent().unwrap_or(wt) } else { wt }).worktree_root;
+            return olem_proto::discover_repo_fast(if wt.is_file() {
+                wt.parent().unwrap_or(wt)
+            } else {
+                wt
+            })
+            .worktree_root;
         }
         if let Some(hp) = hint_path.filter(|p| p.is_absolute())
             && let Some(base) = existing_path_hint_dir(hp)
@@ -2897,7 +3907,11 @@ impl DynamicDaemonRouter {
             }
         }
         if self.home_override.is_none() {
-            for env_key in ["ANTIGRAVITY_WORKSPACE_ROOT", "CLAUDE_PROJECT_DIR", "CODEX_WORKSPACE_ROOT"] {
+            for env_key in [
+                "ANTIGRAVITY_WORKSPACE_ROOT",
+                "CLAUDE_PROJECT_DIR",
+                "CODEX_WORKSPACE_ROOT",
+            ] {
                 if let Ok(val) = std::env::var(env_key) {
                     let p = Path::new(val.trim());
                     if !val.trim().is_empty() && p.exists() {
@@ -2909,9 +3923,18 @@ impl DynamicDaemonRouter {
         olem_proto::discover_repo_fast(&self.default_root).worktree_root
     }
 
-    fn try_resolve_worktree(&self, explicit_wt: Option<&Path>, args: &JsonObject) -> Result<PathBuf> {
+    fn try_resolve_worktree(
+        &self,
+        explicit_wt: Option<&Path>,
+        args: &JsonObject,
+    ) -> Result<PathBuf> {
         if let Some(wt) = explicit_wt {
-            return Ok(olem_proto::discover_repo_fast(if wt.is_file() { wt.parent().unwrap_or(wt) } else { wt }).worktree_root);
+            return Ok(olem_proto::discover_repo_fast(if wt.is_file() {
+                wt.parent().unwrap_or(wt)
+            } else {
+                wt
+            })
+            .worktree_root);
         }
         if let Some(hp) = first_absolute_path_hint(args)
             && let Some(base) = existing_path_hint_dir(&hp)
@@ -2955,7 +3978,11 @@ impl DynamicDaemonRouter {
             }
         }
         if self.home_override.is_none() {
-            for env_key in ["ANTIGRAVITY_WORKSPACE_ROOT", "CLAUDE_PROJECT_DIR", "CODEX_WORKSPACE_ROOT"] {
+            for env_key in [
+                "ANTIGRAVITY_WORKSPACE_ROOT",
+                "CLAUDE_PROJECT_DIR",
+                "CODEX_WORKSPACE_ROOT",
+            ] {
                 if let Ok(val) = std::env::var(env_key) {
                     let p = Path::new(val.trim());
                     if !val.trim().is_empty() && p.exists() {
@@ -2966,7 +3993,9 @@ impl DynamicDaemonRouter {
         }
         let fallback = olem_proto::discover_repo_fast(&self.default_root);
         let is_home = match self.home_override.as_deref() {
-            Some(home) => olem_proto::is_user_home_dir_with_home(&fallback.worktree_root, Some(home)),
+            Some(home) => {
+                olem_proto::is_user_home_dir_with_home(&fallback.worktree_root, Some(home))
+            }
             None => olem_proto::is_user_home_dir(&fallback.worktree_root),
         };
         if !self.explicit_default_root
@@ -2982,8 +4011,14 @@ impl DynamicDaemonRouter {
     }
 
     pub async fn client_for(&self, worktree_root: &Path) -> Result<DynamicDaemonClient> {
-        anyhow::ensure!(!self.requests.lock().closed, "workspace router is shutting down");
-        Ok(DynamicDaemonClient { router: self.clone(), root: worktree_root.to_path_buf() })
+        anyhow::ensure!(
+            !self.requests.lock().closed,
+            "workspace router is shutting down"
+        );
+        Ok(DynamicDaemonClient {
+            router: self.clone(),
+            root: worktree_root.to_path_buf(),
+        })
     }
 
     async fn execute<T, F, Fut>(&self, root: PathBuf, operation: F) -> Result<T>
@@ -2999,7 +4034,10 @@ impl DynamicDaemonRouter {
             requests.tasks.retain(|task| !task.is_finished());
             requests.active += 1;
             let in_flight_guard = InFlightGuard::acquire(Arc::clone(&self.in_flight));
-            let guard = RouterRequestGuard { requests: self.requests.clone(), drained: self.drained.clone() };
+            let guard = RouterRequestGuard {
+                requests: self.requests.clone(),
+                drained: self.drained.clone(),
+            };
             let router = self.clone();
             requests.tasks.push(tokio::spawn(async move {
                 let (_in_flight, _guard) = (in_flight_guard, guard);
@@ -3010,7 +4048,8 @@ impl DynamicDaemonRouter {
                 let _ = tx.send(res);
             }));
         }
-        rx.await.map_err(|_| anyhow::anyhow!("workspace request task failed"))?
+        rx.await
+            .map_err(|_| anyhow::anyhow!("workspace request task failed"))?
     }
 
     fn workspace_lock_for(&self, root: &Path) -> Arc<tokio::sync::Mutex<()>> {
@@ -3022,7 +4061,9 @@ impl DynamicDaemonRouter {
             state.workspace_locks.retain(|_, w| w.strong_count() > 0);
         }
         let lock = Arc::new(tokio::sync::Mutex::new(()));
-        state.workspace_locks.insert(root.to_path_buf(), Arc::downgrade(&lock));
+        state
+            .workspace_locks
+            .insert(root.to_path_buf(), Arc::downgrade(&lock));
         lock
     }
 
@@ -3055,17 +4096,25 @@ impl DynamicDaemonRouter {
     async fn reserve_init_slot(&self) -> Result<PendingInitGuard> {
         let (evicted, guard) = {
             let mut state = self.state.lock();
-            let evicted = Self::pop_evictable_locked(&mut state, self.idle_timeout, self.capacity, true);
+            let evicted =
+                Self::pop_evictable_locked(&mut state, self.idle_timeout, self.capacity, true);
             let guard = (state.runtimes.len() + state.pending_inits < self.capacity).then(|| {
                 state.pending_inits += 1;
-                PendingInitGuard { state: Arc::clone(&self.state), armed: true }
+                PendingInitGuard {
+                    state: Arc::clone(&self.state),
+                    armed: true,
+                }
             });
             (evicted, guard)
         };
         for rt in evicted {
             rt.close().await;
         }
-        guard.ok_or_else(|| anyhow::anyhow!("workspace runtime capacity reached; all workspaces have active requests"))
+        guard.ok_or_else(|| {
+            anyhow::anyhow!(
+                "workspace runtime capacity reached; all workspaces have active requests"
+            )
+        })
     }
 
     async fn runtime_for(&self, root: &Path) -> Result<WorkspaceLease> {
@@ -3113,7 +4162,10 @@ impl DynamicDaemonRouter {
         let repo = tokio::task::spawn_blocking(move || olem_proto::discover_repo(&root_d))
             .await
             .map_err(|err| anyhow::anyhow!("workspace discovery task failed: {err}"))?;
-        anyhow::ensure!(repo.worktree_root == canon, "workspace root changed; retry with the current repository root");
+        anyhow::ensure!(
+            repo.worktree_root == canon,
+            "workspace root changed; retry with the current repository root"
+        );
 
         let backend = if let Some(bin) = &self.olem_bin {
             let endpoint = repo.socket_path();
@@ -3133,7 +4185,9 @@ impl DynamicDaemonRouter {
             match DaemonClient::send(&endpoint, &attach).await {
                 Ok(DaemonResponse::SessionAck { .. }) => {}
                 res => {
-                    let _ = DaemonClient::send(&endpoint, &DaemonRequest::DetachSession { session_id }).await;
+                    let _ =
+                        DaemonClient::send(&endpoint, &DaemonRequest::DetachSession { session_id })
+                            .await;
                     anyhow::bail!("failed to attach workspace session: {res:?}");
                 }
             }
@@ -3210,15 +4264,22 @@ impl DynamicDaemonRouter {
 fn is_line_range_tail(s: &str) -> bool {
     let mut parts = s.split('-');
     let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-    parts.next().is_some_and(digits) && match (parts.next(), parts.next()) {
-        (None, _) => true,
-        (Some(b), None) => digits(b),
-        _ => false,
-    }
+    parts.next().is_some_and(digits)
+        && match (parts.next(), parts.next()) {
+            (None, _) => true,
+            (Some(b), None) => digits(b),
+            _ => false,
+        }
 }
 
 fn strip_read_file_spec_decorations(raw: &str) -> &str {
-    let no_frag = raw.split('?').next().unwrap_or(raw).split('#').next().unwrap_or(raw);
+    let no_frag = raw
+        .split('?')
+        .next()
+        .unwrap_or(raw)
+        .split('#')
+        .next()
+        .unwrap_or(raw);
     if let Some((prefix, tail)) = no_frag.rsplit_once(':')
         && prefix.len() > 1
         && is_line_range_tail(tail)
@@ -3313,7 +4374,11 @@ fn normalize_existing_or_ancestor(path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn relativize_path_string_to_root(raw: &str, root: &Path, root_canon: Option<&Path>) -> Option<String> {
+fn relativize_path_string_to_root(
+    raw: &str,
+    root: &Path,
+    root_canon: Option<&Path>,
+) -> Option<String> {
     let trimmed = raw.trim();
     let clean = strip_read_file_spec_decorations(trimmed);
     let suffix = &trimmed[clean.len()..];
@@ -3329,10 +4394,12 @@ fn relativize_path_string_to_root(raw: &str, root: &Path, root_canon: Option<&Pa
         return Some(fmt_rel(rel));
     }
     let rc = root_canon?;
-    p.strip_prefix(rc)
-        .ok()
-        .map(fmt_rel)
-        .or_else(|| normalize_existing_or_ancestor(p)?.strip_prefix(rc).ok().map(fmt_rel))
+    p.strip_prefix(rc).ok().map(fmt_rel).or_else(|| {
+        normalize_existing_or_ancestor(p)?
+            .strip_prefix(rc)
+            .ok()
+            .map(fmt_rel)
+    })
 }
 
 fn relativize_arg_paths_to_root(args: &mut JsonObject, root: &Path) {
@@ -3371,6 +4438,30 @@ enum ExecutionBackend {
     Direct(OlemEngine),
 }
 
+enum PendingAttachment {
+    Direct(OlemEngine, PendingSliceCommit),
+    Daemon(PendingExploreAck),
+}
+
+#[derive(Default)]
+struct FollowupSlices {
+    slices: Vec<FileSliceResult>,
+    pending: Vec<PendingAttachment>,
+}
+
+impl FollowupSlices {
+    async fn confirm(self, delivered: &[(String, usize, usize)]) {
+        for batch in self.pending {
+            match batch {
+                PendingAttachment::Direct(engine, pending) => {
+                    engine.commit_attached_slices(pending, delivered)
+                }
+                PendingAttachment::Daemon(ack) => ack.confirm(Some(delivered)).await,
+            }
+        }
+    }
+}
+
 pub(crate) struct InFlightGuard(Arc<AtomicUsize>);
 impl InFlightGuard {
     pub(crate) fn acquire(counter: Arc<AtomicUsize>) -> Self {
@@ -3399,7 +4490,9 @@ pub struct OlemMcpServer {
 }
 
 fn now_unix_secs() -> u64 {
-    SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 impl OlemMcpServer {
@@ -3424,11 +4517,27 @@ impl OlemMcpServer {
     }
 
     pub fn via_daemon(root: PathBuf, socket_path: PathBuf) -> Self {
-        Self::via_daemon_with_options(root, socket_path, next_mcp_session_id(), OlemMode::Full, HostKind::Auto)
+        Self::via_daemon_with_options(
+            root,
+            socket_path,
+            next_mcp_session_id(),
+            OlemMode::Full,
+            HostKind::Auto,
+        )
     }
 
-    pub fn via_daemon_with_session(root: PathBuf, socket_path: PathBuf, session_id: String) -> Self {
-        Self::via_daemon_with_options(root, socket_path, session_id, OlemMode::Full, HostKind::Auto)
+    pub fn via_daemon_with_session(
+        root: PathBuf,
+        socket_path: PathBuf,
+        session_id: String,
+    ) -> Self {
+        Self::via_daemon_with_options(
+            root,
+            socket_path,
+            session_id,
+            OlemMode::Full,
+            HostKind::Auto,
+        )
     }
 
     pub fn via_daemon_with_options(
@@ -3438,7 +4547,17 @@ impl OlemMcpServer {
         mode: OlemMode,
         host: HostKind,
     ) -> Self {
-        Self::via_daemon_managed(root, socket_path, None, session_id, None, None, None, mode, host)
+        Self::via_daemon_managed(
+            root,
+            socket_path,
+            None,
+            session_id,
+            None,
+            None,
+            None,
+            mode,
+            host,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3454,7 +4573,15 @@ impl OlemMcpServer {
         host: HostKind,
     ) -> Self {
         let sidecar = olem_edit::sidecar::is_sidecar_active(&root);
-        let client = DaemonSessionClient::new(root, socket_path, olem_bin, session_id.clone(), client_pid, parent_pid, host_session_id);
+        let client = DaemonSessionClient::new(
+            root,
+            socket_path,
+            olem_bin,
+            session_id.clone(),
+            client_pid,
+            parent_pid,
+            host_session_id,
+        );
         Self {
             backend: ExecutionBackend::Daemon(client),
             session_id,
@@ -3482,8 +4609,15 @@ impl OlemMcpServer {
     ) -> Self {
         let sidecar = olem_edit::sidecar::is_sidecar_active(&default_root);
         let in_flight = Arc::new(AtomicUsize::new(0));
-        let router = DynamicDaemonRouter::new(default_root, olem_bin, session_id.clone(), client_pid, parent_pid, host_session_id)
-            .with_in_flight(Arc::clone(&in_flight));
+        let router = DynamicDaemonRouter::new(
+            default_root,
+            olem_bin,
+            session_id.clone(),
+            client_pid,
+            parent_pid,
+            host_session_id,
+        )
+        .with_in_flight(Arc::clone(&in_flight));
         Self {
             backend: ExecutionBackend::DynamicDaemon(router),
             session_id,
@@ -3540,7 +4674,9 @@ impl OlemMcpServer {
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
         if !has_explicit && first_absolute_path_hint(args).is_none() {
-            router.wait_for_roots_if_pending(Duration::from_millis(400)).await;
+            router
+                .wait_for_roots_if_pending(Duration::from_millis(400))
+                .await;
         }
     }
 
@@ -3582,9 +4718,13 @@ impl OlemMcpServer {
             ExecutionBackend::Daemon(_) | ExecutionBackend::Direct(_) => {
                 if let Some(s) = raw_wt_str {
                     let bound_canon = olem_proto::normalize_canon_path(self.bound_root());
-                    let arg_canon = olem_proto::try_normalize_canon_path(Path::new(&s)).map_err(|_| {
-                        anyhow::anyhow!("worktree_root '{s}' is outside bound workspace '{}'", self.bound_root().display())
-                    })?;
+                    let arg_canon =
+                        olem_proto::try_normalize_canon_path(Path::new(&s)).map_err(|_| {
+                            anyhow::anyhow!(
+                                "worktree_root '{s}' is outside bound workspace '{}'",
+                                self.bound_root().display()
+                            )
+                        })?;
                     anyhow::ensure!(
                         arg_canon == bound_canon,
                         "worktree_root '{s}' is outside bound workspace '{}'",
@@ -3598,11 +4738,21 @@ impl OlemMcpServer {
         Ok((resolved_root, Value::Object(args)))
     }
 
-    pub fn session_id(&self) -> &str { &self.session_id }
-    pub fn mode(&self) -> OlemMode { self.mode }
-    pub fn in_flight_handle(&self) -> Arc<AtomicUsize> { Arc::clone(&self.in_flight) }
-    pub(crate) fn acquire_in_flight(&self) -> InFlightGuard { InFlightGuard::acquire(Arc::clone(&self.in_flight)) }
-    pub fn tools(&self) -> &[McpToolDef] { &self.tools }
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+    pub fn mode(&self) -> OlemMode {
+        self.mode
+    }
+    pub fn in_flight_handle(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.in_flight)
+    }
+    pub(crate) fn acquire_in_flight(&self) -> InFlightGuard {
+        InFlightGuard::acquire(Arc::clone(&self.in_flight))
+    }
+    pub fn tools(&self) -> &[McpToolDef] {
+        &self.tools
+    }
 
     fn uses_direct(&self) -> bool {
         match &self.backend {
@@ -3612,10 +4762,20 @@ impl OlemMcpServer {
         }
     }
 
-    async fn send_daemon_request(&self, effective_root: PathBuf, request: DaemonRequest) -> Result<DaemonResponse> {
+    async fn send_daemon_request(
+        &self,
+        effective_root: PathBuf,
+        request: DaemonRequest,
+    ) -> Result<DaemonResponse> {
         match &self.backend {
             ExecutionBackend::Daemon(client) => client.send(&request).await,
-            ExecutionBackend::DynamicDaemon(router) => router.client_for(&effective_root).await?.send(&request).await,
+            ExecutionBackend::DynamicDaemon(router) => {
+                router
+                    .client_for(&effective_root)
+                    .await?
+                    .send(&request)
+                    .await
+            }
             ExecutionBackend::Direct(_) => anyhow::bail!("direct backend cannot send daemon RPC"),
         }
     }
@@ -3671,8 +4831,14 @@ impl OlemMcpServer {
                 let (req_d, sid_d) = (req.clone(), sid.clone());
                 move |e| async move { e.explore_with_session(req_d, Some(&sid_d)).await }
             },
-            move || DaemonRequest::ExploreSession { session_id: sid, request: req },
-            |r| match r { DaemonResponse::Explore(v) => Ok(v), o => anyhow::bail!("unexpected daemon response: {o:?}") },
+            move || DaemonRequest::ExploreSession {
+                session_id: sid,
+                request: req,
+            },
+            |r| match r {
+                DaemonResponse::Explore(v) => Ok(v),
+                o => anyhow::bail!("unexpected daemon response: {o:?}"),
+            },
         )
         .await
     }
@@ -3696,21 +4862,69 @@ impl OlemMcpServer {
         [requests, rest]
     }
 
-    /// Session-aware 2-batch slice reads for auto-attachment (preserves Batch 1 primary-file
-    /// priority + remaining budget for Batch 2, registers dedup, returns `rev` headers, and
-    /// measures Batch 1 vs Batch 2 RPC overhead separately).
+    async fn prepare_followup_batch(
+        &self,
+        root: &Path,
+        req: ExploreRequest,
+    ) -> Result<(ExploreResponse, Option<PendingAttachment>)> {
+        if self.uses_direct() {
+            let sid = self.session_id.clone();
+            return self
+                .run_direct(root.to_path_buf(), move |engine| async move {
+                    let (response, pending) = engine.prepare_explore(req, Some(&sid), None).await?;
+                    Ok((
+                        response,
+                        pending.map(|p| PendingAttachment::Direct(engine, p)),
+                    ))
+                })
+                .await;
+        }
+        async fn receive(
+            client: &DaemonSessionClient,
+            request: ExploreRequest,
+        ) -> Result<(ExploreResponse, Option<PendingAttachment>)> {
+            let req = DaemonRequest::ExploreSession {
+                session_id: client.session_id.clone(),
+                request,
+            };
+            match client.receive(&req).await? {
+                (DaemonResponse::Explore(response), ack) => {
+                    Ok((response, ack.map(PendingAttachment::Daemon)))
+                }
+                (DaemonResponse::Error { message }, _) => anyhow::bail!("{message}"),
+                (other, _) => anyhow::bail!("unexpected daemon response: {other:?}"),
+            }
+        }
+        match &self.backend {
+            ExecutionBackend::Daemon(client) => receive(client, req).await,
+            ExecutionBackend::DynamicDaemon(router) => {
+                router
+                    .execute(root.to_path_buf(), move |runtime| async move {
+                        let WorkspaceBackend::Managed(client) = &runtime.backend else {
+                            unreachable!()
+                        };
+                        receive(client, req).await
+                    })
+                    .await
+            }
+            ExecutionBackend::Direct(_) => unreachable!(),
+        }
+    }
+
+    /// Read primary windows first. Both batches stay pending until the enclosing
+    /// tool finishes trimming its own response, including partial impact ranges.
     async fn read_followup_slice_requests(
         &self,
         root: &Path,
         requests: Vec<SliceRequest>,
         budget: usize,
-    ) -> Vec<FileSliceResult> {
+    ) -> FollowupSlices {
         if requests.is_empty() || budget < 600 {
-            return Vec::new();
+            return FollowupSlices::default();
         }
         let batches = Self::partition_followup_slice_batches(requests);
         let mut left = budget.min(AUTO_ATTACH_SLICE_BUDGET_CAP_BYTES);
-        let mut out = Vec::new();
+        let mut out = FollowupSlices::default();
         for (batch_idx, batch) in batches.into_iter().enumerate() {
             if batch.is_empty() || left < 600 {
                 continue;
@@ -3719,14 +4933,12 @@ impl OlemMcpServer {
                 read_slices: batch,
                 max_inline_bytes: Some(left),
                 worktree_root: Some(root.to_path_buf()),
+                internal_peek: true,
+                defer_session_commit: true,
                 ..Default::default()
             };
             let t0 = Instant::now();
-            let slices = self
-                .explore_session(root.to_path_buf(), req)
-                .await
-                .map(attachable_slices)
-                .unwrap_or_default();
+            let result = self.prepare_followup_batch(root, req).await;
             let elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
             if batch_idx == 0 {
                 self.followup_batch1_calls.fetch_add(1, Ordering::Relaxed);
@@ -3737,58 +4949,47 @@ impl OlemMcpServer {
                 FOLLOWUP_BATCH2_CALLS.fetch_add(1, Ordering::Relaxed);
                 FOLLOWUP_BATCH2_MICROS.fetch_add(elapsed_us, Ordering::Relaxed);
             }
+            let (response, pending) = match result {
+                Ok(batch) => batch,
+                Err(err) => {
+                    olem_proto::log_daemon_event(
+                        "warn",
+                        "followup_read_failed",
+                        &format!("{err:#}"),
+                    );
+                    continue;
+                }
+            };
+            let slices = attachable_slices(response);
             for s in &slices {
                 left = left.saturating_sub(render_slice_section(s).len() + 2);
             }
-            out.extend(slices);
+            out.slices.extend(slices);
+            out.pending.extend(pending);
         }
         out
     }
 
-    async fn reconcile_session_slices(
+    async fn dispatch_apply(
         &self,
-        root: &Path,
-        fetched: &[FileSliceResult],
-        delivered: &[(String, usize, usize)],
-    ) {
-        let drop_spans = OlemEngine::compute_dropped_slice_spans(fetched, delivered);
-        if drop_spans.is_empty() {
-            return;
-        }
-        match &self.backend {
-            ExecutionBackend::Direct(engine) => {
-                engine.drop_session_read_spans(root, &self.session_id, &drop_spans);
-            }
-            ExecutionBackend::DynamicDaemon(_) if self.uses_direct() => {
-                let root_c = root.to_path_buf();
-                let sid = self.session_id.clone();
-                let _ = self
-                    .run_direct(root.to_path_buf(), move |e| async move {
-                        e.drop_session_read_spans(&root_c, &sid, &drop_spans);
-                        Ok(())
-                    })
-                    .await;
-            }
-            ExecutionBackend::Daemon(_) | ExecutionBackend::DynamicDaemon(_) => {
-                let req = DaemonRequest::ClearSessionReads {
-                    session_id: Some(self.session_id.clone()),
-                    worktree_root: Some(root.to_path_buf()),
-                    caller_parent_pid: None,
-                    drop_spans,
-                };
-                let _ = self.send_daemon_request(root.to_path_buf(), req).await;
-            }
-        }
-    }
-
-    async fn dispatch_apply(&self, effective_root: PathBuf, mut req: ApplyRequest) -> Result<ApplyResponse> {
+        effective_root: PathBuf,
+        mut req: ApplyRequest,
+    ) -> Result<ApplyResponse> {
         req.worktree_root = Some(effective_root.clone());
         if self.uses_direct() {
-            return self.run_direct(effective_root, move |e| async move { e.apply(req).await }).await;
+            return self
+                .run_direct(effective_root, move |e| async move { e.apply(req).await })
+                .await;
         }
         match &self.backend {
             ExecutionBackend::Daemon(client) => client.apply_two_phase(req).await,
-            ExecutionBackend::DynamicDaemon(router) => router.client_for(&effective_root).await?.apply_two_phase(req).await,
+            ExecutionBackend::DynamicDaemon(router) => {
+                router
+                    .client_for(&effective_root)
+                    .await?
+                    .apply_two_phase(req)
+                    .await
+            }
             ExecutionBackend::Direct(_) => unreachable!(),
         }
     }
@@ -3806,16 +5007,26 @@ impl OlemMcpServer {
         let redact_err = |e: anyhow::Error| anyhow::anyhow!(redact_secrets(&e.to_string()).0);
         validate_and_prepare_mcp_args(name, &mut args_obj).map_err(redact_err)?;
         self.wait_for_client_roots_if_needed(&args_obj).await;
-        let (effective_root, args_val) = self.sanitize_mcp_arguments(args_obj).map_err(redact_err)?;
-        self.dispatch_tool_text(name, effective_root, args_val).await.map(|(t, _)| t).map_err(redact_err)
+        let (effective_root, args_val) =
+            self.sanitize_mcp_arguments(args_obj).map_err(redact_err)?;
+        self.dispatch_tool_text(name, effective_root, args_val)
+            .await
+            .map(|(t, _)| t)
+            .map_err(redact_err)
     }
 
-    async fn dispatch_tool_text(&self, name: &str, effective_root: PathBuf, args_val: Value) -> Result<(String, bool)> {
+    async fn dispatch_tool_text(
+        &self,
+        name: &str,
+        effective_root: PathBuf,
+        args_val: Value,
+    ) -> Result<(String, bool)> {
         let host_cap = self.host.total_inline_cap_bytes();
         match name {
             "olem_explore" => {
-                let mut req: ExploreRequest = serde_json::from_value(args_val)
-                    .map_err(|e| anyhow::anyhow!("[E_INVALID_ARGS] invalid olem_explore arguments: {e}"))?;
+                let mut req: ExploreRequest = serde_json::from_value(args_val).map_err(|e| {
+                    anyhow::anyhow!("[E_INVALID_ARGS] invalid olem_explore arguments: {e}")
+                })?;
                 if req.queries.is_empty()
                     && req.outline_paths.is_empty()
                     && req.read_slices.is_empty()
@@ -3829,13 +5040,20 @@ impl OlemMcpServer {
                 }
                 if !req.internal_peek && req.max_inline_bytes.is_none() {
                     req.economic_budget = true;
+                    let default_max = if req.queries.len() >= 3 {
+                        12
+                    } else if req.queries.len() == 2 {
+                        15
+                    } else {
+                        18
+                    };
                     for q in &mut req.queries {
                         match q {
                             olem_proto::ExploreQuery::Lexical { max_results, .. }
                             | olem_proto::ExploreQuery::Regex { max_results, .. }
                                 if max_results.is_none() =>
                             {
-                                *max_results = Some(25);
+                                *max_results = Some(default_max);
                             }
                             _ => {}
                         }
@@ -3844,11 +5062,22 @@ impl OlemMcpServer {
                 req.worktree_root = Some(effective_root.clone());
                 req.max_inline_bytes = effective_explore_budget(req.max_inline_bytes, self.host);
                 let resp = self.explore_session(effective_root.clone(), req).await?;
-                let is_err = !resp.results.is_empty() && resp.results.iter().all(|it| matches!(it, ExploreResultItem::Error { .. }));
+                let is_err = !resp.results.is_empty()
+                    && resp.results.iter().all(|it| match it {
+                        ExploreResultItem::Error { .. } => true,
+                        ExploreResultItem::Slices { slices } => {
+                            !slices.is_empty()
+                                && slices.iter().all(|s| s.content.starts_with("[Error]"))
+                        }
+                        _ => false,
+                    });
                 let rendered = render_explore_mcp_text_for_root(&resp, Some(&effective_root));
                 let already_redacted_slices_only = resp.summary.is_none()
                     && !resp.results.is_empty()
-                    && resp.results.iter().all(|it| matches!(it, ExploreResultItem::Slices { .. }));
+                    && resp
+                        .results
+                        .iter()
+                        .all(|it| matches!(it, ExploreResultItem::Slices { .. }));
                 let safe_text = if already_redacted_slices_only {
                     rendered
                 } else {
@@ -3857,22 +5086,29 @@ impl OlemMcpServer {
                 Ok((safe_text, is_err))
             }
             "olem_apply" => {
-                let req: ApplyRequest = serde_json::from_value(args_val)
-                    .map_err(|e| anyhow::anyhow!("[E_INVALID_ARGS] invalid olem_apply arguments: {e}"))?;
+                let req: ApplyRequest = serde_json::from_value(args_val).map_err(|e| {
+                    anyhow::anyhow!("[E_INVALID_ARGS] invalid olem_apply arguments: {e}")
+                })?;
                 let req_f = req.clone();
                 let resp = self.dispatch_apply(effective_root.clone(), req).await?;
                 let cap = host_cap.unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
-                let mut text = redact_secrets_keep_lines(&render_apply_mcp_text_bounded(&resp, Some(cap))).0;
+                let mut text =
+                    redact_secrets_keep_lines(&render_apply_mcp_text_bounded(&resp, Some(cap))).0;
                 if text.len() > cap {
-                    text = render_apply_mcp_text_bounded(&resp, Some(cap.saturating_sub(text.len() - cap + 32)));
+                    text = render_apply_mcp_text_bounded(
+                        &resp,
+                        Some(cap.saturating_sub(text.len() - cap + 32)),
+                    );
                     text = redact_secrets_keep_lines(&text).0;
                 }
                 let requests = apply_failure_slice_requests(&effective_root, &req_f, &resp);
                 if !requests.is_empty() {
                     let rem = cap.saturating_sub(text.len() + 4);
-                    let slices = self.read_followup_slice_requests(&effective_root, requests, rem).await;
-                    let delivered = append_slices_within_cap(&mut text, &slices, cap);
-                    self.reconcile_session_slices(&effective_root, &slices, &delivered).await;
+                    let slices = self
+                        .read_followup_slice_requests(&effective_root, requests, rem)
+                        .await;
+                    let delivered = append_slices_within_cap(&mut text, &slices.slices, cap);
+                    slices.confirm(&delivered).await;
                 }
                 let verify_failed = matches!(
                     resp.verify_status,
@@ -3881,11 +5117,15 @@ impl OlemMcpServer {
                         | VerifyStatus::TaintedByConcurrentEdit
                         | VerifyStatus::InfraError
                 );
-                Ok((text, resp.edit_status != EditStatus::Committed || verify_failed))
+                Ok((
+                    text,
+                    resp.edit_status != EditStatus::Committed || verify_failed,
+                ))
             }
             "olem_verify" => {
-                let mut req: VerifyRequest = serde_json::from_value(args_val)
-                    .map_err(|e| anyhow::anyhow!("[E_INVALID_ARGS] invalid olem_verify arguments: {e}"))?;
+                let mut req: VerifyRequest = serde_json::from_value(args_val).map_err(|e| {
+                    anyhow::anyhow!("[E_INVALID_ARGS] invalid olem_verify arguments: {e}")
+                })?;
                 req.allow_network = false;
                 req.worktree_root = Some(effective_root.clone());
                 req.mode.get_or_insert(self.mode);
@@ -3898,7 +5138,10 @@ impl OlemMcpServer {
                         effective_root.clone(),
                         move |e| async move { e.verify(req_d).await },
                         move || DaemonRequest::Verify(req),
-                        |r| match r { DaemonResponse::Verify(v) => Ok(v), o => anyhow::bail!("unexpected daemon response: {o:?}") },
+                        |r| match r {
+                            DaemonResponse::Verify(v) => Ok(v),
+                            o => anyhow::bail!("unexpected daemon response: {o:?}"),
+                        },
                     )
                     .await?;
                 let mut text = redact_secrets_keep_lines(&render_verify_mcp_text(&resp)).0;
@@ -3915,21 +5158,22 @@ impl OlemMcpServer {
                     let covered = resp.diagnostic_snapshot.as_ref().is_some_and(|d| {
                         matches!(
                             (d.source_file.as_deref(), d.source_start_line, d.source_end_line),
-                            (Some(f), Some(s), Some(e)) if slices.iter().any(|sl| sl.path == f && sl.start_line <= s && sl.end_line >= e)
+                            (Some(f), Some(s), Some(e)) if slices.slices.iter().any(|sl| sl.path == f && sl.start_line <= s && sl.end_line >= e)
                         )
                     });
                     if covered && let Some(d) = resp.diagnostic_snapshot.as_mut() {
                         d.source_slice.clear();
                         text = redact_secrets_keep_lines(&render_verify_mcp_text(&resp)).0;
                     }
-                    let delivered = append_slices_within_cap(&mut text, &slices, cap);
-                    self.reconcile_session_slices(&effective_root, &slices, &delivered).await;
+                    let delivered = append_slices_within_cap(&mut text, &slices.slices, cap);
+                    slices.confirm(&delivered).await;
                 }
                 Ok((text, !resp.passed))
             }
             "olem_impact" => {
-                let mut req: ImpactRequest = serde_json::from_value(args_val)
-                    .map_err(|e| anyhow::anyhow!("[E_INVALID_ARGS] invalid olem_impact arguments: {e}"))?;
+                let mut req: ImpactRequest = serde_json::from_value(args_val).map_err(|e| {
+                    anyhow::anyhow!("[E_INVALID_ARGS] invalid olem_impact arguments: {e}")
+                })?;
                 req.worktree_root = Some(effective_root.clone());
                 let (req_d, req_f) = (req.clone(), req.clone());
                 let mut resp = self
@@ -3937,29 +5181,36 @@ impl OlemMcpServer {
                         effective_root.clone(),
                         move |e| async move { e.impact(req_d).await },
                         move || DaemonRequest::Impact(req),
-                        |r| match r { DaemonResponse::Impact(v) => Ok(*v), o => anyhow::bail!("unexpected daemon response: {o:?}") },
+                        |r| match r {
+                            DaemonResponse::Impact(v) => Ok(*v),
+                            o => anyhow::bail!("unexpected daemon response: {o:?}"),
+                        },
                     )
                     .await?;
                 let cap = host_cap.unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
                 let base_len = render_impact_u_shaped_capped(&resp, cap).len();
                 let rem = cap.saturating_sub(base_len + 480);
                 let requests = impact_followup_slice_requests(&effective_root, &req_f, &resp);
-                let fetched = self.read_followup_slice_requests(&effective_root, requests, rem).await;
+                let fetched = self
+                    .read_followup_slice_requests(&effective_root, requests, rem)
+                    .await;
                 let mut used = 0usize;
-                for sl in &fetched {
+                for sl in &fetched.slices {
                     used += render_slice_section(sl).len() + 2;
                     if used > rem {
                         break;
                     }
                     resp.caller_slices.push(sl.clone());
                 }
-                let (rendered_impact, delivered) = render_impact_u_shaped_capped_with_delivered(&resp, cap);
-                self.reconcile_session_slices(&effective_root, &fetched, &delivered).await;
+                let (rendered_impact, delivered) =
+                    render_impact_u_shaped_capped_with_delivered(&resp, cap);
+                fetched.confirm(&delivered).await;
                 Ok((redact_secrets_keep_lines(&rendered_impact).0, false))
             }
             "olem_code_mode" => {
-                let mut req: CodeModeRequest = serde_json::from_value(args_val)
-                    .map_err(|e| anyhow::anyhow!("[E_INVALID_ARGS] invalid olem_code_mode arguments: {e}"))?;
+                let mut req: CodeModeRequest = serde_json::from_value(args_val).map_err(|e| {
+                    anyhow::anyhow!("[E_INVALID_ARGS] invalid olem_code_mode arguments: {e}")
+                })?;
                 let user_max_bytes = req.max_output_bytes;
                 if user_max_bytes.is_none_or(|u| u <= olem_sandbox::worker::MAX_OUTPUT_BYTES) {
                     let base_gen = user_max_bytes.unwrap_or(olem_sandbox::DEFAULT_MAX_OUTPUT_BYTES);
@@ -3975,7 +5226,10 @@ impl OlemMcpServer {
                         effective_root,
                         move |e| async move { e.code_mode(req_d, None).await },
                         move || DaemonRequest::CodeMode(req),
-                        |r| match r { DaemonResponse::CodeMode { result } => Ok(result), o => anyhow::bail!("unexpected daemon response: {o:?}") },
+                        |r| match r {
+                            DaemonResponse::CodeMode { result } => Ok(result),
+                            o => anyhow::bail!("unexpected daemon response: {o:?}"),
+                        },
                     )
                     .await?;
                 serialize_code_mode_bounded(resp, user_max_bytes, host_cap)
@@ -3986,21 +5240,28 @@ impl OlemMcpServer {
 
     pub fn base_instructions(&self) -> &'static str {
         match self.mode {
-            OlemMode::Lite => "Olem (lite): batch searches/outlines/slices with olem_explore, edit+AST gate+verify via olem_apply, verify with olem_verify.",
-            OlemMode::Full | OlemMode::Ultra => "Olem: olem_explore (search/outline/slice), olem_apply (edit+AST gate+verify), olem_verify, olem_impact (callers/co-change/slice/hints), olem_code_mode (read-only TS sandbox).",
+            OlemMode::Lite => {
+                "Olem (lite): olem_explore, olem_apply (AST-gated edit+verify), olem_verify."
+            }
+            OlemMode::Full | OlemMode::Ultra => {
+                "Olem: olem_explore, olem_apply (AST-gated edit+verify), olem_verify, olem_impact, olem_code_mode (sync TS)."
+            }
         }
     }
 
     pub fn build_instructions(&self) -> String {
         let base = self.base_instructions();
-        let l0_cap = matches!(self.host, HostKind::Dsh).then_some(olem_graph::map::DEFAULT_L0_MAX_BYTES);
+        let l0_cap =
+            matches!(self.host, HostKind::Dsh).then_some(olem_graph::map::DEFAULT_L0_MAX_BYTES);
         if let Some(max_bytes) = l0_cap {
             let repo = olem_proto::discover_repo_fast(self.bound_root());
             if !self.is_dynamic() || repo.is_git_repo {
                 let l0 = olem_graph::build_l0_map_fast(&repo.worktree_root, max_bytes, 6);
                 if l0.total_files > 0 && !l0.rendered.trim().is_empty() {
                     let mut out = format!("{base}\n\n{}", l0.rendered);
-                    if let Some(red) = format_redacted_paths_section(&l0.redacted_paths, Some(&repo.worktree_root)) {
+                    if let Some(red) =
+                        format_redacted_paths_section(&l0.redacted_paths, Some(&repo.worktree_root))
+                    {
                         out.push('\n');
                         out.push_str(&red);
                     }
@@ -4011,15 +5272,16 @@ impl OlemMcpServer {
         base.to_string()
     }
 
-    async fn pending_l0(&self, root: PathBuf) -> Option<String> {
+    async fn pending_l0(&self, root: PathBuf, compact_if_clean: bool) -> Option<String> {
         let (started_at, dynamic) = (self.started_at_secs, self.is_dynamic());
         let ref_ts = if dynamic { now_unix_secs() } else { started_at };
         tokio::task::spawn_blocking(move || {
             let repo = olem_proto::discover_repo_fast(&root);
-            let delivered = std::fs::read_to_string(repo.olem_data_dir().join("last_session_start_ts"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .is_some_and(|stamp| stamp + 30 >= ref_ts);
+            let delivered =
+                std::fs::read_to_string(repo.olem_data_dir().join("last_session_start_ts"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .is_some_and(|stamp| stamp + 30 >= ref_ts);
             if delivered || (dynamic && !repo.is_git_repo) {
                 return None;
             }
@@ -4027,8 +5289,19 @@ impl OlemMcpServer {
             if l0.total_files == 0 || l0.rendered.trim().is_empty() {
                 return None;
             }
+            if compact_if_clean && l0.redacted_paths.is_empty() {
+                return Some(
+                    l0.rendered
+                        .lines()
+                        .next()
+                        .unwrap_or(&l0.rendered)
+                        .to_string(),
+                );
+            }
             let mut rendered = l0.rendered;
-            if let Some(red) = format_redacted_paths_section(&l0.redacted_paths, Some(&repo.worktree_root)) {
+            if let Some(red) =
+                format_redacted_paths_section(&l0.redacted_paths, Some(&repo.worktree_root))
+            {
                 rendered.push('\n');
                 rendered.push_str(&red);
             }
@@ -4039,12 +5312,21 @@ impl OlemMcpServer {
         .flatten()
     }
 
-    pub async fn handle_tool_call(&self, name: &str, mut raw_args_obj: JsonObject) -> McpCallOutcome {
+    pub async fn handle_tool_call(
+        &self,
+        name: &str,
+        mut raw_args_obj: JsonObject,
+    ) -> McpCallOutcome {
         let _guard = self.acquire_in_flight();
         if self.mode == OlemMode::Lite && matches!(name, "olem_impact" | "olem_code_mode") {
-            return McpCallOutcome::InvalidParams(format!("tool '{name}' is disabled in lite mode; enable full or ultra mode"));
+            return McpCallOutcome::InvalidParams(format!(
+                "tool '{name}' is disabled in lite mode; enable full or ultra mode"
+            ));
         }
-        if !matches!(name, "olem_explore" | "olem_apply" | "olem_verify" | "olem_impact" | "olem_code_mode") {
+        if !matches!(
+            name,
+            "olem_explore" | "olem_apply" | "olem_verify" | "olem_impact" | "olem_code_mode"
+        ) {
             return McpCallOutcome::InvalidParams(format!("unknown tool '{name}'"));
         }
         strip_host_wrapper_fields(&mut raw_args_obj);
@@ -4057,9 +5339,19 @@ impl OlemMcpServer {
             Err(err) => return McpCallOutcome::ToolError(redact_secrets(&err.to_string()).0),
         };
         let l0_root = effective_root.clone();
-        match self.dispatch_tool_text(name, effective_root, args_val).await {
+        match self
+            .dispatch_tool_text(name, effective_root, args_val)
+            .await
+        {
             Ok((mut text, is_err)) => {
                 let can_attach_l0 = !is_err || name == "olem_verify";
+                let compact_l0 = name == "olem_explore"
+                    && !is_err
+                    && !text.contains("total=0]")
+                    && !text.contains("=== Files ")
+                    && (text.contains("=== Matches ")
+                        || text.contains("=== Slice ")
+                        || text.contains("=== Outline "));
                 if can_attach_l0
                     && matches!(self.host, HostKind::Codex)
                     && matches!(name, "olem_explore" | "olem_verify")
@@ -4071,8 +5363,12 @@ impl OlemMcpServer {
                         }
                         seen.insert(key)
                     }
-                    && let Some(l0) = self.pending_l0(l0_root).await
-                    && text.len() + 2 + l0.len() <= self.host.total_inline_cap_bytes().unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES)
+                    && let Some(l0) = self.pending_l0(l0_root, compact_l0).await
+                    && text.len() + 2 + l0.len()
+                        <= self
+                            .host
+                            .total_inline_cap_bytes()
+                            .unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES)
                 {
                     text.push_str("\n\n");
                     text.push_str(&l0);
@@ -4089,17 +5385,28 @@ impl OlemMcpServer {
 }
 
 fn detect_host_session_id() -> Option<String> {
-    ["CLAUDE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "OLEM_SESSION_ID"]
-        .into_iter()
-        .find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty()))
+    [
+        "CLAUDE_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "OLEM_SESSION_ID",
+    ]
+    .into_iter()
+    .find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty()))
 }
 
-async fn serve_with_binary_watcher(srv: Arc<OlemMcpServer>, exe_watch: Option<PathBuf>) -> Result<()> {
+async fn serve_with_binary_watcher(
+    srv: Arc<OlemMcpServer>,
+    exe_watch: Option<PathBuf>,
+) -> Result<()> {
     let initial_sig = exe_watch.as_deref().and_then(BinarySignature::from_path);
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let shutdown_notify = Arc::new(tokio::sync::Notify::new());
     let watcher = exe_watch.zip(initial_sig).map(|(path, sig)| {
-        let (in_flight, flag, notify) = (srv.in_flight_handle(), Arc::clone(&shutdown_flag), Arc::clone(&shutdown_notify));
+        let (in_flight, flag, notify) = (
+            srv.in_flight_handle(),
+            Arc::clone(&shutdown_flag),
+            Arc::clone(&shutdown_notify),
+        );
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(2));
             interval.tick().await;
@@ -4132,15 +5439,22 @@ pub async fn run_stdio_mcp_with_options(
     host: HostKind,
 ) -> Result<()> {
     let repo = olem_proto::discover_repo(root);
-    let exe_watch = olem_bin.map(Path::to_path_buf).or_else(|| std::env::current_exe().ok());
+    let exe_watch = olem_bin
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_exe().ok());
 
     if !direct
         && let Some(ref bin) = exe_watch
-        && DaemonClient::ensure_running(bin, &repo.worktree_root, &repo.socket_path()).await.is_ok()
+        && DaemonClient::ensure_running(bin, &repo.worktree_root, &repo.socket_path())
+            .await
+            .is_ok()
     {
         let session_id = next_mcp_session_id();
-        let (client_pid, parent_pid, host_session_id) =
-            (Some(std::process::id()), olem_proto::current_parent_pid(), detect_host_session_id());
+        let (client_pid, parent_pid, host_session_id) = (
+            Some(std::process::id()),
+            olem_proto::current_parent_pid(),
+            detect_host_session_id(),
+        );
         let _ = DaemonClient::send(
             &repo.socket_path(),
             &DaemonRequest::AttachSession {
@@ -4164,11 +5478,19 @@ pub async fn run_stdio_mcp_with_options(
             host,
         ));
         let res = serve_with_binary_watcher(srv, exe_watch).await;
-        let _ = DaemonClient::send(&repo.socket_path(), &DaemonRequest::DetachSession { session_id }).await;
+        let _ = DaemonClient::send(
+            &repo.socket_path(),
+            &DaemonRequest::DetachSession { session_id },
+        )
+        .await;
         return res;
     }
 
-    let server = Arc::new(OlemMcpServer::direct_with_options(OlemEngine::open(&repo.worktree_root)?, mode, host));
+    let server = Arc::new(OlemMcpServer::direct_with_options(
+        OlemEngine::open(&repo.worktree_root)?,
+        mode,
+        host,
+    ));
     serve_with_binary_watcher(server, exe_watch).await
 }
 
@@ -4190,7 +5512,9 @@ pub async fn run_stdio_mcp_global_with_options(
     mode: OlemMode,
     host: HostKind,
 ) -> Result<()> {
-    let exe_watch = olem_bin.map(Path::to_path_buf).or_else(|| std::env::current_exe().ok());
+    let exe_watch = olem_bin
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_exe().ok());
     let daemon_bin = (!direct).then(|| exe_watch.clone()).flatten();
     let srv = Arc::new(
         OlemMcpServer::via_dynamic_daemon(
@@ -4239,7 +5563,10 @@ mod tests {
         match v {
             Value::Object(map) => {
                 if map.get("type").and_then(Value::as_str) == Some("array") {
-                    assert!(map.contains_key("items"), "array schema missing items at {path}");
+                    assert!(
+                        map.contains_key("items"),
+                        "array schema missing items at {path}"
+                    );
                 }
                 for (k, child) in map {
                     assert_arrays_have_items(child, &format!("{path}.{k}"));
@@ -4256,7 +5583,8 @@ mod tests {
 
     #[test]
     fn schemas_are_complete_nested_and_under_2700_bytes() {
-        for (sidecar, dynamic_root) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (sidecar, dynamic_root) in [(false, false), (true, false), (false, true), (true, true)]
+        {
             let tools = tool_definitions_with_options(OlemMode::Full, sidecar, dynamic_root);
             assert_eq!(tools.len(), 5);
             let serialized = serde_json::to_string(&tools).unwrap();
@@ -4267,7 +5595,10 @@ mod tests {
             );
             assert!(!serialized.contains("\"query\"") && !serialized.contains("read_slices"));
             for t in &tools {
-                assert_eq!(t.annotations, (t.name == "olem_explore").then(|| json!({"readOnlyHint": true})));
+                assert_eq!(
+                    t.annotations,
+                    (t.name == "olem_explore").then(|| json!({"readOnlyHint": true}))
+                );
                 assert_arrays_have_items(&t.input_schema, &t.name);
                 let has_cwd = t.input_schema["properties"].get("cwd").is_some();
                 assert_eq!(has_cwd, dynamic_root, "tool {} cwd schema mismatch", t.name);
@@ -4282,24 +5613,108 @@ mod tests {
     }
 
     fn prep_explore(v: Value) -> Result<olem_proto::ExploreRequest> {
-        let Value::Object(mut args) = json!({ "queries": [v] }) else { unreachable!() };
+        let Value::Object(mut args) = json!({ "queries": [v] }) else {
+            unreachable!()
+        };
         validate_and_prepare_mcp_args("olem_explore", &mut args)?;
         Ok(serde_json::from_value(Value::Object(args))?)
+    }
+
+    #[test]
+    fn explore_unknown_fields_show_where_to_put_each_argument() {
+        for (input, expected) in [
+            (
+                json!({"queries":[{"kind":"regex","pattern":"foo"}],"max_results":10}),
+                r#""path":"src","max_results":10}"#,
+            ),
+            (json!({"symbols":["my_fn"]}), r#""pattern":"my_fn""#),
+            (
+                json!({"queries":[{"kind":"regex","pattern":"foo","start_line":1}]}),
+                "read_files",
+            ),
+            (
+                json!({"queries":[{"kind":"outline","paths":["a.rs"],"pattern":"foo"}]}),
+                "Separate the outline and search",
+            ),
+        ] {
+            let err = validate_and_prepare_mcp_args("olem_explore", &mut call_args(input))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("E_UNKNOWN_FIELD") && err.contains(expected),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_queries_and_edit_conflicts_identify_the_failing_item() {
+        let mut batch = call_args(json!({"queries":[
+            {"kind":"regex","pattern":"const |DEFAULT_|foo","path":"pkg"},
+            {"kind":"lexical","pattern":"bar","path":"lib"},
+            {"kind":"git"}
+        ]}));
+        let err = validate_and_prepare_mcp_args("olem_explore", &mut batch)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("queries[2]") && err.contains(r#""args":"status --short""#),
+            "{err}"
+        );
+        batch.get_mut("queries").unwrap()[2]["args"] = json!("status --short");
+        validate_and_prepare_mcp_args("olem_explore", &mut batch).unwrap();
+        let req: olem_proto::ExploreRequest = serde_json::from_value(Value::Object(batch)).unwrap();
+        assert_eq!(req.queries.len(), 3);
+
+        let mut edits = call_args(json!({"edits":[
+            {"path":"a.rs","target":"x","replacement":"y","start_line":1,"end_line":5},
+            {"path":"b.rs","rev":"084667","target":"old","blocks":[{"target":"old","replacement":"new"}]}
+        ]}));
+        let err = validate_and_prepare_mcp_args("olem_apply", &mut edits)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("edits[1]") && err.contains("'target' and 'blocks'"),
+            "{err}"
+        );
+        edits.get_mut("edits").unwrap()[1]
+            .as_object_mut()
+            .unwrap()
+            .remove("target");
+        validate_and_prepare_mcp_args("olem_apply", &mut edits).unwrap();
     }
 
     #[test]
     fn explore_query_arguments_are_normalized() {
         use olem_proto::ExploreQuery as Q;
         let one = |v: Value| prep_explore(v).unwrap().queries.remove(0);
-        assert!(matches!(one(json!({"kind":"lexical","query":"dispatch_apply"})), Q::Lexical { pattern, .. } if pattern == "dispatch_apply"));
+        assert!(
+            matches!(one(json!({"kind":"lexical","query":"dispatch_apply"})), Q::Lexical { pattern, .. } if pattern == "dispatch_apply")
+        );
         assert!(matches!(one(json!({"query":"ping"})), Q::Lexical { .. }));
-        assert!(matches!(one(json!({"kind":"files","path":"crates/x"})), Q::Files { pattern, path, .. } if pattern == "*" && path.as_deref() == Some("crates/x")));
-        assert!(matches!(one(json!({"kind":"regex","pattern":"const ","paths":["crates/x/src"]})), Q::Regex { path, .. } if path.as_deref() == Some("crates/x/src")));
-        assert!(matches!(one(json!({"kind":"ast","args":"foo","pattern":"foo($$$A)","max_results":20})), Q::Ast { pattern, .. } if pattern == "foo($$$A)"));
-        assert!(matches!(one(json!({"kind":"git","args":"log --oneline","max_results":20})), Q::Git { .. }));
-        assert!(matches!(one(json!({"kind":"git","query":"status"})), Q::Git { args } if args == "status"));
-        assert!(matches!(one(json!({"kind":"git","args":"status","max_bytes":8000})), Q::Git { .. }));
-        assert!(matches!(one(json!({"kind":"outline","path":"a.rs","max_results":1})), Q::Outline { paths } if paths == ["a.rs"]));
+        assert!(
+            matches!(one(json!({"kind":"files","path":"crates/x"})), Q::Files { pattern, path, .. } if pattern == "*" && path.as_deref() == Some("crates/x"))
+        );
+        assert!(
+            matches!(one(json!({"kind":"regex","pattern":"const ","paths":["crates/x/src"]})), Q::Regex { path, .. } if path.as_deref() == Some("crates/x/src"))
+        );
+        assert!(
+            matches!(one(json!({"kind":"ast","args":"foo","pattern":"foo($$$A)","max_results":20})), Q::Ast { pattern, .. } if pattern == "foo($$$A)")
+        );
+        assert!(matches!(
+            one(json!({"kind":"git","args":"log --oneline","max_results":20})),
+            Q::Git { .. }
+        ));
+        assert!(
+            matches!(one(json!({"kind":"git","query":"status"})), Q::Git { args } if args == "status")
+        );
+        assert!(matches!(
+            one(json!({"kind":"git","args":"status","max_bytes":8000})),
+            Q::Git { .. }
+        ));
+        assert!(
+            matches!(one(json!({"kind":"outline","path":"a.rs","max_results":1})), Q::Outline { paths } if paths == ["a.rs"])
+        );
         assert!(matches!(
             one(json!({"kind":"spill","spill_id":"s","pattern":"err","max_results":3})),
             Q::Spill { query, limit, .. } if query.as_deref() == Some("err") && limit == Some(3)
@@ -4318,11 +5733,22 @@ mod tests {
             let err = prep_explore(bad).unwrap_err().to_string();
             assert!(err.contains("E_UNKNOWN_FIELD"), "{err}");
         }
-        let Value::Object(mut v) = json!({"run_checks":true,"scope":"affected"}) else { unreachable!() };
+        let Value::Object(mut v) = json!({"run_checks":true,"scope":"affected"}) else {
+            unreachable!()
+        };
         validate_and_prepare_mcp_args("olem_verify", &mut v).unwrap();
-        let Value::Object(mut a) = json!({"edits":[{"path":"a.rs","overwrite":true,"rev":"abc123"}]}) else { unreachable!() };
-        let err = validate_and_prepare_mcp_args("olem_apply", &mut a).unwrap_err().to_string();
-        assert!(err.contains("E_EDIT_WITHOUT_CONTENT") && err.contains("\"create\""), "{err}");
+        let Value::Object(mut a) =
+            json!({"edits":[{"path":"a.rs","overwrite":true,"rev":"abc123"}]})
+        else {
+            unreachable!()
+        };
+        let err = validate_and_prepare_mcp_args("olem_apply", &mut a)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("E_EDIT_WITHOUT_CONTENT") && err.contains("\"create\""),
+            "{err}"
+        );
 
         // Top-level `path` in olem_explore propagates into unscoped queries without double-prefixing `files`
         let Value::Object(mut ep) = json!({
@@ -4331,16 +5757,25 @@ mod tests {
                 {"kind": "files", "pattern": "docs/*"}
             ],
             "path": "docs"
-        }) else { unreachable!() };
+        }) else {
+            unreachable!()
+        };
         validate_and_prepare_mcp_args("olem_explore", &mut ep).unwrap();
         let ereq: olem_proto::ExploreRequest = serde_json::from_value(Value::Object(ep)).unwrap();
-        assert!(matches!(&ereq.queries[0], Q::Lexical { path, .. } if path.as_deref() == Some("docs")));
-        assert!(matches!(&ereq.queries[1], Q::Files { path, pattern, .. } if path.is_none() && pattern == "docs/*"));
+        assert!(
+            matches!(&ereq.queries[0], Q::Lexical { path, .. } if path.as_deref() == Some("docs"))
+        );
+        assert!(
+            matches!(&ereq.queries[1], Q::Files { path, pattern, .. } if path.is_none() && pattern == "docs/*")
+        );
 
         // Top-level `path` alone in olem_explore becomes `read_files`
-        let Value::Object(mut ep_solo) = json!({"path": "src/lib.rs:1-20"}) else { unreachable!() };
+        let Value::Object(mut ep_solo) = json!({"path": "src/lib.rs:1-20"}) else {
+            unreachable!()
+        };
         validate_and_prepare_mcp_args("olem_explore", &mut ep_solo).unwrap();
-        let ereq_solo: olem_proto::ExploreRequest = serde_json::from_value(Value::Object(ep_solo)).unwrap();
+        let ereq_solo: olem_proto::ExploreRequest =
+            serde_json::from_value(Value::Object(ep_solo)).unwrap();
         assert_eq!(ereq_solo.read_files, vec!["src/lib.rs:1-20"]);
 
         // `kind: "ast"` without `pattern` but with `path` rewrites to `outline`
@@ -4353,7 +5788,9 @@ mod tests {
         let Value::Object(mut ao) = json!({
             "edit_op_note": "full rewrite",
             "edits": [{"path": "src/main.rs", "overwrite": true, "replacement": "fn main() {}\n"}]
-        }) else { unreachable!() };
+        }) else {
+            unreachable!()
+        };
         strip_host_wrapper_fields(&mut ao);
         validate_and_prepare_mcp_args("olem_apply", &mut ao).unwrap();
         let areq: olem_proto::ApplyRequest = serde_json::from_value(Value::Object(ao)).unwrap();
@@ -4364,11 +5801,65 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn explore_rejects_outline_and_batch_limits_with_actionable_errors() {
+        let mut blank_outline = call_args(json!({
+            "queries": [{ "kind": "outline", "paths": [" "] }]
+        }));
+        let err = validate_and_prepare_mcp_args("olem_explore", &mut blank_outline)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("E_BLANK_OUTLINE_PATH") && err.contains("queries[0].paths[0]"),
+            "{err}"
+        );
+
+        let mut too_many_queries = call_args(json!({
+            "queries": (0..=MAX_EXPLORE_QUERIES)
+                .map(|i| json!({ "kind": "lexical", "pattern": format!("p{i}") }))
+                .collect::<Vec<_>>()
+        }));
+        let err = validate_and_prepare_mcp_args("olem_explore", &mut too_many_queries)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("E_TOO_MANY_QUERIES") && err.contains("max supported"),
+            "{err}"
+        );
+
+        let mut too_many_outlines = call_args(json!({
+            "outline_paths": (0..MAX_EXPLORE_OUTLINES)
+                .map(|i| format!("top-{i}.rs"))
+                .collect::<Vec<_>>(),
+            "queries": [{ "kind": "outline", "paths": ["query.rs"] }]
+        }));
+        let err = validate_and_prepare_mcp_args("olem_explore", &mut too_many_outlines)
+            .unwrap_err()
+            .to_string();
+        let total = (MAX_EXPLORE_OUTLINES + 1).to_string();
+        assert!(
+            err.contains("E_TOO_MANY_OUTLINES") && err.contains(&total),
+            "{err}"
+        );
+    }
+
     fn write_calc_fixture(root: &Path) {
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
-        std::fs::write(root.join("src/lib.rs"), "pub mod calc;\npub fn entry(v: i32) -> i32 {\n    calc::compute(v)\n}\n").unwrap();
-        std::fs::write(root.join("src/calc.rs"), "pub fn compute(v: i32) -> i32 {\n    let doubled = v * 2;\n    doubled + 1\n}\n").unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub mod calc;\npub fn entry(v: i32) -> i32 {\n    calc::compute(v)\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/calc.rs"),
+            "pub fn compute(v: i32) -> i32 {\n    let doubled = v * 2;\n    doubled + 1\n}\n",
+        )
+        .unwrap();
     }
 
     fn call_args(v: Value) -> JsonObject {
@@ -4383,13 +5874,27 @@ mod tests {
         write_calc_fixture(root);
         let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
         let McpCallOutcome::Ok(txt) = srv
-            .handle_tool_call("olem_impact", call_args(json!({ "symbols": ["compute"], "paths": ["src/calc.rs"] })))
+            .handle_tool_call(
+                "olem_impact",
+                call_args(json!({ "symbols": ["compute"], "paths": ["src/calc.rs"] })),
+            )
             .await
         else {
             panic!("expected Ok impact");
         };
-        assert!(txt.contains("=== Slice src/calc.rs:") && txt.contains("rev=") && txt.contains("[Source slices attached below"), "{txt}");
-        let McpCallOutcome::Ok(again) = srv.handle_tool_call("olem_explore", call_args(json!({ "read_files": ["src/calc.rs"] }))).await else {
+        assert!(
+            txt.contains("=== Slice src/calc.rs:")
+                && txt.contains("rev=")
+                && txt.contains("[Source slices attached below"),
+            "{txt}"
+        );
+        let McpCallOutcome::Ok(again) = srv
+            .handle_tool_call(
+                "olem_explore",
+                call_args(json!({ "read_files": ["src/calc.rs"] })),
+            )
+            .await
+        else {
             panic!("expected Ok explore");
         };
         assert!(again.contains("[Cache Hit]"), "{again}");
@@ -4400,29 +5905,52 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
-        std::fs::write(root.join("src/lib.rs"), "pub mod calc;\npub mod a;\npub mod b;\npub mod c;\n").unwrap();
-        let mut calc = String::from("pub fn compute(v: i32) -> i32 {\n    let doubled = v * 2;\n    doubled + 1\n}\n");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub mod calc;\npub mod a;\npub mod b;\npub mod c;\n",
+        )
+        .unwrap();
+        let mut calc = String::from(
+            "pub fn compute(v: i32) -> i32 {\n    let doubled = v * 2;\n    doubled + 1\n}\n",
+        );
         for i in 0..14 {
             calc.push_str(&format!("\npub fn filler_{i}(v: i32) -> i32 {{\n    // filler number {i} scales the input before wrapping the sum\n    let scaled = v * {i} + 1000;\n    scaled.wrapping_add(v)\n}}\n"));
         }
         std::fs::write(root.join("src/calc.rs"), &calc).unwrap();
         for m in ["a", "b", "c"] {
-            let mut body = format!("use crate::calc;\npub fn run_{m}(v: i32) -> i32 {{\n    calc::compute(v)\n}}\n");
+            let mut body = format!(
+                "use crate::calc;\npub fn run_{m}(v: i32) -> i32 {{\n    calc::compute(v)\n}}\n"
+            );
             for i in 0..9 {
                 body.push_str(&format!("\npub fn helper_{m}_{i}(v: i32) -> i32 {{\n    // helper {m}{i} adds fixed offsets to the input\n    v + {i} + 1000 + 2000\n}}\n"));
             }
             std::fs::write(root.join(format!("src/{m}.rs")), body).unwrap();
         }
-        let srv = OlemMcpServer::direct_with_options(OlemEngine::open(root).unwrap(), OlemMode::Full, HostKind::Dsh);
+        let srv = OlemMcpServer::direct_with_options(
+            OlemEngine::open(root).unwrap(),
+            OlemMode::Full,
+            HostKind::Dsh,
+        );
         let McpCallOutcome::Ok(txt) = srv
-            .handle_tool_call("olem_impact", call_args(json!({ "symbols": ["compute"], "paths": ["src/calc.rs"] })))
+            .handle_tool_call(
+                "olem_impact",
+                call_args(json!({ "symbols": ["compute"], "paths": ["src/calc.rs"] })),
+            )
             .await
         else {
             panic!("expected Ok impact");
         };
         assert!(txt.contains("=== Slice src/calc.rs:"), "{txt}");
-        assert!(txt.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES, "{}", txt.len());
+        assert!(
+            txt.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES,
+            "{}",
+            txt.len()
+        );
         assert!(!txt.contains("more lines (budget)"), "{txt}");
     }
 
@@ -4439,33 +5967,61 @@ mod tests {
                 call_args(json!({ "commands": ["printf \"thread 't' panicked at src/lib.rs:2:5:\\n\"; exit 1"] })),
             )
             .await;
-        let McpCallOutcome::ToolError(txt) = out else { panic!("expected ToolError, got {out:?}") };
-        assert!(txt.contains("=== Slice src/lib.rs:") && txt.contains("rev="), "{txt}");
+        let McpCallOutcome::ToolError(txt) = out else {
+            panic!("expected ToolError, got {out:?}")
+        };
+        assert!(
+            txt.contains("=== Slice src/lib.rs:") && txt.contains("rev="),
+            "{txt}"
+        );
     }
 
     #[tokio::test]
     async fn failed_apply_attaches_fresh_slice_of_failed_file() {
         let dir = tempdir().unwrap();
         let root = dir.path();
-        std::fs::write(root.join("a.rs"), "pub fn check(a: bool, b: bool) -> bool { a || b }\n").unwrap();
+        std::fs::write(
+            root.join("a.rs"),
+            "pub fn check(a: bool, b: bool) -> bool { a || b }\n",
+        )
+        .unwrap();
         let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
         let out = srv
             .handle_tool_call("olem_apply", call_args(json!({ "edits": [{ "path": "a.rs", "target": "NO_SUCH_TEXT", "replacement": "x" }] })))
             .await;
-        let McpCallOutcome::ToolError(txt) = out else { panic!("expected ToolError, got {out:?}") };
-        assert!(txt.contains("=== Slice a.rs:") && txt.contains("rev="), "{txt}");
+        let McpCallOutcome::ToolError(txt) = out else {
+            panic!("expected ToolError, got {out:?}")
+        };
+        assert!(
+            txt.contains("=== Slice a.rs:") && txt.contains("rev="),
+            "{txt}"
+        );
     }
 
     fn l0_fixture() -> tempfile::TempDir {
         let dir = tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
-        std::fs::write(dir.path().join("src/alpha.rs"), "pub fn alpha_marker() -> i32 { 1 }\n").unwrap();
-        std::fs::write(dir.path().join("src/beta.rs"), "pub fn beta_marker() -> i32 { 2 }\n").unwrap();
+        std::fs::write(
+            dir.path().join("src/alpha.rs"),
+            "pub fn alpha_marker() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/beta.rs"),
+            "pub fn beta_marker() -> i32 { 2 }\n",
+        )
+        .unwrap();
         dir
     }
 
     async fn first_explore_text(srv: &OlemMcpServer) -> String {
-        let McpCallOutcome::Ok(t) = srv.handle_tool_call("olem_explore", call_args(json!({ "queries": [{ "pattern": "alpha_marker" }] }))).await else {
+        let McpCallOutcome::Ok(t) = srv
+            .handle_tool_call(
+                "olem_explore",
+                call_args(json!({ "queries": [{ "pattern": "alpha_marker" }] })),
+            )
+            .await
+        else {
             panic!("expected Ok explore");
         };
         t
@@ -4474,13 +6030,21 @@ mod tests {
     #[tokio::test]
     async fn codex_first_tool_call_carries_l0_map_once() {
         let dir = l0_fixture();
-        let srv = OlemMcpServer::direct_with_options(OlemEngine::open(dir.path()).unwrap(), OlemMode::Full, HostKind::Codex);
+        let srv = OlemMcpServer::direct_with_options(
+            OlemEngine::open(dir.path()).unwrap(),
+            OlemMode::Full,
+            HostKind::Codex,
+        );
         assert_eq!(srv.build_instructions(), srv.base_instructions());
         assert!(first_explore_text(&srv).await.contains("[olem L0 map]"));
         assert!(!first_explore_text(&srv).await.contains("[olem L0 map]"));
 
         let other = l0_fixture();
-        let plain = OlemMcpServer::direct_with_options(OlemEngine::open(other.path()).unwrap(), OlemMode::Full, HostKind::Auto);
+        let plain = OlemMcpServer::direct_with_options(
+            OlemEngine::open(other.path()).unwrap(),
+            OlemMode::Full,
+            HostKind::Auto,
+        );
         assert!(!first_explore_text(&plain).await.contains("[olem L0 map]"));
 
         let fail_first = l0_fixture();
@@ -4496,21 +6060,39 @@ mod tests {
             panic!("expected ToolError on failing verify");
         };
         assert!(v_err.contains("[olem L0 map]"), "{v_err}");
-        assert!(!first_explore_text(&codex_verify_srv).await.contains("[olem L0 map]"));
+        assert!(
+            !first_explore_text(&codex_verify_srv)
+                .await
+                .contains("[olem L0 map]")
+        );
     }
 
     #[tokio::test]
     async fn codex_l0_skipped_when_session_start_hook_already_delivered() {
         let dir = l0_fixture();
-        let srv = OlemMcpServer::direct_with_options(OlemEngine::open(dir.path()).unwrap(), OlemMode::Full, HostKind::Codex);
+        let srv = OlemMcpServer::direct_with_options(
+            OlemEngine::open(dir.path()).unwrap(),
+            OlemMode::Full,
+            HostKind::Codex,
+        );
         let data_dir = olem_proto::discover_repo_fast(dir.path()).olem_data_dir();
         std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::write(data_dir.join("last_session_start_ts"), now_unix_secs().to_string()).unwrap();
+        std::fs::write(
+            data_dir.join("last_session_start_ts"),
+            now_unix_secs().to_string(),
+        )
+        .unwrap();
         assert!(!first_explore_text(&srv).await.contains("[olem L0 map]"));
     }
 
     fn git_ok(root: &Path, args: &[&str]) {
-        let st = std::process::Command::new("git").args(args).current_dir(root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap();
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
         assert!(st.success(), "git {args:?} failed");
     }
 
@@ -4522,7 +6104,19 @@ mod tests {
         std::fs::write(tracked.path().join(".env"), "API_KEY=abc\n").unwrap();
         git_ok(tracked.path(), &["init", "-q"]);
         git_ok(tracked.path(), &["add", ".env"]);
-        git_ok(tracked.path(), &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init"]);
+        git_ok(
+            tracked.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
         let out = format_redacted_paths_section(&paths, Some(tracked.path())).unwrap();
         assert!(
             out.contains(".env (present on disk; git-tracked in index & HEAD, not in .gitignore; omitted from files/git listings & values withheld; keys: API_KEY)"),
@@ -4579,17 +6173,32 @@ mod tests {
     async fn step1_fail_fast_validation_and_is_error_semantics() {
         let dir = tempdir().unwrap();
         let root = dir.path();
-        std::fs::write(root.join("a.rs"), "pub fn check(a: bool, b: bool) -> bool { a || b }\n").unwrap();
-        std::fs::write(root.join("only_a.rs"), "pub fn just_a(a: bool) -> bool { a }\n").unwrap();
+        std::fs::write(
+            root.join("a.rs"),
+            "pub fn check(a: bool, b: bool) -> bool { a || b }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("only_a.rs"),
+            "pub fn just_a(a: bool) -> bool { a }\n",
+        )
+        .unwrap();
         let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
 
         let McpCallOutcome::Ok(exp_txt) = srv
-            .handle_tool_call("olem_explore", serde_json::from_value(json!({ "queries": [{ "pattern": "a || b" }] })).unwrap())
+            .handle_tool_call(
+                "olem_explore",
+                serde_json::from_value(json!({ "queries": [{ "pattern": "a || b" }] })).unwrap(),
+            )
             .await
         else {
             panic!("expected Ok literal search");
         };
-        assert!(exp_txt.contains("a.rs") && exp_txt.contains("a || b") && !exp_txt.contains("only_a.rs"));
+        assert!(
+            exp_txt.contains("a.rs")
+                && exp_txt.contains("a || b")
+                && !exp_txt.contains("only_a.rs")
+        );
 
         let bad_apply = srv
             .handle_tool_call(
@@ -4599,8 +6208,14 @@ mod tests {
                 })).unwrap(),
             )
             .await;
-        assert!(matches!(bad_apply, McpCallOutcome::ToolError(ref m) if m.contains("[E_AMBIGUOUS_APPLY_EDIT]")));
-        assert!(std::fs::read_to_string(root.join("a.rs")).unwrap().contains("a || b"));
+        assert!(
+            matches!(bad_apply, McpCallOutcome::ToolError(ref m) if m.contains("[E_AMBIGUOUS_APPLY_EDIT]"))
+        );
+        assert!(
+            std::fs::read_to_string(root.join("a.rs"))
+                .unwrap()
+                .contains("a || b")
+        );
 
         let failed_apply = srv
             .handle_tool_call(
@@ -4610,58 +6225,191 @@ mod tests {
             .await;
         assert!(matches!(failed_apply, McpCallOutcome::ToolError(_)));
 
-        let empty_imp = srv.handle_tool_call("olem_impact", serde_json::Map::new()).await;
-        assert!(matches!(empty_imp, McpCallOutcome::ToolError(ref m) if m.contains("[E_EMPTY_IMPACT_TARGET]")));
-        let bad_slice = srv
-            .handle_tool_call("olem_impact", serde_json::from_value(json!({ "paths": ["a.rs", "b.rs"], "line": 1, "var": "a" })).unwrap())
+        let empty_imp = srv
+            .handle_tool_call("olem_impact", serde_json::Map::new())
             .await;
-        assert!(matches!(bad_slice, McpCallOutcome::ToolError(ref m) if m.contains("[E_SLICE_REQUIRES_SINGLE_PATH]")));
+        assert!(
+            matches!(empty_imp, McpCallOutcome::ToolError(ref m) if m.contains("[E_EMPTY_IMPACT_TARGET]"))
+        );
+        let bad_slice = srv
+            .handle_tool_call(
+                "olem_impact",
+                serde_json::from_value(json!({ "paths": ["a.rs", "b.rs"], "line": 1, "var": "a" }))
+                    .unwrap(),
+            )
+            .await;
+        assert!(
+            matches!(bad_slice, McpCallOutcome::ToolError(ref m) if m.contains("[E_SLICE_REQUIRES_SINGLE_PATH]"))
+        );
         for (args, code) in [
-            (json!({ "symbols": ["ok", "  "] }), "[E_BLANK_IMPACT_TARGET]"),
+            (
+                json!({ "symbols": ["ok", "  "] }),
+                "[E_BLANK_IMPACT_TARGET]",
+            ),
             (json!({ "symbols": [7] }), "[E_BLANK_IMPACT_TARGET]"),
             (json!({ "paths": [""] }), "[E_BLANK_IMPACT_TARGET]"),
             (json!({ "paths": ["a.rs"], "line": 0 }), "[E_INVALID_LINE]"),
-            (json!({ "paths": ["a.rs"], "line": "3" }), "[E_INVALID_LINE]"),
+            (
+                json!({ "paths": ["a.rs"], "line": "3" }),
+                "[E_INVALID_LINE]",
+            ),
         ] {
-            let out = srv.handle_tool_call("olem_impact", serde_json::from_value(args.clone()).unwrap()).await;
-            assert!(matches!(out, McpCallOutcome::ToolError(ref m) if m.contains(code)), "{args}: {out:?}");
+            let out = srv
+                .handle_tool_call("olem_impact", serde_json::from_value(args.clone()).unwrap())
+                .await;
+            assert!(
+                matches!(out, McpCallOutcome::ToolError(ref m) if m.contains(code)),
+                "{args}: {out:?}"
+            );
         }
         let null_line = srv
-            .handle_tool_call("olem_impact", serde_json::from_value(json!({ "paths": ["a.rs"], "line": null })).unwrap())
+            .handle_tool_call(
+                "olem_impact",
+                serde_json::from_value(json!({ "paths": ["a.rs"], "line": null })).unwrap(),
+            )
             .await;
-        assert!(!matches!(null_line, McpCallOutcome::ToolError(ref m) if m.contains("[E_INVALID_LINE]")), "{null_line:?}");
-        let empty_explore = srv.handle_tool_call("olem_explore", serde_json::Map::new()).await;
-        assert!(matches!(empty_explore, McpCallOutcome::ToolError(ref m) if m.contains("[E_EMPTY_EXPLORE]")), "{empty_explore:?}");
+        assert!(
+            !matches!(null_line, McpCallOutcome::ToolError(ref m) if m.contains("[E_INVALID_LINE]")),
+            "{null_line:?}"
+        );
+        let empty_explore = srv
+            .handle_tool_call("olem_explore", serde_json::Map::new())
+            .await;
+        assert!(
+            matches!(empty_explore, McpCallOutcome::ToolError(ref m) if m.contains("[E_EMPTY_EXPLORE]")),
+            "{empty_explore:?}"
+        );
         let McpCallOutcome::Ok(missing_outline) = srv
-            .handle_tool_call("olem_explore", serde_json::from_value(json!({ "outline_paths": ["no/such.rs"] })).unwrap())
+            .handle_tool_call(
+                "olem_explore",
+                serde_json::from_value(json!({ "outline_paths": ["no/such.rs"] })).unwrap(),
+            )
             .await
         else {
             panic!("expected Ok outline response");
         };
-        assert!(missing_outline.contains("not found or unreadable"), "{missing_outline}");
+        assert!(
+            missing_outline.contains("not found or unreadable"),
+            "{missing_outline}"
+        );
         let McpCallOutcome::Ok(missing_path) = srv
-            .handle_tool_call("olem_impact", serde_json::from_value(json!({ "paths": ["no/such.rs"] })).unwrap())
+            .handle_tool_call(
+                "olem_impact",
+                serde_json::from_value(json!({ "paths": ["no/such.rs"] })).unwrap(),
+            )
             .await
         else {
             panic!("expected Ok impact response");
         };
-        assert!(missing_path.starts_with("[Warning] path 'no/such.rs' not found"), "{missing_path}");
+        assert!(
+            missing_path.starts_with("[Warning] path 'no/such.rs' not found"),
+            "{missing_path}"
+        );
         let McpCallOutcome::Ok(far_line) = srv
-            .handle_tool_call("olem_impact", serde_json::from_value(json!({ "paths": ["a.rs"], "line": 9999 })).unwrap())
+            .handle_tool_call(
+                "olem_impact",
+                serde_json::from_value(json!({ "paths": ["a.rs"], "line": 9999 })).unwrap(),
+            )
             .await
         else {
             panic!("expected Ok impact response");
         };
-        assert!(far_line.contains("no backward slice for a.rs:9999"), "{far_line}");
+        assert!(
+            far_line.contains("no backward slice for a.rs:9999"),
+            "{far_line}"
+        );
 
         let net_err = srv
-            .handle_tool_call("olem_verify", serde_json::from_value(json!({ "allow_network": true, "commands": ["echo ok"] })).unwrap())
+            .handle_tool_call(
+                "olem_verify",
+                serde_json::from_value(json!({ "allow_network": true, "commands": ["echo ok"] }))
+                    .unwrap(),
+            )
             .await;
-        assert!(matches!(net_err, McpCallOutcome::ToolError(ref m) if m.contains("[E_NETWORK_DISABLED_VIA_MCP]")));
+        assert!(
+            matches!(net_err, McpCallOutcome::ToolError(ref m) if m.contains("[E_NETWORK_DISABLED_VIA_MCP]"))
+        );
         let fail_verify = srv
-            .handle_tool_call("olem_verify", serde_json::from_value(json!({ "allow_network": false, "commands": ["exit 1"] })).unwrap())
+            .handle_tool_call(
+                "olem_verify",
+                serde_json::from_value(json!({ "allow_network": false, "commands": ["exit 1"] }))
+                    .unwrap(),
+            )
             .await;
         assert!(matches!(fail_verify, McpCallOutcome::ToolError(_)));
+    }
+
+    #[tokio::test]
+    async fn explore_rejects_degenerate_queries_and_flags_all_failed_reads() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.rs"), "pub fn alpha() -> u8 { 1 }\n").unwrap();
+        std::fs::write(root.join("b.rs"), "pub fn beta() -> u8 { 2 }\n").unwrap();
+        let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
+        let call = |args: Value| {
+            let srv = &srv;
+            async move {
+                srv.handle_tool_call("olem_explore", serde_json::from_value(args).unwrap())
+                    .await
+            }
+        };
+
+        for (kind, pattern) in [("lexical", ""), ("lexical", "   "), ("regex", " \t")] {
+            let out = call(json!({ "queries": [{ "kind": kind, "pattern": pattern }] })).await;
+            assert!(
+                matches!(out, McpCallOutcome::ToolError(ref m) if m.contains("[E_EMPTY_PATTERN]")),
+                "{kind} {pattern:?}: {out:?}"
+            );
+        }
+        let out = call(
+            json!({ "queries": [{ "kind": "lexical", "pattern": "alpha", "max_results": 0 }] }),
+        )
+        .await;
+        assert!(
+            matches!(out, McpCallOutcome::ToolError(ref m) if m.contains("[E_INVALID_MAX_RESULTS]")),
+            "{out:?}"
+        );
+
+        let out = call(json!({ "read_files": ["missing.rs"] })).await;
+        assert!(
+            matches!(out, McpCallOutcome::ToolError(ref m) if m.contains("not found")),
+            "{out:?}"
+        );
+
+        let McpCallOutcome::Ok(mixed) = call(json!({ "read_files": ["a.rs", "missing.rs"] })).await
+        else {
+            panic!("mixed success must stay non-error");
+        };
+        assert!(
+            mixed.contains("pub fn alpha") && mixed.contains("[Error]"),
+            "{mixed}"
+        );
+
+        let McpCallOutcome::Ok(huge) =
+            call(json!({ "read_files": ["b.rs:1-99999999999999999999999"] })).await
+        else {
+            panic!("past-the-end range must read to EOF");
+        };
+        assert!(
+            huge.contains("pub fn beta") && !huge.contains("not found"),
+            "{huge}"
+        );
+
+        std::fs::write(root.join("c.rs"), "pub fn gamma() -> u8 { 3 }\n").unwrap();
+        let McpCallOutcome::Ok(probe_ok) = call(json!({
+            "queries": [
+                { "kind": "regex", "pattern": "alpha" },
+                { "kind": "regex", "pattern": "", "path": "c.rs", "max_results": 1 }
+            ]
+        }))
+        .await
+        else {
+            panic!("empty-pattern file probe in batch must normalize to head slice");
+        };
+        assert!(
+            probe_ok.contains("pub fn alpha") && probe_ok.contains("pub fn gamma"),
+            "{probe_ok}"
+        );
     }
 
     #[test]
@@ -4693,11 +6441,18 @@ mod tests {
             duration_ms: 1,
         };
         let full = render_impact_u_shaped(&resp(40));
-        assert!(full.starts_with("[Warning] first warning\n[Warning] second warning\n"), "{full}");
+        assert!(
+            full.starts_with("[Warning] first warning\n[Warning] second warning\n"),
+            "{full}"
+        );
         assert!(full.find("[Warning]").unwrap() < full.find("=== ").unwrap());
         let capped = render_impact_u_shaped_capped(&resp(40), 400);
         assert!(capped.len() < full.len());
-        assert!(capped.contains("[Warning] first warning") && capped.contains("[Warning] second warning"), "{capped}");
+        assert!(
+            capped.contains("[Warning] first warning")
+                && capped.contains("[Warning] second warning"),
+            "{capped}"
+        );
         let only = render_impact_u_shaped(&resp(0));
         assert_eq!(only, "[Warning] first warning\n[Warning] second warning");
     }
@@ -4708,7 +6463,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("a.rs"), "pub fn a() {}\n").unwrap();
-        assert!(std::process::Command::new("mkfifo").arg(root.join("pipe.fifo")).status().unwrap().success());
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(root.join("pipe.fifo"))
+                .status()
+                .unwrap()
+                .success()
+        );
         let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
         for args in [
             json!({ "read_files": ["pipe.fifo"] }),
@@ -4724,11 +6485,16 @@ mod tests {
             };
             assert!(text.contains("not a regular file"), "{args}: {text}");
         }
-        let call = srv.handle_tool_call("olem_impact", call_args(json!({ "paths": ["pipe.fifo"], "line": 1 })));
+        let call = srv.handle_tool_call(
+            "olem_impact",
+            call_args(json!({ "paths": ["pipe.fifo"], "line": 1 })),
+        );
         let out = tokio::time::timeout(std::time::Duration::from_secs(5), call)
             .await
             .expect("olem_impact must not hang");
-        let McpCallOutcome::Ok(text) = out else { panic!("unexpected outcome {out:?}") };
+        let McpCallOutcome::Ok(text) = out else {
+            panic!("unexpected outcome {out:?}")
+        };
         assert!(text.contains("not a regular file"), "{text}");
     }
 
@@ -4737,8 +6503,16 @@ mod tests {
         // 1. All 4 workspace aliases normalize cleanly to `worktree_root` on all 5 tools.
         for alias in ["cwd", "root", "workspace_root", "repo_root"] {
             for (tool, mut base) in [
-                ("olem_explore", call_args(json!({ "queries": [{ "pattern": "x" }] }))),
-                ("olem_apply", call_args(json!({ "edits": [{ "path": "a.rs", "target": "a", "replacement": "b" }] }))),
+                (
+                    "olem_explore",
+                    call_args(json!({ "queries": [{ "pattern": "x" }] })),
+                ),
+                (
+                    "olem_apply",
+                    call_args(
+                        json!({ "edits": [{ "path": "a.rs", "target": "a", "replacement": "b" }] }),
+                    ),
+                ),
                 ("olem_verify", call_args(json!({ "scope": "affected" }))),
                 ("olem_impact", call_args(json!({ "symbols": ["foo"] }))),
                 ("olem_code_mode", call_args(json!({ "code": "return 1;" }))),
@@ -4777,7 +6551,9 @@ mod tests {
         let unbound = srv
             .handle_tool_call(
                 "olem_explore",
-                call_args(json!({ "queries": [{ "kind": "lexical", "pattern": "home_secret_noise" }] })),
+                call_args(
+                    json!({ "queries": [{ "kind": "lexical", "pattern": "home_secret_noise" }] }),
+                ),
             )
             .await;
         let McpCallOutcome::ToolError(err_msg) = unbound else {
@@ -4825,11 +6601,47 @@ mod tests {
         let wt_b = sandbox.path().join("wt-b");
         std::fs::create_dir_all(main_repo.join("src")).unwrap();
         git_ok(&main_repo, &["init", "-q"]);
-        std::fs::write(main_repo.join("src/lib.rs"), "pub fn shared_fn() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            main_repo.join("src/lib.rs"),
+            "pub fn shared_fn() -> i32 { 1 }\n",
+        )
+        .unwrap();
         git_ok(&main_repo, &["add", "."]);
-        git_ok(&main_repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]);
-        git_ok(&main_repo, &["worktree", "add", "-q", "-b", "branch-a", wt_a.to_str().unwrap()]);
-        git_ok(&main_repo, &["worktree", "add", "-q", "-b", "branch-b", wt_b.to_str().unwrap()]);
+        git_ok(
+            &main_repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        git_ok(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "branch-a",
+                wt_a.to_str().unwrap(),
+            ],
+        );
+        git_ok(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "branch-b",
+                wt_b.to_str().unwrap(),
+            ],
+        );
 
         let McpCallOutcome::Ok(exp_a1) = srv
             .handle_tool_call(
@@ -4843,7 +6655,10 @@ mod tests {
         else {
             panic!("expected Ok explore on wt_a");
         };
-        assert!(exp_a1.contains("[olem L0 map]"), "first call on wt_a should carry L0 map: {exp_a1}");
+        assert!(
+            exp_a1.contains("[olem L0 map]"),
+            "first call on wt_a should carry L0 map: {exp_a1}"
+        );
         let McpCallOutcome::Ok(exp_a2) = srv
             .handle_tool_call(
                 "olem_explore",
@@ -4856,7 +6671,10 @@ mod tests {
         else {
             panic!("expected Ok second explore on wt_a");
         };
-        assert!(!exp_a2.contains("[olem L0 map]"), "second call on wt_a must not repeat L0 map");
+        assert!(
+            !exp_a2.contains("[olem L0 map]"),
+            "second call on wt_a must not repeat L0 map"
+        );
 
         let McpCallOutcome::Ok(exp_b1) = srv
             .handle_tool_call(
@@ -4870,7 +6688,10 @@ mod tests {
         else {
             panic!("expected Ok explore on wt_b");
         };
-        assert!(exp_b1.contains("[olem L0 map]"), "first call on sibling wt_b should also carry L0 map: {exp_b1}");
+        assert!(
+            exp_b1.contains("[olem L0 map]"),
+            "first call on sibling wt_b should also carry L0 map: {exp_b1}"
+        );
 
         let McpCallOutcome::Ok(apply_a) = srv
             .handle_tool_call(
@@ -4889,13 +6710,26 @@ mod tests {
             panic!("expected Ok apply on wt_a");
         };
         assert!(apply_a.starts_with("committed 1 file(s)"), "{apply_a}");
-        assert!(std::fs::read_to_string(wt_a.join("src/lib.rs")).unwrap().contains("101"));
-        assert!(std::fs::read_to_string(wt_b.join("src/lib.rs")).unwrap().contains("{ 1 }"));
-        assert!(std::fs::read_to_string(main_repo.join("src/lib.rs")).unwrap().contains("{ 1 }"));
+        assert!(
+            std::fs::read_to_string(wt_a.join("src/lib.rs"))
+                .unwrap()
+                .contains("101")
+        );
+        assert!(
+            std::fs::read_to_string(wt_b.join("src/lib.rs"))
+                .unwrap()
+                .contains("{ 1 }")
+        );
+        assert!(
+            std::fs::read_to_string(main_repo.join("src/lib.rs"))
+                .unwrap()
+                .contains("{ 1 }")
+        );
     }
 
     #[test]
-    fn mcp_arg_validation_covers_blocks_target_outer_bounds_impact_queries_and_verify_none_and_schema_budget() {
+    fn mcp_arg_validation_covers_blocks_target_outer_bounds_impact_queries_and_verify_none_and_schema_budget()
+     {
         let schema_bytes = serde_json::to_string(&tool_definitions_for_mode(OlemMode::Full))
             .unwrap()
             .len();
@@ -4910,7 +6744,10 @@ mod tests {
         let err1 = validate_and_prepare_mcp_args("olem_apply", &mut missing_blk_target)
             .unwrap_err()
             .to_string();
-        assert!(err1.contains("[E_MISSING_BLOCK_TARGET]") && err1.contains("target"), "{err1}");
+        assert!(
+            err1.contains("[E_MISSING_BLOCK_TARGET]") && err1.contains("target"),
+            "{err1}"
+        );
 
         let mut outer_bounds_blk = call_args(json!({
             "edits": [{
@@ -4923,7 +6760,10 @@ mod tests {
         let err2 = validate_and_prepare_mcp_args("olem_apply", &mut outer_bounds_blk)
             .unwrap_err()
             .to_string();
-        assert!(err2.contains("[E_BLOCKS_OUTER_LINE_BOUNDS]") && err2.contains("blocks[j]"), "{err2}");
+        assert!(
+            err2.contains("[E_BLOCKS_OUTER_LINE_BOUNDS]") && err2.contains("blocks[j]"),
+            "{err2}"
+        );
 
         let mut verify_none = call_args(json!({
             "edits": [{ "path": "src/a.rs", "target": "a", "replacement": "b" }],
@@ -4932,7 +6772,10 @@ mod tests {
         let err3 = validate_and_prepare_mcp_args("olem_apply", &mut verify_none)
             .unwrap_err()
             .to_string();
-        assert!(err3.contains("[E_INVALID_VERIFY_SCOPE]") && err3.contains("omit the 'verify' field"), "{err3}");
+        assert!(
+            err3.contains("[E_INVALID_VERIFY_SCOPE]") && err3.contains("omit the 'verify' field"),
+            "{err3}"
+        );
 
         let mut impact_queries = call_args(json!({
             "queries": [{ "kind": "lexical", "pattern": "foo" }]
@@ -4940,13 +6783,20 @@ mod tests {
         let err4 = validate_and_prepare_mcp_args("olem_impact", &mut impact_queries)
             .unwrap_err()
             .to_string();
-        assert!(err4.contains("[E_WRONG_TOOL_FOR_QUERIES]") && err4.contains("olem_explore"), "{err4}");
+        assert!(
+            err4.contains("[E_WRONG_TOOL_FOR_QUERIES]") && err4.contains("olem_explore"),
+            "{err4}"
+        );
     }
 
     #[test]
     fn code_mode_post_serialization_enforces_host_and_user_budgets_with_valid_json() {
         let mk_resp = |output: String, error: Option<String>| olem_proto::CodeModeResponse {
-            status: if error.is_some() { CodeModeStatus::RuntimeError } else { CodeModeStatus::Ok },
+            status: if error.is_some() {
+                CodeModeStatus::RuntimeError
+            } else {
+                CodeModeStatus::Ok
+            },
             output,
             truncated: false,
             js_heap_peak_bytes: 12_345,
@@ -4964,7 +6814,11 @@ mod tests {
             HostKind::Dsh.total_inline_cap_bytes(),
         )
         .unwrap();
-        assert!(!err1 && s1.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES, "len={}", s1.len());
+        assert!(
+            !err1 && s1.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES,
+            "len={}",
+            s1.len()
+        );
         let p1: olem_proto::CodeModeResponse = serde_json::from_str(&s1).unwrap();
         assert!(p1.truncated && !p1.output.is_empty());
 
@@ -4975,9 +6829,17 @@ mod tests {
             HostKind::Dsh.total_inline_cap_bytes(),
         )
         .unwrap();
-        assert!(s2.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES, "escaped quotes exceeded host budget: len={}", s2.len());
+        assert!(
+            s2.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES,
+            "escaped quotes exceeded host budget: len={}",
+            s2.len()
+        );
         let p2: olem_proto::CodeModeResponse = serde_json::from_str(&s2).unwrap();
-        assert!(p2.truncated && p2.output.len() * 2 <= olem_sandbox::DEFAULT_MAX_OUTPUT_BYTES && p2.output.chars().all(|c| c == '"'));
+        assert!(
+            p2.truncated
+                && p2.output.len() * 2 <= olem_sandbox::DEFAULT_MAX_OUTPUT_BYTES
+                && p2.output.chars().all(|c| c == '"')
+        );
 
         // 3. Multi-byte Chinese UTF-8 + newlines + tabs on Antigravity (9,500 B) and Claude (46,000 B)
         let mixed = "中文行测试\t\"引用\"\n".repeat(2_000);
@@ -4991,7 +6853,11 @@ mod tests {
                 host.total_inline_cap_bytes(),
             )
             .unwrap();
-            assert!(s.len() <= expected_cap, "{host:?} len={} > {expected_cap}", s.len());
+            assert!(
+                s.len() <= expected_cap,
+                "{host:?} len={} > {expected_cap}",
+                s.len()
+            );
             let parsed: olem_proto::CodeModeResponse = serde_json::from_str(&s).unwrap();
             assert!(parsed.truncated);
         }
@@ -5028,12 +6894,23 @@ mod tests {
             Some(400),
         )
         .unwrap();
-        assert!(err4 && s4.len() <= 400, "small host envelope cap exceeded: len={} json={s4}", s4.len());
-        assert!(!s4.contains("ghp_1234567890"), "secret leaked in code_mode error: {s4}");
+        assert!(
+            err4 && s4.len() <= 400,
+            "small host envelope cap exceeded: len={} json={s4}",
+            s4.len()
+        );
+        assert!(
+            !s4.contains("ghp_1234567890"),
+            "secret leaked in code_mode error: {s4}"
+        );
         let p4: olem_proto::CodeModeResponse = serde_json::from_str(&s4).unwrap();
         assert_eq!(p4.status, CodeModeStatus::RuntimeError);
         assert!(p4.truncated);
-        assert!(p4.error.as_deref().is_some_and(|e| e.contains("TypeError:")));
+        assert!(
+            p4.error
+                .as_deref()
+                .is_some_and(|e| e.contains("TypeError:"))
+        );
     }
 
     #[test]
@@ -5050,7 +6927,10 @@ mod tests {
             scope: None,
         };
         let rendered_full = render_slice_section(&full_slice);
-        assert!(rendered_full.contains("(full 1-4/4L, rev=bfe684)"), "{rendered_full}");
+        assert!(
+            rendered_full.contains("(full 1-4/4L, rev=bfe684)"),
+            "{rendered_full}"
+        );
 
         let mut resp = ImpactResponse {
             exact_edges: vec![],
@@ -5073,7 +6953,10 @@ mod tests {
                 total_lines: 20,
                 cache_hit: false,
                 saved_bytes: 0,
-                content: (1..=20).map(|i| format!("{i}|pub fn line_{i}_padding_text() {{}}")).collect::<Vec<_>>().join("\n"),
+                content: (1..=20)
+                    .map(|i| format!("{i}|pub fn line_{i}_padding_text() {{}}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 rev: Some("a1b2c3".into()),
                 scope: None,
             }],
@@ -5085,15 +6968,30 @@ mod tests {
             duration_ms: 1,
         };
         let uncapped = render_impact_u_shaped(&resp);
-        assert!(uncapped.contains("verify schema/type coupling before co-editing"), "{uncapped}");
-        assert!(uncapped.contains("src/big.rs (full L1-20/20, rev=a1b2c3)"), "{uncapped}");
+        assert!(
+            uncapped.contains("verify schema/type coupling before co-editing"),
+            "{uncapped}"
+        );
+        assert!(
+            uncapped.contains("src/big.rs (full L1-20/20, rev=a1b2c3)"),
+            "{uncapped}"
+        );
 
         let capped_partial = render_impact_u_shaped_capped(&resp, 720);
-        assert!(capped_partial.contains("(partial 1-"), "budget-trimmed full slice must downgrade to partial: {capped_partial}");
-        assert!(!capped_partial.contains("(full L1-20/20"), "prelude must reflect partial delivery: {capped_partial}");
+        assert!(
+            capped_partial.contains("(partial 1-"),
+            "budget-trimmed full slice must downgrade to partial: {capped_partial}"
+        );
+        assert!(
+            !capped_partial.contains("(full L1-20/20"),
+            "prelude must reflect partial delivery: {capped_partial}"
+        );
 
         let capped_zero = render_impact_u_shaped_capped(&resp, 400);
-        assert!(capped_zero.contains("(partial 0/20L"), "0-line slice must not claim full coverage: {capped_zero}");
+        assert!(
+            capped_zero.contains("(partial 0/20L"),
+            "0-line slice must not claim full coverage: {capped_zero}"
+        );
         assert!(!capped_zero.contains("(full "), "{capped_zero}");
         resp.caller_slices.clear();
     }
@@ -5174,10 +7072,31 @@ mod tests {
             duration_ms: 1,
         };
         let rendered = render_impact_u_shaped(&resp);
-        assert!(rendered.contains("handle_single [0 downstream callers]"), "{rendered}");
-        assert!(rendered.contains("exhaustive 1-hop & 2-hop workspace callers covered"), "{rendered}");
-        assert!(!rendered.contains("e.g. 7979113"), "pure function query should omit co-change commit diff bloat: {rendered}");
-        assert!(!rendered.contains("[schema_sync] migrations/002.sql"), "{rendered}");
+        assert!(
+            rendered.contains("handle_single [0 downstream callers]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("exhaustive 1-hop & 2-hop workspace callers covered"),
+            "{rendered}"
+        );
+        // 1b. Large target file attached via partial slices covering all edge lines still qualifies as exhaustive.
+        let mut partial_target = resp.clone();
+        partial_target.caller_slices[0].end_line = 64;
+        partial_target.caller_slices[0].total_lines = 400;
+        let partial_rendered = render_impact_u_shaped(&partial_target);
+        assert!(
+            partial_rendered.contains("exhaustive 1-hop & 2-hop workspace callers covered (unshown lines/files have 0 references)"),
+            "partial target slice covering edge line 18 must still report exhaustive coverage: {partial_rendered}"
+        );
+        assert!(
+            !rendered.contains("e.g. 7979113"),
+            "pure function query should omit co-change commit diff bloat: {rendered}"
+        );
+        assert!(
+            !rendered.contains("[schema_sync] migrations/002.sql"),
+            "{rendered}"
+        );
         assert!(rendered.contains("`cargo test --lib`"), "{rendered}");
 
         // 2. Failing verify strips `running 0 tests` noise and redundant FallbackBacktraceSlice block.
@@ -5216,7 +7135,10 @@ mod tests {
         .unwrap();
         let v_txt = render_verify_mcp_text(&v);
         assert!(!v_txt.contains("running 0 tests"), "{v_txt}");
-        assert!(!v_txt.contains("diagnostic (FallbackBacktraceSlice)"), "{v_txt}");
+        assert!(
+            !v_txt.contains("diagnostic (FallbackBacktraceSlice)"),
+            "{v_txt}"
+        );
         assert!(v_txt.contains("panicked at tests/t.rs:7:5:"), "{v_txt}");
 
         // 3. `*sandbox*` directory-segment matching, bare crate sub_path fallback, and git-ignored `.env` audit.
@@ -5224,9 +7146,17 @@ mod tests {
         let root = dir.path();
         git_ok(root, &["init", "-q"]);
         std::fs::write(root.join(".gitignore"), ".env\n").unwrap();
-        std::fs::write(root.join(".env"), "APP_TIMEOUT=30s\nSTRIPE_SECRET_KEY=sk_live_secret123456789\n").unwrap();
+        std::fs::write(
+            root.join(".env"),
+            "APP_TIMEOUT=30s\nSTRIPE_SECRET_KEY=sk_live_secret123456789\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(root.join("crates/olem-sandbox/src")).unwrap();
-        std::fs::write(root.join("crates/olem-sandbox/src/worker.rs"), "pub const DEFAULT_COOP_TIMEOUT_MS: u64 = 500;\n").unwrap();
+        std::fs::write(
+            root.join("crates/olem-sandbox/src/worker.rs"),
+            "pub const DEFAULT_COOP_TIMEOUT_MS: u64 = 500;\n",
+        )
+        .unwrap();
         let exp_req: olem_proto::ExploreRequest = serde_json::from_value(json!({
             "queries": [
                 { "kind": "files", "pattern": "*sandbox*" },
@@ -5235,9 +7165,16 @@ mod tests {
         }))
         .unwrap();
         let exp = olem_graph::execute_explore(root, &exp_req).unwrap();
-        assert!(exp.redacted_paths.contains(&".env".to_string()), "{:?}", exp.redacted_paths);
+        assert!(
+            exp.redacted_paths.contains(&".env".to_string()),
+            "{:?}",
+            exp.redacted_paths
+        );
         let exp_txt = render_explore_mcp_text_for_root(&exp, Some(root));
-        assert!(exp_txt.contains("crates/olem-sandbox/src/worker.rs"), "{exp_txt}");
+        assert!(
+            exp_txt.contains("crates/olem-sandbox/src/worker.rs"),
+            "{exp_txt}"
+        );
         assert!(exp_txt.contains("DEFAULT_COOP_TIMEOUT_MS"), "{exp_txt}");
         assert!(exp_txt.contains(".env (present on disk; untracked, git-ignored; omitted from files/git listings & values withheld; keys: APP_TIMEOUT, STRIPE_SECRET_KEY)"), "{exp_txt}");
         assert!(!exp_txt.contains("sk_live_secret"), "{exp_txt}");
@@ -5269,7 +7206,10 @@ mod tests {
             HostKind::Dsh,
         );
         let outcome = srv
-            .handle_tool_call("olem_apply", call_args(json!({ "edits": edits, "verify": "full" })))
+            .handle_tool_call(
+                "olem_apply",
+                call_args(json!({ "edits": edits, "verify": "full" })),
+            )
             .await;
         let McpCallOutcome::ToolError(text) = outcome else {
             panic!("inline verify failure must set MCP isError=true, got {outcome:?}");
@@ -5289,7 +7229,9 @@ mod tests {
         assert!(first_window.contains("verify FAILED:"));
         assert!(first_window.contains("details: olem status --op "));
         let fail_offset = first_window.find("verify FAILED:").unwrap();
-        let file_offset = first_window.find("  packages/module_").unwrap_or(usize::MAX);
+        let file_offset = first_window
+            .find("  packages/module_")
+            .unwrap_or(usize::MAX);
         assert!(
             fail_offset < file_offset,
             "verify failure ({fail_offset}) must precede committed file list ({file_offset})"
@@ -5303,7 +7245,9 @@ mod tests {
                 })),
             )
             .await;
-        assert!(matches!(blank_rev, McpCallOutcome::ToolError(ref m) if m.contains("[E_INVALID_REV]")));
+        assert!(
+            matches!(blank_rev, McpCallOutcome::ToolError(ref m) if m.contains("[E_INVALID_REV]"))
+        );
 
         let aborted = srv
             .handle_tool_call(
@@ -5317,7 +7261,9 @@ mod tests {
         let McpCallOutcome::ToolError(aborted_txt) = aborted else {
             panic!("expected ToolError on aborted apply");
         };
-        assert!(aborted_txt.starts_with("aborted_conflict 0 file(s) [disk=not_written, verify=skipped_edit_aborted]"));
+        assert!(aborted_txt.starts_with(
+            "aborted_conflict 0 file(s) [disk=not_written, verify=skipped_edit_aborted]"
+        ));
         assert!(aborted_txt.contains("disk_state: 0 files modified on disk"));
     }
 
@@ -5335,15 +7281,26 @@ mod tests {
         let McpCallOutcome::Ok(ok_explicit) = srv
             .handle_tool_call(
                 "olem_verify",
-                call_args(json!({ "scope": "full", "commands": ["python3 -c \"print('compile ok')\""] })),
+                call_args(
+                    json!({ "scope": "full", "commands": ["python3 -c \"print('compile ok')\""] }),
+                ),
             )
             .await
         else {
             panic!("explicit check command should succeed");
         };
-        assert!(ok_explicit.contains("verify PASSED (explicit commands only)"), "{ok_explicit}");
-        assert!(ok_explicit.contains("verified=explicit_commands"), "{ok_explicit}");
-        assert!(!ok_explicit.contains("full scope verified"), "{ok_explicit}");
+        assert!(
+            ok_explicit.contains("verify PASSED (explicit commands only)"),
+            "{ok_explicit}"
+        );
+        assert!(
+            ok_explicit.contains("verified=explicit_commands"),
+            "{ok_explicit}"
+        );
+        assert!(
+            !ok_explicit.contains("full scope verified"),
+            "{ok_explicit}"
+        );
 
         let zero_out = srv
             .handle_tool_call(
@@ -5354,7 +7311,10 @@ mod tests {
         let McpCallOutcome::ToolError(zero_txt) = zero_out else {
             panic!("0-test explicit test command must return ToolError, got {zero_out:?}");
         };
-        assert!(zero_txt.contains("[E_ZERO_TESTS_MATCHED]") && zero_txt.contains("tests=0"), "{zero_txt}");
+        assert!(
+            zero_txt.contains("[E_ZERO_TESTS_MATCHED]") && zero_txt.contains("tests=0"),
+            "{zero_txt}"
+        );
     }
 
     #[tokio::test]
@@ -5364,7 +7324,19 @@ mod tests {
         git_ok(root, &["init", "-q"]);
         std::fs::write(root.join(".env"), "SECRET_ONE=super_secret_val_1\n").unwrap();
         git_ok(root, &["add", ".env"]);
-        git_ok(root, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "commit env"]);
+        git_ok(
+            root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "commit env",
+            ],
+        );
         std::fs::write(root.join(".gitignore"), ".env\n.env.local\n").unwrap();
         std::fs::write(root.join(".env.local"), "LOCAL_TOKEN=super_secret_val_2\n").unwrap();
         std::fs::write(root.join(".env.staging"), "STAGING_PORT=8080\n").unwrap();
@@ -5377,18 +7349,33 @@ mod tests {
             economic_budget: true,
             ..Default::default()
         };
-        let resp = engine.explore_with_session(req, Some("dotenv-bench")).await.unwrap();
+        let resp = engine
+            .explore_with_session(req, Some("dotenv-bench"))
+            .await
+            .unwrap();
         let rendered = render_explore_mcp_text_for_root(&resp, Some(root));
 
         let serialized_resp = serde_json::to_string(&resp).unwrap();
-        assert!(!serialized_resp.contains("super_secret_val_1") && !serialized_resp.contains("super_secret_val_2"));
-        assert!(resp.redacted_section.is_some(), "redacted_section must be precomputed once on ExploreResponse");
+        assert!(
+            !serialized_resp.contains("super_secret_val_1")
+                && !serialized_resp.contains("super_secret_val_2")
+        );
+        assert!(
+            resp.redacted_section.is_some(),
+            "redacted_section must be precomputed once on ExploreResponse"
+        );
         assert!(
             rendered.contains(".env (present on disk; git-tracked in index & HEAD, git-ignored;"),
             "tracked file matching .gitignore must report both states: {rendered}"
         );
-        assert!(rendered.contains(".env.local (present on disk; untracked, git-ignored;"), "{rendered}");
-        assert!(rendered.contains(".env.staging (present on disk; untracked, not in .gitignore;"), "{rendered}");
+        assert!(
+            rendered.contains(".env.local (present on disk; untracked, git-ignored;"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(".env.staging (present on disk; untracked, not in .gitignore;"),
+            "{rendered}"
+        );
         engine.shutdown().await;
     }
 
@@ -5432,7 +7419,8 @@ mod tests {
                     let gpaths = crate::installer::GlobalHostPaths::under_home(dir.path());
                     let fake_bin = dir.path().join("fake-olem");
                     std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
-                    crate::installer::install_codex_global(&gpaths, &fake_bin, mode, false).unwrap();
+                    crate::installer::install_codex_global(&gpaths, &fake_bin, mode, false)
+                        .unwrap();
                     std::fs::read_to_string(gpaths.codex_dir.join("AGENTS.md")).unwrap()
                 } else {
                     let opts = crate::installer::InstallOptions {
@@ -5503,10 +7491,16 @@ mod tests {
                 }
 
                 for (engine_label, calls) in call_sets {
-                    assert_eq!(calls.len(), snippets.len(), "{engine_label} call count mismatch");
+                    assert_eq!(
+                        calls.len(),
+                        snippets.len(),
+                        "{engine_label} call count mismatch"
+                    );
                     let mut called_short_names: Vec<String> = Vec::new();
                     for (full_name, arg_val) in calls {
-                        let short = full_name.strip_prefix("mcp__olem__").expect("mcp__olem__ prefix");
+                        let short = full_name
+                            .strip_prefix("mcp__olem__")
+                            .expect("mcp__olem__ prefix");
                         called_short_names.push(short.to_string());
                         let raw_obj = arg_val.as_object().expect("object args");
                         if is_global {
@@ -5522,16 +7516,23 @@ mod tests {
                             );
                         }
                         if short == "olem_verify" {
-                            let sc = raw_obj.get("scope").and_then(Value::as_str).expect("scope must be string, not bitwise-OR number");
+                            let sc = raw_obj
+                                .get("scope")
+                                .and_then(Value::as_str)
+                                .expect("scope must be string, not bitwise-OR number");
                             assert!(matches!(sc, "affected" | "full"), "invalid scope {sc}");
                         }
                         if short == "olem_apply" {
-                            let vf = raw_obj.get("verify").and_then(Value::as_str).expect("verify must be string, not bitwise-OR number");
+                            let vf = raw_obj
+                                .get("verify")
+                                .and_then(Value::as_str)
+                                .expect("verify must be string, not bitwise-OR number");
                             assert!(matches!(vf, "affected" | "full"), "invalid verify {vf}");
                         }
                         let mut obj = raw_obj.clone();
-                        validate_and_prepare_mcp_args(short, &mut obj)
-                            .unwrap_or_else(|e| panic!("{engine_label} {short} failed MCP validation: {e} ({obj:?})"));
+                        validate_and_prepare_mcp_args(short, &mut obj).unwrap_or_else(|e| {
+                            panic!("{engine_label} {short} failed MCP validation: {e} ({obj:?})")
+                        });
                         let prepared = Value::Object(obj);
                         match short {
                             "olem_verify" => {
@@ -5559,8 +7560,12 @@ mod tests {
                         }
                     }
                     let expected_set: HashSet<&str> = expected_tools.iter().copied().collect();
-                    let actual_set: HashSet<&str> = called_short_names.iter().map(String::as_str).collect();
-                    assert_eq!(actual_set, expected_set, "{engine_label} active tool coverage mismatch");
+                    let actual_set: HashSet<&str> =
+                        called_short_names.iter().map(String::as_str).collect();
+                    assert_eq!(
+                        actual_set, expected_set,
+                        "{engine_label} active tool coverage mismatch"
+                    );
                 }
             }
         }
@@ -5618,13 +7623,17 @@ mod tests {
             // must NOT be falsely deduplicated as a cache hit on a subsequent read.
             if total_lines == 92 {
                 let McpCallOutcome::Ok(mid_read) = srv
-                    .handle_tool_call("olem_explore", call_args(json!({ "read_files": ["src/lib.rs:35-50"] })))
+                    .handle_tool_call(
+                        "olem_explore",
+                        call_args(json!({ "read_files": ["src/lib.rs:35-50"] })),
+                    )
                     .await
                 else {
                     panic!("expected Ok explore on uncovered middle lines");
                 };
                 assert!(
-                    mid_read.contains("// line 40") && !mid_read.contains("Verified identical on disk"),
+                    mid_read.contains("// line 40")
+                        && !mid_read.contains("Verified identical on disk"),
                     "uncovered middle lines must be delivered raw: {mid_read}"
                 );
             }
@@ -5634,7 +7643,11 @@ mod tests {
         let root2 = dir2.path();
         std::fs::create_dir_all(root2.join("src")).unwrap();
         std::fs::create_dir_all(root2.join("tests")).unwrap();
-        std::fs::write(root2.join("src/target.rs"), "pub fn core_api() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            root2.join("src/target.rs"),
+            "pub fn core_api() -> i32 { 1 }\n",
+        )
+        .unwrap();
         for i in 0..6 {
             std::fs::write(
                 root2.join(format!("src/caller_{i}.rs")),
@@ -5642,7 +7655,11 @@ mod tests {
             )
             .unwrap();
         }
-        std::fs::write(root2.join("tests/core_it.rs"), "#[test] fn t() { assert_eq!(1, 1); }\n").unwrap();
+        std::fs::write(
+            root2.join("tests/core_it.rs"),
+            "#[test] fn t() { assert_eq!(1, 1); }\n",
+        )
+        .unwrap();
         let mut edges = Vec::new();
         for i in 0..3 {
             edges.push(olem_proto::SemanticEdge {
@@ -5756,16 +7773,25 @@ mod tests {
     fn monorepo_l0_covers_all_9_packages_skipping_stubs_and_oversized_files() {
         let dir = tempdir().unwrap();
         let root = dir.path();
-        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
         for idx in 0..9 {
             let pkg = format!("pkg-{idx}");
             let src = root.join("crates").join(&pkg).join("src");
             std::fs::create_dir_all(&src).unwrap();
             std::fs::write(src.join("lib.rs"), "pub mod core;\npub mod tiny;\n").unwrap();
             std::fs::write(src.join("tiny.rs"), "pub fn helper() -> i32 { 1 }\n").unwrap();
-            let mut body = format!("pub const DEFAULT_LIMIT_{idx}: usize = {};\n", (idx + 1) * 64);
+            let mut body = format!(
+                "pub const DEFAULT_LIMIT_{idx}: usize = {};\n",
+                (idx + 1) * 64
+            );
             for line_no in 0..40 {
-                body.push_str(&format!("pub fn work_{idx}_{line_no}() -> usize {{ DEFAULT_LIMIT_{idx} }}\n"));
+                body.push_str(&format!(
+                    "pub fn work_{idx}_{line_no}() -> usize {{ DEFAULT_LIMIT_{idx} }}\n"
+                ));
             }
             std::fs::write(src.join("core.rs"), body).unwrap();
             if idx == 4 {
@@ -5809,9 +7835,14 @@ mod tests {
         for (idx, cname) in caller_names.iter().enumerate() {
             let mut body = String::from("use crate::core::fee_calc;\n");
             for i in 1..=36 {
-                body.push_str(&format!("pub fn step_{idx}_{i}(x: i64) -> i64 {{ x + {} }}\n", idx * 100 + i));
+                body.push_str(&format!(
+                    "pub fn step_{idx}_{i}(x: i64) -> i64 {{ x + {} }}\n",
+                    idx * 100 + i
+                ));
             }
-            body.push_str(&format!("pub fn invoke_{idx}(x: i64) -> i64 {{ fee_calc(x) }}\n"));
+            body.push_str(&format!(
+                "pub fn invoke_{idx}(x: i64) -> i64 {{ fee_calc(x) }}\n"
+            ));
             assert!(body.len() <= 3_500, "{cname} len={}", body.len());
             std::fs::write(root.join(pkg_rel).join(format!("{cname}.rs")), body).unwrap();
         }
@@ -5822,7 +7853,9 @@ mod tests {
         let test_rel_file = format!("{test_rel_dir}/deeply_nested_settlement_integration_test.rs");
         let mut test_body = String::from("use reconcile_demo::core::fee_calc;\n");
         for i in 1..=22 {
-            test_body.push_str(&format!("fn helper_case_{i}(v: i64) -> i64 {{ v + {i} }}\n"));
+            test_body.push_str(&format!(
+                "fn helper_case_{i}(v: i64) -> i64 {{ v + {i} }}\n"
+            ));
         }
         test_body.push_str("#[test]\nfn fee_calc_roundtrip() { assert_eq!(fee_calc(5), 15); }\n");
         assert!(test_body.len() <= 3_500);
@@ -5863,15 +7896,21 @@ mod tests {
             if !impact_txt.contains(&format!("=== Slice {test_rel_file}:")) {
                 return test_rel_file.clone();
             }
-            panic!("expected at least one partially trimmed or omitted slice under DSH 7,700 B cap:\n{impact_txt}");
+            panic!(
+                "expected at least one partially trimmed or omitted slice under DSH 7,700 B cap:\n{impact_txt}"
+            );
         };
 
         let engine = OlemEngine::open(&root).unwrap();
 
         // 1. Direct backend under tight DSH cap (7,700 B)
-        let direct_srv = OlemMcpServer::direct_with_options(engine.clone(), OlemMode::Full, HostKind::Dsh);
+        let direct_srv =
+            OlemMcpServer::direct_with_options(engine.clone(), OlemMode::Full, HostKind::Dsh);
         let impact_direct = direct_srv
-            .invoke_tool_json("olem_impact", json!({ "paths": [&core_rel], "symbols": ["fee_calc"] }))
+            .invoke_tool_json(
+                "olem_impact",
+                json!({ "paths": [&core_rel], "symbols": ["fee_calc"] }),
+            )
             .await
             .unwrap();
         assert!(impact_direct.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES);
@@ -5898,7 +7937,10 @@ mod tests {
         )
         .with_explicit_default_root(true);
         let impact_dyn = dyn_direct_srv
-            .invoke_tool_json("olem_impact", json!({ "paths": [&core_rel], "symbols": ["fee_calc"] }))
+            .invoke_tool_json(
+                "olem_impact",
+                json!({ "paths": [&core_rel], "symbols": ["fee_calc"] }),
+            )
             .await
             .unwrap();
         let omitted_dyn = find_omitted_spec(&impact_dyn);
@@ -5916,7 +7958,10 @@ mod tests {
         let daemon_srv = crate::daemon::DaemonServer::new(engine.clone(), sock.clone());
         let daemon_task = tokio::spawn(daemon_srv.serve());
         for _ in 0..80 {
-            if matches!(DaemonClient::send(&sock, &DaemonRequest::Ping).await, Ok(DaemonResponse::Pong { .. })) {
+            if matches!(
+                DaemonClient::send(&sock, &DaemonRequest::Ping).await,
+                Ok(DaemonResponse::Pong { .. })
+            ) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -5929,7 +7974,10 @@ mod tests {
             HostKind::Dsh,
         );
         let impact_ipc = ipc_srv
-            .invoke_tool_json("olem_impact", json!({ "paths": [&core_rel], "symbols": ["fee_calc"] }))
+            .invoke_tool_json(
+                "olem_impact",
+                json!({ "paths": [&core_rel], "symbols": ["fee_calc"] }),
+            )
             .await
             .unwrap();
         let omitted_ipc = find_omitted_spec(&impact_ipc);
@@ -6053,8 +8101,10 @@ mod tests {
         assert_eq!(b1.len(), 2);
         assert!(b2.is_empty());
 
-        let out = srv.read_followup_slice_requests(&root, primary_only, 6_000).await;
-        assert_eq!(out.len(), 2);
+        let out = srv
+            .read_followup_slice_requests(&root, primary_only, 6_000)
+            .await;
+        assert_eq!(out.slices.len(), 2);
         assert_eq!(
             srv.session_followup_batch_calls(),
             (1, 0),
@@ -6085,7 +8135,7 @@ mod tests {
         let [mb1, mb2] = OlemMcpServer::partition_followup_slice_batches(mixed.clone());
         assert_eq!((mb1.len(), mb2.len()), (2, 1));
         let out_mixed = srv.read_followup_slice_requests(&root, mixed, 6_000).await;
-        assert_eq!(out_mixed.len(), 3);
+        assert_eq!(out_mixed.slices.len(), 3);
         assert_eq!(srv.session_followup_batch_calls(), (2, 1));
         engine.shutdown().await;
     }
@@ -6152,5 +8202,112 @@ mod tests {
                 "expected budget omission footer at cap={cap}:\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn mcp_arg_normalization_lifts_query_read_files_fresh_and_edit_verify_without_weakening_m8() {
+        // 1. queries[] kind:"read_files" & kind:"file" lift into top-level read_files/read_slices
+        let mut q_rf = call_args(json!({
+            "queries": [
+                { "kind": "lexical", "pattern": "foo" },
+                { "kind": "read_files", "paths": ["src/a.rs:1-20", "src/b.rs"] },
+                { "kind": "file", "path": "src/c.rs" },
+                { "kind": "slice", "path": "src/d.rs", "start_line": 5, "end_line": 15 }
+            ]
+        }));
+        validate_and_prepare_mcp_args("olem_explore", &mut q_rf).expect("read_files/file lift ok");
+        let exp: ExploreRequest = serde_json::from_value(Value::Object(q_rf)).unwrap();
+        assert_eq!(exp.queries.len(), 1);
+        assert_eq!(exp.read_files, vec!["src/a.rs:1-20", "src/b.rs", "src/c.rs"]);
+        assert_eq!(exp.read_slices.len(), 1);
+        assert_eq!(exp.read_slices[0].path, "src/d.rs");
+        assert_eq!((exp.read_slices[0].start_line, exp.read_slices[0].end_line), (Some(5), Some(15)));
+
+        // 2. Top-level fresh: true propagates to read_files and read_slices
+        let mut top_fresh = call_args(json!({
+            "read_files": ["src/a.rs:1-10", "src/b.rs?fresh"],
+            "read_slices": [{ "path": "src/c.rs", "start_line": 1, "end_line": 5 }],
+            "fresh": true
+        }));
+        validate_and_prepare_mcp_args("olem_explore", &mut top_fresh).expect("top fresh ok");
+        let exp2: ExploreRequest = serde_json::from_value(Value::Object(top_fresh)).unwrap();
+        assert_eq!(exp2.read_files, vec!["src/a.rs:1-10?fresh", "src/b.rs?fresh"]);
+        assert!(exp2.read_slices[0].fresh);
+
+        // 3. Misplaced edits[0].verify lifts to top-level verify and still validates scope
+        let mut edit_v = call_args(json!({
+            "edits": [{ "path": "src/a.rs", "target": "a", "replacement": "b", "verify": "full" }]
+        }));
+        validate_and_prepare_mcp_args("olem_apply", &mut edit_v).expect("edit verify lift ok");
+        let ap: ApplyRequest = serde_json::from_value(Value::Object(edit_v)).unwrap();
+        assert_eq!(ap.verify, Some(VerifyScope::Full));
+
+        let mut bad_edit_v = call_args(json!({
+            "edits": [{ "path": "src/a.rs", "target": "a", "replacement": "b", "verify": "none" }]
+        }));
+        assert!(
+            validate_and_prepare_mcp_args("olem_apply", &mut bad_edit_v)
+                .unwrap_err()
+                .to_string()
+                .contains("[E_INVALID_VERIFY_SCOPE]")
+        );
+
+        // 4. Top-level git_args lifts into queries[] git entry, and symbol + rev edits validate cleanly
+        let mut git_args_req = call_args(json!({
+            "git_args": "status -s"
+        }));
+        validate_and_prepare_mcp_args("olem_explore", &mut git_args_req)
+            .expect("git_args lift ok");
+        let exp3: ExploreRequest = serde_json::from_value(Value::Object(git_args_req)).unwrap();
+        assert_eq!(exp3.queries.len(), 1);
+        assert!(matches!(
+            &exp3.queries[0],
+            olem_proto::ExploreQuery::Git { args } if args == "status -s"
+        ));
+
+        let mut sym_rev = call_args(json!({
+            "edits": [{ "path": "src/a.rs", "symbol": "foo", "rev": "a1b2c3", "replacement": "fn foo() {}" }]
+        }));
+        validate_and_prepare_mcp_args("olem_apply", &mut sym_rev).expect("symbol+rev ok");
+        let ap_sym: ApplyRequest = serde_json::from_value(Value::Object(sym_rev)).unwrap();
+        assert!(matches!(
+            &ap_sym.edits[0],
+            olem_proto::FileEdit::ReplaceSymbolBody { symbol, rev: Some(r), .. } if symbol == "foo" && r == "a1b2c3"
+        ));
+
+        // 4b. scope:"all"/"workspace" on olem_verify and verify:"all" on olem_apply normalize to "full"
+        let mut v_all = call_args(json!({ "scope": "all" }));
+        validate_and_prepare_mcp_args("olem_verify", &mut v_all).expect("scope all ok");
+        let vr: VerifyRequest = serde_json::from_value(Value::Object(v_all)).unwrap();
+        assert_eq!(vr.scope, VerifyScope::Full);
+
+        let mut ap_all = call_args(json!({
+            "edits": [{ "path": "src/a.rs", "target": "a", "replacement": "b" }],
+            "verify": "all"
+        }));
+        validate_and_prepare_mcp_args("olem_apply", &mut ap_all).expect("apply verify all ok");
+        let ap_all_req: ApplyRequest = serde_json::from_value(Value::Object(ap_all)).unwrap();
+        assert_eq!(ap_all_req.verify, Some(VerifyScope::Full));
+
+        // 5. M8 invariants remain strictly enforced: top-level max_results and missing git.args fail
+        let mut unk = call_args(json!({
+            "max_results": 10,
+            "queries": [{ "kind": "lexical", "pattern": "foo" }]
+        }));
+        assert!(
+            validate_and_prepare_mcp_args("olem_explore", &mut unk)
+                .unwrap_err()
+                .to_string()
+                .contains("[E_UNKNOWN_FIELD]")
+        );
+        let mut empty_git = call_args(json!({
+            "queries": [{ "kind": "git" }]
+        }));
+        assert!(
+            validate_and_prepare_mcp_args("olem_explore", &mut empty_git)
+                .unwrap_err()
+                .to_string()
+                .contains("[E_INVALID_QUERY]")
+        );
     }
 }

@@ -14,32 +14,6 @@ const FLIGHT_LOG_ROTATE_BYTES: u64 = 4 * 1024 * 1024;
 static REQ_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DegradeNotice {
-    pub code: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PhaseTimers {
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub queue_ms: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub lock_ms: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub io_ms: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub compute_ms: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub sqlite_ms: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub verify_ms: u32,
-}
-
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlightEntry {
     pub ts_ms: u64,
     pub req_id: u64,
@@ -49,10 +23,8 @@ pub struct FlightEntry {
     pub worktree: String,
     pub status: String,
     pub dur_ms: u64,
-    #[serde(default)]
-    pub phases: PhaseTimers,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub degraded: Vec<DegradeNotice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
 }
@@ -155,7 +127,11 @@ pub fn record_flight(entry: FlightEntry) {
 pub fn recent_flights(limit: usize) -> Vec<FlightEntry> {
     let state = recorder().lock();
     let take = limit.min(state.ring.len());
-    state.ring.range(state.ring.len() - take..).cloned().collect()
+    state
+        .ring
+        .range(state.ring.len() - take..)
+        .cloned()
+        .collect()
 }
 
 pub fn log_daemon_event(level: &str, event: &str, detail: &str) {

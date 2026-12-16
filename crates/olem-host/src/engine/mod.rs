@@ -65,7 +65,10 @@ pub fn verify_status_and_scope_reusable(
             | VerifyStatus::UncoveredZeroTests
             | VerifyStatus::TaintedByConcurrentEdit
     ) && report.is_some_and(|r| {
-        r.snapshot_isolated && !r.input_snapshot_id.is_empty() && !r.plan_id.is_empty() && r.scope == requested
+        r.snapshot_isolated
+            && !r.input_snapshot_id.is_empty()
+            && !r.plan_id.is_empty()
+            && r.scope == requested
     })
 }
 
@@ -87,7 +90,9 @@ pub fn verify_satisfies_requested_scope(
 fn next_op_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     let hex = blake3::hash(format!("{}-{nanos}-{seq}", std::process::id()).as_bytes()).to_hex();
     format!("op-{}", &hex[..12])
 }
@@ -235,8 +240,11 @@ fn remove_committed_receipt(path: &Path, op_id: &str) {
     if let Err(err) = fs::remove_file(path)
         && err.kind() != std::io::ErrorKind::NotFound
     {
-        olem_proto::log_daemon_event("warn", "receipt_cleanup_failed",
-            &format!("op_id={op_id} path={} error={err}", path.display()));
+        olem_proto::log_daemon_event(
+            "warn",
+            "receipt_cleanup_failed",
+            &format!("op_id={op_id} path={} error={err}", path.display()),
+        );
     }
 }
 
@@ -281,10 +289,16 @@ fn read_legacy_tx_committed_record(path: &Path) -> Result<Option<PersistedOpReco
     let raw = match fs::read(path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => anyhow::bail!("failed to read legacy committed receipt '{}': {err}", path.display()),
+        Err(err) => anyhow::bail!(
+            "failed to read legacy committed receipt '{}': {err}",
+            path.display()
+        ),
     };
     let mut rec = serde_json::from_slice::<PersistedOpRecord>(&raw).map_err(|err| {
-        anyhow::anyhow!("failed to decode legacy committed receipt '{}': {err}", path.display())
+        anyhow::anyhow!(
+            "failed to decode legacy committed receipt '{}': {err}",
+            path.display()
+        )
     })?;
     rec.receipt_persisted = false;
     rec.pending_persist_warning = None;
@@ -300,7 +314,9 @@ fn read_tx_committed_record(tx_dir: &Path, op_id: &str) -> Result<Option<Persist
         "failed to validate legacy committed receipt '{}': receipt op_id does not match requested op_id={op_id}",
         path.display()
     );
-    Ok(journal.map(|(_, receipt)| persisted_record_from_tx_receipt(receipt)).or(legacy))
+    Ok(journal
+        .map(|(_, receipt)| persisted_record_from_tx_receipt(receipt))
+        .or(legacy))
 }
 
 fn list_tx_committed_records(tx_dir: &Path) -> Result<Vec<(PathBuf, PersistedOpRecord)>> {
@@ -311,9 +327,14 @@ fn list_tx_committed_records(tx_dir: &Path) -> Result<Vec<(PathBuf, PersistedOpR
     match fs::read_dir(tx_dir) {
         Ok(entries) => {
             for entry in entries {
-                let path = entry.with_context(|| {
-                    format!("failed to read legacy receipt directory entry in '{}'", tx_dir.display())
-                })?.path();
+                let path = entry
+                    .with_context(|| {
+                        format!(
+                            "failed to read legacy receipt directory entry in '{}'",
+                            tx_dir.display()
+                        )
+                    })?
+                    .path();
                 if path.extension().and_then(|ext| ext.to_str()) != Some("receipt") {
                     continue;
                 }
@@ -329,9 +350,16 @@ fn list_tx_committed_records(tx_dir: &Path) -> Result<Vec<(PathBuf, PersistedOpR
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => anyhow::bail!("failed to list legacy committed receipts in '{}': {err}", tx_dir.display()),
+        Err(err) => anyhow::bail!(
+            "failed to list legacy committed receipts in '{}': {err}",
+            tx_dir.display()
+        ),
     }
-    out.sort_by(|a, b| a.1.updated_at_secs.cmp(&b.1.updated_at_secs).then_with(|| a.1.op_id.cmp(&b.1.op_id)));
+    out.sort_by(|a, b| {
+        a.1.updated_at_secs
+            .cmp(&b.1.updated_at_secs)
+            .then_with(|| a.1.op_id.cmp(&b.1.op_id))
+    });
     Ok(out)
 }
 
@@ -346,8 +374,7 @@ fn regular_file_matches_blake3(path: &Path, expected_hex: &str) -> bool {
         return false;
     }
     let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(&mut file).is_ok()
-        && hasher.finalize().to_hex().as_str() == expected_hex
+    hasher.update_reader(&mut file).is_ok() && hasher.finalize().to_hex().as_str() == expected_hex
 }
 
 fn disk_matches_post_apply_hashes(
@@ -372,7 +399,10 @@ fn find_tx_committed_record_by_fingerprint(
         if rec_canon == canon_root
             && rec.edits_fingerprint == edits_fingerprint
             && now.saturating_sub(rec.updated_at_secs) <= IDEMPOTENT_RETRY_WINDOW_SECS
-            && matches!(rec.response.edit_status, EditStatus::Committed | EditStatus::PartiallyCommitted)
+            && matches!(
+                rec.response.edit_status,
+                EditStatus::Committed | EditStatus::PartiallyCommitted
+            )
             && disk_matches_post_apply_hashes(canon_root, &rec.post_apply_hashes)
             && best.as_ref().is_none_or(|curr| is_record_newer(&rec, curr))
         {
@@ -384,7 +414,12 @@ fn find_tx_committed_record_by_fingerprint(
 
 fn is_record_newer(candidate: &PersistedOpRecord, current: &PersistedOpRecord) -> bool {
     let key = |r: &PersistedOpRecord| {
-        (r.verify_attempt, r.state_seq, u8::from(!r.in_progress), r.updated_at_secs)
+        (
+            r.verify_attempt,
+            r.state_seq,
+            u8::from(!r.in_progress),
+            r.updated_at_secs,
+        )
     };
     key(candidate) > key(current)
 }
@@ -406,7 +441,8 @@ impl OpRegistry {
         let id = rec.op_id.clone();
         if let Some(existing) = self.by_id.get(&id) {
             if is_record_newer(existing, &rec)
-                || ((existing.verify_attempt, existing.state_seq) == (rec.verify_attempt, rec.state_seq)
+                || ((existing.verify_attempt, existing.state_seq)
+                    == (rec.verify_attempt, rec.state_seq)
                     && existing.receipt_persisted
                     && !rec.receipt_persisted)
             {
@@ -424,7 +460,15 @@ impl OpRegistry {
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RenderedSize {
+    excluding_path: usize,
+    include_micro_defs: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -432,8 +476,14 @@ struct ReadSpanRecord {
     start_line: usize,
     end_line: usize,
     loaded_at_call: u64,
-    last_hit: Option<(u64, usize, usize)>,
+    /// Only source shown verbatim can be carried across a change in redaction context.
+    verbatim: bool,
+    rendered_size: Option<RenderedSize>,
 }
+
+type ReadKey = (PathBuf, String);
+type ReadRanges = HashMap<ReadKey, Vec<(usize, usize)>>;
+type ReadHistory = HashMap<ReadKey, Vec<ReadSpanRecord>>;
 
 #[derive(Default)]
 struct SessionReadState {
@@ -445,7 +495,29 @@ struct SessionReadState {
     client_pid: Option<u32>,
     parent_pid: Option<u32>,
     host_session_alias: Option<String>,
-    entries: HashMap<(PathBuf, String), Vec<ReadSpanRecord>>,
+    entries: ReadHistory,
+    last_hits: ReadRanges,
+}
+
+impl SessionReadState {
+    fn clear_reads(&mut self, root: Option<&Path>) {
+        self.clear_epoch = self.clear_epoch.wrapping_add(1);
+        if let Some(root) = root {
+            self.entries.retain(|(path, _), _| !path.starts_with(root));
+            self.last_hits
+                .retain(|(path, _), _| !path.starts_with(root));
+        } else {
+            self.entries.clear();
+            self.last_hits.clear();
+        }
+    }
+
+    fn expire_reads(&mut self, now: u64) {
+        if now.saturating_sub(self.last_active_secs) >= DEDUP_SESSION_TTL_SECS {
+            self.clear_reads(None);
+            self.last_active_secs = now;
+        }
+    }
 }
 
 struct SessionShard {
@@ -479,21 +551,38 @@ struct WholeFileShortcut {
     estimated_content_bytes: usize,
 }
 
-struct PendingSliceCommit {
-    session_key: String,
-    canon_root: PathBuf,
-    call_seq: u64,
+struct SessionReadPlan {
+    shard: Arc<SessionShard>,
     observed_clear_epoch: u64,
-    saved_bytes_added: usize,
-    updated_entries: HashMap<(PathBuf, String), Vec<ReadSpanRecord>>,
-    loaded_spans: Vec<((PathBuf, String), usize, usize)>,
+    single_request: Option<(usize, usize, bool)>,
     whole_file_shortcuts: HashMap<usize, WholeFileShortcut>,
     unranged_whole_file_indices: HashSet<usize>,
 }
 
+/// Owned by a single response. No source files or session locks are retained while waiting for IPC.
+pub(crate) struct PendingSliceCommit {
+    shard: Arc<SessionShard>,
+    observed_clear_epoch: u64,
+    loaded: Vec<(String, ReadKey, ReadSpanRecord)>,
+    hits: ReadRanges,
+    peek: bool,
+    saved_bytes: usize,
+    telemetry: Option<ExploreTelemetry>,
+}
+
+struct ExploreTelemetry {
+    worktree_id: String,
+    budget: Option<explore_budget::BudgetReport>,
+    redacted_paths: usize,
+}
+
 type KeyedAsyncLocks = Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
 
-fn weak_async_lock(map: &KeyedAsyncLocks, key: &str, prune_cap: usize) -> Arc<tokio::sync::Mutex<()>> {
+fn weak_async_lock(
+    map: &KeyedAsyncLocks,
+    key: &str,
+    prune_cap: usize,
+) -> Arc<tokio::sync::Mutex<()>> {
     let mut g = map.lock();
     if let Some(existing) = g.get(key).and_then(Weak::upgrade) {
         return existing;
@@ -525,11 +614,60 @@ struct DocCacheEntry {
     last_access_seq: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ExploreFileStamp {
+    len: u64,
+    modified_ns: u128,
+    created_ns: Option<u128>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+pub(super) fn explore_file_stamp(meta: &fs::Metadata) -> Option<ExploreFileStamp> {
+    let modified_ns = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let created_ns = meta
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos());
+    Some(ExploreFileStamp {
+        len: meta.len(),
+        modified_ns,
+        created_ns,
+        #[cfg(unix)]
+        ino: {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        },
+        #[cfg(unix)]
+        ctime_sec: {
+            use std::os::unix::fs::MetadataExt;
+            meta.ctime()
+        },
+        #[cfg(unix)]
+        ctime_nsec: {
+            use std::os::unix::fs::MetadataExt;
+            meta.ctime_nsec()
+        },
+    })
+}
+
 #[derive(Default)]
 pub(super) struct DocDecodeCache {
     access_seq: u64,
-    total_bytes: usize,
+    digest_bytes: usize,
+    stamp_bytes: usize,
     entries: HashMap<(PathBuf, [u8; 32]), DocCacheEntry>,
+    stamp_entries: HashMap<(PathBuf, ExploreFileStamp), DocCacheEntry>,
 }
 
 impl DocDecodeCache {
@@ -539,7 +677,11 @@ impl DocDecodeCache {
             .saturating_add(96)
             .saturating_add(core.text.len())
             .saturating_add(core.hash.len())
-            .saturating_add(core.line_offsets.len().saturating_mul(std::mem::size_of::<usize>()))
+            .saturating_add(
+                core.line_offsets
+                    .len()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
     }
 
     pub(super) fn get(&mut self, canon: &Path, digest: [u8; 32]) -> Option<Arc<CachedDocCore>> {
@@ -547,6 +689,19 @@ impl DocDecodeCache {
         let seq = self.access_seq;
         let key = (canon.to_path_buf(), digest);
         let entry = self.entries.get_mut(&key)?;
+        entry.last_access_seq = seq;
+        Some(Arc::clone(&entry.core))
+    }
+
+    pub(super) fn get_by_stamp(
+        &mut self,
+        canon: &Path,
+        stamp: ExploreFileStamp,
+    ) -> Option<Arc<CachedDocCore>> {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        let seq = self.access_seq;
+        let key = (canon.to_path_buf(), stamp);
+        let entry = self.stamp_entries.get_mut(&key)?;
         entry.last_access_seq = seq;
         Some(Arc::clone(&entry.core))
     }
@@ -560,11 +715,11 @@ impl DocDecodeCache {
         let seq = self.access_seq;
         let key = (canon, digest);
         if let Some(prev) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
+            self.digest_bytes = self.digest_bytes.saturating_sub(prev.approx_bytes);
         }
         while !self.entries.is_empty()
             && (self.entries.len() >= MAX_DOC_CACHE_ENTRIES
-                || self.total_bytes.saturating_add(approx_bytes) > MAX_DOC_CACHE_BYTES)
+                || self.digest_bytes.saturating_add(approx_bytes) > MAX_DOC_CACHE_BYTES)
         {
             let Some(oldest_key) = self
                 .entries
@@ -575,11 +730,54 @@ impl DocDecodeCache {
                 break;
             };
             if let Some(removed) = self.entries.remove(&oldest_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                self.digest_bytes = self.digest_bytes.saturating_sub(removed.approx_bytes);
             }
         }
-        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.digest_bytes = self.digest_bytes.saturating_add(approx_bytes);
         self.entries.insert(
+            key,
+            DocCacheEntry {
+                core,
+                approx_bytes,
+                last_access_seq: seq,
+            },
+        );
+    }
+
+    pub(super) fn insert_stamp(
+        &mut self,
+        canon: PathBuf,
+        stamp: ExploreFileStamp,
+        core: Arc<CachedDocCore>,
+    ) {
+        let approx_bytes = Self::estimate_core_bytes(&canon, &core);
+        if approx_bytes > MAX_DOC_CACHE_BYTES / 2 {
+            return;
+        }
+        self.access_seq = self.access_seq.wrapping_add(1);
+        let seq = self.access_seq;
+        let key = (canon, stamp);
+        if let Some(prev) = self.stamp_entries.remove(&key) {
+            self.stamp_bytes = self.stamp_bytes.saturating_sub(prev.approx_bytes);
+        }
+        while !self.stamp_entries.is_empty()
+            && (self.stamp_entries.len() >= MAX_DOC_CACHE_ENTRIES
+                || self.stamp_bytes.saturating_add(approx_bytes) > MAX_DOC_CACHE_BYTES)
+        {
+            let Some(oldest_key) = self
+                .stamp_entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_access_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.stamp_entries.remove(&oldest_key) {
+                self.stamp_bytes = self.stamp_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
+        self.stamp_bytes = self.stamp_bytes.saturating_add(approx_bytes);
+        self.stamp_entries.insert(
             key,
             DocCacheEntry {
                 core,
@@ -599,6 +797,10 @@ pub struct ExploreIoParseStats {
     pub span_cache_hits: u64,
     pub span_cache_entries: usize,
     pub span_cache_bytes: usize,
+    pub doc_cache_entries: usize,
+    pub doc_cache_bytes: usize,
+    pub stamp_cache_entries: usize,
+    pub stamp_cache_bytes: usize,
 }
 
 struct SpanCacheEntry {
@@ -622,7 +824,11 @@ impl SpanParseCache {
             .sum();
         hash.len()
             .saturating_add(32)
-            .saturating_add(spans.len().saturating_mul(std::mem::size_of::<olem_graph::outline::SymbolSpan>()))
+            .saturating_add(
+                spans
+                    .len()
+                    .saturating_mul(std::mem::size_of::<olem_graph::outline::SymbolSpan>()),
+            )
             .saturating_add(strings)
     }
 
@@ -695,7 +901,9 @@ pub(super) struct ExploreRuntimeMetrics {
 }
 
 fn explore_compute_concurrency() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 16)
+    std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(4, 16)
 }
 
 #[derive(Clone)]
@@ -810,7 +1018,9 @@ impl OlemEngine {
         }
         guard.next_created_seq += 1;
         let shard = Arc::new(SessionShard::new(guard.next_created_seq, now));
-        guard.sessions.insert(session_key.to_string(), Arc::clone(&shard));
+        guard
+            .sessions
+            .insert(session_key.to_string(), Arc::clone(&shard));
         shard
     }
 
@@ -819,7 +1029,11 @@ impl OlemEngine {
     }
 
     pub(super) fn session_read_lock_for(&self, session_key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        weak_async_lock(&self.session_read_locks, session_key, MAX_ACTIVE_DEDUP_SESSIONS * 2)
+        weak_async_lock(
+            &self.session_read_locks,
+            session_key,
+            MAX_ACTIVE_DEDUP_SESSIONS * 2,
+        )
     }
 
     pub fn worktree_root(&self) -> &Path {
@@ -839,6 +1053,15 @@ impl OlemEngine {
             let guard = self.explore_metrics.span_cache.lock();
             (guard.entries.len(), guard.total_bytes)
         };
+        let (doc_cache_entries, doc_cache_bytes, stamp_cache_entries, stamp_cache_bytes) = {
+            let guard = self.explore_metrics.doc_cache.lock();
+            (
+                guard.entries.len(),
+                guard.digest_bytes,
+                guard.stamp_entries.len(),
+                guard.stamp_bytes,
+            )
+        };
         ExploreIoParseStats {
             files_read: self.explore_metrics.files_read.load(Ordering::Relaxed),
             bytes_read: self.explore_metrics.bytes_read.load(Ordering::Relaxed),
@@ -847,6 +1070,10 @@ impl OlemEngine {
             span_cache_hits: self.explore_metrics.span_cache_hits.load(Ordering::Relaxed),
             span_cache_entries,
             span_cache_bytes,
+            doc_cache_entries,
+            doc_cache_bytes,
+            stamp_cache_entries,
+            stamp_cache_bytes,
         }
     }
 
@@ -867,7 +1094,10 @@ impl OlemEngine {
 
     pub fn validate_worktree_root(&self, candidate: &Path) -> Result<PathBuf> {
         let canon = olem_proto::try_normalize_canon_path(candidate).map_err(|_| {
-            anyhow::anyhow!("worktree_root '{}' does not exist or cannot be resolved", candidate.display())
+            anyhow::anyhow!(
+                "worktree_root '{}' does not exist or cannot be resolved",
+                candidate.display()
+            )
         })?;
         if self.repo.is_git_repo {
             let target = discover_repo(&canon);
@@ -907,11 +1137,13 @@ impl OlemEngine {
         parent_pid: Option<u32>,
         host_session_id: Option<String>,
     ) {
-        let canon_wt = fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
+        let canon_wt =
+            fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
         let now = now_secs();
         let shard = self.session_shard_get_or_create(session_id, now, false);
         shard.last_active_secs.store(now, Ordering::Relaxed);
         let mut sess = shard.state.lock();
+        sess.expire_reads(now);
         sess.last_active_secs = now;
         sess.worktree_root = Some(canon_wt);
         if client_pid.is_some() {
@@ -939,34 +1171,31 @@ impl OlemEngine {
         worktree_root: Option<&Path>,
         caller_parent_pid: Option<u32>,
     ) {
-        let canon_wt = worktree_root.map(|wt| fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf()));
-        let clear_one = |sess: &mut SessionReadState| {
-            sess.clear_epoch = sess.clear_epoch.wrapping_add(1);
-            if let Some(ref cwt) = canon_wt {
-                sess.entries.retain(|(p, _), _| !p.starts_with(cwt));
-            } else {
-                sess.entries.clear();
-            }
-        };
+        let canon_wt =
+            worktree_root.map(|wt| fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf()));
+        let clear_one = |sess: &mut SessionReadState| sess.clear_reads(canon_wt.as_deref());
         let matches_wt = |sess: &SessionReadState| -> bool {
             canon_wt.as_ref().is_none_or(|cwt| {
                 sess.worktree_root.as_deref() == Some(cwt.as_path())
                     || sess.entries.keys().any(|(p, _)| p.starts_with(cwt))
             })
         };
-        let unique_pid_match = |shards: &[&Arc<SessionShard>], ppid: u32| -> Option<Arc<SessionShard>> {
-            let mut found: Option<Arc<SessionShard>> = None;
-            for shard in shards {
-                let sess = shard.state.lock();
-                if matches_wt(&sess) && (sess.parent_pid == Some(ppid) || sess.client_pid == Some(ppid)) {
-                    if found.is_some() {
-                        return None;
+        let unique_pid_match =
+            |shards: &[&Arc<SessionShard>], ppid: u32| -> Option<Arc<SessionShard>> {
+                let mut found: Option<Arc<SessionShard>> = None;
+                for shard in shards {
+                    let sess = shard.state.lock();
+                    if matches_wt(&sess)
+                        && (sess.parent_pid == Some(ppid) || sess.client_pid == Some(ppid))
+                    {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some(Arc::clone(shard));
                     }
-                    found = Some(Arc::clone(shard));
                 }
-            }
-            found
-        };
+                found
+            };
 
         if let Some(sid) = session_id {
             if let Some(shard) = self.session_shard_get(sid) {
@@ -1004,7 +1233,9 @@ impl OlemEngine {
                     continue;
                 }
                 let seq = sess.created_seq.max(shard.created_seq);
-                if k != DEFAULT_SESSION_ID && best_non_default.as_ref().is_none_or(|(b, _)| seq < *b) {
+                if k != DEFAULT_SESSION_ID
+                    && best_non_default.as_ref().is_none_or(|(b, _)| seq < *b)
+                {
                     best_non_default = Some((seq, Arc::clone(shard)));
                 }
                 if best_any.as_ref().is_none_or(|(b, _)| seq < *b) {
@@ -1019,7 +1250,8 @@ impl OlemEngine {
             return;
         }
 
-        let snapshot: Vec<Arc<SessionShard>> = self.read_dedup.lock().sessions.values().cloned().collect();
+        let snapshot: Vec<Arc<SessionShard>> =
+            self.read_dedup.lock().sessions.values().cloned().collect();
         let refs: Vec<&Arc<SessionShard>> = snapshot.iter().collect();
         if let Some(ppid) = caller_parent_pid
             && let Some(target) = unique_pid_match(&refs, ppid)
@@ -1034,30 +1266,6 @@ impl OlemEngine {
 
     pub fn total_dedup_saved_bytes(&self) -> usize {
         self.total_dedup_saved_bytes.load(Ordering::Relaxed)
-    }
-
-    pub(super) fn invalidate_stale_read_hashes_on_apply(
-        &self,
-        canon_root: &Path,
-        post_hashes: &BTreeMap<String, String>,
-    ) {
-        if post_hashes.is_empty() {
-            return;
-        }
-        let updated_paths: Vec<(PathBuf, String)> = post_hashes
-            .iter()
-            .map(|(rel, new_hash)| {
-                let abs = canon_root.join(rel);
-                (fs::canonicalize(&abs).unwrap_or(abs), new_hash.clone())
-            })
-            .collect();
-        let shards: Vec<Arc<SessionShard>> = self.read_dedup.lock().sessions.values().cloned().collect();
-        for shard in shards {
-            let mut state = shard.state.lock();
-            for (canon_path, new_hash) in &updated_paths {
-                state.entries.retain(|(p, h), _| !(p == canon_path && h != new_hash));
-            }
-        }
     }
 
     pub async fn shutdown(&self) {
@@ -1087,7 +1295,12 @@ fn record_apply_continuity(wt_repo: &RepoIdentity, resp: &ApplyResponse) {
         file_notes.join(", ")
     );
     if !resp.failed_files.is_empty() {
-        let failed: Vec<&str> = resp.failed_files.iter().take(4).map(|f| f.path.as_str()).collect();
+        let failed: Vec<&str> = resp
+            .failed_files
+            .iter()
+            .take(4)
+            .map(|f| f.path.as_str())
+            .collect();
         note.push_str(&format!(" failed=[{}]", failed.join(", ")));
     }
     append_continuity_entry(wt_repo, &note);
@@ -1149,7 +1362,12 @@ fn parse_range_side(side: &str, placeholders: &[&str], default: usize) -> Option
     if lower.is_empty() || placeholders.contains(&lower.as_str()) {
         return Some(default);
     }
-    side.strip_prefix(['L', 'l']).unwrap_or(side).parse::<usize>().ok()
+    let num = side.strip_prefix(['L', 'l']).unwrap_or(side);
+    match num.parse::<usize>() {
+        Ok(n) => Some(n),
+        Err(_) if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) => Some(usize::MAX),
+        Err(_) => None,
+    }
 }
 
 fn parse_line_range_token(token: &str) -> Option<(usize, usize)> {
@@ -1163,11 +1381,17 @@ fn parse_line_range_token(token: &str) -> Option<(usize, usize)> {
             parse_range_side(e, &["e", "end", "$"], usize::MAX)?,
         ));
     }
-    normalized.trim_start_matches(['L', 'l']).parse::<usize>().ok().map(|n| (n, n))
+    normalized
+        .trim_start_matches(['L', 'l'])
+        .parse::<usize>()
+        .ok()
+        .map(|n| (n, n))
 }
 
 pub(crate) fn parse_read_file_spec(spec: &str) -> SliceRequest {
-    let (spec_clean, fresh) = spec.strip_suffix("?fresh").map_or((spec, false), |s| (s, true));
+    let (spec_clean, fresh) = spec
+        .strip_suffix("?fresh")
+        .map_or((spec, false), |s| (s, true));
     if let Some((path, frag)) = spec_clean.rsplit_once('#')
         && !path.is_empty()
         && !frag.is_empty()
@@ -1214,8 +1438,15 @@ pub(crate) fn parse_read_file_spec(spec: &str) -> SliceRequest {
 }
 
 fn git_head_commit(root: &Path) -> Option<String> {
-    let out = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(root).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    let out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn truncate_chars_engine(s: &str, max_chars: usize) -> String {
@@ -1233,22 +1464,37 @@ fn extract_redacted_error_signature(output: &str) -> String {
         .map(str::trim)
         .find(|l| {
             !l.is_empty()
-                && ["panicked at", "assertion", "error[E", "FAILED", "Error:", "mismatch"]
-                    .iter()
-                    .any(|kw| l.contains(kw))
+                && [
+                    "panicked at",
+                    "assertion",
+                    "error[E",
+                    "FAILED",
+                    "Error:",
+                    "mismatch",
+                ]
+                .iter()
+                .any(|kw| l.contains(kw))
         })
         .or_else(|| output.lines().map(str::trim).find(|l| !l.is_empty()))
         .unwrap_or("verify_failed");
     truncate_chars_engine(&redact_secrets(picked).0, 80)
 }
 
-fn extract_failure_symbols(root: &Path, changed_files: &[String], output: &str) -> Vec<(String, String)> {
+fn extract_failure_symbols(
+    root: &Path,
+    changed_files: &[String],
+    output: &str,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for rel in changed_files {
         let abs = root.join(rel);
         if let Ok(bytes) = olem_proto::read_regular_file(&abs) {
-            let outline = extract_outline(rel, GrammarId::from_path(&abs), &DecodedFile::decode_text(&bytes));
+            let outline = extract_outline(
+                rel,
+                GrammarId::from_path(&abs),
+                &DecodedFile::decode_text(&bytes),
+            );
             for sym in outline.symbols.into_iter().take(4) {
                 if seen.insert((sym.name.clone(), rel.clone())) {
                     out.push((sym.name, rel.clone()));
@@ -1256,7 +1502,10 @@ fn extract_failure_symbols(root: &Path, changed_files: &[String], output: &str) 
             }
         }
     }
-    let fallback_file = changed_files.first().cloned().unwrap_or_else(|| "tests".to_string());
+    let fallback_file = changed_files
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "tests".to_string());
     for line in output.lines() {
         if let Some(rest) = line.trim().strip_prefix("test ")
             && let Some(name) = rest.strip_suffix(" ... FAILED")
@@ -1268,7 +1517,10 @@ fn extract_failure_symbols(root: &Path, changed_files: &[String], output: &str) 
         }
     }
     if out.is_empty() {
-        let file = changed_files.first().cloned().unwrap_or_else(|| "(worktree)".to_string());
+        let file = changed_files
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "(worktree)".to_string());
         out.push(("(worktree)".to_string(), file));
     }
     out

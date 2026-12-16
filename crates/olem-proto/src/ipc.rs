@@ -35,7 +35,10 @@ pub fn write_ipc_frame_sync(
     if payload.is_empty() || payload.len() > max_bytes || payload.len() > u32::MAX as usize {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("IPC frame length {} out of bounds (1..={max_bytes})", payload.len()),
+            format!(
+                "IPC frame length {} out of bounds (1..={max_bytes})",
+                payload.len()
+            ),
         ));
     }
     let header = (payload.len() as u32).to_le_bytes();
@@ -108,7 +111,10 @@ pub async fn write_ipc_frame_async<W: AsyncWrite + Unpin>(
     if payload.is_empty() || payload.len() > max_bytes || payload.len() > u32::MAX as usize {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("IPC frame length {} out of bounds (1..={max_bytes})", payload.len()),
+            format!(
+                "IPC frame length {} out of bounds (1..={max_bytes})",
+                payload.len()
+            ),
         ));
     }
     let header = (payload.len() as u32).to_le_bytes();
@@ -439,7 +445,10 @@ pub fn sweep_stale_ipc_endpoints() -> usize {
             let p = entry.path();
             let lock_p = endpoint_lock_path(&p);
             if lock_p.exists() {
-                let Ok(lf) = std::fs::OpenOptions::new().read(true).write(true).open(&lock_p)
+                let Ok(lf) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_p)
                 else {
                     continue;
                 };
@@ -466,15 +475,10 @@ fn encode_framed_ipc_request(req: &DaemonRequest) -> Result<Vec<u8>> {
     framed.extend_from_slice(&[0u8; 4]);
     serde_json::to_writer(&mut framed, req)?;
     let payload_len = framed.len() - 4;
-    if payload_len == 0
-        || payload_len > MAX_IPC_REQUEST_BYTES
-        || payload_len > u32::MAX as usize
-    {
+    if payload_len == 0 || payload_len > MAX_IPC_REQUEST_BYTES || payload_len > u32::MAX as usize {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!(
-                "IPC frame length {payload_len} out of bounds (1..={MAX_IPC_REQUEST_BYTES})"
-            ),
+            format!("IPC frame length {payload_len} out of bounds (1..={MAX_IPC_REQUEST_BYTES})"),
         )
         .into());
     }
@@ -488,33 +492,37 @@ pub fn send_daemon_sync(
     req: &DaemonRequest,
     timeout: Duration,
 ) -> Result<DaemonResponse> {
-    let framed = encode_framed_ipc_request(req)?;
     #[cfg(unix)]
-    {
-        let mut stream = std::os::unix::net::UnixStream::connect(endpoint)
+    let mut stream = {
+        let stream = std::os::unix::net::UnixStream::connect(endpoint)
             .with_context(|| format!("failed to connect daemon socket {}", endpoint.display()))?;
         let _ = stream.set_write_timeout(Some(timeout));
         let _ = stream.set_read_timeout(Some(timeout));
-
-        stream.write_all(&framed)?;
+        stream
+    };
+    #[cfg(windows)]
+    let mut stream = open_windows_pipe_sync(endpoint, timeout)?;
+    let mut exchange = |request: &DaemonRequest| -> Result<DaemonResponse> {
+        stream.write_all(&encode_framed_ipc_request(request)?)?;
         stream.flush()?;
         let Some(resp_bytes) = read_ipc_frame_sync(&mut stream, MAX_IPC_RESPONSE_BYTES)? else {
             anyhow::bail!("daemon closed connection");
         };
-        let resp: DaemonResponse = serde_json::from_slice(&resp_bytes)?;
-        Ok(resp)
+        Ok(serde_json::from_slice(&resp_bytes)?)
+    };
+    let mut response = exchange(req)?;
+    if let Some(ack) = response.take_explore_ack(req) {
+        match exchange(&ack) {
+            Ok(DaemonResponse::SessionAck { .. }) => {}
+            Ok(_) => crate::log_daemon_event(
+                "warn",
+                "explore_ack_failed",
+                "unexpected acknowledgement response",
+            ),
+            Err(err) => crate::log_daemon_event("warn", "explore_ack_failed", &format!("{err:#}")),
+        }
     }
-    #[cfg(windows)]
-    {
-        let mut file = open_windows_pipe_sync(endpoint, timeout)?;
-        file.write_all(&framed)?;
-        file.flush()?;
-        let Some(resp_bytes) = read_ipc_frame_sync(&mut file, MAX_IPC_RESPONSE_BYTES)? else {
-            anyhow::bail!("daemon closed connection");
-        };
-        let resp: DaemonResponse = serde_json::from_slice(&resp_bytes)?;
-        Ok(resp)
-    }
+    Ok(response)
 }
 
 /// Fire-and-forget synchronous IPC notification used by `<12ms` PreCompact hooks.
@@ -694,9 +702,11 @@ mod tests {
         let mut truncated = Vec::new();
         truncated.extend_from_slice(&(8u32 * 1024 * 1024).to_le_bytes());
         truncated.extend_from_slice(&[b'x'; 32]);
-        let err =
-            read_ipc_frame_sync(&mut std::io::Cursor::new(&truncated), MAX_IPC_RESPONSE_BYTES)
-                .unwrap_err();
+        let err = read_ipc_frame_sync(
+            &mut std::io::Cursor::new(&truncated),
+            MAX_IPC_RESPONSE_BYTES,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
         let mut async_trunc: &[u8] = &truncated;
         let aerr = block_on_ready(read_ipc_frame_async(

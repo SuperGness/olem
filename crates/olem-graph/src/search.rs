@@ -1242,6 +1242,7 @@ pub fn execute_explore_indexed_cancellable(
         summary: None,
         redacted_paths: redacted,
         redacted_section: None,
+        session_commit_token: None,
     })
 }
 

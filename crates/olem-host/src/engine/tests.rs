@@ -3,6 +3,43 @@ use olem_proto::{FileEdit, SliceRequest};
 use tempfile::tempdir;
 
 #[tokio::test]
+async fn expired_read_history_is_not_reused_when_the_same_session_returns() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let engine = OlemEngine::open(root).unwrap();
+    let file = root.join("stale.txt");
+    let body = "a complete previously visible source line\n".repeat(24);
+    fs::write(&file, &body).unwrap();
+    let request = ExploreRequest {
+        read_files: vec!["stale.txt:1-24".into()],
+        ..Default::default()
+    };
+    for sid in ["idle", "reattach"] {
+        engine
+            .explore_with_session(request.clone(), Some(sid))
+            .await
+            .unwrap();
+        let old = now_secs() - DEDUP_SESSION_TTL_SECS;
+        let shard = engine.session_shard_get(sid).unwrap();
+        shard.last_active_secs.store(old, Ordering::Relaxed);
+        shard.state.lock().last_active_secs = old;
+        if sid == "reattach" {
+            engine.register_session_meta(sid, root, None, None, None);
+            fs::write(&file, format!("{body}append\n")).unwrap();
+        }
+        let response = engine
+            .explore_with_session(request.clone(), Some(sid))
+            .await
+            .unwrap();
+        let ExploreResultItem::Slices { slices } = &response.results[0] else {
+            panic!("expected source")
+        };
+        assert!(!slices[0].cache_hit, "expired {sid} history was reused");
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn explore_redacts_secrets_dedups_slices_and_respects_budget_with_dotenv_keys() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -12,7 +49,11 @@ async fn explore_redacts_secrets_dedups_slices_and_respects_budget_with_dotenv_k
         "pub fn greet(name: &str) -> String {\n    let key = \"sk-proj-1234567890abcdefghijklmnopqrstuvwxyzABCD\";\n    format!(\"{name}:{key}\")\n}\n",
     )
     .unwrap();
-    fs::write(root.join(".env"), "DATABASE_URL=postgres://user:pass@host/db\nAPI_KEY=secret123\n").unwrap();
+    fs::write(
+        root.join(".env"),
+        "DATABASE_URL=postgres://user:pass@host/db\nAPI_KEY=secret123\n",
+    )
+    .unwrap();
 
     let engine = OlemEngine::open(root).unwrap();
     let first = engine
@@ -82,7 +123,10 @@ async fn explore_redacts_secrets_dedups_slices_and_respects_budget_with_dotenv_k
         ExploreResultItem::Slices { slices } => slices.iter().any(|s| s.cache_hit),
         _ => false,
     });
-    assert!(has_cache_hit, "expected session dedup cache hit: {second:?}");
+    assert!(
+        has_cache_hit,
+        "expected session dedup cache hit: {second:?}"
+    );
 }
 
 #[tokio::test]
@@ -216,7 +260,10 @@ async fn retry_with_unreadable_receipt_does_not_repeat_edit() {
         first_engine.store.kv_put(&key, "{").await.unwrap();
         assert!(matches!(first_engine.begin_op_verify(&op_id).await,
             VerifyStartOutcome::Unpersisted(message) if message.contains(&op_id)));
-        assert_eq!(first_engine.store.kv_get(&key).await.unwrap().as_deref(), Some("{"));
+        assert_eq!(
+            first_engine.store.kv_get(&key).await.unwrap().as_deref(),
+            Some("{")
+        );
         first_engine.shutdown().await;
 
         let retry_engine = OlemEngine::open(root).unwrap();
@@ -230,7 +277,8 @@ async fn retry_with_unreadable_receipt_does_not_repeat_edit() {
         assert!(error.contains(&op_id), "{error}");
 
         retry_engine.store.kv_put(key, receipt).await.unwrap();
-        let (replayed_id, response, _, reused) = retry_engine.apply_commit_only(req.clone()).await.unwrap();
+        let (replayed_id, response, _, reused) =
+            retry_engine.apply_commit_only(req.clone()).await.unwrap();
         assert_eq!(replayed_id, op_id);
         assert_eq!(response.edit_status, EditStatus::Committed);
         assert!(reused);
@@ -318,10 +366,18 @@ async fn p0_explore_files_and_multiword_token_fallback_work() {
                     saw_glob_file = true;
                 }
                 2 => {
-                    assert!(pattern.ends_with(" [token-fallback]"), "expected fallback tag: {pattern}");
-                    assert!(matches.iter().any(|m| m.line == 2 && m.column == 11), "{matches:?}");
                     assert!(
-                        matches.iter().any(|m| m.path == "src/billing/settlement_batch.rs"),
+                        pattern.ends_with(" [token-fallback]"),
+                        "expected fallback tag: {pattern}"
+                    );
+                    assert!(
+                        matches.iter().any(|m| m.line == 2 && m.column == 11),
+                        "{matches:?}"
+                    );
+                    assert!(
+                        matches
+                            .iter()
+                            .any(|m| m.path == "src/billing/settlement_batch.rs"),
                         "expected multiword fallback hit: {matches:?}"
                     );
                     saw_fallback = true;
@@ -372,7 +428,10 @@ async fn p0_impact_attaches_rev_and_editable_caller_slices() {
     let sl = resp.slice.as_ref().expect("backward slice");
     assert!(sl.rev.as_deref().is_some_and(|r| r.len() == 6));
     let rendered = crate::mcp::render_impact_u_shaped(&resp);
-    assert!(rendered.contains("rev="), "expected rev in rendered impact:\n{rendered}");
+    assert!(
+        rendered.contains("rev="),
+        "expected rev in rendered impact:\n{rendered}"
+    );
     engine.shutdown().await;
 }
 
@@ -452,7 +511,9 @@ async fn explore_skips_host_config_dirs_and_never_displaces_source_definitions()
         ".codex/ must be skipped in default search: {match_paths:?}"
     );
     assert!(
-        !slice_paths.iter().any(|p| p == "AGENTS.md" || p.starts_with(".codex/")),
+        !slice_paths
+            .iter()
+            .any(|p| p == "AGENTS.md" || p.starts_with(".codex/")),
         "host config files must never be auto-attached as decisive slices: {slice_paths:?}"
     );
     assert!(
@@ -484,7 +545,10 @@ fn single_pass_bounded_line_offsets_matches_std_lines_and_enforces_cap() {
     // Tight budget allowing text (10 bytes) + at most 2 usize entries (16 bytes) = 26 bytes:
     // 3-line input ("a\nb\nc\n", len 6, 3 * 8 = 24, 6 + 24 = 30 > 26) must bail immediately.
     let err = super::explore::build_bounded_line_offsets("a\nb\nc\n", 26).unwrap_err();
-    assert!(err.to_string().contains("exceeds explore execution byte limit"));
+    assert!(
+        err.to_string()
+            .contains("exceeds explore execution byte limit")
+    );
 }
 
 #[tokio::test]
@@ -535,8 +599,8 @@ async fn span_parse_cache_reuses_content_hash_and_deferred_followup_slices_read_
     assert_eq!(st1.span_cache_hits, 0);
     assert_eq!(st1.span_cache_entries, 1);
 
-    // 2. Second cross-call symbol/outline lookup re-reads & verifies BLAKE3 content from disk
-    //    but hits SpanParseCache without a second Tree-sitter parse.
+    // 2. Second cross-call symbol/outline lookup validates the unchanged file stamp
+    //    without rereading bytes, then hits SpanParseCache without a second parse.
     let sym_resp = engine
         .explore_with_session(
             ExploreRequest {
@@ -548,9 +612,18 @@ async fn span_parse_cache_reuses_content_hash_and_deferred_followup_slices_read_
         .await
         .unwrap();
     let st2 = engine.explore_io_parse_stats();
-    assert_eq!(st2.files_read, 2, "must still read raw bytes from disk to verify BLAKE3 content");
-    assert_eq!(st2.files_decoded, 1, "DocDecodeCache must skip redundant UTF-8 decode and line-offset scan on matching BLAKE3");
-    assert_eq!(st2.tree_parses, 1, "must reuse parsed SymbolSpans on matching BLAKE3 hash");
+    assert_eq!(
+        st2.files_read, 1,
+        "unchanged file stamp should avoid a second disk read"
+    );
+    assert_eq!(
+        st2.files_decoded, 1,
+        "DocDecodeCache must skip redundant UTF-8 decode and line-offset scan on matching BLAKE3"
+    );
+    assert_eq!(
+        st2.tree_parses, 1,
+        "must reuse parsed SymbolSpans on matching BLAKE3 hash"
+    );
     assert_eq!(st2.span_cache_hits, 1);
     assert!(crate::mcp::render_explore_mcp_text(&sym_resp).contains("pub fn compute"));
 
@@ -585,8 +658,14 @@ async fn span_parse_cache_reuses_content_hash_and_deferred_followup_slices_read_
         .await
         .unwrap();
     let st3 = engine.explore_io_parse_stats();
-    assert_eq!(st3.files_decoded, 2, "same-length content edit must bypass DocDecodeCache and decode once");
-    assert_eq!(st3.tree_parses, 2, "modified file content must bypass stale hash entry and re-parse");
+    assert_eq!(
+        st3.files_decoded, 2,
+        "same-length content edit must bypass DocDecodeCache and decode once"
+    );
+    assert_eq!(
+        st3.tree_parses, 2,
+        "modified file content must bypass stale hash entry and re-parse"
+    );
 
     // 5. Deferred conditional SliceRequest + MCP 2-batch followup timing stats:
     let before_reads = engine.explore_io_parse_stats().files_read;
@@ -610,12 +689,18 @@ async fn span_parse_cache_reuses_content_hash_and_deferred_followup_slices_read_
     );
     assert_eq!(
         after_reads - before_reads,
-        3,
-        "each of the 3 attached files (calc.rs, lib.rs, tall.rs) must be read once by ExploreDocuments"
+        2,
+        "unchanged calc.rs is served by the stamp cache while lib.rs and tall.rs are read"
     );
     // src/calc.rs (<=90L) attached as full, src/tall.rs (96L > 90L) fell back to ranged caller window!
-    assert!(impact_txt.contains("src/calc.rs:L1-L3 (full 1-3/3L"), "expected full primary slice:\n{impact_txt}");
-    assert!(impact_txt.contains("src/tall.rs:L84-L96 (partial 84-96/96L"), "expected fallback partial slice for >90L small-byte file:\n{impact_txt}");
+    assert!(
+        impact_txt.contains("src/calc.rs:L1-L3 (full 1-3/3L"),
+        "expected full primary slice:\n{impact_txt}"
+    );
+    assert!(
+        impact_txt.contains("src/tall.rs:L84-L96 (partial 84-96/96L"),
+        "expected fallback partial slice for >90L small-byte file:\n{impact_txt}"
+    );
 
     // Subsequent olem_explore on the same MCP server session must observe SessionReadMap dedup!
     let followup_explore = srv
@@ -627,7 +712,10 @@ async fn span_parse_cache_reuses_content_hash_and_deferred_followup_slices_read_
         )
         .await
         .unwrap();
-    assert!(followup_explore.contains("[Cache Hit"), "followup slice must register in SessionReadMap:\n{followup_explore}");
+    assert!(
+        followup_explore.contains("[Cache Hit"),
+        "followup slice must register in SessionReadMap:\n{followup_explore}"
+    );
 
     engine.shutdown().await;
 }
@@ -649,7 +737,11 @@ async fn explore_whole_if_small_overlapping_symbol_span_no_duplicate_lines() {
     for i in 126..=140 {
         src.push_str(&format!("// tail {i}\n"));
     }
-    assert!(src.len() <= 3_600, "fixture must stay <= 3600 B: {} B", src.len());
+    assert!(
+        src.len() <= 3_600,
+        "fixture must stay <= 3600 B: {} B",
+        src.len()
+    );
     fs::write(root.join("src/overlap.rs"), src).unwrap();
 
     let engine = OlemEngine::open(root).unwrap();
@@ -694,10 +786,335 @@ async fn explore_whole_if_small_overlapping_symbol_span_no_duplicate_lines() {
             let t = lhs.trim();
             if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
                 let n: usize = t.parse().unwrap();
-                assert!(seen_line_nums.insert(n), "duplicate line prefix {n}| in rendered output:\n{rendered}");
+                assert!(
+                    seen_line_nums.insert(n),
+                    "duplicate line prefix {n}| in rendered output:\n{rendered}"
+                );
             }
         }
     }
-    assert!(seen_line_nums.contains(&1) && seen_line_nums.contains(&110) && seen_line_nums.contains(&125));
+    assert!(
+        seen_line_nums.contains(&1)
+            && seen_line_nums.contains(&110)
+            && seen_line_nums.contains(&125)
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn small_inlined_definition_does_not_auto_attach_redundant_callsite_slices() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("lib.rs"),
+        "\
+pub fn tiny_wrapper(v: i32) -> i32 {
+    v + 1
+}
+
+pub fn caller_a() -> i32 {
+    tiny_wrapper(1)
+}
+
+pub fn caller_b() -> i32 {
+    tiny_wrapper(2)
+}
+",
+    )
+    .unwrap();
+
+    let engine = OlemEngine::open(root).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                economic_budget: true,
+                queries: vec![ExploreQuery::Lexical {
+                    pattern: "tiny_wrapper".into(),
+                    path: Some("lib.rs".into()),
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: Some(false),
+                    output_mode: None,
+                    max_results: None,
+                }],
+                ..Default::default()
+            },
+            Some("sess-small-def"),
+        )
+        .await
+        .unwrap();
+
+    let slice_count: usize = resp
+        .results
+        .iter()
+        .filter_map(|it| match it {
+            ExploreResultItem::Slices { slices } => Some(slices.len()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(
+        slice_count, 0,
+        "<=6L definition is already inlined in Matches; no redundant callsite slices should be auto-attached: {:?}",
+        resp.results
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn implicit_outline_parses_skip_minified_single_line_files() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("app.js"),
+        "function run() {\n    return compute(1);\n}\nfunction other() {\n    return 2;\n}\n",
+    )
+    .unwrap();
+    let mut min_src = String::new();
+    let mut n = 0usize;
+    while min_src.len() < 200 * 1024 {
+        min_src.push_str(&format!("var n{n}=compute({n});"));
+        n += 1;
+    }
+    min_src.push('\n');
+    fs::write(root.join("min.js"), &min_src).unwrap();
+
+    let engine = OlemEngine::open(root).unwrap();
+    let resp = engine
+        .explore(ExploreRequest {
+            queries: vec![ExploreQuery::Lexical {
+                pattern: "compute".into(),
+                path: None,
+                glob: None,
+                case_sensitive: Some(true),
+                word: None,
+                output_mode: None,
+                max_results: None,
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let matches: Vec<&olem_proto::SearchMatch> = resp
+        .results
+        .iter()
+        .filter_map(|it| match it {
+            ExploreResultItem::Matches { matches, .. } => Some(matches),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let app = matches.iter().find(|m| m.path == "app.js").unwrap();
+    let scope = app.scope.as_ref().expect("app.js match must have a scope");
+    assert!(scope.name.contains("run"), "{scope:?}");
+    let min = matches.iter().find(|m| m.path == "min.js").unwrap();
+    assert!(min.scope.is_none(), "{:?}", min.scope);
+    assert_eq!(engine.explore_io_parse_stats().tree_parses, 1);
+
+    let whole = engine
+        .explore(ExploreRequest {
+            read_files: vec!["min.js".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!whole.results.is_empty());
+    assert_eq!(
+        engine.explore_io_parse_stats().tree_parses,
+        1,
+        "whole-file read must not parse a minified file"
+    );
+
+    engine
+        .explore(ExploreRequest {
+            outline_paths: vec!["min.js".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.explore_io_parse_stats().tree_parses,
+        2,
+        "explicit outline requests are not gated"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn small_wrapper_definition_emits_same_file_delegation_chain_note() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/api.rs"),
+        "pub fn entry_defs(flag: bool) -> Vec<&'static str> {\n\
+         \x20   entry_defs_with_sidecar(flag, false)\n\
+         }\n\
+         \n\
+         pub fn entry_defs_with_sidecar(flag: bool, sidecar: bool) -> Vec<&'static str> {\n\
+         \x20   entry_defs_with_options(flag, sidecar, false)\n\
+         }\n\
+         \n\
+         pub fn entry_defs_with_options(flag: bool, sidecar: bool, extra: bool) -> Vec<&'static str> {\n\
+         \x20   let mut out = vec![\"a\", \"b\"];\n\
+         \x20   if flag { out.push(\"c\"); }\n\
+         \x20   if sidecar { out.push(\"d\"); }\n\
+         \x20   if extra { out.push(\"e\"); }\n\
+         \x20   let _ = out.len();\n\
+         \x20   let _ = out.is_empty();\n\
+         \x20   out\n\
+         }\n",
+    )
+    .unwrap();
+
+    let engine = OlemEngine::open(root).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                queries: vec![ExploreQuery::Lexical {
+                    pattern: "pub fn entry_defs".into(),
+                    path: Some("src/api.rs".into()),
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: None,
+                    output_mode: None,
+                    max_results: None,
+                }],
+                economic_budget: true,
+                ..Default::default()
+            },
+            Some("wrapper-chain-s1"),
+        )
+        .await
+        .unwrap();
+
+    let matches: Vec<&olem_proto::SearchMatch> = resp
+        .results
+        .iter()
+        .filter_map(|it| match it {
+            ExploreResultItem::Matches { matches, .. } => Some(matches),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let entry_match = matches.iter().find(|m| m.line == 1).expect("entry_defs at L1");
+    assert_eq!(
+        entry_match.text,
+        "pub fn entry_defs(flag: bool) -> Vec<&'static str> {\n    entry_defs_with_sidecar(flag, false)\n}",
+        "m.text must remain verbatim for copy-paste edits"
+    );
+    let has_chain = resp.results.iter().any(|it| {
+        matches!(
+            it,
+            ExploreResultItem::Note { text }
+                if text.contains("same-file wrapper in src/api.rs:")
+                    && text.contains("entry_defs_with_sidecar (L5-7")
+                    && text.contains("entry_defs_with_options (L9-17)")
+        )
+    });
+    assert!(
+        has_chain,
+        "expected same-file wrapper chain note, got: {:?}",
+        resp.results
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn wrapper_to_large_target_emits_param_branch_anchor_and_decisive_slice() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let mut src = String::from(
+        "pub fn entry_defs(mode: u8) -> Vec<&'static str> {\n\
+         \x20   build_defs_mid(mode, false)\n\
+         }\n\
+         \n\
+         pub fn build_defs_mid(mode: u8, extra: bool) -> Vec<&'static str> {\n\
+         \x20   build_defs_impl(mode, extra, false)\n\
+         }\n\
+         \n\
+         pub fn build_defs_impl(\n\
+         \x20   mode: u8,\n\
+         \x20   extra: bool,\n\
+         \x20   dyn_root: bool,\n\
+         ) -> Vec<&'static str> {\n\
+         \x20   let mut out = vec![\"base\"];\n",
+    );
+    for i in 0..65 {
+        src.push_str(&format!("    let _pad_{i} = ({i}usize, extra, dyn_root);\n"));
+    }
+    src.push_str(
+        "    if mode != 0 {\n\
+         \x20       out.push(\"impact\");\n\
+         \x20       out.push(\"code_mode\");\n\
+         \x20   }\n\
+         \x20   out\n\
+         }\n\
+         \n\
+         pub struct Holder { mode: u8 }\n\
+         impl Holder {\n\
+         \x20   pub fn mode(&self) -> u8 { self.mode }\n\
+         }\n",
+    );
+    fs::write(root.join("src/api.rs"), &src).unwrap();
+
+    let engine = OlemEngine::open(root).unwrap();
+    let resp = engine
+        .explore_with_session(
+            ExploreRequest {
+                queries: vec![ExploreQuery::Regex {
+                    pattern: "pub fn entry_defs".into(),
+                    path: Some("src/api.rs".into()),
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: None,
+                    output_mode: None,
+                    max_results: None,
+                }],
+                economic_budget: true,
+                ..Default::default()
+            },
+            Some("wrapper-large-branch"),
+        )
+        .await
+        .unwrap();
+
+    let notes: Vec<&str> = resp
+        .results
+        .iter()
+        .filter_map(|it| match it {
+            ExploreResultItem::Note { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("build_defs_impl") && n.contains("uses 'mode' at L80-85")),
+        "expected wrapper param branch anchor L80-85, got: {notes:?}"
+    );
+    assert!(
+        !notes.iter().any(|n| n.contains("Holder::mode")),
+        "parameter name 'mode' must not falsely match Holder::mode: {notes:?}"
+    );
+    let slices: Vec<&olem_proto::FileSliceResult> = resp
+        .results
+        .iter()
+        .filter_map(|it| match it {
+            ExploreResultItem::Slices { slices } => Some(slices.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        slices
+            .iter()
+            .any(|s| s.path == "src/api.rs" && s.start_line == 80 && s.content.contains("code_mode")),
+        "expected decisive parameter-branch slice auto-attached, got: {slices:?}"
+    );
+    assert!(
+        !slices.iter().any(|s| s.content.contains("pub fn mode(&self)")),
+        "slice footer must not attach unrelated Holder::mode method: {slices:?}"
+    );
     engine.shutdown().await;
 }

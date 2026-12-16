@@ -91,7 +91,10 @@ fn matches_files_text_len(
 ) -> usize {
     let mut out = ByteCounter::default();
     let plus = if count_truncated { "+" } else { "" };
-    let _ = write!(out, "=== Matches [q#{qi} pattern=\"{pattern}\" total={total_matches}{plus}] ===");
+    let _ = write!(
+        out,
+        "=== Matches [q#{qi} pattern=\"{pattern}\" total={total_matches}{plus}] ==="
+    );
     let _ = write_archive_capped_lines(&mut out, files, |f| f.as_str(), |o, f| write!(o, "\n{f}"));
     out.0
 }
@@ -106,7 +109,10 @@ fn matches_by_indices_text_len(
 ) -> usize {
     let mut out = ByteCounter::default();
     let plus = if count_truncated { "+" } else { "" };
-    let _ = write!(out, "=== Matches [q#{qi} pattern=\"{pattern}\" total={total_matches}{plus}] ===");
+    let _ = write!(
+        out,
+        "=== Matches [q#{qi} pattern=\"{pattern}\" total={total_matches}{plus}] ==="
+    );
     let mut last_path = "";
     let mut last_scope: Option<&olem_proto::MatchScope> = None;
     let _ = write_archive_capped_lines(
@@ -157,7 +163,12 @@ fn write_outline_symbol_line<W: fmt::Write + ?Sized>(out: &mut W, s: &SymbolEntr
     if s.start_line != s.end_line {
         write!(out, "-{}", s.end_line)?;
     }
-    let sig = s.signature.trim_end().strip_suffix('{').unwrap_or(s.signature.trim_end()).trim_end();
+    let sig = s
+        .signature
+        .trim_end()
+        .strip_suffix('{')
+        .unwrap_or(s.signature.trim_end())
+        .trim_end();
     let last_seg = s.name.rsplit("::").next().unwrap_or(&s.name);
     if sig.is_empty() || !sig.contains(last_seg) {
         write!(out, " [{}] {}", s.kind, s.name)?;
@@ -183,7 +194,11 @@ fn outline_prefix_mask_text_len(
     pinned_mask: &[bool],
 ) -> usize {
     let mut out = ByteCounter::default();
-    let _ = write!(out, "=== Outline {path} ({}, {total_lines}L) ===", grammar.as_str());
+    let _ = write!(
+        out,
+        "=== Outline {path} ({}, {total_lines}L) ===",
+        grammar.as_str()
+    );
     for (i, s) in symbols.iter().enumerate() {
         if i < keep_prefix || pinned_mask.get(i).copied().unwrap_or(false) {
             let _ = out.write_char('\n');
@@ -244,15 +259,19 @@ fn explore_response_text_len(
         }
     }
     if !resp.redacted_paths.is_empty() {
-        let len = resp
-            .redacted_section
-            .as_ref()
-            .map_or_else(|| redacted_paths_section_len(&resp.redacted_paths, root), String::len);
+        let len = resp.redacted_section.as_ref().map_or_else(
+            || redacted_paths_section_len(&resp.redacted_paths, root),
+            String::len,
+        );
         if len > 0 {
             add(len);
         }
     }
-    if parts == 0 { "[No explore results]".len() } else { total }
+    if parts == 0 {
+        "[No explore results]".len()
+    } else {
+        total
+    }
 }
 
 pub(super) struct BudgetReport {
@@ -309,10 +328,10 @@ fn redacted_overhead(resp: &ExploreResponse, root: Option<&Path>) -> usize {
     if resp.redacted_paths.is_empty() {
         return 0;
     }
-    let len = resp
-        .redacted_section
-        .as_ref()
-        .map_or_else(|| redacted_paths_section_len(&resp.redacted_paths, root), String::len);
+    let len = resp.redacted_section.as_ref().map_or_else(
+        || redacted_paths_section_len(&resp.redacted_paths, root),
+        String::len,
+    );
     if len == 0 { 0 } else { len + JOIN_BYTES }
 }
 
@@ -323,7 +342,11 @@ fn largest_fitting(lo: usize, hi: usize, mut fits: impl FnMut(usize) -> bool) ->
     let (mut good, mut bad) = (lo, hi + 1);
     while bad - good > 1 {
         let mid = good + (bad - good) / 2;
-        if fits(mid) { good = mid; } else { bad = mid; }
+        if fits(mid) {
+            good = mid;
+        } else {
+            bad = mid;
+        }
     }
     Some(good)
 }
@@ -340,7 +363,10 @@ fn water_fill(sizes: &[usize], budget: usize) -> Vec<usize> {
     out
 }
 
-fn degrade_matches(item: &ExploreResultItem, target: usize) -> (ExploreResultItem, Option<ExploreResultItem>) {
+fn degrade_matches(
+    item: &ExploreResultItem,
+    target: usize,
+) -> (ExploreResultItem, Option<ExploreResultItem>) {
     let ExploreResultItem::Matches {
         query_index,
         total_matches,
@@ -366,7 +392,8 @@ fn degrade_matches(item: &ExploreResultItem, target: usize) -> (ExploreResultIte
 
     if !files.is_empty() {
         let k = largest_fitting(1, files.len(), |k| {
-            matches_files_text_len(qi, pattern, *total_matches, *count_truncated, &files[..k]) <= target
+            matches_files_text_len(qi, pattern, *total_matches, *count_truncated, &files[..k])
+                <= target
         })
         .unwrap_or(1);
         if k >= files.len() {
@@ -374,7 +401,9 @@ fn degrade_matches(item: &ExploreResultItem, target: usize) -> (ExploreResultIte
         }
         return (
             with(Vec::new(), files[..k].to_vec()),
-            Some(ExploreResultItem::Note { text: format!("[q#{qi}: +{} more files (budget)]", files.len() - k) }),
+            Some(ExploreResultItem::Note {
+                text: format!("[q#{qi}: +{} more files (budget)]", files.len() - k),
+            }),
         );
     }
     if matches.is_empty() {
@@ -395,7 +424,14 @@ fn degrade_matches(item: &ExploreResultItem, target: usize) -> (ExploreResultIte
         probe.clear();
         probe.extend_from_slice(&ranked[..n.min(ranked.len())]);
         probe.sort_unstable();
-        matches_by_indices_text_len(qi, pattern, *total_matches, *count_truncated, matches, &probe) <= target
+        matches_by_indices_text_len(
+            qi,
+            pattern,
+            *total_matches,
+            *count_truncated,
+            matches,
+            &probe,
+        ) <= target
     };
     let mut n = largest_fitting(1, matches.len(), &mut fits).unwrap_or(1);
     while n > 1 && !fits(n) {
@@ -439,7 +475,14 @@ fn degrade_matches(item: &ExploreResultItem, target: usize) -> (ExploreResultIte
 }
 
 fn degrade_git(item: &ExploreResultItem, target: usize) -> ExploreResultItem {
-    let ExploreResultItem::Git { query_index, args, output } = item else { return item.clone() };
+    let ExploreResultItem::Git {
+        query_index,
+        args,
+        output,
+    } = item
+    else {
+        return item.clone();
+    };
     let lines: Vec<&str> = output.lines().collect();
     let header = explore_item_text_len(&ExploreResultItem::Git {
         query_index: *query_index,
@@ -466,13 +509,18 @@ fn degrade_git(item: &ExploreResultItem, target: usize) -> ExploreResultItem {
         out.push('\n');
     }
     out.push_str(&trailer(lines.len() - kept));
-    ExploreResultItem::Git { query_index: *query_index, args: args.clone(), output: out }
+    ExploreResultItem::Git {
+        query_index: *query_index,
+        args: args.clone(),
+        output: out,
+    }
 }
 
 fn test_container_of(name: &str) -> Option<String> {
     let segs: Vec<&str> = name.split("::").collect();
     let idx = segs.iter().enumerate().position(|(i, seg)| {
-        i + 1 < segs.len() && ((i == 0 && matches!(*seg, "tests" | "test")) || (i > 0 && *seg == "tests"))
+        i + 1 < segs.len()
+            && ((i == 0 && matches!(*seg, "tests" | "test")) || (i > 0 && *seg == "tests"))
     })?;
     Some(segs[..=idx].join("::"))
 }
@@ -497,7 +545,12 @@ impl OutlinePinHints {
         ];
         let (mut hints, mut seen) = (Self::default(), HashSet::new());
         for item in items {
-            let ExploreResultItem::Matches { pattern, matches, .. } = item else { continue };
+            let ExploreResultItem::Matches {
+                pattern, matches, ..
+            } = item
+            else {
+                continue;
+            };
             for raw in pattern.split(|c: char| !c.is_alphanumeric() && c != '_') {
                 if raw.len() >= 3 && hints.query_tokens.len() < 16 {
                     let tok = raw.to_ascii_lowercase();
@@ -507,8 +560,16 @@ impl OutlinePinHints {
                 }
             }
             for m in matches {
-                hints.matched_lines_by_path.entry(m.path.clone()).or_default().push(m.line);
+                hints
+                    .matched_lines_by_path
+                    .entry(m.path.clone())
+                    .or_default()
+                    .push(m.line);
             }
+        }
+        for ls in hints.matched_lines_by_path.values_mut() {
+            ls.sort_unstable();
+            ls.dedup();
         }
         hints
     }
@@ -517,11 +578,10 @@ impl OutlinePinHints {
         if s.kind == "impl" {
             return false;
         }
-        if self
-            .matched_lines_by_path
-            .get(path)
-            .is_some_and(|ls| ls.iter().any(|&l| s.start_line <= l && l <= s.end_line))
-        {
+        if self.matched_lines_by_path.get(path).is_some_and(|ls| {
+            ls.get(ls.partition_point(|&l| l < s.start_line))
+                .is_some_and(|&l| l <= s.end_line)
+        }) {
             return true;
         }
         !self.query_tokens.is_empty() && {
@@ -535,7 +595,11 @@ fn is_folded_test_container(s: &SymbolEntry) -> bool {
     s.signature.contains(" nested symbols folded */")
 }
 
-fn degrade_outline(o: &FileOutline, target: usize, hints: &OutlinePinHints) -> (FileOutline, OutlineTrim) {
+fn degrade_outline(
+    o: &FileOutline,
+    target: usize,
+    hints: &OutlinePinHints,
+) -> (FileOutline, OutlineTrim) {
     let mut trim = OutlineTrim::default();
     if outline_text_len(o) <= target {
         return (o.clone(), trim);
@@ -552,7 +616,12 @@ fn degrade_outline(o: &FileOutline, target: usize, hints: &OutlinePinHints) -> (
     });
     for s in &mut out.symbols {
         if let Some(n) = folded_per_container.get(&s.name) {
-            let sig = s.signature.trim_end().strip_suffix('{').unwrap_or(s.signature.trim_end()).trim_end();
+            let sig = s
+                .signature
+                .trim_end()
+                .strip_suffix('{')
+                .unwrap_or(s.signature.trim_end())
+                .trim_end();
             s.signature = format!("{sig} /* {n} nested symbols folded */");
         }
     }
@@ -564,8 +633,10 @@ fn degrade_outline(o: &FileOutline, target: usize, hints: &OutlinePinHints) -> (
     out.symbols.retain(|s| {
         is_folded_test_container(s)
             || hints.is_query_relevant(&out_path, s)
-            || !(matches!(s.kind.as_str(), "const" | "static" | "mod" | "imports" | "import")
-                || (s.kind == "type" && grammar != GrammarId::Go))
+            || !(matches!(
+                s.kind.as_str(),
+                "const" | "static" | "mod" | "imports" | "import"
+            ) || (s.kind == "type" && grammar != GrammarId::Go))
     });
     if outline_text_len(&out) > target {
         for s in &mut out.symbols {
@@ -582,7 +653,8 @@ fn degrade_outline(o: &FileOutline, target: usize, hints: &OutlinePinHints) -> (
         }
     }
     if outline_text_len(&out) > target {
-        out.symbols.retain(|s| is_folded_test_container(s) || s.kind != "impl");
+        out.symbols
+            .retain(|s| is_folded_test_container(s) || s.kind != "impl");
     }
     if outline_text_len(&out) > target {
         let mut pinned: Vec<bool> = out
@@ -590,23 +662,47 @@ fn degrade_outline(o: &FileOutline, target: usize, hints: &OutlinePinHints) -> (
             .iter()
             .map(|s| is_folded_test_container(s) || hints.is_query_relevant(&out_path, s))
             .collect();
-        while outline_prefix_mask_text_len(&out.path, out.grammar, out.total_lines, &out.symbols, 0, &pinned)
-            > target
-        {
-            if let Some(pos) = (0..out.symbols.len())
-                .rev()
-                .find(|&i| pinned[i] && !is_folded_test_container(&out.symbols[i]))
-                .or_else(|| (0..out.symbols.len()).rev().find(|&i| pinned[i]))
-            {
-                pinned[pos] = false;
-            } else {
-                break;
+        let line_costs: Vec<usize> = out
+            .symbols
+            .iter()
+            .map(|s| {
+                let mut line = ByteCounter::default();
+                let _ = write_outline_symbol_line(&mut line, s);
+                line.0 + 1
+            })
+            .collect();
+        let fixed =
+            outline_prefix_mask_text_len(&out.path, out.grammar, out.total_lines, &[], 0, &[]);
+        let mut pinned_cost: usize = line_costs
+            .iter()
+            .zip(&pinned)
+            .filter(|(_, p)| **p)
+            .map(|(c, _)| c)
+            .sum();
+        for unpin_folded in [false, true] {
+            for i in (0..out.symbols.len()).rev() {
+                if fixed + pinned_cost <= target {
+                    break;
+                }
+                if pinned[i] && (unpin_folded || !is_folded_test_container(&out.symbols[i])) {
+                    pinned[i] = false;
+                    pinned_cost -= line_costs[i];
+                }
             }
         }
-        let k = largest_fitting(0, out.symbols.len(), |k| {
-            outline_prefix_mask_text_len(&out.path, out.grammar, out.total_lines, &out.symbols, k, &pinned) <= target
-        })
-        .unwrap_or(0);
+        let mut k = 0usize;
+        if fixed + pinned_cost <= target {
+            let mut used = fixed + pinned_cost;
+            for (i, cost) in line_costs.iter().enumerate() {
+                if !pinned[i] {
+                    if used + cost > target {
+                        break;
+                    }
+                    used += cost;
+                }
+                k = i + 1;
+            }
+        }
         let mut idx = 0usize;
         out.symbols.retain(|_| {
             let keep = idx < k || pinned[idx];
@@ -661,14 +757,25 @@ fn degrade_outlines_slice(
             new_outlines.push(degraded);
         }
     }
-    (ExploreResultItem::Outlines { outlines: new_outlines }, outlines_trim_note(&trims))
+    (
+        ExploreResultItem::Outlines {
+            outlines: new_outlines,
+        },
+        outlines_trim_note(&trims),
+    )
 }
 
-fn degrade_discovery(items: &[ExploreResultItem], n: usize, pin_hints: &OutlinePinHints) -> Vec<ExploreResultItem> {
+fn degrade_discovery(
+    items: &[ExploreResultItem],
+    n: usize,
+    pin_hints: &OutlinePinHints,
+) -> Vec<ExploreResultItem> {
     let mut sizes = Vec::new();
     for item in items {
         match item {
-            ExploreResultItem::Matches { .. } | ExploreResultItem::Git { .. } => sizes.push(section_total(item)),
+            ExploreResultItem::Matches { .. } | ExploreResultItem::Git { .. } => {
+                sizes.push(section_total(item))
+            }
             ExploreResultItem::Outlines { outlines } => {
                 sizes.extend(outlines.iter().map(|o| outline_text_len(o) + JOIN_BYTES));
             }
@@ -693,7 +800,8 @@ fn degrade_discovery(items: &[ExploreResultItem], n: usize, pin_hints: &OutlineP
                 }
             }
             ExploreResultItem::Outlines { outlines } => {
-                let (o_item, note) = degrade_outlines_slice(outlines, &sizes, &allots, &mut cursor, pin_hints);
+                let (o_item, note) =
+                    degrade_outlines_slice(outlines, &sizes, &allots, &mut cursor, pin_hints);
                 out.push(o_item);
                 out.extend(note);
             }
@@ -722,7 +830,10 @@ struct SliceState {
 
 impl SliceState {
     fn spec(&self) -> String {
-        format!("{}:{}-{}", self.slice.path, self.slice.start_line, self.orig_end)
+        format!(
+            "{}:{}-{}",
+            self.slice.path, self.slice.start_line, self.orig_end
+        )
     }
 
     fn effective_len(&self) -> usize {
@@ -740,9 +851,23 @@ fn trim_slice_head(
     avail_total: usize,
     min_lines: usize,
 ) -> Option<(String, usize)> {
-    let base = s.content.rfind("\n... [truncated:").map_or(s.content.as_str(), |p| &s.content[..p]);
+    let base = s
+        .content
+        .rfind("\n... [truncated:")
+        .map_or(s.content.as_str(), |p| &s.content[..p]);
+    let hdr =
+        slice_section_len(s).saturating_sub(s.content.len() + usize::from(!s.content.is_empty()));
+    // Definitions printed below the numbered source are optional. They must
+    // never advance end_line or claim that the next source line was delivered.
+    let base = if let Some((body, _)) = base.split_once("\n[same-file ") {
+        if JOIN_BYTES + hdr + 1 + body.len() <= avail_total {
+            return Some((body.to_owned(), orig_end));
+        }
+        body
+    } else {
+        base
+    };
     let lines: Vec<&str> = base.lines().collect();
-    let hdr = slice_section_len(s).saturating_sub(s.content.len() + usize::from(!s.content.is_empty()));
     let marker_len = format!(
         "... [truncated: L{}-L{orig_end} not shown (budget); continue with read_files=[\"{}:{}-{orig_end}\"]]",
         s.start_line + lines.len(),
@@ -759,7 +884,9 @@ fn trim_slice_head(
         acc += line.len() + 1;
         kept += 1;
     }
-    if kept < min_lines.min(lines.len()).max(1) || (kept >= lines.len() && s.start_line + kept > orig_end) {
+    if kept < min_lines.min(lines.len()).max(1)
+        || (kept >= lines.len() && s.start_line + kept > orig_end)
+    {
         return None;
     }
     let next = s.start_line + kept;
@@ -772,7 +899,7 @@ fn trim_slice_head(
 }
 
 fn intra_batch_hit(s: &FileSliceResult) -> bool {
-    s.cache_hit && s.content.starts_with("[Cache Hit] Covered earlier in this batch")
+    s.cache_hit && s.content == super::explore::INTRA_BATCH_NOTICE
 }
 
 fn deferred_note(states: &[SliceState], batch_budget: usize) -> Option<ExploreResultItem> {
@@ -786,7 +913,12 @@ fn deferred_note(states: &[SliceState], batch_budget: usize) -> Option<ExploreRe
     if entries.is_empty() {
         return None;
     }
-    let fmt_list = |b: &[String]| b.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(",");
+    let fmt_list = |b: &[String]| {
+        b.iter()
+            .map(|s| format!("\"{s}\""))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     let total_est: usize = entries.iter().map(|(_, sz)| *sz).sum();
     if entries.len() >= 3 && total_est > batch_budget && batch_budget >= MIN_TOTAL_BUDGET_BYTES {
         let target_per_batch = batch_budget.saturating_sub(400).max(1_600);
@@ -804,8 +936,14 @@ fn deferred_note(states: &[SliceState], batch_budget: usize) -> Option<ExploreRe
         }
         let first = fmt_list(&batches[0]);
         let text = if batches.len() >= 2 {
-            let rest = batches[1..].iter().map(|b| format!("[{}]", fmt_list(b))).collect::<Vec<_>>().join(", ");
-            format!("[deferred (budget): call olem_explore again with read_files=[{first}] (then: {rest})]")
+            let rest = batches[1..]
+                .iter()
+                .map(|b| format!("[{}]", fmt_list(b)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "[deferred (budget): call olem_explore again with read_files=[{first}] (then: {rest})]"
+            )
         } else {
             format!("[deferred (budget): call olem_explore again with read_files=[{first}]]")
         };
@@ -813,7 +951,10 @@ fn deferred_note(states: &[SliceState], batch_budget: usize) -> Option<ExploreRe
     }
     let all: Vec<String> = entries.into_iter().map(|(s, _)| s).collect();
     Some(ExploreResultItem::Note {
-        text: format!("[deferred (budget): call olem_explore again with read_files=[{}]]", fmt_list(&all)),
+        text: format!(
+            "[deferred (budget): call olem_explore again with read_files=[{}]]",
+            fmt_list(&all)
+        ),
     })
 }
 
@@ -823,7 +964,11 @@ fn estimate_deferred_reserve(states: &[SliceState], slice_budget: usize) -> usiz
         specs_len += st.spec().len() + 3;
         count += 1;
     }
-    if count == 0 { 0 } else { (92 + specs_len + JOIN_BYTES).min(slice_budget / 3) }
+    if count == 0 {
+        0
+    } else {
+        (92 + specs_len + JOIN_BYTES).min(slice_budget / 3)
+    }
 }
 
 fn prune_redundant_whole_file_outlines(results: &mut Vec<ExploreResultItem>) {
@@ -845,11 +990,16 @@ fn prune_redundant_whole_file_outlines(results: &mut Vec<ExploreResultItem>) {
             outlines.retain(|o| !full_slice_paths.contains(&o.path));
         }
     }
-    results.retain(|i| !matches!(i, ExploreResultItem::Outlines { outlines } if outlines.is_empty()));
+    results
+        .retain(|i| !matches!(i, ExploreResultItem::Outlines { outlines } if outlines.is_empty()));
 }
 
 fn merge_match_windows(lines: &[usize], total_lines: usize) -> Vec<(usize, usize)> {
-    let mut sorted: Vec<usize> = lines.iter().copied().filter(|&l| l >= 1 && l <= total_lines).collect();
+    let mut sorted: Vec<usize> = lines
+        .iter()
+        .copied()
+        .filter(|&l| l >= 1 && l <= total_lines)
+        .collect();
     sorted.sort_unstable();
     sorted.dedup();
     let mut out: Vec<(usize, usize)> = Vec::new();
@@ -884,16 +1034,31 @@ impl SlicePlan {
     fn size_upper_bound(&self) -> usize {
         let mut paths: HashSet<&str> = self.base[..self.slices_pos]
             .iter()
-            .filter_map(|i| match i { ExploreResultItem::Outlines { outlines } => Some(outlines), _ => None })
+            .filter_map(|i| match i {
+                ExploreResultItem::Outlines { outlines } => Some(outlines),
+                _ => None,
+            })
             .flatten()
             .map(|o| o.path.as_str())
             .collect();
         results_total(&self.base)
-            + self.states.iter().filter(|s| matches!(s.fate, Fate::Keep | Fate::Trimmed)).map(SliceState::effective_len).sum::<usize>()
+            + self
+                .states
+                .iter()
+                .filter(|s| matches!(s.fate, Fate::Keep | Fate::Trimmed))
+                .map(SliceState::effective_len)
+                .sum::<usize>()
             + self.extra_slices.iter().map(slice_len).sum::<usize>()
-            + self.new_outlines.iter().filter(|o| paths.insert(&o.path)).map(|o| outline_text_len(o) + JOIN_BYTES).sum::<usize>()
+            + self
+                .new_outlines
+                .iter()
+                .filter(|o| paths.insert(&o.path))
+                .map(|o| outline_text_len(o) + JOIN_BYTES)
+                .sum::<usize>()
             + results_total(&self.conversion_notes)
-            + deferred_note(&self.states, self.batch_budget).as_ref().map_or(0, section_total)
+            + deferred_note(&self.states, self.batch_budget)
+                .as_ref()
+                .map_or(0, section_total)
     }
 
     fn assemble(&self) -> Vec<ExploreResultItem> {
@@ -901,7 +1066,10 @@ impl SlicePlan {
         out.extend(self.base[..self.slices_pos].iter().cloned());
         let existing: HashSet<&str> = out
             .iter()
-            .filter_map(|i| match i { ExploreResultItem::Outlines { outlines } => Some(outlines), _ => None })
+            .filter_map(|i| match i {
+                ExploreResultItem::Outlines { outlines } => Some(outlines),
+                _ => None,
+            })
             .flatten()
             .map(|o| o.path.as_str())
             .collect();
@@ -912,8 +1080,10 @@ impl SlicePlan {
             }
         }
         if !fresh.is_empty() {
-            if let Some(ExploreResultItem::Outlines { outlines }) =
-                out.iter_mut().rev().find(|i| matches!(i, ExploreResultItem::Outlines { .. }))
+            if let Some(ExploreResultItem::Outlines { outlines }) = out
+                .iter_mut()
+                .rev()
+                .find(|i| matches!(i, ExploreResultItem::Outlines { .. }))
             {
                 outlines.extend(fresh);
             } else {
@@ -942,7 +1112,7 @@ impl OlemEngine {
     #[allow(clippy::too_many_arguments)]
     async fn try_convert_whole_slice_to_outline(
         &self,
-        root: &Path,
+        _root: &Path,
         plan: &mut SlicePlan,
         idx: usize,
         outline_budget_fn: impl FnOnce(usize) -> usize,
@@ -950,12 +1120,21 @@ impl OlemEngine {
         pin_hints: &OutlinePinHints,
     ) -> Result<Option<(usize, Option<WholeFileShortcut>)>> {
         let path = plan.states[idx].slice.path.clone();
-        let (outlines, _) = self.resolve_cached_outlines(root, std::slice::from_ref(&path), documents).await?;
-        let Some(outline) = outlines.into_iter().next().filter(|o| !o.symbols.is_empty()) else {
+        let (outlines, _) = self
+            .resolve_cached_outlines(std::slice::from_ref(&path), documents, true)
+            .await?;
+        let Some(outline) = outlines
+            .into_iter()
+            .next()
+            .filter(|o| !o.symbols.is_empty())
+        else {
             return Ok(None);
         };
         let st = &plan.states[idx];
-        let raw_bytes = st.shortcut.as_ref().map_or(st.slice.content.len(), |sc| sc.estimated_content_bytes);
+        let raw_bytes = st
+            .shortcut
+            .as_ref()
+            .map_or(st.slice.content.len(), |sc| sc.estimated_content_bytes);
         let sample_end = st.slice.total_lines.clamp(1, 80);
         let note = ExploreResultItem::Note {
             text: format!(
@@ -980,7 +1159,7 @@ impl OlemEngine {
         &self,
         root: &Path,
         resp: &mut ExploreResponse,
-        pending: &mut Option<PendingSliceCommit>,
+        pending: &mut Option<SessionReadPlan>,
         total_cap: usize,
         economic_budget: bool,
         documents: &Arc<ExploreDocuments>,
@@ -988,18 +1167,30 @@ impl OlemEngine {
         let t = total_cap.max(MIN_TOTAL_BUDGET_BYTES);
         let t_eff = t.saturating_sub(redacted_overhead(resp, Some(root)));
         let budget = t_eff + JOIN_BYTES;
-        let raw_bytes = explore_response_text_len(resp, pending.as_ref().map(|p| &p.whole_file_shortcuts), Some(root));
+        let raw_bytes = explore_response_text_len(
+            resp,
+            pending.as_ref().map(|p| &p.whole_file_shortcuts),
+            Some(root),
+        );
         let pin_hints = OutlinePinHints::from_results(&resp.results);
 
         let mut soft_trimmed = false;
         if economic_budget {
             let has_non_outline = resp.results.iter().any(|i| {
-                matches!(i, ExploreResultItem::Matches { .. } | ExploreResultItem::Git { .. } | ExploreResultItem::Slices { .. })
+                matches!(
+                    i,
+                    ExploreResultItem::Matches { .. }
+                        | ExploreResultItem::Git { .. }
+                        | ExploreResultItem::Slices { .. }
+                )
             });
             let sizes: Vec<usize> = resp
                 .results
                 .iter()
-                .filter_map(|i| match i { ExploreResultItem::Outlines { outlines } => Some(outlines), _ => None })
+                .filter_map(|i| match i {
+                    ExploreResultItem::Outlines { outlines } => Some(outlines),
+                    _ => None,
+                })
                 .flatten()
                 .map(|o| outline_text_len(o) + JOIN_BYTES)
                 .collect();
@@ -1015,7 +1206,13 @@ impl OlemEngine {
                 let mut out = Vec::with_capacity(original.len() + 2);
                 for item in original {
                     if let ExploreResultItem::Outlines { outlines } = item {
-                        let (o_item, note) = degrade_outlines_slice(&outlines, &sizes, &allots, &mut cursor, &pin_hints);
+                        let (o_item, note) = degrade_outlines_slice(
+                            &outlines,
+                            &sizes,
+                            &allots,
+                            &mut cursor,
+                            &pin_hints,
+                        );
                         out.push(o_item);
                         out.extend(note);
                         soft_trimmed = true;
@@ -1034,18 +1231,29 @@ impl OlemEngine {
         let has_qo = has_queries_or_outlines(&resp.results, None);
         for item in &resp.results {
             match item {
-                ExploreResultItem::Matches { .. } | ExploreResultItem::Git { .. } => d_n += section_total(item),
+                ExploreResultItem::Matches { .. } | ExploreResultItem::Git { .. } => {
+                    d_n += section_total(item)
+                }
                 ExploreResultItem::Outlines { outlines } => {
-                    d_n += outlines.iter().map(|o| outline_text_len(o) + JOIN_BYTES).sum::<usize>();
+                    d_n += outlines
+                        .iter()
+                        .map(|o| outline_text_len(o) + JOIN_BYTES)
+                        .sum::<usize>();
                 }
                 ExploreResultItem::Slices { slices } => {
                     let real_count = slices
                         .iter()
                         .enumerate()
-                        .filter(|(idx, s)| shortcuts_ref.and_then(|m| m.get(idx)).is_some() || is_real_slice(s))
+                        .filter(|(idx, s)| {
+                            shortcuts_ref.and_then(|m| m.get(idx)).is_some() || is_real_slice(s)
+                        })
                         .count();
                     let mixed = has_qo || real_count > 1;
-                    let single_limit = if mixed { SOFT_MIXED_WHOLE_FILE_BYTES } else { SOFT_SOLO_WHOLE_FILE_BYTES };
+                    let single_limit = if mixed {
+                        SOFT_MIXED_WHOLE_FILE_BYTES
+                    } else {
+                        SOFT_SOLO_WHOLE_FILE_BYTES
+                    };
                     let mut cum_whole = 0usize;
                     for (idx, s) in slices.iter().enumerate() {
                         let sc = shortcuts_ref.and_then(|m| m.get(&idx));
@@ -1057,7 +1265,9 @@ impl OlemEngine {
                                 && is_whole_file(s, s.end_line)
                             {
                                 cum_whole += len;
-                                if len > single_limit || (mixed && cum_whole > SOFT_MIXED_WHOLE_TOTAL_BYTES) {
+                                if len > single_limit
+                                    || (mixed && cum_whole > SOFT_MIXED_WHOLE_TOTAL_BYTES)
+                                {
                                     has_soft_oversized_whole_file = true;
                                 }
                             }
@@ -1069,7 +1279,10 @@ impl OlemEngine {
                 other => fixed += section_total(other),
             }
         }
-        if !has_soft_oversized_whole_file && fixed + d_n + d_s <= budget && d_n <= FIREWALL_SPILL_THRESHOLD_BYTES {
+        if !has_soft_oversized_whole_file
+            && fixed + d_n + d_s <= budget
+            && d_n <= FIREWALL_SPILL_THRESHOLD_BYTES
+        {
             prune_redundant_whole_file_outlines(&mut resp.results);
             return Ok(soft_trimmed.then(|| BudgetReport {
                 raw_bytes: raw_bytes as u64,
@@ -1077,14 +1290,22 @@ impl OlemEngine {
             }));
         }
 
-        let n_cap = if d_s > 0 { (t_eff / 2).max(budget.saturating_sub(fixed + d_s)) } else { budget.saturating_sub(fixed) };
+        let n_cap = if d_s > 0 {
+            (t_eff / 2).max(budget.saturating_sub(fixed + d_s))
+        } else {
+            budget.saturating_sub(fixed)
+        };
         let n = d_n.min(FIREWALL_SPILL_THRESHOLD_BYTES).min(n_cap);
         if d_n > n {
             let original = std::mem::take(&mut resp.results);
             let mut allot = n;
             let mut degraded = degrade_discovery(&original, allot, &pin_hints);
             for _ in 0..3 {
-                let actual: usize = degraded.iter().filter(|i| is_discovery_item(i)).map(section_total).sum();
+                let actual: usize = degraded
+                    .iter()
+                    .filter(|i| is_discovery_item(i))
+                    .map(section_total)
+                    .sum();
                 if actual <= n || allot == 0 {
                     break;
                 }
@@ -1094,7 +1315,16 @@ impl OlemEngine {
             resp.results = degraded;
         }
 
-        self.fit_slices(root, resp, pending, budget, economic_budget, documents, &pin_hints).await?;
+        self.fit_slices(
+            root,
+            resp,
+            pending,
+            budget,
+            economic_budget,
+            documents,
+            &pin_hints,
+        )
+        .await?;
         Ok(Some(BudgetReport {
             raw_bytes: raw_bytes as u64,
             folded_bytes: explore_response_text_len(resp, None, Some(root)) as u64,
@@ -1106,20 +1336,37 @@ impl OlemEngine {
         &self,
         root: &Path,
         resp: &mut ExploreResponse,
-        pending: &mut Option<PendingSliceCommit>,
+        pending: &mut Option<SessionReadPlan>,
         budget: usize,
         economic_budget: bool,
         documents: &Arc<ExploreDocuments>,
         pin_hints: &OutlinePinHints,
     ) -> Result<()> {
-        let Some(slices_pos) = resp.results.iter().position(|i| matches!(i, ExploreResultItem::Slices { .. })) else {
+        let Some(slices_pos) = resp
+            .results
+            .iter()
+            .position(|i| matches!(i, ExploreResultItem::Slices { .. }))
+        else {
             return Ok(());
         };
+        // A trimmed section may omit optional annotations even if all lines
+        // fit. Its length cannot price a later untrimmed request.
+        if let Some(p) = pending.as_mut() {
+            p.single_request = None;
+        }
         let mut base = std::mem::take(&mut resp.results);
-        let ExploreResultItem::Slices { slices } = &mut base[slices_pos] else { unreachable!() };
-        let mut shortcuts = pending.as_mut().map(|p| std::mem::take(&mut p.whole_file_shortcuts)).unwrap_or_default();
-        let unranged = pending.as_mut().map(|p| std::mem::take(&mut p.unranged_whole_file_indices)).unwrap_or_default();
-        let states: Vec<SliceState> = std::mem::take(slices)
+        let ExploreResultItem::Slices { slices } = &mut base[slices_pos] else {
+            unreachable!()
+        };
+        let mut shortcuts = pending
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.whole_file_shortcuts))
+            .unwrap_or_default();
+        let unranged = pending
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.unranged_whole_file_indices))
+            .unwrap_or_default();
+        let mut states: Vec<SliceState> = std::mem::take(slices)
             .into_iter()
             .enumerate()
             .map(|(idx, s)| {
@@ -1135,15 +1382,61 @@ impl OlemEngine {
             })
             .collect();
 
-        let mixed_batch = has_queries_or_outlines(&base, Some(slices_pos)) || states.iter().filter(|s| s.real).count() > 1;
-        let non_real: usize = base
+        let mixed_batch = has_queries_or_outlines(&base, Some(slices_pos))
+            || states.iter().filter(|s| s.real).count() > 1;
+        let fixed = base
             .iter()
             .enumerate()
             .filter(|(i, _)| *i != slices_pos)
             .map(|(_, item)| section_total(item))
             .sum::<usize>()
-            + states.iter().filter(|s| !s.real).map(SliceState::effective_len).sum::<usize>();
-        let slice_budget = budget.saturating_sub(non_real).min(DEFAULT_SLICE_INLINE_CAP_BYTES);
+            + states
+                .iter()
+                .filter(|s| !s.real && !s.slice.cache_hit)
+                .map(SliceState::effective_len)
+                .sum::<usize>();
+        // Long paths can make the notices alone larger than the response.
+        // Reserve space for new source before admitting optional notices.
+        let available = budget.saturating_sub(fixed);
+        let source_bytes = states
+            .iter()
+            .filter(|s| s.real)
+            .map(SliceState::effective_len)
+            .sum::<usize>();
+        let notice_budget = available - source_bytes.min(available / 2);
+        let mut notice_bytes = states
+            .iter()
+            .filter(|s| s.slice.cache_hit)
+            .map(SliceState::effective_len)
+            .sum::<usize>();
+        if notice_bytes > notice_budget {
+            let note = ExploreResultItem::Note {
+                text: "[Some cache notices omitted (budget)]".into(),
+            };
+            let note_bytes = section_total(&note);
+            notice_bytes = if note_bytes <= notice_budget {
+                note_bytes
+            } else {
+                0
+            };
+            states.retain(|st| {
+                if !st.slice.cache_hit {
+                    return true;
+                }
+                let len = st.effective_len();
+                if notice_bytes + len > notice_budget {
+                    return false;
+                }
+                notice_bytes += len;
+                true
+            });
+            if note_bytes <= notice_budget {
+                base.push(note);
+            }
+        }
+        let slice_budget = available
+            .saturating_sub(notice_bytes)
+            .min(DEFAULT_SLICE_INLINE_CAP_BYTES);
 
         let mut plan = SlicePlan {
             base,
@@ -1155,9 +1448,12 @@ impl OlemEngine {
             batch_budget: budget,
         };
 
-        let mut extra_loaded_spans = Vec::new();
         if economic_budget {
-            let single_limit = if mixed_batch { SOFT_MIXED_WHOLE_FILE_BYTES } else { SOFT_SOLO_WHOLE_FILE_BYTES };
+            let single_limit = if mixed_batch {
+                SOFT_MIXED_WHOLE_FILE_BYTES
+            } else {
+                SOFT_SOLO_WHOLE_FILE_BYTES
+            };
             let mut cum_whole = 0usize;
             for i in 0..plan.states.len() {
                 documents.check_cancelled()?;
@@ -1166,26 +1462,42 @@ impl OlemEngine {
                     continue;
                 }
                 let eff = st.effective_len();
-                if eff <= single_limit && !(mixed_batch && cum_whole + eff > SOFT_MIXED_WHOLE_TOTAL_BYTES) {
+                if eff <= single_limit
+                    && !(mixed_batch && cum_whole + eff > SOFT_MIXED_WHOLE_TOTAL_BYTES)
+                {
                     cum_whole += eff;
                     continue;
                 }
-                let (path, total_lines, rev) = (st.slice.path.clone(), st.slice.total_lines, st.slice.rev.clone());
+                let (path, total_lines, rev) = (
+                    st.slice.path.clone(),
+                    st.slice.total_lines,
+                    st.slice.rev.clone(),
+                );
                 if let Some((_, shortcut_opt)) = self
-                    .try_convert_whole_slice_to_outline(root, &mut plan, i, |_| SOFT_CONVERTED_OUTLINE_BUDGET_BYTES, documents, pin_hints)
+                    .try_convert_whole_slice_to_outline(
+                        root,
+                        &mut plan,
+                        i,
+                        |_| SOFT_CONVERTED_OUTLINE_BUDGET_BYTES,
+                        documents,
+                        pin_hints,
+                    )
                     .await?
                     && let Some(matched_lines) = pin_hints.matched_lines_by_path.get(&path)
                 {
                     let windows = merge_match_windows(matched_lines, total_lines);
-                    let doc_opt = shortcut_opt.map(|sc| sc.document).or_else(|| documents.get(Path::new(&path)).ok());
+                    let doc_opt = shortcut_opt
+                        .map(|sc| sc.document)
+                        .or_else(|| documents.get(Path::new(&path)).ok());
                     if !windows.is_empty()
                         && let Some(doc) = doc_opt
                     {
-                        let (canon_opt, hash) = (documents.canonicalize(Path::new(&path)).ok(), doc.hash.clone());
                         for (ws, we) in windows {
                             let doc_c = Arc::clone(&doc);
                             if let Ok(content) = self
-                                .run_explore_blocking(documents, move || format_and_redact_slice_lines(&doc_c, ws, we))
+                                .run_explore_blocking(documents, move || {
+                                    format_and_redact_slice_lines(&doc_c, ws, we)
+                                })
                                 .await
                             {
                                 plan.extra_slices.push(FileSliceResult {
@@ -1199,9 +1511,6 @@ impl OlemEngine {
                                     rev: rev.clone(),
                                     scope: None,
                                 });
-                                if let Some(ref cpath) = canon_opt {
-                                    extra_loaded_spans.push(((cpath.clone(), hash.clone()), ws, we));
-                                }
                             }
                         }
                     }
@@ -1216,16 +1525,25 @@ impl OlemEngine {
             .map(SliceState::effective_len)
             .sum();
         let extra_overhead: usize = plan.extra_slices.iter().map(slice_len).sum::<usize>()
-            + plan.new_outlines.iter().map(|o| outline_text_len(o) + JOIN_BYTES).sum::<usize>()
+            + plan
+                .new_outlines
+                .iter()
+                .map(|o| outline_text_len(o) + JOIN_BYTES)
+                .sum::<usize>()
             + results_total(&plan.conversion_notes);
         let eff_slice_budget = slice_budget.saturating_sub(extra_overhead);
 
         if remaining_real_total > eff_slice_budget || plan.size_upper_bound() > budget {
-            self.plan_slice_fates(root, &mut plan, eff_slice_budget, documents, pin_hints).await?;
+            self.plan_slice_fates(root, &mut plan, eff_slice_budget, documents, pin_hints)
+                .await?;
             Self::settle_intra_batch_hits(&mut plan);
             while plan.size_upper_bound() > budget {
                 let overflow = plan.size_upper_bound() - budget;
-                let Some(idx) = plan.states.iter().rposition(|s| s.real && matches!(s.fate, Fate::Keep | Fate::Trimmed)) else {
+                let Some(idx) = plan
+                    .states
+                    .iter()
+                    .rposition(|s| s.real && matches!(s.fate, Fate::Keep | Fate::Trimmed))
+                else {
                     if !plan.extra_slices.is_empty() {
                         plan.extra_slices.pop();
                         continue;
@@ -1233,15 +1551,26 @@ impl OlemEngine {
                     break;
                 };
                 if let Some(sc) = plan.states[idx].shortcut.take() {
-                    let cur_avail = plan.states[idx].effective_len().saturating_sub(overflow + 8).max(256);
+                    let cur_avail = plan.states[idx]
+                        .effective_len()
+                        .saturating_sub(overflow + 8)
+                        .max(256);
                     plan.states[idx].slice.content = self
-                        .run_explore_blocking(documents, move || format_and_redact_head_prefix(&sc.document, cur_avail))
+                        .run_explore_blocking(documents, move || {
+                            format_and_redact_head_prefix(&sc.document, cur_avail)
+                        })
                         .await?;
                 }
-                let target_len = plan.states[idx].effective_len().saturating_sub(overflow + 8);
+                let target_len = plan.states[idx]
+                    .effective_len()
+                    .saturating_sub(overflow + 8);
                 if target_len >= 256
-                    && let Some((content, new_end)) =
-                        trim_slice_head(&plan.states[idx].slice, plan.states[idx].orig_end, target_len, OVERFLOW_SHRINK_MIN_LINES)
+                    && let Some((content, new_end)) = trim_slice_head(
+                        &plan.states[idx].slice,
+                        plan.states[idx].orig_end,
+                        target_len,
+                        OVERFLOW_SHRINK_MIN_LINES,
+                    )
                 {
                     let st = &mut plan.states[idx];
                     st.slice.content = content;
@@ -1253,24 +1582,17 @@ impl OlemEngine {
                 }
                 Self::settle_intra_batch_hits(&mut plan);
             }
-            Self::sync_pending_spans(documents, pending, &plan.states);
-        } else if economic_budget && plan.states.iter().any(|s| s.fate == Fate::Converted) {
-            Self::sync_pending_spans(documents, pending, &plan.states);
         }
-        if let Some(pend) = pending.as_mut() {
-            for span in extra_loaded_spans {
-                if !pend.loaded_spans.contains(&span) {
-                    pend.loaded_spans.push(span);
-                }
-            }
-        }
+        Self::settle_intra_batch_hits(&mut plan);
         for st in &mut plan.states {
             if matches!(st.fate, Fate::Keep | Fate::Trimmed)
                 && let Some(sc) = st.shortcut.take()
             {
                 let (start, end) = (st.slice.start_line, st.slice.end_line);
                 st.slice.content = self
-                    .run_explore_blocking(documents, move || format_and_redact_slice_lines(&sc.document, start, end))
+                    .run_explore_blocking(documents, move || {
+                        format_and_redact_slice_lines(&sc.document, start, end)
+                    })
                     .await?;
             }
         }
@@ -1286,11 +1608,13 @@ impl OlemEngine {
         documents: &Arc<ExploreDocuments>,
         pin_hints: &OutlinePinHints,
     ) -> Result<()> {
-        let mut remaining = slice_budget.saturating_sub(estimate_deferred_reserve(&plan.states, slice_budget));
+        let mut remaining =
+            slice_budget.saturating_sub(estimate_deferred_reserve(&plan.states, slice_budget));
         let sizes: Vec<usize> = plan.states.iter().map(SliceState::effective_len).collect();
         let mut admitted = vec![false; plan.states.len()];
-        let mut by_size: Vec<usize> =
-            (0..plan.states.len()).filter(|&i| plan.states[i].real && plan.states[i].fate == Fate::Keep).collect();
+        let mut by_size: Vec<usize> = (0..plan.states.len())
+            .filter(|&i| plan.states[i].real && plan.states[i].fate == Fate::Keep)
+            .collect();
         by_size.sort_by_key(|&i| sizes[i]);
         let (mut left, mut fair_open) = (by_size.len(), true);
         for &i in &by_size {
@@ -1302,7 +1626,8 @@ impl OlemEngine {
             } else {
                 fair_open = false;
                 if size <= SMALL_SLICE_FAST_ADMIT_BYTES
-                    && (remaining >= size + PARTIAL_TRIM_MIN_REMAINING_BYTES || (left <= 1 && size <= remaining))
+                    && (remaining >= size + PARTIAL_TRIM_MIN_REMAINING_BYTES
+                        || (left <= 1 && size <= remaining))
                 {
                     admitted[i] = true;
                     remaining -= size;
@@ -1321,17 +1646,27 @@ impl OlemEngine {
                 remaining -= sizes[i];
                 continue;
             }
-            let whole = plan.states[i].unranged_whole_file && is_whole_file(&plan.states[i].slice, plan.states[i].orig_end);
+            let whole = plan.states[i].unranged_whole_file
+                && is_whole_file(&plan.states[i].slice, plan.states[i].orig_end);
             if whole && remaining >= OUTLINE_CONVERSION_MIN_REMAINING_BYTES {
-                let has_more = (i + 1..plan.states.len())
-                    .any(|j| plan.states[j].real && plan.states[j].fate == Fate::Keep && !admitted[j]);
-                let conv_cap = if has_more { OUTLINE_CONVERSION_BUDGET_BYTES } else { OUTLINE_CONVERSION_SOLO_BUDGET_BYTES };
+                let has_more = (i + 1..plan.states.len()).any(|j| {
+                    plan.states[j].real && plan.states[j].fate == Fate::Keep && !admitted[j]
+                });
+                let conv_cap = if has_more {
+                    OUTLINE_CONVERSION_BUDGET_BYTES
+                } else {
+                    OUTLINE_CONVERSION_SOLO_BUDGET_BYTES
+                };
                 if let Some((spent, _)) = self
                     .try_convert_whole_slice_to_outline(
                         root,
                         plan,
                         i,
-                        |note_cost| remaining.min(conv_cap).saturating_sub(note_cost + JOIN_BYTES),
+                        |note_cost| {
+                            remaining
+                                .min(conv_cap)
+                                .saturating_sub(note_cost + JOIN_BYTES)
+                        },
                         documents,
                         pin_hints,
                     )
@@ -1345,15 +1680,30 @@ impl OlemEngine {
                 let mut materialized = false;
                 if let Some(sc) = plan.states[i].shortcut.take() {
                     plan.states[i].slice.content = self
-                        .run_explore_blocking(documents, move || format_and_redact_head_prefix(&sc.document, remaining))
+                        .run_explore_blocking(documents, move || {
+                            format_and_redact_head_prefix(&sc.document, remaining)
+                        })
                         .await?;
                     materialized = true;
                 }
-                let span_lines = plan.states[i].orig_end.saturating_sub(plan.states[i].slice.start_line) + 1;
-                let min_preview_lines = if span_lines >= 16 && remaining >= 1_000 { 8 } else { 1 };
-                if let Some((content, new_end)) = trim_slice_head(&plan.states[i].slice, plan.states[i].orig_end, remaining, min_preview_lines)
-                    .or_else(|| trim_slice_head(&plan.states[i].slice, plan.states[i].orig_end, remaining, 1))
-                {
+                let span_lines = plan.states[i]
+                    .orig_end
+                    .saturating_sub(plan.states[i].slice.start_line)
+                    + 1;
+                let min_preview_lines = if span_lines >= 16 && remaining >= 1_000 {
+                    8
+                } else {
+                    1
+                };
+                if let Some((content, new_end)) = trim_slice_head(
+                    &plan.states[i].slice,
+                    plan.states[i].orig_end,
+                    remaining,
+                    min_preview_lines,
+                )
+                .or_else(|| {
+                    trim_slice_head(&plan.states[i].slice, plan.states[i].orig_end, remaining, 1)
+                }) {
                     let st = &mut plan.states[i];
                     st.slice.content = content;
                     st.slice.end_line = new_end;
@@ -1385,34 +1735,300 @@ impl OlemEngine {
         for st in &mut plan.states {
             if st.fate == Fate::Keep
                 && intra_batch_hit(&st.slice)
-                && !delivered.iter().any(|(p, s, e)| *p == st.slice.path && *s <= st.slice.start_line && *e >= st.slice.end_line)
+                && !delivered.iter().any(|(p, s, e)| {
+                    *p == st.slice.path && *s <= st.slice.start_line && *e >= st.slice.end_line
+                })
             {
                 st.fate = Fate::Deferred;
             }
         }
     }
+}
 
-    fn sync_pending_spans(documents: &ExploreDocuments, pending: &mut Option<PendingSliceCommit>, states: &[SliceState]) {
-        let Some(pend) = pending.as_mut() else { return };
-        for st in states.iter().filter(|s| s.real) {
-            let canon = documents.canonicalize(Path::new(&st.slice.path)).ok();
-            let Some(pos) = pend.loaded_spans.iter().position(|((cpath, _), sl, el)| {
-                *sl == st.slice.start_line && *el == st.orig_end && canon.as_ref().is_none_or(|cc| cc == cpath)
-            }) else {
-                continue;
-            };
-            match st.fate {
-                Fate::Keep => {}
-                Fate::Trimmed => pend.loaded_spans[pos].2 = st.slice.end_line,
-                Fate::Deferred | Fate::Converted => {
-                    pend.loaded_spans.remove(pos);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn degrade_outline_reference(
+        o: &FileOutline,
+        target: usize,
+        hints: &OutlinePinHints,
+    ) -> (FileOutline, OutlineTrim) {
+        let mut trim = OutlineTrim::default();
+        if outline_text_len(o) <= target {
+            return (o.clone(), trim);
+        }
+        let mut out = o.clone();
+        let mut folded_per_container: HashMap<String, usize> = HashMap::new();
+        out.symbols.retain(|s| match test_container_of(&s.name) {
+            Some(c) => {
+                *folded_per_container.entry(c).or_insert(0) += 1;
+                trim.folded += 1;
+                false
+            }
+            None => true,
+        });
+        for s in &mut out.symbols {
+            if let Some(n) = folded_per_container.get(&s.name) {
+                let sig = s
+                    .signature
+                    .trim_end()
+                    .strip_suffix('{')
+                    .unwrap_or(s.signature.trim_end())
+                    .trim_end();
+                s.signature = format!("{sig} /* {n} nested symbols folded */");
+            }
+        }
+        if outline_text_len(&out) <= target {
+            return (out, trim);
+        }
+
+        let (after_fold, grammar, out_path) = (out.symbols.len(), out.grammar, out.path.clone());
+        out.symbols.retain(|s| {
+            is_folded_test_container(s)
+                || hints.is_query_relevant(&out_path, s)
+                || !(matches!(
+                    s.kind.as_str(),
+                    "const" | "static" | "mod" | "imports" | "import"
+                ) || (s.kind == "type" && grammar != GrammarId::Go))
+        });
+        if outline_text_len(&out) > target {
+            for s in &mut out.symbols {
+                if !is_folded_test_container(s) && !hints.is_query_relevant(&out_path, s) {
+                    s.signature.clear();
                 }
             }
         }
-        pend.saved_bytes_added = states
+        if outline_text_len(&out) > target {
+            for s in &mut out.symbols {
+                if !is_folded_test_container(s) {
+                    s.signature.clear();
+                }
+            }
+        }
+        if outline_text_len(&out) > target {
+            out.symbols
+                .retain(|s| is_folded_test_container(s) || s.kind != "impl");
+        }
+        if outline_text_len(&out) > target {
+            let mut pinned: Vec<bool> = out
+                .symbols
+                .iter()
+                .map(|s| is_folded_test_container(s) || hints.is_query_relevant(&out_path, s))
+                .collect();
+            while outline_prefix_mask_text_len(
+                &out.path,
+                out.grammar,
+                out.total_lines,
+                &out.symbols,
+                0,
+                &pinned,
+            ) > target
+            {
+                if let Some(pos) = (0..out.symbols.len())
+                    .rev()
+                    .find(|&i| pinned[i] && !is_folded_test_container(&out.symbols[i]))
+                    .or_else(|| (0..out.symbols.len()).rev().find(|&i| pinned[i]))
+                {
+                    pinned[pos] = false;
+                } else {
+                    break;
+                }
+            }
+            let k = largest_fitting(0, out.symbols.len(), |k| {
+                outline_prefix_mask_text_len(
+                    &out.path,
+                    out.grammar,
+                    out.total_lines,
+                    &out.symbols,
+                    k,
+                    &pinned,
+                ) <= target
+            })
+            .unwrap_or(0);
+            let mut idx = 0usize;
+            out.symbols.retain(|_| {
+                let keep = idx < k || pinned[idx];
+                idx += 1;
+                keep
+            });
+        }
+        trim.hidden = after_fold - out.symbols.len();
+        (out, trim)
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % n
+        }
+    }
+
+    fn sym(name: &str, kind: &str, start: usize, end: usize, signature: &str) -> SymbolEntry {
+        SymbolEntry {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            start_line: start,
+            end_line: end,
+            signature: signature.to_string(),
+        }
+    }
+
+    fn synthetic_outline(seed: u64, count: usize) -> FileOutline {
+        let mut rng = Lcg(seed);
+        let kinds = ["fn", "impl", "const", "mod", "type", "static"];
+        let mut symbols = Vec::new();
+        let mut line = 1usize;
+        for i in 0..count {
+            let kind = kinds[rng.next(kinds.len())];
+            let name = match rng.next(4) {
+                0 => format!("tests::case_{i}"),
+                1 => format!("Widget::method_{i}"),
+                _ => format!("item_{i}"),
+            };
+            let signature = match rng.next(4) {
+                0 => String::new(),
+                1 => format!("fn {name}() {{"),
+                2 => format!("pub fn {name}(a: usize, b: &str) -> Result<Vec<u8>, String> {{"),
+                _ => format!("{kind} {name}"),
+            };
+            let span = rng.next(12);
+            symbols.push(sym(&name, kind, line, line + span, &signature));
+            line += 1 + rng.next(5);
+        }
+        FileOutline {
+            path: "src/synthetic.rs".to_string(),
+            grammar: GrammarId::Rust,
+            total_lines: if seed.is_multiple_of(2) { 300 } else { 120 },
+            symbols,
+        }
+    }
+
+    fn signature_of(o: &FileOutline) -> Vec<(String, String, usize, usize, String)> {
+        o.symbols
             .iter()
-            .filter(|s| s.slice.cache_hit && matches!(s.fate, Fate::Keep | Fate::Trimmed))
-            .map(|s| s.slice.saved_bytes)
-            .sum();
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    s.kind.clone(),
+                    s.start_line,
+                    s.end_line,
+                    s.signature.clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn degrade_outline_matches_reference_algorithm() {
+        let mut compared = 0usize;
+        for seed in 0..6u64 {
+            for count in 0..=40usize {
+                let o = synthetic_outline(seed * 101 + count as u64, count);
+                let full = outline_text_len(&o);
+                let hint_variants = [
+                    OutlinePinHints::default(),
+                    OutlinePinHints {
+                        query_tokens: vec!["item_1".to_string()],
+                        matched_lines_by_path: HashMap::new(),
+                    },
+                    OutlinePinHints {
+                        query_tokens: vec!["_".to_string()],
+                        matched_lines_by_path: HashMap::new(),
+                    },
+                    OutlinePinHints {
+                        query_tokens: vec!["zzz".to_string()],
+                        matched_lines_by_path: HashMap::from([(
+                            o.path.clone(),
+                            vec![3, 10, 11, 40, 77],
+                        )]),
+                    },
+                    OutlinePinHints {
+                        query_tokens: vec!["method".to_string()],
+                        matched_lines_by_path: HashMap::from([(
+                            o.path.clone(),
+                            vec![2, 5, 9, 14, 30, 31, 60, 90],
+                        )]),
+                    },
+                ];
+                let step = (full / 40).max(1);
+                for hints in &hint_variants {
+                    let mut target = 0usize;
+                    loop {
+                        let (got, got_trim) = degrade_outline(&o, target, hints);
+                        let (want, want_trim) = degrade_outline_reference(&o, target, hints);
+                        assert_eq!(
+                            signature_of(&got),
+                            signature_of(&want),
+                            "seed={seed} count={count} target={target}"
+                        );
+                        assert_eq!(got_trim.folded, want_trim.folded);
+                        assert_eq!(got_trim.hidden, want_trim.hidden);
+                        compared += 1;
+                        if target > full {
+                            break;
+                        }
+                        target += step;
+                    }
+                }
+            }
+        }
+        assert!(compared > 1000);
+    }
+
+    #[test]
+    fn query_relevance_binary_search_matches_linear_scan() {
+        let lines = vec![3usize, 10, 11, 40, 77];
+        let hints = OutlinePinHints {
+            query_tokens: Vec::new(),
+            matched_lines_by_path: HashMap::from([("a.rs".to_string(), lines.clone())]),
+        };
+        for start in 0..90usize {
+            for len in 0..10usize {
+                let s = sym("f", "fn", start, start + len, "");
+                let want = lines.iter().any(|&l| s.start_line <= l && l <= s.end_line);
+                assert_eq!(hints.is_query_relevant("a.rs", &s), want, "{start}+{len}");
+            }
+        }
+    }
+
+    #[test]
+    fn degrade_outline_scales_linearly_when_every_symbol_is_pinned() {
+        let symbols: Vec<SymbolEntry> = (0..20_000)
+            .map(|i| {
+                sym(
+                    &format!("handler_{i}"),
+                    "fn",
+                    i + 1,
+                    i + 1,
+                    "fn handler() {",
+                )
+            })
+            .collect();
+        let o = FileOutline {
+            path: "src/big.rs".to_string(),
+            grammar: GrammarId::Rust,
+            total_lines: 20_000,
+            symbols,
+        };
+        let hints = OutlinePinHints {
+            query_tokens: vec!["handler".to_string()],
+            matched_lines_by_path: HashMap::new(),
+        };
+        let target = 3_600;
+        let started = Instant::now();
+        let (result, _) = degrade_outline(&o, target, &hints);
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(result.symbols.is_empty() || outline_text_len(&result) <= target);
     }
 }

@@ -190,11 +190,7 @@ fn encode_jsonrpc_frame(msg: &Value, framing: Framing) -> std::io::Result<Vec<u8
     }
 }
 
-async fn send_encoded_jsonrpc(
-    tx: &mpsc::Sender<Vec<u8>>,
-    msg: &Value,
-    framing: Framing,
-) -> bool {
+async fn send_encoded_jsonrpc(tx: &mpsc::Sender<Vec<u8>>, msg: &Value, framing: Framing) -> bool {
     match encode_jsonrpc_frame(msg, framing) {
         Ok(frame) => tx.send(frame).await.is_ok(),
         Err(_) => false,
@@ -474,13 +470,10 @@ where
                     Value::Object(m) => m,
                     _ => Map::new(),
                 };
-                let Some(tool_name) = params_map
-                    .remove("name")
-                    .and_then(|v| match v {
-                        Value::String(s) if !s.trim().is_empty() => Some(s),
-                        _ => None,
-                    })
-                else {
+                let Some(tool_name) = params_map.remove("name").and_then(|v| match v {
+                    Value::String(s) if !s.trim().is_empty() => Some(s),
+                    _ => None,
+                }) else {
                     let err_msg = jsonrpc_err(
                         id,
                         -32602,
@@ -698,7 +691,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/lib.rs"), "pub fn mcp_probe_marker() -> u32 { 42 }\n").unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn mcp_probe_marker() -> u32 { 42 }\n",
+        )
+        .unwrap();
 
         let server = Arc::new(OlemMcpServer::direct(OlemEngine::open(&root).unwrap()));
         let (client_tx, server_rx) = tokio::io::duplex(64 * 1024);
@@ -727,7 +724,10 @@ mod tests {
         drop(writer);
 
         let mut out = String::new();
-        BufReader::new(client_rx).read_to_string(&mut out).await.unwrap();
+        BufReader::new(client_rx)
+            .read_to_string(&mut out)
+            .await
+            .unwrap();
         srv_task.await.unwrap().unwrap();
 
         let call_resp = out
@@ -735,7 +735,10 @@ mod tests {
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .find(|v| v["id"] == 2)
             .unwrap_or_else(|| panic!("missing tools/call response in: {out}"));
-        assert!(call_resp.to_string().contains("mcp_probe_marker"), "{call_resp}");
+        assert!(
+            call_resp.to_string().contains("mcp_probe_marker"),
+            "{call_resp}"
+        );
     }
 
     fn path_to_file_uri(path: &std::path::Path) -> String {
@@ -756,8 +759,16 @@ mod tests {
         std::fs::create_dir_all(&fake_home).unwrap();
         std::fs::create_dir_all(repo_a.join("src")).unwrap();
         std::fs::create_dir_all(repo_b.join("src")).unwrap();
-        std::fs::write(repo_a.join("src/a.rs"), "pub fn only_in_repo_a() -> u32 { 1 }\n").unwrap();
-        std::fs::write(repo_b.join("src/b.rs"), "pub fn only_in_repo_b() -> u32 { 2 }\n").unwrap();
+        std::fs::write(
+            repo_a.join("src/a.rs"),
+            "pub fn only_in_repo_a() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_b.join("src/b.rs"),
+            "pub fn only_in_repo_b() -> u32 { 2 }\n",
+        )
+        .unwrap();
 
         let server = Arc::new(
             OlemMcpServer::via_dynamic_daemon(
@@ -840,7 +851,12 @@ mod tests {
         let call_a: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(call_a["id"], 2);
         assert_eq!(call_a["result"]["isError"], false, "{call_a}");
-        assert!(call_a["result"]["content"][0]["text"].as_str().unwrap().contains("only_in_repo_a"));
+        assert!(
+            call_a["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("only_in_repo_a")
+        );
 
         // 4. Client notifies roots changed -> server requests fresh roots/list -> client returns 2 roots
         writer
@@ -885,7 +901,10 @@ mod tests {
         assert_eq!(ambig["id"], 3);
         assert_eq!(ambig["result"]["isError"], true);
         let ambig_txt = ambig["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(ambig_txt.contains("[E_WORKSPACE_ROOT_REQUIRED]"), "{ambig_txt}");
+        assert!(
+            ambig_txt.contains("[E_WORKSPACE_ROOT_REQUIRED]"),
+            "{ambig_txt}"
+        );
 
         // 6. Explicit `"cwd": repo_b` resolves cleanly to repo_b!
         let call_b_req = json!({
@@ -910,7 +929,12 @@ mod tests {
         let call_b: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(call_b["id"], 4);
         assert_eq!(call_b["result"]["isError"], false, "{call_b}");
-        assert!(call_b["result"]["content"][0]["text"].as_str().unwrap().contains("only_in_repo_b"));
+        assert!(
+            call_b["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("only_in_repo_b")
+        );
 
         // 7. Relative path uniquely present in repo_b also disambiguates without `cwd`
         writer
@@ -925,7 +949,12 @@ mod tests {
         let rel_b: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(rel_b["id"], 5);
         assert_eq!(rel_b["result"]["isError"], false, "{rel_b}");
-        assert!(rel_b["result"]["content"][0]["text"].as_str().unwrap().contains("only_in_repo_b"));
+        assert!(
+            rel_b["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("only_in_repo_b")
+        );
 
         drop(writer);
         srv_task.await.unwrap().unwrap();
@@ -954,12 +983,18 @@ mod tests {
                 Poll::Ready(Ok(data.len()))
             }
 
-            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
                 self.flushes.fetch_add(1, Ordering::Relaxed);
                 Poll::Ready(Ok(()))
             }
 
-            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
         }
@@ -985,13 +1020,25 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(nl_writes.load(Ordering::Relaxed), 1, "newline response must emit 1 write");
-        assert_eq!(nl_flushes.load(Ordering::Relaxed), 1, "newline response must flush once");
+        assert_eq!(
+            nl_writes.load(Ordering::Relaxed),
+            1,
+            "newline response must emit 1 write"
+        );
+        assert_eq!(
+            nl_flushes.load(Ordering::Relaxed),
+            1,
+            "newline response must flush once"
+        );
         assert!(nl_buf.lock().ends_with(b"\n"));
 
         // 2. Content-Length framing: 1 ping -> 1 write_all (header+body combined) + 1 flush
         let cl_req = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}";
-        let cl_wire = format!("Content-Length: {}\r\n\r\n{}", cl_req.len(), std::str::from_utf8(cl_req).unwrap());
+        let cl_wire = format!(
+            "Content-Length: {}\r\n\r\n{}",
+            cl_req.len(),
+            std::str::from_utf8(cl_req).unwrap()
+        );
         let cl_buf = Arc::new(olem_proto::Lock::new(Vec::new()));
         let cl_writes = Arc::new(AtomicUsize::new(0));
         let cl_flushes = Arc::new(AtomicUsize::new(0));
@@ -1008,8 +1055,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(cl_writes.load(Ordering::Relaxed), 1, "Content-Length response must emit 1 combined write");
+        assert_eq!(
+            cl_writes.load(Ordering::Relaxed),
+            1,
+            "Content-Length response must emit 1 combined write"
+        );
         assert_eq!(cl_flushes.load(Ordering::Relaxed), 1);
-        assert!(std::str::from_utf8(&cl_buf.lock()).unwrap().starts_with("Content-Length: "));
+        assert!(
+            std::str::from_utf8(&cl_buf.lock())
+                .unwrap()
+                .starts_with("Content-Length: ")
+        );
     }
 }

@@ -19,8 +19,8 @@ pub use arena_csr::{
 };
 pub use encoding::{DecodedFile, LineEnding, read_regular_file, read_regular_file_with_metadata};
 pub use flight_log::{
-    DegradeNotice, FlightEntry, PhaseTimers, init_flight_log_file, log_daemon_event, next_req_id,
-    now_epoch_ms, recent_flights, record_flight,
+    FlightEntry, init_flight_log_file, log_daemon_event, next_req_id, now_epoch_ms, recent_flights,
+    record_flight,
 };
 pub use git::{
     DaemonDiscoveryRecord, LeaderLock, ProcessIdentity, RepoIdentity, TxLock,
@@ -42,8 +42,8 @@ pub use license::{
 };
 pub use proc_exec::{
     BoundedOutput, JobQuotaLimits, ProcessTreeGuard, capture_client_toolchain_env,
-    release_process_freed_memory, run_command_bounded_sync,
-    run_command_bounded_sync_with_stdin, spawn_detached_daemon,
+    release_process_freed_memory, run_command_bounded_sync, run_command_bounded_sync_with_stdin,
+    spawn_detached_daemon,
 };
 pub use protocol::*;
 pub use sensitive::is_sensitive_path;

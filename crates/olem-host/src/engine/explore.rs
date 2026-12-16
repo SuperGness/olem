@@ -40,7 +40,10 @@ impl ExploreFallbackBudget {
         }
     }
 
-    pub(super) fn try_acquire(&self, documents: &ExploreDocuments) -> Option<FallbackScanGuard<'_>> {
+    pub(super) fn try_acquire(
+        &self,
+        documents: &ExploreDocuments,
+    ) -> Option<FallbackScanGuard<'_>> {
         if documents.check_cancelled().is_err()
             || self.spent_ms.load(Ordering::Relaxed) >= self.max_ms
             || documents.remaining_budget() <= Duration::from_millis(50)
@@ -50,7 +53,10 @@ impl ExploreFallbackBudget {
         self.remaining_scans
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             .ok()?;
-        Some(FallbackScanGuard { budget: self, started: Instant::now() })
+        Some(FallbackScanGuard {
+            budget: self,
+            started: Instant::now(),
+        })
     }
 }
 
@@ -83,7 +89,8 @@ impl DeadlineWatchdog {
                         effective_cancel.store(true, Ordering::Relaxed);
                         return;
                     }
-                    tokio::time::sleep_until((now + Duration::from_millis(50)).min(deadline_tokio)).await;
+                    tokio::time::sleep_until((now + Duration::from_millis(50)).min(deadline_tokio))
+                        .await;
                 }
             } else {
                 tokio::time::sleep_until(deadline_tokio).await;
@@ -120,17 +127,14 @@ pub(super) fn build_bounded_line_offsets(text: &str, max_doc_bytes: usize) -> Re
     let mut offsets = Vec::with_capacity(init_cap);
     offsets.push(0);
     let scan_end = bytes.len() - 1;
-    let mut pos = 0usize;
-    while pos < scan_end {
-        let Some(rel) = bytes[pos..scan_end].iter().position(|&b| b == b'\n') else {
+    for newline in memchr::memchr_iter(b'\n', bytes) {
+        if newline >= scan_end {
             break;
-        };
+        }
         if offsets.len() == max_lines {
             anyhow::bail!("file line index exceeds explore execution byte limit");
         }
-        let next_line_start = pos + rel + 1;
-        offsets.push(next_line_start);
-        pos = next_line_start;
+        offsets.push(newline + 1);
     }
     Ok(offsets)
 }
@@ -186,16 +190,40 @@ impl ExploreDocument {
         self.line_offsets.len()
     }
 
+    /// Minified bundles and very large files give no useful line-based outline, and parsing them
+    /// costs seconds and roughly 40x the file size in memory, so scope hints and the
+    /// whole-file-to-outline fallback skip them. Explicit outline requests still parse.
+    pub(super) fn worth_implicit_parse(&self) -> bool {
+        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        const MIN_BYTES_FOR_LINE_CHECK: usize = 64 * 1024;
+        const MAX_AVG_LINE_BYTES: usize = 1024;
+        let len = self.text.len();
+        len <= MAX_BYTES
+            && (len <= MIN_BYTES_FOR_LINE_CHECK
+                || len / self.line_count().max(1) <= MAX_AVG_LINE_BYTES)
+    }
+
     pub fn line(&self, index: usize) -> Option<&str> {
         let start = *self.line_offsets.get(index)?;
-        let end = self.line_offsets.get(index + 1).copied().unwrap_or(self.text.len());
+        let end = self
+            .line_offsets
+            .get(index + 1)
+            .copied()
+            .unwrap_or(self.text.len());
         self.text[start..end].lines().next()
     }
 
     fn raw_bytes(&self, start: usize, end: usize) -> usize {
-        let Some(&from) = self.line_offsets.get(start.saturating_sub(1)) else { return 0 };
-        let to = self.line_offsets.get(end).copied().unwrap_or(self.text.len());
-        to.saturating_sub(from) + usize::from(end == self.line_count() && !self.text.ends_with('\n'))
+        let Some(&from) = self.line_offsets.get(start.saturating_sub(1)) else {
+            return 0;
+        };
+        let to = self
+            .line_offsets
+            .get(end)
+            .copied()
+            .unwrap_or(self.text.len());
+        to.saturating_sub(from)
+            + usize::from(end == self.line_count() && !self.text.ends_with('\n'))
     }
 
     fn tree(&self, grammar: GrammarId) -> Option<Arc<Tree>> {
@@ -235,12 +263,7 @@ impl ExploreDocument {
                 .lock()
                 .insert(self.hash.clone(), grammar, Arc::clone(&arc_spans));
         }
-        Arc::clone(
-            self.symbol_spans
-                .lock()
-                .entry(grammar)
-                .or_insert(arc_spans),
-        )
+        Arc::clone(self.symbol_spans.lock().entry(grammar).or_insert(arc_spans))
     }
 
     fn find_symbol_spans(&self, grammar: GrammarId, symbol: &str) -> Vec<SymbolSpan> {
@@ -260,7 +283,12 @@ impl ExploreDocument {
         let mut outline = self
             .outline
             .get_or_init(|| {
-                extract_outline_from_spans(path, grammar, self.line_count(), &self.symbol_spans(grammar))
+                extract_outline_from_spans(
+                    path,
+                    grammar,
+                    self.line_count(),
+                    &self.symbol_spans(grammar),
+                )
             })
             .clone();
         outline.path = path.to_string();
@@ -309,11 +337,17 @@ impl ExploreDocuments {
 
     pub fn check_cancelled(&self) -> Result<()> {
         anyhow::ensure!(
-            !self.cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)),
+            !self
+                .cancel
+                .as_deref()
+                .is_some_and(|c| c.load(Ordering::Relaxed)),
             "explore cancelled"
         );
         anyhow::ensure!(
-            !self.deadline_cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed))
+            !self
+                .deadline_cancel
+                .as_deref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
                 && Instant::now() < self.deadline,
             "explore timed out"
         );
@@ -324,7 +358,11 @@ impl ExploreDocuments {
         if let Some(cached) = self.canonical_paths.lock().get(path).cloned() {
             return Ok(cached);
         }
-        let candidate = if path.is_absolute() { path.to_path_buf() } else { self.root.join(path) };
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root.join(path)
+        };
         let canon = fs::canonicalize(&candidate)?;
         let mut cache = self.canonical_paths.lock();
         cache.insert(path.to_path_buf(), canon.clone());
@@ -341,18 +379,50 @@ impl ExploreDocuments {
         if let Some(doc) = self.files.lock().get(canon).cloned() {
             return Ok(doc);
         }
-        anyhow::ensure!(fs::metadata(canon)?.is_file(), "'{}' is not a regular file", canon.display());
+        let metadata = fs::metadata(canon)?;
+        anyhow::ensure!(
+            metadata.is_file(),
+            "'{}' is not a regular file",
+            canon.display()
+        );
+        let stamp = explore_file_stamp(&metadata);
+        if let Some(ref metrics) = self.metrics
+            && let Some(stamp) = stamp
+            && let Some(core) = metrics.doc_cache.lock().get_by_stamp(canon, stamp)
+        {
+            let doc = Arc::new(ExploreDocument::from_core(core, self.metrics.clone()));
+            let size = doc.text.len() + doc.line_offsets.len() * std::mem::size_of::<usize>();
+            let mut files = self.files.lock();
+            if let Some(existing) = files.get(canon) {
+                return Ok(Arc::clone(existing));
+            }
+            anyhow::ensure!(
+                self.retained_bytes
+                    .load(Ordering::Relaxed)
+                    .saturating_add(size)
+                    <= MAX_EXPLORE_DOCUMENT_BYTES,
+                "request exceeds explore execution byte limit"
+            );
+            self.retained_bytes.fetch_add(size, Ordering::Relaxed);
+            files.insert(canon.to_path_buf(), Arc::clone(&doc));
+            return Ok(doc);
+        }
         let file = fs::File::open(canon)?;
         anyhow::ensure!(
-            file.metadata()?.len() <= MAX_EXPLORE_FILE_BYTES as u64,
+            metadata.len() <= MAX_EXPLORE_FILE_BYTES as u64,
             "file exceeds explore execution byte limit"
         );
         let mut bytes = Vec::new();
-        file.take(MAX_EXPLORE_FILE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-        anyhow::ensure!(bytes.len() <= MAX_EXPLORE_FILE_BYTES, "file exceeds explore execution byte limit");
+        file.take(MAX_EXPLORE_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() <= MAX_EXPLORE_FILE_BYTES,
+            "file exceeds explore execution byte limit"
+        );
         if let Some(ref m) = self.metrics {
             m.files_read.fetch_add(1, Ordering::Relaxed);
-            m.bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            m.bytes_read
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
         self.check_cancelled()?;
         let raw_hash = blake3::hash(&bytes);
@@ -372,6 +442,14 @@ impl ExploreDocuments {
             }
             built
         };
+        if let Some(ref metrics) = self.metrics
+            && let Some(stamp) = stamp
+        {
+            metrics
+                .doc_cache
+                .lock()
+                .insert_stamp(canon.to_path_buf(), stamp, Arc::clone(&core));
+        }
         let doc = Arc::new(ExploreDocument::from_core(core, self.metrics.clone()));
         let size = doc.text.len() + doc.line_offsets.len() * std::mem::size_of::<usize>();
         let mut files = self.files.lock();
@@ -379,7 +457,10 @@ impl ExploreDocuments {
             return Ok(Arc::clone(existing));
         }
         anyhow::ensure!(
-            self.retained_bytes.load(Ordering::Relaxed).saturating_add(size) <= MAX_EXPLORE_DOCUMENT_BYTES,
+            self.retained_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(size)
+                <= MAX_EXPLORE_DOCUMENT_BYTES,
             "request exceeds explore execution byte limit"
         );
         self.retained_bytes.fetch_add(size, Ordering::Relaxed);
@@ -403,7 +484,9 @@ fn sum_decimal_digits_1_to(n: usize) -> usize {
     while start <= n {
         let end = start.saturating_mul(10).saturating_sub(1).min(n);
         total = total.saturating_add((end - start + 1).saturating_mul(digits));
-        let Some(next) = start.checked_mul(10) else { break };
+        let Some(next) = start.checked_mul(10) else {
+            break;
+        };
         start = next;
         digits += 1;
     }
@@ -422,8 +505,18 @@ fn estimate_whole_file_formatted_bytes(doc: &ExploreDocument) -> usize {
         .saturating_sub(1)
 }
 
-pub(super) fn format_and_redact_slice_lines(doc: &ExploreDocument, start_l: usize, end_l: usize) -> String {
-    olem_firewall::ContextRedactor::redact_lines_in_memory("", &doc.text, &doc.line_offsets, start_l, end_l)
+pub(super) fn format_and_redact_slice_lines(
+    doc: &ExploreDocument,
+    start_l: usize,
+    end_l: usize,
+) -> String {
+    olem_firewall::ContextRedactor::redact_lines_in_memory(
+        "",
+        &doc.text,
+        &doc.line_offsets,
+        start_l,
+        end_l,
+    )
 }
 
 pub(super) fn format_and_redact_head_prefix(doc: &ExploreDocument, max_bytes: usize) -> String {
@@ -435,7 +528,9 @@ pub(super) fn format_and_redact_head_prefix(doc: &ExploreDocument, max_bytes: us
     loop {
         let (mut approx, mut end_l) = (0usize, 0usize);
         for lineno in 1..=total {
-            let Some(line) = doc.line(lineno - 1) else { break };
+            let Some(line) = doc.line(lineno - 1) else {
+                break;
+            };
             end_l = lineno;
             approx = approx.saturating_add(line.len() + 12);
             if approx >= target {
@@ -459,8 +554,11 @@ fn coalesce_same_call_slices(slices: Vec<SliceRequest>) -> Vec<SliceRequest> {
             && sr.end_line.is_none()
             && sr.max_whole_file_lines.is_none()
     };
-    let whole_keys: HashSet<(String, bool)> =
-        slices.iter().filter(|sr| is_whole(sr)).map(|sr| (sr.path.clone(), sr.fresh)).collect();
+    let whole_keys: HashSet<(String, bool)> = slices
+        .iter()
+        .filter(|sr| is_whole(sr))
+        .map(|sr| (sr.path.clone(), sr.fresh))
+        .collect();
 
     let mut out: Vec<SliceRequest> = Vec::with_capacity(slices.len());
     let mut seen_whole: HashSet<(String, bool)> = HashSet::new();
@@ -491,7 +589,10 @@ fn coalesce_same_call_slices(slices: Vec<SliceRequest>) -> Vec<SliceRequest> {
                         && p_lo <= hi.saturating_add(COALESCE_MAX_GAP_LINES);
                     let contained = (lo >= p_lo && hi <= p_hi) || (p_lo >= lo && p_hi <= hi);
                     let (new_lo, new_hi) = (p_lo.min(lo), p_hi.max(hi));
-                    if touches && (contained || new_hi.saturating_sub(new_lo) < COALESCE_MAX_MERGED_SPAN_LINES) {
+                    if touches
+                        && (contained
+                            || new_hi.saturating_sub(new_lo) < COALESCE_MAX_MERGED_SPAN_LINES)
+                    {
                         prev.start_line = Some(new_lo);
                         prev.end_line = Some(new_hi);
                         return true;
@@ -510,120 +611,189 @@ fn coalesce_same_call_slices(slices: Vec<SliceRequest>) -> Vec<SliceRequest> {
 
 fn is_base64_key_body_text(text: &str) -> bool {
     let t = text.trim();
-    t.len() >= 40 && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    t.len() >= 40
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
-enum DedupSegment {
-    Raw { start: usize, end: usize },
-    Hit { start: usize, end: usize, loaded_at_call: u64 },
-}
-
-fn plan_overlap_dedup(
-    spans: &mut [ReadSpanRecord],
+fn intersect_ranges(
+    spans: impl Iterator<Item = (usize, usize)>,
     start: usize,
     end: usize,
-    cur_call: u64,
-    peek: bool,
-) -> Option<Vec<DedupSegment>> {
-    let overlapping: Vec<usize> = (0..spans.len())
-        .filter(|&i| spans[i].start_line <= end && spans[i].end_line >= start)
+) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<_> = spans
+        .map(|(s, e)| (s.max(start), e.min(end)))
+        .filter(|(lo, hi)| lo <= hi)
         .collect();
-    if overlapping.is_empty() {
-        return None;
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (lo, hi) in ranges {
+        match merged.last_mut() {
+            Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+            _ => merged.push((lo, hi)),
+        }
     }
-    let snapshot: Vec<(usize, usize, u64)> = overlapping
-        .iter()
-        .map(|&i| (spans[i].start_line, spans[i].end_line, spans[i].loaded_at_call))
-        .collect();
+    merged
+}
 
-    let mut denied = Vec::new();
-    for &i in overlapping.iter().filter(|_| !peek) {
-        if let Some((call, hs, he)) = spans[i].last_hit
-            && cur_call <= call + 1
-        {
-            let (lo, hi) = (hs.max(start), he.min(end));
-            if lo <= hi {
-                denied.push((lo, hi));
-                spans[i].last_hit = None;
-                spans[i].loaded_at_call = cur_call;
+/// Return the already delivered portions, excluding ranges for which the last
+/// response contained a notice. A repeated request for those lines gets source.
+fn covered_ranges(
+    spans: impl Iterator<Item = (usize, usize)>,
+    denied: &[(usize, usize)],
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize)> {
+    let mut merged = intersect_ranges(spans, start, end);
+    for &(ds, de) in denied {
+        let mut next = Vec::new();
+        for (lo, hi) in merged {
+            if hi < ds || lo > de {
+                next.push((lo, hi));
+            } else {
+                if lo < ds {
+                    next.push((lo, ds - 1));
+                }
+                if hi > de {
+                    next.push((de + 1, hi));
+                }
             }
         }
+        merged = next;
     }
+    merged.retain(|&(lo, hi)| (lo == start && hi == end) || hi - lo + 1 >= MIN_PARTIAL_HIT_LINES);
+    merged
+}
 
-    let merge = |mut v: Vec<(usize, usize)>| {
-        v.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::new();
-        for (s, e) in v {
-            match merged.last_mut() {
-                Some(last) if s <= last.1 + 1 => last.1 = last.1.max(e),
-                _ => merged.push((s, e)),
-            }
-        }
-        merged
-    };
-    let covered = merge(snapshot.iter().map(|&(s, e, _)| (s.max(start), e.min(end))).collect());
-    let denied = merge(denied);
-    let mut merged = Vec::new();
-    for (mut s, e) in covered {
-        for &(ds, de) in &denied {
-            if de < s || ds > e {
-                continue;
-            }
-            if ds > s {
-                merged.push((s, ds - 1));
-            }
-            s = de + 1;
-            if s > e {
-                break;
-            }
-        }
-        if s <= e {
-            merged.push((s, e));
-        }
-    }
-    if !(merged.len() == 1 && merged[0] == (start, end)) {
-        merged.retain(|&(s, e)| e - s + 1 >= MIN_PARTIAL_HIT_LINES);
-    }
-    if merged.is_empty() {
-        return None;
-    }
+/// Check what was shown, including context-sensitive redaction and the actual
+/// end of a budget-trimmed response. Never retain another copy of the source.
+fn shown_verbatim(doc: &ExploreDocument, slice: &FileSliceResult) -> bool {
+    let mut shown = slice.content.split('\n');
+    (slice.start_line - 1..slice.end_line).all(|idx| {
+        let line = shown.next().and_then(|line| line.split_once('|'));
+        line.is_some_and(|(_, text)| doc.line(idx) == Some(text))
+    })
+}
 
-    let (mut segments, mut cursor) = (Vec::new(), start);
-    for &(s, e) in &merged {
-        if s > cursor {
-            segments.push(DedupSegment::Raw { start: cursor, end: s - 1 });
-        }
-        let loaded_at_call = snapshot
+struct UnchangedRun {
+    old_start: usize,
+    new_start: usize,
+    len: usize,
+}
+
+struct PreviousRevision<'a> {
+    rev: &'a str,
+    spans: &'a [ReadSpanRecord],
+    runs: [UnchangedRun; 2],
+}
+
+impl<'a> PreviousRevision<'a> {
+    /// Compare at most one cached revision per file and request. The prefix
+    /// and suffix must not overlap, even when the file contains repeated lines.
+    fn find(doc: &ExploreDocument, key: &ReadKey, history: &'a ReadHistory) -> Option<Self> {
+        let ((path, hash), spans) = history
             .iter()
-            .filter(|&&(rs, re, _)| rs <= e && re >= s)
-            .map(|&(_, _, call)| call)
-            .max()
-            .unwrap_or(0);
-        for rec in spans.iter_mut().filter(|r| !peek && r.start_line <= e && r.end_line >= s) {
-            rec.last_hit = Some((cur_call, s, e));
+            .filter(|((path, hash), _)| path == &key.0 && hash != &key.1)
+            .max_by_key(|(_, spans)| spans.iter().map(|s| s.loaded_at_call).max())?;
+        if !spans.iter().any(|s| s.verbatim) {
+            return None;
         }
-        segments.push(DedupSegment::Hit { start: s, end: e, loaded_at_call });
-        cursor = e + 1;
+        let digest =
+            blake3::Hash::from_hex(hash).expect("read history contains full BLAKE3 hashes");
+        let old = doc
+            .metrics
+            .as_ref()?
+            .doc_cache
+            .lock()
+            .get(path, *digest.as_bytes())?;
+        let (old_len, new_len) = (old.line_offsets.len(), doc.line_count());
+        let prefix = old
+            .text
+            .lines()
+            .zip(doc.text.lines())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = old
+            .text
+            .lines()
+            .rev()
+            .zip(doc.text.lines().rev())
+            .take(old_len.min(new_len) - prefix)
+            .take_while(|(a, b)| a == b)
+            .count();
+        Some(Self {
+            rev: &hash[..6],
+            spans,
+            runs: [
+                UnchangedRun {
+                    old_start: 1,
+                    new_start: 1,
+                    len: prefix,
+                },
+                UnchangedRun {
+                    old_start: old_len - suffix + 1,
+                    new_start: new_len - suffix + 1,
+                    len: suffix,
+                },
+            ],
+        })
     }
-    if cursor <= end {
-        segments.push(DedupSegment::Raw { start: cursor, end });
+
+    fn candidates(
+        &self,
+        start: usize,
+        end: usize,
+        denied: &[(usize, usize)],
+    ) -> Vec<CacheCandidate> {
+        let mut result = Vec::new();
+        for run in &self.runs {
+            let mapped = self.spans.iter().filter(|s| s.verbatim).filter_map(|s| {
+                let lo = s.start_line.max(run.old_start);
+                let hi = s.end_line.min(run.old_start + run.len - 1);
+                (lo <= hi).then(|| {
+                    (
+                        run.new_start + lo - run.old_start,
+                        run.new_start + hi - run.old_start,
+                    )
+                })
+            });
+            for (lo, hi) in covered_ranges(mapped, denied, start, end) {
+                let old_lo = run.old_start + lo - run.new_start;
+                let old_hi = run.old_start + hi - run.new_start;
+                result.push((
+                    lo,
+                    hi,
+                    format!("[Cache Hit] from rev {} L{old_lo}-L{old_hi}", self.rev),
+                ));
+            }
+        }
+        result
     }
-    Some(segments)
 }
 
 fn expand_outline_dirs(canon_root: &Path, paths: Vec<String>) -> (Vec<String>, Vec<String>) {
     let mut out = Vec::with_capacity(paths.len());
     let mut notes = Vec::new();
     for p in paths {
-        let cand = if Path::new(&p).is_absolute() { PathBuf::from(&p) } else { canon_root.join(&p) };
+        let cand = if Path::new(&p).is_absolute() {
+            PathBuf::from(&p)
+        } else {
+            canon_root.join(&p)
+        };
         let Ok(dir) = fs::canonicalize(&cand).and_then(|c| {
-            if c.is_dir() && c.starts_with(canon_root) { Ok(c) } else { Err(std::io::Error::other("not dir")) }
+            if c.is_dir() && c.starts_with(canon_root) {
+                Ok(c)
+            } else {
+                Err(std::io::Error::other("not dir"))
+            }
         }) else {
             out.push(p);
             continue;
         };
         let mut found: Vec<(usize, String)> = Vec::new();
-        for (depth, path) in olem_graph::walk_repo_files(canon_root, &dir, Some(OUTLINE_DIR_MAX_DEPTH), false) {
+        for (depth, path) in
+            olem_graph::walk_repo_files(canon_root, &dir, Some(OUTLINE_DIR_MAX_DEPTH), false)
+        {
             if !GrammarId::from_path(&path).is_primary_code() || is_sensitive_path(&path) {
                 continue;
             }
@@ -651,7 +821,10 @@ fn expand_outline_dirs(canon_root: &Path, paths: Vec<String>) -> (Vec<String>, V
                 .collect::<Vec<_>>()
                 .join(", ");
             if rest.len() > OUTLINE_DIR_LISTED_NAMES {
-                listed.push_str(&format!(" (+{} more)", rest.len() - OUTLINE_DIR_LISTED_NAMES));
+                listed.push_str(&format!(
+                    " (+{} more)",
+                    rest.len() - OUTLINE_DIR_LISTED_NAMES
+                ));
             }
             notes.push(format!(
                 "[dir {p}: outlined {OUTLINE_DIR_MAX_FILES}/{total} source files; not outlined: {listed}]"
@@ -703,25 +876,41 @@ fn find_definitions_elsewhere_batch(
     let resp_res = execute_explore_indexed_cancellable(canon_root, &batch, scan_cancel.as_deref());
     active_scans.fetch_sub(1, Ordering::Relaxed);
     documents.check_cancelled()?;
-    let Ok(resp) = resp_res else { return Ok(HashMap::new()) };
+    let Ok(resp) = resp_res else {
+        return Ok(HashMap::new());
+    };
 
     let mut by_sym = HashMap::new();
     for item in resp.results {
-        let ExploreResultItem::Matches { query_index, files, .. } = item else { continue };
-        let Some(sym) = syms.get(query_index) else { continue };
+        let ExploreResultItem::Matches {
+            query_index, files, ..
+        } = item
+        else {
+            continue;
+        };
+        let Some(sym) = syms.get(query_index) else {
+            continue;
+        };
         let mut found = Vec::new();
         for rel in files.iter().take(REDIRECT_MAX_FILES) {
             documents.check_cancelled()?;
-            let Ok(canon) = documents.canonicalize(Path::new(rel)) else { continue };
+            let Ok(canon) = documents.canonicalize(Path::new(rel)) else {
+                continue;
+            };
             if !canon.starts_with(canon_root) || is_sensitive_path(&canon) {
                 continue;
             }
-            let Ok(doc) = documents.get_canonical(&canon) else { continue };
+            let Ok(doc) = documents.get_canonical(&canon) else {
+                continue;
+            };
             let total_lines = doc.line_count();
             if total_lines == 0 {
                 continue;
             }
-            if let Some(span) = doc.find_symbol_spans(GrammarId::from_path(&canon), sym).first() {
+            if let Some(span) = doc
+                .find_symbol_spans(GrammarId::from_path(&canon), sym)
+                .first()
+            {
                 let (_, adj) = doc.leading_attributed_start_byte(span.start_byte);
                 let sl = adj.clamp(1, total_lines);
                 found.push((canon, rel.clone(), sl, span.end_line.clamp(sl, total_lines)));
@@ -749,59 +938,300 @@ fn immediate_slice(path: String, total_lines: usize, content: String) -> FileSli
     }
 }
 
-type AutoCacheHitMergeMap = HashMap<(String, Option<String>), (usize, Vec<(usize, usize)>)>;
+pub(super) const INTRA_BATCH_NOTICE: &str = "[Cache Hit] see above";
 
-fn merge_auto_attached_cache_hits(slices: Vec<FileSliceResult>) -> Vec<FileSliceResult> {
-    let mut out: Vec<FileSliceResult> = Vec::with_capacity(slices.len());
-    let mut hit_idx: AutoCacheHitMergeMap = HashMap::new();
-    for s in slices {
-        if !s.cache_hit {
-            out.push(s);
-            continue;
+impl SessionReadPlan {
+    /// Derive both kinds of history from the final result, after every budget
+    /// decision. A discarded preview cannot register an invisible range.
+    fn delivered(
+        self,
+        resp: &ExploreResponse,
+        documents: &ExploreDocuments,
+        peek: bool,
+    ) -> PendingSliceCommit {
+        let mut pending = PendingSliceCommit {
+            shard: self.shard,
+            observed_clear_epoch: self.observed_clear_epoch,
+            loaded: Vec::new(),
+            hits: ReadRanges::new(),
+            peek,
+            saved_bytes: 0,
+            telemetry: None,
+        };
+        for item in &resp.results {
+            let ExploreResultItem::Slices { slices } = item else {
+                continue;
+            };
+            for slice in slices {
+                if slice.start_line == 0 || slice.content.is_empty() {
+                    continue;
+                }
+                pending.saved_bytes += slice.saved_bytes;
+                if slice.cache_hit && slice.content == INTRA_BATCH_NOTICE {
+                    continue;
+                }
+                let path = Path::new(&slice.path);
+                let canon = documents.canonical_paths.lock()[path].clone();
+                let doc = Arc::clone(&documents.files.lock()[&canon]);
+                let key = (canon, doc.hash.clone());
+                let (start_line, end_line) = (slice.start_line, slice.end_line);
+                if slice.cache_hit {
+                    let hits = pending.hits.entry(key).or_default();
+                    if !hits.contains(&(start_line, end_line)) {
+                        hits.push((start_line, end_line));
+                    }
+                } else {
+                    let rendered_size = self
+                        .single_request
+                        .filter(|&(start, end, _)| (start, end) == (start_line, end_line))
+                        .map(|(_, _, include_micro_defs)| RenderedSize {
+                            excluding_path: crate::mcp::slice_section_len(slice) - slice.path.len(),
+                            include_micro_defs,
+                        });
+                    pending.loaded.push((
+                        slice.path.clone(),
+                        key,
+                        ReadSpanRecord {
+                            start_line,
+                            end_line,
+                            loaded_at_call: 0,
+                            verbatim: shown_verbatim(&doc, slice),
+                            rendered_size,
+                        },
+                    ));
+                }
+            }
         }
-        let key = (s.path.clone(), s.rev.clone());
-        if let Some((idx, spans)) = hit_idx.get_mut(&key) {
-            spans.push((s.start_line, s.end_line));
-            let entry = &mut out[*idx];
-            entry.start_line = entry.start_line.min(s.start_line);
-            entry.end_line = entry.end_line.max(s.end_line);
-            entry.saved_bytes = entry.saved_bytes.saturating_add(s.saved_bytes);
-            let span_list = spans
-                .iter()
-                .map(|(a, b)| format!("L{a}-L{b}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            entry.content = format!(
-                "[Cache Hit] Verified identical on disk ({span_list}; blake3 match); reuse loaded context, or pass '?fresh' to reload raw lines."
-            );
-        } else {
-            let idx = out.len();
-            hit_idx.insert(key, (idx, vec![(s.start_line, s.end_line)]));
-            out.push(s);
-        }
+        pending
     }
-    out
 }
 
-fn cache_hit_slice(
-    path: String,
-    rev: Option<String>,
-    start_line: usize,
-    end_line: usize,
+fn source_slice(
+    path: &str,
+    rev: &str,
     total_lines: usize,
-    saved_bytes: usize,
-    content: String,
+    start: usize,
+    end: usize,
 ) -> FileSliceResult {
     FileSliceResult {
-        rev,
-        scope: None,
-        path,
-        start_line,
-        end_line,
+        path: path.to_owned(),
+        rev: Some(rev.to_owned()),
+        start_line: start,
+        end_line: end,
         total_lines,
-        cache_hit: true,
-        saved_bytes,
-        content,
+        cache_hit: false,
+        saved_bytes: 0,
+        content: String::new(),
+        scope: None,
+    }
+}
+
+type CacheCandidate = (usize, usize, String);
+
+struct SliceOptions {
+    peek: bool,
+    include_micro_defs: bool,
+    inline_cap: usize,
+    outlined: HashSet<String>,
+}
+
+impl SliceOptions {
+    fn new(req: &ExploreRequest, inline_cap: usize, results: &[ExploreResultItem]) -> Self {
+        let outlined = results
+            .iter()
+            .filter_map(|item| match item {
+                ExploreResultItem::Outlines { outlines } => Some(outlines),
+                _ => None,
+            })
+            .flatten()
+            .map(|o| o.path.clone())
+            .collect();
+        Self {
+            peek: req.internal_peek,
+            include_micro_defs: req.economic_budget,
+            inline_cap,
+            outlined,
+        }
+    }
+}
+
+struct PreparedSlices {
+    slices: Vec<FileSliceResult>,
+    redacted: Vec<String>,
+    // An entry, even an empty one, means this read allows deduplication.
+    candidates: HashMap<usize, Vec<CacheCandidate>>,
+    plan: SessionReadPlan,
+}
+
+impl PreparedSlices {
+    fn compact(
+        mut self,
+        results: &[ExploreResultItem],
+    ) -> (Vec<FileSliceResult>, Vec<String>, SessionReadPlan) {
+        let mut out: Vec<FileSliceResult> = Vec::with_capacity(self.slices.len());
+        let mut shortcuts = std::mem::take(&mut self.plan.whole_file_shortcuts);
+        let whole = std::mem::take(&mut self.plan.unranged_whole_file_indices);
+        let is_full_raw = |s: &FileSliceResult| {
+            !s.cache_hit
+                && !s.content.is_empty()
+                && s.total_lines > 0
+                && s.start_line == 1
+                && s.end_line >= s.total_lines
+        };
+        let mut full_raw_counts: HashMap<String, usize> = HashMap::new();
+        for (i, s) in self.slices.iter().enumerate() {
+            if shortcuts.contains_key(&i) || is_full_raw(s) {
+                *full_raw_counts.entry(s.path.clone()).or_default() += 1;
+            }
+        }
+        let mut cur_outline_bytes = crate::mcp::visible_outlines_bytes(results, |p| {
+            full_raw_counts.get(p).copied().unwrap_or(0) > 0
+        });
+        for (idx, source) in self.slices.into_iter().enumerate() {
+            let pos = out.len();
+            if let Some(shortcut) = shortcuts.remove(&idx) {
+                self.plan.whole_file_shortcuts.insert(pos, shortcut);
+                out.push(source);
+            } else if let Some(mut candidates) = self.candidates.remove(&idx) {
+                if out.iter().any(|s| {
+                    !s.cache_hit
+                        && !s.content.is_empty()
+                        && s.path == source.path
+                        && s.start_line <= source.start_line
+                        && s.end_line >= source.end_line
+                }) {
+                    candidates = vec![(
+                        source.start_line,
+                        source.end_line,
+                        INTRA_BATCH_NOTICE.to_owned(),
+                    )];
+                }
+                // A full source section suppresses its co-requested outline.
+                // Replacing it with notices makes the outline visible again.
+                let source_was_full_raw = is_full_raw(&source);
+                let was_sole_full_raw =
+                    source_was_full_raw && full_raw_counts.get(&source.path) == Some(&1);
+                let next_outline_bytes = if !candidates.is_empty() && was_sole_full_raw {
+                    crate::mcp::visible_outlines_bytes(results, |p| {
+                        p != source.path && full_raw_counts.get(p).copied().unwrap_or(0) > 0
+                    })
+                } else {
+                    cur_outline_bytes
+                };
+                let outline_cost = next_outline_bytes.saturating_sub(cur_outline_bytes);
+                let source_path = source_was_full_raw.then(|| source.path.clone());
+                compact_slices(&mut out, source, candidates, outline_cost);
+                if let Some(path) = source_path
+                    && !out[pos..].iter().any(&is_full_raw)
+                {
+                    if let Some(c) = full_raw_counts.get_mut(&path) {
+                        *c = c.saturating_sub(1);
+                    }
+                    if was_sole_full_raw {
+                        cur_outline_bytes = next_outline_bytes;
+                    }
+                }
+            } else {
+                out.push(source);
+            }
+            if whole.contains(&idx) && out.len() == pos + 1 && !out[pos].cache_hit {
+                self.plan.unranged_whole_file_indices.insert(pos);
+            }
+        }
+        (out, self.redacted, self.plan)
+    }
+}
+
+/// Price each substitution against the original numbered, redacted section,
+/// including its scope, optional footer, new headers and blank lines. Keep
+/// the footer once, on the last remaining source fragment.
+fn compact_slices(
+    out: &mut Vec<FileSliceResult>,
+    mut tail: FileSliceResult,
+    candidates: Vec<CacheCandidate>,
+    mut outline_cost: usize,
+) {
+    use crate::mcp::slice_section_len;
+    if candidates.is_empty() {
+        out.push(tail);
+        return;
+    }
+    let mut was = slice_section_len(&tail);
+    let content = std::mem::take(&mut tail.content);
+    let (body, footer) = content.split_at(content.find("\n[same-file ").unwrap_or(content.len()));
+    let mut newlines = body.match_indices('\n');
+    let (mut line, mut offset) = (tail.start_line, 0);
+    let mut line_start = |target: usize| {
+        if target > line {
+            offset = newlines
+                .nth(target - line - 1)
+                .map_or(body.len(), |(pos, _)| pos + 1);
+            line = target;
+        }
+        offset
+    };
+    let mut tail_offset = 0;
+    for (start, end, notice) in candidates {
+        let mut hit = source_slice(
+            &tail.path,
+            tail.rev.as_deref().unwrap(),
+            tail.total_lines,
+            start,
+            end,
+        );
+        hit.cache_hit = true;
+        hit.content = notice;
+        let begin = line_start(start);
+        let after = if end == tail.end_line {
+            body.len()
+        } else {
+            line_start(end + 1)
+        };
+        let mut cost = slice_section_len(&hit) + outline_cost;
+        let mut left = None;
+        if tail.start_line < start {
+            let mut before = tail.clone();
+            before.end_line = start - 1;
+            cost += slice_section_len(&before) + (begin - tail_offset) + 2;
+            if end == tail.end_line {
+                cost += footer.len();
+            }
+            left = Some(before);
+        }
+        let mut next = tail.clone();
+        next.start_line = end + 1;
+        let next_len = if end < tail.end_line {
+            slice_section_len(&next) + 1 + content.len() - after
+        } else {
+            0
+        };
+        if next_len > 0 {
+            cost += next_len + 2;
+        }
+        if cost >= was {
+            continue;
+        }
+        hit.saved_bytes = was - cost;
+        outline_cost = 0;
+        if let Some(mut before) = left {
+            before.content = body[tail_offset..begin - 1].to_owned();
+            if end == tail.end_line {
+                before.content.push_str(footer);
+            }
+            out.push(before);
+        }
+        out.push(hit);
+        tail = next;
+        tail_offset = after;
+        was = next_len;
+    }
+    if tail.start_line <= tail.end_line {
+        tail.content = if tail_offset == 0 {
+            content
+        } else {
+            content[tail_offset..].to_owned()
+        };
+        out.push(tail);
     }
 }
 
@@ -852,7 +1282,8 @@ impl OlemEngine {
         req: ExploreRequest,
         session_id: Option<&str>,
     ) -> Result<ExploreResponse> {
-        self.explore_with_session_cancellable(req, session_id, None).await
+        self.explore_with_session_cancellable(req, session_id, None)
+            .await
     }
 
     pub async fn explore_with_session_cancellable(
@@ -861,59 +1292,59 @@ impl OlemEngine {
         session_id: Option<&str>,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<ExploreResponse> {
-        self.explore_with_session_cancellable_with_deadline(
-            req,
-            session_id,
-            cancel,
-            DEFAULT_EXPLORE_DEADLINE,
-            Arc::new(ExploreFallbackBudget::default()),
-        )
-        .await
+        let (response, _) = self.prepare_explore(req, session_id, cancel).await?;
+        Ok(response)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn read_session_slices(
         &self,
-        root: &Path,
         session_id: Option<&str>,
         specs: Vec<SliceRequest>,
-        peek: bool,
-        inline_cap: usize,
+        options: SliceOptions,
+        results: &[ExploreResultItem],
         documents: &Arc<ExploreDocuments>,
         fallback_budget: &Arc<ExploreFallbackBudget>,
     ) -> Result<(
         tokio::sync::OwnedMutexGuard<()>,
         Vec<FileSliceResult>,
         Vec<String>,
-        PendingSliceCommit,
+        SessionReadPlan,
     )> {
         documents.check_cancelled()?;
         let sid = session_id.unwrap_or(DEFAULT_SESSION_ID).to_string();
         let guard = self.session_read_lock_for(&sid).lock_owned().await;
         documents.check_cancelled()?;
-        let (root_c, eng_c, docs_c, fb_c) = (
-            root.to_path_buf(),
+        let (eng_c, docs_c, fb_c) = (
             self.clone(),
             Arc::clone(documents),
             Arc::clone(fallback_budget),
         );
-        let (slices, redacted, pending) = self
+        let include_micro_defs = options.include_micro_defs;
+        let mut prepared = self
             .run_explore_blocking(documents, move || {
-                eng_c.read_slices_dedup_unlocked(&root_c, &sid, &specs, peek, inline_cap, &docs_c, &fb_c)
+                eng_c.read_slices_dedup_unlocked(&sid, &specs, options, &docs_c, &fb_c)
             })
             .await??;
+        self.annotate_slice_scopes(
+            &documents.root,
+            &mut prepared.slices,
+            documents,
+            include_micro_defs,
+        )
+        .await;
         documents.check_cancelled()?;
+        let (slices, redacted, pending) = prepared.compact(results);
         Ok((guard, slices, redacted, pending))
     }
 
-    pub(super) async fn explore_with_session_cancellable_with_deadline(
+    pub(crate) async fn prepare_explore(
         &self,
         req: ExploreRequest,
         session_id: Option<&str>,
         cancel: Option<Arc<AtomicBool>>,
-        timeout: Duration,
-        fallback_budget: Arc<ExploreFallbackBudget>,
-    ) -> Result<ExploreResponse> {
+    ) -> Result<(ExploreResponse, Option<PendingSliceCommit>)> {
+        let timeout = DEFAULT_EXPLORE_DEADLINE;
+        let fallback_budget = Arc::new(ExploreFallbackBudget::default());
         anyhow::ensure!(
             req.queries.len() <= MAX_EXPLORE_QUERIES,
             "too many queries ({}): max supported per request is {}",
@@ -943,8 +1374,9 @@ impl OlemEngine {
         );
 
         let root = self.resolve_root(req.worktree_root.as_ref())?;
-        let effective_cancel =
-            Arc::new(AtomicBool::new(cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed))));
+        let effective_cancel = Arc::new(AtomicBool::new(
+            cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)),
+        ));
         let documents = Arc::new(ExploreDocuments::with_deadline(
             &root,
             cancel.clone(),
@@ -964,8 +1396,13 @@ impl OlemEngine {
                 } else {
                     documents.root.join(&sr.path)
                 };
-                if fs::canonicalize(&cand).ok().is_some_and(|c| c.is_dir() && c.starts_with(&documents.root)) {
-                    if !all_outline_paths.contains(&sr.path) && all_outline_paths.len() < MAX_EXPLORE_OUTLINES {
+                if fs::canonicalize(&cand)
+                    .ok()
+                    .is_some_and(|c| c.is_dir() && c.starts_with(&documents.root))
+                {
+                    if !all_outline_paths.contains(&sr.path)
+                        && all_outline_paths.len() < MAX_EXPLORE_OUTLINES
+                    {
                         all_outline_paths.push(sr.path.clone());
                     }
                     dir_redirect_notes.push(format!("[{}: directory — outlines shown]", sr.path));
@@ -980,16 +1417,38 @@ impl OlemEngine {
             filtered_slices
         };
         let had_explicit_slices = !all_slices.is_empty();
-        let total_cap = req.max_inline_bytes.unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
+        let total_cap = req
+            .max_inline_bytes
+            .unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
 
         let (mut indexed_results, mut indexed_graph_queries) = (Vec::new(), Vec::new());
         for (idx, q) in req.queries.iter().enumerate() {
             documents.check_cancelled()?;
             match q {
-                ExploreQuery::Spill { spill_id, query, offset, limit } => {
-                    match self.store.spill_query(spill_id, query.clone(), offset.unwrap_or(0), limit.unwrap_or(5)).await {
+                ExploreQuery::Spill {
+                    spill_id,
+                    query,
+                    offset,
+                    limit,
+                } => {
+                    match self
+                        .store
+                        .spill_query(
+                            spill_id,
+                            query.clone(),
+                            offset.unwrap_or(0),
+                            limit.unwrap_or(5),
+                        )
+                        .await
+                    {
                         Ok(page) => indexed_results.push((idx, ExploreResultItem::Spill(page))),
-                        Err(e) => indexed_results.push((idx, ExploreResultItem::Error { query_index: idx, message: e.to_string() })),
+                        Err(e) => indexed_results.push((
+                            idx,
+                            ExploreResultItem::Error {
+                                query_index: idx,
+                                message: e.to_string(),
+                            },
+                        )),
                     }
                 }
                 ExploreQuery::Outline { .. } => {}
@@ -1008,9 +1467,17 @@ impl OlemEngine {
             let graph_resp = self
                 .run_explore_blocking(&documents, move || {
                     active_r.fetch_add(1, Ordering::Relaxed);
-                    let res = execute_explore_indexed_cancellable(&root_g, &indexed_graph_queries, cancel_g.as_deref());
+                    let res = execute_explore_indexed_cancellable(
+                        &root_g,
+                        &indexed_graph_queries,
+                        cancel_g.as_deref(),
+                    );
                     active_r.fetch_sub(1, Ordering::Relaxed);
-                    if res.is_err() && cancel_g.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    if res.is_err()
+                        && cancel_g
+                            .as_deref()
+                            .is_some_and(|c| c.load(Ordering::Relaxed))
+                    {
                         cancelled_r.fetch_add(1, Ordering::Relaxed);
                     }
                     res
@@ -1032,11 +1499,23 @@ impl OlemEngine {
 
         indexed_results.sort_by_key(|(qi, _)| *qi);
         documents.check_cancelled()?;
-        self.fallback_multiword_zero_hits(&root, &req.queries, &mut indexed_results, &documents, &fallback_budget)
-            .await;
+        self.fallback_multiword_zero_hits(
+            &root,
+            &req.queries,
+            &mut indexed_results,
+            &documents,
+            &fallback_budget,
+        )
+        .await;
         documents.check_cancelled()?;
         let widen_notes = self
-            .widen_zero_hit_queries(&root, &req.queries, &indexed_results, &documents, &fallback_budget)
+            .widen_zero_hit_queries(
+                &root,
+                &req.queries,
+                &indexed_results,
+                &documents,
+                &fallback_budget,
+            )
             .await;
         documents.check_cancelled()?;
         let mut resp = ExploreResponse {
@@ -1045,6 +1524,7 @@ impl OlemEngine {
             summary: None,
             redacted_paths,
             redacted_section: None,
+            session_commit_token: None,
         };
         for (qi, text) in widen_notes {
             if let Some(pos) = resp.results.iter().position(
@@ -1056,14 +1536,22 @@ impl OlemEngine {
 
         if !all_outline_paths.is_empty() {
             let (canon_r, paths) = (documents.root.clone(), all_outline_paths.clone());
-            let (mut expanded, dir_notes) =
-                self.run_explore_blocking(&documents, move || expand_outline_dirs(&canon_r, paths)).await?;
+            let (mut expanded, dir_notes) = self
+                .run_explore_blocking(&documents, move || expand_outline_dirs(&canon_r, paths))
+                .await?;
             documents.check_cancelled()?;
             expanded.truncate(MAX_EXPLORE_OUTLINES);
-            let (outlines, mut outline_redacted) = self.resolve_cached_outlines(&root, &expanded, &documents).await?;
+            let (mut outlines, mut outline_redacted) = self
+                .resolve_cached_outlines(&expanded, &documents, false)
+                .await?;
+            for sym in outlines.iter_mut().flat_map(|o| &mut o.symbols) {
+                sym.signature = redact_secrets(&sym.signature).0;
+            }
             let (irregular, missing): (Vec<&String>, Vec<&String>) = expanded
                 .iter()
-                .filter(|p| !outlines.iter().any(|o| &o.path == *p) && !outline_redacted.contains(*p))
+                .filter(|p| {
+                    !outlines.iter().any(|o| &o.path == *p) && !outline_redacted.contains(*p)
+                })
                 .partition(|p| {
                     documents
                         .canonicalize(Path::new(p.as_str()))
@@ -1073,14 +1561,29 @@ impl OlemEngine {
                 });
             resp.results.push(ExploreResultItem::Outlines { outlines });
             if !irregular.is_empty() {
-                let shown = irregular.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ");
+                let shown = irregular
+                    .iter()
+                    .map(|p| p.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 resp.results.push(ExploreResultItem::Note {
-                    text: format!("[outline: not a regular file (FIFO, socket or device), skipped: {shown}]"),
+                    text: format!(
+                        "[outline: not a regular file (FIFO, socket or device), skipped: {shown}]"
+                    ),
                 });
             }
             if !missing.is_empty() {
-                let shown = missing.iter().take(5).map(|p| p.as_str()).collect::<Vec<_>>().join(", ");
-                let more = if missing.len() > 5 { format!(" (+{} more)", missing.len() - 5) } else { String::new() };
+                let shown = missing
+                    .iter()
+                    .take(5)
+                    .map(|p| p.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let more = if missing.len() > 5 {
+                    format!(" (+{} more)", missing.len() - 5)
+                } else {
+                    String::new()
+                };
                 resp.results.push(ExploreResultItem::Note {
                     text: format!(
                         "[outline: not found or unreadable inside the workspace: {shown}{more} — locate files with {{\"kind\":\"files\",\"pattern\":\"<name>\"}}]"
@@ -1088,16 +1591,27 @@ impl OlemEngine {
                 });
             }
             resp.results.extend(
-                dir_redirect_notes.into_iter().chain(dir_notes).map(|text| ExploreResultItem::Note { text }),
+                dir_redirect_notes
+                    .into_iter()
+                    .chain(dir_notes)
+                    .map(|text| ExploreResultItem::Note { text }),
             );
             resp.redacted_paths.append(&mut outline_redacted);
         }
 
-        let mut pending_dedup: Option<PendingSliceCommit> = None;
+        let mut pending_dedup: Option<SessionReadPlan> = None;
         let mut session_slice_guard = None;
         if !all_slices.is_empty() {
+            let options = SliceOptions::new(&req, total_cap, &resp.results);
             let (guard, slices, mut slice_redacted, pending) = self
-                .read_session_slices(&root, session_id, all_slices, req.internal_peek, total_cap, &documents, &fallback_budget)
+                .read_session_slices(
+                    session_id,
+                    all_slices,
+                    options,
+                    &resp.results,
+                    &documents,
+                    &fallback_budget,
+                )
                 .await?;
             session_slice_guard = Some(guard);
             resp.results.push(ExploreResultItem::Slices { slices });
@@ -1112,7 +1626,6 @@ impl OlemEngine {
             matches!(
                 item,
                 ExploreResultItem::Matches { .. }
-                    | ExploreResultItem::Outlines { .. }
                     | ExploreResultItem::Git { .. }
                     | ExploreResultItem::Error { .. }
             )
@@ -1136,24 +1649,25 @@ impl OlemEngine {
                                         ctx_red.seed_in_memory(&m.path, &doc.text);
                                     }
                                     if changed == 0
-                                        && let Some(safe) = ctx_red.redact_match(&root_r, &m.path, m.line, &m.text)
+                                        && let Some(safe) =
+                                            ctx_red.redact_match(&root_r, &m.path, m.line, &m.text)
                                     {
                                         m.text = safe;
                                     }
                                     if is_base64_key_body_text(&m.text)
-                                        && ctx_red.inside_private_key_block(&root_r, &m.path, m.line)
+                                        && ctx_red
+                                            .inside_private_key_block(&root_r, &m.path, m.line)
                                     {
                                         m.text = olem_firewall::REDACTED_MARKER.to_string();
                                     }
                                 }
                             }
-                            ExploreResultItem::Outlines { outlines } => {
-                                for sym in outlines.iter_mut().flat_map(|o| &mut o.symbols) {
-                                    sym.signature = redact_secrets(&sym.signature).0;
-                                }
+                            ExploreResultItem::Git { output, .. } => {
+                                *output = redact_secrets(output).0
                             }
-                            ExploreResultItem::Git { output, .. } => *output = redact_secrets(output).0,
-                            ExploreResultItem::Error { message, .. } => *message = redact_secrets(message).0,
+                            ExploreResultItem::Error { message, .. } => {
+                                *message = redact_secrets(message).0
+                            }
                             _ => {}
                         }
                     }
@@ -1168,7 +1682,13 @@ impl OlemEngine {
             let mut first_failure = None;
             for item in &mut resp.results {
                 documents.check_cancelled()?;
-                if let ExploreResultItem::Matches { pattern, total_matches, matches, not_shown, .. } = item
+                if let ExploreResultItem::Matches {
+                    pattern,
+                    total_matches,
+                    matches,
+                    not_shown,
+                    ..
+                } = item
                     && matches.len() > 1
                 {
                     let (sys, usr) = build_warpgrep_prompt(pattern, matches);
@@ -1176,11 +1696,13 @@ impl OlemEngine {
                     let deadline = documents.deadline;
                     let count = matches.len();
                     let selection = tokio::task::spawn_blocking(move || {
-                        let deadline = deadline.min(olem_edit::sidecar::compute_request_deadline(&cfg_c)?);
+                        let deadline =
+                            deadline.min(olem_edit::sidecar::compute_request_deadline(&cfg_c)?);
                         let reply = olem_edit::sidecar::post_chat_completion_with_deadline(
                             &cfg_c, &sys, &usr, 256, deadline,
                         )?;
-                        parse_warpgrep_kept_indices(&reply, count).context("invalid selection indices")
+                        parse_warpgrep_kept_indices(&reply, count)
+                            .context("invalid selection indices")
                     })
                     .await?;
                     match selection {
@@ -1189,7 +1711,9 @@ impl OlemEngine {
                             *total_matches = matches.len();
                             not_shown.clear();
                         }
-                        Err(err) => { first_failure.get_or_insert(err); }
+                        Err(err) => {
+                            first_failure.get_or_insert(err);
+                        }
                     }
                 }
             }
@@ -1201,7 +1725,8 @@ impl OlemEngine {
         }
 
         documents.check_cancelled()?;
-        self.annotate_match_scopes(&root, &mut resp.results, &documents).await;
+        self.annotate_match_scopes(&root, &mut resp.results, &documents)
+            .await;
         documents.check_cancelled()?;
 
         if !resp.redacted_paths.is_empty() && resp.redacted_section.is_none() {
@@ -1214,35 +1739,55 @@ impl OlemEngine {
         }
 
         if req.economic_budget && !had_explicit_slices && !req.internal_peek {
-            let decisive_specs = super::explore_hints::collect_decisive_match_slice_specs(&resp.results);
+            let decisive_specs =
+                super::explore_hints::collect_decisive_match_slice_specs(&resp.results);
             if !decisive_specs.is_empty() {
                 let base_bytes = crate::mcp::render_explore_mcp_text(&resp).len();
-                let auto_cap = if total_cap <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES { 1_700 } else { 2_400 };
+                let auto_cap = if total_cap <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES {
+                    1_700
+                } else {
+                    2_400
+                };
                 let avail_auto = total_cap.saturating_sub(base_bytes + 256).min(auto_cap);
+                let options = SliceOptions::new(&req, avail_auto, &resp.results);
                 if avail_auto >= 300
-                    && let Ok((guard, raw_slices, mut slice_redacted, mut pending)) = self
-                        .read_session_slices(&root, session_id, decisive_specs, false, avail_auto, &documents, &fallback_budget)
+                    && let Ok((guard, raw_slices, mut slice_redacted, pending)) = self
+                        .read_session_slices(
+                            session_id,
+                            decisive_specs,
+                            options,
+                            &resp.results,
+                            &documents,
+                            &fallback_budget,
+                        )
                         .await
                 {
                     session_slice_guard = Some(guard);
-                    let merged_slices = merge_auto_attached_cache_hits(raw_slices);
-                    let (mut kept, mut used) = (Vec::new(), 0usize);
-                    for s in merged_slices {
-                        if s.content.starts_with("[Error]") || s.content.starts_with("[Redirect]") {
+                    let (mut kept, mut used) = (Vec::<FileSliceResult>::new(), 0usize);
+                    for s in raw_slices {
+                        if s.start_line == 0 || s.content.is_empty() {
+                            continue;
+                        }
+                        if s.cache_hit
+                            && s.content == INTRA_BATCH_NOTICE
+                            && !kept.iter().any(|prior| {
+                                !prior.cache_hit
+                                    && prior.path == s.path
+                                    && prior.start_line <= s.start_line
+                                    && prior.end_line >= s.end_line
+                            })
+                        {
                             continue;
                         }
                         let slen = crate::mcp::slice_section_len(&s) + 2;
                         if used + slen <= avail_auto {
                             used += slen;
                             kept.push(s);
-                        } else if let Ok(canon) = documents.canonicalize(Path::new(&s.path)) {
-                            pending.loaded_spans.retain(|((cp, _), sl, el)| {
-                                !(cp == &canon && *sl == s.start_line && *el == s.end_line)
-                            });
                         }
                     }
                     if !kept.is_empty() {
-                        resp.results.push(ExploreResultItem::Slices { slices: kept });
+                        resp.results
+                            .push(ExploreResultItem::Slices { slices: kept });
                         let prev_red_len = resp.redacted_paths.len();
                         resp.redacted_paths.append(&mut slice_redacted);
                         resp.redacted_paths.sort();
@@ -1256,7 +1801,6 @@ impl OlemEngine {
             }
         }
 
-        self.annotate_slice_scopes(&root, &mut resp.results, &documents, req.economic_budget).await;
         documents.check_cancelled()?;
 
         if !resp.redacted_paths.is_empty() && resp.redacted_section.is_none() {
@@ -1272,39 +1816,68 @@ impl OlemEngine {
             && req.read_slices.is_empty()
             && req.read_files.is_empty()
             && all_outline_paths.is_empty()
-            && req.queries.iter().all(|q| matches!(q, ExploreQuery::Spill { .. }));
+            && req
+                .queries
+                .iter()
+                .all(|q| matches!(q, ExploreQuery::Spill { .. }));
 
         let budget_report = if is_pure_spill {
             None
         } else {
-            self.apply_explore_budget(&root, &mut resp, &mut pending_dedup, total_cap, req.economic_budget, &documents)
-                .await?
+            self.apply_explore_budget(
+                &root,
+                &mut resp,
+                &mut pending_dedup,
+                total_cap,
+                req.economic_budget,
+                &documents,
+            )
+            .await?
         };
 
         documents.check_cancelled()?;
-        let mut telemetry_saved_read_bytes = 0u64;
-        if let Some(pending) = pending_dedup {
-            telemetry_saved_read_bytes = pending.saved_bytes_added as u64;
-            if !req.defer_session_commit {
-                self.commit_slice_dedup(pending);
+        let mut commit =
+            pending_dedup.map(|plan| plan.delivered(&resp, &documents, req.internal_peek));
+        let saved_bytes = commit.as_ref().map_or(0, |p| p.saved_bytes);
+        if saved_bytes > 0 || budget_report.is_some() || !resp.redacted_paths.is_empty() {
+            let telemetry = ExploreTelemetry {
+                worktree_id: discover_repo(&root).worktree_id,
+                budget: budget_report,
+                redacted_paths: resp.redacted_paths.len(),
+            };
+            if let Some(pending) = commit.as_mut() {
+                pending.telemetry = Some(telemetry);
+            } else {
+                self.record_explore_telemetry(telemetry, 0);
             }
         }
-        drop(session_slice_guard);
-
-        let (raw_bytes, folded_bytes) = budget_report.as_ref().map_or((0, 0), |r| (r.raw_bytes, r.folded_bytes));
-        if telemetry_saved_read_bytes > 0 || budget_report.is_some() || !resp.redacted_paths.is_empty() {
-            let wt_repo = discover_repo(&root);
-            self.store.record_telemetry_nowait(
-                &wt_repo.worktree_id,
-                "olem_explore",
-                telemetry_saved_read_bytes,
-                raw_bytes,
-                folded_bytes,
-                resp.redacted_paths.len() as u64,
-                if budget_report.is_some() { "budget_trim" } else { "dedup_or_redact" },
-            );
+        if !req.defer_session_commit
+            && let Some(pending) = commit.take()
+        {
+            self.commit_slice_dedup(pending);
         }
-        Ok(resp)
+        drop(session_slice_guard);
+        Ok((resp, commit))
+    }
+
+    fn record_explore_telemetry(&self, telemetry: ExploreTelemetry, saved_bytes: usize) {
+        let (raw, folded) = telemetry
+            .budget
+            .as_ref()
+            .map_or((0, 0), |r| (r.raw_bytes, r.folded_bytes));
+        self.store.record_telemetry_nowait(
+            &telemetry.worktree_id,
+            "olem_explore",
+            saved_bytes as u64,
+            raw,
+            folded,
+            telemetry.redacted_paths as u64,
+            if telemetry.budget.is_some() {
+                "budget_trim"
+            } else {
+                "dedup_or_redact"
+            },
+        );
     }
 
     pub(super) async fn fallback_multiword_zero_hits(
@@ -1342,7 +1915,10 @@ impl OlemEngine {
                 else {
                     return None;
                 };
-                if !pattern.chars().any(|c| c.is_whitespace() || c == '_' || c == '-') {
+                if !pattern
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '_' || c == '-')
+                {
                     return None;
                 }
                 Some((
@@ -1371,7 +1947,10 @@ impl OlemEngine {
                 active_ref.fetch_add(1, Ordering::Relaxed);
                 let mut out = Vec::new();
                 for (qi, pat, path, glob, cap) in candidates {
-                    if scan_cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    if scan_cancel
+                        .as_deref()
+                        .is_some_and(|c| c.load(Ordering::Relaxed))
+                    {
                         break;
                     }
                     if let Ok(hits) = olem_graph::fallback_multiword_lexical_search(
@@ -1395,8 +1974,15 @@ impl OlemEngine {
         };
 
         for (qi, hits) in recovered {
-            if let Some((_, ExploreResultItem::Matches { pattern, total_matches, matches, .. })) =
-                results.iter_mut().find(|(idx, _)| *idx == qi)
+            if let Some((
+                _,
+                ExploreResultItem::Matches {
+                    pattern,
+                    total_matches,
+                    matches,
+                    ..
+                },
+            )) = results.iter_mut().find(|(idx, _)| *idx == qi)
             {
                 *total_matches = hits.len();
                 *matches = hits;
@@ -1407,11 +1993,13 @@ impl OlemEngine {
         }
     }
 
+    /// `implicit` marks outlines nobody asked for (scope hints, whole-file fallback); those skip
+    /// documents that fail `worth_implicit_parse`.
     pub(super) async fn resolve_cached_outlines(
         &self,
-        _root: &Path,
         rel_paths: &[String],
         documents: &Arc<ExploreDocuments>,
+        implicit: bool,
     ) -> Result<(Vec<FileOutline>, Vec<String>)> {
         if !rel_paths.is_empty() {
             let mut fast_outlines = Vec::with_capacity(rel_paths.len());
@@ -1436,55 +2024,40 @@ impl OlemEngine {
         let (paths, docs) = (rel_paths.to_vec(), Arc::clone(documents));
         let (staged, redacted) = self
             .run_explore_blocking(documents, move || {
-                if paths.len() >= 3 {
-                    type StagedDocTriple = (String, Arc<ExploreDocument>, GrammarId);
-                    type StagedParOutcome = Option<std::result::Result<StagedDocTriple, String>>;
-                    let items: Vec<Result<StagedParOutcome>> = paths
-                        .into_par_iter()
-                        .map(|rel| {
-                            docs.check_cancelled()?;
-                            let Ok(canon) = docs.canonicalize(Path::new(&rel)) else {
-                                return Ok(None);
-                            };
-                            if !canon.starts_with(&docs.root) {
-                                return Ok(None);
-                            }
-                            if is_sensitive_path(&canon) {
-                                return Ok(Some(Err(rel)));
-                            }
-                            Ok(docs
-                                .get_canonical(&canon)
-                                .ok()
-                                .map(|doc| Ok((rel, doc, GrammarId::from_path(&canon)))))
-                        })
-                        .collect();
-                    let (mut staged, mut redacted) = (Vec::new(), Vec::new());
-                    for item in items {
-                        match item? {
-                            Some(Ok(triple)) => staged.push(triple),
-                            Some(Err(red)) => redacted.push(red),
-                            None => {}
-                        }
-                    }
-                    Ok::<_, anyhow::Error>((staged, redacted))
-                } else {
-                    let (mut staged, mut redacted) = (Vec::new(), Vec::new());
-                    for rel in paths {
+                type StagedDocTriple = (String, Arc<ExploreDocument>, GrammarId);
+                let stage =
+                    |rel: String| -> Result<Option<std::result::Result<StagedDocTriple, String>>> {
                         docs.check_cancelled()?;
-                        let Ok(canon) = docs.canonicalize(Path::new(&rel)) else { continue };
+                        let Ok(canon) = docs.canonicalize(Path::new(&rel)) else {
+                            return Ok(None);
+                        };
                         if !canon.starts_with(&docs.root) {
-                            continue;
+                            return Ok(None);
                         }
                         if is_sensitive_path(&canon) {
-                            redacted.push(rel);
-                            continue;
+                            return Ok(Some(Err(rel)));
                         }
-                        if let Ok(doc) = docs.get_canonical(&canon) {
-                            staged.push((rel, doc, GrammarId::from_path(&canon)));
-                        }
+                        Ok(docs.get_canonical(&canon).ok().and_then(|doc| {
+                            (!(implicit
+                                && doc.outline.get().is_none()
+                                && !doc.worth_implicit_parse()))
+                            .then(|| Ok((rel, doc, GrammarId::from_path(&canon))))
+                        }))
+                    };
+                let items: Vec<_> = if paths.len() >= 3 {
+                    paths.into_par_iter().map(&stage).collect()
+                } else {
+                    paths.into_iter().map(&stage).collect()
+                };
+                let (mut staged, mut redacted) = (Vec::new(), Vec::new());
+                for item in items {
+                    match item? {
+                        Some(Ok(triple)) => staged.push(triple),
+                        Some(Err(red)) => redacted.push(red),
+                        None => {}
                     }
-                    Ok::<_, anyhow::Error>((staged, redacted))
                 }
+                Ok::<_, anyhow::Error>((staged, redacted))
             })
             .await??;
         let keys: Vec<(String, String)> = staged
@@ -1500,60 +2073,39 @@ impl OlemEngine {
         let docs = Arc::clone(documents);
         let (outlines, to_store) = self
             .run_explore_blocking(documents, move || {
-                if staged.len() >= 3 {
-                    type AstBlobItem = (String, String, Vec<u8>);
-                    type OutlineParItem = (FileOutline, Option<AstBlobItem>);
-                    let results: Vec<Result<OutlineParItem>> = staged
-                        .into_par_iter()
-                        .map(|(rel, doc, grammar)| {
-                            docs.check_cancelled()?;
-                            let mut store_item = None;
-                            if doc.outline.get().is_none() {
-                                let key = (doc.hash.clone(), grammar.as_str().to_string());
-                                if let Some(blob) = cached_map.get(&key)
-                                    && let Ok(outline) = serde_json::from_slice::<FileOutline>(blob)
-                                {
-                                    let _ = doc.outline.set(outline);
-                                } else {
-                                    let outline = doc.outline(&rel, grammar);
-                                    if let Ok(blob) = serde_json::to_vec(&outline) {
-                                        store_item = Some((key.0, key.1, blob));
-                                    }
-                                }
-                            }
-                            Ok((doc.outline(&rel, grammar), store_item))
-                        })
-                        .collect();
-                    let (mut outlines, mut to_store) = (Vec::with_capacity(results.len()), Vec::new());
-                    for r in results {
-                        let (o, s) = r?;
-                        outlines.push(o);
-                        if let Some(item) = s {
-                            to_store.push(item);
-                        }
-                    }
-                    Ok::<_, anyhow::Error>((outlines, to_store))
-                } else {
-                    let (mut outlines, mut to_store) = (Vec::with_capacity(staged.len()), Vec::new());
-                    for (rel, doc, grammar) in staged {
-                        docs.check_cancelled()?;
+                type AstBlobItem = (String, String, Vec<u8>);
+                let compute = |(rel, doc, grammar): (String, Arc<ExploreDocument>, GrammarId)| -> Result<(FileOutline, Option<AstBlobItem>)> {
+                    docs.check_cancelled()?;
+                    let mut store_item = None;
+                    if doc.outline.get().is_none() {
                         let key = (doc.hash.clone(), grammar.as_str().to_string());
-                        if doc.outline.get().is_none() {
-                            if let Some(blob) = cached_map.get(&key)
-                                && let Ok(outline) = serde_json::from_slice::<FileOutline>(blob)
-                            {
-                                let _ = doc.outline.set(outline);
-                            } else {
-                                let outline = doc.outline(&rel, grammar);
-                                if let Ok(blob) = serde_json::to_vec(&outline) {
-                                    to_store.push((key.0, key.1, blob));
-                                }
+                        if let Some(blob) = cached_map.get(&key)
+                            && let Ok(outline) = serde_json::from_slice::<FileOutline>(blob)
+                        {
+                            let _ = doc.outline.set(outline);
+                        } else {
+                            let outline = doc.outline(&rel, grammar);
+                            if let Ok(blob) = serde_json::to_vec(&outline) {
+                                store_item = Some((key.0, key.1, blob));
                             }
                         }
-                        outlines.push(doc.outline(&rel, grammar));
                     }
-                    Ok::<_, anyhow::Error>((outlines, to_store))
+                    Ok((doc.outline(&rel, grammar), store_item))
+                };
+                let results: Vec<_> = if staged.len() >= 3 {
+                    staged.into_par_iter().map(&compute).collect()
+                } else {
+                    staged.into_iter().map(&compute).collect()
+                };
+                let (mut outlines, mut to_store) = (Vec::with_capacity(results.len()), Vec::new());
+                for r in results {
+                    let (o, s) = r?;
+                    outlines.push(o);
+                    if let Some(item) = s {
+                        to_store.push(item);
+                    }
                 }
+                Ok::<_, anyhow::Error>((outlines, to_store))
             })
             .await??;
         if !to_store.is_empty() {
@@ -1562,17 +2114,14 @@ impl OlemEngine {
         Ok((outlines, redacted))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn read_slices_dedup_unlocked(
+    fn read_slices_dedup_unlocked(
         &self,
-        _root: &Path,
         session_key: &str,
         requests: &[SliceRequest],
-        peek: bool,
-        total_inline_cap: usize,
+        options: SliceOptions,
         documents: &ExploreDocuments,
         fallback_budget: &ExploreFallbackBudget,
-    ) -> Result<(Vec<FileSliceResult>, Vec<String>, PendingSliceCommit)> {
+    ) -> Result<PreparedSlices> {
         enum StagedSlice {
             Immediate(FileSliceResult),
             Redacted(String),
@@ -1681,7 +2230,8 @@ impl OlemEngine {
                         raw_ranges.push((1, max_wl.max(1).min(total_lines)));
                     }
                     raw_ranges.sort_by_key(|&(s, e)| (s, e));
-                    let mut merged_ranges: Vec<(usize, usize)> = Vec::with_capacity(raw_ranges.len());
+                    let mut merged_ranges: Vec<(usize, usize)> =
+                        Vec::with_capacity(raw_ranges.len());
                     for (s, e) in raw_ranges {
                         if let Some((cur_s, cur_e)) = merged_ranges.last_mut()
                             && (s <= *cur_e
@@ -1714,11 +2264,15 @@ impl OlemEngine {
             let (start_l, end_l) = if let Some(ref sym) = req.symbol {
                 let grammar = GrammarId::from_path(&canon_file);
                 if sym == "imports" || sym == "__imports__" {
-                    document
-                        .find_import_block_span(grammar)
-                        .map_or((1, total_lines.min(15)), |sp| {
-                            (sp.start_line.clamp(1, total_lines), sp.end_line.clamp(1, total_lines))
-                        })
+                    document.find_import_block_span(grammar).map_or(
+                        (1, total_lines.min(15)),
+                        |sp| {
+                            (
+                                sp.start_line.clamp(1, total_lines),
+                                sp.end_line.clamp(1, total_lines),
+                            )
+                        },
+                    )
                 } else {
                     let spans = document.find_symbol_spans(grammar, sym);
                     if spans.is_empty() {
@@ -1741,7 +2295,10 @@ impl OlemEngine {
                 }
             } else {
                 let sl = req.start_line.unwrap_or(1).clamp(1, total_lines);
-                (sl, req.end_line.unwrap_or(total_lines).clamp(sl, total_lines))
+                (
+                    sl,
+                    req.end_line.unwrap_or(total_lines).clamp(sl, total_lines),
+                )
             };
             pre_staged.push(PreStaged::Ready(StagedSlice::Loaded {
                 req_path: req.path.clone(),
@@ -1773,7 +2330,14 @@ impl OlemEngine {
             documents.check_cancelled()?;
             match entry {
                 PreStaged::Ready(s) => staged.push(s),
-                PreStaged::SymbolMiss { req, canon_file, document, grammar, total_lines, sym } => {
+                PreStaged::SymbolMiss {
+                    req,
+                    canon_file,
+                    document,
+                    grammar,
+                    total_lines,
+                    sym,
+                } => {
                     let elsewhere: Vec<SymbolDefLocation> = defs_by_sym
                         .get(&sym)
                         .map(|defs| {
@@ -1824,7 +2388,10 @@ impl OlemEngine {
                             )
                         }
                         many => {
-                            let list: Vec<String> = many.iter().map(|(_, f, s, e)| format!("{f}:L{s}-L{e}")).collect();
+                            let list: Vec<String> = many
+                                .iter()
+                                .map(|(_, f, s, e)| format!("{f}:L{s}-L{e}"))
+                                .collect();
                             format!(
                                 "[Error] Symbol '{sym}' not found in '{}'. Defined elsewhere: {} — read e.g. \"{}#{sym}\"",
                                 req.path,
@@ -1833,7 +2400,11 @@ impl OlemEngine {
                             )
                         }
                     };
-                    staged.push(StagedSlice::Immediate(immediate_slice(req.path, total_lines, content)));
+                    staged.push(StagedSlice::Immediate(immediate_slice(
+                        req.path,
+                        total_lines,
+                        content,
+                    )));
                     if let Some(redir) = redirected_slice {
                         staged.push(redir);
                     }
@@ -1843,53 +2414,67 @@ impl OlemEngine {
 
         documents.check_cancelled()?;
 
-        enum SliceDecision {
-            Emit(FileSliceResult),
-            FormatRaw {
-                req_path: String,
-                is_unranged_whole_file: bool,
-                document: Arc<ExploreDocument>,
-                rev: String,
-                total_lines: usize,
-                start_l: usize,
-                end_l: usize,
-            },
-        }
-
-        let existing_shard = self.session_shard_get(session_key);
-        let has_shard = existing_shard.is_some();
-        let mut working_entries: HashMap<(PathBuf, String), Vec<ReadSpanRecord>> = HashMap::new();
-        let (cur_call, observed_clear_epoch) = if let Some(ref shard) = existing_shard {
-            let sess = shard.state.lock();
-            let cur_call = sess.call_seq + 1;
-            let min_valid_call = cur_call.saturating_sub(DEDUP_SLIDING_WINDOW_CALLS);
-            for item in &staged {
-                if let StagedSlice::Loaded { canon_file, hash, .. } = item {
-                    let key = (canon_file.clone(), hash.clone());
-                    if !working_entries.contains_key(&key)
-                        && let Some(spans) = sess.entries.get(&key)
-                    {
-                        let active: Vec<ReadSpanRecord> =
-                            spans.iter().filter(|s| s.loaded_at_call >= min_valid_call).cloned().collect();
-                        if !active.is_empty() {
-                            working_entries.insert(key, active);
-                        }
+        let now = now_secs();
+        let shard = self.session_shard_get_or_create(session_key, now, true);
+        let requested: HashSet<_> = staged
+            .iter()
+            .filter_map(|item| match item {
+                StagedSlice::Loaded {
+                    canon_file,
+                    fresh: false,
+                    ..
+                } => Some(canon_file),
+                _ => None,
+            })
+            .collect();
+        let (observed_clear_epoch, working_entries, last_hits) = {
+            let mut sess = shard.state.lock();
+            sess.expire_reads(now);
+            sess.worktree_root.get_or_insert_with(|| canon_root.clone());
+            let min_valid_call = (sess.call_seq + 1).saturating_sub(DEDUP_SLIDING_WINDOW_CALLS);
+            let mut entries = HashMap::new();
+            for (key, spans) in &sess.entries {
+                if requested.contains(&key.0) {
+                    let active: Vec<_> = spans
+                        .iter()
+                        .filter(|s| s.loaded_at_call >= min_valid_call)
+                        .cloned()
+                        .collect();
+                    if !active.is_empty() {
+                        entries.insert(key.clone(), active);
                     }
                 }
             }
-            (cur_call, sess.clear_epoch)
-        } else {
-            (1u64, 0u64)
+            let last_hits = if options.peek {
+                ReadRanges::new()
+            } else {
+                sess.last_hits.clone()
+            };
+            (sess.clear_epoch, entries, last_hits)
         };
-
-        let mut decisions = Vec::with_capacity(staged.len());
-        let (mut redacted_paths, mut loaded_spans) = (Vec::new(), Vec::new());
-        let mut saved_bytes_added = 0usize;
-        let mut intra_batch_spans: HashMap<(PathBuf, String), Vec<(usize, usize)>> = HashMap::new();
-
+        let mut plan = SessionReadPlan {
+            shard,
+            observed_clear_epoch,
+            single_request: match staged.as_slice() {
+                [StagedSlice::Loaded { start_l, end_l, .. }] => {
+                    Some((*start_l, *end_l, options.include_micro_defs))
+                }
+                _ => None,
+            },
+            whole_file_shortcuts: HashMap::new(),
+            unranged_whole_file_indices: HashSet::new(),
+        };
+        let mut redacted_paths = Vec::new();
+        let mut candidates = HashMap::new();
+        let mut previous = HashMap::new();
+        let effective_cap = options
+            .inline_cap
+            .max(explore_budget::MIN_TOTAL_BUDGET_BYTES);
+        let mut out = Vec::with_capacity(staged.len());
         for item in staged {
+            documents.check_cancelled()?;
             match item {
-                StagedSlice::Immediate(r) => decisions.push(SliceDecision::Emit(r)),
+                StagedSlice::Immediate(r) => out.push(r),
                 StagedSlice::Redacted(p) => redacted_paths.push(p),
                 StagedSlice::Loaded {
                     req_path,
@@ -1903,195 +2488,167 @@ impl OlemEngine {
                     end_l,
                 } => {
                     let key = (canon_file, hash);
-                    let rev: String = key.1.chars().take(6).collect();
-                    if !fresh
-                        && let Some(b_spans) = intra_batch_spans.get(&key)
-                        && b_spans.iter().any(|&(bs, be)| bs <= start_l && be >= end_l)
-                    {
-                        let notice = format!(
-                            "[Cache Hit] Covered earlier in this batch (call #{cur_call}, blake3 match); reuse loaded lines above."
-                        );
-                        let saved = document.raw_bytes(start_l, end_l).saturating_sub(notice.len());
-                        saved_bytes_added += saved;
-                        decisions.push(SliceDecision::Emit(cache_hit_slice(
-                            req_path,
-                            has_shard.then_some(rev),
-                            start_l,
-                            end_l,
-                            total_lines,
-                            saved,
-                            notice,
-                        )));
-                        continue;
-                    }
-                    let segments = (!fresh).then(|| {
-                        working_entries
-                            .get_mut(&key)
-                            .and_then(|sp| plan_overlap_dedup(sp, start_l, end_l, cur_call, peek))
-                    }).flatten();
-                    if let Some(segments) = segments {
-                        for seg in segments {
-                            match seg {
-                                DedupSegment::Hit { start, end, loaded_at_call } => {
-                                    let notice = if start == start_l && end == end_l {
-                                        format!(
-                                            "[Cache Hit] Verified identical on disk to call #{loaded_at_call} (blake3 match); reuse loaded context, or pass '?fresh' to reload raw lines."
-                                        )
-                                    } else {
-                                        format!(
-                                            "[Cache Hit] L{start}-L{end} unchanged since call #{loaded_at_call} (blake3 match) — already in context; '?fresh' reloads."
-                                        )
-                                    };
-                                    let saved = document.raw_bytes(start, end).saturating_sub(notice.len());
-                                    saved_bytes_added += saved;
-                                    decisions.push(SliceDecision::Emit(cache_hit_slice(
-                                        req_path.clone(),
-                                        Some(rev.clone()),
-                                        start,
-                                        end,
-                                        total_lines,
-                                        saved,
-                                        notice,
-                                    )));
-                                }
-                                DedupSegment::Raw { start, end } => {
-                                    intra_batch_spans.entry(key.clone()).or_default().push((start, end));
-                                    loaded_spans.push((key.clone(), start, end));
-                                    decisions.push(SliceDecision::FormatRaw {
-                                        req_path: req_path.clone(),
-                                        is_unranged_whole_file: false,
-                                        document: Arc::clone(&document),
-                                        rev: rev.clone(),
-                                        total_lines,
-                                        start_l: start,
-                                        end_l: end,
-                                    });
-                                }
+                    let mut source =
+                        source_slice(&req_path, &key.1[..6], total_lines, start_l, end_l);
+                    let mut cross_revision = false;
+                    if !fresh {
+                        let spans = working_entries.get(&key).map_or(&[][..], Vec::as_slice);
+                        let denied = last_hits.get(&key).map_or(&[][..], Vec::as_slice);
+                        // The same single range has identical annotations and
+                        // redaction at this hash. Reuse its measured size, not
+                        // an estimate based on the unredacted bytes on disk.
+                        if plan.single_request.is_some()
+                            && !(start_l == 1
+                                && end_l == total_lines
+                                && options.outlined.contains(&req_path))
+                            && !denied.iter().any(|&(s, e)| s <= end_l && e >= start_l)
+                            && let Some(size) = spans
+                                .iter()
+                                .find(|s| (s.start_line, s.end_line) == (start_l, end_l))
+                                .and_then(|s| s.rendered_size)
+                                .filter(|size| {
+                                    size.include_micro_defs == options.include_micro_defs
+                                })
+                        {
+                            let mut hit = source.clone();
+                            hit.cache_hit = true;
+                            hit.content = "[Cache Hit]".into();
+                            let original = size.excluding_path + hit.path.len();
+                            let cost = crate::mcp::slice_section_len(&hit);
+                            if cost < original {
+                                hit.saved_bytes = original - cost;
+                                out.push(hit);
+                                continue;
                             }
                         }
-                    } else {
-                        intra_batch_spans.entry(key.clone()).or_default().push((start_l, end_l));
-                        loaded_spans.push((key, start_l, end_l));
-                        decisions.push(SliceDecision::FormatRaw {
-                            req_path,
-                            is_unranged_whole_file,
-                            document,
-                            rev,
-                            total_lines,
-                            start_l,
-                            end_l,
-                        });
+                        let same = spans.iter().map(|s| (s.start_line, s.end_line));
+                        let mut ranges: Vec<_> = covered_ranges(same, denied, start_l, end_l)
+                            .into_iter()
+                            .map(|(s, e)| {
+                                let notice = if (s, e) == (start_l, end_l) {
+                                    "[Cache Hit]".to_owned()
+                                } else {
+                                    format!("[Cache Hit] L{s}-L{e}")
+                                };
+                                (s, e, notice)
+                            })
+                            .collect();
+                        if ranges.is_empty()
+                            && !denied.iter().any(|&(s, e)| s <= start_l && e >= end_l)
+                            && let Some(revision) =
+                                previous.entry(key.0.clone()).or_insert_with(|| {
+                                    PreviousRevision::find(&document, &key, &working_entries)
+                                })
+                        {
+                            ranges = revision.candidates(start_l, end_l, denied);
+                            cross_revision = !ranges.is_empty();
+                        }
+                        candidates.insert(out.len(), ranges);
                     }
-                }
-            }
-        }
-
-        let effective_cap = total_inline_cap.max(explore_budget::MIN_TOTAL_BUDGET_BYTES);
-        let mut out = Vec::with_capacity(decisions.len());
-        let (mut whole_file_shortcuts, mut unranged_whole_file_indices) = (HashMap::new(), HashSet::new());
-        for dec in decisions {
-            documents.check_cancelled()?;
-            match dec {
-                SliceDecision::Emit(r) => out.push(r),
-                SliceDecision::FormatRaw {
-                    req_path,
-                    is_unranged_whole_file,
-                    document,
-                    rev,
-                    total_lines,
-                    start_l,
-                    end_l,
-                } => {
-                    if is_unranged_whole_file && start_l == 1 && end_l == total_lines {
-                        unranged_whole_file_indices.insert(out.len());
-                        let placeholder = FileSliceResult {
-                            path: req_path.clone(),
-                            start_line: start_l,
-                            end_line: end_l,
-                            total_lines,
-                            cache_hit: false,
-                            saved_bytes: 0,
-                            content: String::new(),
-                            rev: Some(rev.clone()),
-                            scope: None,
-                        };
-                        let estimated_content_bytes = estimate_whole_file_formatted_bytes(&document);
-                        if crate::mcp::slice_section_len(&placeholder) + 1 + estimated_content_bytes > effective_cap {
-                            whole_file_shortcuts.insert(
+                    if is_unranged_whole_file {
+                        plan.unranged_whole_file_indices.insert(out.len());
+                        let estimated_content_bytes =
+                            estimate_whole_file_formatted_bytes(&document);
+                        if candidates.get(&out.len()).is_none_or(Vec::is_empty)
+                            && crate::mcp::slice_section_len(&source) + 1 + estimated_content_bytes
+                                > effective_cap
+                        {
+                            plan.whole_file_shortcuts.insert(
                                 out.len(),
-                                WholeFileShortcut { document, estimated_content_bytes },
+                                WholeFileShortcut {
+                                    document,
+                                    estimated_content_bytes,
+                                },
                             );
-                            out.push(placeholder);
+                            out.push(source);
                             continue;
                         }
                     }
-                    let content = format_and_redact_slice_lines(&document, start_l, end_l);
-                    out.push(FileSliceResult {
-                        path: req_path,
-                        start_line: start_l,
-                        end_line: end_l,
-                        total_lines,
-                        cache_hit: false,
-                        saved_bytes: 0,
-                        content,
-                        rev: Some(rev),
-                        scope: None,
-                    });
+                    source.content = format_and_redact_slice_lines(&document, start_l, end_l);
+                    if cross_revision && !shown_verbatim(&document, &source) {
+                        candidates.remove(&out.len());
+                    }
+                    out.push(source);
                 }
             }
         }
-
-        Ok((
-            out,
-            redacted_paths,
-            PendingSliceCommit {
-                session_key: session_key.to_string(),
-                canon_root: canon_root.clone(),
-                call_seq: cur_call,
-                observed_clear_epoch,
-                saved_bytes_added,
-                updated_entries: working_entries,
-                loaded_spans,
-                whole_file_shortcuts,
-                unranged_whole_file_indices,
-            },
-        ))
+        Ok(PreparedSlices {
+            slices: out,
+            redacted: redacted_paths,
+            candidates,
+            plan,
+        })
     }
 
-    pub(super) fn commit_slice_dedup(&self, pending: PendingSliceCommit) {
+    /// Attached source goes through another renderer. Only allow it to
+    /// confirm subsets of this exact response, never new paths or ranges.
+    pub(crate) fn commit_attached_slices(
+        &self,
+        mut pending: PendingSliceCommit,
+        delivered: &[(String, usize, usize)],
+    ) {
+        let mut selected = Vec::new();
+        for (path, key, span) in pending.loaded {
+            let visible = delivered
+                .iter()
+                .filter(|(p, _, _)| *p == path)
+                .map(|&(_, s, e)| (s, e));
+            for (start_line, end_line) in intersect_ranges(visible, span.start_line, span.end_line)
+            {
+                selected.push((
+                    path.clone(),
+                    key.clone(),
+                    ReadSpanRecord {
+                        start_line,
+                        end_line,
+                        rendered_size: None,
+                        ..span
+                    },
+                ));
+            }
+        }
+        if selected.is_empty() {
+            return;
+        }
+        pending.loaded = selected;
+        // The attachment renderer discards notices and only shows source.
+        pending.peek = true;
+        pending.hits.clear();
+        pending.saved_bytes = 0;
+        self.commit_slice_dedup(pending);
+    }
+
+    pub(crate) fn commit_slice_dedup(&self, pending: PendingSliceCommit) {
         let now = now_secs();
-        let shard = self.session_shard_get_or_create(&pending.session_key, now, true);
+        let shard = pending.shard;
         shard.last_active_secs.store(now, Ordering::Relaxed);
         {
             let mut sess = shard.state.lock();
-            if sess.worktree_root.is_none() {
-                sess.worktree_root = Some(pending.canon_root);
-            }
-            sess.last_active_secs = now;
-            sess.call_seq = sess.call_seq.max(pending.call_seq);
-            let min_valid_call = sess.call_seq.saturating_sub(DEDUP_SLIDING_WINDOW_CALLS);
-            sess.entries.retain(|_, spans| {
-                spans.retain(|s| s.loaded_at_call >= min_valid_call);
-                !spans.is_empty()
-            });
             if sess.clear_epoch == pending.observed_clear_epoch {
-                for (key, updated_spans) in pending.updated_entries {
-                    if let Some(existing) = sess.entries.get_mut(&key) {
-                        *existing = updated_spans;
-                    }
+                sess.last_active_secs = now;
+                sess.call_seq += 1;
+                let call = sess.call_seq;
+                let min_valid_call = call.saturating_sub(DEDUP_SLIDING_WINDOW_CALLS);
+                sess.entries.retain(|_, spans| {
+                    spans.retain(|s| s.loaded_at_call >= min_valid_call);
+                    !spans.is_empty()
+                });
+                if !pending.peek {
+                    sess.last_hits = pending.hits;
+                }
+                for (_, key, mut range) in pending.loaded {
+                    let spans = sess.entries.entry(key).or_default();
+                    spans
+                        .retain(|r| r.start_line < range.start_line || r.end_line > range.end_line);
+                    range.loaded_at_call = call;
+                    spans.push(range);
                 }
             }
-            for (key, start_l, end_l) in pending.loaded_spans {
-                sess.entries.entry(key).or_default().push(ReadSpanRecord {
-                    start_line: start_l,
-                    end_line: end_l,
-                    loaded_at_call: pending.call_seq,
-                    last_hit: None,
-                });
-            }
         }
-        if pending.saved_bytes_added > 0 {
-            self.total_dedup_saved_bytes.fetch_add(pending.saved_bytes_added, Ordering::Relaxed);
+        self.total_dedup_saved_bytes
+            .fetch_add(pending.saved_bytes, Ordering::Relaxed);
+        if let Some(telemetry) = pending.telemetry {
+            self.record_explore_telemetry(telemetry, pending.saved_bytes);
         }
     }
 
@@ -2108,20 +2665,17 @@ impl OlemEngine {
             }
             let actual = delivered
                 .iter()
-                .find(|(p, s, e)| *p == f.path && *s <= f.end_line && *e >= f.start_line);
-            match actual {
-                Some(&(_, ds, de)) if ds <= f.start_line && de >= f.end_line => {}
-                Some(&(_, ds, de)) if de >= ds => {
-                    if ds > f.start_line {
-                        dropped.push((f.path.clone(), f.start_line, ds - 1));
-                    }
-                    if de < f.end_line {
-                        dropped.push((f.path.clone(), de + 1, f.end_line));
-                    }
+                .filter(|(p, _, _)| *p == f.path)
+                .map(|&(_, s, e)| (s, e));
+            let mut next = f.start_line;
+            for (ds, de) in intersect_ranges(actual, f.start_line, f.end_line) {
+                if ds > next {
+                    dropped.push((f.path.clone(), next, ds - 1));
                 }
-                _ => {
-                    dropped.push((f.path.clone(), f.start_line, f.end_line));
-                }
+                next = de + 1;
+            }
+            if next <= f.end_line {
+                dropped.push((f.path.clone(), next, f.end_line));
             }
         }
         dropped
@@ -2147,7 +2701,8 @@ impl OlemEngine {
             if *drop_s == 0 || drop_e < drop_s {
                 continue;
             }
-            let Ok(canon_file) = olem_proto::try_normalize_canon_path(&canon_root.join(rel_path)) else {
+            let Ok(canon_file) = olem_proto::try_normalize_canon_path(&canon_root.join(rel_path))
+            else {
                 continue;
             };
             for ((cp, _hash), spans) in sess.entries.iter_mut() {
@@ -2161,18 +2716,16 @@ impl OlemEngine {
                     } else {
                         if sp.start_line < *drop_s {
                             next_spans.push(ReadSpanRecord {
-                                start_line: sp.start_line,
                                 end_line: drop_s - 1,
-                                loaded_at_call: sp.loaded_at_call,
-                                last_hit: sp.last_hit,
+                                rendered_size: None,
+                                ..sp
                             });
                         }
                         if sp.end_line > *drop_e {
                             next_spans.push(ReadSpanRecord {
                                 start_line: drop_e + 1,
-                                end_line: sp.end_line,
-                                loaded_at_call: sp.loaded_at_call,
-                                last_hit: sp.last_hit,
+                                rendered_size: None,
+                                ..sp
                             });
                         }
                     }
