@@ -90,16 +90,11 @@ impl InstallOrigin {
 pub fn classify_install_origin(raw_path: &Path, canonical_path: &Path) -> InstallOrigin {
     let check_one = |p: &Path| -> Option<InstallOrigin> {
         let norm = p.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-        if norm.contains("/cellar/")
-            || norm.contains("/homebrew/")
-            || norm.contains("/linuxbrew/")
+        if norm.contains("/cellar/") || norm.contains("/homebrew/") || norm.contains("/linuxbrew/")
         {
             return Some(InstallOrigin::Homebrew);
         }
-        if norm.contains("/_npx/")
-            || norm.contains("/npx-")
-            || norm.contains("/npm-cache/")
-        {
+        if norm.contains("/_npx/") || norm.contains("/npx-") || norm.contains("/npm-cache/") {
             return Some(InstallOrigin::Npx);
         }
         if norm.contains("/node_modules/") || norm.contains("/@olemer/") {
@@ -267,15 +262,69 @@ impl Sha256 {
     ];
 
     const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
         0xc671_78f2,
     ];
 
@@ -560,16 +609,14 @@ fn resolve_latest_release_tag(repo: &str) -> Result<SemVer> {
 
     // 2. Fallback: GitHub REST API (supports GITHUB_TOKEN / GH_TOKEN securely via curl stdin config).
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let body = fetch_text_api(&api_url).with_context(|| {
-        match redirect_err {
-            Some(ref re) if !re.is_empty() => format!(
-                "failed to resolve latest release for {repo} (redirect check: {re})"
-            ),
-            _ => format!("failed to resolve latest release for {repo}"),
+    let body = fetch_text_api(&api_url).with_context(|| match redirect_err {
+        Some(ref re) if !re.is_empty() => {
+            format!("failed to resolve latest release for {repo} (redirect check: {re})")
         }
+        _ => format!("failed to resolve latest release for {repo}"),
     })?;
-    let parsed: serde_json::Value = serde_json::from_str(&body)
-        .context("GitHub releases API returned invalid JSON")?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&body).context("GitHub releases API returned invalid JSON")?;
     if let Some(tag) = parsed.get("tag_name").and_then(|v| v.as_str()) {
         return SemVer::parse(tag)
             .with_context(|| format!("invalid tag_name '{tag}' returned by GitHub API"));
@@ -715,11 +762,7 @@ fn download_file(url: &str, dest: &Path) -> Result<()> {
         let out = child.wait_with_output()?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
-            bail!(
-                "failed to download {} ({})",
-                url,
-                err.trim()
-            );
+            bail!("failed to download {} ({})", url, err.trim());
         }
         return Ok(());
     }
@@ -891,9 +934,8 @@ fn probe_dir_writable(dest_dir: &Path) -> Result<()> {
                 dest_dir.display()
             );
         }
-        Err(err) => Err(err).with_context(|| {
-            format!("cannot write to target directory '{}'", dest_dir.display())
-        }),
+        Err(err) => Err(err)
+            .with_context(|| format!("cannot write to target directory '{}'", dest_dir.display())),
     }
 }
 
@@ -997,9 +1039,12 @@ fn verify_staged_binary(staged_bin: &Path) -> Result<Option<SemVer>> {
 }
 
 fn prepare_staged_binary(src: &Path, dest_bin: &Path) -> Result<(PathBuf, TempFileGuard)> {
-    let dest_dir = dest_bin
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("target binary '{}' has no parent directory", dest_bin.display()))?;
+    let dest_dir = dest_bin.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "target binary '{}' has no parent directory",
+            dest_bin.display()
+        )
+    })?;
     #[cfg(windows)]
     let stage_name = format!(".olem-update-tmp-{}.exe", std::process::id());
     #[cfg(not(windows))]
@@ -1008,12 +1053,17 @@ fn prepare_staged_binary(src: &Path, dest_bin: &Path) -> Result<(PathBuf, TempFi
     let staged_path = dest_dir.join(stage_name);
     let guard = TempFileGuard::new(staged_path.clone());
 
-    let mut src_file =
-        File::open(src).with_context(|| format!("failed to read extracted binary {}", src.display()))?;
+    let mut src_file = File::open(src)
+        .with_context(|| format!("failed to read extracted binary {}", src.display()))?;
     let mut dst_file = File::create(&staged_path)
         .with_context(|| format!("failed to create staging file {}", staged_path.display()))?;
     std::io::copy(&mut src_file, &mut dst_file)?;
-    let _ = dst_file.sync_all();
+    dst_file.sync_all().with_context(|| {
+        format!(
+            "failed to flush staged binary {} to disk",
+            staged_path.display()
+        )
+    })?;
     drop(dst_file);
 
     #[cfg(unix)]
@@ -1071,12 +1121,8 @@ fn swap_binary_atomic(staged_path: &Path, dest_bin: &Path, mut guard: TempFileGu
 
     #[cfg(not(windows))]
     {
-        fs::rename(staged_path, dest_bin).with_context(|| {
-            format!(
-                "failed to atomically replace '{}'",
-                dest_bin.display()
-            )
-        })?;
+        fs::rename(staged_path, dest_bin)
+            .with_context(|| format!("failed to atomically replace '{}'", dest_bin.display()))?;
         guard.disarm();
         Ok(())
     }
@@ -1175,7 +1221,8 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
         Some(b) => b.clone(),
         None => std::env::current_exe().context("cannot determine current olem binary path")?,
     };
-    let resolved_target_bin = fs::canonicalize(&raw_target_bin).unwrap_or_else(|_| raw_target_bin.clone());
+    let resolved_target_bin =
+        fs::canonicalize(&raw_target_bin).unwrap_or_else(|_| raw_target_bin.clone());
     let origin = classify_install_origin(&raw_target_bin, &resolved_target_bin);
 
     // Offline local archive path (`--from-archive`)
@@ -1210,10 +1257,10 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
             }
         });
         let verified_sha = if let Some(ref sha_path) = sha_candidate {
-            let expected = parse_sha256_checksum(
-                &fs::read_to_string(sha_path)
-                    .with_context(|| format!("failed to read checksum file {}", sha_path.display()))?,
-            )?;
+            let expected =
+                parse_sha256_checksum(&fs::read_to_string(sha_path).with_context(|| {
+                    format!("failed to read checksum file {}", sha_path.display())
+                })?)?;
             let actual = sha256_file(archive_path)?;
             if expected != actual {
                 bail!(
@@ -1287,10 +1334,7 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
                 sha256: verified_sha,
                 refreshed_hosts: Vec::new(),
                 upgrade_command: None,
-                notes: vec![format!(
-                    "Verified local archive {}",
-                    archive_path.display()
-                )],
+                notes: vec![format!("Verified local archive {}", archive_path.display())],
             });
         }
 
@@ -1495,10 +1539,7 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
     let sha_path = tmp.path().join(format!("{archive_name}.sha256"));
 
     if !opts.json {
-        eprintln!(
-            "[olem-update] Downloading {} ({})...",
-            archive_name, repo
-        );
+        eprintln!("[olem-update] Downloading {} ({})...", archive_name, repo);
     }
     download_file(&archive_url, &archive_path)?;
     download_file(&sha_url, &sha_path)?;
@@ -1670,7 +1711,10 @@ mod tests {
     fn semver_ordering_and_validation_cover_edge_cases() {
         let v0_2 = SemVer::parse("v0.2.0").unwrap();
         let v0_10 = SemVer::parse("0.10.0").unwrap();
-        assert!(v0_10 > v0_2, "numeric minor comparison must beat lexicographic");
+        assert!(
+            v0_10 > v0_2,
+            "numeric minor comparison must beat lexicographic"
+        );
 
         let rc1 = SemVer::parse("v1.0.0-rc.1").unwrap();
         let rc2 = SemVer::parse("v1.0.0-rc.2").unwrap();
@@ -1681,7 +1725,15 @@ mod tests {
         assert!(rc10 < rel);
         assert_eq!(rel.tag(), "v1.0.0");
 
-        for bad in ["", "latest", "v1.2", "../v1.0.0", "v1.0.0?x=1", "v1.0.0/foo", "v1.0.0-"] {
+        for bad in [
+            "",
+            "latest",
+            "v1.2",
+            "../v1.0.0",
+            "v1.0.0?x=1",
+            "v1.0.0/foo",
+            "v1.0.0-",
+        ] {
             assert!(SemVer::parse(bad).is_err(), "expected error for '{bad}'");
         }
     }
@@ -1763,7 +1815,10 @@ mod tests {
 
     #[test]
     fn validate_repo_slug_and_redirect_tag_parser() {
-        assert_eq!(validate_repo_slug("SuperGness/olem").unwrap(), "SuperGness/olem");
+        assert_eq!(
+            validate_repo_slug("SuperGness/olem").unwrap(),
+            "SuperGness/olem"
+        );
         assert!(validate_repo_slug("SuperGness/olem/extra").is_err());
         assert!(validate_repo_slug("../evil/repo").is_err());
         assert!(validate_repo_slug("onlyone").is_err());
