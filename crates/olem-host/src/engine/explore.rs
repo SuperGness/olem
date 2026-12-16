@@ -2695,18 +2695,20 @@ impl OlemEngine {
         let Some(shard) = self.session_shard_get(session_id) else {
             return;
         };
-        let canon_root = olem_proto::normalize_canon_path(root);
+        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let mut sess = shard.state.lock();
         for (rel_path, drop_s, drop_e) in drop_spans {
             if *drop_s == 0 || drop_e < drop_s {
                 continue;
             }
-            let Ok(canon_file) = olem_proto::try_normalize_canon_path(&canon_root.join(rel_path))
-            else {
+            let Ok(canon_file) = fs::canonicalize(canon_root.join(rel_path)) else {
                 continue;
             };
+            let norm_file = olem_proto::strip_windows_verbatim_prefix(canon_file.clone());
             for ((cp, _hash), spans) in sess.entries.iter_mut() {
-                if cp != &canon_file {
+                if cp != &canon_file
+                    && olem_proto::strip_windows_verbatim_prefix(cp.clone()) != norm_file
+                {
                     continue;
                 }
                 let mut next_spans = Vec::with_capacity(spans.len());

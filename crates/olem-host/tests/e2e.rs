@@ -3607,6 +3607,14 @@ async fn reusing_explicit_op_id_with_different_edits_or_worktree_returns_aborted
             .unwrap()
             .success()
     );
+    assert!(
+        Command::new("git")
+            .args(["config", "core.autocrlf", "false"])
+            .current_dir(&main_wt)
+            .status()
+            .unwrap()
+            .success()
+    );
     fs::write(
         main_wt.join("src/value.cjs"),
         "exports.value = function value() { return 1; };\n",

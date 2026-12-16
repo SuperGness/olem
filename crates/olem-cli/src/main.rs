@@ -2270,7 +2270,7 @@ fn run_license_audit(
 
 fn cli_failure_exit_code(exit_code: i32) -> i32 {
     if cfg!(windows) {
-        if exit_code != 0 { exit_code } else { 1 }
+        if exit_code > 0 { exit_code } else { 1 }
     } else if exit_code > 0 && (exit_code & 0xff) != 0 {
         exit_code & 0xff
     } else {

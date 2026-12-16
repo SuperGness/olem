@@ -4227,16 +4227,23 @@ struct FileStamp {
     mode: u32,
 }
 
-fn file_stamp_from_meta(meta: &fs::Metadata) -> FileStamp {
+fn file_stamp_from_meta(path: &Path, meta: &fs::Metadata) -> FileStamp {
     let (mtime_secs, mtime_nanos, len) = metadata_mtime_tuple(meta).unwrap_or((0, 0, meta.len()));
     let mode = file_mode_from_meta(meta);
     #[cfg(unix)]
     let (dev, ino, ctime_secs, ctime_nanos) = {
+        let _ = path;
         use std::os::unix::fs::MetadataExt;
         (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
     };
-    #[cfg(not(unix))]
-    let (dev, ino, ctime_secs, ctime_nanos) = (0u64, 0u64, 0i64, 0i64);
+    #[cfg(windows)]
+    let (dev, ino, ctime_secs, ctime_nanos) =
+        olem_proto::query_file_os_identity(path).unwrap_or((0, 0, 0, 0));
+    #[cfg(not(any(unix, windows)))]
+    let (dev, ino, ctime_secs, ctime_nanos) = {
+        let _ = path;
+        (0u64, 0u64, 0i64, 0i64)
+    };
     FileStamp {
         mtime_secs,
         mtime_nanos,
@@ -4274,15 +4281,17 @@ fn collect_worktree_stamps(
                 .ok()
                 .or_else(|| fs::symlink_metadata(src).ok())
         {
-            stamps.insert(rel_path_norm(rel), file_stamp_from_meta(&meta));
+            stamps.insert(rel_path_norm(rel), file_stamp_from_meta(src, &meta));
         }
     }
     for norm in explicit_expected_paths {
-        if !stamps.contains_key(norm)
-            && let Ok(meta) = fs::symlink_metadata(canon_root.join(norm))
-            && meta.file_type().is_file()
-        {
-            stamps.insert(norm.clone(), file_stamp_from_meta(&meta));
+        if !stamps.contains_key(norm) {
+            let p = canon_root.join(norm);
+            if let Ok(meta) = fs::symlink_metadata(&p)
+                && meta.file_type().is_file()
+            {
+                stamps.insert(norm.clone(), file_stamp_from_meta(&p, &meta));
+            }
         }
     }
     stamps
@@ -4457,7 +4466,8 @@ struct FileMetaIdentity {
 }
 
 #[cfg(unix)]
-fn extract_file_meta_identity(meta: &fs::Metadata) -> Option<FileMetaIdentity> {
+fn extract_file_meta_identity(path: &Path, meta: &fs::Metadata) -> Option<FileMetaIdentity> {
+    let _ = path;
     use std::os::unix::fs::MetadataExt;
     let (mtime_secs, mtime_nanos, len) = metadata_mtime_tuple(meta)?;
     let ino = meta.ino();
@@ -4476,8 +4486,24 @@ fn extract_file_meta_identity(meta: &fs::Metadata) -> Option<FileMetaIdentity> {
     })
 }
 
-#[cfg(not(unix))]
-fn extract_file_meta_identity(_meta: &fs::Metadata) -> Option<FileMetaIdentity> {
+#[cfg(windows)]
+fn extract_file_meta_identity(path: &Path, meta: &fs::Metadata) -> Option<FileMetaIdentity> {
+    let (mtime_secs, mtime_nanos, len) = metadata_mtime_tuple(meta)?;
+    let (dev, ino, ctime_secs, ctime_nanos) = olem_proto::query_file_os_identity(path)?;
+    Some(FileMetaIdentity {
+        dev,
+        ino,
+        mtime_secs,
+        mtime_nanos,
+        ctime_secs,
+        ctime_nanos,
+        len,
+        mode: file_mode_from_meta(meta),
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn extract_file_meta_identity(_path: &Path, _meta: &fs::Metadata) -> Option<FileMetaIdentity> {
     None
 }
 
@@ -4559,6 +4585,36 @@ fn metadata_mtime_tuple(meta: &fs::Metadata) -> Option<(i64, u32, u64)> {
     Some((dur.as_secs() as i64, dur.subsec_nanos(), meta.len()))
 }
 
+fn remove_file_or_symlink(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        let ft = meta.file_type();
+        if ft.is_symlink_dir() {
+            return fs::remove_dir(path);
+        }
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            // Directory junctions/reparse points on Windows also require `remove_dir`.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && ft.is_symlink() => {
+                fs::remove_dir(path)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        fs::remove_file(path)
+    }
+}
+
 fn remove_path_any(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
@@ -4571,16 +4627,7 @@ fn remove_path_any(path: &Path) {
         }
         let _ = fs::remove_dir_all(path);
     } else {
-        #[cfg(windows)]
-        {
-            let mut perms = meta.permissions();
-            if perms.readonly() {
-                #[allow(clippy::permissions_set_readonly_false)]
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(path, perms);
-            }
-        }
-        let _ = fs::remove_file(path);
+        let _ = remove_file_or_symlink(path, &meta);
     }
 }
 
@@ -4785,7 +4832,7 @@ fn inspect_dep_subtree(
                 }
             }
             let rel = path.strip_prefix(root)?;
-            let st = file_stamp_from_meta(&meta);
+            let st = file_stamp_from_meta(&path, &meta);
             let sym_target = if kind.is_symlink() {
                 Some(fs::read_link(&path)?)
             } else {
@@ -4817,7 +4864,16 @@ fn inspect_dep_subtree(
                     }
                 } else {
                     DepEntryKind::File {
-                        identity: extract_file_meta_identity(&meta),
+                        identity: (st.ino != 0).then_some(FileMetaIdentity {
+                            dev: st.dev,
+                            ino: st.ino,
+                            mtime_secs: st.mtime_secs,
+                            mtime_nanos: st.mtime_nanos,
+                            ctime_secs: st.ctime_secs,
+                            ctime_nanos: st.ctime_nanos,
+                            len: st.len,
+                            mode: st.mode,
+                        }),
                         mtime_secs: st.mtime_secs,
                         mtime_nanos: st.mtime_nanos,
                         len: st.len,
@@ -4992,7 +5048,7 @@ fn clear_snapshot_node_modules_dir(dst: &Path) -> Result<()> {
             make_tree_writable_for_remove(dst);
             fs::remove_dir_all(dst)?;
         } else {
-            fs::remove_file(dst)?;
+            remove_file_or_symlink(dst, &meta)?;
         }
     }
     Ok(())
@@ -5003,7 +5059,7 @@ fn clear_or_trash_snapshot_dep_dir(dst: &Path, slot_meta_dir: Option<&Path>) -> 
         return Ok(());
     };
     if !meta.file_type().is_dir() {
-        fs::remove_file(dst)?;
+        remove_file_or_symlink(dst, &meta)?;
         return Ok(());
     }
     if let Some(slot_dir) = slot_meta_dir {
@@ -5132,7 +5188,7 @@ fn capture_snap_dep_subtree(
         for p in batch {
             let meta = fs::symlink_metadata(&p).ok()?;
             let ft = meta.file_type();
-            let id = extract_file_meta_identity(&meta)?;
+            let id = extract_file_meta_identity(&p, &meta)?;
             if require_settled && !identity_settled_before_now(&id, now_ts) {
                 return None;
             }
@@ -5183,7 +5239,7 @@ fn capture_snap_dep_root_manifest(
     if !root_meta.file_type().is_dir() {
         return None;
     }
-    let root_id = extract_file_meta_identity(&root_meta)?;
+    let root_id = extract_file_meta_identity(&nm_abs, &root_meta)?;
     if require_settled && !identity_settled_before_now(&root_id, now_ts) {
         return None;
     }
@@ -5802,16 +5858,7 @@ fn remove_path_with_meta(path: &Path, meta: &fs::Metadata) {
         }
         let _ = fs::remove_dir_all(path);
     } else {
-        #[cfg(windows)]
-        {
-            let mut perms = meta.permissions();
-            if perms.readonly() {
-                #[allow(clippy::permissions_set_readonly_false)]
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(path, perms);
-            }
-        }
-        let _ = fs::remove_file(path);
+        let _ = remove_file_or_symlink(path, meta);
     }
 }
 
@@ -5823,11 +5870,20 @@ fn sync_one_snapshot_file(
     dst_may_exist: bool,
 ) -> Result<SyncedSnapshotFile> {
     let src_meta = fs::symlink_metadata(src)?;
-    let src_stamp = file_stamp_from_meta(&src_meta);
-    let src_identity = extract_file_meta_identity(&src_meta);
+    let src_identity = extract_file_meta_identity(src, &src_meta);
     let mode = file_mode_from_meta(&src_meta);
     let (src_secs, src_nanos, src_len) =
         metadata_mtime_tuple(&src_meta).unwrap_or((0, 0, src_meta.len()));
+    let src_stamp = FileStamp {
+        mtime_secs: src_secs,
+        mtime_nanos: src_nanos,
+        ctime_secs: src_identity.map_or(0, |id| id.ctime_secs),
+        ctime_nanos: src_identity.map_or(0, |id| id.ctime_nanos),
+        dev: src_identity.map_or(0, |id| id.dev),
+        ino: src_identity.map_or(0, |id| id.ino),
+        len: src_len,
+        mode,
+    };
     let dst_meta = if prev_entry.is_some() || dst_may_exist {
         fs::symlink_metadata(dst).ok()
     } else {
@@ -5836,7 +5892,7 @@ fn sync_one_snapshot_file(
     let dst_identity = dst_meta
         .as_ref()
         .filter(|dm| dm.file_type().is_file())
-        .and_then(extract_file_meta_identity);
+        .and_then(|dm| extract_file_meta_identity(dst, dm));
 
     if let Some(prev) = prev_entry
         && prev.len == src_len
@@ -5930,7 +5986,7 @@ fn sync_one_snapshot_file(
     let mut dst_after = fs::symlink_metadata(dst)?;
     let (mut dst_secs, mut dst_nanos, _) =
         metadata_mtime_tuple(&dst_after).unwrap_or((src_secs, src_nanos, src_len));
-    let mut fresh_dst_identity = extract_file_meta_identity(&dst_after);
+    let mut fresh_dst_identity = extract_file_meta_identity(dst, &dst_after);
     // Only synthesize an advancing dst_mtime fallback on platforms without inode+ctime identity.
     if fresh_dst_identity.is_none()
         && let Some(prev) = prev_entry
@@ -5949,7 +6005,7 @@ fn sync_one_snapshot_file(
                 dst_secs = s2;
                 dst_nanos = n2;
                 dst_after = m2;
-                fresh_dst_identity = extract_file_meta_identity(&dst_after);
+                fresh_dst_identity = extract_file_meta_identity(dst, &dst_after);
             }
         }
     }
@@ -6378,7 +6434,7 @@ fn create_frozen_snapshot_for_repo(
                     let verified_src = identity_settled_before_now(&sid, fence_ts)
                         .then(|| fs::symlink_metadata(&src_p).ok())
                         .flatten()
-                        .and_then(|m| extract_file_meta_identity(&m))
+                        .and_then(|m| extract_file_meta_identity(&src_p, &m))
                         .filter(|&after_id| after_id == sid)
                         .filter(|_| {
                             hash_file_streaming(&src_p).ok().as_deref()
@@ -6395,7 +6451,7 @@ fn create_frozen_snapshot_for_repo(
                     let verified_dst = identity_settled_before_now(&did, fence_ts)
                         .then(|| fs::symlink_metadata(&dst_p).ok())
                         .flatten()
-                        .and_then(|m| extract_file_meta_identity(&m))
+                        .and_then(|m| extract_file_meta_identity(&dst_p, &m))
                         .filter(|&after_id| after_id == did);
                     if entry.dst_identity != verified_dst {
                         entry.dst_identity = verified_dst;
@@ -7064,7 +7120,7 @@ mod tests {
         absolute
             .expected_post_apply_hashes
             .insert(source.to_string_lossy().into_owned(), hash.clone());
-        let before = file_stamp_from_meta(&fs::metadata(&source).unwrap());
+        let before = file_stamp_from_meta(&source, &fs::metadata(&source).unwrap());
         let verified = run_verify(&canon_root, &absolute, None).await.unwrap();
         assert!(verified.passed, "{}", verified.output);
         assert_eq!(
@@ -7073,7 +7129,7 @@ mod tests {
         );
         assert_eq!(
             before,
-            file_stamp_from_meta(&fs::metadata(&source).unwrap())
+            file_stamp_from_meta(&source, &fs::metadata(&source).unwrap())
         );
         absolute
             .expected_post_apply_hashes

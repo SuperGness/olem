@@ -35,14 +35,14 @@ pub fn normalize_canon_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     strip_windows_verbatim_prefix_str(&path.to_string_lossy())
         .map(PathBuf::from)
         .unwrap_or(path)
 }
 
 #[cfg(not(windows))]
-fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
@@ -659,6 +659,100 @@ fn win_unlock_exclusive(file: &File) {
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_filetime_100ns_to_unix(ticks: i64) -> Option<(i64, i64)> {
+    const EPOCH_DIFF_100NS: i64 = 116_444_736_000_000_000;
+    if ticks <= EPOCH_DIFF_100NS {
+        return None;
+    }
+    let rel = ticks - EPOCH_DIFF_100NS;
+    let secs = rel / 10_000_000;
+    let nanos = (rel % 10_000_000) * 100;
+    Some((secs, nanos))
+}
+
+/// Queries OS-level file identity `(dev, ino, ctime_secs, ctime_nanos)` without following symlinks.
+/// Uses `lstat` on Unix and NTFS `(dwVolumeSerialNumber, nFileIndex, ChangeTime)` on Windows.
+pub fn query_file_os_identity(path: &Path) -> Option<(u64, u64, i64, i64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).ok()?;
+        let ino = meta.ino();
+        if ino == 0 {
+            return None;
+        }
+        Some((meta.dev(), ino, meta.ctime(), meta.ctime_nsec()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx, OPEN_EXISTING,
+        };
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_READ_ATTRIBUTES` queries metadata without
+        // reading data or updating access times; `FILE_FLAG_BACKUP_SEMANTICS` allows opening
+        // directories; `FILE_FLAG_OPEN_REPARSE_POINT` avoids following symlinks.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return None;
+        }
+
+        let mut bhfi: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok_bhfi = unsafe { GetFileInformationByHandle(handle, &mut bhfi) };
+
+        let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        let ok_basic = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileBasicInfo,
+                (&mut basic as *mut FILE_BASIC_INFO).cast::<core::ffi::c_void>(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        };
+
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+
+        if ok_bhfi == 0 || ok_basic == 0 {
+            return None;
+        }
+        let dev = u64::from(bhfi.dwVolumeSerialNumber);
+        let ino = (u64::from(bhfi.nFileIndexHigh) << 32) | u64::from(bhfi.nFileIndexLow);
+        if ino == 0 {
+            return None;
+        }
+        let (ctime_secs, ctime_nanos) = windows_filetime_100ns_to_unix(basic.ChangeTime)?;
+        Some((dev, ino, ctime_secs, ctime_nanos))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// OS-level process identity combining PID with process creation/start timestamp to prevent
 /// PID-reuse false positives when reconciling orphaned operations after daemon crashes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1094,6 +1188,16 @@ mod tests {
         assert_eq!(
             strip_windows_verbatim_prefix_str(r"\\?\UNC\server\张三").as_deref(),
             Some(r"\\server\张三")
+        );
+        assert_eq!(
+            windows_filetime_100ns_to_unix(116_444_736_000_000_000),
+            None
+        );
+        assert_eq!(
+            windows_filetime_100ns_to_unix(
+                116_444_736_000_000_000 + 1_700_000_000 * 10_000_000 + 123_456_7
+            ),
+            Some((1_700_000_000, 123_456_700))
         );
     }
 }

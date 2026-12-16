@@ -29,6 +29,7 @@ const OPEN_BUSY_TIMEOUT_MS: u64 = 5_000;
 const OPEN_INIT_MAX_WAIT_MS: u64 = 10_000;
 const READ_POOL_SIZE: usize = 4;
 const STMT_CACHE_CAPACITY: usize = 64;
+#[cfg(unix)]
 const RO_SPILL_CONN_CACHE_CAP: usize = 4;
 const CSR_CACHE_CAP: usize = 8;
 const MAX_COALESCED_BATCH: usize = 256;
@@ -214,6 +215,7 @@ enum WriteJobKind {
         op: CoalescedOp,
         done: Option<CoalescedDone>,
     },
+    Shutdown(oneshot::Sender<()>),
 }
 
 struct WriteJob {
@@ -727,6 +729,7 @@ impl StoreHandle {
             .name("olem-store-writer".into())
             .spawn(move || {
                 let mut pending: Option<WriteJob> = None;
+                let mut shutdown_ack: Option<oneshot::Sender<()>> = None;
                 loop {
                     let Some(job) = pending.take().or_else(|| rx.blocking_recv()) else {
                         break;
@@ -748,6 +751,11 @@ impl StoreHandle {
                             if !keep {
                                 break;
                             }
+                        }
+                        WriteJobKind::Shutdown(ack) => {
+                            drop(job._permit);
+                            shutdown_ack = Some(ack);
+                            break;
                         }
                         WriteJobKind::Coalesced { op, done } => {
                             let mut batch = Vec::with_capacity(16);
@@ -793,6 +801,10 @@ impl StoreHandle {
                     }
                 }
                 let _ = conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);");
+                drop(conn);
+                if let Some(ack) = shutdown_ack {
+                    let _ = ack.send(());
+                }
             })
             .context("failed to spawn olem-store writer thread")?;
         Ok(Self {
@@ -1815,11 +1827,7 @@ impl StoreHandle {
             .send(WriteJob {
                 _permit: None,
                 enqueued_at: Instant::now(),
-                kind: WriteJobKind::Exclusive(Box::new(move |c| {
-                    let _ = c.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);");
-                    let _ = tx.send(());
-                    false
-                })),
+                kind: WriteJobKind::Shutdown(tx),
             })
             .await
             .is_ok()
@@ -1829,40 +1837,21 @@ impl StoreHandle {
     }
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RoFileIdentity {
-    #[cfg(unix)]
     dev: u64,
-    #[cfg(unix)]
     ino: u64,
-    #[cfg(not(unix))]
-    len: u64,
-    #[cfg(not(unix))]
-    modified_ns: u128,
 }
 
+#[cfg(unix)]
 fn ro_file_identity(path: &Path) -> Option<RoFileIdentity> {
+    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(RoFileIdentity {
-            dev: meta.dev(),
-            ino: meta.ino(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let modified_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        Some(RoFileIdentity {
-            len: meta.len(),
-            modified_ns,
-        })
-    }
+    Some(RoFileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
 }
 
 fn open_readonly_connection(db_path: &Path) -> Result<CachedConn> {
@@ -1877,6 +1866,7 @@ fn open_readonly_connection(db_path: &Path) -> Result<CachedConn> {
     Ok(CachedConn::new(conn))
 }
 
+#[cfg(unix)]
 thread_local! {
     static RO_SPILL_CONN_CACHE: RefCell<Vec<(PathBuf, RoFileIdentity, CachedConn)>> =
         const { RefCell::new(Vec::new()) };
@@ -1889,6 +1879,9 @@ pub fn query_spill_readonly(
     offset: usize,
     limit: usize,
 ) -> Result<SpillPage> {
+    // On Windows SQLite opens files without FILE_SHARE_DELETE, so retaining thread-local
+    // read-only handles would block file removal/recreation; only cache handles on Unix.
+    #[cfg(unix)]
     if let Some(fid) = ro_file_identity(db_path) {
         let tls_out = RO_SPILL_CONN_CACHE.with(|cell| {
             let Ok(mut cache) = cell.try_borrow_mut() else {
