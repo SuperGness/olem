@@ -1,0 +1,8 @@
+[profile.default]
+fail-fast = false
+
+[[profile.default.overrides]]
+# Real-time 500ms/650ms cooperative & SIGKILL sandbox wall-clock bounds ([630ms, 700ms) on Unix)
+# must not compete with concurrent sub-cargo/rustc test processes on 3-4 vCPU CI runners.
+filter = 'binary(code_mode_sandbox)'
+threads-required = 'num-test-threads'

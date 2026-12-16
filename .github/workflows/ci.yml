@@ -3,13 +3,28 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "assets/**"
+      - "docs/**"
+      - "Formula/**"
+      - "site/**"
   pull_request:
+    paths-ignore:
+      - "assets/**"
+      - "docs/**"
+      - "Formula/**"
+      - "site/**"
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   RUSTUP_TOOLCHAIN: "1.96.0"
 
 jobs:
@@ -30,23 +45,21 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
-
-      - name: Setup Node.js (for npm wrapper smoke checks)
-        uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          cache-on-failure: "true"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo nextest run --workspace --locked --no-fail-fast --lib --bins --tests
 
       - name: Run SPDX & dependency license gate
         if: matrix.os == 'ubuntu-latest'
-        run: cargo run --locked -p olem-cli -- audit-licenses --workspace-root .
+        run: ./target/debug/olem audit-licenses --workspace-root .
 
       - name: Smoke test npm wrapper & doctor schema gate
-        run: |
-          cargo build --locked -p olem-cli
-          node scripts/stage-npm.mjs --smoke-test --binary target/debug/olem${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: node scripts/stage-npm.mjs --smoke-test --binary target/debug/olem${{ runner.os == 'Windows' && '.exe' || '' }}
 
       - name: Smoke test install.sh archive flow (Unix)
         if: runner.os != 'Windows'
