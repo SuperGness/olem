@@ -408,6 +408,18 @@ fn strip_empty_seq_placeholder_if_only_yaml(text: &str) -> String {
     }
 }
 
+fn detect_line_ending(raw: &str) -> &'static str {
+    if raw.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+fn apply_line_ending(text: &str, eol: &str) -> String {
+    if eol == "\r\n" {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text.to_string()
+    }
+}
+
 fn upsert_delimited_block(
     existing: &str,
     block: &str,
@@ -415,6 +427,13 @@ fn upsert_delimited_block(
     end_marker: &str,
     strip_yaml_empty_seq: bool,
 ) -> String {
+    let eol = detect_line_ending(existing);
+    let existing_lf = if eol == "\r\n" {
+        existing.replace("\r\n", "\n")
+    } else {
+        existing.to_string()
+    };
+    let block_lf = block.replace("\r\n", "\n");
     let clean = |s: &str| {
         if strip_yaml_empty_seq {
             strip_empty_seq_placeholder_if_only_yaml(s)
@@ -422,23 +441,26 @@ fn upsert_delimited_block(
             s.to_string()
         }
     };
-    if let (Some(start), Some(end_pos)) = (existing.find(start_marker), existing.find(end_marker))
+    let out_lf = if let (Some(start), Some(end_pos)) =
+        (existing_lf.find(start_marker), existing_lf.find(end_marker))
         && end_pos >= start
     {
-        return format!(
-            "{}{block}{}",
-            clean(&existing[..start]),
-            clean(&existing[end_pos + end_marker.len()..])
-        );
-    }
-    let cleaned = clean(existing);
-    if cleaned.trim().is_empty() {
-        format!("{block}\n")
-    } else if cleaned.ends_with('\n') {
-        format!("{cleaned}\n{block}\n")
+        format!(
+            "{}{block_lf}{}",
+            clean(&existing_lf[..start]),
+            clean(&existing_lf[end_pos + end_marker.len()..])
+        )
     } else {
-        format!("{cleaned}\n\n{block}\n")
-    }
+        let cleaned = clean(&existing_lf);
+        if cleaned.trim().is_empty() {
+            format!("{block_lf}\n")
+        } else if cleaned.ends_with('\n') {
+            format!("{cleaned}\n{block_lf}\n")
+        } else {
+            format!("{cleaned}\n\n{block_lf}\n")
+        }
+    };
+    apply_line_ending(&out_lf, eol)
 }
 
 fn remove_delimited_block(
@@ -447,33 +469,49 @@ fn remove_delimited_block(
     end_marker: &str,
     keep_yaml_seq_if_comment_only: bool,
 ) -> String {
-    let (Some(start), Some(end_pos)) = (existing.find(start_marker), existing.find(end_marker))
+    let eol = detect_line_ending(existing);
+    let existing_lf = if eol == "\r\n" {
+        existing.replace("\r\n", "\n")
+    } else {
+        existing.to_string()
+    };
+    let (Some(start), Some(end_pos)) =
+        (existing_lf.find(start_marker), existing_lf.find(end_marker))
     else {
         return existing.to_string();
     };
     if end_pos < start {
         return existing.to_string();
     }
-    let before = existing[..start].trim_end_matches('\n');
-    let after = existing[end_pos + end_marker.len()..].trim_start_matches('\n');
+    let before = existing_lf[..start].trim_end_matches('\n');
+    let after = existing_lf[end_pos + end_marker.len()..].trim_start_matches('\n');
     let remaining = match (before.is_empty(), after.is_empty()) {
         (true, true) => return String::new(),
         (false, true) => format!("{before}\n"),
         (true, false) => format!("{after}\n"),
         (false, false) => format!("{before}\n\n{after}"),
     };
-    if keep_yaml_seq_if_comment_only && !remaining.lines().any(|l| !is_yaml_blank_or_comment(l)) {
+    let out_lf = if keep_yaml_seq_if_comment_only
+        && !remaining.lines().any(|l| !is_yaml_blank_or_comment(l))
+    {
         format!("{remaining}[]\n")
     } else {
         remaining
-    }
+    };
+    apply_line_ending(&out_lf, eol)
 }
 
 fn strip_invalid_frontmatter(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix("---\n")
+    let eol = detect_line_ending(raw);
+    let normalized = if eol == "\r\n" {
+        raw.replace("\r\n", "\n")
+    } else {
+        raw.to_string()
+    };
+    if let Some(rest) = normalized.strip_prefix("---\n")
         && let Some(end_idx) = rest.find("\n---\n")
     {
-        return rest[end_idx + 5..].to_string();
+        return apply_line_ending(&rest[end_idx + 5..], eol);
     }
     raw.to_string()
 }
@@ -540,12 +578,16 @@ fn read_json_object_or_empty(file: &ConfigFile) -> Result<Map<String, Value>> {
         .ok_or_else(|| anyhow::anyhow!("{} root must be a JSON object", file.path.display()))
 }
 
-fn write_json_pretty(path: &Path, val: &Value, dry_run: bool) -> Result<()> {
+fn format_json_pretty_with_eol<T: Serialize + ?Sized>(val: &T, eol: &str) -> Result<String> {
+    Ok(apply_line_ending(
+        &format!("{}\n", serde_json::to_string_pretty(val)?),
+        eol,
+    ))
+}
+
+fn write_json_pretty(path: &Path, val: &Value, eol: &str, dry_run: bool) -> Result<()> {
     if !dry_run {
-        write_config_atomic_with_backup(
-            path,
-            &format!("{}\n", serde_json::to_string_pretty(val)?),
-        )?;
+        write_config_atomic_with_backup(path, &format_json_pretty_with_eol(val, eol)?)?;
     }
     Ok(())
 }
@@ -890,6 +932,7 @@ fn install_claude_core(
 ) -> Result<InstallReport> {
     let mut transaction = ConfigTransaction::default();
     let mcp_file = ConfigFile::read(mcp_path)?;
+    let mcp_eol = detect_line_ending(mcp_file.text()?.unwrap_or_default());
     let mut root_obj = read_json_object_or_empty(&mcp_file)?;
     root_obj
         .entry("mcpServers".to_string())
@@ -903,7 +946,7 @@ fn install_claude_core(
     actions.push(plan_config_write(
         &mut transaction,
         mcp_file,
-        format!("{}\n", serde_json::to_string_pretty(&root_obj)?),
+        format_json_pretty_with_eol(&root_obj, mcp_eol)?,
         dry_run,
         format!("upsert mcpServers.olem (mode={})", mode.as_str()),
     )?);
@@ -918,13 +961,15 @@ fn install_claude_core(
 
     if let Some(shared) = legacy_shared_settings {
         let file = ConfigFile::read(shared)?;
+        let shared_eol = detect_line_ending(file.text()?.unwrap_or_default());
         let mut obj = read_json_object_or_empty(&file)?;
         if clean_olem_entries_from_claude_settings_obj(&mut obj) {
-            transaction.write(file, format!("{}\n", serde_json::to_string_pretty(&obj)?))?;
+            transaction.write(file, format_json_pretty_with_eol(&obj, shared_eol)?)?;
         }
     }
 
     let settings = ConfigFile::read(settings_path)?;
+    let settings_eol = detect_line_ending(settings.text()?.unwrap_or_default());
     let settings_path = &settings.path;
     let mut settings_obj = read_json_object_or_empty(&settings)?;
     let allow_arr = settings_obj
@@ -991,7 +1036,7 @@ fn install_claude_core(
     actions.push(plan_config_write(
         &mut transaction,
         settings,
-        format!("{}\n", serde_json::to_string_pretty(&settings_obj)?),
+        format_json_pretty_with_eol(&settings_obj, settings_eol)?,
         dry_run,
         "upsert Claude Olem hooks (SessionStart/PreToolUse/PreCompact) & permissions",
     )?);
@@ -1013,14 +1058,16 @@ fn uninstall_claude_core(
 ) -> Result<InstallReport> {
     let mut actions = Vec::new();
     if mcp_path.exists() {
-        let mut parsed: Value = serde_json::from_str(&fs::read_to_string(&mcp_path)?)?;
+        let raw = fs::read_to_string(&mcp_path)?;
+        let eol = detect_line_ending(&raw);
+        let mut parsed: Value = serde_json::from_str(&raw)?;
         if parsed
             .as_object_mut()
             .and_then(|o| o.get_mut("mcpServers"))
             .and_then(Value::as_object_mut)
             .is_some_and(|s| s.remove("olem").is_some())
         {
-            write_json_pretty(&mcp_path, &parsed, dry_run)?;
+            write_json_pretty(&mcp_path, &parsed, eol, dry_run)?;
             actions.push(plan(mcp_path, "remove mcpServers.olem", dry_run));
         }
     }
@@ -1030,12 +1077,14 @@ fn uninstall_claude_core(
         "remove OLEM_MANAGED block from CLAUDE.md",
     )?);
     for sp in settings_paths.iter().filter(|p| p.exists()) {
-        let mut parsed: Value = serde_json::from_str(&fs::read_to_string(sp)?)?;
+        let raw = fs::read_to_string(sp)?;
+        let eol = detect_line_ending(&raw);
+        let mut parsed: Value = serde_json::from_str(&raw)?;
         if parsed
             .as_object_mut()
             .is_some_and(clean_olem_entries_from_claude_settings_obj)
         {
-            write_json_pretty(sp, &parsed, dry_run)?;
+            write_json_pretty(sp, &parsed, eol, dry_run)?;
             actions.push(plan(
                 sp.clone(),
                 "remove Olem hooks & permissions from Claude settings",
@@ -1139,6 +1188,7 @@ fn plan_codex_hooks(
     dry_run: bool,
 ) -> Result<FilePlanAction> {
     let file = ConfigFile::read(hooks_path)?;
+    let hooks_eol = detect_line_ending(file.text()?.unwrap_or_default());
     let mut root_obj = read_json_object_or_empty(&file)?;
     let hooks_obj = root_obj
         .entry("hooks".to_string())
@@ -1167,7 +1217,7 @@ fn plan_codex_hooks(
     plan_config_write(
         transaction,
         file,
-        format!("{}\n", serde_json::to_string_pretty(&root_obj)?),
+        format_json_pretty_with_eol(&root_obj, hooks_eol)?,
         dry_run,
         "upsert Codex hooks.json (SessionStart + PreCompact)",
     )
@@ -1177,7 +1227,9 @@ fn remove_codex_hooks_file(hooks_path: &Path, dry_run: bool) -> Result<Option<Fi
     if !hooks_path.exists() {
         return Ok(None);
     }
-    let mut parsed: Value = serde_json::from_str(&fs::read_to_string(hooks_path)?)?;
+    let raw = fs::read_to_string(hooks_path)?;
+    let hooks_eol = detect_line_ending(&raw);
+    let mut parsed: Value = serde_json::from_str(&raw)?;
     let (mut changed, mut remove_file) = (false, false);
     if let Some(root_obj) = parsed.as_object_mut() {
         if let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(Value::as_object_mut) {
@@ -1203,7 +1255,7 @@ fn remove_codex_hooks_file(hooks_path: &Path, dry_run: bool) -> Result<Option<Fi
                 let _ = fs::remove_file(p.join(format!("{f}.olem.bak")));
             }
         } else {
-            write_json_pretty(hooks_path, &parsed, false)?;
+            write_json_pretty(hooks_path, &parsed, hooks_eol, false)?;
         }
     }
     let msg = if remove_file {
@@ -1358,10 +1410,12 @@ fn install_codex_core(
     };
     let mut transaction = ConfigTransaction::default();
     let config = ConfigFile::read(cfg_path)?;
-    let mut doc = parse_codex_toml(config.text()?.unwrap_or_default(), &config.path)?;
+    let existing_raw = config.text()?.unwrap_or_default();
+    let config_eol = detect_line_ending(existing_raw);
+    let mut doc = parse_codex_toml(existing_raw, &config.path)?;
     let has_hooks = doc.contains_key("hooks");
     upsert_codex_olem_doc(&mut doc, &config.path, olem_cmd, args)?;
-    let rendered = doc.to_string();
+    let rendered = apply_line_ending(&doc.to_string(), config_eol);
     validate_rendered_codex_toml(&rendered, &config.path)?;
     actions.push(plan_config_write(
         &mut transaction,
@@ -1424,9 +1478,10 @@ fn uninstall_codex_core(
     if cfg_path.exists() {
         let raw = fs::read_to_string(&cfg_path)
             .with_context(|| format!("failed to read {}", cfg_path.display()))?;
+        let config_eol = detect_line_ending(&raw);
         let mut doc = parse_codex_toml(&raw, &cfg_path)?;
         if remove_codex_olem_from_doc(&mut doc, &cfg_path)? {
-            let rendered = doc.to_string();
+            let rendered = apply_line_ending(&doc.to_string(), config_eol);
             validate_rendered_codex_toml(&rendered, &cfg_path)?;
             actions.push(write_text_action(
                 cfg_path,
@@ -2550,5 +2605,65 @@ mod atomic_write_tests {
         assert!(path.is_dir());
         assert_eq!(fs::read_to_string(path.join("keep.txt")).unwrap(), "keep");
         assert!(temp_leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn install_uninstall_roundtrip_preserves_windows_crlf_configs() {
+        let dir = tempdir().unwrap();
+        let target = dir.path();
+        fs::create_dir_all(target.join(".codex")).unwrap();
+        let orig_toml = "# lab\r\n[mcp_servers.fixture]\r\ncommand = \"fixture\"\r\n";
+        let orig_agents = "# Team Rules\r\n\r\nKeep CRLF.\r\n";
+        let orig_mcp = "{\r\n  \"mcpServers\": {\r\n    \"keep\": {\r\n      \"command\": \"echo\"\r\n    }\r\n  }\r\n}\r\n";
+        fs::write(target.join(".codex/config.toml"), orig_toml).unwrap();
+        fs::write(target.join("AGENTS.md"), orig_agents).unwrap();
+        fs::write(target.join(".mcp.json"), orig_mcp).unwrap();
+
+        let opts = InstallOptions {
+            target_dir: target.to_path_buf(),
+            olem_binary: PathBuf::from("/usr/local/bin/olem"),
+            repo_root: target.to_path_buf(),
+            mode: OlemMode::Full,
+            dry_run: false,
+        };
+        install_codex(&opts).unwrap();
+        let installed_toml_1 = fs::read_to_string(target.join(".codex/config.toml")).unwrap();
+        assert!(
+            installed_toml_1.contains("\r\n")
+                && !installed_toml_1.replace("\r\n", "").contains('\n'),
+            "installed config.toml must keep uniform CRLF: {installed_toml_1:?}"
+        );
+        install_codex(&opts).unwrap();
+        let installed_toml_2 = fs::read_to_string(target.join(".codex/config.toml")).unwrap();
+        assert_eq!(
+            installed_toml_1, installed_toml_2,
+            "repeated install must remain byte-stable on CRLF"
+        );
+        uninstall_codex(target, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join(".codex/config.toml")).unwrap(),
+            orig_toml
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("AGENTS.md")).unwrap(),
+            orig_agents
+        );
+
+        install_claude(&opts).unwrap();
+        let installed_mcp = fs::read_to_string(target.join(".mcp.json")).unwrap();
+        assert!(
+            installed_mcp.contains("\r\n") && !installed_mcp.replace("\r\n", "").contains('\n'),
+            "installed .mcp.json must keep uniform CRLF: {installed_mcp:?}"
+        );
+        uninstall_claude(target, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join(".mcp.json")).unwrap(),
+            orig_mcp
+        );
+
+        assert_eq!(
+            strip_invalid_frontmatter("---\r\ntrigger: always_on\r\n---\r\n# Body\r\n"),
+            "# Body\r\n"
+        );
     }
 }
