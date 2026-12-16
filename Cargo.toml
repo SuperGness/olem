@@ -76,9 +76,15 @@ olem-verify = { path = "crates/olem-verify" }
 olem-sandbox = { path = "crates/olem-sandbox" }
 olem-host = { path = "crates/olem-host" }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 opt-level = "z"
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 strip = true
 
