@@ -863,7 +863,8 @@ mod tests {
     use tokio::io::ReadBuf;
 
     fn scratch_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("olem-pick-worker-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("olem-pick-worker-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -879,17 +880,26 @@ mod tests {
 
         let sibling = dir.join(format!("olem{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&sibling, b"").unwrap();
-        assert_eq!(pick_worker_bin(None, &renamed, false), Some(sibling.clone()));
+        assert_eq!(
+            pick_worker_bin(None, &renamed, false),
+            Some(sibling.clone())
+        );
 
         let deps = dir.join("deps");
         std::fs::create_dir_all(&deps).unwrap();
         let harness = deps.join("x-123");
         std::fs::write(&harness, b"").unwrap();
-        assert_eq!(pick_worker_bin(None, &harness, false), Some(sibling.clone()));
+        assert_eq!(
+            pick_worker_bin(None, &harness, false),
+            Some(sibling.clone())
+        );
 
         let env_bin = dir.join("env-worker");
         std::fs::write(&env_bin, b"").unwrap();
-        assert_eq!(pick_worker_bin(Some(env_bin.clone()), &harness, true), Some(env_bin));
+        assert_eq!(
+            pick_worker_bin(Some(env_bin.clone()), &harness, true),
+            Some(env_bin)
+        );
         assert_eq!(
             pick_worker_bin(Some(dir.join("missing")), &harness, true),
             Some(harness)

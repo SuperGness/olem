@@ -7,8 +7,8 @@ use olem_graph::{
 };
 use olem_proto::{
     CodeModeRequest, CodeModeResponse, CodeModeStatus, DaemonRequest, DaemonResponse, DecodedFile,
-    ExploreQuery, ExploreRequest, GrammarId, ImpactRequest, Lock as Mutex, discover_repo,
-    send_daemon_sync,
+    ExploreQuery, ExploreRequest, GrammarId, ImpactRequest, Lock as Mutex, MAX_EXPLORE_OUTLINES,
+    MAX_EXPLORE_QUERIES, MAX_EXPLORE_SLICES, discover_repo, send_daemon_sync,
 };
 use rquickjs::function::Opt;
 use rquickjs::{Context as JsContext, Ctx, Error as JsError, Function, Object, Runtime, Value};
@@ -59,6 +59,50 @@ pub(crate) fn validate_request(req: &CodeModeRequest) -> Result<()> {
         coop <= MAX_TIMEOUT_MS - 50 && kill <= MAX_TIMEOUT_MS,
         "code_mode timeout exceeds {MAX_TIMEOUT_MS}ms policy"
     );
+    Ok(())
+}
+
+fn validate_explore_bounds(req: &ExploreRequest) -> Result<()> {
+    anyhow::ensure!(
+        req.queries.len() <= MAX_EXPLORE_QUERIES,
+        "too many queries ({}): max supported per request is {}",
+        req.queries.len(),
+        MAX_EXPLORE_QUERIES
+    );
+    let slice_count = req.read_slices.len().saturating_add(req.read_files.len());
+    anyhow::ensure!(
+        slice_count <= MAX_EXPLORE_SLICES,
+        "too many read_slices/read_files ({}): max supported per request is {}",
+        slice_count,
+        MAX_EXPLORE_SLICES
+    );
+    let mut outline_count = req.outline_paths.len();
+    for query in &req.queries {
+        if let ExploreQuery::Outline { paths } = query {
+            anyhow::ensure!(
+                !paths.is_empty(),
+                "outline query requires at least one path"
+            );
+            outline_count = outline_count.saturating_add(paths.len());
+        }
+    }
+    anyhow::ensure!(
+        outline_count <= MAX_EXPLORE_OUTLINES,
+        "too many outline paths ({}): max supported per request is {}",
+        outline_count,
+        MAX_EXPLORE_OUTLINES
+    );
+    for path in &req.outline_paths {
+        anyhow::ensure!(!path.trim().is_empty(), "outline path must be non-empty");
+    }
+    for paths in req.queries.iter().filter_map(|query| match query {
+        ExploreQuery::Outline { paths } => Some(paths),
+        _ => None,
+    }) {
+        for path in paths {
+            anyhow::ensure!(!path.trim().is_empty(), "outline path must be non-empty");
+        }
+    }
     Ok(())
 }
 
@@ -185,6 +229,7 @@ impl SdkBridge {
     fn explore_req(&self, mut req: ExploreRequest) -> Result<String> {
         self.bump_call()?;
         req.worktree_root = Some(self.worktree_root.clone());
+        validate_explore_bounds(&req)?;
         if self.daemon_socket.is_some() {
             match self.send_daemon(&DaemonRequest::Explore(req))? {
                 DaemonResponse::Explore(resp) => return Ok(serde_json::to_string(&resp)?),
@@ -239,6 +284,90 @@ impl SdkBridge {
             resp.results
                 .push(olem_proto::ExploreResultItem::Outlines { outlines });
         }
+        // Also handle read_files / read_slices locally when invoked standalone without a daemon
+        if !req.read_files.is_empty() || !req.read_slices.is_empty() {
+            let canon_root = fs::canonicalize(&self.worktree_root)
+                .unwrap_or_else(|_| self.worktree_root.clone());
+            let mut specs: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
+            for raw_spec in &req.read_files {
+                let no_q = raw_spec
+                    .split_once('?')
+                    .map_or(raw_spec.as_str(), |(p, _)| p)
+                    .trim();
+                let (path_part, range_part) = no_q
+                    .rsplit_once(':')
+                    .filter(|(_, r)| {
+                        !r.is_empty() && r.chars().all(|c| c.is_ascii_digit() || c == '-')
+                    })
+                    .map_or((no_q, None), |(p, r)| (p, Some(r)));
+                let (s_opt, e_opt) = if let Some(r) = range_part {
+                    if let Some((a, b)) = r.split_once('-') {
+                        (a.parse::<usize>().ok(), b.parse::<usize>().ok())
+                    } else {
+                        let ln = r.parse::<usize>().ok();
+                        (ln, ln)
+                    }
+                } else {
+                    (None, None)
+                };
+                specs.push((path_part.to_string(), s_opt, e_opt));
+            }
+            for sr in &req.read_slices {
+                specs.push((sr.path.clone(), sr.start_line, sr.end_line));
+            }
+            let mut slices = Vec::new();
+            for (rel, start_opt, end_opt) in specs {
+                self.remaining_timeout()?;
+                let abs = canon_root.join(&rel);
+                let Ok(canon_abs) = fs::canonicalize(&abs) else {
+                    continue;
+                };
+                if !canon_abs.starts_with(&canon_root) {
+                    continue;
+                }
+                if is_sensitive_path(&canon_abs) {
+                    if !resp.redacted_paths.contains(&rel) {
+                        resp.redacted_paths.push(rel);
+                    }
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&canon_abs) {
+                    let text = DecodedFile::decode_text(&bytes);
+                    let all_lines: Vec<&str> = text.lines().collect();
+                    let total_lines = all_lines.len();
+                    let start_l = start_opt.unwrap_or(1).max(1).min(total_lines.max(1));
+                    let end_l = end_opt
+                        .unwrap_or(total_lines.min(start_l.saturating_add(399)))
+                        .max(start_l)
+                        .min(total_lines);
+                    let content = if total_lines == 0 {
+                        String::new()
+                    } else {
+                        all_lines[(start_l - 1)..end_l]
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, line)| format!("{}|{line}", start_l + idx))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    slices.push(olem_proto::FileSliceResult {
+                        path: rel,
+                        start_line: start_l,
+                        end_line: end_l,
+                        total_lines,
+                        cache_hit: false,
+                        saved_bytes: 0,
+                        content,
+                        rev: None,
+                        scope: None,
+                    });
+                }
+            }
+            if !slices.is_empty() {
+                resp.results
+                    .push(olem_proto::ExploreResultItem::Slices { slices });
+            }
+        }
         let mut context_redactor = olem_firewall::ContextRedactor::new();
         for item in &mut resp.results {
             match item {
@@ -256,6 +385,12 @@ impl SdkBridge {
                         {
                             m.text = safe;
                         }
+                    }
+                }
+                olem_proto::ExploreResultItem::Slices { slices } => {
+                    for s in slices {
+                        let (redacted, _) = olem_firewall::redact_secrets_keep_lines(&s.content);
+                        s.content = redacted;
                     }
                 }
                 olem_proto::ExploreResultItem::Outlines { outlines } => {
@@ -305,13 +440,25 @@ impl SdkBridge {
     }
 
     fn outline_json(&self, paths_json: &str) -> Result<String> {
-        let paths: Vec<String> = serde_json::from_str(paths_json)
+        let val: serde_json::Value = serde_json::from_str(paths_json)
             .context("olem.outline expects an array of relative file paths")?;
+        let paths: Vec<String> = match val {
+            serde_json::Value::String(s) => vec![s],
+            serde_json::Value::Array(_) => serde_json::from_value(val)
+                .context("olem.outline expects an array of relative file paths")?,
+            _ => anyhow::bail!("olem.outline expects an array of relative file paths"),
+        };
         let req = ExploreRequest {
             worktree_root: Some(self.worktree_root.clone()),
             outline_paths: paths,
             ..Default::default()
         };
+        anyhow::ensure!(
+            !req.outline_paths.is_empty()
+                && req.outline_paths.iter().all(|p| !p.trim().is_empty()),
+            "olem.outline expects at least one relative file path"
+        );
+        validate_explore_bounds(&req)?;
         self.explore_req(req)
     }
 
@@ -341,7 +488,8 @@ impl SdkBridge {
 
         let wt = discover_repo(&self.worktree_root);
         let mut snaps = Vec::new();
-        type WorktreeIndexer = fn(&std::path::Path, &str) -> Result<olem_proto::SemanticIndexSnapshot>;
+        type WorktreeIndexer =
+            fn(&std::path::Path, &str) -> Result<olem_proto::SemanticIndexSnapshot>;
         let indexers: [WorktreeIndexer; 6] = [
             index_rust_worktree,
             index_typescript_worktree,
@@ -773,15 +921,18 @@ fn execute_worker_envelope_at(
                         };
 
                         ctx.with(|ctx| {
-                            // Bind strictly read-only `globalThis.olem` SDK before arming interrupt handler
-                            if let Err(e) = install_readonly_sdk(&ctx, &bridge) {
-                                return (
-                                    CodeModeStatus::RuntimeError,
-                                    String::new(),
-                                    false,
-                                    Some(format!("failed to install olem SDK: {e}")),
-                                );
-                            }
+                            // Bind strictly read-only `globalThis.olem` SDK and bounded in-memory `console`/`log` before arming interrupt handler
+                            let drain_logs = match install_readonly_sdk(&ctx, &bridge, max_output_bytes) {
+                                Ok(drain) => drain,
+                                Err(e) => {
+                                    return (
+                                        CodeModeStatus::RuntimeError,
+                                        String::new(),
+                                        false,
+                                        Some(format!("failed to install olem SDK: {e}")),
+                                    );
+                                }
+                            };
 
                             if Instant::now() >= coop_deadline
                                 || cancel_flag.load(Ordering::Acquire)
@@ -811,10 +962,21 @@ fn execute_worker_envelope_at(
                             let result =
                                 ctx.eval::<Value<'_>, _>(js_code.as_str())
                                     .and_then(|value| {
+                                        if value.is_promise() {
+                                            return Err(throw_js_error(
+                                                &ctx,
+                                                "olem_code_mode is synchronous: return values directly, without Promise.all or async functions",
+                                            ));
+                                        }
+                                        let effective = if value.is_undefined() {
+                                            drain_logs.call::<_, Value<'_>>(())?
+                                        } else {
+                                            value
+                                        };
                                         serialize_bounded(
                                             &ctx,
                                             &serializer,
-                                            value,
+                                            effective,
                                             max_output_bytes,
                                             false,
                                         )
@@ -886,7 +1048,11 @@ fn execute_worker_envelope_at(
     response
 }
 
-fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Result<()> {
+fn install_readonly_sdk<'js>(
+    ctx: &Ctx<'js>,
+    bridge: &SdkBridge,
+    max_output_bytes: usize,
+) -> rquickjs::Result<Function<'js>> {
     let globals = ctx.globals();
     // Explicitly remove dynamic code execution entrypoints; no fs/net/process globals exist.
     let _ = globals.remove("eval");
@@ -946,9 +1112,13 @@ fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Re
                                 serde_json::Value::Object(obj).to_string()
                             } else {
                                 if !obj.contains_key("kind") {
-                                    obj.insert("kind".into(), serde_json::Value::String("lexical".into()));
+                                    obj.insert(
+                                        "kind".into(),
+                                        serde_json::Value::String("lexical".into()),
+                                    );
                                 }
-                                serde_json::json!({ "queries": [serde_json::Value::Object(obj)] }).to_string()
+                                serde_json::json!({ "queries": [serde_json::Value::Object(obj)] })
+                                    .to_string()
                             }
                         }
                         _ => raw,
@@ -1019,11 +1189,123 @@ fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Re
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
-                      path: String,
-                      line: usize,
-                      var: Opt<String>|
+                      arg1: Value<'js>,
+                      arg2: Opt<Value<'js>>,
+                      arg3: Opt<Value<'js>>|
                       -> rquickjs::Result<Value<'js>> {
-                    match b.slice_json(&path, line, var.0) {
+                    let val_as_usize = |v: &Value<'js>| -> Option<usize> {
+                        if let Some(i) = v.as_int() {
+                            usize::try_from(i).ok()
+                        } else if let Some(f) = v.as_float() {
+                            (f.is_finite()
+                                && f >= 0.0
+                                && f.fract() == 0.0
+                                && f <= usize::MAX as f64)
+                                .then_some(f as usize)
+                        } else {
+                            None
+                        }
+                    };
+                    if arg1.is_object() {
+                        let raw = value_to_json_string(&ctx, arg1)?;
+                        let sr: olem_proto::SliceRequest = serde_json::from_str(&raw)
+                            .map_err(|e| throw_js_error(&ctx, format!("invalid olem.slice object: {e}")))?;
+                        let req = ExploreRequest {
+                            read_slices: vec![sr],
+                            ..Default::default()
+                        };
+                        return match b.explore_req(req) {
+                            Ok(resp) => ctx.json_parse(resp.as_str()),
+                            Err(e) => Err(throw_js_error(&ctx, e)),
+                        };
+                    }
+                    let Some(s1) = arg1.as_string() else {
+                        return Err(throw_js_error(
+                            &ctx,
+                            "olem.slice expects (path, startLine, endLine), (path, line, var?), ('path:start-end'), or ({path, start_line, end_line})",
+                        ));
+                    };
+                    let path = s1.to_string()?;
+                    let arg2_val = arg2
+                        .0
+                        .filter(|v| !v.is_undefined() && !v.is_null());
+                    let arg3_val = arg3
+                        .0
+                        .filter(|v| !v.is_undefined() && !v.is_null());
+                    let Some(v2) = arg2_val else {
+                        let req = ExploreRequest {
+                            read_files: vec![path],
+                            ..Default::default()
+                        };
+                        return match b.explore_req(req) {
+                            Ok(resp) => ctx.json_parse(resp.as_str()),
+                            Err(e) => Err(throw_js_error(&ctx, e)),
+                        };
+                    };
+                    let Some(line_or_start) = val_as_usize(&v2) else {
+                        return Err(throw_js_error(
+                            &ctx,
+                            "olem.slice expects a line number as its second argument",
+                        ));
+                    };
+                    if let Some(v3) = arg3_val {
+                        if let Some(end_line) = val_as_usize(&v3) {
+                            let req = ExploreRequest {
+                                read_slices: vec![olem_proto::SliceRequest {
+                                    path,
+                                    start_line: Some(line_or_start),
+                                    end_line: Some(end_line),
+                                    symbol: None,
+                                    fresh: false,
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            };
+                            return match b.explore_req(req) {
+                                Ok(resp) => ctx.json_parse(resp.as_str()),
+                                Err(e) => Err(throw_js_error(&ctx, e)),
+                            };
+                        }
+                        let Some(s3) = v3.as_string() else {
+                            return Err(throw_js_error(
+                                &ctx,
+                                "olem.slice third argument must be an end line number or variable name string",
+                            ));
+                        };
+                        let var_name = s3.to_string()?;
+                        return match b.slice_json(&path, line_or_start, Some(var_name)) {
+                            Ok(resp) => ctx.json_parse(resp.as_str()),
+                            Err(e) => Err(throw_js_error(&ctx, e)),
+                        };
+                    }
+                    match b.slice_json(&path, line_or_start, None) {
+                        Ok(resp) => ctx.json_parse(resp.as_str()),
+                        Err(e) => Err(throw_js_error(&ctx, e)),
+                    }
+                },
+            )?,
+        )?;
+    }
+    {
+        let b = bridge.clone();
+        olem.set(
+            "read",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, arg: Value<'js>| -> rquickjs::Result<Value<'js>> {
+                    let read_files: Vec<String> = if let Some(s) = arg.as_string() {
+                        vec![s.to_string()?]
+                    } else {
+                        let raw = value_to_json_string(&ctx, arg)?;
+                        serde_json::from_str(&raw).map_err(|e| {
+                            throw_js_error(&ctx, format!("olem.read expects a path string or array of paths: {e}"))
+                        })?
+                    };
+                    let req = ExploreRequest {
+                        read_files,
+                        ..Default::default()
+                    };
+                    match b.explore_req(req) {
                         Ok(resp) => ctx.json_parse(resp.as_str()),
                         Err(e) => Err(throw_js_error(&ctx, e)),
                     }
@@ -1098,7 +1380,44 @@ fn install_readonly_sdk<'js>(ctx: &Ctx<'js>, bridge: &SdkBridge) -> rquickjs::Re
     globals.set("olem", olem)?;
     // Freeze `olem` object so user scripts cannot mutate or tamper with SDK handles
     let _: Value<'_> = ctx.eval("Object.freeze(globalThis.olem);")?;
-    Ok(())
+    // Install pure in-memory, OS-stdio-free `console` and `log` helpers capped by `max_output_bytes`.
+    let log_limit = max_output_bytes.min(MAX_OUTPUT_BYTES);
+    let console_init = format!(
+        r#"(function(limit) {{
+            const Freeze = Object.freeze;
+            const Stringify = JSON.stringify;
+            const Str = String;
+            const buf = [];
+            let bytes = 0;
+            function fmt(a) {{
+                if (typeof a === 'string') return a;
+                if (a === undefined) return 'undefined';
+                if (a === null) return 'null';
+                try {{
+                    const s = Stringify(a);
+                    return s === undefined ? Str(a) : s;
+                }} catch (_) {{
+                    try {{ return Str(a); }} catch (__) {{ return '[unprintable]'; }}
+                }}
+            }}
+            function emit() {{
+                if (bytes >= limit) return;
+                let line = '';
+                for (let i = 0; i < arguments.length; i++) {{
+                    if (i > 0) line += ' ';
+                    line += fmt(arguments[i]);
+                    if (bytes + line.length > limit + 64) break;
+                }}
+                if (buf.length > 0) bytes += 1;
+                buf.push(line);
+                bytes += line.length;
+            }}
+            globalThis.console = Freeze({{ log: emit, info: emit, warn: emit, error: emit, debug: emit }});
+            globalThis.log = emit;
+            return function() {{ return buf.length > 0 ? buf.join('\n') : undefined; }};
+        }})({log_limit})"#
+    );
+    ctx.eval::<Function<'js>, _>(console_init.as_str())
 }
 
 /// Entrypoint for the hidden `olem __code-mode-worker` subprocess.
@@ -1327,6 +1646,42 @@ mod tests {
     }
 
     #[test]
+    fn promise_results_are_not_reported_as_successful_empty_objects() {
+        for code in ["return Promise.all([1, 2]);", "(async () => 1)()"] {
+            let response = execute_worker_envelope(envelope(code), false, None);
+            assert_eq!(
+                response.status,
+                CodeModeStatus::RuntimeError,
+                "{response:?}"
+            );
+            assert!(response.error.unwrap().contains("synchronous"));
+        }
+        let plain = execute_worker_envelope(envelope("return {};"), false, None);
+        assert_eq!(plain.status, CodeModeStatus::Ok);
+        assert_eq!(plain.output, "{}");
+    }
+
+    #[test]
+    fn outline_and_explore_bounds_are_rejected_before_scan() {
+        let empty = execute_worker_envelope(envelope("return olem.outline([]);"), false, None);
+        assert_eq!(empty.status, CodeModeStatus::RuntimeError, "{empty:?}");
+        assert!(empty.error.unwrap().contains("at least one"));
+
+        let too_many = (0..=MAX_EXPLORE_OUTLINES)
+            .map(|i| format!("'src/file_{i}.rs'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let code = format!("return olem.outline([{too_many}]);");
+        let response = execute_worker_envelope(envelope(&code), false, None);
+        assert_eq!(
+            response.status,
+            CodeModeStatus::RuntimeError,
+            "{response:?}"
+        );
+        assert!(response.error.unwrap().contains("too many outline paths"));
+    }
+
+    #[test]
     fn olem_search_alias_works_for_string_and_object_queries() {
         let dir = std::env::temp_dir().join(format!(
             "olem-search-alias-test-{}-{}",
@@ -1353,22 +1708,115 @@ mod tests {
         let r1 = execute_worker_envelope(make("olem.search('BONUS_RATE')"), false, None);
         assert_eq!(r1.status, CodeModeStatus::Ok, "{r1:?}");
         assert!(r1.output.contains("demo.py"), "{}", r1.output);
-        let r2 = execute_worker_envelope(make("return olem.search({ pattern: 'BONUS_RATE' });"), false, None);
+        let r2 = execute_worker_envelope(
+            make("return olem.search({ pattern: 'BONUS_RATE' });"),
+            false,
+            None,
+        );
         assert_eq!(r2.status, CodeModeStatus::Ok, "{r2:?}");
         assert!(r2.output.contains("demo.py"), "{}", r2.output);
 
         // Strings delimited by `[...]` or `{...}` (e.g. character classes or JSON-like literals)
         // must be searched literally rather than misparsed as raw ExploreRequest JSON!
-        std::fs::write(dir.join("brackets.txt"), "pattern [A-Z]+ and [1,2] and {tag}\n").unwrap();
+        std::fs::write(
+            dir.join("brackets.txt"),
+            "pattern [A-Z]+ and [1,2] and {tag}\n",
+        )
+        .unwrap();
         for q in ["'[A-Z]+'", "'[1,2]'", "'{tag}'"] {
-            let rq = execute_worker_envelope(make(&format!("return olem.search({q});")), false, None);
+            let rq =
+                execute_worker_envelope(make(&format!("return olem.search({q});")), false, None);
             assert_eq!(rq.status, CodeModeStatus::Ok, "failed for {q}: {rq:?}");
-            assert!(rq.output.contains("brackets.txt"), "missing hit for {q}: {}", rq.output);
+            assert!(
+                rq.output.contains("brackets.txt"),
+                "missing hit for {q}: {}",
+                rq.output
+            );
         }
         // Test hook `retainNativeParse` is hidden unless `OLEM_SANDBOX_TEST_HOOKS=1`
-        let hook_type = execute_worker_envelope(make("typeof (olem as any).retainNativeParse"), false, None);
+        let hook_type =
+            execute_worker_envelope(make("typeof (olem as any).retainNativeParse"), false, None);
         assert_eq!(hook_type.output, "undefined");
 
+        // `olem.outline` accepts both a single relative path string and an array of paths
+        let out_str =
+            execute_worker_envelope(make("return olem.outline('demo.py');"), false, None);
+        assert_eq!(out_str.status, CodeModeStatus::Ok, "{out_str:?}");
+        assert!(out_str.output.contains("demo.py"), "{}", out_str.output);
+        let out_arr =
+            execute_worker_envelope(make("return olem.outline(['demo.py']);"), false, None);
+        assert_eq!(out_arr.status, CodeModeStatus::Ok, "{out_arr:?}");
+        assert!(out_arr.output.contains("demo.py"), "{}", out_arr.output);
+        let out_bad = execute_worker_envelope(make("return olem.outline(123);"), false, None);
+        assert_eq!(out_bad.status, CodeModeStatus::RuntimeError, "{out_bad:?}");
+        assert!(
+            out_bad
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("olem.outline expects"),
+            "{out_bad:?}"
+        );
+
+        // `olem.slice` supports (path, startLine, endLine), ('path:start-end'), ({path, start_line, end_line}), and backward (path, line, var?)
+        let sl_range = execute_worker_envelope(
+            make("return olem.slice('demo.py', 1, 2);"),
+            false,
+            None,
+        );
+        assert_eq!(sl_range.status, CodeModeStatus::Ok, "{sl_range:?}");
+        assert!(sl_range.output.contains("BONUS_RATE"), "{}", sl_range.output);
+
+        let sl_spec = execute_worker_envelope(
+            make("return olem.slice('demo.py:1-2');"),
+            false,
+            None,
+        );
+        assert_eq!(sl_spec.status, CodeModeStatus::Ok, "{sl_spec:?}");
+        assert!(sl_spec.output.contains("BONUS_RATE"), "{}", sl_spec.output);
+
+        let sl_read = execute_worker_envelope(
+            make("return olem.read(['demo.py:1-2']);"),
+            false,
+            None,
+        );
+        assert_eq!(sl_read.status, CodeModeStatus::Ok, "{sl_read:?}");
+        assert!(sl_read.output.contains("BONUS_RATE"), "{}", sl_read.output);
+
+        let sl_back = execute_worker_envelope(
+            make("return olem.slice('demo.py', 1, 'BONUS_RATE');"),
+            false,
+            None,
+        );
+        assert_eq!(sl_back.status, CodeModeStatus::Ok, "{sl_back:?}");
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn console_and_log_capture_output_when_script_returns_undefined() {
+        let r_console = execute_worker_envelope(
+            envelope("console.log('hi', { a: 1 }); console.info('second');"),
+            false,
+            None,
+        );
+        assert_eq!(r_console.status, CodeModeStatus::Ok, "{r_console:?}");
+        assert_eq!(r_console.output, "hi {\"a\":1}\nsecond");
+
+        let r_log = execute_worker_envelope(envelope("log('ok', 42);"), false, None);
+        assert_eq!(r_log.status, CodeModeStatus::Ok, "{r_log:?}");
+        assert_eq!(r_log.output, "ok 42");
+
+        let r_ret = execute_worker_envelope(
+            envelope("console.log('ignored'); return 99;"),
+            false,
+            None,
+        );
+        assert_eq!(r_ret.status, CodeModeStatus::Ok, "{r_ret:?}");
+        assert_eq!(r_ret.output, "99");
+
+        let r_undef = execute_worker_envelope(envelope("let x = 1;"), false, None);
+        assert_eq!(r_undef.status, CodeModeStatus::Ok, "{r_undef:?}");
+        assert_eq!(r_undef.output, "undefined");
     }
 }

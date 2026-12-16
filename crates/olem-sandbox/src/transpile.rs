@@ -134,14 +134,19 @@ mod tests {
         let await_err = transpile_typescript("const r = await olem.search('foo'); return r;")
             .unwrap_err()
             .to_string();
-        assert!(await_err.contains("synchronous") && await_err.contains("await"), "{await_err}");
+        assert!(
+            await_err.contains("synchronous") && await_err.contains("await"),
+            "{await_err}"
+        );
         let await_expr_err = transpile_typescript("const r = await olem.explore({queries:[]}); r;")
             .unwrap_err()
             .to_string();
         assert!(await_expr_err.contains("synchronous"), "{await_expr_err}");
 
         // Identifiers containing `await` as a substring must not trigger extra pre-passes or fail
-        assert!(!contains_await_token("const awaitingResult: number = 7; awaitingResult + 1"));
+        assert!(!contains_await_token(
+            "const awaitingResult: number = 7; awaitingResult + 1"
+        ));
         let ident_js =
             transpile_typescript("const awaitingResult: number = 7; awaitingResult + 1").unwrap();
         assert!(ident_js.contains("awaitingResult"));

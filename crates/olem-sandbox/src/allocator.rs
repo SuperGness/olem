@@ -344,7 +344,11 @@ mod tests {
             assert!(!p3.is_null());
             unsafe { alloc.dealloc(p3) };
         }
-        assert_eq!(counters.js_current_bytes(), 0, "odd-size churn leaked or drifted js_current");
+        assert_eq!(
+            counters.js_current_bytes(),
+            0,
+            "odd-size churn leaked or drifted js_current"
+        );
 
         // Now allocate live odd-sized chunks up to `limit`: must trip instead of exceeding `limit`.
         let mut live = Vec::new();
