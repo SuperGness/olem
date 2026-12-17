@@ -77,32 +77,11 @@ pub fn probe_dap_adapter() -> DapProbeOutcome {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        static DEVTOOLS_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let dev_enabled = *DEVTOOLS_ENABLED.get_or_init(|| {
-            std::process::Command::new("DevToolsSecurity")
-                .arg("-status")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| {
-                    let text = format!(
-                        "{}{}",
-                        String::from_utf8_lossy(&o.stdout),
-                        String::from_utf8_lossy(&o.stderr)
-                    )
-                    .to_ascii_lowercase();
-                    text.contains("enabled")
-                })
-                .unwrap_or(false)
-        });
-        if !dev_enabled {
-            return DapProbeOutcome::Unavailable(
-                "macOS DevToolsSecurity developer mode is disabled; falling back to backtrace + static slice"
-                    .to_string(),
-            );
-        }
+    if macos_developer_mode_enabled() == Some(false) {
+        return DapProbeOutcome::Unavailable(
+            "macOS DevToolsSecurity developer mode is disabled; falling back to backtrace + static slice"
+                .to_string(),
+        );
     }
 
     let candidates: &[&str] = &[
@@ -130,6 +109,50 @@ pub fn probe_dap_adapter() -> DapProbeOutcome {
     DapProbeOutcome::Unavailable(
         "no DAP adapter (lldb-dap/lldb-vscode/codelldb) available in environment".to_string(),
     )
+}
+
+#[cfg(any(target_os = "macos", test))]
+const DEVTOOLS_DISABLED_RECHECK: Duration = Duration::from_secs(60);
+
+#[cfg(any(target_os = "macos", test))]
+fn devtools_cache_is_valid(enabled: bool, age: Duration) -> bool {
+    enabled || age < DEVTOOLS_DISABLED_RECHECK
+}
+
+/// Reports whether macOS developer mode (`DevToolsSecurity -status`) is enabled; `None` off macOS.
+/// An enabled result is cached for the process lifetime, a disabled one for 60 seconds.
+pub fn macos_developer_mode_enabled() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::time::Instant;
+        static CACHE: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, enabled)) = *guard
+            && devtools_cache_is_valid(enabled, at.elapsed())
+        {
+            return Some(enabled);
+        }
+        let enabled = std::process::Command::new("DevToolsSecurity")
+            .arg("-status")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| {
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+                .to_ascii_lowercase()
+                .contains("enabled")
+            });
+        *guard = Some((Instant::now(), enabled));
+        Some(enabled)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 fn resolve_executable(name: &str) -> Option<PathBuf> {
@@ -1451,13 +1474,44 @@ fn resolve_workspace_suffix_path(snap_path: &Path, candidate: &str) -> Option<St
     }
     let suffix = format!("/{cand}");
     let mut matched = None;
-    for entry in ignore::WalkBuilder::new(snap_path)
+    let root_buf = snap_path.to_path_buf();
+    let has_root_gi = olem_proto::root_has_gitignore_coverage(snap_path);
+    let extra_ignore = std::sync::Arc::new(olem_proto::load_workspace_ignore_config(snap_path));
+    let extra_patterns = olem_graph::build_extra_ignore_matcher(snap_path, &extra_ignore);
+    let mut walker = ignore::WalkBuilder::new(snap_path);
+    walker
         .hidden(true)
+        .require_git(false)
         .git_ignore(true)
-        .max_depth(Some(12))
-        .build()
-        .flatten()
-    {
+        .git_global(false)
+        .git_exclude(true)
+        .ignore(true)
+        .max_depth(Some(12));
+    if let Some(g) = olem_proto::resolve_global_gitignore() {
+        let _ = walker.add_ignore(g);
+    }
+    walker.filter_entry(move |e| {
+        if e.depth() == 0 {
+            return true;
+        }
+        let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
+        if let Some(ref pat_gi) = extra_patterns
+            && pat_gi.matched(e.path(), is_dir).is_ignore()
+        {
+            return false;
+        }
+        let name = e.file_name().to_string_lossy();
+        !olem_proto::should_prune_walk_entry(
+            &root_buf,
+            e.path(),
+            name.as_ref(),
+            is_dir,
+            &root_buf,
+            has_root_gi,
+            Some(&extra_ignore),
+        )
+    });
+    for entry in walker.build().flatten() {
         if !entry.path().is_file() {
             continue;
         }
@@ -1757,6 +1811,13 @@ pub fn format_snapshot_summary_line(snap: &FailureDiagnosticSnapshot) -> String 
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn devtools_cache_keeps_enabled_forever_and_disabled_for_a_minute() {
+        assert!(devtools_cache_is_valid(true, Duration::from_secs(86_400)));
+        assert!(devtools_cache_is_valid(false, Duration::from_secs(59)));
+        assert!(!devtools_cache_is_valid(false, Duration::from_secs(60)));
+    }
 
     #[test]
     fn parses_multilang_backtraces_and_enforces_snapshot_budget() {

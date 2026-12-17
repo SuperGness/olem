@@ -422,6 +422,16 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
             _ => (false, None, None, None, true),
         };
 
+    if olem_verify::dap::macos_developer_mode_enabled() == Some(false)
+        && repo.worktree_root.join("Cargo.toml").is_file()
+    {
+        recommendations.push(
+            "macOS developer mode is disabled, so olem_verify falls back to static backtraces for failing Rust tests. Enable live stack-frame capture once with `sudo DevToolsSecurity -enable`.".to_string(),
+        );
+    }
+
+    let _ = olem_proto::gc_stale_non_git_workspaces(256, 30 * 86_400);
+
     let healthy = schema.passed && hosts.iter().all(|h| h.rules_up_to_date) && daemon_up_to_date;
 
     Ok(DoctorReport {

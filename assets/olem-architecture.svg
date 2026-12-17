@@ -148,7 +148,7 @@
   <text x="626" y="517" fill="#B3B7B0" font-size="11.5">• macOS Seatbelt / Linux Landlock 围栏</text>
   <text x="626" y="537" fill="#B3B7B0" font-size="11.5">• 默认禁网策略与受影响测试集筛选</text>
   <text x="626" y="557" fill="#B3B7B0" font-size="11.5">• 失败用例附加 ≤1.5 KB DAP 栈帧快照</text>
-  <text x="626" y="577" fill="#B3B7B0" font-size="11.5">• ultra 模式核心模块并行变异测试</text>
+  <text x="626" y="577" fill="#B3B7B0" font-size="11.5">• ultra 模式核心模块变异测试</text>
   <text x="626" y="603" fill="#787F78" font-size="10.5">原仓零污染 · 并发修改自动标记 tainted</text>
 
   <!-- Col 4: olem-sandbox -->

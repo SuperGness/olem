@@ -214,9 +214,10 @@ struct ExecutedCmdSpan {
 async fn run_command_sequence(
     cmds: &[String],
     spec: &SandboxSpec,
+    exec_dir: &Path,
     snap_path: &Path,
     canon_target_dir: &Path,
-    timeout_dur: Duration,
+    overall_deadline: Instant,
     combined_raw: &mut String,
     actual_executed_targets: &mut Vec<String>,
     executed_spans: &mut Vec<ExecutedCmdSpan>,
@@ -224,13 +225,24 @@ async fn run_command_sequence(
     log_clean_ns: &mut u64,
 ) -> Result<(bool, i32)> {
     for cmd_str in cmds {
+        if Instant::now() >= overall_deadline {
+            combined_raw.push_str(&format!(
+                "\n[olem_verify timeout] Verification deadline exceeded before launching command: {cmd_str}\n"
+            ));
+            return Ok((false, 124));
+        }
         if let Some(ref mut sc) = checks {
             sc.push(check_shell_syntax(cmd_str));
         }
         actual_executed_targets.push(cmd_str.clone());
-        let run_out =
-            execute_command_with_limits(spec, cmd_str, snap_path, canon_target_dir, timeout_dur)
-                .await?;
+        let run_out = execute_command_with_deadline(
+            spec,
+            cmd_str,
+            exec_dir,
+            canon_target_dir,
+            overall_deadline,
+        )
+        .await?;
         let clean_t0 = Instant::now();
         let out_start = combined_raw.len();
         append_cleaned_command_output(combined_raw, cmd_str, &run_out, canon_target_dir, snap_path);
@@ -250,6 +262,15 @@ async fn run_command_sequence(
 }
 
 pub async fn run_verify_with_hook(
+    root: &Path,
+    request: &VerifyRequest,
+    store: Option<&StoreHandle>,
+    freeze_hook: FreezeWindowHook<'_>,
+) -> Result<VerifyResponse> {
+    Box::pin(run_verify_with_hook_inner(root, request, store, freeze_hook)).await
+}
+
+async fn run_verify_with_hook_inner(
     root: &Path,
     request: &VerifyRequest,
     store: Option<&StoreHandle>,
@@ -310,7 +331,7 @@ pub async fn run_verify_with_hook(
         expected_keys,
         pre_scan_ms,
         pre_dep_ms,
-    ) = tokio::task::spawn_blocking(move || -> Result<_> {
+    ) = olem_proto::spawn_blocking_with_disk_io(move || -> Result<_> {
         let scan_t0 = Instant::now();
         let seq = if use_watcher {
             olem_graph::ensure_verify_watch_seq(&r)
@@ -351,7 +372,7 @@ pub async fn run_verify_with_hook(
 
     let (frozen, post_stamps, dependencies_changed, _snapshot_total_ms, post_dep_ms, post_scan_ms) = {
         let (r, rp, k) = (canon_root.clone(), repo.clone(), expected_keys.clone());
-        tokio::task::spawn_blocking(move || -> Result<_> {
+        olem_proto::spawn_blocking_with_disk_io(move || -> Result<_> {
             let snap_t0 = Instant::now();
             let snap =
                 create_frozen_snapshot_for_repo(&r, &rp, &k, true, &pre_deps, &dependency_files)?;
@@ -463,7 +484,7 @@ pub async fn run_verify_with_hook(
 
     let (frozen, _verify_permit, plan_opt) = {
         let (r, s, req) = (canon_root.clone(), snap_path.clone(), request.clone());
-        tokio::task::spawn_blocking(move || {
+        olem_proto::spawn_blocking_with_disk_io(move || {
             let plan = resolve_verify_plan_with_hashes(
                 &r,
                 &s,
@@ -491,102 +512,246 @@ pub async fn run_verify_with_hook(
         shell_checks.extend(plan.commands.iter().map(|c| check_shell_syntax(c)));
     }
 
+    let exec_dir = plan
+        .work_subdir
+        .as_ref()
+        .map(|sub| snap_path.join(sub))
+        .unwrap_or_else(|| snap_path.clone());
     let timeout_dur = verify_command_timeout();
+    let overall_deadline = Instant::now() + timeout_dur;
     let mut combined_raw = String::new();
     let mut actual_executed_targets = Vec::new();
     let mut executed_spans = Vec::new();
     let mut log_clean_ns = 0u64;
     let baseline_exec_started = Instant::now();
-    let (mut all_passed, mut final_exit) = run_command_sequence(
-        &plan.commands,
-        &sandbox_spec,
-        &snap_path,
-        &canon_target_dir,
-        timeout_dur,
-        &mut combined_raw,
-        &mut actual_executed_targets,
-        &mut executed_spans,
-        None,
-        &mut log_clean_ns,
-    )
-    .await?;
-
     let explicit_cmds = !request.commands.is_empty();
-    let mut commands_succeeded = all_passed;
-    let (mut executed_test_count, mut trailing_zero_test_exit) = if !explicit_cmds {
-        let cnt = parse_executed_test_count(&plan.toolchain, &combined_raw);
-        let zero_exit = final_exit == 5 && matches!(plan.toolchain.as_str(), "pytest" | "unittest");
-        (cnt, zero_exit)
-    } else {
-        parse_explicit_commands_test_count(&executed_spans, &combined_raw)
-    };
 
-    if all_passed
-        && !explicit_cmds
-        && executed_test_count == Some(0)
-        && !plan.fallback_commands.is_empty()
-    {
-        combined_raw.push_str("\n[olem_verify] Targeted affected filter executed 0 tests; escalating to package/workspace test targets...\n");
-        let fb_start = combined_raw.len();
-        executed_spans.clear();
+    let mut all_passed = true;
+    let mut commands_succeeded = true;
+    let mut final_exit = 0i32;
+    let executed_test_count: Option<usize>;
+    let mut zero_tests_executed = false;
+    let all_subplans_counted_nonzero: bool;
+    let mut failed_diag_ctx: Option<(String, PathBuf, Vec<String>)> = None;
+    let mut executed_subplans: Vec<ExecutedSubplan> = Vec::new();
+
+    if explicit_cmds {
         (all_passed, final_exit) = run_command_sequence(
-            &plan.fallback_commands,
+            &plan.commands,
             &sandbox_spec,
+            &exec_dir,
             &snap_path,
             &canon_target_dir,
-            timeout_dur,
+            overall_deadline,
             &mut combined_raw,
             &mut actual_executed_targets,
             &mut executed_spans,
-            Some(&mut shell_checks),
+            None,
             &mut log_clean_ns,
         )
         .await?;
         commands_succeeded = all_passed;
-        plan.selection_rationale = format!(
-            "{} -> escalated to package/workspace targets after 0 isolated tests matched",
-            plan.selection_rationale
-        );
-        plan.uncovered_scope = std::mem::take(&mut plan.fallback_uncovered);
-        executed_test_count = parse_executed_test_count(&plan.toolchain, &combined_raw[fb_start..]);
-        trailing_zero_test_exit =
-            final_exit == 5 && matches!(plan.toolchain.as_str(), "pytest" | "unittest");
-    }
-
-    let mut zero_tests_executed = false;
-    let zero_test_exit = all_passed || trailing_zero_test_exit;
-    if zero_test_exit && executed_test_count == Some(0) {
-        all_passed = false;
-        zero_tests_executed = true;
-        if final_exit == 0 {
-            final_exit = 68;
-        }
-        if explicit_cmds && plan.uncovered_scope.is_empty() {
-            plan.uncovered_scope.push(
-                "explicit test command matched 0 test cases; automatic workspace test suite was not verified".into(),
+        let (cnt, trailing_zero_test_exit) =
+            parse_explicit_commands_test_count(&executed_spans, &combined_raw);
+        executed_test_count = cnt;
+        let zero_test_exit = all_passed || trailing_zero_test_exit;
+        if zero_test_exit && executed_test_count == Some(0) {
+            all_passed = false;
+            zero_tests_executed = true;
+            if final_exit == 0 {
+                final_exit = 68;
+            }
+            if plan.uncovered_scope.is_empty() {
+                plan.uncovered_scope.push(
+                    "explicit test command matched 0 test cases; automatic workspace test suite was not verified".into(),
+                );
+            }
+            combined_raw.push_str(
+                "\n[olem_verify] 0 test cases were executed; refusing to report behavioral verification PASS.\n",
             );
-        } else if plan.uncovered_scope.is_empty() {
-            plan.uncovered_scope
+        } else {
+            plan.uncovered_scope.push(
+                "only explicit commands were executed; automatic workspace test suite was not run"
+                    .into(),
+            );
+        }
+        all_subplans_counted_nonzero = false;
+    } else {
+        let mut active_subplans = if plan.subplans.is_empty() {
+            vec![VerifySubPlan {
+                toolchain: plan.toolchain.clone(),
+                commands: plan.commands.clone(),
+                fallback_commands: plan.fallback_commands.clone(),
+                fallback_uncovered: plan.fallback_uncovered.clone(),
+                selection_rationale: plan.selection_rationale.clone(),
+                uncovered_scope: plan.uncovered_scope.clone(),
+                work_subdir: plan.work_subdir.clone(),
+            }]
+        } else {
+            std::mem::take(&mut plan.subplans)
+        };
+        let mut any_count_known = false;
+        let mut total_tests = 0usize;
+        let mut all_nonzero = !active_subplans.is_empty();
+
+        let total_subplans = active_subplans.len();
+        for (sub_idx, sub) in active_subplans.iter_mut().enumerate() {
+            if Instant::now() >= overall_deadline {
+                all_passed = false;
+                commands_succeeded = false;
+                all_nonzero = false;
+                if final_exit == 0 {
+                    final_exit = 124;
+                }
+                for rem_sub in &active_subplans[sub_idx..total_subplans] {
+                    plan.extra_uncovered.push(format!(
+                        "{} test suite was not executed because verification timeout expired",
+                        rem_sub.toolchain
+                    ));
+                }
+                break;
+            }
+            let sub_exec_dir = sub
+                .work_subdir
+                .as_ref()
+                .or(plan.work_subdir.as_ref())
+                .map(|s| snap_path.join(s))
+                .unwrap_or_else(|| snap_path.clone());
+            let sub_out_start = combined_raw.len();
+            let mut sub_targets = Vec::new();
+            let (mut sub_passed, mut sub_exit) = run_command_sequence(
+                &sub.commands,
+                &sandbox_spec,
+                &sub_exec_dir,
+                &snap_path,
+                &canon_target_dir,
+                overall_deadline,
+                &mut combined_raw,
+                &mut sub_targets,
+                &mut executed_spans,
+                None,
+                &mut log_clean_ns,
+            )
+            .await?;
+            let mut sub_cnt =
+                parse_executed_test_count(&sub.toolchain, &combined_raw[sub_out_start..]);
+            let mut sub_zero_exit =
+                sub_exit == 5 && matches!(sub.toolchain.as_str(), "pytest" | "unittest");
+
+            if sub_passed && sub_cnt == Some(0) && !sub.fallback_commands.is_empty() {
+                combined_raw.push_str("\n[olem_verify] Targeted affected filter executed 0 tests; escalating to package/workspace test targets...\n");
+                let fb_start = combined_raw.len();
+                (sub_passed, sub_exit) = run_command_sequence(
+                    &sub.fallback_commands,
+                    &sandbox_spec,
+                    &sub_exec_dir,
+                    &snap_path,
+                    &canon_target_dir,
+                    overall_deadline,
+                    &mut combined_raw,
+                    &mut sub_targets,
+                    &mut executed_spans,
+                    Some(&mut shell_checks),
+                    &mut log_clean_ns,
+                )
+                .await?;
+                sub.selection_rationale = format!(
+                    "{} -> escalated to package/workspace targets after 0 isolated tests matched",
+                    sub.selection_rationale
+                );
+                sub.uncovered_scope = std::mem::take(&mut sub.fallback_uncovered);
+                sub_cnt = parse_executed_test_count(&sub.toolchain, &combined_raw[fb_start..]);
+                sub_zero_exit =
+                    sub_exit == 5 && matches!(sub.toolchain.as_str(), "pytest" | "unittest");
+            }
+
+            actual_executed_targets.extend(sub_targets.iter().cloned());
+            executed_subplans.push(ExecutedSubplan {
+                toolchain: sub.toolchain.clone(),
+                work_subdir: sub.work_subdir.clone().or_else(|| plan.work_subdir.clone()),
+                targets: sub_targets.clone(),
+            });
+
+            if (sub_passed || sub_zero_exit) && sub_cnt == Some(0) {
+                all_passed = false;
+                zero_tests_executed = true;
+                all_nonzero = false;
+                if final_exit == 0 {
+                    final_exit = 68;
+                }
+                sub.uncovered_scope.push(format!(
+                    "0 test cases executed in {} test command(s)",
+                    sub.toolchain
+                ));
+                combined_raw.push_str("\n[olem_verify] 0 test cases were executed; refusing to report behavioral verification PASS.\n");
+            } else if !sub_passed {
+                all_passed = false;
+                commands_succeeded = false;
+                all_nonzero = false;
+                if failed_diag_ctx.is_none() {
+                    final_exit = if sub_exit != 0 { sub_exit } else { 1 };
+                    failed_diag_ctx = Some((sub.toolchain.clone(), sub_exec_dir, sub_targets));
+                }
+            }
+
+            match sub_cnt {
+                Some(n) => {
+                    any_count_known = true;
+                    total_tests = total_tests.saturating_add(n);
+                    if n == 0 {
+                        all_nonzero = false;
+                    }
+                }
+                None => {
+                    all_nonzero = false;
+                }
+            }
+        }
+
+        all_subplans_counted_nonzero = all_nonzero;
+        executed_test_count = any_count_known.then_some(total_tests);
+        plan.selection_rationale = active_subplans
+            .iter()
+            .map(|s| s.selection_rationale.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut rebuilt_uncovered = Vec::new();
+        let mut seen_uncov = HashSet::new();
+        for item in active_subplans
+            .iter()
+            .flat_map(|s| s.uncovered_scope.iter())
+            .chain(plan.extra_uncovered.iter())
+        {
+            if seen_uncov.insert(item.clone()) {
+                rebuilt_uncovered.push(item.clone());
+            }
+        }
+        if zero_tests_executed && rebuilt_uncovered.is_empty() {
+            rebuilt_uncovered
                 .push("0 test cases executed across discovered test command(s)".into());
         }
-        combined_raw.push_str("\n[olem_verify] 0 test cases were executed; refusing to report behavioral verification PASS.\n");
-    } else if explicit_cmds && !zero_tests_executed {
-        plan.uncovered_scope.push(
-            "only explicit commands were executed; automatic workspace test suite was not run"
-                .into(),
-        );
+        plan.uncovered_scope = rebuilt_uncovered;
+        plan.subplans = active_subplans;
     }
     let baseline_exec_ms = baseline_exec_started.elapsed().as_millis() as u64;
 
-    let diagnostic_snapshot = if !all_passed && !zero_tests_executed {
+    let diagnostic_snapshot = if !all_passed && !zero_tests_executed && final_exit != 124 {
+        let (diag_tc, diag_dir, diag_targets) = failed_diag_ctx
+            .as_ref()
+            .map(|(tc, dir, t)| (tc.as_str(), dir.as_path(), t.as_slice()))
+            .unwrap_or((
+                plan.toolchain.as_str(),
+                exec_dir.as_path(),
+                actual_executed_targets.as_slice(),
+            ));
         Some(
             dap::capture_failure_diagnostic(
                 &sandbox_spec,
-                &snap_path,
+                diag_dir,
                 &canon_target_dir,
-                &plan.toolchain,
+                diag_tc,
                 &combined_raw,
-                &actual_executed_targets,
+                diag_targets,
             )
             .await,
         )
@@ -594,19 +759,77 @@ pub async fn run_verify_with_hook(
         None
     };
 
-    let mutation_report = if all_passed
-        && let Some((trigger, core_filters)) =
-            mutation::resolve_mutation_trigger(&canon_root, request)
-    {
+    let (mut_tc, mut_targets, selected_mut_subdir) = select_mutation_subplan(
+        &plan.toolchain,
+        &actual_executed_targets,
+        plan.work_subdir.as_deref(),
+        &executed_subplans,
+        &request.changed_files,
+    );
+    let mutation_changed_files: Vec<String> = match selected_mut_subdir {
+        Some(sub) => {
+            let prefix = format!(
+                "{}/",
+                sub.to_string_lossy().replace('\\', "/").trim_end_matches('/')
+            );
+            request
+                .changed_files
+                .iter()
+                .filter_map(|p| {
+                    let norm = p.replace('\\', "/");
+                    norm.trim_start_matches("./")
+                        .strip_prefix(&prefix)
+                        .map(str::to_string)
+                })
+                .collect()
+        }
+        None => request.changed_files.clone(),
+    };
+    let mutation_orig_root = selected_mut_subdir
+        .map(|sub| canon_root.join(sub))
+        .unwrap_or_else(|| canon_root.clone());
+    let mutation_exec_dir = selected_mut_subdir
+        .map(|sub| snap_path.join(sub))
+        .unwrap_or_else(|| exec_dir.clone());
+    let mut_trigger = if all_passed {
+        let mut sub_req = request.clone();
+        sub_req.changed_files = mutation_changed_files.clone();
+        mutation::resolve_mutation_trigger(&mutation_orig_root, &sub_req).or_else(|| {
+            mutation::resolve_mutation_trigger(&canon_root, request).map(|(trig, filters)| {
+                let adj_filters = match selected_mut_subdir {
+                    Some(sub) => {
+                        let prefix = format!(
+                            "{}/",
+                            sub.to_string_lossy().replace('\\', "/").trim_end_matches('/')
+                        );
+                        filters
+                            .into_iter()
+                            .filter_map(|f| {
+                                let norm = f.replace('\\', "/");
+                                norm.trim_start_matches("./")
+                                    .strip_prefix(&prefix)
+                                    .map(str::to_string)
+                            })
+                            .collect()
+                    }
+                    None => filters,
+                };
+                (trig, adj_filters)
+            })
+        })
+    } else {
+        None
+    };
+    let mutation_report = if let Some((trigger, core_filters)) = mut_trigger {
         mutation::run_mutation_testing(
-            &canon_root,
+            &mutation_orig_root,
             &repo.common_dir,
-            &snap_path,
+            &mutation_exec_dir,
             &canon_target_dir,
             &frozen.cow_backend,
-            &plan.toolchain,
-            &actual_executed_targets,
-            &request.changed_files,
+            mut_tc,
+            mut_targets,
+            &mutation_changed_files,
             &core_filters,
             trigger,
             baseline_exec_ms,
@@ -664,7 +887,10 @@ pub async fn run_verify_with_hook(
         olem_proto::VerifiedCoverage::Uncovered
     } else if explicit_cmds {
         olem_proto::VerifiedCoverage::ExplicitCommands
-    } else if plan.uncovered_scope.is_empty() && executed_test_count.is_some_and(|n| n > 0) {
+    } else if plan.uncovered_scope.is_empty()
+        && all_subplans_counted_nonzero
+        && executed_test_count.is_some_and(|n| n > 0)
+    {
         olem_proto::VerifiedCoverage::FullSuite
     } else {
         olem_proto::VerifiedCoverage::AffectedTargets
@@ -829,7 +1055,322 @@ fn resolve_verify_plan_with_net(
     resolve_verify_plan_with_hashes(orig_root, work_root, request, allow_network, None)
 }
 
-fn resolve_verify_plan_with_hashes(
+fn has_supported_verify_manifest(dir: &Path) -> bool {
+    dir.join("Cargo.toml").is_file()
+        || dir.join("package.json").is_file()
+        || dir.join("pyproject.toml").is_file()
+        || dir.join("pytest.ini").is_file()
+        || dir.join("go.mod").is_file()
+        || dir.join("pom.xml").is_file()
+        || dir.join("build.gradle").is_file()
+        || dir.join("build.gradle.kts").is_file()
+        || dir.join("CMakeLists.txt").is_file()
+}
+
+fn enclosing_manifest_subdir(work_root: &Path, rel_file: &str) -> Option<String> {
+    let norm = rel_file.replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./");
+    let full = work_root.join(trimmed);
+    let mut cur = full.parent();
+    while let Some(dir) = cur {
+        if dir == work_root {
+            break;
+        }
+        if has_supported_verify_manifest(dir)
+            && let Ok(rel) = dir.strip_prefix(work_root)
+        {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct ExecutedSubplan {
+    toolchain: String,
+    work_subdir: Option<PathBuf>,
+    targets: Vec<String>,
+}
+
+fn select_mutation_subplan<'a>(
+    default_tc: &'a str,
+    default_targets: &'a [String],
+    default_subdir: Option<&'a Path>,
+    executed_subplans: &'a [ExecutedSubplan],
+    changed_files: &[String],
+) -> (&'a str, &'a [String], Option<&'a Path>) {
+    if executed_subplans.is_empty() {
+        return (default_tc, default_targets, default_subdir);
+    }
+    if executed_subplans.len() == 1 {
+        let s = &executed_subplans[0];
+        return (
+            s.toolchain.as_str(),
+            s.targets.as_slice(),
+            s.work_subdir.as_deref().or(default_subdir),
+        );
+    }
+    if !changed_files.is_empty() {
+        let mut best: Option<(usize, &'a ExecutedSubplan)> = None;
+        for s in executed_subplans {
+            let Some(ref sub) = s.work_subdir else {
+                continue;
+            };
+            let prefix = format!(
+                "{}/",
+                sub.to_string_lossy().replace('\\', "/").trim_end_matches('/')
+            );
+            let hits = changed_files
+                .iter()
+                .filter(|cf| {
+                    let norm = cf.replace('\\', "/");
+                    norm.trim_start_matches("./").starts_with(&prefix)
+                })
+                .count();
+            if hits > 0 && best.is_none_or(|(b_hits, _)| hits > b_hits) {
+                best = Some((hits, s));
+            }
+        }
+        if let Some((_, s)) = best {
+            return (
+                s.toolchain.as_str(),
+                s.targets.as_slice(),
+                s.work_subdir.as_deref(),
+            );
+        }
+    }
+    let (families, _) = classify_changed_file_families(changed_files);
+    for s in executed_subplans {
+        let fam = toolchain_language_family(&s.toolchain);
+        if families.contains(fam) {
+            return (
+                s.toolchain.as_str(),
+                s.targets.as_slice(),
+                s.work_subdir.as_deref(),
+            );
+        }
+    }
+    if let Some(s) = executed_subplans.iter().find(|s| s.toolchain == "cargo") {
+        return (
+            s.toolchain.as_str(),
+            s.targets.as_slice(),
+            s.work_subdir.as_deref(),
+        );
+    }
+    let s = &executed_subplans[0];
+    (
+        s.toolchain.as_str(),
+        s.targets.as_slice(),
+        s.work_subdir.as_deref(),
+    )
+}
+
+fn toolchain_language_family(tc: &str) -> &'static str {
+    match tc {
+        "cargo" => "rust",
+        "node" => "node",
+        "pytest" | "unittest" => "python",
+        "go" => "go",
+        "maven" | "gradle" => "java",
+        "ctest" | "make" => "cpp",
+        _ => "other",
+    }
+}
+
+fn classify_changed_file_families(changed_files: &[String]) -> (BTreeSet<&'static str>, bool) {
+    let mut families = BTreeSet::new();
+    let mut has_shared_or_unknown = false;
+    for raw in changed_files {
+        let norm = raw.replace('\\', "/");
+        let base = norm.rsplit('/').next().unwrap_or(&norm);
+        let ext = Path::new(base)
+            .extension()
+            .and_then(OsStr::to_str)
+            .map(|e| e.to_ascii_lowercase());
+        let fam = match (base, ext.as_deref()) {
+            ("Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml", _) | (_, Some("rs")) => {
+                Some("rust")
+            }
+            (
+                "package.json"
+                | "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "bun.lockb"
+                | "tsconfig.json",
+                _,
+            )
+            | (
+                _,
+                Some("js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx"),
+            ) => Some("node"),
+            (
+                "pyproject.toml" | "pytest.ini" | "requirements.txt" | "setup.py" | "setup.cfg",
+                _,
+            )
+            | (_, Some("py" | "pyi")) => Some("python"),
+            ("go.mod" | "go.sum" | "go.work", _) | (_, Some("go")) => Some("go"),
+            ("pom.xml" | "build.gradle" | "build.gradle.kts" | "settings.gradle", _)
+            | (_, Some("java" | "kt" | "kts" | "groovy")) => Some("java"),
+            ("CMakeLists.txt" | "CTestTestfile.cmake", _)
+            | (_, Some("c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx")) => Some("cpp"),
+            _ => None,
+        };
+        if let Some(f) = fam {
+            families.insert(f);
+        } else {
+            has_shared_or_unknown = true;
+        }
+    }
+    (families, has_shared_or_unknown)
+}
+
+fn is_js_ts_test_rel_path(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    let Some(ext) = Path::new(base).extension().and_then(OsStr::to_str) else {
+        return false;
+    };
+    if !matches!(
+        ext,
+        "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx"
+    ) {
+        return false;
+    }
+    let stem = &base[..base.len().saturating_sub(ext.len() + 1)];
+    stem.ends_with(".test")
+        || stem.ends_with(".spec")
+        || stem.ends_with("_test")
+        || stem.ends_with("_spec")
+        || stem == "test"
+        || stem.starts_with("test.")
+        || stem.starts_with("test_")
+        || stem.starts_with("test-")
+        || rel.starts_with("test/")
+        || rel.starts_with("tests/")
+        || rel.starts_with("__tests__/")
+        || rel.contains("/test/")
+        || rel.contains("/tests/")
+        || rel.contains("/__tests__/")
+}
+
+fn python_pytest_binary_available(orig_root: &Path, work_root: &Path) -> bool {
+    for root in [work_root, orig_root] {
+        for cand in [
+            ".venv/bin/pytest",
+            "venv/bin/pytest",
+            ".venv/Scripts/pytest.exe",
+            "venv/Scripts/pytest.exe",
+        ] {
+            if root.join(cand).is_file() {
+                return true;
+            }
+        }
+    }
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let names: &[&str] = if cfg!(windows) {
+        &["pytest.exe", "pytest.cmd", "pytest.bat", "pytest"]
+    } else {
+        &["pytest"]
+    };
+    std::env::split_paths(&path_os)
+        .any(|dir| names.iter().any(|n| dir.join(n).is_file()))
+}
+
+fn detect_unexecuted_subprojects(work_root: &Path, rel_files: &[String]) -> Vec<String> {
+    let root_node_has_workspaces = fs::read_to_string(work_root.join("package.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .is_some_and(|v| v.get("workspaces").is_some());
+    let root_has_go_work = work_root.join("go.work").is_file();
+    let root_has_pom = work_root.join("pom.xml").is_file();
+    let root_has_gradle = work_root.join("settings.gradle").is_file()
+        || work_root.join("settings.gradle.kts").is_file();
+
+    let mut unexecuted = Vec::new();
+    for rel in rel_files {
+        let Some((dir, base)) = rel.rsplit_once('/') else {
+            continue;
+        };
+        let depth = dir.split('/').count();
+        if depth == 0 || depth > 3 {
+            continue;
+        }
+        if dir.split('/').any(|seg| {
+            matches!(
+                seg,
+                "fixtures"
+                    | "fixture"
+                    | "testdata"
+                    | "examples"
+                    | "example"
+                    | "vendor"
+                    | "third_party"
+                    | "tests"
+                    | "test"
+                    | "benches"
+            )
+        }) {
+            continue;
+        }
+        let dir_prefix = format!("{dir}/");
+        match base {
+            "package.json" if !root_node_has_workspaces => {
+                let sub_path = work_root.join(dir);
+                let has_script = node_package_has_test_script(&sub_path);
+                let has_tests = rel_files.iter().any(|p| {
+                    p.starts_with(&dir_prefix) && is_js_ts_test_rel_path(&p[dir_prefix.len()..])
+                });
+                if has_script || has_tests {
+                    unexecuted.push(format!(
+                        "subproject '{dir}/package.json' test suite was not executed by root runner"
+                    ));
+                }
+            }
+            "go.mod" if !root_has_go_work => {
+                let has_tests = rel_files
+                    .iter()
+                    .any(|p| p.starts_with(&dir_prefix) && p.ends_with("_test.go"));
+                if has_tests {
+                    unexecuted.push(format!(
+                        "subproject '{dir}/go.mod' test suite was not executed by root runner"
+                    ));
+                }
+            }
+            "pom.xml" if !root_has_pom => {
+                let has_tests = rel_files.iter().any(|p| {
+                    p.starts_with(&dir_prefix) && p.ends_with(".java") && p.contains("/test/")
+                });
+                if has_tests {
+                    unexecuted.push(format!(
+                        "subproject '{dir}/pom.xml' test suite was not executed by root runner"
+                    ));
+                }
+            }
+            "build.gradle" | "build.gradle.kts" if !root_has_gradle => {
+                let has_tests = rel_files.iter().any(|p| {
+                    p.starts_with(&dir_prefix)
+                        && (p.ends_with(".java") || p.ends_with(".kt"))
+                        && p.contains("/test/")
+                });
+                if has_tests {
+                    unexecuted.push(format!(
+                        "subproject '{rel}' test suite was not executed by root runner"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    unexecuted
+}
+
+fn resolve_verify_plan_direct(
     orig_root: &Path,
     work_root: &Path,
     request: &VerifyRequest,
@@ -837,32 +1378,301 @@ fn resolve_verify_plan_with_hashes(
     file_hashes: Option<&BTreeMap<String, String>>,
 ) -> Option<VerifyPlan> {
     if !request.commands.is_empty() {
-        Some(VerifyPlan::simple(
+        return Some(VerifyPlan::simple(
             "custom-shell",
             request.commands.clone(),
             "explicit commands supplied by caller",
-        ))
-    } else if work_root.join("Cargo.toml").exists() {
-        Some(plan_cargo_verify(
+        ));
+    }
+
+    let rel_files = collect_verify_rel_files(work_root, file_hashes);
+    let mut discovered: Vec<(&'static str, VerifySubPlan)> = Vec::new();
+    let mut bare_node_fallback: Option<VerifySubPlan> = None;
+    let mut bare_pyproject_fallback: Option<VerifySubPlan> = None;
+
+    if work_root.join("Cargo.toml").is_file() {
+        discovered.push((
+            "rust",
+            plan_cargo_verify(orig_root, work_root, request, file_hashes).into_subplan(),
+        ));
+    }
+
+    if work_root.join("package.json").is_file() {
+        let has_script = node_package_has_test_script(work_root);
+        let has_js_tests = rel_files.iter().any(|p| is_js_ts_test_rel_path(p));
+        let sub = plan_node_verify(work_root, request).into_subplan();
+        if has_script || has_js_tests {
+            discovered.push(("node", sub));
+        } else {
+            bare_node_fallback = Some(sub);
+        }
+    }
+
+    let py_unittest_files = discover_python_unittest_files_from_list(&rel_files);
+    let has_pytest_ini = work_root.join("pytest.ini").is_file();
+    let has_pyproject = work_root.join("pyproject.toml").is_file();
+    let pyproject_mentions_pytest = has_pyproject
+        && fs::read_to_string(work_root.join("pyproject.toml"))
+            .is_ok_and(|s| s.contains("pytest"));
+    let has_conftest = rel_files
+        .iter()
+        .any(|p| p == "conftest.py" || p.ends_with("/conftest.py"));
+    let pytest_avail = python_pytest_binary_available(orig_root, work_root);
+
+    if has_pytest_ini || pyproject_mentions_pytest || (has_conftest && pytest_avail) {
+        if pytest_avail || py_unittest_files.is_empty() {
+            discovered.push(("python", plan_pytest_verify(work_root, request).into_subplan()));
+        } else if let Some(p) =
+            plan_python_unittest_verify_with_files(work_root, request, &py_unittest_files)
+        {
+            discovered.push(("python", p.into_subplan()));
+        }
+    } else if !py_unittest_files.is_empty() {
+        if has_pyproject && pytest_avail {
+            discovered.push(("python", plan_pytest_verify(work_root, request).into_subplan()));
+        } else if let Some(p) =
+            plan_python_unittest_verify_with_files(work_root, request, &py_unittest_files)
+        {
+            discovered.push(("python", p.into_subplan()));
+        }
+    } else if has_pyproject {
+        bare_pyproject_fallback = Some(plan_pytest_verify(work_root, request).into_subplan());
+    }
+
+    if work_root.join("go.mod").is_file() {
+        discovered.push(("go", plan_go_verify(request).into_subplan()));
+    }
+    if work_root.join("pom.xml").is_file() {
+        discovered.push((
+            "java",
+            plan_maven_verify(work_root, request, allow_network).into_subplan(),
+        ));
+    } else if work_root.join("build.gradle").is_file()
+        || work_root.join("build.gradle.kts").is_file()
+    {
+        discovered.push((
+            "java",
+            plan_gradle_verify(work_root, request, allow_network).into_subplan(),
+        ));
+    }
+    if let Some(ctest_plan) = plan_ctest_verify(work_root) {
+        discovered.push(("cpp", ctest_plan.into_subplan()));
+    }
+
+    if discovered.is_empty() {
+        if let Some(node_fb) = bare_node_fallback {
+            discovered.push(("node", node_fb));
+        } else if let Some(py_fb) = bare_pyproject_fallback {
+            discovered.push(("python", py_fb));
+        } else if let Some(mk_plan) = plan_makefile_verify(work_root) {
+            discovered.push(("cpp", mk_plan.into_subplan()));
+        }
+    }
+
+    if discovered.is_empty() {
+        return None;
+    }
+
+    let mut extra_uncovered = detect_unexecuted_subprojects(work_root, &rel_files);
+
+    let selected_subplans: Vec<VerifySubPlan> = if discovered.len() > 1
+        && request.scope == VerifyScope::Affected
+        && !request.changed_files.is_empty()
+    {
+        let (families, has_shared) = classify_changed_file_families(&request.changed_files);
+        if !has_shared && !families.is_empty() && discovered.iter().any(|(f, _)| families.contains(f))
+        {
+            let mut active = Vec::new();
+            for (fam, sub) in discovered {
+                if families.contains(fam) {
+                    active.push(sub);
+                } else {
+                    extra_uncovered.push(format!(
+                        "{} test suite skipped in affected mode (no {fam} files in changed_files; run scope=\"full\" for complete polyglot coverage)",
+                        sub.toolchain
+                    ));
+                }
+            }
+            active
+        } else {
+            discovered.into_iter().map(|(_, s)| s).collect()
+        }
+    } else {
+        discovered.into_iter().map(|(_, s)| s).collect()
+    };
+
+    VerifyPlan::from_subplans(selected_subplans, extra_uncovered)
+}
+
+fn resolve_verify_plan_with_hashes(
+    orig_root: &Path,
+    work_root: &Path,
+    request: &VerifyRequest,
+    allow_network: bool,
+    file_hashes: Option<&BTreeMap<String, String>>,
+) -> Option<VerifyPlan> {
+    if !request.commands.is_empty() || has_supported_verify_manifest(work_root) {
+        return resolve_verify_plan_direct(
             orig_root,
             work_root,
             request,
+            allow_network,
             file_hashes,
-        ))
-    } else if work_root.join("package.json").exists() {
-        Some(plan_node_verify(work_root, request))
-    } else if work_root.join("pyproject.toml").exists() || work_root.join("pytest.ini").exists() {
-        Some(plan_pytest_verify(work_root, request))
-    } else if work_root.join("go.mod").exists() {
-        Some(plan_go_verify(request))
-    } else if work_root.join("pom.xml").exists() {
-        Some(plan_maven_verify(work_root, request, allow_network))
-    } else if work_root.join("build.gradle").exists() || work_root.join("build.gradle.kts").exists()
-    {
-        Some(plan_gradle_verify(work_root, request, allow_network))
-    } else {
-        plan_cpp_verify(work_root).or_else(|| plan_python_unittest_verify(work_root, request))
+        );
     }
+
+    // Container workspace drill-down: when root has no manifest, in affected mode prefer an
+    // enclosing nested manifest subproject derived from `changed_files` (or a unique nested
+    // manifest root). In `scope = full`, always plan ALL supported nested subprojects (plus any
+    // loose Python unittest files outside them) even when `changed_files` is non-empty.
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    if request.scope == VerifyScope::Affected {
+        for cf in &request.changed_files {
+            if let Some(sub) = enclosing_manifest_subdir(work_root, cf) {
+                *counts.entry(sub).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let (chosen_sub, other_subs): (String, Vec<String>) = if !counts.is_empty() {
+        let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let primary = ranked[0].0.clone();
+        let others = ranked[1..].iter().map(|(s, _)| s.clone()).collect();
+        (primary, others)
+    } else {
+        let nested: Vec<String> = olem_proto::discover_nested_manifest_roots(work_root)
+            .into_iter()
+            .filter(|(rel, _)| has_supported_verify_manifest(&work_root.join(rel)))
+            .map(|(rel, _)| rel)
+            .collect();
+        if nested.len() == 1 && request.scope != VerifyScope::Full {
+            (nested[0].clone(), Vec::new())
+        } else if !nested.is_empty() {
+            let mut multi_subplans = Vec::new();
+            let mut extra_uncov = Vec::new();
+            let rel_files = collect_verify_rel_files(work_root, file_hashes);
+            for sub in &nested {
+                let prefix = format!("{}/", sub.trim_end_matches('/'));
+                let mut sub_req = request.clone();
+                sub_req.changed_files = request
+                    .changed_files
+                    .iter()
+                    .filter_map(|p| {
+                        let norm = p.replace('\\', "/");
+                        norm.trim_start_matches("./")
+                            .strip_prefix(&prefix)
+                            .map(str::to_string)
+                    })
+                    .collect();
+                let sub_hashes: Option<BTreeMap<String, String>> = file_hashes.map(|map| {
+                    map.iter()
+                        .filter_map(|(k, v)| {
+                            let norm = k.replace('\\', "/");
+                            norm.trim_start_matches("./")
+                                .strip_prefix(&prefix)
+                                .map(|rest| (rest.to_string(), v.clone()))
+                        })
+                        .collect()
+                });
+                if let Some(mut sp) = resolve_verify_plan_direct(
+                    &orig_root.join(sub),
+                    &work_root.join(sub),
+                    &sub_req,
+                    allow_network,
+                    sub_hashes.as_ref(),
+                ) {
+                    sp.set_work_subdir(PathBuf::from(sub));
+                    if sp.subplans.is_empty() {
+                        let mut one = sp.into_subplan();
+                        one.selection_rationale =
+                            format!("[subproject: {sub}/] {}", one.selection_rationale);
+                        multi_subplans.push(one);
+                    } else {
+                        for mut one in sp.subplans {
+                            one.selection_rationale =
+                                format!("[subproject: {sub}/] {}", one.selection_rationale);
+                            multi_subplans.push(one);
+                        }
+                        extra_uncov.extend(sp.extra_uncovered);
+                    }
+                }
+            }
+            let loose_py: Vec<String> = discover_python_unittest_files_from_list(&rel_files)
+                .into_iter()
+                .filter(|p| {
+                    !nested
+                        .iter()
+                        .any(|sub| p.starts_with(&format!("{}/", sub.trim_end_matches('/'))))
+                })
+                .collect();
+            let mut loose_req = request.clone();
+            loose_req.changed_files = request
+                .changed_files
+                .iter()
+                .filter(|p| {
+                    let norm = p.replace('\\', "/");
+                    let trimmed = norm.trim_start_matches("./");
+                    !nested
+                        .iter()
+                        .any(|sub| trimmed.starts_with(&format!("{}/", sub.trim_end_matches('/'))))
+                })
+                .cloned()
+                .collect();
+            if let Some(py_plan) =
+                plan_python_unittest_verify_with_files(work_root, &loose_req, &loose_py)
+            {
+                multi_subplans.push(py_plan.into_subplan());
+            }
+            if let Some(plan) = VerifyPlan::from_subplans(multi_subplans, extra_uncov) {
+                return Some(plan);
+            }
+            return plan_cpp_verify(work_root)
+                .or_else(|| plan_python_unittest_verify(work_root, request));
+        } else {
+            return plan_cpp_verify(work_root)
+                .or_else(|| plan_python_unittest_verify(work_root, request));
+        }
+    };
+
+    let prefix = format!("{}/", chosen_sub.trim_end_matches('/'));
+    let mut sub_req = request.clone();
+    sub_req.changed_files = request
+        .changed_files
+        .iter()
+        .filter_map(|p| {
+            let norm = p.replace('\\', "/");
+            norm.trim_start_matches("./")
+                .strip_prefix(&prefix)
+                .map(str::to_string)
+        })
+        .collect();
+    let sub_hashes: Option<BTreeMap<String, String>> = file_hashes.map(|map| {
+        map.iter()
+            .filter_map(|(k, v)| {
+                let norm = k.replace('\\', "/");
+                norm.trim_start_matches("./")
+                    .strip_prefix(&prefix)
+                    .map(|rest| (rest.to_string(), v.clone()))
+            })
+            .collect()
+    });
+
+    let mut plan = resolve_verify_plan_direct(
+        &orig_root.join(&chosen_sub),
+        &work_root.join(&chosen_sub),
+        &sub_req,
+        allow_network,
+        sub_hashes.as_ref(),
+    )?;
+    plan.set_work_subdir(PathBuf::from(&chosen_sub));
+    plan.selection_rationale = format!("[subproject: {chosen_sub}/] {}", plan.selection_rationale);
+    for other in other_subs {
+        plan.push_extra_uncovered(format!(
+            "changed files in sibling subproject '{other}/' were not covered by single-toolchain run in '{chosen_sub}/'"
+        ));
+    }
+    Some(plan)
 }
 
 const PYTHON_UNITTEST_RUNNER_SCRIPT: &str = concat!(
@@ -916,8 +1726,18 @@ fn is_python_unittest_filename(name: &str) -> bool {
         && (name.starts_with("test") || name.ends_with("_test.py"))
 }
 
-fn discover_python_unittest_files(work_root: &Path) -> Vec<String> {
+fn collect_verify_rel_files(
+    work_root: &Path,
+    file_hashes: Option<&BTreeMap<String, String>>,
+) -> Vec<String> {
+    if let Some(hashes) = file_hashes {
+        return hashes.keys().map(|k| k.replace('\\', "/")).collect();
+    }
     let mut found = BTreeSet::new();
+    let root_buf = work_root.to_path_buf();
+    let has_root_gi = olem_proto::root_has_gitignore_coverage(work_root);
+    let extra_ignore = Arc::new(olem_proto::load_workspace_ignore_config(work_root));
+    let extra_patterns = olem_graph::build_extra_ignore_matcher(work_root, &extra_ignore);
     let mut walker = WalkBuilder::new(work_root);
     walker
         .hidden(true)
@@ -925,35 +1745,37 @@ fn discover_python_unittest_files(work_root: &Path) -> Vec<String> {
         .git_ignore(true)
         .git_global(false)
         .git_exclude(true)
-        .max_depth(Some(8))
-        .filter_entry(|e| {
-            if e.depth() == 0 || !e.file_type().is_some_and(|ft| ft.is_dir()) {
-                return true;
-            }
-            let name = e.file_name().to_string_lossy();
-            !matches!(
-                name.as_ref(),
-                ".git"
-                    | "target"
-                    | "node_modules"
-                    | ".olem-data"
-                    | "__pycache__"
-                    | "venv"
-                    | ".venv"
-                    | "env"
-                    | "build"
-                    | "dist"
-                    | "site-packages"
-            )
-        });
+        .ignore(true)
+        .max_depth(Some(8));
+    if let Some(g) = olem_proto::resolve_global_gitignore() {
+        let _ = walker.add_ignore(g);
+    }
+    walker.filter_entry(move |e| {
+        if e.depth() == 0 {
+            return true;
+        }
+        let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
+        if let Some(ref pat_gi) = extra_patterns
+            && pat_gi.matched(e.path(), is_dir).is_ignore()
+        {
+            return false;
+        }
+        let name = e.file_name().to_string_lossy();
+        if is_dir && name.as_ref() == "site-packages" {
+            return false;
+        }
+        !olem_proto::should_prune_walk_entry(
+            &root_buf,
+            e.path(),
+            name.as_ref(),
+            is_dir,
+            &root_buf,
+            has_root_gi,
+            Some(&extra_ignore),
+        )
+    });
     for entry in walker.build().flatten() {
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let Some(fname) = entry.file_name().to_str() else {
-            continue;
-        };
-        if !is_python_unittest_filename(fname) {
             continue;
         }
         if let Ok(rel) = entry.path().strip_prefix(work_root) {
@@ -964,6 +1786,22 @@ fn discover_python_unittest_files(work_root: &Path) -> Vec<String> {
         }
     }
     found.into_iter().collect()
+}
+
+fn discover_python_unittest_files_from_list(rel_files: &[String]) -> Vec<String> {
+    rel_files
+        .iter()
+        .filter(|rel| {
+            let fname = rel.rsplit('/').next().unwrap_or(rel.as_str());
+            is_python_unittest_filename(fname)
+        })
+        .cloned()
+        .collect()
+}
+
+fn discover_python_unittest_files(work_root: &Path) -> Vec<String> {
+    let rel_files = collect_verify_rel_files(work_root, None);
+    discover_python_unittest_files_from_list(&rel_files)
 }
 
 fn collect_python_affected_tests_in(
@@ -1126,6 +1964,14 @@ fn plan_pytest_verify(work_root: &Path, request: &VerifyRequest) -> VerifyPlan {
 
 fn plan_python_unittest_verify(work_root: &Path, request: &VerifyRequest) -> Option<VerifyPlan> {
     let discovered = discover_python_unittest_files(work_root);
+    plan_python_unittest_verify_with_files(work_root, request, &discovered)
+}
+
+fn plan_python_unittest_verify_with_files(
+    work_root: &Path,
+    request: &VerifyRequest,
+    discovered: &[String],
+) -> Option<VerifyPlan> {
     if discovered.is_empty() {
         return None;
     }
@@ -1133,10 +1979,10 @@ fn plan_python_unittest_verify(work_root: &Path, request: &VerifyRequest) -> Opt
     let py = "python";
     #[cfg(not(windows))]
     let py = "python3";
-    let full_cmd = build_python_unittest_command(py, &discovered);
+    let full_cmd = build_python_unittest_command(py, discovered);
     if request.scope == VerifyScope::Affected && !request.changed_files.is_empty() {
         let targets: Vec<String> =
-            collect_python_affected_tests_in(work_root, &request.changed_files, Some(&discovered))
+            collect_python_affected_tests_in(work_root, &request.changed_files, Some(discovered))
                 .into_iter()
                 .collect();
         if !targets.is_empty() {
@@ -1197,13 +2043,44 @@ fn find_matching_java_test_stems(work_root: &Path, changed_files: &[String]) -> 
         return Vec::new();
     }
     let mut found = BTreeSet::new();
-    for entry in WalkBuilder::new(work_root)
+    let root_buf = work_root.to_path_buf();
+    let has_root_gi = olem_proto::root_has_gitignore_coverage(work_root);
+    let extra_ignore = Arc::new(olem_proto::load_workspace_ignore_config(work_root));
+    let extra_patterns = olem_graph::build_extra_ignore_matcher(work_root, &extra_ignore);
+    let mut walker = WalkBuilder::new(work_root);
+    walker
         .hidden(true)
+        .require_git(false)
         .git_ignore(true)
-        .max_depth(Some(12))
-        .build()
-        .flatten()
-    {
+        .git_global(false)
+        .git_exclude(true)
+        .ignore(true)
+        .max_depth(Some(12));
+    if let Some(g) = olem_proto::resolve_global_gitignore() {
+        let _ = walker.add_ignore(g);
+    }
+    walker.filter_entry(move |e| {
+        if e.depth() == 0 {
+            return true;
+        }
+        let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
+        if let Some(ref pat_gi) = extra_patterns
+            && pat_gi.matched(e.path(), is_dir).is_ignore()
+        {
+            return false;
+        }
+        let name = e.file_name().to_string_lossy();
+        !olem_proto::should_prune_walk_entry(
+            &root_buf,
+            e.path(),
+            name.as_ref(),
+            is_dir,
+            &root_buf,
+            has_root_gi,
+            Some(&extra_ignore),
+        )
+    });
+    for entry in walker.build().flatten() {
         let p = entry.path();
         if p.is_file()
             && p.extension().and_then(OsStr::to_str) == Some("java")
@@ -1314,7 +2191,7 @@ fn plan_gradle_verify(
     )
 }
 
-fn plan_cpp_verify(work_root: &Path) -> Option<VerifyPlan> {
+fn plan_ctest_verify(work_root: &Path) -> Option<VerifyPlan> {
     if work_root.join("build/CTestTestfile.cmake").is_file() {
         return Some(VerifyPlan::simple(
             "ctest",
@@ -1336,6 +2213,10 @@ fn plan_cpp_verify(work_root: &Path) -> Option<VerifyPlan> {
             "detected CMakeLists.txt with build/; building and running ctest",
         ));
     }
+    None
+}
+
+fn plan_makefile_verify(work_root: &Path) -> Option<VerifyPlan> {
     if fs::read_to_string(work_root.join("Makefile"))
         .is_ok_and(|t| t.starts_with("test:") || t.contains("\ntest:"))
     {
@@ -1346,6 +2227,10 @@ fn plan_cpp_verify(work_root: &Path) -> Option<VerifyPlan> {
         ));
     }
     None
+}
+
+fn plan_cpp_verify(work_root: &Path) -> Option<VerifyPlan> {
+    plan_ctest_verify(work_root).or_else(|| plan_makefile_verify(work_root))
 }
 
 fn plan_go_verify(request: &VerifyRequest) -> VerifyPlan {
@@ -1424,23 +2309,7 @@ fn resolve_user_verify_allow_network() -> bool {
         }
     }
     // Read ONLY from user-global `~/.config/olem/config.toml` (outside model-editable worktrees!)
-    let mut candidates = Vec::new();
-    for (var, sub) in [
-        ("XDG_CONFIG_HOME", "olem/config.toml"),
-        ("HOME", ".config/olem/config.toml"),
-    ] {
-        if let Ok(v) = std::env::var(var)
-            && !v.trim().is_empty()
-        {
-            candidates.push(PathBuf::from(v).join(sub));
-        }
-    }
-    #[cfg(windows)]
-    if let Ok(a) = std::env::var("APPDATA")
-        && !a.trim().is_empty()
-    {
-        candidates.push(PathBuf::from(a).join("olem/config.toml"));
-    }
+    let candidates = olem_proto::user_config_candidates();
     for cfg_path in candidates {
         let Ok(raw) = fs::read_to_string(&cfg_path) else {
             continue;
@@ -1467,6 +2336,11 @@ fn resolve_user_verify_allow_network() -> bool {
 fn hash_verify_plan_id(scope: VerifyScope, plan: &VerifyPlan) -> String {
     let mut h = blake3::Hasher::new();
     h.update(format!("scope:{scope:?}\0toolchain:{}\0", plan.toolchain).as_bytes());
+    if let Some(ref sub) = plan.work_subdir {
+        h.update(b"subdir:");
+        h.update(sub.to_string_lossy().as_bytes());
+        h.update(&[0]);
+    }
     for (tag, list) in [
         (b"cmd:".as_slice(), &plan.commands),
         (b"fb:".as_slice(), &plan.fallback_commands),
@@ -2454,6 +3328,45 @@ pub(crate) async fn execute_command_with_limits(
     execute_command_unqueued(spec, cmd_str, snap_path, canon_target_dir, timeout_dur).await
 }
 
+pub(crate) async fn execute_command_with_deadline(
+    spec: &SandboxSpec,
+    cmd_str: &str,
+    snap_path: &Path,
+    canon_target_dir: &Path,
+    overall_deadline: Instant,
+) -> Result<CommandRunResult> {
+    let tokio_deadline = tokio::time::Instant::from_std(overall_deadline);
+    let Ok(permit_res) =
+        tokio::time::timeout_at(tokio_deadline, execution_semaphore().acquire()).await
+    else {
+        return Ok(CommandRunResult {
+            passed: false,
+            exit_code: 124,
+            stdout: Vec::new(),
+            stderr: format!(
+                "\n[olem_verify timeout] Command deadline exceeded while waiting for execution slot: {cmd_str}\n"
+            )
+            .into_bytes(),
+            timed_out: true,
+        });
+    };
+    let _permit = permit_res.context("verification execution semaphore closed")?;
+    let Some(rem) = overall_deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return Ok(CommandRunResult {
+            passed: false,
+            exit_code: 124,
+            stdout: Vec::new(),
+            stderr: format!("\n[olem_verify timeout] Command deadline exceeded: {cmd_str}\n")
+                .into_bytes(),
+            timed_out: true,
+        });
+    };
+    execute_command_unqueued(spec, cmd_str, snap_path, canon_target_dir, rem).await
+}
+
 pub(crate) async fn execute_command_unqueued(
     spec: &SandboxSpec,
     cmd_str: &str,
@@ -3050,12 +3963,16 @@ fn parse_ctest_test_count(raw_output: &str) -> Option<usize> {
     None
 }
 
-fn plan_node_verify(snap_path: &Path, req: &VerifyRequest) -> VerifyPlan {
-    let has_test_script = fs::read_to_string(snap_path.join("package.json"))
+fn node_package_has_test_script(snap_path: &Path) -> bool {
+    fs::read_to_string(snap_path.join("package.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.get("scripts")?.get("test")?.as_str().map(str::to_string))
-        .is_some_and(|s| !s.trim().is_empty() && !s.contains("no test specified"));
+        .is_some_and(|s| !s.trim().is_empty() && !s.contains("no test specified"))
+}
+
+fn plan_node_verify(snap_path: &Path, req: &VerifyRequest) -> VerifyPlan {
+    let has_test_script = node_package_has_test_script(snap_path);
     let (cmd, rationale) = if has_test_script {
         (
             "npm test",
@@ -3076,6 +3993,17 @@ fn plan_node_verify(snap_path: &Path, req: &VerifyRequest) -> VerifyPlan {
     plan
 }
 
+#[derive(Debug, Clone)]
+struct VerifySubPlan {
+    toolchain: String,
+    commands: Vec<String>,
+    fallback_commands: Vec<String>,
+    fallback_uncovered: Vec<String>,
+    selection_rationale: String,
+    uncovered_scope: Vec<String>,
+    work_subdir: Option<PathBuf>,
+}
+
 struct VerifyPlan {
     toolchain: String,
     commands: Vec<String>,
@@ -3083,6 +4011,9 @@ struct VerifyPlan {
     fallback_uncovered: Vec<String>,
     selection_rationale: String,
     uncovered_scope: Vec<String>,
+    work_subdir: Option<PathBuf>,
+    extra_uncovered: Vec<String>,
+    subplans: Vec<VerifySubPlan>,
 }
 
 impl VerifyPlan {
@@ -3103,7 +4034,97 @@ impl VerifyPlan {
             fallback_uncovered: vec![],
             selection_rationale: rationale.into(),
             uncovered_scope: vec![],
+            work_subdir: None,
+            extra_uncovered: vec![],
+            subplans: vec![],
         }
+    }
+
+    fn set_work_subdir(&mut self, subdir: PathBuf) {
+        for sub in &mut self.subplans {
+            if sub.work_subdir.is_none() {
+                sub.work_subdir = Some(subdir.clone());
+            }
+        }
+        self.work_subdir = Some(subdir);
+    }
+
+    fn push_extra_uncovered(&mut self, item: String) {
+        if !self.uncovered_scope.contains(&item) {
+            self.uncovered_scope.push(item.clone());
+        }
+        if !self.extra_uncovered.contains(&item) {
+            self.extra_uncovered.push(item);
+        }
+    }
+
+    fn into_subplan(self) -> VerifySubPlan {
+        VerifySubPlan {
+            toolchain: self.toolchain,
+            commands: self.commands,
+            fallback_commands: self.fallback_commands,
+            fallback_uncovered: self.fallback_uncovered,
+            selection_rationale: self.selection_rationale,
+            uncovered_scope: self.uncovered_scope,
+            work_subdir: self.work_subdir,
+        }
+    }
+
+    fn from_subplans(subplans: Vec<VerifySubPlan>, extra_uncovered: Vec<String>) -> Option<Self> {
+        if subplans.is_empty() {
+            return None;
+        }
+        let mut toolchains = Vec::new();
+        for sub in &subplans {
+            if !toolchains.iter().any(|t| t == &sub.toolchain) {
+                toolchains.push(sub.toolchain.clone());
+            }
+        }
+        let toolchain = toolchains.join("+");
+        let commands = subplans
+            .iter()
+            .flat_map(|s| s.commands.iter().cloned())
+            .collect();
+        let fallback_commands = subplans
+            .iter()
+            .flat_map(|s| s.fallback_commands.iter().cloned())
+            .collect();
+        let fallback_uncovered = subplans
+            .iter()
+            .flat_map(|s| s.fallback_uncovered.iter().cloned())
+            .collect();
+        let selection_rationale = subplans
+            .iter()
+            .map(|s| s.selection_rationale.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut uncovered_scope = Vec::new();
+        let mut seen = HashSet::new();
+        for u in subplans
+            .iter()
+            .flat_map(|s| s.uncovered_scope.iter())
+            .chain(extra_uncovered.iter())
+        {
+            if seen.insert(u.clone()) {
+                uncovered_scope.push(u.clone());
+            }
+        }
+        let work_subdir = if subplans.len() == 1 {
+            subplans[0].work_subdir.clone()
+        } else {
+            None
+        };
+        Some(Self {
+            toolchain,
+            commands,
+            fallback_commands,
+            fallback_uncovered,
+            selection_rationale,
+            uncovered_scope,
+            work_subdir,
+            extra_uncovered,
+            subplans,
+        })
     }
 }
 
@@ -4030,10 +5051,13 @@ fn plan_cargo_verify(
             changed.join(", "),
             rationale_parts.join("; ")
         ),
+        work_subdir: None,
+        extra_uncovered: vec![],
+        subplans: vec![],
     }
 }
 
-fn detect_git_changed_files(root: &Path) -> Vec<String> {
+fn detect_git_changed_files_single(root: &Path) -> Vec<String> {
     let mut cmd = Command::new("git");
     cmd.args(["status", "--porcelain"]).current_dir(root);
     olem_proto::configure_no_window_std(&mut cmd, false);
@@ -4050,17 +5074,35 @@ fn detect_git_changed_files(root: &Path) -> Vec<String> {
         .collect()
 }
 
+fn detect_git_changed_files(root: &Path) -> Vec<String> {
+    if olem_proto::discover_repo_fast(root).is_git_repo {
+        return detect_git_changed_files_single(root);
+    }
+    let topo = olem_proto::discover_container_topology(root);
+    let mut all = Vec::new();
+    for sub in topo.git_subrepos().take(16) {
+        for rel in detect_git_changed_files_single(&sub.abs_root) {
+            let norm = rel.replace('\\', "/");
+            all.push(format!("{}/{}", sub.rel_prefix, norm.trim_start_matches("./")));
+        }
+    }
+    all
+}
+
 fn hash_file_streaming(path: &Path) -> Result<String> {
     let mut f = fs::File::open(path)
         .with_context(|| format!("failed to open '{}' for hashing", path.display()))?;
     let (mut hasher, mut buf) = (blake3::Hasher::new(), [0u8; 65536]);
+    let mut total_bytes = 0u64;
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        total_bytes = total_bytes.saturating_add(n as u64);
     }
+    olem_proto::record_disk_read(total_bytes);
     Ok(hasher.finalize().to_hex().to_string())
 }
 
@@ -4200,7 +5242,20 @@ fn is_git_tracked_legacy_tmp(canon_root: &Path, rel_norm: &str) -> bool {
 }
 
 fn build_verify_snapshot_walker(canon_root: &Path) -> WalkBuilder {
+    build_verify_snapshot_walker_with_global_ignore(
+        canon_root,
+        olem_proto::resolve_global_gitignore(),
+    )
+}
+
+fn build_verify_snapshot_walker_with_global_ignore(
+    canon_root: &Path,
+    global_ignore: Option<PathBuf>,
+) -> WalkBuilder {
     let root_buf = canon_root.to_path_buf();
+    let has_root_gi = olem_proto::root_has_gitignore_coverage(canon_root);
+    let extra_ignore = Arc::new(olem_proto::load_workspace_ignore_config(canon_root));
+    let extra_patterns = olem_graph::build_extra_ignore_matcher(canon_root, &extra_ignore);
     let tracked_cache: Arc<olem_proto::Lock<HashMap<String, bool>>> =
         Arc::new(olem_proto::Lock::new(HashMap::new()));
     let mut walker = WalkBuilder::new(canon_root);
@@ -4210,28 +5265,47 @@ fn build_verify_snapshot_walker(canon_root: &Path) -> WalkBuilder {
         .git_ignore(true)
         .git_global(false)
         .git_exclude(true)
-        .filter_entry(move |entry| {
-            let name = entry.file_name().to_string_lossy();
-            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-            if matches!(
-                name.as_ref(),
-                ".git" | "target" | "node_modules" | ".olem-data" | ".agents" | ".claude"
-            ) || is_olem_transient_staging_file(name.as_ref(), is_dir)
-            {
+        .ignore(true);
+    if let Some(g) = global_ignore {
+        let _ = walker.add_ignore(g);
+    }
+    walker.filter_entry(move |entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        let name = entry.file_name().to_string_lossy();
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        if is_olem_transient_staging_file(name.as_ref(), is_dir) {
+            return false;
+        }
+        if let Some(ref pat_gi) = extra_patterns
+            && pat_gi.matched(entry.path(), is_dir).is_ignore()
+        {
+            return false;
+        }
+        if olem_proto::should_prune_verify_snapshot_entry(
+            &root_buf,
+            entry.path(),
+            name.as_ref(),
+            is_dir,
+            &root_buf,
+            has_root_gi,
+            Some(&extra_ignore),
+        ) {
+            return false;
+        }
+        if !is_dir && is_legacy_olem_tmp_name(name.as_ref()) {
+            let Ok(rel) = entry.path().strip_prefix(&root_buf) else {
                 return false;
-            }
-            if !is_dir && is_legacy_olem_tmp_name(name.as_ref()) {
-                let Ok(rel) = entry.path().strip_prefix(&root_buf) else {
-                    return false;
-                };
-                let rel_norm = rel.to_string_lossy().replace('\\', "/");
-                return *tracked_cache
-                    .lock()
-                    .entry(rel_norm.clone())
-                    .or_insert_with(|| is_git_tracked_legacy_tmp(&root_buf, &rel_norm));
-            }
-            true
-        });
+            };
+            let rel_norm = rel.to_string_lossy().replace('\\', "/");
+            return *tracked_cache
+                .lock()
+                .entry(rel_norm.clone())
+                .or_insert_with(|| is_git_tracked_legacy_tmp(&root_buf, &rel_norm));
+        }
+        true
+    });
     walker
 }
 
@@ -4285,6 +5359,13 @@ fn rel_path_norm(rel: &Path) -> String {
     rel.to_string_lossy().replace('\\', "/")
 }
 
+fn non_dep_git_tracked_paths(canon_root: &Path) -> Vec<String> {
+    olem_proto::collect_git_tracked_rel_paths(canon_root)
+        .into_iter()
+        .filter(|norm| !(norm.starts_with("node_modules/") || norm.contains("/node_modules/")))
+        .collect()
+}
+
 fn collect_worktree_stamps(
     canon_root: &Path,
     explicit_expected_paths: &[String],
@@ -4312,6 +5393,17 @@ fn collect_worktree_stamps(
             {
                 stamps.insert(norm.clone(), file_stamp_from_meta(&p, &meta));
             }
+        }
+    }
+    for norm in non_dep_git_tracked_paths(canon_root) {
+        if !stamps.contains_key(&norm)
+            && let Ok(c) = olem_proto::try_normalize_canon_path(&canon_root.join(&norm))
+            && c.starts_with(canon_root)
+            && !is_sensitive_path(&c)
+            && let Ok(meta) = fs::symlink_metadata(&c)
+            && meta.file_type().is_file()
+        {
+            stamps.insert(norm, file_stamp_from_meta(&c, &meta));
         }
     }
     stamps
@@ -4409,7 +5501,10 @@ pub fn compute_input_snapshot_id(
             }
         }
     }
-    for norm in normalized {
+    for norm in normalized
+        .into_iter()
+        .chain(non_dep_git_tracked_paths(&canon_root))
+    {
         if file_hashes.contains_key(&norm) {
             continue;
         }
@@ -4744,6 +5839,8 @@ enum NodeDependencies {
 
 fn discover_node_module_roots(root: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
+    let has_root_gi = olem_proto::root_has_gitignore_coverage(root);
+    let extra_ignore = olem_proto::load_workspace_ignore_config(root);
     let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
     while let Some((dir, depth)) = queue.pop_front() {
         let nm = dir.join("node_modules");
@@ -4763,14 +5860,20 @@ fn discover_node_module_roots(root: &Path) -> Result<Vec<PathBuf>> {
             }
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
-            if matches!(
-                name_s.as_ref(),
-                ".git" | "target" | "node_modules" | ".olem-data" | ".agents" | ".claude"
-            ) || name_s.starts_with('.')
+            let entry_path = entry.path();
+            if name_s.starts_with('.')
+                || olem_proto::should_prune_walk_dir_with_config(
+                    root,
+                    &entry_path,
+                    name_s.as_ref(),
+                    root,
+                    has_root_gi,
+                    Some(&extra_ignore),
+                )
             {
                 continue;
             }
-            queue.push_back((entry.path(), depth + 1));
+            queue.push_back((entry_path, depth + 1));
         }
     }
     found.sort_unstable();
@@ -6368,17 +7471,21 @@ fn create_frozen_snapshot_for_repo(
     }
 
     use rayon::prelude::*;
+    let io_bucket = olem_proto::current_disk_io_bucket();
     let synced: Vec<_> = items
         .par_iter()
-        .map(|item| match item {
-            SnapItem::File { src, dst, rel_norm } => Some(sync_one_snapshot_file(
-                src,
-                dst,
-                now_ts,
-                prev_manifest.files.get(rel_norm),
-                is_persistent,
-            )),
-            SnapItem::DirError(_) => None,
+        .map(|item| {
+            let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
+            match item {
+                SnapItem::File { src, dst, rel_norm } => Some(sync_one_snapshot_file(
+                    src,
+                    dst,
+                    now_ts,
+                    prev_manifest.files.get(rel_norm),
+                    is_persistent,
+                )),
+                SnapItem::DirError(_) => None,
+            }
         })
         .collect();
     for (item, result) in items.into_iter().zip(synced) {
@@ -6447,7 +7554,11 @@ fn create_frozen_snapshot_for_repo(
     let dep_sync_ms = dep_t0.elapsed().as_millis() as u64;
     let shared_dependencies = dep_outcome.shared_dependencies_or_none();
     let tail_reg_t0 = Instant::now();
-    for norm in explicit_expected_paths {
+    let git_tracked_supplemental = non_dep_git_tracked_paths(&canon_root);
+    for norm in explicit_expected_paths
+        .iter()
+        .chain(git_tracked_supplemental.iter())
+    {
         if file_hashes.contains_key(norm) {
             continue;
         }
@@ -6741,37 +7852,7 @@ fn write_cache_entry_meta(entry_dir: &Path, meta: &VerifyCacheEntryMeta) {
 }
 
 pub fn olem_cache_root() -> PathBuf {
-    if let Ok(d) = std::env::var("OLEM_CACHE_DIR")
-        && !d.trim().is_empty()
-    {
-        return PathBuf::from(d);
-    }
-    #[cfg(target_os = "macos")]
-    if let Ok(h) = std::env::var("HOME")
-        && !h.trim().is_empty()
-    {
-        return PathBuf::from(h).join("Library/Caches/olem");
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Ok(x) = std::env::var("XDG_CACHE_HOME")
-            && !x.trim().is_empty()
-        {
-            return PathBuf::from(x).join("olem");
-        }
-        if let Ok(h) = std::env::var("HOME")
-            && !h.trim().is_empty()
-        {
-            return PathBuf::from(h).join(".cache/olem");
-        }
-    }
-    #[cfg(windows)]
-    if let Ok(l) = std::env::var("LOCALAPPDATA")
-        && !l.trim().is_empty()
-    {
-        return PathBuf::from(l).join("olem").join("cache");
-    }
-    std::env::temp_dir().join("olem-cache")
+    olem_proto::olem_cache_root()
 }
 
 fn dir_size_bytes(path: &Path, budget: &mut usize, incomplete: &mut bool) -> u64 {
@@ -7072,8 +8153,10 @@ fn clone_or_copy_with_meta(
             let _ = fs::remove_file(dst);
         }
     }
-    fs::copy(src, dst)
+    let copied = fs::copy(src, dst)
         .with_context(|| format!("failed to copy {} -> {}", src.display(), dst.display()))?;
+    olem_proto::record_disk_read(copied);
+    olem_proto::record_disk_write(copied);
     let m_owned;
     let m_opt = match known_src_meta {
         Some(m) => Some(m),
@@ -9036,6 +10119,547 @@ mod tests {
             quoted_ok.passed && quoted_ok.exit_code == 0 && quoted_ok.output.contains("compile ok"),
             "quoted node -e print must actually execute JS, got: {}",
             quoted_ok.output
+        );
+    }
+
+    #[test]
+    fn verify_plan_drills_into_nested_subproject_and_snapshot_walker_prunes_svn_and_venv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        // Multi-subproject non-git container + stray python test script in misc/
+        fs::create_dir_all(root.join("backend/src")).unwrap();
+        fs::write(
+            root.join("backend/Cargo.toml"),
+            "[package]\nname = \"backend\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("backend/src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+
+        fs::create_dir_all(root.join("frontend/src")).unwrap();
+        fs::write(
+            root.join("frontend/package.json"),
+            r#"{"name":"fe","scripts":{"test":"node -e \"console.log('ok')\""}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("frontend/src/app.js"), "export const x = 1;\n").unwrap();
+
+        fs::create_dir_all(root.join("misc")).unwrap();
+        fs::write(root.join("misc/test_helper.py"), "import unittest\n").unwrap();
+
+        // 1. Single subproject changed_files drills into backend/ (does NOT fall back to root unittest)
+        let req_backend = VerifyRequest {
+            scope: VerifyScope::Affected,
+            changed_files: vec!["backend/src/lib.rs".into()],
+            ..Default::default()
+        };
+        let plan = resolve_verify_plan_with_hashes(root, root, &req_backend, false, None)
+            .expect("expected nested cargo plan");
+        assert_eq!(plan.toolchain, "cargo");
+        assert_eq!(plan.work_subdir.as_deref(), Some(Path::new("backend")));
+        assert!(plan.selection_rationale.contains("[subproject: backend/]"));
+        assert!(plan.uncovered_scope.is_empty());
+
+        // 2. Multi-subproject changed_files plans primary subproject and discloses sibling in uncovered_scope
+        let req_multi = VerifyRequest {
+            scope: VerifyScope::Affected,
+            changed_files: vec![
+                "backend/src/lib.rs".into(),
+                "frontend/src/app.js".into(),
+            ],
+            ..Default::default()
+        };
+        let plan_multi = resolve_verify_plan_with_hashes(root, root, &req_multi, false, None)
+            .expect("expected multi-subproject primary plan");
+        assert_eq!(plan_multi.work_subdir.as_deref(), Some(Path::new("backend")));
+        assert!(
+            plan_multi
+                .uncovered_scope
+                .iter()
+                .any(|u| u.contains("frontend/")),
+            "sibling subproject must be disclosed in uncovered_scope: {:?}",
+            plan_multi.uncovered_scope
+        );
+
+        // 3. Snapshot walker prunes SVN pristine & python venv while keeping legit build/ scripts
+        let svn_root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(svn_root.path().join(".svn/pristine/aa")).unwrap();
+        fs::write(svn_root.path().join(".svn/pristine/aa/blob.svn-base"), "x").unwrap();
+        fs::create_dir_all(svn_root.path().join(".venv/lib")).unwrap();
+        fs::write(svn_root.path().join(".venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(svn_root.path().join(".venv/lib/site.py"), "x").unwrap();
+        fs::create_dir_all(svn_root.path().join("build/scripts")).unwrap();
+        fs::write(svn_root.path().join("build/scripts/ci.sh"), "echo ok\n").unwrap();
+        fs::write(svn_root.path().join("app.py"), "print(1)\n").unwrap();
+
+        let walked: Vec<String> = build_verify_snapshot_walker(svn_root.path())
+            .build()
+            .flatten()
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .filter_map(|e| {
+                e.path()
+                    .strip_prefix(svn_root.path())
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+            })
+            .collect();
+        assert!(walked.contains(&"app.py".to_string()), "walked={walked:?}");
+        assert!(
+            walked.contains(&"build/scripts/ci.sh".to_string()),
+            "legit build/ scripts must remain in snapshot: {walked:?}"
+        );
+        assert!(
+            !walked
+                .iter()
+                .any(|p| p.contains(".svn") || p.contains(".venv")),
+            "SVN pristine and venv must be excluded from snapshot: {walked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn polyglot_node_and_python_verify_catches_python_failure_and_skips_tooling_package_json()
+    {
+        // 1. Tooling-only package.json (no scripts.test, 0 JS test files) must not hijack Python verify
+        let tooling_dir = tempdir().unwrap();
+        fs::write(
+            tooling_dir.path().join("package.json"),
+            r#"{"name":"prettier-config","private":true,"devDependencies":{"prettier":"^3.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tooling_dir.path().join("test_calc.py"),
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(2 + 2, 4)\n",
+        )
+        .unwrap();
+        let tooling_plan = resolve_verify_plan(
+            tooling_dir.path(),
+            tooling_dir.path(),
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tooling_plan.toolchain, "unittest",
+            "tooling-only package.json must not hijack Python test suite: {:?}",
+            tooling_plan.commands
+        );
+
+        // 2. Real Node.js + Python mixed project where JS test passes and 1 of 2 Python tests fails
+        if !Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let mix_dir = tempdir().unwrap();
+        let root = mix_dir.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"mixed-node-py","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("math.test.js"),
+            "const test = require('node:test');\nconst assert = require('node:assert');\ntest('js add', () => { assert.strictEqual(1 + 2, 3); });\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("calc.py"),
+            "def mul(a, b):\n    return a * b\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("test_calc.py"),
+            concat!(
+                "import unittest\n",
+                "from calc import mul\n",
+                "class CalcTest(unittest.TestCase):\n",
+                "    def test_pass(self):\n",
+                "        self.assertEqual(mul(2, 2), 4)\n",
+                "    def test_fail(self):\n",
+                "        self.assertEqual(mul(2, 3), 4)\n",
+            ),
+        )
+        .unwrap();
+
+        let full_fail = run_verify(
+            root,
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !full_fail.passed,
+            "mixed Node+Python full verify MUST fail when Python test fails: {}",
+            full_fail.output
+        );
+        assert_eq!(full_fail.toolchain, "node+unittest");
+        assert_eq!(
+            full_fail.verified_scope,
+            olem_proto::VerifiedCoverage::Uncovered
+        );
+        assert!(
+            full_fail.output.contains("AssertionError: 6 != 4"),
+            "output must surface failing Python assertion: {}",
+            full_fail.output
+        );
+
+        // 3. Fix failing Python test -> scope="affected" on calc.py runs Python only and marks node uncovered
+        fs::write(
+            root.join("test_calc.py"),
+            concat!(
+                "import unittest\n",
+                "from calc import mul\n",
+                "class CalcTest(unittest.TestCase):\n",
+                "    def test_pass(self):\n",
+                "        self.assertEqual(mul(2, 2), 4)\n",
+                "    def test_fixed(self):\n",
+                "        self.assertEqual(mul(2, 3), 6)\n",
+            ),
+        )
+        .unwrap();
+        let affected_py = run_verify(
+            root,
+            &VerifyRequest {
+                scope: VerifyScope::Affected,
+                changed_files: vec!["calc.py".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(affected_py.passed, "{}", affected_py.output);
+        assert_eq!(affected_py.toolchain, "unittest");
+        assert_eq!(
+            affected_py.verified_scope,
+            olem_proto::VerifiedCoverage::AffectedTargets,
+            "skipping node suite in affected mode must NOT claim FullSuite"
+        );
+        assert!(
+            affected_py
+                .uncovered_scope
+                .iter()
+                .any(|u| u.contains("node")),
+            "uncovered_scope must disclose skipped node suite: {:?}",
+            affected_py.uncovered_scope
+        );
+
+        // 4. scope="full" after fix runs BOTH Node (1 test) and Python (2 tests) = 3 tests -> FullSuite!
+        let full_pass = run_verify(
+            root,
+            &VerifyRequest {
+                scope: VerifyScope::Full,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(full_pass.passed, "{}", full_pass.output);
+        assert_eq!(full_pass.toolchain, "node+unittest");
+        assert_eq!(full_pass.executed_test_count, Some(3));
+        assert!(
+            full_pass.uncovered_scope.is_empty(),
+            "unexpected uncovered_scope: {:?}",
+            full_pass.uncovered_scope
+        );
+        assert_eq!(
+            full_pass.verified_scope,
+            olem_proto::VerifiedCoverage::FullSuite
+        );
+    }
+
+    #[test]
+    fn verify_snapshot_walker_prunes_cachedir_tag_extra_config_junk_and_global_gitignore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        fs::create_dir_all(root.join("src/target")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(root.join("src/target/mod.rs"), "pub fn target_mod() {}\n").unwrap();
+
+        for (rel, body) in [
+            ("target/out.txt", "build artifact"),
+            (".svn/pristine/a.svn-base", "svn"),
+            (".venv/lib/site.py", "venv without pyvenv.cfg"),
+            (".idea/workspace.xml", "<project/>"),
+            (".hg/store/x", "hg"),
+            (".terraform/providers/x.json", "{}"),
+            (".pytest_cache/x", "cache"),
+            ("any_cache/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"),
+            ("any_cache/item.rs", "cached"),
+            ("custom_global_junk/drop.rs", "global ignored"),
+            ("extra_dir/drop.rs", "extra_dir ignored"),
+            ("src/drop.gen.rs", "extra_pattern ignored"),
+            (".DS_Store", "os junk"),
+            ("src/lib.rs~", "editor backup"),
+            ("testdata/fixture.orig", "orig fixture"),
+            ("testdata/fixture.bak", "bak fixture"),
+        ] {
+            let p = root.join(rel);
+            if let Some(par) = p.parent() {
+                fs::create_dir_all(par).unwrap();
+            }
+            fs::write(p, body).unwrap();
+        }
+
+        fs::create_dir_all(root.join(".olem")).unwrap();
+        fs::write(
+            root.join(".olem/config.toml"),
+            "[ignore]\nextra_dirs = [\"extra_dir\"]\nextra_patterns = [\"*.gen.rs\"]\n",
+        )
+        .unwrap();
+
+        let global_dir = tempfile::tempdir().unwrap();
+        let global_ignore = global_dir.path().join("ignore");
+        fs::write(&global_ignore, ".svn/\ncustom_global_junk/\n").unwrap();
+
+        let walked: Vec<String> =
+            build_verify_snapshot_walker_with_global_ignore(root, Some(global_ignore))
+                .build()
+                .flatten()
+                .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+                .filter_map(|e| {
+                    e.path()
+                        .strip_prefix(root)
+                        .ok()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                })
+                .collect();
+
+        assert!(walked.contains(&"src/lib.rs".to_string()), "walked={walked:?}");
+        assert!(
+            walked.contains(&"src/target/mod.rs".to_string()),
+            "legit src/target/mod.rs must remain in verify snapshot: {walked:?}"
+        );
+        assert!(
+            walked.contains(&"testdata/fixture.orig".to_string())
+                && walked.contains(&"testdata/fixture.bak".to_string()),
+            "non-Git .orig/.bak test fixtures must remain in verify snapshot: {walked:?}"
+        );
+        for forbidden in [
+            "target/out.txt",
+            ".svn",
+            ".venv",
+            ".idea",
+            ".hg",
+            ".terraform",
+            ".pytest_cache",
+            "any_cache",
+            "custom_global_junk",
+            "extra_dir",
+            "drop.gen.rs",
+            ".DS_Store",
+            "lib.rs~",
+        ] {
+            assert!(
+                !walked.iter().any(|p| p.contains(forbidden)),
+                "verify snapshot must exclude '{forbidden}', walked={walked:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn full_scope_verify_runs_all_nested_subprojects_even_with_changed_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        fs::create_dir_all(root.join("svc-a")).unwrap();
+        fs::write(
+            root.join("svc-a/package.json"),
+            r#"{"name":"svc-a","scripts":{"test":"node -e \"console.log('1 passing')\""}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("svc-a/index.js"), "export const a = 1;\n").unwrap();
+
+        fs::create_dir_all(root.join("svc-b")).unwrap();
+        fs::write(
+            root.join("svc-b/package.json"),
+            r#"{"name":"svc-b","scripts":{"test":"node -e \"console.error('svc-b failed'); process.exit(1)\""}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("svc-b/index.js"), "export const b = 2;\n").unwrap();
+
+        let req = VerifyRequest {
+            scope: VerifyScope::Full,
+            changed_files: vec!["svc-a/index.js".into(), "svc-b/index.js".into()],
+            ..Default::default()
+        };
+
+        let plan = resolve_verify_plan_with_hashes(root, root, &req, false, None)
+            .expect("expected multi-subproject full plan");
+        let subdirs: Vec<String> = plan
+            .subplans
+            .iter()
+            .filter_map(|s| {
+                s.work_subdir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+            })
+            .collect();
+        assert!(
+            subdirs.contains(&"svc-a".to_string()) && subdirs.contains(&"svc-b".to_string()),
+            "full scope must plan all supported nested subprojects, got subdirs={subdirs:?}, rationale={}",
+            plan.selection_rationale
+        );
+
+        let resp = run_verify_with_hook(root, &req, None, None).await.unwrap();
+        assert!(
+            !resp.passed,
+            "full scope must execute svc-b and fail when svc-b tests fail, got resp={resp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_cargo_subprojects_run_mutation_inside_selected_subproject() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        fs::create_dir_all(root.join("crate-a/src")).unwrap();
+        fs::write(
+            root.join("crate-a/Cargo.toml"),
+            "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crate-a/src/lib.rs"),
+            "pub fn inc(x: i32) -> i32 { x + 1 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn works() { assert_eq!(inc(2), 3); }\n}\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("crate-b/src")).unwrap();
+        fs::write(
+            root.join("crate-b/Cargo.toml"),
+            "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        // `x > 10` vs `x >= 10` boundary mutant survives because `x == 10` is untested,
+        // proving mutation ran crate-b's real cargo test rather than failing in container root.
+        fs::write(
+            root.join("crate-b/src/lib.rs"),
+            "pub fn is_big(x: i32) -> bool { x > 10 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn checks() { assert!(is_big(20)); assert!(!is_big(5)); }\n}\n",
+        )
+        .unwrap();
+
+        let req = VerifyRequest {
+            scope: VerifyScope::Full,
+            changed_files: vec!["crate-b/src/lib.rs".into()],
+            mutate: true,
+            ..Default::default()
+        };
+
+        let resp = run_verify_with_hook(root, &req, None, None).await.unwrap();
+        assert!(resp.passed, "baseline full verify must pass: {resp:?}");
+        let mr = resp
+            .mutation_report
+            .expect("expected mutation report for crate-b");
+        assert_eq!(
+            mr.infra_errors, 0,
+            "mutation must execute inside crate-b/ without missing-Cargo.toml errors: {mr:?}"
+        );
+        assert!(
+            mr.effective_samples > 0 && mr.survived > 0,
+            "boundary mutant in crate-b must survive rather than falsely reporting 100% killed: {mr:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_sequence_stops_at_overall_deadline_without_running_remaining_commands() {
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let spec = build_sandbox_spec(&root, &root, &root, &root.join("target"), "none");
+        let cmds: Vec<String> = (1..=9)
+            .map(|i| format!("sleep 0.2 && echo cmd-{i}"))
+            .collect();
+        let mut combined_raw = String::new();
+        let mut actual_targets = Vec::new();
+        let mut spans = Vec::new();
+        let mut log_clean_ns = 0u64;
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(450);
+        let (passed, exit_code) = run_command_sequence(
+            &cmds,
+            &spec,
+            &root,
+            &root,
+            &root.join("target"),
+            deadline,
+            &mut combined_raw,
+            &mut actual_targets,
+            &mut spans,
+            None,
+            &mut log_clean_ns,
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(!passed, "expired deadline must fail verification");
+        assert_eq!(exit_code, 124, "expired deadline must return timeout exit 124");
+        assert!(
+            actual_targets.len() < cmds.len(),
+            "remaining commands must not launch after deadline expires; executed={actual_targets:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "command sequence must stop promptly at deadline instead of granting 100ms per trailing command, elapsed={elapsed:?}"
+        );
+        assert!(
+            combined_raw.contains("[olem_verify timeout]"),
+            "timeout banner missing in output: {combined_raw}"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_snapshot_preserves_git_force_tracked_fixtures_despite_ignore_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(root)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "t@example.com"]);
+
+        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        fs::create_dir_all(root.join("tests/fixtures")).unwrap();
+        fs::write(root.join("tests/fixtures/tracked.log"), "expected log\n").unwrap();
+        fs::write(root.join("untracked.log"), "noise log\n").unwrap();
+        git(&["add", ".gitignore"]);
+        git(&["add", "-f", "tests/fixtures/tracked.log"]);
+        git(&["commit", "-q", "-m", "add tracked fixture"]);
+
+        let req = VerifyRequest {
+            scope: VerifyScope::Full,
+            commands: vec![
+                "python3 -c \"import os, sys; ok = os.path.isfile('tests/fixtures/tracked.log') and not os.path.exists('untracked.log'); print('OK' if ok else 'FAIL'); sys.exit(0 if ok else 1)\"".into(),
+            ],
+            ..Default::default()
+        };
+        let resp = run_verify(root, &req, None).await.unwrap();
+        assert!(
+            resp.passed,
+            "git-tracked fixture must survive ignore rules in verify snapshot while untracked.log is excluded:\n{}",
+            resp.output
         );
     }
 }
