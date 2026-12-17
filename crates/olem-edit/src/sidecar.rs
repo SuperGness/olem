@@ -190,10 +190,15 @@ fn parse_loopback_endpoint(endpoint: &str) -> Result<(Vec<SocketAddr>, String, S
     if !is_loopback {
         anyhow::bail!("sidecar endpoint must bind to loopback (127.0.0.1 / [::1] / localhost)");
     }
-    let addrs: Vec<SocketAddr> = (host, port)
+    let mut addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()?
         .filter(|a| a.ip().is_loopback())
         .collect();
+    // On Windows, `localhost` typically resolves `[::1]` before `127.0.0.1` and Winsock takes ~2s
+    // to refuse a closed loopback port; prefer IPv4 first so local IPv4 sidecars connect immediately.
+    if cfg!(windows) {
+        addrs.sort_by_key(|a| !a.is_ipv4());
+    }
     if addrs.is_empty() {
         anyhow::bail!("failed to resolve loopback address for sidecar");
     }
@@ -219,9 +224,16 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
 
 fn connect_loopback(addrs: &[SocketAddr], deadline: Instant) -> Result<TcpStream> {
     let mut last_err = None;
-    for &addr in addrs {
+    for (idx, &addr) in addrs.iter().enumerate() {
         let rem = remaining(deadline)?;
-        match TcpStream::connect_timeout(&addr, rem) {
+        // When multiple loopback candidates exist (e.g. `127.0.0.1` and `[::1]`), cap non-final
+        // attempts so a slow Windows SYN-retransmit refusal never starves the fallback address.
+        let attempt_timeout = if idx + 1 < addrs.len() {
+            rem.min(Duration::from_millis(75))
+        } else {
+            rem
+        };
+        match TcpStream::connect_timeout(&addr, attempt_timeout) {
             Ok(stream) => {
                 let rem = remaining(deadline)?;
                 stream.set_read_timeout(Some(rem))?;

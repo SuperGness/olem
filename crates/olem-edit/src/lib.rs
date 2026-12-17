@@ -1276,8 +1276,8 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
             root.display()
         )
     })?;
-    let mut file_order = Vec::new();
-    let mut edits_by_file = BTreeMap::new();
+    let mut file_order: Vec<(String, &String)> = Vec::new();
+    let mut edits_by_file: BTreeMap<String, Vec<&FileEdit>> = BTreeMap::new();
     for edit in &request.edits {
         let rel_path = match edit {
             FileEdit::ReplaceSymbolBody { path, .. }
@@ -1288,10 +1288,18 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
             | FileEdit::CreateFile { path, .. }
             | FileEdit::FastApplyDraft { path, .. } => path,
         };
+        let norm_key = {
+            let n = olem_proto::norm_rel_path(rel_path);
+            if cfg!(windows) {
+                n.to_ascii_lowercase()
+            } else {
+                n
+            }
+        };
         edits_by_file
-            .entry(rel_path)
+            .entry(norm_key.clone())
             .or_insert_with(|| {
-                file_order.push(rel_path);
+                file_order.push((norm_key, rel_path));
                 Vec::new()
             })
             .push(edit);
@@ -1302,8 +1310,8 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
     let mut shared_sidecar: Option<(Option<sidecar::SidecarConfig>, Option<std::time::Instant>)> =
         None;
 
-    for rel_path in file_order {
-        let file_edits = &edits_by_file[rel_path];
+    for (file_key, rel_path) in file_order {
+        let file_edits = &edits_by_file[&file_key];
         let (first_is_create, first_overwrite) = match file_edits[0] {
             FileEdit::CreateFile { overwrite, .. } => (true, *overwrite),
             _ => (false, false),
@@ -1457,6 +1465,17 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
                             staged_file.rel_path
                         ))
                     } else {
+                        if !staged_file.existed_before {
+                            let is_batch_ext = Path::new(&staged_file.rel_path)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| {
+                                    e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd")
+                                });
+                            if create.contains("\r\n") || is_batch_ext {
+                                staged_file.decoded.line_ending = olem_proto::LineEnding::CrLf;
+                            }
+                        }
                         let norm = normalize_lf(create);
                         staged_file.replace_range(0, staged_file.current_text.len(), &norm);
                         Ok(())
@@ -1773,7 +1792,7 @@ pub fn commit_prepared_edits_with_hooks(
                 write_journal_binary(&mut jf, &journal)?;
                 sync_temp_file_ordered(&jf)?;
             }
-            fs::rename(&prep_tmp, &jpath)?;
+            olem_proto::rename_with_windows_retry(&prep_tmp, &jpath)?;
             sync_dir_ordered(dir)
         })();
         journal_entries = journal.entries;
@@ -1796,7 +1815,7 @@ pub fn commit_prepared_edits_with_hooks(
             if errs.is_empty()
                 && let Some((ref dir, ref jpath, _)) = journal_path
             {
-                if let Err(e) = fs::remove_file(jpath) {
+                if let Err(e) = olem_proto::remove_file_with_windows_retry(jpath) {
                     errs.push(format!("journal unlink '{}': {e}", jpath.display()));
                 } else if let Err(e) = sync_dir_checked(dir) {
                     errs.push(format!("tx_dir sync '{}': {e}", dir.display()));
@@ -1849,7 +1868,7 @@ pub fn commit_prepared_edits_with_hooks(
         }
         if let Some((_, ref jpath, ref committed_target)) = journal_path {
             let ret = if let Some(cpath) = committed_target {
-                fs::rename(jpath, cpath).with_context(|| {
+                olem_proto::rename_with_windows_retry(jpath, cpath).with_context(|| {
                     format!(
                         "failed to mark journal committed '{}' -> '{}'",
                         jpath.display(),
@@ -1858,7 +1877,7 @@ pub fn commit_prepared_edits_with_hooks(
                 })?;
                 Some(cpath.clone())
             } else {
-                fs::remove_file(jpath).with_context(|| {
+                olem_proto::remove_file_with_windows_retry(jpath).with_context(|| {
                     format!("failed to unlink committed journal '{}'", jpath.display())
                 })?;
                 None
@@ -1875,7 +1894,7 @@ pub fn commit_prepared_edits_with_hooks(
             if rb.errors.is_empty()
                 && let Some((dir, jpath, _)) = &journal_path
             {
-                if let Err(err) = fs::remove_file(jpath) {
+                if let Err(err) = olem_proto::remove_file_with_windows_retry(jpath) {
                     rb.errors.push(format!(
                         "failed to remove prepared journal '{}': {err}",
                         jpath.display()
@@ -2061,6 +2080,21 @@ fn apply_unix_mode(file: &fs::File, mode: u32) -> std::io::Result<()> {
 }
 
 fn resolve_target_path(canon_root: &Path, rel: &str, allow_missing: bool) -> Result<PathBuf> {
+    anyhow::ensure!(
+        !olem_proto::is_drive_relative_path(rel),
+        "drive-relative path '{rel}' is not allowed"
+    );
+    #[cfg(windows)]
+    {
+        anyhow::ensure!(
+            !olem_proto::has_ntfs_ads_str(rel),
+            "NTFS alternate data stream path '{rel}' is not allowed"
+        );
+        anyhow::ensure!(
+            !olem_proto::has_windows_reserved_device_name(Path::new(rel)),
+            "Windows reserved device name in path '{rel}' is not allowed"
+        );
+    }
     let candidate = if Path::new(rel).is_absolute() {
         PathBuf::from(rel)
     } else {
@@ -3200,7 +3234,13 @@ fn open_file_nonblocking(path: &Path, nofollow: bool) -> std::io::Result<fs::Fil
         }
         opts.custom_flags(flags);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if nofollow {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = nofollow;
     opts.open(path)
 }
@@ -3223,7 +3263,15 @@ fn open_and_hash_regular_nofollow(
         Err(err) => return Err(err),
     };
     let meta = file.metadata()?;
-    if !meta.is_file() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Ok(None);
+        }
+    }
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Ok(None);
     }
     let mode = get_unix_mode(&meta.permissions()) & 0o7777;
@@ -3234,7 +3282,7 @@ fn open_and_hash_regular_nofollow(
 fn validate_prepared_file(canon_root: &Path, file: &PreparedFile) -> Result<()> {
     let resolved = resolve_target_path(canon_root, &file.rel_path, !file.existed_before)?;
     anyhow::ensure!(
-        resolved == file.abs_path && !is_sensitive_path(&resolved),
+        olem_proto::paths_eq_platform(&resolved, &file.abs_path) && !is_sensitive_path(&resolved),
         "concurrent target path change detected on '{}'",
         file.rel_path
     );
@@ -3304,10 +3352,30 @@ fn write_file_atomically(canon_root: &Path, file: &PreparedFile) -> Result<()> {
         }
         validate_prepared_file(canon_root, file)?;
         if file.existed_before {
-            fs::rename(&tmp_path, &file.abs_path)?;
+            olem_proto::rename_with_windows_retry(&tmp_path, &file.abs_path)?;
         } else {
-            fs::hard_link(&tmp_path, &file.abs_path).context("exclusive file creation failed")?;
-            if let Err(err) = fs::remove_file(&tmp_path) {
+            match fs::hard_link(&tmp_path, &file.abs_path) {
+                Ok(()) => {}
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::Unsupported
+                        || matches!(err.raw_os_error(), Some(1 | 50)) =>
+                {
+                    // Non-NTFS volumes (FAT32, exFAT, some SMB/VM shares) do not support hard links;
+                    // fall back to exclusive O_CREAT|O_EXCL creation.
+                    let mut dst = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&file.abs_path)
+                        .context("exclusive file creation fallback failed")?;
+                    dst.write_all(&file.new_bytes)?;
+                    apply_unix_mode(&dst, file.original_mode)?;
+                    sync_temp_file_ordered(&dst)?;
+                }
+                Err(err) => {
+                    return Err(err).context("exclusive file creation failed");
+                }
+            }
+            if let Err(err) = olem_proto::remove_file_with_windows_retry(&tmp_path) {
                 olem_proto::log_daemon_event(
                     "warn",
                     "apply_temp_cleanup",
@@ -3428,7 +3496,7 @@ fn rollback_journal_entries(root: &Path, entries: &[TxJournalEntry]) -> Rollback
             continue;
         }
         if !entry.existed_before {
-            if let Err(e) = fs::remove_file(&entry.abs_path) {
+            if let Err(e) = olem_proto::remove_file_with_windows_retry(&entry.abs_path) {
                 outcome.errors.push(format!(
                     "failed to unlink newly created '{}' during rollback: {e}",
                     entry.rel_path
@@ -3477,7 +3545,7 @@ fn rollback_journal_entries(root: &Path, entries: &[TxJournalEntry]) -> Rollback
                     "target changed while staging rollback, preserved concurrent version"
                 ),
             }
-            fs::rename(&tmp, &entry.abs_path)?;
+            olem_proto::rename_with_windows_retry(&tmp, &entry.abs_path)?;
             Ok(())
         })();
         match restore_res {
