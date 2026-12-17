@@ -1480,6 +1480,8 @@ pub struct DaemonDiagnostics {
     pub active_explore_scans: usize,
     #[serde(default)]
     pub recent_flights: Vec<crate::FlightEntry>,
+    #[serde(default)]
+    pub process_disk_io: crate::DiskIoCounters,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

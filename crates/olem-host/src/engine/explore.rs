@@ -792,7 +792,7 @@ fn expand_outline_dirs(canon_root: &Path, paths: Vec<String>) -> (Vec<String>, V
         };
         let mut found: Vec<(usize, String)> = Vec::new();
         for (depth, path) in
-            olem_graph::walk_repo_files(canon_root, &dir, Some(OUTLINE_DIR_MAX_DEPTH), false)
+            olem_graph::walk_repo_files(canon_root, &dir, Some(OUTLINE_DIR_MAX_DEPTH), true)
         {
             if !GrammarId::from_path(&path).is_primary_code() || is_sensitive_path(&path) {
                 continue;
@@ -1266,7 +1266,7 @@ impl OlemEngine {
             }
         };
         documents.check_cancelled()?;
-        Ok(tokio::task::spawn_blocking(move || {
+        Ok(olem_proto::spawn_blocking_with_disk_io(move || {
             let _permit = permit;
             f()
         })
@@ -1695,7 +1695,7 @@ impl OlemEngine {
                     let cfg_c = cfg.clone();
                     let deadline = documents.deadline;
                     let count = matches.len();
-                    let selection = tokio::task::spawn_blocking(move || {
+                    let selection = olem_proto::spawn_blocking_with_disk_io(move || {
                         let deadline =
                             deadline.min(olem_edit::sidecar::compute_request_deadline(&cfg_c)?);
                         let reply = olem_edit::sidecar::post_chat_completion_with_deadline(

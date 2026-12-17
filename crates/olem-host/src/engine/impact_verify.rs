@@ -730,7 +730,7 @@ impl OlemEngine {
                     saved_tree.clone(),
                     tree_stamp.to_string(),
                 );
-                let delta_opt = tokio::task::spawn_blocking(move || {
+                let delta_opt = olem_proto::spawn_blocking_with_disk_io(move || {
                     olem_graph::try_index_rust_worktree_delta(
                         &d_root, &d_wt, &d_cfg, &d_prev, &d_new,
                     )
@@ -795,7 +795,8 @@ impl OlemEngine {
             }
             let (r_root, wt_owned) = (ctx.canon_root.to_path_buf(), ctx.wt_id.to_string());
             let Some(fresh) =
-                tokio::task::spawn_blocking(move || build_fn(&r_root, &wt_owned)).await??
+                olem_proto::spawn_blocking_with_disk_io(move || build_fn(&r_root, &wt_owned))
+                    .await??
             else {
                 return Ok(false);
             };
@@ -859,8 +860,10 @@ impl OlemEngine {
         let wt_id = wt.worktree_id.clone();
         let generation = self.semantic_mem_cache.lock().next_generation(&wt_id);
         let stamp_root = canon_root.clone();
-        let all =
-            tokio::task::spawn_blocking(move || compute_all_semantic_stamps(&stamp_root)).await?;
+        let all = olem_proto::spawn_blocking_with_disk_io(move || {
+            compute_all_semantic_stamps(&stamp_root)
+        })
+        .await?;
         let empty_hash = blake3::hash(b"").to_hex().to_string();
         let ctx = SemanticRefreshCtx {
             canon_root: &canon_root,
@@ -1000,7 +1003,7 @@ impl OlemEngine {
             req.var.clone(),
             root.clone(),
         );
-        let mut resp = tokio::task::spawn_blocking(move || {
+        let mut resp = olem_proto::spawn_blocking_with_disk_io(move || {
             let csr = if let Some((key, cached)) = csr_cache.lock().as_ref()
                 && *key == csr_key
             {
@@ -1198,7 +1201,7 @@ impl OlemEngine {
             .collect();
 
         let root_for_walk = canon_root.clone();
-        let (scanned, previous) = tokio::task::spawn_blocking(move || {
+        let (scanned, previous) = olem_proto::spawn_blocking_with_disk_io(move || {
             (scan_index_candidates(&root_for_walk, &previous), previous)
         })
         .await?;
@@ -1219,8 +1222,10 @@ impl OlemEngine {
                 batch.push(candidates.next().unwrap());
             }
             let root = canon_root.clone();
-            let prepared =
-                tokio::task::spawn_blocking(move || prepare_index_batch(&root, batch)).await?;
+            let prepared = olem_proto::spawn_blocking_with_disk_io(move || {
+                prepare_index_batch(&root, batch)
+            })
+            .await?;
             let keys = prepared
                 .iter()
                 .filter(|f| f.file.grammar.is_primary_code())
@@ -1243,10 +1248,14 @@ impl OlemEngine {
             }
             if !misses.is_empty() {
                 let root = canon_root.clone();
-                let parsed = tokio::task::spawn_blocking(move || {
+                let parsed = olem_proto::spawn_blocking_with_disk_io(move || {
+                    let io_bucket = olem_proto::current_disk_io_bucket();
                     misses
                         .into_par_iter()
-                        .filter_map(|f| parse_index_file(&root, f).ok())
+                        .filter_map(|f| {
+                            let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
+                            parse_index_file(&root, f).ok()
+                        })
                         .collect::<Vec<_>>()
                 })
                 .await?;
@@ -1293,7 +1302,20 @@ impl OlemEngine {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(DEFAULT_AST_UNREFERENCED_CAP);
-        let ast_stats = self.store.ast_maintain(max_unref).await.unwrap_or_default();
+        let ast_stats = match self.store.ast_maintain(max_unref).await {
+            Ok(stats) => stats,
+            Err(err) => {
+                olem_proto::log_daemon_event(
+                    "warn",
+                    "index_worktree_ast_maintain_failed",
+                    &format!(
+                        "worktree={} max_unreferenced={} error={err:#}",
+                        wt.worktree_id, max_unref
+                    ),
+                );
+                Default::default()
+            }
+        };
 
         let manifest_changed =
             previous.version != INDEX_MANIFEST_VERSION || previous.files != live_map;
@@ -1310,7 +1332,7 @@ impl OlemEngine {
             wt.git_dir.clone(),
         );
         let l0_rebuilds = Arc::clone(&self.l0_rebuild_count);
-        let (l0_rebuilt, next_l0_hash) = tokio::task::spawn_blocking(move || {
+        let (l0_rebuilt, next_l0_hash) = olem_proto::spawn_blocking_with_disk_io(move || {
             if can_skip_l0
                 && let Some(ref expected) = expected_l0_hash
                 && l0_stamp_path.is_file()
@@ -1329,9 +1351,31 @@ impl OlemEngine {
             if let Some(parent) = l0_cache_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let wrote_cache = fs::write(&l0_cache_path, &l0.rendered).is_ok();
-            let wrote_stamp = compute_worktree_l0_stamp(&root, &git_dir)
-                .is_some_and(|stamp| fs::write(&l0_stamp_path, stamp).is_ok());
+            let wrote_cache = match fs::write(&l0_cache_path, &l0.rendered) {
+                Ok(()) => true,
+                Err(err) => {
+                    olem_proto::log_daemon_event(
+                        "warn",
+                        "index_worktree_l0_write_failed",
+                        &format!("path={} error={err}", l0_cache_path.display()),
+                    );
+                    false
+                }
+            };
+            let wrote_stamp = match compute_worktree_l0_stamp(&root, &git_dir) {
+                Some(stamp) => match fs::write(&l0_stamp_path, stamp) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        olem_proto::log_daemon_event(
+                            "warn",
+                            "index_worktree_l0_stamp_write_failed",
+                            &format!("path={} error={err}", l0_stamp_path.display()),
+                        );
+                        false
+                    }
+                },
+                None => false,
+            };
             (true, (wrote_cache && wrote_stamp).then_some(rendered_hash))
         })
         .await
@@ -1348,9 +1392,12 @@ impl OlemEngine {
                 l0_manifest_stamp: Some(manifest_stamp),
                 l0_cache_hash: next_l0_hash,
             };
-            if let Ok(raw) = serde_json::to_string(&manifest) {
-                let _ = self.store.kv_put(manifest_key, raw).await;
-            }
+            let raw = serde_json::to_string(&manifest)
+                .context("failed to serialize worktree index manifest")?;
+            self.store
+                .kv_put(manifest_key, raw)
+                .await
+                .context("failed to persist worktree index manifest")?;
         }
         let denom = cached_reused + newly_parsed;
         Ok(WorktreeIndexStats {

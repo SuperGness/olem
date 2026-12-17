@@ -222,9 +222,16 @@ impl OlemEngine {
     }
 
     async fn load_latest_op_record(&self, op_id: &str) -> Result<Option<PersistedOpRecord>> {
+        self.ensure_legacy_sqlite_ops_migrated(false).await;
         let mem_rec = self.recent_ops.lock().by_id.get(op_id).cloned();
         // Backfill may unlink the journal after storing its receipt in SQLite.
-        let tx_rec = read_tx_committed_record(&self.repo.tx_dir(), op_id)?;
+        let mut tx_rec = read_tx_committed_record(&self.repo.tx_dir(), op_id)?;
+        if let Some((_, legacy_tx_dir)) = self.repo.existing_legacy_in_tree_tx_paths()
+            && let Some(leg) = read_tx_committed_record(&legacy_tx_dir, op_id)?
+            && tx_rec.as_ref().is_none_or(|curr| is_record_newer(&leg, curr))
+        {
+            tx_rec = Some(leg);
+        }
         let db_rec = self.read_sqlite_op_record(op_id).await?;
 
         let mut from_external = false;
@@ -398,6 +405,9 @@ impl OlemEngine {
     ) {
         if rec.receipt_persisted {
             remove_tx_committed_artifacts(&self.repo.tx_dir(), &rec.op_id);
+            if let Some((_, legacy_tx_dir)) = self.repo.existing_legacy_in_tree_tx_paths() {
+                remove_tx_committed_artifacts(&legacy_tx_dir, &rec.op_id);
+            }
             return;
         }
         let op_lock = self.op_lock_for(&rec.op_id);
@@ -408,6 +418,9 @@ impl OlemEngine {
         {
             Ok(KvWriteOutcome::Written) => {
                 remove_tx_committed_artifacts(&self.repo.tx_dir(), &rec.op_id);
+                if let Some((_, legacy_tx_dir)) = self.repo.existing_legacy_in_tree_tx_paths() {
+                    remove_tx_committed_artifacts(&legacy_tx_dir, &rec.op_id);
+                }
                 rec.receipt_persisted = true;
                 rec.pending_persist_warning = None;
             }
@@ -508,21 +521,47 @@ impl OlemEngine {
         loop {
             let _tx_guard = self.tx_mutex.lock().await;
             check_apply_not_cancelled(cancel_state.as_deref())?;
+            let legacy_olem_dir = self.repo.existing_legacy_in_tree_olem_data_dir();
+            let has_legacy_olem = legacy_olem_dir.is_some();
+            let legacy_tx_dir_opt = legacy_olem_dir
+                .as_ref()
+                .map(|d| d.join("tx"))
+                .filter(|d| d.is_dir());
             let (lock_path, tx_dir_rec, cancel_lock) =
                 (tx_lock_path.clone(), tx_dir.clone(), cancel_state.clone());
-            let os_tx_lock = tokio::task::spawn_blocking(move || -> Result<TxLock> {
-                let lock = TxLock::acquire_cancellable(
-                    &lock_path,
-                    TX_LOCK_TIMEOUT,
-                    cancel_lock.as_deref(),
-                )?;
-                check_apply_not_cancelled(cancel_lock.as_deref())?;
-                for note in recover_pending_journals(&tx_dir_rec)? {
-                    olem_proto::log_daemon_event("warn", "apply_recovery", &note);
-                }
-                Ok(lock)
-            })
-            .await??;
+            let os_tx_lock =
+                olem_proto::spawn_blocking_with_disk_io(move || -> Result<(TxLock, Option<TxLock>)> {
+                    let lock = TxLock::acquire_cancellable(
+                        &lock_path,
+                        TX_LOCK_TIMEOUT,
+                        cancel_lock.as_deref(),
+                    )?;
+                    check_apply_not_cancelled(cancel_lock.as_deref())?;
+                    let mut leg_lock_opt = None;
+                    if let Some(leg_olem) = legacy_olem_dir {
+                        let leg_lock = TxLock::acquire_cancellable(
+                            leg_olem.join("tx.lock"),
+                            TX_LOCK_TIMEOUT,
+                            cancel_lock.as_deref(),
+                        )?;
+                        check_apply_not_cancelled(cancel_lock.as_deref())?;
+                        let legacy_tx_dir = leg_olem.join("tx");
+                        if legacy_tx_dir.is_dir() {
+                            for note in recover_pending_journals(&legacy_tx_dir)? {
+                                olem_proto::log_daemon_event("warn", "apply_recovery", &note);
+                            }
+                        }
+                        leg_lock_opt = Some(leg_lock);
+                    }
+                    for note in recover_pending_journals(&tx_dir_rec)? {
+                        olem_proto::log_daemon_event("warn", "apply_recovery", &note);
+                    }
+                    Ok((lock, leg_lock_opt))
+                })
+                .await??;
+            if has_legacy_olem {
+                self.ensure_legacy_sqlite_ops_migrated(true).await;
+            }
             let now = now_secs();
 
             // 1. Explicit `op_id` idempotency lookup inside the commit lock (bound to worktree + edits)
@@ -654,6 +693,16 @@ impl OlemEngine {
                         now,
                     )?;
                 }
+                if matched_rec.is_none()
+                    && let Some(ref legacy_tx_dir) = legacy_tx_dir_opt
+                {
+                    matched_rec = find_tx_committed_record_by_fingerprint(
+                        legacy_tx_dir,
+                        &canon_root,
+                        &edits_fingerprint,
+                        now,
+                    )?;
+                }
 
                 if let Some(mut rec) = matched_rec {
                     check_apply_not_cancelled(cancel_state.as_deref())?;
@@ -696,7 +745,7 @@ impl OlemEngine {
                 updated_at_secs: commit_ts,
             };
             let cancel_for_edit = cancel_state.clone();
-            let (outcome, os_tx_lock) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let (outcome, os_tx_lock) = olem_proto::spawn_blocking_with_disk_io(move || -> Result<_> {
                 enter_apply_commit_phase(cancel_for_edit.as_deref(), "disk write")?;
                 let rename_fault = |_: usize, rel: &str| -> Result<()> {
                     anyhow::bail!(
@@ -800,9 +849,19 @@ impl OlemEngine {
                     self.recent_ops.lock().upsert(rec);
                     persisted
                 };
-                if persisted && let Err(err) = self.flush_committed_records(&tx_dir).await {
-                    let warning = format!("failed to backfill pending operation receipts: {err:#}");
-                    resp.error = merge_optional_errors(resp.error.take(), Some(warning));
+                if persisted {
+                    if let Some(ref legacy_tx_dir) = legacy_tx_dir_opt
+                        && let Err(err) = self.flush_committed_records(legacy_tx_dir).await
+                    {
+                        let warning =
+                            format!("failed to backfill legacy pending operation receipts: {err:#}");
+                        resp.error = merge_optional_errors(resp.error.take(), Some(warning));
+                    }
+                    if let Err(err) = self.flush_committed_records(&tx_dir).await {
+                        let warning =
+                            format!("failed to backfill pending operation receipts: {err:#}");
+                        resp.error = merge_optional_errors(resp.error.take(), Some(warning));
+                    }
                 }
                 record_apply_continuity(&wt_repo, &resp);
 

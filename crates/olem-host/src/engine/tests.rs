@@ -1118,3 +1118,40 @@ async fn wrapper_to_large_target_emits_param_branch_anchor_and_decisive_slice() 
     );
     engine.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn index_worktree_propagates_manifest_write_error_on_readonly_db() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("manifest-ro");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+
+    // First run populates AST blobs, worktree overlay, L0 cache, and manifest.
+    let engine = OlemEngine::open(&root).unwrap();
+    let db_path = engine.repo.db_path();
+    let l0_cache = engine.repo.l0_cache_path();
+    engine.index_worktree(&root).await.unwrap();
+    engine.shutdown().await;
+
+    // Remove only the L0 cache so ASTs and overlay are already up-to-date while manifest write runs.
+    let _ = fs::remove_file(&l0_cache);
+    let orig_mode = fs::metadata(&db_path).unwrap().permissions().mode();
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(orig_mode & !0o222)).unwrap();
+
+    let engine2 = OlemEngine::open(&root).unwrap();
+    let err = engine2
+        .index_worktree(&root)
+        .await
+        .expect_err("manifest kv_put failure on readonly DB must not be swallowed");
+    engine2.shutdown().await;
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(orig_mode)).unwrap();
+
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    assert!(
+        msg.contains("manifest") && msg.contains("readonly"),
+        "expected manifest + readonly error chain, got: {msg}"
+    );
+}

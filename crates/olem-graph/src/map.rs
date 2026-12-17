@@ -25,41 +25,116 @@ const MAX_STAMP_ENTRIES: usize = 2500;
 pub fn cached_global_gitignore() -> Option<&'static Path> {
     static GLOBAL_IGNORE: OnceLock<Option<PathBuf>> = OnceLock::new();
     GLOBAL_IGNORE
-        .get_or_init(|| {
-            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-                && !xdg.trim().is_empty()
-            {
-                let cand = PathBuf::from(xdg).join("git/ignore");
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-            if let Some(h) = olem_proto::user_home_dir() {
-                for rel in [".config/git/ignore", ".gitignore_global"] {
-                    let cand = h.join(rel);
-                    if cand.is_file() {
-                        return Some(cand);
-                    }
-                }
-            }
-            None
-        })
+        .get_or_init(olem_proto::resolve_global_gitignore)
         .as_deref()
 }
 
-pub fn configure_repo_walker(builder: &mut WalkBuilder, canon_root: &Path, search_root: &Path) {
+pub fn build_extra_ignore_matcher(
+    canon_root: &Path,
+    cfg: &olem_proto::WorkspaceIgnoreConfig,
+) -> Option<std::sync::Arc<ignore::gitignore::Gitignore>> {
+    if cfg.extra_patterns.is_empty() {
+        return None;
+    }
+    let mut gb = ignore::gitignore::GitignoreBuilder::new(canon_root);
+    let mut added = false;
+    for pat in &cfg.extra_patterns {
+        if gb.add_line(None, pat).is_ok() {
+            added = true;
+        }
+    }
+    if !added {
+        return None;
+    }
+    gb.build().ok().map(std::sync::Arc::new)
+}
+
+fn enclosing_git_root_within(canon_root: &Path, search_root: &Path) -> Option<PathBuf> {
+    let mut cur = Some(search_root);
+    while let Some(d) = cur {
+        if d.join(".git").exists() {
+            return Some(d.to_path_buf());
+        }
+        if d == canon_root {
+            break;
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+fn has_ancestor_ignore_above(canon_root: &Path) -> bool {
+    let mut cur = canon_root.parent();
+    while let Some(d) = cur {
+        if d.join(".gitignore").is_file() || d.join(".ignore").is_file() {
+            return true;
+        }
+        cur = d.parent();
+    }
+    false
+}
+
+fn build_bounded_ancestor_ignore(
+    canon_root: &Path,
+    search_root: &Path,
+) -> Option<std::sync::Arc<ignore::gitignore::Gitignore>> {
+    let mut chain: Vec<&Path> = Vec::new();
+    let mut cur = search_root.parent();
+    while let Some(d) = cur {
+        chain.push(d);
+        if d == canon_root {
+            break;
+        }
+        cur = d.parent();
+    }
+    chain.reverse();
+    let mut gb = ignore::gitignore::GitignoreBuilder::new(canon_root);
+    let mut added_any = false;
+    for dir in chain {
+        for name in [".gitignore", ".ignore"] {
+            let p = dir.join(name);
+            if p.is_file() {
+                let _ = gb.add(&p);
+                added_any = true;
+            }
+        }
+    }
+    if !added_any {
+        return None;
+    }
+    gb.build().ok().map(std::sync::Arc::new)
+}
+
+pub fn configure_repo_walker_bounded(
+    builder: &mut WalkBuilder,
+    canon_root: &Path,
+    search_root: &Path,
+) -> Option<std::sync::Arc<ignore::gitignore::Gitignore>> {
     let is_subdir = search_root != canon_root;
+    let has_enclosing_git = enclosing_git_root_within(canon_root, search_root).is_some();
+    let block_outer_parents =
+        is_subdir && !has_enclosing_git && has_ancestor_ignore_above(canon_root);
+    let bounded_anc = if block_outer_parents {
+        build_bounded_ancestor_ignore(canon_root, search_root)
+    } else {
+        None
+    };
     builder
         .hidden(false)
-        .require_git(is_subdir && canon_root.join(".git").exists())
-        .parents(is_subdir)
+        .require_git(is_subdir && has_enclosing_git)
+        .parents(is_subdir && !block_outer_parents)
         .git_global(false)
         .git_ignore(true)
         .git_exclude(true)
         .ignore(true);
-    if let Some(g) = cached_global_gitignore() {
+    if let Some(g) = olem_proto::resolve_global_gitignore() {
         let _ = builder.add_ignore(g);
     }
+    bounded_anc
+}
+
+pub fn configure_repo_walker(builder: &mut WalkBuilder, canon_root: &Path, search_root: &Path) {
+    let _ = configure_repo_walker_bounded(builder, canon_root, search_root);
 }
 
 pub fn walk_repo_files(
@@ -69,28 +144,47 @@ pub fn walk_repo_files(
     skip_build_dirs: bool,
 ) -> Vec<(usize, PathBuf)> {
     let mut builder = WalkBuilder::new(walk_dir);
-    configure_repo_walker(&mut builder, canon_root, walk_dir);
+    let bounded_anc = configure_repo_walker_bounded(&mut builder, canon_root, walk_dir);
     if let Some(d) = max_depth {
         builder.max_depth(Some(d));
     }
+    let has_root_gi = olem_proto::root_has_gitignore_coverage(canon_root);
+    let extra_ignore = std::sync::Arc::new(olem_proto::load_workspace_ignore_config(canon_root));
+    let extra_patterns = build_extra_ignore_matcher(canon_root, &extra_ignore);
+    let canon_root_buf = canon_root.to_path_buf();
+    let walk_dir_buf = walk_dir.to_path_buf();
     builder.filter_entry(move |e| {
-        let name = e.file_name().to_str();
+        if e.depth() == 0 {
+            return true;
+        }
+        let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
+        if let Some(ref anc_gi) = bounded_anc
+            && anc_gi.matched(e.path(), is_dir).is_ignore()
+        {
+            return false;
+        }
+        if let Some(ref pat_gi) = extra_patterns
+            && pat_gi.matched(e.path(), is_dir).is_ignore()
+        {
+            return false;
+        }
+        let name = e.file_name().to_string_lossy();
         if skip_build_dirs {
-            !matches!(
-                name,
-                Some(
-                    ".git"
-                        | "target"
-                        | "node_modules"
-                        | ".agents"
-                        | ".claude"
-                        | ".codex"
-                        | ".dsh"
-                        | ".olem-data"
-                )
-            )
+            return !olem_proto::should_prune_walk_entry(
+                &canon_root_buf,
+                e.path(),
+                name.as_ref(),
+                is_dir,
+                &walk_dir_buf,
+                has_root_gi,
+                Some(&extra_ignore),
+            );
+        }
+        if is_dir {
+            !(olem_proto::is_vcs_metadata_dir_name(name.as_ref())
+                || olem_proto::is_olem_internal_dir_name(name.as_ref()))
         } else {
-            name != Some(".git")
+            !olem_proto::is_junk_file_name(name.as_ref()) || is_sensitive_path(e.path())
         }
     });
     builder
@@ -106,7 +200,7 @@ pub fn is_agent_host_config_rel(rel: &str) -> bool {
     let trimmed = norm.trim_start_matches("./");
     if trimmed
         .split('/')
-        .any(|seg| matches!(seg, ".codex" | ".claude" | ".dsh" | ".agents"))
+        .any(olem_proto::is_agent_host_dir_name)
     {
         return true;
     }
@@ -534,7 +628,11 @@ fn module_stem_for_rel(rel: &str) -> Option<String> {
 fn collect_import_identifiers(text: &str, out: &mut HashSet<String>) {
     for t in text.lines().take(120).map(str::trim_start) {
         let is_mod_decl = t.starts_with("mod ") || t.starts_with("pub mod ");
+        let is_gd_dep = t.starts_with("extends ")
+            || ((t.starts_with("const ") || t.starts_with("var ") || t.starts_with("@onready "))
+                && (t.contains("preload(") || t.contains("load(")));
         if !is_mod_decl
+            && !is_gd_dep
             && !["use ", "pub use ", "import ", "from ", "#include"]
                 .iter()
                 .any(|p| t.starts_with(p))
@@ -556,6 +654,15 @@ fn collect_import_identifiers(text: &str, out: &mut HashSet<String>) {
                         | "as"
                         | "std"
                         | "include"
+                        | "extends"
+                        | "const"
+                        | "var"
+                        | "onready"
+                        | "preload"
+                        | "load"
+                        | "res"
+                        | "gd"
+                        | "tscn"
                 )
                 && (is_mod_decl || tok != "core")
             {
@@ -598,7 +705,17 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
     let started = Instant::now();
     let max_bytes = max_bytes.clamp(256, 4096);
     let canon_root = olem_proto::normalize_canon_path(root);
-    let toolchain = detect_toolchain(&canon_root);
+    let topology = (!olem_proto::has_any_vcs_marker(&canon_root))
+        .then(|| olem_proto::discover_container_topology(&canon_root))
+        .filter(|t| !t.subrepos.is_empty());
+    let mut toolchain = detect_toolchain(&canon_root);
+    if toolchain == "generic" && topology.is_some() {
+        toolchain = "multi-repo".into();
+    }
+    let unmanaged_set: HashSet<String> = topology
+        .as_ref()
+        .map(|t| t.unmanaged_top_dirs.iter().cloned().collect())
+        .unwrap_or_default();
     let (scan_deadline, walk_deadline) = (
         started + Duration::from_millis(budget_ms),
         started + Duration::from_millis(budget_ms / 2),
@@ -607,6 +724,7 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
     let (mut files, mut redacted_paths, mut timed_out) = (Vec::new(), Vec::new(), false);
     collect_files_fast(
         &canon_root,
+        &unmanaged_set,
         &walk_deadline,
         &mut files,
         &mut redacted_paths,
@@ -696,15 +814,21 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
             }
             let rel = &scored_files[idx].1;
             let fname = rel.rsplit('/').next().unwrap_or(rel);
-            let mut segs = rel.split('/');
-            let Some((top, pkg)) = segs
-                .next()
-                .zip(segs.next())
-                .filter(|(t, _)| matches!(*t, "crates" | "packages" | "apps" | "libs"))
-            else {
-                continue;
+            let pkg_key = if let Some(ref topo) = topology
+                && let Some((sub, _)) = topo.subrepo_for_rel_path(rel)
+            {
+                sub.rel_prefix.clone()
+            } else {
+                let mut segs = rel.split('/');
+                let Some((top, pkg)) = segs
+                    .next()
+                    .zip(segs.next())
+                    .filter(|(t, _)| matches!(*t, "crates" | "packages" | "apps" | "libs"))
+                else {
+                    continue;
+                };
+                format!("{top}/{pkg}")
             };
-            let pkg_key = format!("{top}/{pkg}");
             if seen_pkgs.contains(&pkg_key) {
                 continue;
             }
@@ -715,6 +839,15 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
             scored_files[idx].0 = scored_files[idx].0.max(45) + 1_000;
         }
         pkg_rep_count = seen_pkgs.len();
+    }
+    if !unmanaged_set.is_empty() {
+        for (score, rel, _, _) in &mut scored_files {
+            if let Some(top) = rel.split('/').next()
+                && unmanaged_set.contains(top)
+            {
+                *score = (*score).min(-20);
+            }
+        }
     }
     let cmp_scored = |a: &(i32, String, PathBuf, GrammarId),
                       b: &(i32, String, PathBuf, GrammarId)| {
@@ -748,6 +881,46 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
         } else {
             0
         };
+    if let Some(ref topo) = topology {
+        let mut sub_line = String::from("  subrepos: ");
+        for (shown, sub) in topo.subrepos.iter().enumerate() {
+            let item = if sub.toolchain == "generic" {
+                format!("{}/ ({})", sub.rel_prefix, sub.vcs.as_str())
+            } else {
+                format!("{}/ ({},{})", sub.rel_prefix, sub.vcs.as_str(), sub.toolchain)
+            };
+            let sep = if shown == 0 { "" } else { ", " };
+            if shown > 0 && sub_line.len() + sep.len() + item.len() > 160 {
+                let rem = topo.subrepos.len() - shown;
+                sub_line.push_str(&format!(", +{rem} more"));
+                break;
+            }
+            sub_line.push_str(sep);
+            sub_line.push_str(&item);
+        }
+        if est_bytes + sub_line.len() + 1 < max_bytes {
+            est_bytes += sub_line.len() + 1;
+            body_lines.push(sub_line);
+        }
+        if !topo.unmanaged_top_dirs.is_empty() {
+            let mut unm_line = String::from("  unmanaged (deprioritized): ");
+            for (u_shown, dir) in topo.unmanaged_top_dirs.iter().enumerate() {
+                let item = format!("{dir}/");
+                let sep = if u_shown == 0 { "" } else { ", " };
+                if u_shown > 0 && unm_line.len() + sep.len() + item.len() > 120 {
+                    let rem = topo.unmanaged_top_dirs.len() - u_shown;
+                    unm_line.push_str(&format!(", +{rem} more"));
+                    break;
+                }
+                unm_line.push_str(sep);
+                unm_line.push_str(&item);
+            }
+            if est_bytes + unm_line.len() + 1 < max_bytes {
+                est_bytes += unm_line.len() + 1;
+                body_lines.push(unm_line);
+            }
+        }
+    }
 
     while idx < total_scored {
         if scanned >= MAX_L0_FAST_OUTLINES
@@ -879,11 +1052,13 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
 
 fn collect_files_fast(
     root: &Path,
+    unmanaged_top_dirs: &HashSet<String>,
     deadline: &Instant,
     out: &mut Vec<PathBuf>,
     redacted_out: &mut Vec<String>,
     timed_out: &mut bool,
 ) {
+    const MAX_UNMANAGED_L0_FILES_PER_DIR: usize = 64;
     if let Ok(rd) = fs::read_dir(root) {
         for entry in rd.flatten() {
             if entry.file_type().is_ok_and(|ft| ft.is_file()) {
@@ -895,22 +1070,54 @@ fn collect_files_fast(
             }
         }
     }
+    let has_root_gi = olem_proto::root_has_gitignore_coverage(root);
+    let extra_ignore = std::sync::Arc::new(olem_proto::load_workspace_ignore_config(root));
+    let extra_patterns = build_extra_ignore_matcher(root, &extra_ignore);
     let (saw_aux, mut visited) = (
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         0usize,
     );
+    let mut unmanaged_counts: HashMap<String, usize> = HashMap::new();
     for aux_pass in [false, true] {
         if aux_pass && !saw_aux.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
         let mut walker = WalkBuilder::new(root);
         configure_repo_walker(&mut walker, root, root);
-        let (walk_root, saw_aux_c) = (root.to_path_buf(), std::sync::Arc::clone(&saw_aux));
+        let (walk_root, saw_aux_c, unm_c, extra_ign_c, extra_pat_c) = (
+            root.to_path_buf(),
+            std::sync::Arc::clone(&saw_aux),
+            unmanaged_top_dirs.clone(),
+            std::sync::Arc::clone(&extra_ignore),
+            extra_patterns.clone(),
+        );
         walker.max_depth(Some(5)).filter_entry(move |entry| {
-            if skip_fast_dir(&entry.file_name().to_string_lossy()) {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            if let Some(ref pat_gi) = extra_pat_c
+                && pat_gi.matched(entry.path(), is_dir).is_ignore()
+            {
                 return false;
             }
-            if !aux_pass && entry.file_type().is_some_and(|ft| ft.is_dir()) {
+            let name = entry.file_name().to_string_lossy();
+            if olem_proto::should_prune_walk_entry(
+                &walk_root,
+                entry.path(),
+                name.as_ref(),
+                is_dir,
+                &walk_root,
+                has_root_gi,
+                Some(&extra_ign_c),
+            ) {
+                return false;
+            }
+            if is_dir && !aux_pass {
+                if entry.depth() == 1 && unm_c.contains(name.as_ref()) {
+                    saw_aux_c.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return false;
+                }
                 let mut rel_dir = rel_slash_string(&walk_root, entry.path());
                 rel_dir.push('/');
                 if is_aux_or_archive_rel(&rel_dir) {
@@ -933,32 +1140,27 @@ fn collect_files_fast(
             if entry.file_type().is_some_and(|ft| ft.is_file()) {
                 let path = entry.into_path();
                 let rel = rel_slash_string(root, &path);
+                let in_unmanaged = rel
+                    .split('/')
+                    .next()
+                    .filter(|top| unmanaged_top_dirs.contains(*top));
+                if let Some(top) = in_unmanaged {
+                    let c = unmanaged_counts.entry(top.to_string()).or_insert(0);
+                    if *c >= MAX_UNMANAGED_L0_FILES_PER_DIR {
+                        continue;
+                    }
+                    *c += 1;
+                }
                 if is_sensitive_path(&path) {
                     if !aux_pass {
                         redacted_out.push(rel);
                     }
-                } else if aux_pass == is_aux_or_archive_rel(&rel) {
+                } else if aux_pass == (is_aux_or_archive_rel(&rel) || in_unmanaged.is_some()) {
                     out.push(path);
                 }
             }
         }
     }
-}
-
-fn skip_fast_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | "target"
-            | "node_modules"
-            | ".agents"
-            | ".claude"
-            | ".codex"
-            | ".dsh"
-            | ".olem-data"
-            | "dist"
-            | "build"
-    )
 }
 
 fn read_fast_source(path: &Path, deadline: Option<&Instant>) -> Option<String> {
@@ -1089,6 +1291,15 @@ pub fn compute_worktree_l0_stamp(root: &Path, git_dir: &Path) -> Option<String> 
     }
     hash_meta_stamp(&mut base, b"INDEX:", &git_dir.join("index"));
     hash_meta_stamp(&mut base, b"GITIGNORE:", &canon_root.join(".gitignore"));
+    hash_meta_stamp(&mut base, b"IGNORE:", &canon_root.join(".ignore"));
+    let extra_ignore = olem_proto::load_workspace_ignore_config(&canon_root);
+    for cfg_path in &extra_ignore.watched_config_paths {
+        hash_meta_stamp(&mut base, b"CFG:", cfg_path);
+    }
+    if let Some(g) = olem_proto::resolve_global_gitignore() {
+        hash_meta_stamp(&mut base, b"GLOBAL_IGNORE:", &g);
+    }
+    let has_root_gi = olem_proto::root_has_gitignore_coverage(&canon_root);
     let (mut full_hasher, mut file_budget) = (base.clone(), MAX_STAMP_ENTRIES);
     if stamp_walk_dir(
         &canon_root,
@@ -1097,6 +1308,8 @@ pub fn compute_worktree_l0_stamp(root: &Path, git_dir: &Path) -> Option<String> 
         &full_deadline,
         &mut file_budget,
         &mut full_hasher,
+        has_root_gi,
+        &extra_ignore,
     ) {
         return Some(full_hasher.finalize().to_hex().to_string());
     }
@@ -1108,10 +1321,13 @@ pub fn compute_worktree_l0_stamp(root: &Path, git_dir: &Path) -> Option<String> 
         &mut dir_budget,
         &mut entry_budget,
         &mut base,
+        has_root_gi,
+        &extra_ignore,
     );
     Some(format!("partial:{}", base.finalize().to_hex()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stamp_walk_dirs_only(
     root: &Path,
     cur: &Path,
@@ -1119,6 +1335,8 @@ fn stamp_walk_dirs_only(
     dir_budget: &mut usize,
     entry_budget: &mut usize,
     hasher: &mut blake3::Hasher,
+    has_root_gi: bool,
+    extra_ignore: &olem_proto::WorkspaceIgnoreConfig,
 ) {
     if depth > 3 || *dir_budget == 0 {
         return;
@@ -1129,20 +1347,44 @@ fn stamp_walk_dirs_only(
         hasher.update(rel.to_string_lossy().as_bytes());
     }
     hash_meta_stamp(hasher, b":", cur);
-    for (sd, _) in bounded_stamp_entries(cur, None, entry_budget, *dir_budget, true).0 {
+    for (sd, _) in bounded_stamp_entries(
+        root,
+        cur,
+        None,
+        entry_budget,
+        *dir_budget,
+        true,
+        has_root_gi,
+        extra_ignore,
+    )
+    .0
+    {
         if *dir_budget == 0 {
             break;
         }
-        stamp_walk_dirs_only(root, &sd, depth + 1, dir_budget, entry_budget, hasher);
+        stamp_walk_dirs_only(
+            root,
+            &sd,
+            depth + 1,
+            dir_budget,
+            entry_budget,
+            hasher,
+            has_root_gi,
+            extra_ignore,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bounded_stamp_entries(
+    root: &Path,
     cur: &Path,
     deadline: Option<&Instant>,
     entry_budget: &mut usize,
     cap: usize,
     dirs_only: bool,
+    has_root_gi: bool,
+    extra_ignore: &olem_proto::WorkspaceIgnoreConfig,
 ) -> (Vec<(PathBuf, bool)>, bool) {
     let expired = || deadline.is_some_and(|d| Instant::now() >= *d);
     let mut entries = BinaryHeap::new();
@@ -1162,16 +1404,29 @@ fn bounded_stamp_entries(
         *entry_budget -= 1;
         let Ok(entry) = entry else { continue };
         let Ok(ft) = entry.file_type() else { continue };
-        if skip_fast_dir(&entry.file_name().to_string_lossy())
-            || (dirs_only && !ft.is_dir())
-            || !(ft.is_dir() || ft.is_file())
-        {
+        let is_dir = ft.is_dir();
+        let is_file = ft.is_file();
+        if (!is_file || dirs_only) && !is_dir {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if olem_proto::should_prune_walk_entry(
+            root,
+            &path,
+            name_s.as_ref(),
+            is_dir,
+            root,
+            has_root_gi,
+            Some(extra_ignore),
+        ) {
             continue;
         }
         if entries.len() >= cap {
             complete = false;
         }
-        retain_smallest(&mut entries, (entry.path(), ft.is_dir()), cap);
+        retain_smallest(&mut entries, (path, is_dir), cap);
     }
     (entries.into_sorted_vec(), complete)
 }
@@ -1195,6 +1450,7 @@ fn hash_meta_stamp(hasher: &mut blake3::Hasher, tag: &[u8], path: &Path) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stamp_walk_dir(
     root: &Path,
     cur: &Path,
@@ -1202,6 +1458,8 @@ fn stamp_walk_dir(
     deadline: &Instant,
     file_budget: &mut usize,
     hasher: &mut blake3::Hasher,
+    has_root_gi: bool,
+    extra_ignore: &olem_proto::WorkspaceIgnoreConfig,
 ) -> bool {
     if depth > 5 {
         return true;
@@ -1211,7 +1469,16 @@ fn stamp_walk_dir(
     }
     hash_meta_stamp(hasher, b"D:", cur);
     let cap = *file_budget;
-    let (entries, complete) = bounded_stamp_entries(cur, Some(deadline), file_budget, cap, false);
+    let (entries, complete) = bounded_stamp_entries(
+        root,
+        cur,
+        Some(deadline),
+        file_budget,
+        cap,
+        false,
+        has_root_gi,
+        extra_ignore,
+    );
     if !complete {
         return false;
     }
@@ -1220,7 +1487,16 @@ fn stamp_walk_dir(
             return false;
         }
         if is_dir {
-            if !stamp_walk_dir(root, &path, depth + 1, deadline, file_budget, hasher) {
+            if !stamp_walk_dir(
+                root,
+                &path,
+                depth + 1,
+                deadline,
+                file_budget,
+                hasher,
+                has_root_gi,
+                extra_ignore,
+            ) {
                 return false;
             }
         } else if !is_sensitive_path(&path) {
@@ -1232,4 +1508,201 @@ fn stamp_walk_dir(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn l0_map_renders_container_subrepos_and_deprioritizes_unmanaged_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        // Git Rust subrepo
+        fs::create_dir_all(root.join("backend/.git")).unwrap();
+        fs::create_dir_all(root.join("backend/src")).unwrap();
+        fs::write(root.join("backend/Cargo.toml"), "[package]\nname=\"b\"\n").unwrap();
+        fs::write(
+            root.join("backend/src/service.rs"),
+            "pub fn handle_order(id: u64) -> u64 { id + 1 }\n",
+        )
+        .unwrap();
+
+        // Git Node subrepo
+        fs::create_dir_all(root.join("frontend/.git")).unwrap();
+        fs::create_dir_all(root.join("frontend/src")).unwrap();
+        fs::write(root.join("frontend/package.json"), "{}").unwrap();
+        fs::write(
+            root.join("frontend/src/dashboard.ts"),
+            "export function renderDashboard(): string { return 'ok'; }\n",
+        )
+        .unwrap();
+
+        // SVN subrepo with pristine noise that must be ignored
+        fs::create_dir_all(root.join("legacy_svn/.svn/pristine/ab")).unwrap();
+        fs::write(
+            root.join("legacy_svn/.svn/pristine/ab/deadbeef.svn-base"),
+            "pub fn svn_pristine_ghost() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("legacy_svn/core.py"),
+            "def legacy_sync():\n    return True\n",
+        )
+        .unwrap();
+
+        // Unmanaged dump sibling with 90 noisy files
+        fs::create_dir_all(root.join("db-dumps")).unwrap();
+        for i in 0..90 {
+            fs::write(
+                root.join(format!("db-dumps/export_{i:03}.rs")),
+                format!("pub fn dump_noise_{i}() {{}}\n"),
+            )
+            .unwrap();
+        }
+
+        let map = build_l0_map_fast(root, 1200, 200);
+        assert_eq!(map.toolchain, "multi-repo", "rendered:\n{}", map.rendered);
+        assert!(
+            map.rendered.contains("subrepos:")
+                && map.rendered.contains("backend/ (git,cargo)")
+                && map.rendered.contains("frontend/ (git,node)")
+                && map.rendered.contains("legacy_svn/ (svn)"),
+            "expected container subrepo summary:\n{}",
+            map.rendered
+        );
+        assert!(
+            map.rendered.contains("unmanaged (deprioritized): db-dumps/"),
+            "expected unmanaged sibling line:\n{}",
+            map.rendered
+        );
+        assert!(
+            map.rendered.contains("backend/src/service.rs")
+                && map.rendered.contains("frontend/src/dashboard.ts"),
+            "subrepo primary files must survive unmanaged noise:\n{}",
+            map.rendered
+        );
+        assert!(
+            !map.rendered.contains("svn_pristine_ghost") && !map.rendered.contains(".svn"),
+            "SVN metadata must never leak into L0:\n{}",
+            map.rendered
+        );
+    }
+
+    #[test]
+    fn bounded_ancestor_ignore_blocks_stray_gitignore_above_workspace_root() {
+        let outer = tempfile::tempdir().unwrap();
+        // Stray `.gitignore` ABOVE workspace root ignoring all `.rs` files!
+        fs::write(outer.path().join(".gitignore"), "*.rs\n").unwrap();
+
+        let ws = outer.path().join("workspace");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::write(ws.join(".gitignore"), "*.ignored\n").unwrap();
+        fs::write(ws.join("sub/keep.rs"), "pub fn keep() {}\n").unwrap();
+        fs::write(ws.join("sub/drop.ignored"), "noise\n").unwrap();
+
+        let canon_ws = olem_proto::normalize_canon_path(&ws);
+        let canon_sub = canon_ws.join("sub");
+        let files = walk_repo_files(&canon_ws, &canon_sub, None, true);
+        let rels: Vec<String> = files
+            .iter()
+            .map(|(_, p)| rel_slash_string(&canon_ws, p))
+            .collect();
+        assert!(
+            rels.contains(&"sub/keep.rs".to_string()),
+            "stray .gitignore above workspace root must not hide keep.rs: {rels:?}"
+        );
+        assert!(
+            !rels.contains(&"sub/drop.ignored".to_string()),
+            "workspace-internal .gitignore must still ignore drop.ignored: {rels:?}"
+        );
+    }
+
+    #[test]
+    fn l0_map_excludes_tool_dirs_cachedir_tag_extra_config_and_5000_venv_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn real_fn() -> i32 { 42 }\n").unwrap();
+
+        // Issue #2 Acceptance #1, #2, #4, #5:
+        // Pure non-git workspace with .svn, 5000 .venv files (NO pyvenv.cfg!), .idea, .hg,
+        // .terraform, .pytest_cache, arbitrary CACHEDIR.TAG dir, [ignore] extra_dirs, and junk files.
+        fs::create_dir_all(root.join(".svn/pristine")).unwrap();
+        fs::write(root.join(".svn/pristine/app.rs.svn-base"), "pub fn svn_ghost() {}\n").unwrap();
+
+        fs::create_dir_all(root.join(".venv/lib")).unwrap();
+        for i in 0..5000 {
+            fs::write(
+                root.join(format!(".venv/lib/mod_{i:04}.py")),
+                "def venv_junk(): pass\n",
+            )
+            .unwrap();
+        }
+
+        fs::create_dir_all(root.join(".idea")).unwrap();
+        fs::write(root.join(".idea/workspace.xml"), "<project/>").unwrap();
+        fs::create_dir_all(root.join(".hg/store")).unwrap();
+        fs::write(root.join(".hg/store/app.rs.i"), "junk").unwrap();
+        fs::create_dir_all(root.join(".terraform/providers")).unwrap();
+        fs::write(root.join(".terraform/providers/x.json"), "{}").unwrap();
+        fs::create_dir_all(root.join(".pytest_cache")).unwrap();
+        fs::write(root.join(".pytest_cache/README.md"), "cache").unwrap();
+
+        fs::create_dir_all(root.join("my_custom_cache")).unwrap();
+        fs::write(
+            root.join("my_custom_cache/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(root.join("my_custom_cache/cached.rs"), "pub fn cached_fn() {}\n").unwrap();
+
+        fs::create_dir_all(root.join(".olem")).unwrap();
+        fs::write(
+            root.join(".olem/config.toml"),
+            "[ignore]\nextra_dirs = [\"generated_junk\"]\nextra_patterns = [\"*.gen.rs\"]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("generated_junk")).unwrap();
+        fs::write(root.join("generated_junk/g.rs"), "pub fn gen_fn() {}\n").unwrap();
+        fs::write(root.join("src/skip.gen.rs"), "pub fn skip_gen() {}\n").unwrap();
+
+        fs::write(root.join(".DS_Store"), "junk").unwrap();
+        fs::write(root.join("src/lib.rs~"), "pub fn backup_fn() {}\n").unwrap();
+
+        let map = build_l0_map_fast(root, 1200, 200);
+        assert!(
+            !map.walk_timed_out,
+            "5000 .venv files must not exhaust L0 walk budget:\n{}",
+            map.rendered
+        );
+        assert!(
+            map.rendered.contains("src/lib.rs") && map.rendered.contains("real_fn"),
+            "L0 map must list src/lib.rs and its symbol real_fn:\n{}",
+            map.rendered
+        );
+        for forbidden in [
+            ".svn",
+            ".venv",
+            ".idea",
+            ".hg",
+            ".terraform",
+            ".pytest_cache",
+            "my_custom_cache",
+            "generated_junk",
+            "skip.gen.rs",
+            ".DS_Store",
+            "lib.rs~",
+            "cached_fn",
+            "gen_fn",
+        ] {
+            assert!(
+                !map.rendered.contains(forbidden),
+                "L0 map must exclude '{forbidden}':\n{}",
+                map.rendered
+            );
+        }
+    }
 }

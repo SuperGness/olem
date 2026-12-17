@@ -4467,9 +4467,13 @@ impl DynamicDaemonRouter {
 
         let mut pending_slot = self.reserve_init_slot().await?;
         let root_d = canon.clone();
-        let repo = tokio::task::spawn_blocking(move || olem_proto::discover_repo(&root_d))
-            .await
-            .map_err(|err| anyhow::anyhow!("workspace discovery task failed: {err}"))?;
+        let repo = tokio::task::spawn_blocking(move || {
+            let mut repo = olem_proto::discover_repo(&root_d);
+            let _ = repo.ensure_olem_data_dir_in_place();
+            repo
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("workspace discovery task failed: {err}"))?;
         anyhow::ensure!(
             repo.worktree_root == canon,
             "workspace root changed; retry with the current repository root"
@@ -5563,7 +5567,13 @@ impl OlemMcpServer {
             matches!(self.host, HostKind::Dsh).then_some(olem_graph::map::DEFAULT_L0_MAX_BYTES);
         if let Some(max_bytes) = l0_cap {
             let repo = olem_proto::discover_repo_fast(self.bound_root());
-            if !self.is_dynamic() || repo.is_git_repo {
+            let allow_l0 = !self.is_dynamic()
+                || repo.is_git_repo
+                || olem_proto::has_any_vcs_marker(&repo.worktree_root)
+                || !olem_proto::discover_container_topology(&repo.worktree_root)
+                    .subrepos
+                    .is_empty();
+            if allow_l0 {
                 let l0 = olem_graph::build_l0_map_fast(&repo.worktree_root, max_bytes, 6);
                 if l0.total_files > 0 && !l0.rendered.trim().is_empty() {
                     let mut out = format!("{base}\n\n{}", l0.rendered);
@@ -5590,7 +5600,12 @@ impl OlemMcpServer {
                     .ok()
                     .and_then(|s| s.trim().parse::<u64>().ok())
                     .is_some_and(|stamp| stamp + 30 >= ref_ts);
-            if delivered || (dynamic && !repo.is_git_repo) {
+            let allow_dynamic_l0 = repo.is_git_repo
+                || olem_proto::has_any_vcs_marker(&repo.worktree_root)
+                || !olem_proto::discover_container_topology(&repo.worktree_root)
+                    .subrepos
+                    .is_empty();
+            if delivered || (dynamic && !allow_dynamic_l0) {
                 return None;
             }
             let l0 = olem_graph::build_l0_map_fast(&repo.worktree_root, 760, 6);
@@ -5823,13 +5838,15 @@ pub async fn run_stdio_mcp_global_with_options(
     mode: OlemMode,
     host: HostKind,
 ) -> Result<()> {
-    if mode != OlemMode::Lite {
-        olem_sandbox::spawn_worker_warmup_background();
-    }
     let exe_watch = olem_bin
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_exe().ok());
     let daemon_bin = (!direct).then(|| exe_watch.clone()).flatten();
+    // Only warm up a local worker when this MCP process executes Code Mode in-process;
+    // daemon-backed global routers delegate execution (and warmup) to per-workspace daemons.
+    if daemon_bin.is_none() && mode != OlemMode::Lite {
+        olem_sandbox::spawn_worker_warmup_background();
+    }
     let srv = Arc::new(
         OlemMcpServer::via_dynamic_daemon(
             default_root.to_path_buf(),

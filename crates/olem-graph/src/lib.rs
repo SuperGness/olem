@@ -29,8 +29,8 @@ pub use impact::{
     ImpactInput, analyze_impact, analyze_impact_shared, analyze_impact_shared_with_csr,
 };
 pub use map::{
-    L0RepoMap, build_l0_map, build_l0_map_fast, cached_global_gitignore, compute_worktree_l0_stamp,
-    configure_repo_walker, walk_repo_files,
+    L0RepoMap, build_extra_ignore_matcher, build_l0_map, build_l0_map_fast,
+    cached_global_gitignore, compute_worktree_l0_stamp, configure_repo_walker, walk_repo_files,
 };
 pub use olem_proto::{CompactEdge, CompactExport, CsrSemanticGraph, StringArena};
 pub use outline::{

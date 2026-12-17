@@ -1307,6 +1307,7 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
 
     let mut prepared_owned: Vec<PreparedFile> = Vec::with_capacity(file_order.len());
     let (mut failed_files, mut all_ast_diagnostics) = (Vec::new(), Vec::new());
+    let ignore_cfg = olem_proto::load_workspace_ignore_config(&canon_root);
     let mut shared_sidecar: Option<(Option<sidecar::SidecarConfig>, Option<std::time::Instant>)> =
         None;
 
@@ -1334,6 +1335,17 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
             fail_err(
                 &mut failed_files,
                 format!("refusing to edit sensitive credential file '{rel_path}'"),
+            );
+            continue;
+        }
+        if let Some(protected_dir) =
+            olem_proto::protected_edit_ancestor_dir(&canon_root, &abs_path, Some(&ignore_cfg))
+        {
+            fail_err(
+                &mut failed_files,
+                format!(
+                    "refusing to edit file '{rel_path}' inside ignored/non-source directory '{protected_dir}'"
+                ),
             );
             continue;
         }
@@ -3282,7 +3294,9 @@ fn open_and_hash_regular_nofollow(
 fn validate_prepared_file(canon_root: &Path, file: &PreparedFile) -> Result<()> {
     let resolved = resolve_target_path(canon_root, &file.rel_path, !file.existed_before)?;
     anyhow::ensure!(
-        olem_proto::paths_eq_platform(&resolved, &file.abs_path) && !is_sensitive_path(&resolved),
+        olem_proto::paths_eq_platform(&resolved, &file.abs_path)
+            && !is_sensitive_path(&resolved)
+            && olem_proto::protected_edit_ancestor_dir(canon_root, &resolved, None).is_none(),
         "concurrent target path change detected on '{}'",
         file.rel_path
     );
@@ -5071,5 +5085,103 @@ fn bottom_test() {
         );
         assert_eq!(ok.edit_status, EditStatus::Committed, "{ok:?}");
         assert!(fs::read_to_string(root.join("calc.rs")).unwrap().contains("x + 2"));
+    }
+
+    #[test]
+    fn apply_edits_refuses_vcs_ide_cache_and_ignored_dirs_while_allowing_legit_paths() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        fs::create_dir_all(root.join(".olem")).unwrap();
+        fs::write(
+            root.join(".olem/config.toml"),
+            "[ignore]\nextra_dirs = [\"generated_out\"]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("my_cache")).unwrap();
+        fs::write(
+            root.join("my_cache/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+
+        for (rel, body) in [
+            (".idea/workspace.xml", "<old/>"),
+            (".olem/config.toml", "[ignore]\nextra_dirs = [\"generated_out\"]\n"),
+            (".svn/pristine/app.rs.svn-base", "old"),
+            (".git/config", "old"),
+            (".venv/lib/site.py", "old"),
+            ("target/out.txt", "old"),
+            ("my_cache/data.txt", "old"),
+            ("generated_out/gen.rs", "old"),
+        ] {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, body).unwrap();
+
+            let res = run_edits(
+                root,
+                vec![FileEdit::ReplaceBlocks {
+                    path: rel.into(),
+                    blocks: vec![TextBlock {
+                        target: body.into(),
+                        replacement: "new".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: false,
+                    }],
+                    rev: None,
+                }],
+            );
+            assert_eq!(
+                res.edit_status,
+                EditStatus::AbortedConflict,
+                "expected refusal for {rel}: {res:?}"
+            );
+            assert!(
+                res.failed_files[0]
+                    .error
+                    .contains("ignored/non-source directory"),
+                "unexpected error for {rel}: {:?}",
+                res.failed_files
+            );
+            assert_eq!(fs::read_to_string(&p).unwrap(), body);
+        }
+
+        // Legitimate files (including .github, .vscode, shared .idea/runConfigurations, src/target, build/scripts) remain editable.
+        for (rel, body) in [
+            ("src/lib.rs", "pub fn a() -> i32 { 1 }\n"),
+            ("src/target/mod.rs", "pub fn b() -> i32 { 1 }\n"),
+            ("src/target/debug/mod.rs", "pub fn c() -> i32 { 1 }\n"),
+            ("build/scripts/deploy.sh", "echo old\n"),
+            ("_build/deploy.sh", "echo old\n"),
+            (".github/workflows/ci.yml", "name: old\n"),
+            (".vscode/settings.json", "{\"old\": true}\n"),
+            (".idea/runConfigurations/Server.xml", "<cfg>old</cfg>\n"),
+        ] {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, body).unwrap();
+
+            let res = run_edits(
+                root,
+                vec![FileEdit::ReplaceBlocks {
+                    path: rel.into(),
+                    blocks: vec![TextBlock {
+                        target: body.into(),
+                        replacement: body.replace("1", "2").replace("old", "new"),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: false,
+                    }],
+                    rev: None,
+                }],
+            );
+            assert_eq!(
+                res.edit_status,
+                EditStatus::Committed,
+                "expected edit to succeed for {rel}: {res:?}"
+            );
+        }
     }
 }

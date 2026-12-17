@@ -276,10 +276,13 @@ fn repo_primarily_non_builtin_lang(ws: &Path) -> bool {
         }
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if name.starts_with('.')
+            || olem_proto::is_vcs_metadata_dir_name(name)
+            || olem_proto::is_unambiguous_noise_dir_name(name)
             || matches!(
                 name,
                 "target" | "node_modules" | "dist" | "build" | "vendor"
             )
+            || (path.is_dir() && olem_proto::has_cachedir_tag(&path))
         {
             continue;
         }

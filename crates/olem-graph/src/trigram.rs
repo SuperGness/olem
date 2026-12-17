@@ -10,9 +10,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::search::{
-    FILE_CACHE_MAX_FILE_BYTES, FileStamp, STAT_COHERENCE_LEASE_MS, WalkedFileEntry,
-    collect_walk_files_cached, current_walk_invalidation_epoch, decode_file_bytes_cow,
-    file_stamp_from_meta, now_monotonic_ms, path_stamp,
+    FILE_CACHE_MAX_FILE_BYTES, FileStamp, MAX_SEARCHABLE_FILE_BYTES, STAT_COHERENCE_LEASE_MS,
+    WalkedFileEntry, collect_walk_files_cached, current_walk_invalidation_epoch,
+    decode_file_bytes_cow, file_stamp_from_meta, is_large_file_known_binary_head, now_monotonic_ms,
+    path_stamp,
 };
 
 #[derive(Default)]
@@ -403,13 +404,22 @@ fn extract_file_trigrams(abs_path: &Path) -> FileExtractOutcome {
         return FileExtractOutcome::BinaryOrMissing { stamp: None };
     };
     let stamp = file_stamp_from_meta(abs_path, &meta);
+    if meta.len() > MAX_SEARCHABLE_FILE_BYTES as u64 {
+        olem_proto::record_disk_skip_oversize();
+        return FileExtractOutcome::BinaryOrMissing { stamp };
+    }
     if meta.len() > FILE_CACHE_MAX_FILE_BYTES {
+        if is_large_file_known_binary_head(abs_path, stamp) {
+            return FileExtractOutcome::BinaryOrMissing { stamp };
+        }
         return FileExtractOutcome::Oversize { stamp };
-    };
+    }
     let Ok(bytes) = std::fs::read(abs_path) else {
         return FileExtractOutcome::BinaryOrMissing { stamp };
     };
+    olem_proto::record_disk_read(bytes.len() as u64);
     let Some(text) = decode_file_bytes_cow(&bytes) else {
+        olem_proto::record_disk_skip_binary();
         return FileExtractOutcome::BinaryOrMissing { stamp };
     };
     let tris = extract_unique_trigrams_from_bytes(text.as_bytes());
@@ -449,9 +459,13 @@ impl RootTrigramIndex {
                 return Err(TrigramBuildError::Skipped);
             }
             let base_fid = (batch_idx * TRIGRAM_BUILD_FILE_BATCH) as u32;
+            let io_bucket = olem_proto::current_disk_io_bucket();
             let extracted: Vec<FileExtractOutcome> = chunk
                 .par_iter()
-                .map(|fe| extract_file_trigrams(&fe.abs_path))
+                .map(|fe| {
+                    let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
+                    extract_file_trigrams(&fe.abs_path)
+                })
                 .collect();
 
             let mut extracted_bytes: usize = extracted
@@ -709,9 +723,11 @@ fn try_reconcile_existing(
         {
             return None;
         }
+        let io_bucket = olem_proto::current_disk_io_bucket();
         let extracted: Vec<(usize, Option<FileStamp>, DirtyFileSpec)> = changed
             .into_par_iter()
             .map(|fi| {
+                let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
                 let (st, spec) = classify_dirty_file(&sync.synced_files[fi].abs_path);
                 (fi, st, spec)
             })
@@ -878,9 +894,11 @@ fn try_reconcile_existing(
         return None;
     }
 
+    let io_bucket = olem_proto::current_disk_io_bucket();
     let newly_classified: Vec<(usize, Option<FileStamp>, DirtyFileSpec)> = need_extract
         .into_par_iter()
         .map(|cur_idx| {
+            let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
             let (st, spec) = classify_dirty_file(&new_slice[cur_idx].abs_path);
             (cur_idx, st, spec)
         })
@@ -1784,5 +1802,49 @@ mod tests {
         let reference = extract_trigrams_reference(&buf);
         assert!(fast.len() > 6_000, "must exercise >4096 slot collisions");
         assert_eq!(fast, reference);
+    }
+
+    #[test]
+    fn extract_file_trigrams_skips_oversize_and_large_binary_without_marking_oversize() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. >32 MB sparse file: rejected by metadata before read and NOT marked Oversize.
+        let oversize = dir.path().join("huge.bin");
+        let f = std::fs::File::create(&oversize).unwrap();
+        f.set_len((MAX_SEARCHABLE_FILE_BYTES + 4096) as u64).unwrap();
+        drop(f);
+        assert!(
+            matches!(
+                extract_file_trigrams(&oversize),
+                FileExtractOutcome::BinaryOrMissing { stamp: Some(_) }
+            ),
+            ">32 MB files must classify as BinaryOrMissing so they are never re-scanned per query"
+        );
+
+        // 2. 1 MB binary file with NUL in header: sniffed <=8 KB and NOT marked Oversize.
+        let large_bin = dir.path().join("asset.pak");
+        let mut bf = std::fs::File::create(&large_bin).unwrap();
+        bf.write_all(b"\x7fELF\x00binary_payload_header").unwrap();
+        bf.set_len(1024 * 1024).unwrap();
+        drop(bf);
+        assert!(
+            matches!(
+                extract_file_trigrams(&large_bin),
+                FileExtractOutcome::BinaryOrMissing { stamp: Some(_) }
+            ),
+            "large binary files must classify as BinaryOrMissing after head sniff"
+        );
+
+        // 3. 600 KB plain text file: still classified as Oversize so search.rs searches it.
+        let large_txt = dir.path().join("generated.txt");
+        std::fs::write(&large_txt, "searchable_token_line\n".repeat(30_000)).unwrap();
+        assert!(
+            matches!(
+                extract_file_trigrams(&large_txt),
+                FileExtractOutcome::Oversize { stamp: Some(_) }
+            ),
+            "large text files (512 KB..=32 MB) must stay Oversize for exact search fallback"
+        );
     }
 }

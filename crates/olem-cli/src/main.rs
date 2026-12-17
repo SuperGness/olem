@@ -1787,13 +1787,15 @@ async fn capture_exec_pipes(
 async fn async_main(command: Commands) -> Result<()> {
     match command {
         Commands::Daemon { root, socket } => {
-            // Acquire exclusive LeaderLock BEFORE opening SQLite or rotating logs so concurrent
-            // cold-start daemon spawns never race WAL migrations or clobber the leader's log file.
-            let repo = discover_repo_fast(&root);
+            // Resolve writable state directory and acquire exclusive LeaderLock BEFORE opening
+            // SQLite or rotating logs so concurrent cold-start daemon spawns never race WAL
+            // migrations, clobber logs, or fail on read-only cache roots before temp fallback.
+            let mut repo = discover_repo_fast(&root);
+            repo.ensure_olem_data_dir_in_place()?;
             let Some(leader_lock) = olem_proto::LeaderLock::try_acquire(repo.lock_path())? else {
                 return Ok(());
             };
-            let engine = OlemEngine::open(&root)?;
+            let engine = OlemEngine::open_for_repo(repo)?;
             let sock = socket.unwrap_or_else(|| engine.repo.default_ipc_endpoint());
             let server = DaemonServer::new(engine, sock);
             server.serve_with_leader_lock(leader_lock).await?;
@@ -1955,30 +1957,60 @@ async fn async_main(command: Commands) -> Result<()> {
             unreachable!("purely synchronous commands execute before Tokio runtime startup")
         }
         Commands::Prewarm { root } => {
-            let repo = discover_repo(&root);
+            let mut repo = discover_repo(&root);
+            repo.ensure_olem_data_dir_in_place().with_context(|| {
+                format!(
+                    "failed to prepare olem data dir for {}",
+                    repo.worktree_root.display()
+                )
+            })?;
             let legacy_lock = repo.olem_data_dir().join("prewarm.lock");
             let wt_lock = repo
                 .olem_data_dir()
                 .join(format!("prewarm-{}.lock", &repo.worktree_id[..8]));
+            let inherited_token = std::env::var(PREWARM_LOCK_TOKEN_ENV).ok();
+            let Some(lock) =
+                PrewarmLock::try_acquire_for_run(&wt_lock, inherited_token.as_deref())?
+            else {
+                return Ok(());
+            };
             let sock = repo.socket_path();
-            if DaemonClient::send(&sock, &DaemonRequest::Ping)
+            let result: Result<()> = if DaemonClient::send(&sock, &DaemonRequest::Ping)
                 .await
                 .is_ok()
             {
-                let _ = DaemonClient::send(
+                match DaemonClient::send(
                     &sock,
                     &DaemonRequest::IndexWorktree {
-                        worktree_root: repo.worktree_root,
+                        worktree_root: repo.worktree_root.clone(),
                     },
                 )
-                .await;
+                .await
+                {
+                    Ok(DaemonResponse::WorktreeIndexed(_)) => Ok(()),
+                    Ok(DaemonResponse::Error { message }) => Err(anyhow::anyhow!("{message}")),
+                    Ok(other) => Err(anyhow::anyhow!("unexpected daemon response: {other:?}")),
+                    Err(err) => Err(err),
+                }
             } else {
-                let engine = OlemEngine::open(&root)?;
-                let _ = engine.index_worktree(&repo.worktree_root).await;
-                engine.shutdown().await;
+                match OlemEngine::open(&root) {
+                    Ok(engine) => {
+                        let res = engine.index_worktree(&repo.worktree_root).await;
+                        engine.shutdown().await;
+                        res.map(|_| ())
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+            match result {
+                Ok(()) => {
+                    lock.finish_success(&legacy_lock);
+                }
+                Err(err) => {
+                    lock.finish_failure(&format!("{err:#}"));
+                    return Err(err);
+                }
             }
-            let _ = std::fs::remove_file(legacy_lock);
-            let _ = std::fs::remove_file(wt_lock);
         }
         Commands::Explore {
             root,
@@ -2776,10 +2808,10 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
 
     // Fast warm-cache path: if pre-computed L0 cache exists for this worktree, read in ~1-2 ms!
     // Otherwise run < 6 ms fast scan, flush JSON to stdout, and spawn detached `olem prewarm`.
-    let (mut rendered, repo_fast, pending_prewarm) =
+    let (mut rendered, mut repo_fast, pending_prewarm) =
         read_or_build_l0_with_deferred_prewarm(&target_root);
     if let Ok(now_secs) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        let _ = std::fs::create_dir_all(repo_fast.olem_data_dir());
+        let _ = repo_fast.ensure_olem_data_dir_in_place();
         let _ = std::fs::write(
             repo_fast.olem_data_dir().join("last_session_start_ts"),
             now_secs.as_secs().to_string(),
@@ -2862,10 +2894,12 @@ fn read_or_build_l0_with_async_prewarm(target_root: &Path) -> String {
 fn read_or_build_l0_with_deferred_prewarm(
     target_root: &Path,
 ) -> (String, olem_proto::RepoIdentity, Option<(PathBuf, PathBuf)>) {
-    let repo = discover_repo_fast(target_root);
+    let mut repo = discover_repo_fast(target_root);
     let canon = repo.worktree_root.clone();
+    let allow_external_cache =
+        repo.is_git_repo || (!olem_proto::is_user_home_dir(&canon) && canon.parent().is_some());
 
-    let (cache_path, stamp_path, lock_path) = if repo.is_git_repo {
+    let (cache_path, stamp_path, lock_path) = if allow_external_cache {
         let lock = repo
             .olem_data_dir()
             .join(format!("prewarm-{}.lock", &repo.worktree_id[..8]));
@@ -2893,27 +2927,27 @@ fn read_or_build_l0_with_deferred_prewarm(
                 .ok()
                 .is_some_and(|saved| saved.trim() == cur_s),
             // Very large repos (>350 files) fall back to comparing cache mtime against `.git/index` & `HEAD`
-            (None, _) => is_cache_newer_than_git_state(cpath, &repo.git_dir),
+            (None, _) => repo.is_git_repo && is_cache_newer_than_git_state(cpath, &repo.git_dir),
             _ => false,
         };
         if stamp_valid {
             // For >2500-file repos using a `"partial:"` directory-mtime stamp, schedule a
             // non-blocking background `olem prewarm` when cache is older than 5s so in-place
             // leaf edits revalidate asynchronously without hurting `<12ms` SessionStart SLA.
+            // Also retry when a preserved `prewarm-<wt8>.lock` remains on disk from a prior
+            // failed/crashed prewarm (subject to `spawn_prewarm_if_unlocked` backoff/locking).
             let is_partial = current_stamp
                 .as_deref()
                 .is_some_and(|s| s.starts_with("partial:"));
-            let deferred = if is_partial {
-                let is_stale = std::fs::metadata(cpath)
+            let needs_partial_refresh = is_partial
+                && std::fs::metadata(cpath)
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.elapsed().ok())
                     .is_some_and(|d| d.as_secs() >= 5);
-                if is_stale {
-                    lock_path.map(|lpath| (canon, lpath))
-                } else {
-                    None
-                }
+            let has_pending_lock = lock_path.as_ref().is_some_and(|lp| lp.exists());
+            let deferred = if needs_partial_refresh || has_pending_lock {
+                lock_path.map(|lpath| (canon, lpath))
             } else {
                 None
             };
@@ -2927,23 +2961,23 @@ fn read_or_build_l0_with_deferred_prewarm(
     // and defer spawning detached `olem prewarm` until after stdout JSON flush.
     let map = build_l0_map_fast(&canon, olem_graph::map::DEFAULT_L0_MAX_BYTES, 6);
     let mut deferred_prewarm = None;
-    if let (Some(cpath), Some(lpath)) = (&cache_path, &lock_path)
-        && let Some(parent) = cpath.parent()
-    {
-        let _ = std::fs::create_dir_all(parent);
+    if allow_external_cache && repo.ensure_olem_data_dir_in_place().is_ok() {
+        let cpath = repo.l0_cache_path();
+        let spath = repo.l0_stamp_path();
+        let lpath = repo
+            .olem_data_dir()
+            .join(format!("prewarm-{}.lock", &repo.worktree_id[..8]));
         if !(map.truncated && map.total_files == 0) {
-            let _ = std::fs::write(cpath, &map.rendered);
-            if let Some(ref spath) = stamp_path {
-                if !map.walk_timed_out
-                    && let Some(Some(ref cur_s)) = computed_stamp
-                {
-                    let _ = std::fs::write(spath, cur_s);
-                } else {
-                    let _ = std::fs::remove_file(spath);
-                }
+            let _ = std::fs::write(&cpath, &map.rendered);
+            if !map.walk_timed_out
+                && let Some(Some(ref cur_s)) = computed_stamp
+            {
+                let _ = std::fs::write(&spath, cur_s);
+            } else {
+                let _ = std::fs::remove_file(&spath);
             }
         }
-        deferred_prewarm = Some((canon, lpath.clone()));
+        deferred_prewarm = Some((canon, lpath));
     }
     (map.rendered, repo, deferred_prewarm)
 }
@@ -2985,40 +3019,473 @@ fn ensure_git_info_excludes(git_dir: &Path) {
     }
 }
 
+const PREWARM_LOCK_TOKEN_ENV: &str = "OLEM_PREWARM_LOCK_TOKEN";
+const PREWARM_SPAWN_HANDOFF_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const PREWARM_FAIL_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_secs(10);
+const PREWARM_FAIL_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+const PREWARM_LEGACY_STALE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrewarmLockTtls {
+    spawn_handoff: std::time::Duration,
+    fail_backoff_base: std::time::Duration,
+    fail_backoff_max: std::time::Duration,
+    legacy_stale: std::time::Duration,
+}
+
+impl Default for PrewarmLockTtls {
+    fn default() -> Self {
+        Self {
+            spawn_handoff: PREWARM_SPAWN_HANDOFF_TTL,
+            fail_backoff_base: PREWARM_FAIL_BACKOFF_BASE,
+            fail_backoff_max: PREWARM_FAIL_BACKOFF_MAX,
+            legacy_stale: PREWARM_LEGACY_STALE_TTL,
+        }
+    }
+}
+
+impl PrewarmLockTtls {
+    /// Bounded exponential backoff: 10s -> 30s -> 60s (capped at `fail_backoff_max`).
+    fn fail_backoff_for(self, attempts: u32) -> std::time::Duration {
+        let scaled = match attempts {
+            0 | 1 => self.fail_backoff_base,
+            2 => self.fail_backoff_base.saturating_mul(3),
+            _ => self.fail_backoff_base.saturating_mul(6),
+        };
+        scaled.min(self.fail_backoff_max)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PrewarmLockState<'a> {
+    Spawning { token: &'a str, prev_attempts: u32 },
+    Running { prev_attempts: u32 },
+    Failed { attempts: u32 },
+    LegacyOrEmpty,
+}
+
+fn parse_attempts_field(trimmed: &str, default: u32) -> u32 {
+    trimmed
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("attempts="))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(default)
+}
+
+fn parse_prewarm_lock_state(raw: &str) -> PrewarmLockState<'_> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("spawning token=") {
+        let token = rest.split_whitespace().next().unwrap_or("");
+        if !token.is_empty() {
+            let prev_attempts = parse_attempts_field(trimmed, 0);
+            return PrewarmLockState::Spawning {
+                token,
+                prev_attempts,
+            };
+        }
+    }
+    if trimmed == "running" || trimmed.starts_with("running ") {
+        let prev_attempts = parse_attempts_field(trimmed, 0);
+        return PrewarmLockState::Running { prev_attempts };
+    }
+    if trimmed == "failed" || trimmed.starts_with("failed ") {
+        let attempts = parse_attempts_field(trimmed, 1).max(1);
+        return PrewarmLockState::Failed { attempts };
+    }
+    PrewarmLockState::LegacyOrEmpty
+}
+
+fn format_prewarm_running_banner(prev_attempts: u32) -> String {
+    if prev_attempts == 0 {
+        format!("running pid={}\n", std::process::id())
+    } else {
+        format!(
+            "running pid={} attempts={prev_attempts}\n",
+            std::process::id()
+        )
+    }
+}
+
+fn format_prewarm_spawning_banner(token: &str, prev_attempts: u32) -> String {
+    if prev_attempts == 0 {
+        format!("spawning token={token}\n")
+    } else {
+        format!("spawning token={token} attempts={prev_attempts}\n")
+    }
+}
+
+fn next_prewarm_lock_token() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}-{seq}", std::process::id())
+}
+
+fn rewrite_locked_file(file: &mut std::fs::File, content: &str) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(content.as_bytes())?;
+    file.flush()
+}
+
+fn read_locked_file_state(file: &mut std::fs::File) -> (String, Option<std::time::Duration>) {
+    use std::io::{Seek, SeekFrom};
+    let age = file
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok());
+    let mut raw = String::new();
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = file.read_to_string(&mut raw);
+    (raw, age)
+}
+
+#[cfg(unix)]
+fn is_same_file_path(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(f_meta) = file.metadata() else {
+        return false;
+    };
+    let Ok(p_meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    f_meta.dev() == p_meta.dev() && f_meta.ino() == p_meta.ino()
+}
+
+#[cfg(not(unix))]
+fn is_same_file_path(_file: &std::fs::File, path: &Path) -> bool {
+    path.exists()
+}
+
+struct PrewarmLock {
+    file: std::fs::File,
+    path: PathBuf,
+    prev_attempts: u32,
+}
+
+impl PrewarmLock {
+    fn try_acquire_for_run(path: &Path, inherited_token: Option<&str>) -> Result<Option<Self>> {
+        Self::try_acquire_for_run_with_ttls(path, inherited_token, PrewarmLockTtls::default())
+    }
+
+    fn try_acquire_for_run_with_ttls(
+        path: &Path,
+        inherited_token: Option<&str>,
+        ttls: PrewarmLockTtls,
+    ) -> Result<Option<Self>> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create prewarm lock dir {}", parent.display())
+            })?;
+        }
+        for _ in 0..4 {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(mut file) => {
+                    let mut locked = false;
+                    for _ in 0..4 {
+                        match file.try_lock() {
+                            Ok(()) => {
+                                locked = true;
+                                break;
+                            }
+                            Err(std::fs::TryLockError::WouldBlock) => {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            Err(std::fs::TryLockError::Error(err)) => {
+                                return Err(err).with_context(|| {
+                                    format!("failed to lock prewarm lock {}", path.display())
+                                });
+                            }
+                        }
+                    }
+                    if !locked {
+                        return Ok(None);
+                    }
+                    if !is_same_file_path(&file, path) {
+                        continue;
+                    }
+                    let running_banner = format_prewarm_running_banner(0);
+                    rewrite_locked_file(&mut file, &running_banner).with_context(|| {
+                        format!("failed to write prewarm lock {}", path.display())
+                    })?;
+                    return Ok(Some(Self {
+                        file,
+                        path: path.to_path_buf(),
+                        prev_attempts: 0,
+                    }));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let mut file = match std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(path)
+                    {
+                        Ok(f) => f,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("failed to open prewarm lock {}", path.display())
+                            });
+                        }
+                    };
+                    match file.try_lock() {
+                        Ok(()) => {}
+                        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                        Err(std::fs::TryLockError::Error(e)) => {
+                            return Err(e).with_context(|| {
+                                format!("failed to lock prewarm lock {}", path.display())
+                            });
+                        }
+                    }
+                    if !is_same_file_path(&file, path) {
+                        continue;
+                    }
+                    let (raw, age) = read_locked_file_state(&mut file);
+                    let claimed_prev_attempts = match parse_prewarm_lock_state(&raw) {
+                        PrewarmLockState::Spawning {
+                            token,
+                            prev_attempts,
+                        } => {
+                            if inherited_token == Some(token)
+                                || age.is_some_and(|d| d >= ttls.spawn_handoff)
+                            {
+                                Some(prev_attempts)
+                            } else {
+                                None
+                            }
+                        }
+                        PrewarmLockState::Running { prev_attempts } => {
+                            // Exclusive OS lock succeeded, so the prior holder is no longer alive.
+                            Some(prev_attempts)
+                        }
+                        PrewarmLockState::Failed { attempts } => {
+                            // Manual `olem prewarm` retries immediately after a previous failure;
+                            // hook-spawned retries honor the bounded exponential backoff.
+                            if inherited_token.is_none()
+                                || age.is_some_and(|d| d >= ttls.fail_backoff_for(attempts))
+                            {
+                                Some(attempts)
+                            } else {
+                                None
+                            }
+                        }
+                        PrewarmLockState::LegacyOrEmpty => {
+                            age.is_some_and(|d| d >= ttls.legacy_stale).then_some(0)
+                        }
+                    };
+                    let Some(prev_attempts) = claimed_prev_attempts else {
+                        return Ok(None);
+                    };
+                    let running_banner = format_prewarm_running_banner(prev_attempts);
+                    rewrite_locked_file(&mut file, &running_banner).with_context(|| {
+                        format!("failed to update prewarm lock {}", path.display())
+                    })?;
+                    return Ok(Some(Self {
+                        file,
+                        path: path.to_path_buf(),
+                        prev_attempts,
+                    }));
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("failed to create prewarm lock {}", path.display())
+                    });
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn finish_success(self, legacy_lock: &Path) {
+        let _ = std::fs::remove_file(legacy_lock);
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.path);
+            drop(self.file);
+        }
+        #[cfg(not(unix))]
+        {
+            let PrewarmLock { file, path, .. } = self;
+            let _ = file.unlock();
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    fn finish_failure(mut self, err_msg: &str) {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let (redacted, _) = olem_firewall::redact_secrets(err_msg);
+        let summary: String = redacted
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(200)
+            .collect();
+        let next_attempts = self.prev_attempts.saturating_add(1);
+        let body = format!("failed attempts={next_attempts} ts={now_secs} err={summary}\n");
+        let _ = rewrite_locked_file(&mut self.file, &body);
+        let _ = self.file.unlock();
+        // Keep `self.path` (and any `legacy_lock`) on disk so SessionStart hooks wait for the
+        // bounded failure backoff (10s -> 30s -> 60s) before retrying, while releasing the OS
+        // lock so manual `olem prewarm` can retry immediately.
+    }
+}
+
+fn try_reserve_prewarm_spawn(lpath: &Path, token: &str) -> bool {
+    try_reserve_prewarm_spawn_with_ttls(lpath, token, PrewarmLockTtls::default())
+}
+
+fn try_reserve_prewarm_spawn_with_ttls(lpath: &Path, token: &str, ttls: PrewarmLockTtls) -> bool {
+    for _ in 0..4 {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(lpath)
+        {
+            Ok(mut file) => {
+                let mut locked = false;
+                for _ in 0..4 {
+                    match file.try_lock() {
+                        Ok(()) => {
+                            locked = true;
+                            break;
+                        }
+                        Err(std::fs::TryLockError::WouldBlock) => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(std::fs::TryLockError::Error(_)) => return false,
+                    }
+                }
+                if !locked {
+                    return false;
+                }
+                if !is_same_file_path(&file, lpath) {
+                    continue;
+                }
+                let spawning_banner = format_prewarm_spawning_banner(token, 0);
+                if rewrite_locked_file(&mut file, &spawning_banner).is_err() {
+                    let _ = std::fs::remove_file(lpath);
+                    return false;
+                }
+                let _ = file.unlock();
+                return true;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let mut file = match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(lpath)
+                {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return false,
+                };
+                if file.try_lock().is_err() {
+                    return false;
+                }
+                if !is_same_file_path(&file, lpath) {
+                    continue;
+                }
+                let (raw, age) = read_locked_file_state(&mut file);
+                let reclaimed_attempts = match parse_prewarm_lock_state(&raw) {
+                    PrewarmLockState::Spawning { prev_attempts, .. } => age
+                        .is_some_and(|d| d >= ttls.spawn_handoff)
+                        .then_some(prev_attempts),
+                    PrewarmLockState::Running { prev_attempts } => {
+                        // Exclusive OS lock succeeded, so the prior runner exited/crashed.
+                        Some(prev_attempts)
+                    }
+                    PrewarmLockState::Failed { attempts } => age
+                        .is_some_and(|d| d >= ttls.fail_backoff_for(attempts))
+                        .then_some(attempts),
+                    PrewarmLockState::LegacyOrEmpty => {
+                        age.is_some_and(|d| d >= ttls.legacy_stale).then_some(0)
+                    }
+                };
+                let Some(prev_attempts) = reclaimed_attempts else {
+                    return false;
+                };
+                let spawning_banner = format_prewarm_spawning_banner(token, prev_attempts);
+                if rewrite_locked_file(&mut file, &spawning_banner).is_err() {
+                    return false;
+                }
+                let _ = file.unlock();
+                return true;
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn release_spawn_reservation_if_matching(lpath: &Path, token: &str) {
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lpath)
+    else {
+        return;
+    };
+    if file.try_lock().is_err() || !is_same_file_path(&file, lpath) {
+        return;
+    }
+    let (raw, _) = read_locked_file_state(&mut file);
+    if matches!(
+        parse_prewarm_lock_state(&raw),
+        PrewarmLockState::Spawning { token: cur, .. } if cur == token
+    ) {
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(lpath);
+            drop(file);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file.unlock();
+            drop(file);
+            let _ = std::fs::remove_file(lpath);
+        }
+    }
+}
+
 fn spawn_prewarm_if_unlocked(canon: &Path, lpath: &Path) {
     if cfg!(test) {
         return;
     }
-    if let Ok(meta) = std::fs::metadata(lpath)
-        && meta
-            .modified()
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|d| d.as_secs() > 60)
-    {
-        let _ = std::fs::remove_file(lpath);
+    let token = next_prewarm_lock_token();
+    if !try_reserve_prewarm_spawn(lpath, &token) {
+        return;
     }
-    let acquired = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(lpath)
-        .is_ok();
-    if acquired {
-        if let Ok(exe) = std::env::current_exe() {
-            let mut cmd = Command::new(exe);
-            cmd.arg("prewarm")
-                .arg("--root")
-                .arg(canon)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            olem_proto::configure_no_window_std(&mut cmd, true);
-            if cmd.spawn().is_err() {
-                let _ = std::fs::remove_file(lpath);
-            }
-        } else {
-            let _ = std::fs::remove_file(lpath);
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cmd = Command::new(exe);
+        cmd.arg("prewarm")
+            .arg("--root")
+            .arg(canon)
+            .env(PREWARM_LOCK_TOKEN_ENV, &token)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        olem_proto::configure_no_window_std(&mut cmd, true);
+        if cmd.spawn().is_err() {
+            release_spawn_reservation_if_matching(lpath, &token);
         }
+    } else {
+        release_spawn_reservation_if_matching(lpath, &token);
     }
 }
 
@@ -3642,6 +4109,230 @@ mod tests {
         assert!(
             second.contains("files=366"),
             "adding 366th file must invalidate L0 cache immediately, got:\n{second}"
+        );
+    }
+
+    #[test]
+    fn prewarm_lock_enforces_mutual_exclusion_and_success_cleanup() {
+        let dir = tempdir().unwrap();
+        let wt_lock = dir.path().join("prewarm-12345678.lock");
+        let legacy_lock = dir.path().join("prewarm.lock");
+        std::fs::write(&legacy_lock, "").unwrap();
+
+        let lock = PrewarmLock::try_acquire_for_run(&wt_lock, None)
+            .unwrap()
+            .expect("first manual prewarm must acquire lock");
+        let content = std::fs::read_to_string(&wt_lock).unwrap();
+        assert!(content.starts_with("running pid="), "unexpected: {content}");
+
+        // Concurrent manual run and hook spawn reservation must both skip without deleting the lock.
+        assert!(
+            PrewarmLock::try_acquire_for_run(&wt_lock, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!try_reserve_prewarm_spawn(&wt_lock, "tok-busy"));
+        assert!(wt_lock.exists());
+        assert!(legacy_lock.exists());
+
+        lock.finish_success(&legacy_lock);
+        assert!(!wt_lock.exists(), "success must delete wt_lock");
+        assert!(!legacy_lock.exists(), "success must delete legacy_lock");
+    }
+
+    #[test]
+    fn prewarm_lock_failure_preserves_lock_and_applies_hook_backoff_while_allowing_manual_retry() {
+        let dir = tempdir().unwrap();
+        let wt_lock = dir.path().join("prewarm-abcdef01.lock");
+        let legacy_lock = dir.path().join("prewarm.lock");
+        std::fs::write(&legacy_lock, "").unwrap();
+
+        let lock = PrewarmLock::try_acquire_for_run(&wt_lock, None)
+            .unwrap()
+            .expect("acquire initial lock");
+        lock.finish_failure("database is locked");
+
+        // Failure must keep both lock files and record the failure state.
+        assert!(wt_lock.exists(), "failure must keep wt_lock");
+        assert!(legacy_lock.exists(), "failure must keep legacy_lock");
+        let failed_body = std::fs::read_to_string(&wt_lock).unwrap();
+        assert!(
+            failed_body.starts_with("failed attempts=1 ts=")
+                && failed_body.contains("database is locked"),
+            "unexpected failure lock body: {failed_body}"
+        );
+
+        let backdate = |secs: u64| {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&wt_lock)
+                .unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+
+        // Bounded backoff schedule: 10s -> 30s -> 60s (cap).
+        let ttls = PrewarmLockTtls::default();
+        assert_eq!(ttls.fail_backoff_for(1), std::time::Duration::from_secs(10));
+        assert_eq!(ttls.fail_backoff_for(2), std::time::Duration::from_secs(30));
+        assert_eq!(ttls.fail_backoff_for(3), std::time::Duration::from_secs(60));
+        assert_eq!(ttls.fail_backoff_for(9), std::time::Duration::from_secs(60));
+
+        // Attempt 1 -> blocked before 10s, allowed after 10s.
+        assert!(!try_reserve_prewarm_spawn_with_ttls(
+            &wt_lock,
+            "tok-too-soon",
+            ttls
+        ));
+        backdate(12);
+        assert!(try_reserve_prewarm_spawn_with_ttls(
+            &wt_lock,
+            "tok-retry-1",
+            ttls
+        ));
+        // Another manual run sees the fresh spawning handoff and skips.
+        assert!(
+            PrewarmLock::try_acquire_for_run_with_ttls(&wt_lock, None, ttls)
+                .unwrap()
+                .is_none()
+        );
+        // The spawned child with matching token claims ownership and escalates to attempts=2 on failure.
+        let child_lock =
+            PrewarmLock::try_acquire_for_run_with_ttls(&wt_lock, Some("tok-retry-1"), ttls)
+                .unwrap()
+                .expect("spawned child with matching token must claim lock");
+        child_lock.finish_failure("attempt to write a readonly database");
+        let body2 = std::fs::read_to_string(&wt_lock).unwrap();
+        assert!(
+            body2.starts_with("failed attempts=2 ts="),
+            "expected escalated attempts=2, got: {body2}"
+        );
+
+        // Attempt 2 -> 30s backoff: blocked at 15s, allowed at 35s.
+        backdate(15);
+        assert!(!try_reserve_prewarm_spawn_with_ttls(
+            &wt_lock,
+            "tok-2-early",
+            ttls
+        ));
+        backdate(35);
+        assert!(try_reserve_prewarm_spawn_with_ttls(
+            &wt_lock,
+            "tok-retry-2",
+            ttls
+        ));
+        let child_lock2 =
+            PrewarmLock::try_acquire_for_run_with_ttls(&wt_lock, Some("tok-retry-2"), ttls)
+                .unwrap()
+                .expect("second spawned retry must claim lock");
+        child_lock2.finish_failure("attempt to write a readonly database");
+        let body3 = std::fs::read_to_string(&wt_lock).unwrap();
+        assert!(
+            body3.starts_with("failed attempts=3 ts="),
+            "expected escalated attempts=3, got: {body3}"
+        );
+
+        // Attempt 3+ -> capped at 60s: blocked at 45s, allowed at 65s.
+        backdate(45);
+        assert!(!try_reserve_prewarm_spawn_with_ttls(
+            &wt_lock,
+            "tok-3-early",
+            ttls
+        ));
+        backdate(65);
+        assert!(try_reserve_prewarm_spawn_with_ttls(
+            &wt_lock,
+            "tok-retry-3",
+            ttls
+        ));
+        let child_lock3 =
+            PrewarmLock::try_acquire_for_run_with_ttls(&wt_lock, Some("tok-retry-3"), ttls)
+                .unwrap()
+                .expect("third spawned retry must claim lock");
+        child_lock3.finish_failure("still readonly");
+
+        // Manual retry immediately after failure must NOT wait for hook backoff, and success resets lock.
+        let manual_retry = PrewarmLock::try_acquire_for_run_with_ttls(&wt_lock, None, ttls)
+            .unwrap()
+            .expect("manual prewarm must retry immediately after failure");
+        manual_retry.finish_success(&legacy_lock);
+        assert!(!wt_lock.exists());
+        assert!(!legacy_lock.exists());
+    }
+
+    #[test]
+    fn prewarm_lock_respects_fresh_legacy_lock_and_reclaims_stale_or_crashed_running() {
+        let dir = tempdir().unwrap();
+        let wt_lock = dir.path().join("prewarm-deadbeef.lock");
+
+        // Fresh empty lock (e.g. `touch` or legacy hook) must be respected without deletion.
+        std::fs::write(&wt_lock, "").unwrap();
+        assert!(
+            PrewarmLock::try_acquire_for_run(&wt_lock, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!try_reserve_prewarm_spawn(&wt_lock, "tok-legacy-fresh"));
+        assert!(wt_lock.exists());
+
+        // Stale (>60s) empty lock is reclaimed.
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&wt_lock)
+            .unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
+        drop(f);
+        let reclaimed = PrewarmLock::try_acquire_for_run(&wt_lock, None)
+            .unwrap()
+            .expect("stale legacy lock must be reclaimed");
+        // Drop without finish_success/finish_failure to simulate SIGKILL crash (leaves `running` unlocked).
+        drop(reclaimed);
+        assert!(wt_lock.exists());
+
+        // Crashed `running` lock (OS lock released) is reclaimed immediately by both hook and manual runs.
+        assert!(try_reserve_prewarm_spawn(&wt_lock, "tok-after-crash"));
+        release_spawn_reservation_if_matching(&wt_lock, "tok-after-crash");
+        assert!(!wt_lock.exists());
+    }
+
+    #[tokio::test]
+    async fn session_start_l0_warm_hit_schedules_retry_when_failed_prewarm_lock_remains() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("warm-retry-repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"warm_retry\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn ok() -> u64 { 1 }\n").unwrap();
+
+        let engine = OlemEngine::open(&root).unwrap();
+        engine.index_worktree(&root).await.unwrap();
+        engine.shutdown().await;
+
+        let (_, repo, pending_clean) = read_or_build_l0_with_deferred_prewarm(&root);
+        assert!(
+            pending_clean.is_none(),
+            "clean warm cache without lock should not schedule prewarm"
+        );
+
+        let wt_lock = repo
+            .olem_data_dir()
+            .join(format!("prewarm-{}.lock", &repo.worktree_id[..8]));
+        std::fs::write(&wt_lock, "failed ts=1 err=database is locked\n").unwrap();
+
+        let (_, _, pending_with_failed_lock) = read_or_build_l0_with_deferred_prewarm(&root);
+        assert_eq!(
+            pending_with_failed_lock.as_ref().map(|(_, p)| p.as_path()),
+            Some(wt_lock.as_path()),
+            "warm cache with preserved failed prewarm lock must keep scheduling deferred retry"
         );
     }
 }

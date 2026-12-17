@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
 use olem_proto::{
     ApplyRequest, ApplyResponse, CodeModeStatus, DAEMON_PROTOCOL_VERSION, DaemonDiagnostics,
-    DaemonDiscoveryRecord, DaemonRequest, DaemonResponse, EditStatus, FlightEntry, IpcListener,
-    IpcStream, LeaderLock, Lock, MAX_IPC_REQUEST_BYTES, MAX_IPC_RESPONSE_BYTES, TxLock,
-    VerifyRequest, VerifyStatus, cleanup_endpoint_file, endpoint_exists, init_flight_log_file,
-    log_daemon_event, next_req_id, now_epoch_ms, read_ipc_frame_async, recent_flights,
-    record_flight, sweep_stale_ipc_endpoints, write_ipc_frame_async,
+    DaemonDiscoveryRecord, DaemonRequest, DaemonResponse, DiskIoBucket, EditStatus, FlightEntry,
+    IpcListener, IpcStream, LeaderLock, Lock, MAX_IPC_REQUEST_BYTES, MAX_IPC_RESPONSE_BYTES,
+    TxLock, VerifyRequest, VerifyStatus, cleanup_endpoint_file, current_disk_io_bucket,
+    endpoint_exists, init_flight_log_file, log_daemon_event, next_req_id, now_epoch_ms,
+    read_ipc_frame_async, recent_flights, record_flight, snapshot_disk_io,
+    sweep_stale_ipc_endpoints, with_request_disk_io, write_ipc_frame_async,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,7 @@ const MAX_HEAVY_REQUESTS: usize = 48;
 const MAX_CODE_MODE_REQUESTS: usize = 16;
 const CALLBACK_HEADROOM_REQUESTS: usize = 16;
 const SLOW_REQUEST_WARN_AFTER: Duration = Duration::from_secs(10);
+const HIGH_DISK_IO_WARN_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_REQUEST_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 const OVERLOAD_ERROR_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -230,6 +232,7 @@ impl DaemonAdmission {
             tx_lock_held,
             active_explore_scans: engine.active_explore_scans(),
             recent_flights: recent_flights(25),
+            process_disk_io: snapshot_disk_io(),
         })
     }
 
@@ -783,6 +786,20 @@ where
     })
 }
 
+fn spawn_with_disk_io<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let bucket = current_disk_io_bucket();
+    tokio::spawn(async move {
+        match bucket {
+            Some(b) => with_request_disk_io(b, fut).await,
+            None => fut.await,
+        }
+    })
+}
+
 async fn spawn_abort_on_eof<T, F, R>(
     panic_tag: &'static str,
     reader: &mut R,
@@ -793,7 +810,7 @@ where
     F: std::future::Future<Output = Result<T>> + Send + 'static,
     R: AsyncBufRead + Unpin,
 {
-    spawn_watch_eof(panic_tag, reader, tokio::spawn(fut), |t| {
+    spawn_watch_eof(panic_tag, reader, spawn_with_disk_io(fut), |t| {
         Box::pin(async move {
             t.abort();
         })
@@ -812,7 +829,7 @@ where
     R: AsyncBufRead + Unpin,
 {
     let cancel = Arc::new(AtomicBool::new(false));
-    let task = tokio::spawn(make_fut(Arc::clone(&cancel)));
+    let task = spawn_with_disk_io(make_fut(Arc::clone(&cancel)));
     spawn_watch_eof(panic_tag, reader, task, move |_| {
         Box::pin(async move {
             cancel.store(true, Ordering::Release);
@@ -832,7 +849,7 @@ where
     R: AsyncBufRead + Unpin,
 {
     let cancel = Arc::new(AtomicU8::new(crate::engine::APPLY_CANCEL_ARMED));
-    let task = tokio::spawn(make_fut(Arc::clone(&cancel)));
+    let task = spawn_with_disk_io(make_fut(Arc::clone(&cancel)));
     spawn_watch_eof(panic_tag, reader, task, move |t| {
         Box::pin(async move {
             if cancel
@@ -941,6 +958,12 @@ async fn handle_connection(
         let mut should_shutdown = false;
         let req_id = next_req_id();
         let req_started = Instant::now();
+        let req_io = Arc::new(DiskIoBucket::default());
+        enum DispatchControl {
+            Respond(Box<DaemonResponse>),
+            ContinueLoop,
+            CloseConn,
+        }
         let (mut flight_tool, mut flight_op_id) = ("invalid_json", None);
         let mut flight_shape = None;
         let response = match serde_json::from_slice::<DaemonRequest>(&frame) {
@@ -973,7 +996,8 @@ async fn handle_connection(
                             break;
                         }
                     };
-                match req {
+                let dispatch = with_request_disk_io(Arc::clone(&req_io), async {
+                let resp = match req {
                     DaemonRequest::Ping => DaemonResponse::Pong {
                         pid: std::process::id(),
                         repo_id: engine.repo.repo_id.clone(),
@@ -1063,7 +1087,7 @@ async fn handle_connection(
                                         message: e.to_string(),
                                     })?;
                                     write_response(&mut write_half, &encoded).await?;
-                                    continue;
+                                    return Ok::<_, anyhow::Error>(DispatchControl::ContinueLoop);
                                 }
                             },
                             None => None,
@@ -1088,7 +1112,7 @@ async fn handle_connection(
                         match engine.index_worktree(&worktree_root).await {
                             Ok(stats) => DaemonResponse::WorktreeIndexed(stats),
                             Err(e) => DaemonResponse::Error {
-                                message: e.to_string(),
+                                message: format_concise_error(&e),
                             },
                         }
                     }
@@ -1125,7 +1149,7 @@ async fn handle_connection(
                         {
                             Some(Ok(r)) => DaemonResponse::Explore(r),
                             Some(Err(message)) => DaemonResponse::Error { message },
-                            None => return Ok(()),
+                            None => return Ok(DispatchControl::CloseConn),
                         }
                     }
                     DaemonRequest::ExploreSession {
@@ -1157,7 +1181,7 @@ async fn handle_connection(
                                 DaemonResponse::Explore(r)
                             }
                             Some(Err(message)) => DaemonResponse::Error { message },
-                            None => return Ok(()),
+                            None => return Ok(DispatchControl::CloseConn),
                         }
                     }
                     DaemonRequest::Apply(ar) => {
@@ -1171,7 +1195,7 @@ async fn handle_connection(
                         {
                             Some(Ok(r)) => DaemonResponse::Apply(r),
                             Some(Err(message)) => DaemonResponse::Error { message },
-                            None => return Ok(()),
+                            None => return Ok(DispatchControl::CloseConn),
                         }
                     }
                     DaemonRequest::ApplyCommit(ar) => {
@@ -1183,7 +1207,7 @@ async fn handle_connection(
                                 DaemonResponse::ApplyCommitted { op_id, response, post_apply_hashes }
                             }
                             Some(Err(message)) => DaemonResponse::Error { message },
-                            None => return Ok(()),
+                            None => return Ok(DispatchControl::CloseConn),
                         }
                     }
                     DaemonRequest::RecordOpVerify {
@@ -1258,7 +1282,7 @@ async fn handle_connection(
                         };
                         let (op_id_panic, start_warn_panic, eng_c) =
                             (op_id_opt.clone(), start_warn.clone(), engine.clone());
-                        let mut handle = tokio::spawn(async move {
+                        let mut handle = spawn_with_disk_io(async move {
                             let mut res = eng_c.verify(vr).await;
                             if let Some(oid) = op_id_opt {
                                 match &mut res {
@@ -1315,7 +1339,9 @@ async fn handle_connection(
                         } else {
                             Some(handle.await)
                         };
-                        let Some(joined) = joined else { return Ok(()) };
+                        let Some(joined) = joined else {
+                            return Ok(DispatchControl::CloseConn);
+                        };
                         match joined {
                             Ok(Ok(r)) => DaemonResponse::Verify(r),
                             Ok(Err(e)) => DaemonResponse::Error {
@@ -1355,7 +1381,7 @@ async fn handle_connection(
                         {
                             Some(Ok(r)) => DaemonResponse::Impact(Box::new(r)),
                             Some(Err(message)) => DaemonResponse::Error { message },
-                            None => return Ok(()),
+                            None => return Ok(DispatchControl::CloseConn),
                         }
                     }
                     DaemonRequest::CodeMode(cm) => {
@@ -1367,9 +1393,17 @@ async fn handle_connection(
                         {
                             Some(Ok(result)) => DaemonResponse::CodeMode { result },
                             Some(Err(message)) => DaemonResponse::Error { message },
-                            None => return Ok(()),
+                            None => return Ok(DispatchControl::CloseConn),
                         }
                     }
+                };
+                    Ok(DispatchControl::Respond(Box::new(resp)))
+                })
+                .await?;
+                match dispatch {
+                    DispatchControl::Respond(resp) => *resp,
+                    DispatchControl::ContinueLoop => continue,
+                    DispatchControl::CloseConn => return Ok(()),
                 }
             }
             Err(e) => DaemonResponse::Error {
@@ -1382,6 +1416,25 @@ async fn handle_connection(
             if let Some(id) = op_id_override {
                 flight_op_id = Some(id);
             }
+            let dur_ms = req_started.elapsed().as_millis() as u64;
+            let io_delta = req_io.snapshot();
+            let io = (!io_delta.is_empty()).then_some(io_delta);
+            if io_delta.total_bytes() >= HIGH_DISK_IO_WARN_BYTES {
+                log_daemon_event(
+                    "warn",
+                    "high_disk_io",
+                    &format!(
+                        "req_id={req_id} tool={flight_tool} worktree={} dur_ms={dur_ms} read_files={} read_bytes={} write_files={} write_bytes={} skipped_oversize={} skipped_binary={}",
+                        engine.repo.worktree_root.display(),
+                        io_delta.read_files,
+                        io_delta.read_bytes,
+                        io_delta.write_files,
+                        io_delta.write_bytes,
+                        io_delta.skipped_oversize,
+                        io_delta.skipped_binary,
+                    ),
+                );
+            }
             record_flight(FlightEntry {
                 ts_ms: now_epoch_ms(),
                 req_id,
@@ -1389,9 +1442,10 @@ async fn handle_connection(
                 op_id: flight_op_id,
                 worktree: engine.repo.worktree_root.to_string_lossy().into_owned(),
                 status: status.into(),
-                dur_ms: req_started.elapsed().as_millis() as u64,
+                dur_ms,
                 shape: flight_shape,
                 error_code,
+                io,
             });
         }
 
@@ -1407,6 +1461,35 @@ async fn handle_connection(
         }
     }
     Ok(())
+}
+
+fn format_concise_error(err: &anyhow::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for cause in err.chain() {
+        let s = cause.to_string();
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(prev) = parts.last_mut() {
+            if *prev == trimmed
+                || prev.contains(trimmed)
+                || (trimmed.starts_with("Error code ") && trimmed.ends_with(prev.as_str()))
+            {
+                continue;
+            }
+            if trimmed.starts_with(prev.as_str()) {
+                *prev = trimmed.to_string();
+                continue;
+            }
+        }
+        parts.push(trimmed.to_string());
+    }
+    if parts.is_empty() {
+        err.to_string()
+    } else {
+        parts.join(": ")
+    }
 }
 
 fn summarize_flight_error(raw: &str) -> String {
@@ -1757,6 +1840,13 @@ impl DaemonClient {
         (endpoints, legacy_disc)
     }
 
+    fn is_any_repo_leader_lock_held(repo: &olem_proto::RepoIdentity) -> bool {
+        LeaderLock::is_locked(repo.lock_path())
+            || repo
+                .legacy_in_tree_olem_data_dir()
+                .is_some_and(|d| LeaderLock::is_locked(d.join("daemon.lock")))
+    }
+
     /// Probes whether an older-protocol (v2) daemon is actively serving this repository.
     pub async fn probe_legacy_daemon(repo: &olem_proto::RepoIdentity) -> Option<DaemonResponse> {
         let (candidates, legacy_disc) = Self::legacy_v2_candidates(repo, None);
@@ -1769,7 +1859,7 @@ impl DaemonClient {
             }
         }
         if let Some(disc) = legacy_disc
-            && LeaderLock::is_locked(repo.lock_path())
+            && Self::is_any_repo_leader_lock_held(repo)
         {
             return Some(DaemonResponse::Pong {
                 pid: disc.pid,
@@ -1788,12 +1878,12 @@ impl DaemonClient {
     ) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if !LeaderLock::is_locked(repo.lock_path()) {
+            if !Self::is_any_repo_leader_lock_held(repo) {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        !LeaderLock::is_locked(repo.lock_path())
+        !Self::is_any_repo_leader_lock_held(repo)
     }
 
     async fn retire_legacy_daemon_for_repo(
@@ -1836,7 +1926,7 @@ impl DaemonClient {
         }
 
         if let Some(disc) = legacy_disc
-            && LeaderLock::is_locked(repo.lock_path())
+            && Self::is_any_repo_leader_lock_held(repo)
             && !Self::wait_for_leader_lock_release(repo, Duration::from_millis(500)).await
             && olem_proto::is_pid_alive(disc.pid)
         {
@@ -1856,14 +1946,8 @@ impl DaemonClient {
     }
 
     pub async fn ensure_running(olem_bin: &Path, root: &Path, socket_path: &Path) -> Result<()> {
-        let repo = olem_proto::discover_repo(root);
-        let active_sock = || {
-            if socket_path == repo.default_ipc_endpoint() {
-                repo.socket_path()
-            } else {
-                socket_path.to_path_buf()
-            }
-        };
+        let mut repo = olem_proto::discover_repo(root);
+        let _ = repo.ensure_olem_data_dir_in_place();
         let candidate_sock = if socket_path == repo.default_ipc_endpoint() {
             repo.socket_path()
         } else if !endpoint_exists(socket_path)
@@ -1894,6 +1978,13 @@ impl DaemonClient {
             _ => {}
         }
 
+        let active_sock = || {
+            if socket_path == repo.default_ipc_endpoint() {
+                repo.socket_path()
+            } else {
+                socket_path.to_path_buf()
+            }
+        };
         if let Ok(Some(_spawn_lock)) = LeaderLock::try_acquire(repo.spawn_lock_path()) {
             match Self::send(&active_sock(), &DaemonRequest::Ping).await {
                 Ok(DaemonResponse::Pong {
@@ -1942,7 +2033,7 @@ impl DaemonClient {
                 }
             }
         }
-        if LeaderLock::is_locked(repo.lock_path()) {
+        if Self::is_any_repo_leader_lock_held(&repo) {
             let lock_pid = repo
                 .read_daemon_lock_pid()
                 .or_else(|| repo.read_any_live_daemon_discovery().map(|d| d.pid));
@@ -2896,5 +2987,49 @@ mod tests {
         assert_eq!(err_status, "error");
         let err_code = err_code.unwrap();
         assert!(!err_code.contains(&secret), "secret leaked: {err_code}");
+    }
+
+    #[test]
+    fn format_concise_error_deduplicates_sqlite_suffix_and_preserves_context() {
+        #[derive(Debug)]
+        struct FakeSqliteLeaf(&'static str);
+        impl std::fmt::Display for FakeSqliteLeaf {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for FakeSqliteLeaf {}
+
+        #[derive(Debug)]
+        struct FakeSqliteOuter {
+            msg: &'static str,
+            src: FakeSqliteLeaf,
+        }
+        impl std::fmt::Display for FakeSqliteOuter {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.msg)
+            }
+        }
+        impl std::error::Error for FakeSqliteOuter {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.src)
+            }
+        }
+
+        let raw_lock = anyhow::Error::new(FakeSqliteOuter {
+            msg: "database is locked",
+            src: FakeSqliteLeaf("Error code 5: database is locked"),
+        });
+        assert_eq!(format_concise_error(&raw_lock), "database is locked");
+
+        let wrapped = anyhow::Error::new(FakeSqliteOuter {
+            msg: "attempt to write a readonly database",
+            src: FakeSqliteLeaf("Error code 8: attempt to write a readonly database"),
+        })
+        .context("failed to persist worktree index manifest");
+        assert_eq!(
+            format_concise_error(&wrapped),
+            "failed to persist worktree index manifest: attempt to write a readonly database"
+        );
     }
 }

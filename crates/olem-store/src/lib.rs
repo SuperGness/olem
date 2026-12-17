@@ -705,6 +705,13 @@ pub struct StoreHandle {
 
 impl StoreHandle {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_legacy_op_db(db_path, None)
+    }
+
+    pub fn open_with_legacy_op_db(
+        db_path: impl AsRef<Path>,
+        legacy_op_db: Option<(&Path, bool)>,
+    ) -> Result<Self> {
         let db_path = db_path.as_ref().to_path_buf();
         let target = if db_path.to_str() == Some(":memory:") {
             DbTarget::SharedMemory(format!(
@@ -722,6 +729,15 @@ impl StoreHandle {
             DbTarget::File(db_path.clone())
         };
         let mut conn = open_and_init_connection(&target)?;
+        if let Some((legacy_path, mark_complete)) = legacy_op_db
+            && let Err(err) = db_import_legacy_op_kv(&mut conn, legacy_path, mark_complete)
+        {
+            olem_proto::log_daemon_event(
+                "warn",
+                "legacy_db_op_migration_failed",
+                &format!("path={} error={err:#}", legacy_path.display()),
+            );
+        }
         let metrics = Arc::new(StoreMetrics::default());
         let writer_metrics = Arc::clone(&metrics);
         let (tx, mut rx) = mpsc::channel::<WriteJob>(256);
@@ -1077,6 +1093,17 @@ impl StoreHandle {
     pub async fn kv_get(&self, key: impl Into<String>) -> Result<Option<String>> {
         let k = key.into();
         self.with_reader(move |c| db_kv_get(c, &k)).await
+    }
+
+    pub async fn import_legacy_op_kv(
+        &self,
+        legacy_db_path: PathBuf,
+        mark_complete: bool,
+    ) -> Result<usize> {
+        self.submit_write(1024, move |conn| {
+            db_import_legacy_op_kv(conn, &legacy_db_path, mark_complete)
+        })
+        .await
     }
 
     pub async fn ast_get_batch(&self, keys: Vec<(String, String)>) -> Result<AstBlobMap> {
@@ -2326,6 +2353,74 @@ fn db_kv_get(conn: &CachedConn, key: &str) -> Result<Option<String>> {
         .prepare_cached("SELECT value FROM kv_store WHERE key = ?1")?
         .query_row(params![key], |r| r.get(0))
         .optional()?)
+}
+
+fn db_import_legacy_op_kv(
+    dst_conn: &mut CachedConn,
+    legacy_db_path: &Path,
+    mark_complete: bool,
+) -> Result<usize> {
+    let marker_key = format!(
+        "meta:migrated_op_kv:{}",
+        blake3_hex(legacy_db_path.to_string_lossy().as_bytes())
+    );
+    if db_kv_get(dst_conn, &marker_key)?.as_deref() == Some("1") {
+        return Ok(0);
+    }
+    let src_conn = Connection::open_with_flags(
+        legacy_db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .or_else(|_| {
+        Connection::open_with_flags(
+            legacy_db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+    })
+    .with_context(|| {
+        format!(
+            "failed to open legacy SQLite database {}",
+            legacy_db_path.display()
+        )
+    })?;
+    let _ = src_conn.busy_timeout(Duration::from_millis(250));
+    let has_kv: bool = src_conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kv_store')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let rows: Vec<(String, String, i64)> = if has_kv {
+        let mut stmt = src_conn.prepare(
+            "SELECT key, value, updated_at FROM kv_store WHERE key GLOB 'op:*' OR key GLOB 'op_fp:*' ORDER BY updated_at ASC, key ASC",
+        )?;
+        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    drop(src_conn);
+
+    let tx = ImmediateTxGuard::begin(dst_conn)?;
+    {
+        let mut upsert = tx.db.prepare_cached(
+            "INSERT INTO kv_store(key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at WHERE excluded.updated_at > kv_store.updated_at",
+        )?;
+        for (k, v, ts) in &rows {
+            upsert.execute(params![k, v, ts])?;
+        }
+        if mark_complete {
+            let now = now_unix_ms();
+            tx.db
+                .prepare_cached(
+                    "INSERT INTO kv_store(key, value, updated_at) VALUES (?1, '1', ?2) ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+                )?
+                .execute(params![&marker_key, now])?;
+        }
+    }
+    tx.commit()?;
+    Ok(rows.len())
 }
 
 fn ast_batch_in_sql<'a>(

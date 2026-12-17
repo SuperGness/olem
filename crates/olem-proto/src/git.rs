@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Strips Windows Win32 verbatim prefixes (`\\?\C:\...` and `\\?\UNC\server\share`) from a path string.
 pub fn strip_windows_verbatim_prefix_str(s: &str) -> Option<String> {
@@ -400,9 +403,334 @@ pub struct RepoIdentity {
     pub is_linked_worktree: bool,
 }
 
+static UNWRITABLE_WORKSPACE_COMMON_DIRS: OnceLock<
+    crate::sync_id::Lock<std::collections::HashSet<PathBuf>>,
+> = OnceLock::new();
+static WRITE_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unwritable_workspace_common_dirs()
+-> &'static crate::sync_id::Lock<std::collections::HashSet<PathBuf>> {
+    UNWRITABLE_WORKSPACE_COMMON_DIRS
+        .get_or_init(|| crate::sync_id::Lock::new(std::collections::HashSet::new()))
+}
+
+fn is_io_unwritable_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+fn is_existing_ancestor_unwritable(path: &Path) -> bool {
+    let Some(existing) = path.ancestors().find(|anc| fs::symlink_metadata(anc).is_ok()) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = CString::new(existing.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated path string; `access` is read-only.
+        let rc = unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return is_io_unwritable_error(&err)
+                || matches!(
+                    err.raw_os_error(),
+                    Some(libc::EACCES | libc::EROFS | libc::EPERM)
+                );
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        fs::metadata(existing).is_ok_and(|m| m.permissions().readonly())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = existing;
+        false
+    }
+}
+
+fn probe_dir_writable(dir: &Path) -> std::io::Result<()> {
+    let seq = WRITE_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".wprobe-{}-{seq}", std::process::id()));
+    let _file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Shared user-level cache root for Olem (`OLEM_CACHE_DIR` -> OS cache dir -> `temp_dir/olem-cache`).
+pub fn olem_cache_root() -> PathBuf {
+    if let Ok(d) = std::env::var("OLEM_CACHE_DIR")
+        && !d.trim().is_empty()
+    {
+        return PathBuf::from(d);
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(h) = std::env::var("HOME")
+        && !h.trim().is_empty()
+    {
+        return PathBuf::from(h).join("Library/Caches/olem");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(x) = std::env::var("XDG_CACHE_HOME")
+            && !x.trim().is_empty()
+        {
+            return PathBuf::from(x).join("olem");
+        }
+        if let Ok(h) = std::env::var("HOME")
+            && !h.trim().is_empty()
+        {
+            return PathBuf::from(h).join(".cache/olem");
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(l) = std::env::var("LOCALAPPDATA")
+        && !l.trim().is_empty()
+    {
+        return PathBuf::from(l).join("olem").join("cache");
+    }
+    std::env::temp_dir().join("olem-cache")
+}
+
+/// Parent directory for externalized non-Git workspace state (`<cache>/workspaces`),
+/// keeping SVN/Hg/P4 and non-Git directories completely free of `.olem-data` pollution.
+pub fn non_git_workspaces_root() -> PathBuf {
+    let primary = if let Ok(d) = std::env::var("OLEM_WORKSPACE_DATA_DIR")
+        && !d.trim().is_empty()
+    {
+        PathBuf::from(d)
+    } else {
+        olem_cache_root().join("workspaces")
+    };
+    if is_existing_ancestor_unwritable(&primary) {
+        return std::env::temp_dir().join("olem-workspaces");
+    }
+    primary
+}
+
+fn resolve_non_git_workspace_common_dir(repo_id: &str) -> PathBuf {
+    let prefix = &repo_id[..16];
+    let primary_common = non_git_workspaces_root().join(prefix);
+    let known_unwritable = unwritable_workspace_common_dirs()
+        .lock()
+        .contains(&primary_common);
+    if known_unwritable || is_existing_ancestor_unwritable(&primary_common.join("olem")) {
+        return std::env::temp_dir().join("olem-workspaces").join(prefix);
+    }
+    primary_common
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NonGitWorkspaceMeta {
+    worktree_root: PathBuf,
+    repo_id: String,
+    last_used_epoch_secs: u64,
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn write_non_git_workspace_meta(common_dir: &Path, worktree_root: &Path, repo_id: &str) {
+    let meta_path = common_dir.join("workspace.json");
+    if let Ok(m) = fs::metadata(&meta_path)
+        && let Ok(mod_t) = m.modified()
+        && mod_t.elapsed().is_ok_and(|d| d < Duration::from_secs(60))
+    {
+        return;
+    }
+    let meta = NonGitWorkspaceMeta {
+        worktree_root: worktree_root.to_path_buf(),
+        repo_id: repo_id.to_string(),
+        last_used_epoch_secs: current_unix_secs(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&meta) {
+        let tmp = common_dir.join(format!("workspace.json.tmp-{}", std::process::id()));
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = rename_with_windows_retry(&tmp, &meta_path);
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// Removes stale/orphaned externalized non-Git workspace state directories under
+/// `non_git_workspaces_root()`, skipping any entry that still has a live daemon PID.
+pub fn gc_stale_non_git_workspaces(max_scan: usize, max_age_secs: u64) -> usize {
+    gc_stale_non_git_workspaces_in(&non_git_workspaces_root(), None, max_scan, max_age_secs)
+}
+
+fn olem_dir_has_active_or_pending_tx(olem_dir: &Path) -> bool {
+    if LeaderLock::is_locked(olem_dir.join("daemon.lock")) {
+        return true;
+    }
+    match TxLock::is_held(olem_dir.join("tx.lock")) {
+        Ok(false) => {}
+        Ok(true) | Err(_) => return true,
+    }
+    let tx_dir = olem_dir.join("tx");
+    let entries = match fs::read_dir(&tx_dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let path = entry.path();
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let ext = path.extension().and_then(|e| e.to_str());
+        if matches!(ext, Some("journal" | "receipt"))
+            || fname.starts_with(".preparing-")
+            || fname.starts_with(".committed-")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn gc_stale_non_git_workspaces_in(
+    base_dir: &Path,
+    skip_repo_prefix: Option<&str>,
+    max_scan: usize,
+    max_age_secs: u64,
+) -> usize {
+    let Ok(rd) = fs::read_dir(base_dir) else {
+        return 0;
+    };
+    let now = current_unix_secs();
+    let mut removed = 0usize;
+    for entry in rd.flatten().take(max_scan) {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if let Some(skip) = skip_repo_prefix
+            && path.file_name().and_then(|n| n.to_str()) == Some(skip)
+        {
+            continue;
+        }
+        let meta_path = path.join("workspace.json");
+        let Ok(raw) = fs::read_to_string(&meta_path) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<NonGitWorkspaceMeta>(&raw) else {
+            continue;
+        };
+        // Never remove an entry that still has a live daemon process.
+        let olem_dir = path.join("olem");
+        let daemon_json = olem_dir.join("daemon.json");
+        if let Ok(d_raw) = fs::read_to_string(&daemon_json)
+            && let Ok(rec) = serde_json::from_str::<DaemonDiscoveryRecord>(&d_raw)
+            && is_pid_alive(rec.pid)
+        {
+            continue;
+        }
+        // Never remove an entry with an active leader/tx lock or pending recovery journals/receipts.
+        if olem_dir_has_active_or_pending_tx(&olem_dir) {
+            continue;
+        }
+        let missing_root = !meta.worktree_root.exists();
+        let expired = max_age_secs > 0
+            && now.saturating_sub(meta.last_used_epoch_secs) > max_age_secs;
+        if (missing_root || expired) && fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 impl RepoIdentity {
     pub fn olem_data_dir(&self) -> PathBuf {
         self.common_dir.join("olem")
+    }
+
+    /// Legacy `v0.1.10` in-tree state directory (`<worktree_root>/.olem-data/olem`) for non-Git
+    /// workspaces prior to externalizing non-Git workspace state under the user cache directory.
+    pub fn legacy_in_tree_olem_data_dir(&self) -> Option<PathBuf> {
+        (!self.is_git_repo).then(|| self.worktree_root.join(".olem-data").join("olem"))
+    }
+
+    /// Returns `<worktree_root>/.olem-data/olem` ONLY when that legacy directory already exists.
+    pub fn existing_legacy_in_tree_olem_data_dir(&self) -> Option<PathBuf> {
+        self.legacy_in_tree_olem_data_dir().filter(|d| d.is_dir())
+    }
+
+    /// Returns `<worktree_root>/.olem-data/olem/olem.db` ONLY when that legacy SQLite file exists.
+    pub fn existing_legacy_in_tree_db_path(&self) -> Option<PathBuf> {
+        self.existing_legacy_in_tree_olem_data_dir()
+            .map(|d| d.join("olem.db"))
+            .filter(|p| p.is_file())
+    }
+
+    /// Returns `(legacy_tx_lock_path, legacy_tx_dir)` ONLY when a legacy in-tree `.olem-data/olem/tx`
+    /// directory already exists on disk for this non-Git workspace (never creates `.olem-data`).
+    pub fn existing_legacy_in_tree_tx_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        let olem_dir = self.legacy_in_tree_olem_data_dir()?;
+        let tx_dir = olem_dir.join("tx");
+        tx_dir.is_dir().then(|| (olem_dir.join("tx.lock"), tx_dir))
+    }
+
+    /// Ensures `olem_data_dir()` exists and is writable on disk.
+    ///
+    /// For non-Git workspaces whose external cache directory is unwritable inside a strict OS
+    /// sandbox (`PermissionDenied` / `ReadOnlyFilesystem`), falls back cleanly to
+    /// `std::env::temp_dir()/olem-workspaces/<id>/olem` and updates `common_dir`/`git_dir` in place
+    /// so subsequent paths stay consistent.
+    pub fn ensure_olem_data_dir_in_place(&mut self) -> std::io::Result<PathBuf> {
+        let dir = self.olem_data_dir();
+        let prep_res = fs::create_dir_all(&dir).and_then(|()| {
+            if self.is_git_repo {
+                Ok(())
+            } else {
+                probe_dir_writable(&dir)
+            }
+        });
+        match prep_res {
+            Ok(()) => {}
+            Err(err) if !self.is_git_repo && is_io_unwritable_error(&err) => {
+                let fb_common = std::env::temp_dir()
+                    .join("olem-workspaces")
+                    .join(&self.repo_id[..16]);
+                if self.common_dir == fb_common {
+                    return Err(err);
+                }
+                unwritable_workspace_common_dirs()
+                    .lock()
+                    .insert(self.common_dir.clone());
+                self.common_dir = fb_common.clone();
+                self.git_dir = fb_common;
+                let fb_dir = self.olem_data_dir();
+                fs::create_dir_all(&fb_dir)?;
+                probe_dir_writable(&fb_dir)?;
+            }
+            Err(err) => return Err(err),
+        }
+        if !self.is_git_repo {
+            write_non_git_workspace_meta(&self.common_dir, &self.worktree_root, &self.repo_id);
+            static LAZY_GC_ONCE: OnceLock<()> = OnceLock::new();
+            let base = self.common_dir.parent().map(Path::to_path_buf);
+            let skip = self.repo_id[..16].to_string();
+            LAZY_GC_ONCE.get_or_init(move || {
+                if let Some(b) = base {
+                    let _ = gc_stale_non_git_workspaces_in(&b, Some(&skip), 32, 30 * 86_400);
+                }
+            });
+        }
+        Ok(self.olem_data_dir())
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -468,10 +796,8 @@ impl RepoIdentity {
         self.daemon_log_dir().join("daemon.log")
     }
 
-    /// Reads the live daemon discovery record for this repository regardless of `protocol_version`,
-    /// so upgrade, stop, and doctor paths can detect and retire an older-protocol daemon.
-    pub fn read_any_live_daemon_discovery(&self) -> Option<DaemonDiscoveryRecord> {
-        let raw = fs::read_to_string(self.daemon_info_path()).ok()?;
+    fn read_live_discovery_at(&self, info_path: &Path) -> Option<DaemonDiscoveryRecord> {
+        let raw = fs::read_to_string(info_path).ok()?;
         let rec: DaemonDiscoveryRecord = serde_json::from_str(&raw).ok()?;
         if rec.repo_id != self.repo_id || !is_pid_alive(rec.pid) {
             return None;
@@ -480,6 +806,16 @@ impl RepoIdentity {
             return None;
         }
         Some(rec)
+    }
+
+    /// Reads the live daemon discovery record for this repository regardless of `protocol_version`,
+    /// so upgrade, stop, and doctor paths can detect and retire an older-protocol daemon.
+    pub fn read_any_live_daemon_discovery(&self) -> Option<DaemonDiscoveryRecord> {
+        self.read_live_discovery_at(&self.daemon_info_path())
+            .or_else(|| {
+                self.legacy_in_tree_olem_data_dir()
+                    .and_then(|d| self.read_live_discovery_at(&d.join("daemon.json")))
+            })
     }
 
     pub fn read_live_daemon_discovery(&self) -> Option<DaemonDiscoveryRecord> {
@@ -1245,10 +1581,10 @@ pub fn discover_repo_fast(start: &Path) -> RepoIdentity {
     }
 
     let fallback_root = strip_workspace_plugin_dir(&canonical_start);
-    let fallback_common = fallback_root.join(".olem-data");
     let repo_id = blake3::hash(fallback_root.to_string_lossy().as_bytes())
         .to_hex()
         .to_string();
+    let fallback_common = resolve_non_git_workspace_common_dir(&repo_id);
     RepoIdentity {
         worktree_root: fallback_root,
         common_dir: fallback_common.clone(),
@@ -1318,6 +1654,92 @@ pub fn discover_gix_repo(start: &Path) -> Option<gix::Repository> {
 /// correctly resolving `common_dir` for both main repos and linked Git worktrees.
 pub fn discover_repo(start: &Path) -> RepoIdentity {
     discover_repo_fast(start)
+}
+
+fn collect_repo_index_rel_paths(
+    repo: &gix::Repository,
+    sub_root: &Path,
+    mount_prefix: Option<&str>,
+    out: &mut Vec<String>,
+) {
+    let Some(workdir) = repo.workdir() else {
+        return;
+    };
+    let canon_workdir = normalize_canon_path(workdir);
+    let sub_prefix: Option<String> = if paths_eq_platform(sub_root, &canon_workdir) {
+        None
+    } else if let Some(sub) = strip_prefix_platform(sub_root, &canon_workdir) {
+        if sub.as_os_str().is_empty() {
+            None
+        } else {
+            Some(format!("{}/", sub.to_string_lossy().replace('\\', "/")))
+        }
+    } else {
+        return;
+    };
+
+    let Ok(index) = repo.open_index() else {
+        return;
+    };
+    for entry in index.entries() {
+        let p_bytes: &[u8] = entry.path(&index).as_ref();
+        let Ok(raw_rel) = std::str::from_utf8(p_bytes) else {
+            continue;
+        };
+        let stripped = match sub_prefix.as_deref() {
+            Some(sp) => match raw_rel.strip_prefix(sp) {
+                Some(rest) => rest,
+                None => continue,
+            },
+            None => raw_rel,
+        };
+        if stripped.is_empty()
+            || stripped.split('/').any(|seg| {
+                seg == ".."
+                    || crate::workspace_filter::is_vcs_metadata_dir_name(seg)
+                    || crate::workspace_filter::is_olem_internal_dir_name(seg)
+            })
+        {
+            continue;
+        }
+        let full_rel = match mount_prefix {
+            Some(mp) => format!("{mp}/{stripped}"),
+            None => stripped.to_string(),
+        };
+        if out.last().is_some_and(|prev| prev == &full_rel) {
+            continue;
+        }
+        out.push(full_rel);
+    }
+}
+
+/// Returns slash-normalized workspace-relative paths of all files tracked in `.git/index`
+/// under `canon_root` (supporting both direct Git repos / subdirectories and multi-repo
+/// containers with nested Git subrepos). Excludes VCS metadata and `.olem-data` segments.
+pub fn collect_git_tracked_rel_paths(canon_root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(repo) = discover_gix_repo_isolated(canon_root)
+        && repo
+            .workdir()
+            .is_some_and(|wd| strip_prefix_platform(canon_root, &normalize_canon_path(wd)).is_some())
+    {
+        collect_repo_index_rel_paths(&repo, canon_root, None, &mut out);
+        return out;
+    }
+    let topo = crate::subrepo::discover_container_topology(canon_root);
+    for sub in &topo.subrepos {
+        if sub.vcs == crate::workspace_filter::VcsKind::Git
+            && let Some(sub_repo) = discover_gix_repo_isolated(&sub.abs_root)
+        {
+            collect_repo_index_rel_paths(
+                &sub_repo,
+                &normalize_canon_path(&sub.abs_root),
+                Some(&sub.rel_prefix),
+                &mut out,
+            );
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1461,5 +1883,195 @@ mod tests {
                 "{ok} should be allowed"
             );
         }
+    }
+
+    #[test]
+    fn non_git_workspace_externalizes_state_and_gcs_dead_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svn_ws = tmp.path().join("svn_project");
+        fs::create_dir_all(svn_ws.join(".svn/pristine")).unwrap();
+        fs::write(svn_ws.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let mut repo = discover_repo_fast(&svn_ws);
+        assert!(!repo.is_git_repo);
+        assert!(
+            !repo.common_dir.starts_with(&repo.worktree_root),
+            "non-git state must live outside workspace root, got {}",
+            repo.common_dir.display()
+        );
+        assert!(
+            !svn_ws.join(".olem-data").exists(),
+            "discover_repo_fast must never pollute SVN root with .olem-data"
+        );
+
+        let gc_base = tmp.path().join("gc_workspaces");
+        let dead_entry = gc_base.join("dead000011112222");
+        let live_entry = gc_base.join("live000011112222");
+        let active_daemon_entry = gc_base.join("daem000011112222");
+        fs::create_dir_all(dead_entry.join("olem")).unwrap();
+        fs::create_dir_all(live_entry.join("olem")).unwrap();
+        fs::create_dir_all(active_daemon_entry.join("olem")).unwrap();
+
+        write_non_git_workspace_meta(
+            &dead_entry,
+            &tmp.path().join("deleted_workspace_does_not_exist"),
+            "dead000011112222",
+        );
+        write_non_git_workspace_meta(&live_entry, &svn_ws, "live000011112222");
+        write_non_git_workspace_meta(
+            &active_daemon_entry,
+            &tmp.path().join("deleted_but_daemon_alive"),
+            "daem000011112222",
+        );
+        let live_rec = DaemonDiscoveryRecord {
+            repo_id: "daem000011112222".into(),
+            endpoint: String::new(),
+            pid: std::process::id(),
+            version: "0.1.0".into(),
+            protocol_version: crate::DAEMON_PROTOCOL_VERSION,
+            started_at_epoch_secs: 0,
+        };
+        fs::write(
+            active_daemon_entry.join("olem/daemon.json"),
+            serde_json::to_vec(&live_rec).unwrap(),
+        )
+        .unwrap();
+
+        let removed = gc_stale_non_git_workspaces_in(&gc_base, None, 32, 30 * 86_400);
+        assert_eq!(removed, 1);
+        assert!(!dead_entry.exists(), "dead entry must be pruned");
+        assert!(live_entry.exists(), "existing workspace entry must remain");
+        assert!(
+            active_daemon_entry.exists(),
+            "entry with live daemon PID must never be pruned"
+        );
+
+        // Verify ensure_olem_data_dir_in_place keeps SVN working copy clean.
+        repo.common_dir = gc_base.join(&repo.repo_id[..16]);
+        repo.git_dir = repo.common_dir.clone();
+        let data_dir = repo.ensure_olem_data_dir_in_place().unwrap();
+        assert!(data_dir.is_dir());
+        assert!(repo.common_dir.join("workspace.json").is_file());
+        assert!(!svn_ws.join(".olem-data").exists());
+    }
+
+    #[test]
+    fn gc_preserves_expired_non_git_workspace_with_pending_tx_or_held_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live_ws = tmp.path().join("still_exists_ws");
+        fs::create_dir_all(&live_ws).unwrap();
+
+        let gc_base = tmp.path().join("gc_tx_base");
+        let clean_expired = gc_base.join("aaaa000011112222");
+        let journal_expired = gc_base.join("bbbb000011112222");
+        let locked_expired = gc_base.join("cccc000011112222");
+        fs::create_dir_all(clean_expired.join("olem")).unwrap();
+        fs::create_dir_all(journal_expired.join("olem/tx")).unwrap();
+        fs::create_dir_all(locked_expired.join("olem")).unwrap();
+
+        for (dir, id) in [
+            (&clean_expired, "aaaa000011112222"),
+            (&journal_expired, "bbbb000011112222"),
+            (&locked_expired, "cccc000011112222"),
+        ] {
+            let meta = NonGitWorkspaceMeta {
+                worktree_root: live_ws.clone(),
+                repo_id: id.to_string(),
+                last_used_epoch_secs: 1,
+            };
+            fs::write(
+                dir.join("workspace.json"),
+                serde_json::to_vec(&meta).unwrap(),
+            )
+            .unwrap();
+        }
+        fs::write(
+            journal_expired.join("olem/tx/prepared-crash.journal"),
+            b"pending",
+        )
+        .unwrap();
+        let _held_tx = TxLock::acquire(
+            locked_expired.join("olem/tx.lock"),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+        let removed = gc_stale_non_git_workspaces_in(&gc_base, None, 32, 30 * 86_400);
+        assert_eq!(removed, 1, "only the clean expired workspace should be pruned");
+        assert!(!clean_expired.exists());
+        assert!(
+            journal_expired.exists(),
+            "expired workspace with pending recovery journal must be preserved"
+        );
+        assert!(
+            locked_expired.exists(),
+            "expired workspace with active TxLock must be preserved"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_workspace_subdir_fallback_does_not_redirect_writable_sibling() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shared_base = tmp.path().join("shared_workspaces");
+        let ws_a = tmp.path().join("ws_a");
+        let ws_b = tmp.path().join("ws_b");
+        fs::create_dir_all(&shared_base).unwrap();
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+
+        let mut repo_a = discover_repo_fast(&ws_a);
+        let mut repo_b = discover_repo_fast(&ws_b);
+        let state_a = shared_base.join(&repo_a.repo_id[..16]);
+        let state_b = shared_base.join(&repo_b.repo_id[..16]);
+        repo_a.common_dir = state_a.clone();
+        repo_a.git_dir = state_a.clone();
+        repo_b.common_dir = state_b.clone();
+        repo_b.git_dir = state_b.clone();
+
+        repo_a.ensure_olem_data_dir_in_place().unwrap();
+        repo_b.ensure_olem_data_dir_in_place().unwrap();
+
+        let olem_a = state_a.join("olem");
+        fs::set_permissions(&olem_a, fs::Permissions::from_mode(0o555)).unwrap();
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(olem_a.clone());
+
+        if probe_dir_writable(&olem_a).is_ok() {
+            // Running as root where 0555 remains writable.
+            return;
+        }
+
+        // Workspace A falls back to temp_dir()/olem-workspaces/<id_a>.
+        let fb_a = repo_a.ensure_olem_data_dir_in_place().unwrap();
+        assert!(
+            fb_a.starts_with(std::env::temp_dir().join("olem-workspaces")),
+            "expected workspace A to fall back to temp dir, got {}",
+            fb_a.display()
+        );
+        assert!(
+            unwritable_workspace_common_dirs()
+                .lock()
+                .contains(&state_a),
+            "workspace A state dir must be recorded individually"
+        );
+        assert!(
+            !unwritable_workspace_common_dirs()
+                .lock()
+                .contains(&shared_base),
+            "shared parent workspaces root must NOT be poisoned"
+        );
+
+        // Workspace B must stay on its original writable state directory.
+        let dir_b = repo_b.ensure_olem_data_dir_in_place().unwrap();
+        assert_eq!(repo_b.common_dir, state_b);
+        assert_eq!(dir_b, state_b.join("olem"));
     }
 }

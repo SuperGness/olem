@@ -10,7 +10,9 @@ pub mod proc_exec;
 pub mod protocol;
 pub mod segmented_csr;
 pub mod sensitive;
+pub mod subrepo;
 pub mod sync_id;
+pub mod workspace_filter;
 
 pub use arena_csr::{
     CompactEdge, CompactExport, CsrSemanticGraph, EncodedSegment, ReadOnlyMmap, SegmentedDeltaPlan,
@@ -19,19 +21,24 @@ pub use arena_csr::{
 };
 pub use encoding::{DecodedFile, LineEnding, read_regular_file, read_regular_file_with_metadata};
 pub use flight_log::{
-    FlightEntry, init_flight_log_file, log_daemon_event, next_req_id, now_epoch_ms, recent_flights,
-    record_flight,
+    DiskIoBucket, DiskIoCounters, DiskIoThreadGuard, FlightEntry, attach_disk_io_bucket,
+    current_disk_io_bucket, init_flight_log_file, log_daemon_event, next_req_id, now_epoch_ms,
+    recent_flights, record_disk_read, record_disk_skip_binary, record_disk_skip_oversize,
+    record_disk_write, record_flight, snapshot_disk_io, spawn_blocking_with_disk_io,
+    with_request_disk_io,
 };
 pub use git::{
     DaemonDiscoveryRecord, LeaderLock, ProcessIdentity, RepoIdentity, TxLock,
-    capture_process_identity, current_parent_pid, discover_gix_repo, discover_gix_repo_isolated,
-    discover_repo, discover_repo_fast, has_ntfs_ads_str, has_windows_reserved_device_name,
+    capture_process_identity, collect_git_tracked_rel_paths, current_parent_pid,
+    discover_gix_repo, discover_gix_repo_isolated,
+    discover_repo, discover_repo_fast, gc_stale_non_git_workspaces,
+    gc_stale_non_git_workspaces_in, has_ntfs_ads_str, has_windows_reserved_device_name,
     is_drive_relative_path, is_pid_alive, is_same_process_alive, is_user_home_dir,
-    is_user_home_dir_with_home, normalize_canon_path, parse_file_uri_or_path,
-    parse_file_uri_str_for_platform, paths_eq_platform, query_file_os_identity,
-    remove_file_with_windows_retry, rename_with_windows_retry, strip_prefix_platform,
-    strip_windows_verbatim_prefix, strip_windows_verbatim_prefix_str, terminate_pid_gracefully,
-    try_normalize_canon_path, user_home_dir,
+    is_user_home_dir_with_home, non_git_workspaces_root, normalize_canon_path, olem_cache_root,
+    parse_file_uri_or_path, parse_file_uri_str_for_platform, paths_eq_platform,
+    query_file_os_identity, remove_file_with_windows_retry, rename_with_windows_retry,
+    strip_prefix_platform, strip_windows_verbatim_prefix, strip_windows_verbatim_prefix_str,
+    terminate_pid_gracefully, try_normalize_canon_path, user_home_dir,
 };
 pub use grammar::GrammarId;
 pub use ipc::{
@@ -54,7 +61,22 @@ pub use proc_exec::{
 };
 pub use protocol::*;
 pub use sensitive::is_sensitive_path;
+pub use subrepo::{
+    ContainerTopology, DiscoveredSubrepo, detect_manifest_toolchain, discover_container_topology,
+    discover_nested_manifest_roots, invalidate_container_topology_cache,
+};
 pub use sync_id::{Lock, RwLock, TempDirGuard, next_unique_id};
+pub use workspace_filter::{
+    VCS_METADATA_DIRS, VcsKind, WorkspaceIgnoreConfig, detect_vcs_kind, has_any_vcs_marker,
+    has_cachedir_tag, is_agent_host_dir_name, is_editor_config_dir_name,
+    is_fingerprint_candidate_dir_name, is_fingerprint_noise_dir, is_junk_file_name,
+    is_olem_internal_dir_name, is_os_or_editor_transient_file_name, is_unambiguous_noise_dir_name,
+    is_unambiguous_non_editable_dir_name, is_vcs_metadata_dir_name, load_workspace_ignore_config,
+    load_workspace_ignore_config_from_paths, path_explicitly_enters, protected_edit_ancestor_dir,
+    rel_path_explicitly_enters, resolve_global_gitignore, resolve_global_gitignore_candidates,
+    root_has_gitignore_coverage, should_prune_verify_snapshot_entry, should_prune_walk_dir,
+    should_prune_walk_dir_with_config, should_prune_walk_entry, subtree_has_gitignore_coverage,
+};
 pub fn user_config_candidates() -> Vec<std::path::PathBuf> {
     let mut candidates = Vec::new();
     for (var, sub) in [

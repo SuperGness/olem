@@ -158,9 +158,11 @@ where
         .or_else(|| crate::fswatch::ensure_root_watcher(&canon_root, None))
         .unwrap_or(0);
 
+    let io_bucket = olem_proto::current_disk_io_bucket();
     let classified: Vec<(String, [u8; 32], bool, bool)> = walked
         .par_iter()
         .filter_map(|e| {
+            let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
             let rel = norm_rel_cow(&e.rel_path);
             let cfg = is_config(rel.as_ref());
             let src = is_source(rel.as_ref());
@@ -247,9 +249,11 @@ pub(crate) fn load_matching_sources<FSrc>(
 where
     FSrc: Fn(&str) -> bool + Sync,
 {
+    let io_bucket = olem_proto::current_disk_io_bucket();
     let mut out: Vec<(String, Arc<str>)> = walked
         .par_iter()
         .filter_map(|e| {
+            let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
             let rel = norm_rel_cow(&e.rel_path);
             if !is_source(rel.as_ref()) {
                 return None;
@@ -293,9 +297,11 @@ where
     FParse: Fn(&str, &str) -> T + Sync,
 {
     type FileParseResult<T> = (String, Arc<T>, Option<[u8; 32]>);
+    let io_bucket = olem_proto::current_disk_io_bucket();
     let mut items: Vec<FileParseResult<T>> = walked
         .par_iter()
         .filter_map(|e| {
+            let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
             let rel_cow = norm_rel_cow(&e.rel_path);
             if !is_source(rel_cow.as_ref()) {
                 return None;

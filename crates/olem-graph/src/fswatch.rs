@@ -31,7 +31,10 @@ pub(crate) enum WatchDelta {
     },
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 struct WatchRing {
     base_seq: u64,
     next_seq: u64,
@@ -41,7 +44,10 @@ struct WatchRing {
     records: VecDeque<WatchEventRecord>,
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 impl WatchRing {
     fn new() -> Self {
         Self {
@@ -93,10 +99,16 @@ impl WatchRing {
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 const MAX_PENDING_DIR_PREFIXES: usize = 64;
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 #[derive(Debug, PartialEq, Eq)]
 enum WatchVerdict {
     Accept,
@@ -104,14 +116,20 @@ enum WatchVerdict {
     Overflow,
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 #[derive(Default)]
 struct DirFilter {
     known_dirs: Option<HashSet<PathBuf>>,
     pending_dir_prefixes: Vec<PathBuf>,
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 impl DirFilter {
     fn set_known<'a>(&mut self, dirs: impl Iterator<Item = &'a Path>) {
         self.known_dirs = Some(dirs.map(Path::to_path_buf).collect());
@@ -140,7 +158,7 @@ impl DirFilter {
             }
             return WatchVerdict::Accept;
         }
-        if is_ignore_file && abs_path == canon_root.join(".git").join("info").join("exclude") {
+        if is_ignore_file && is_git_info_exclude_path(canon_root, abs_path) {
             return WatchVerdict::Accept;
         }
         if self
@@ -162,7 +180,10 @@ impl DirFilter {
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 struct WatchSharedState {
     canon_root: PathBuf,
     healthy: AtomicBool,
@@ -173,7 +194,10 @@ struct WatchSharedState {
     dropped: AtomicU64,
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 impl WatchSharedState {
     fn new(canon_root: PathBuf, healthy: bool) -> Self {
         Self {
@@ -212,30 +236,66 @@ impl WatchSharedState {
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+fn is_git_info_exclude_path(canon_root: &Path, abs_path: &Path) -> bool {
+    let Ok(rel) = abs_path.strip_prefix(canon_root) else {
+        return false;
+    };
+    let comps: Vec<_> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    comps.len() >= 3
+        && comps[comps.len() - 3] == ".git"
+        && comps[comps.len() - 2] == "info"
+        && comps[comps.len() - 1] == "exclude"
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 fn should_ignore_watched_path(canon_root: &Path, abs_path: &Path) -> (bool, bool) {
     let Ok(rel) = abs_path.strip_prefix(canon_root) else {
         return (true, false);
     };
-    let mut comps = rel.components();
-    if let Some(first) = comps.next() {
-        let s = first.as_os_str().to_string_lossy();
-        if s == ".olem-data" || s == "node_modules" {
-            return (true, false);
-        }
+    let comps: Vec<_> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        let s = comp.as_ref();
         if s == ".git" {
-            let rel_norm = rel.to_string_lossy().replace('\\', "/");
-            if rel_norm == ".git/info/exclude" {
+            let tail = &comps[idx + 1..];
+            if tail.len() == 2 && tail[0] == "info" && tail[1] == "exclude" {
                 return (false, true);
             }
             return (true, false);
         }
+        if olem_proto::is_vcs_metadata_dir_name(s)
+            || olem_proto::is_olem_internal_dir_name(s)
+            || s == "node_modules"
+            || olem_proto::is_agent_host_dir_name(s)
+            || olem_proto::is_unambiguous_noise_dir_name(s)
+        {
+            return (true, false);
+        }
+    }
+    if comps.len() == 2 && comps[0] == ".olem" && comps[1] == "config.toml" {
+        return (false, true);
     }
     let fname = abs_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if fname.starts_with(".olem-tmp-") || fname.starts_with(".olem-rb-") {
+    if fname.starts_with(".olem-tmp-")
+        || fname.starts_with(".olem-rb-")
+        || (fname.starts_with(".olem-atomic-stage-") && fname.ends_with(".tmp"))
+        || (olem_proto::is_junk_file_name(fname) && !olem_proto::is_sensitive_path(abs_path))
+    {
         return (true, false);
     }
-    let is_ignore = matches!(fname, ".gitignore" | ".ignore" | "exclude");
+    let is_ignore = matches!(fname, ".gitignore" | ".ignore" | "exclude" | "CACHEDIR.TAG");
     (false, is_ignore)
 }
 
@@ -420,9 +480,23 @@ mod platform {
     unsafe impl Send for PlatformWatcher {}
     unsafe impl Sync for PlatformWatcher {}
 
+    fn is_local_mount(root: &Path) -> bool {
+        let Ok(c_root) = std::ffi::CString::new(root.as_os_str().as_encoded_bytes()) else {
+            return true;
+        };
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c_root.as_ptr(), &mut st) } != 0 {
+            return true;
+        }
+        st.f_flags & (libc::MNT_LOCAL as u32) != 0
+    }
+
     impl PlatformWatcher {
         pub fn start(canon_root: &Path, dirs: Option<&[(PathBuf, FileStamp)]>) -> Option<Self> {
             let root_str = canon_root.to_str()?;
+            if !is_local_mount(canon_root) {
+                return None;
+            }
             let shared = Arc::new(WatchSharedState::new(canon_root.to_path_buf(), true));
             if let Some(d) = dirs {
                 shared.set_known_dirs(d);
@@ -544,8 +618,38 @@ mod platform {
         inner: Mutex<LinuxInotifyInner>,
     }
 
+    pub(super) fn fs_magic_distrusts_events(magic: i64) -> bool {
+        matches!(
+            magic,
+            0x6969
+                | 0x517B
+                | 0xFF53_4D42
+                | 0xFE53_4D42
+                | 0x0102_1997
+                | 0x6573_5546
+                | 0x5346_414F
+                | 0x00C3_6400
+                | 0x0BD0_0BD0
+                | 0x786F_4256
+        )
+    }
+
+    fn root_on_untrusted_fs(root: &Path) -> bool {
+        let Ok(c_root) = CString::new(root.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c_root.as_ptr(), &mut st) } != 0 {
+            return false;
+        }
+        fs_magic_distrusts_events((st.f_type as i64) & 0xFFFF_FFFF)
+    }
+
     impl PlatformWatcher {
         pub fn start(canon_root: &Path, dirs: Option<&[(PathBuf, FileStamp)]>) -> Option<Self> {
+            if root_on_untrusted_fs(canon_root) {
+                return None;
+            }
             let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
             if fd < 0 {
                 return None;
@@ -730,7 +834,309 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_notify_records(buf: &[u8]) -> Option<Vec<(u32, String)>> {
+    const HEADER: usize = 12;
+    let word = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(
+            buf.get(at..at.checked_add(4)?)?.try_into().ok()?,
+        ))
+    };
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    loop {
+        if !off.is_multiple_of(4) {
+            return None;
+        }
+        let (next, action, name_len) = (word(off)?, word(off + 4)?, word(off + 8)? as usize);
+        if name_len % 2 != 0 {
+            return None;
+        }
+        let name_start = off + HEADER;
+        let name = buf.get(name_start..name_start.checked_add(name_len)?)?;
+        let units: Vec<u16> = name
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        out.push((action, String::from_utf16(&units).ok()?));
+        if next == 0 {
+            return Some(out);
+        }
+        let next = next as usize;
+        if !next.is_multiple_of(4) || next < HEADER + name_len {
+            return None;
+        }
+        off = off.checked_add(next)?;
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use std::mem::ManuallyDrop;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME,
+        FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+        FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME,
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, GetVolumePathNameW,
+        OPEN_EXISTING, ReadDirectoryChangesW,
+    };
+    use windows_sys::Win32::System::IO::{
+        CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
+    };
+
+    const DRIVE_REMOTE: u32 = 4;
+    const NOTIFY_BUF_WORDS: usize = 16 * 1024;
+    const NOTIFY_BUF_BYTES: usize = NOTIFY_BUF_WORDS * 4;
+    const MAX_DRAIN_ITERATIONS: usize = 256;
+
+    struct WinInner {
+        dir: HANDLE,
+        port: HANDLE,
+        overlapped: ManuallyDrop<Box<OVERLAPPED>>,
+        buf: ManuallyDrop<Box<[u32; NOTIFY_BUF_WORDS]>>,
+        armed: bool,
+        rel_dirs: HashMap<String, PathBuf>,
+    }
+
+    pub(super) struct PlatformWatcher {
+        pub shared: Arc<WatchSharedState>,
+        inner: Mutex<WinInner>,
+    }
+
+    // SAFETY: the raw handles/buffers are only touched under `inner`'s lock; HANDLEs are process-wide.
+    unsafe impl Send for PlatformWatcher {}
+    unsafe impl Sync for PlatformWatcher {}
+
+    fn wide_path(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    fn is_remote_drive(root: &Path) -> bool {
+        let wide = wide_path(root);
+        let mut volume = [0u16; 1024];
+        unsafe {
+            GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) != 0
+                && GetDriveTypeW(volume.as_ptr()) == DRIVE_REMOTE
+        }
+    }
+
+    fn rel_key(canon_root: &Path, dir: &Path) -> Option<String> {
+        let rel = dir.strip_prefix(canon_root).ok()?;
+        let parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect();
+        Some(parts.join("\\"))
+    }
+
+    impl WinInner {
+        fn arm(&mut self) -> bool {
+            **self.overlapped = unsafe { std::mem::zeroed() };
+            let mut returned = 0u32;
+            let ok = unsafe {
+                ReadDirectoryChangesW(
+                    self.dir,
+                    self.buf.as_mut_ptr().cast(),
+                    NOTIFY_BUF_BYTES as u32,
+                    1,
+                    FILE_NOTIFY_CHANGE_FILE_NAME
+                        | FILE_NOTIFY_CHANGE_DIR_NAME
+                        | FILE_NOTIFY_CHANGE_SIZE
+                        | FILE_NOTIFY_CHANGE_LAST_WRITE
+                        | FILE_NOTIFY_CHANGE_CREATION,
+                    &mut returned,
+                    &mut **self.overlapped,
+                    None,
+                )
+            };
+            self.armed = ok != 0;
+            self.armed
+        }
+
+        fn close(&mut self) {
+            if self.dir != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.dir);
+                    CloseHandle(self.port);
+                }
+                self.dir = INVALID_HANDLE_VALUE;
+                self.port = null_mut();
+            }
+        }
+    }
+
+    impl PlatformWatcher {
+        pub fn start(canon_root: &Path, dirs: Option<&[(PathBuf, FileStamp)]>) -> Option<Self> {
+            if is_remote_drive(canon_root) {
+                return None;
+            }
+            let wide = wide_path(canon_root);
+            let dir = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_LIST_DIRECTORY,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                    null_mut(),
+                )
+            };
+            if dir == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let port = unsafe { CreateIoCompletionPort(dir, null_mut(), 0, 1) };
+            if port.is_null() {
+                unsafe { CloseHandle(dir) };
+                return None;
+            }
+            let watcher = Self {
+                shared: Arc::new(WatchSharedState::new(canon_root.to_path_buf(), true)),
+                inner: Mutex::new(WinInner {
+                    dir,
+                    port,
+                    overlapped: ManuallyDrop::new(Box::new(unsafe { std::mem::zeroed() })),
+                    buf: ManuallyDrop::new(Box::new([0u32; NOTIFY_BUF_WORDS])),
+                    armed: false,
+                    rel_dirs: HashMap::new(),
+                }),
+            };
+            if !watcher.inner.lock().arm() {
+                return None;
+            }
+            if let Some(d) = dirs {
+                watcher.update_dirs(d);
+            }
+            Some(watcher)
+        }
+
+        pub fn update_dirs(&self, dirs: &[(PathBuf, FileStamp)]) {
+            self.shared.set_known_dirs(dirs);
+            self.inner.lock().rel_dirs = dirs
+                .iter()
+                .filter_map(|(p, _)| Some((rel_key(&self.shared.canon_root, p)?, p.clone())))
+                .collect();
+        }
+
+        pub fn sync_pending(&self) {
+            if !self.shared.healthy.load(Ordering::Acquire) {
+                return;
+            }
+            let root = &self.shared.canon_root;
+            let mut pending: Vec<(PathBuf, bool, bool)> = Vec::new();
+            let mut overflow = false;
+            {
+                let mut g = self.inner.lock();
+                let mut iterations = 0usize;
+                while !overflow {
+                    iterations += 1;
+                    if iterations > MAX_DRAIN_ITERATIONS {
+                        overflow = true;
+                        break;
+                    }
+                    let (mut bytes, mut key, mut ov) = (0u32, 0usize, null_mut::<OVERLAPPED>());
+                    let ok = unsafe {
+                        GetQueuedCompletionStatus(g.port, &mut bytes, &mut key, &mut ov, 0)
+                    };
+                    if ok == 0 && ov.is_null() {
+                        break;
+                    }
+                    g.armed = false;
+                    let bytes = bytes as usize;
+                    let records = (ok != 0 && bytes > 0 && bytes <= NOTIFY_BUF_BYTES)
+                        .then(|| {
+                            let raw: &[u8] = unsafe {
+                                std::slice::from_raw_parts(g.buf.as_ptr().cast::<u8>(), bytes)
+                            };
+                            parse_notify_records(raw)
+                        })
+                        .flatten();
+                    let Some(records) = records else {
+                        overflow = true;
+                        if !g.arm() {
+                            self.shared.healthy.store(false, Ordering::Release);
+                            g.close();
+                        }
+                        break;
+                    };
+                    for (action, rel) in records {
+                        let (parent, leaf) = rel.rsplit_once('\\').unwrap_or(("", rel.as_str()));
+                        let abs = match g.rel_dirs.get(&parent.to_lowercase()) {
+                            Some(known) => known.join(leaf),
+                            None => root.join(&rel),
+                        };
+                        let (ignore, is_ign) = should_ignore_watched_path(root, &abs);
+                        if ignore {
+                            continue;
+                        }
+                        let created =
+                            matches!(action, FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME);
+                        let is_structural = created
+                            || matches!(action, FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME);
+                        match self
+                            .shared
+                            .filter_event(&abs, created && abs.is_dir(), is_ign)
+                        {
+                            WatchVerdict::Accept => pending.push((abs, is_structural, is_ign)),
+                            WatchVerdict::Drop => {}
+                            WatchVerdict::Overflow => {
+                                overflow = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !g.arm() {
+                        self.shared.healthy.store(false, Ordering::Release);
+                        g.close();
+                        break;
+                    }
+                }
+            }
+
+            if !overflow && pending.is_empty() {
+                return;
+            }
+            let mut rguard = self.shared.ring.lock();
+            if overflow {
+                rguard.mark_overflow();
+            } else {
+                for (p, st, ign) in pending {
+                    rguard.push_event(p, st, ign);
+                }
+            }
+        }
+    }
+
+    impl Drop for PlatformWatcher {
+        fn drop(&mut self) {
+            self.shared.healthy.store(false, Ordering::Relaxed);
+            let mut g = self.inner.lock();
+            let mut drained = true;
+            if g.armed && g.dir != INVALID_HANDLE_VALUE {
+                unsafe { CancelIoEx(g.dir, null()) };
+                let (mut bytes, mut key, mut ov) = (0u32, 0usize, null_mut::<OVERLAPPED>());
+                let ok = unsafe {
+                    GetQueuedCompletionStatus(g.port, &mut bytes, &mut key, &mut ov, 1000)
+                };
+                drained = ok != 0 || !ov.is_null();
+            }
+            if drained {
+                unsafe {
+                    ManuallyDrop::drop(&mut g.overlapped);
+                    ManuallyDrop::drop(&mut g.buf);
+                }
+            }
+            g.close();
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod platform {
     use super::*;
 
@@ -761,6 +1167,13 @@ pub(crate) fn ensure_root_watcher(
     canon_root: &Path,
     dirs: Option<&[(PathBuf, FileStamp)]>,
 ) -> Option<u64> {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    if *DISABLED.get_or_init(|| {
+        std::env::var("OLEM_DISABLE_FSWATCH")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    }) {
+        return None;
+    }
     let existing = {
         let guard = watcher_registry().lock();
         guard.get(canon_root).cloned()
@@ -878,7 +1291,86 @@ pub(crate) fn query_watch_delta(canon_root: &Path, since_seq: u64) -> WatchDelta
     WatchDelta::Events { latest_seq, events }
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(test)]
+mod notify_parser_tests {
+    use super::parse_notify_records;
+
+    fn record(next: u32, action: u32, name: &str) -> Vec<u8> {
+        let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut out = Vec::new();
+        out.extend(next.to_le_bytes());
+        out.extend(action.to_le_bytes());
+        out.extend((units.len() as u32).to_le_bytes());
+        out.extend(units);
+        out
+    }
+
+    #[test]
+    fn parses_chained_records() {
+        let mut first = record(0, 1, "sub\\a.rs");
+        let next = first.len().next_multiple_of(4);
+        first.resize(next, 0);
+        first[..4].copy_from_slice(&(next as u32).to_le_bytes());
+        first.extend(record(0, 3, "b.rs"));
+        assert_eq!(
+            parse_notify_records(&first).unwrap(),
+            [(1, "sub\\a.rs".to_string()), (3, "b.rs".to_string())]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_buffers() {
+        assert!(parse_notify_records(&[]).is_none());
+        assert!(parse_notify_records(&record(0, 1, "a.rs")[..14]).is_none());
+        let mut overlong = record(0, 1, "a.rs");
+        overlong[8..12].copy_from_slice(&64u32.to_le_bytes());
+        assert!(parse_notify_records(&overlong).is_none());
+        let mut odd = record(0, 1, "a.rs");
+        odd[8..12].copy_from_slice(&7u32.to_le_bytes());
+        assert!(parse_notify_records(&odd).is_none());
+        let mut past_end = record(4096, 1, "a.rs");
+        past_end.extend([0u8; 8]);
+        assert!(parse_notify_records(&past_end).is_none());
+        let mut unaligned = record(10, 1, "a.rs");
+        unaligned.extend([0u8; 16]);
+        assert!(parse_notify_records(&unaligned).is_none());
+        let mut overlapping = record(12, 1, "a.rs");
+        overlapping.extend([0u8; 16]);
+        assert!(parse_notify_records(&overlapping).is_none());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_fs_magic_tests {
+    #[test]
+    fn network_and_fuse_filesystems_are_distrusted() {
+        for magic in [
+            0x6969,
+            0x517B,
+            0xFF53_4D42,
+            0xFE53_4D42,
+            0x0102_1997,
+            0x6573_5546,
+            0x5346_414F,
+            0x00C3_6400,
+            0x0BD0_0BD0,
+            0x786F_4256,
+        ] {
+            assert!(
+                super::platform::fs_magic_distrusts_events(magic),
+                "{magic:#x}"
+            );
+        }
+        for magic in [0xEF53, 0x0102_1994, 0x5846_5342, 0x9123_683E] {
+            assert!(
+                !super::platform::fs_magic_distrusts_events(magic),
+                "{magic:#x}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
 mod tests {
     use super::*;
     use std::fs;
@@ -936,6 +1428,58 @@ mod tests {
         assert!(
             !events_got.is_empty(),
             "expected FSEvents delivery within 400ms"
+        );
+    }
+
+    #[test]
+    fn watcher_filter_prunes_nested_vcs_and_noise_but_keeps_nested_git_exclude() {
+        let root = PathBuf::from("/tmp/container_ws");
+
+        assert_eq!(
+            should_ignore_watched_path(&root, &root.join("backend/.git/objects/aa/bb")),
+            (true, false)
+        );
+        assert_eq!(
+            should_ignore_watched_path(&root, &root.join("backend/.git/info/exclude")),
+            (false, true)
+        );
+        assert_eq!(
+            should_ignore_watched_path(&root, &root.join("legacy/.svn/pristine/ab/abcd.svn-base")),
+            (true, false)
+        );
+        assert_eq!(
+            should_ignore_watched_path(&root, &root.join("frontend/node_modules/pkg/index.js")),
+            (true, false)
+        );
+        assert_eq!(
+            should_ignore_watched_path(&root, &root.join("ml/__pycache__/mod.cpython-312.pyc")),
+            (true, false)
+        );
+        assert_eq!(
+            should_ignore_watched_path(&root, &root.join("backend/src/main.rs")),
+            (false, false)
+        );
+
+        let mut filter = DirFilter::default();
+        let known = [root.clone(), root.join("backend")];
+        filter.set_known(known.iter().map(PathBuf::as_path));
+        assert_eq!(
+            filter.judge(
+                &root,
+                &root.join("backend/.git/info/exclude"),
+                false,
+                true
+            ),
+            WatchVerdict::Accept
+        );
+        assert_eq!(
+            filter.judge(
+                &root,
+                &root.join("backend/.git/index.lock"),
+                false,
+                false
+            ),
+            WatchVerdict::Drop
         );
     }
 }

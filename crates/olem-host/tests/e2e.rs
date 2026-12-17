@@ -5094,3 +5094,289 @@ async fn line_edit_uses_rev_from_slice_header_and_rejects_stale_rev() {
     assert_eq!(fs::read_to_string(root.join("notes.rs")).unwrap(), after);
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn non_git_upgrade_recovers_legacy_in_tree_tx_under_legacy_lock() {
+    let dir = short_tempdir("olem-leg-tx-");
+    let ws = dir.path().join("non_git_ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("a.txt"), "orig-a\n").unwrap();
+    fs::write(ws.join("b.txt"), "orig-b\n").unwrap();
+
+    // Simulate a v0.1.10 multi-file edit crashing mid-write with journal under `.olem-data/olem/tx`.
+    let legacy_olem = ws.join(".olem-data/olem");
+    let legacy_tx = legacy_olem.join("tx");
+    let crash_req = ApplyRequest {
+        edits: vec![
+            FileEdit::ReplaceBlocks {
+                path: "a.txt".into(),
+                blocks: vec![olem_proto::TextBlock {
+                    target: "orig-a".into(),
+                    replacement: "partial-a".into(),
+                    start_line: None,
+                    end_line: None,
+                    replace_all: false,
+                }],
+                rev: None,
+            },
+            FileEdit::ReplaceBlocks {
+                path: "b.txt".into(),
+                blocks: vec![olem_proto::TextBlock {
+                    target: "orig-b".into(),
+                    replacement: "partial-b".into(),
+                    start_line: None,
+                    end_line: None,
+                    replace_all: false,
+                }],
+                rev: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let crash_after_first = |idx: usize, _: &str| -> anyhow::Result<()> {
+        anyhow::ensure!(idx != 0, "simulated v0.1.10 mid-write crash");
+        Ok(())
+    };
+    olem_edit::apply_edits_with_tx_and_hook(
+        &ws,
+        Some(&legacy_tx),
+        &crash_req,
+        Some(&crash_after_first),
+    )
+    .unwrap_err();
+    assert_eq!(
+        fs::read_to_string(ws.join("a.txt")).unwrap(),
+        "partial-a\n",
+        "first file should be partially written before crash"
+    );
+    assert_eq!(fs::read_to_string(ws.join("b.txt")).unwrap(), "orig-b\n");
+
+    // Verify new discover_repo externalizes state outside `.olem-data`.
+    let repo = olem_proto::discover_repo(&ws);
+    assert!(!repo.is_git_repo);
+    assert!(!repo.common_dir.starts_with(&repo.worktree_root));
+
+    // While a legacy v0.1.10 process still holds `.olem-data/olem/tx.lock`, open must not clobber it.
+    let held_legacy_lock =
+        olem_proto::TxLock::acquire(legacy_olem.join("tx.lock"), Duration::from_secs(2)).unwrap();
+    let eng_locked = OlemEngine::open(&ws).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join("a.txt")).unwrap(),
+        "partial-a\n",
+        "must not recover legacy journal while legacy tx.lock is held"
+    );
+    eng_locked.shutdown().await;
+    drop(held_legacy_lock);
+
+    // Once legacy tx.lock is released, upgrading/opening and recovery roll back the partial write.
+    let eng = OlemEngine::open(&ws).unwrap();
+    eng.recover_journals_locked().await.unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join("a.txt")).unwrap(),
+        "orig-a\n",
+        "legacy v0.1.10 partial edit must be rolled back after upgrade"
+    );
+    assert_eq!(fs::read_to_string(ws.join("b.txt")).unwrap(), "orig-b\n");
+    let remaining_journals = fs::read_dir(&legacy_tx)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|ext| ext == "journal")
+        })
+        .count();
+    assert_eq!(remaining_journals, 0, "legacy journal must be removed after recovery");
+    eng.shutdown().await;
+}
+
+#[tokio::test]
+async fn non_git_upgrade_migrates_legacy_sqlite_receipts_when_tx_dir_is_empty() {
+    let dir = short_tempdir("olem-leg-db-");
+    let ws = dir.path().join("non_git_db_ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("a.txt"), "header\n").unwrap();
+    fs::write(ws.join("b.txt"), "header\n").unwrap();
+
+    // Simulate v0.1.10 committing two edits into `.olem-data/olem/olem.db` with empty `tx/` dir.
+    let legacy_olem = ws.join(".olem-data/olem");
+    let legacy_db = legacy_olem.join("olem.db");
+    fs::create_dir_all(legacy_olem.join("tx")).unwrap();
+
+    let explicit_req = ApplyRequest {
+        worktree_root: Some(ws.clone()),
+        op_id: Some("legacy-explicit-op".into()),
+        edits: vec![FileEdit::ReplaceBlocks {
+            path: "a.txt".into(),
+            blocks: vec![olem_proto::TextBlock {
+                target: "header\n".into(),
+                replacement: "header\ninserted-once-a\n".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            rev: None,
+        }],
+        verify: None,
+        best_effort: false,
+    };
+    let implicit_req = ApplyRequest {
+        worktree_root: Some(ws.clone()),
+        op_id: None,
+        edits: vec![FileEdit::ReplaceBlocks {
+            path: "b.txt".into(),
+            blocks: vec![olem_proto::TextBlock {
+                target: "header\n".into(),
+                replacement: "header\ninserted-once-b\n".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            rev: None,
+        }],
+        verify: None,
+        best_effort: false,
+    };
+
+    let legacy_eng = OlemEngine::open_with_db(&ws, &legacy_db).unwrap();
+    let r1 = legacy_eng.apply(explicit_req.clone()).await.unwrap();
+    assert_eq!(r1.edit_status, EditStatus::Committed);
+    let r2 = legacy_eng.apply(implicit_req.clone()).await.unwrap();
+    assert_eq!(r2.edit_status, EditStatus::Committed);
+    assert!(
+        legacy_eng
+            .store
+            .kv_get("op:legacy-explicit-op")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    legacy_eng.shutdown().await;
+
+    // Ensure `.olem-data/olem/tx` has zero journals/receipts (matching clean post-commit v0.1.10).
+    let _ = fs::remove_dir_all(legacy_olem.join("tx"));
+    fs::create_dir_all(legacy_olem.join("tx")).unwrap();
+    // Clean any externalized tx dir left by open_with_db so receipts exist ONLY in legacy SQLite.
+    let ext_repo = olem_proto::discover_repo(&ws);
+    let _ = fs::remove_dir_all(&ext_repo.common_dir);
+
+    // Upgraded engine opens externalized DB and migrates `op:*` + `op_fp:*` from legacy SQLite.
+    let upgraded = OlemEngine::open(&ws).unwrap();
+    assert_ne!(
+        olem_proto::normalize_canon_path(upgraded.store.db_path()),
+        olem_proto::normalize_canon_path(&legacy_db)
+    );
+    assert!(
+        upgraded
+            .get_operation("legacy-explicit-op")
+            .await
+            .unwrap()
+            .is_some(),
+        "upgraded engine must find migrated legacy op receipt"
+    );
+
+    // Retrying explicit op_id must replay idempotently without inserting a second line.
+    let replay_explicit = upgraded.apply(explicit_req).await.unwrap();
+    assert_eq!(replay_explicit.edit_status, EditStatus::Committed);
+    let a_content = fs::read_to_string(ws.join("a.txt")).unwrap();
+    assert_eq!(
+        a_content.matches("inserted-once-a").count(),
+        1,
+        "explicit op_id retry after upgrade must not edit twice: {a_content:?}"
+    );
+
+    // Retrying implicit fingerprint must also replay idempotently without inserting a second line.
+    let replay_implicit = upgraded.apply(implicit_req).await.unwrap();
+    assert_eq!(replay_implicit.edit_status, EditStatus::Committed);
+    let b_content = fs::read_to_string(ws.join("b.txt")).unwrap();
+    assert_eq!(
+        b_content.matches("inserted-once-b").count(),
+        1,
+        "implicit fingerprint retry after upgrade must not edit twice: {b_content:?}"
+    );
+    upgraded.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_sibling_workspace_does_not_lose_committed_op_id_in_other_workspace() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = short_tempdir("olem-sib-ro-");
+    let ws_a = dir.path().join("ws_a");
+    let ws_b = dir.path().join("ws_b");
+    fs::create_dir_all(&ws_a).unwrap();
+    fs::create_dir_all(&ws_b).unwrap();
+    fs::write(ws_a.join("a.txt"), "a\n").unwrap();
+    fs::write(ws_b.join("b.txt"), "header\n").unwrap();
+
+    // Commit an op in workspace B under its normal state directory.
+    let req_b = ApplyRequest {
+        worktree_root: Some(ws_b.clone()),
+        op_id: Some("ws-b-committed-op".into()),
+        edits: vec![FileEdit::ReplaceBlocks {
+            path: "b.txt".into(),
+            blocks: vec![olem_proto::TextBlock {
+                target: "header\n".into(),
+                replacement: "header\nkeep-once-b\n".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            rev: None,
+        }],
+        verify: None,
+        best_effort: false,
+    };
+    let eng_b1 = OlemEngine::open(&ws_b).unwrap();
+    let b_state_before = eng_b1.repo.common_dir.clone();
+    let res_b1 = eng_b1.apply(req_b.clone()).await.unwrap();
+    assert_eq!(res_b1.edit_status, EditStatus::Committed);
+    eng_b1.shutdown().await;
+
+    // Make ONLY workspace A's external state subdirectory read-only.
+    let mut repo_a = olem_proto::discover_repo(&ws_a);
+    let olem_a = repo_a.ensure_olem_data_dir_in_place().unwrap();
+    fs::set_permissions(&olem_a, fs::Permissions::from_mode(0o555)).unwrap();
+    struct RestorePerms(std::path::PathBuf);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _restore = RestorePerms(olem_a.clone());
+
+    if fs::write(olem_a.join(".root_check"), b"x").is_ok() {
+        let _ = fs::remove_file(olem_a.join(".root_check"));
+        return;
+    }
+
+    // Opening workspace A in the same process falls back ONLY workspace A.
+    let eng_a = OlemEngine::open(&ws_a).unwrap();
+    assert!(
+        eng_a
+            .repo
+            .common_dir
+            .starts_with(std::env::temp_dir().join("olem-workspaces")),
+        "workspace A must fall back to temp dir, got {}",
+        eng_a.repo.common_dir.display()
+    );
+    eng_a.shutdown().await;
+
+    // Re-opening workspace B in the same process must retain its original DB and op_id receipt!
+    let eng_b2 = OlemEngine::open(&ws_b).unwrap();
+    assert_eq!(
+        eng_b2.repo.common_dir, b_state_before,
+        "workspace B must keep its original writable state directory"
+    );
+    let res_b2 = eng_b2.apply(req_b).await.unwrap();
+    assert_eq!(res_b2.edit_status, EditStatus::Committed);
+    let b_content = fs::read_to_string(ws_b.join("b.txt")).unwrap();
+    assert_eq!(
+        b_content.matches("keep-once-b").count(),
+        1,
+        "retrying committed op_id on workspace B must not write twice: {b_content:?}"
+    );
+    eng_b2.shutdown().await;
+}

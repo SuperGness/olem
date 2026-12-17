@@ -186,6 +186,19 @@ pub fn mark_current_exe_as_worker_host() {
     EXE_IS_WORKER_HOST.store(true, Ordering::Relaxed);
 }
 
+fn worker_warmup_delay() -> Duration {
+    if let Ok(raw) = std::env::var("OLEM_WORKER_WARMUP_DELAY_MS")
+        && let Ok(ms) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_millis(ms);
+    }
+    if cfg!(test) {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(1_500)
+    }
+}
+
 /// Best-effort one-shot background warmup of `olem __code-mode-worker --warmup` so OS loader
 /// pages and Windows Defender/SmartScreen scans finish before the first `olem_code_mode` request,
 /// without consuming `WORKER_SLOTS` or touching workspace files.
@@ -205,7 +218,11 @@ pub fn spawn_worker_warmup_background() {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
+    let delay = worker_warmup_delay();
     handle.spawn(async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let mut cmd = Command::new(&olem_bin);
         cmd.arg("__code-mode-worker")
             .arg("--warmup")

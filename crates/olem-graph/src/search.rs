@@ -26,6 +26,8 @@ const DEFAULT_MAX_RESULTS: usize = 50;
 const FILE_CACHE_SHARDS: usize = 16;
 pub(crate) const FILE_CACHE_MAX_FILE_BYTES: u64 = 512 * 1024;
 const FILE_CACHE_MAX_BYTES_PER_SHARD: usize = 1024 * 1024; // 16 MB total across 16 shards with LRU eviction
+const FILE_CACHE_MAX_ENTRIES_PER_SHARD: usize = 4096;
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 const FILE_HASH_MAX_ENTRIES_PER_SHARD: usize = 8192;
 const WALK_CACHE_MAX_ENTRIES: usize = 64;
 const WALK_CACHE_MAX_WATCHED_DIRS: usize = 65_536;
@@ -323,7 +325,7 @@ fn file_hash_cache() -> &'static [RwLock<FileHashShardMap>; FILE_CACHE_SHARDS] {
     CACHE.get_or_init(|| std::array::from_fn(|_| RwLock::new(HashMap::new())))
 }
 
-const MAX_SEARCHABLE_FILE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_SEARCHABLE_FILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MATCH_LINE_BYTES: usize = 512;
 
 fn clip_match_line(line: &str, col_1based: usize) -> String {
@@ -428,13 +430,127 @@ fn load_cached_search_entry(abs_path: &Path) -> Option<SearchEntryPair> {
     load_cached_search_entry_with_stamp(abs_path).map(|(text, lines, _)| (text, lines))
 }
 
+fn read_up_to(
+    file: &mut std::fs::File,
+    limit: usize,
+    out: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut total = 0usize;
+    let mut scratch = [0u8; 4096];
+    while total < limit {
+        let want = (limit - total).min(scratch.len());
+        match file.read(&mut scratch[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.extend_from_slice(&scratch[..n]);
+                total += n;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
+#[inline]
+fn head_indicates_binary(head: &[u8]) -> bool {
+    let utf16_bom = head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]);
+    !utf16_bom && memchr::memchr(0, head).is_some()
+}
+
+fn insert_file_cache_entry(abs_path: &Path, cached: CachedDecodedFile) {
+    let shard = &file_text_cache()[path_shard_index(abs_path)];
+    if let Ok(mut guard) = shard.write() {
+        if let Some(prev) = guard.entries.remove(abs_path) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(prev.byte_len);
+        }
+        if guard.total_bytes + cached.byte_len > FILE_CACHE_MAX_BYTES_PER_SHARD
+            || guard.entries.len() >= FILE_CACHE_MAX_ENTRIES_PER_SHARD
+        {
+            let target_budget =
+                (FILE_CACHE_MAX_BYTES_PER_SHARD * 3 / 4).saturating_sub(cached.byte_len);
+            let target_entries = (FILE_CACHE_MAX_ENTRIES_PER_SHARD * 3 / 4).max(1);
+            let mut by_age: Vec<(PathBuf, u64, usize)> = guard
+                .entries
+                .iter()
+                .map(|(k, v)| (k.clone(), v.last_access.load(Ordering::Relaxed), v.byte_len))
+                .collect();
+            by_age.sort_unstable_by_key(|(_, acc, _)| *acc);
+            for (victim_path, _, victim_bytes) in by_age {
+                if guard.total_bytes <= target_budget && guard.entries.len() < target_entries {
+                    break;
+                }
+                if guard.entries.remove(&victim_path).is_some() {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(victim_bytes);
+                }
+            }
+        }
+        guard.total_bytes += cached.byte_len;
+        guard.entries.insert(abs_path.to_path_buf(), cached);
+    }
+}
+
+fn cache_binary_entry(abs_path: &Path, stamp: FileStamp) {
+    insert_file_cache_entry(
+        abs_path,
+        CachedDecodedFile {
+            stamp,
+            byte_len: 0,
+            content: CachedFileContent::Binary,
+            last_access: std::sync::atomic::AtomicU64::new(next_cache_access_tick()),
+        },
+    );
+}
+
+/// Checks whether a `> FILE_CACHE_MAX_FILE_BYTES` file is binary by consulting the stamp-validated
+/// binary cache first and otherwise sniffing only the leading `BINARY_SNIFF_BYTES` (8 KB).
+pub(crate) fn is_large_file_known_binary_head(
+    abs_path: &Path,
+    stamp: Option<FileStamp>,
+) -> bool {
+    if let Some(st) = stamp {
+        let shard = &file_text_cache()[path_shard_index(abs_path)];
+        if let Ok(guard) = shard.read()
+            && let Some(entry) = guard.entries.get(abs_path)
+            && entry.stamp == st
+        {
+            entry
+                .last_access
+                .store(next_cache_access_tick(), Ordering::Relaxed);
+            if matches!(entry.content, CachedFileContent::Binary) {
+                olem_proto::record_disk_skip_binary();
+                return true;
+            }
+            return false;
+        }
+    }
+    let Ok(mut file) = std::fs::File::open(abs_path) else {
+        return true;
+    };
+    let mut head = Vec::with_capacity(BINARY_SNIFF_BYTES);
+    if read_up_to(&mut file, BINARY_SNIFF_BYTES, &mut head).is_err() {
+        return true;
+    }
+    olem_proto::record_disk_read(head.len() as u64);
+    if head_indicates_binary(&head) {
+        olem_proto::record_disk_skip_binary();
+        if let Some(st) = stamp {
+            cache_binary_entry(abs_path, st);
+        }
+        return true;
+    }
+    false
+}
+
 fn load_cached_search_entry_with_stamp(abs_path: &Path) -> Option<SearchEntryTriple> {
     let meta = std::fs::metadata(abs_path).ok()?;
+    if meta.len() > MAX_SEARCHABLE_FILE_BYTES as u64 {
+        olem_proto::record_disk_skip_oversize();
+        return None;
+    }
     let stamp = file_stamp_from_meta(abs_path, &meta);
-    let cacheable = meta.len() <= FILE_CACHE_MAX_FILE_BYTES && stamp.is_some();
-
-    if cacheable {
-        let st = stamp.unwrap();
+    if let Some(st) = stamp {
         let shard = &file_text_cache()[path_shard_index(abs_path)];
         if let Ok(guard) = shard.read()
             && let Some(entry) = guard.entries.get(abs_path)
@@ -447,69 +563,98 @@ fn load_cached_search_entry_with_stamp(abs_path: &Path) -> Option<SearchEntryTri
                 CachedFileContent::Text(arc, line_ends) => {
                     Some((Arc::clone(arc), Arc::clone(line_ends), Some(st)))
                 }
-                CachedFileContent::Binary => None,
+                CachedFileContent::Binary => {
+                    olem_proto::record_disk_skip_binary();
+                    None
+                }
             };
         }
+    }
+
+    if meta.len() <= FILE_CACHE_MAX_FILE_BYTES {
         let bytes = std::fs::read(abs_path).ok()?;
+        olem_proto::record_disk_read(bytes.len() as u64);
+        if bytes.len() > MAX_SEARCHABLE_FILE_BYTES {
+            olem_proto::record_disk_skip_oversize();
+            return None;
+        }
         let decoded = decode_file_bytes_owned(bytes);
-        let tick = next_cache_access_tick();
-        let (ret, cached) = match decoded {
-            Some(text) => {
-                let line_ends = build_line_ends(text.as_bytes());
-                let byte_len = text.len() + line_ends.len() * std::mem::size_of::<u32>();
-                let arc: Arc<str> = Arc::from(text);
-                (
-                    Some((Arc::clone(&arc), Arc::clone(&line_ends), Some(st))),
+        if decoded.is_none() {
+            olem_proto::record_disk_skip_binary();
+        }
+        if let Some(st) = stamp {
+            let tick = next_cache_access_tick();
+            let (ret, cached) = match decoded {
+                Some(text) => {
+                    let line_ends = build_line_ends(text.as_bytes());
+                    let byte_len = text.len() + line_ends.len() * std::mem::size_of::<u32>();
+                    let arc: Arc<str> = Arc::from(text);
+                    (
+                        Some((Arc::clone(&arc), Arc::clone(&line_ends), Some(st))),
+                        CachedDecodedFile {
+                            stamp: st,
+                            byte_len,
+                            content: CachedFileContent::Text(arc, line_ends),
+                            last_access: std::sync::atomic::AtomicU64::new(tick),
+                        },
+                    )
+                }
+                None => (
+                    None,
                     CachedDecodedFile {
                         stamp: st,
-                        byte_len,
-                        content: CachedFileContent::Text(arc, line_ends),
+                        byte_len: 0,
+                        content: CachedFileContent::Binary,
                         last_access: std::sync::atomic::AtomicU64::new(tick),
                     },
-                )
-            }
-            None => (
-                None,
-                CachedDecodedFile {
-                    stamp: st,
-                    byte_len: 0,
-                    content: CachedFileContent::Binary,
-                    last_access: std::sync::atomic::AtomicU64::new(tick),
-                },
-            ),
-        };
-        if let Ok(mut guard) = shard.write() {
-            if let Some(prev) = guard.entries.remove(abs_path) {
-                guard.total_bytes = guard.total_bytes.saturating_sub(prev.byte_len);
-            }
-            if guard.total_bytes + cached.byte_len > FILE_CACHE_MAX_BYTES_PER_SHARD {
-                let target_budget =
-                    (FILE_CACHE_MAX_BYTES_PER_SHARD * 3 / 4).saturating_sub(cached.byte_len);
-                let mut by_age: Vec<(PathBuf, u64, usize)> = guard
-                    .entries
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.last_access.load(Ordering::Relaxed), v.byte_len))
-                    .collect();
-                by_age.sort_unstable_by_key(|(_, acc, _)| *acc);
-                for (victim_path, _, victim_bytes) in by_age {
-                    if guard.total_bytes <= target_budget {
-                        break;
-                    }
-                    if guard.entries.remove(&victim_path).is_some() {
-                        guard.total_bytes = guard.total_bytes.saturating_sub(victim_bytes);
-                    }
-                }
-            }
-            guard.total_bytes += cached.byte_len;
-            guard.entries.insert(abs_path.to_path_buf(), cached);
+                ),
+            };
+            insert_file_cache_entry(abs_path, cached);
+            ret
+        } else {
+            decoded.map(|text| {
+                let line_ends = build_line_ends(text.as_bytes());
+                (Arc::from(text), line_ends, stamp)
+            })
         }
-        ret
     } else {
-        let bytes = std::fs::read(abs_path).ok()?;
-        decode_file_bytes_owned(bytes).map(|text| {
-            let line_ends = build_line_ends(text.as_bytes());
-            (Arc::from(text), line_ends, stamp)
-        })
+        use std::io::Read;
+        let mut file = std::fs::File::open(abs_path).ok()?;
+        let mut buf = Vec::with_capacity(BINARY_SNIFF_BYTES);
+        read_up_to(&mut file, BINARY_SNIFF_BYTES, &mut buf).ok()?;
+        if head_indicates_binary(&buf) {
+            olem_proto::record_disk_read(buf.len() as u64);
+            olem_proto::record_disk_skip_binary();
+            if let Some(st) = stamp {
+                cache_binary_entry(abs_path, st);
+            }
+            return None;
+        }
+        let max_total = MAX_SEARCHABLE_FILE_BYTES + 1;
+        let remaining_cap = max_total.saturating_sub(buf.len());
+        let reserve_hint = (meta.len() as usize).min(MAX_SEARCHABLE_FILE_BYTES);
+        if reserve_hint > buf.len() {
+            buf.reserve(reserve_hint - buf.len());
+        }
+        file.take(remaining_cap as u64).read_to_end(&mut buf).ok()?;
+        olem_proto::record_disk_read(buf.len() as u64);
+        if buf.len() > MAX_SEARCHABLE_FILE_BYTES {
+            olem_proto::record_disk_skip_oversize();
+            return None;
+        }
+        match decode_file_bytes_owned(buf) {
+            Some(text) => {
+                let line_ends = build_line_ends(text.as_bytes());
+                Some((Arc::from(text), line_ends, stamp))
+            }
+            None => {
+                olem_proto::record_disk_skip_binary();
+                if let Some(st) = stamp {
+                    cache_binary_entry(abs_path, st);
+                }
+                None
+            }
+        }
     }
 }
 
@@ -528,8 +673,24 @@ pub(crate) fn cached_file_blake3(abs_path: &Path) -> Option<[u8; 32]> {
             .store(next_cache_access_tick(), Ordering::Relaxed);
         return Some(entry.hash);
     }
-    let bytes = std::fs::read(abs_path).ok()?;
-    let hash = *blake3::hash(&bytes).as_bytes();
+    let mut file = std::fs::File::open(abs_path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 65536];
+    let mut total_read = 0u64;
+    loop {
+        use std::io::Read;
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total_read = total_read.saturating_add(n as u64);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    olem_proto::record_disk_read(total_read);
+    let hash = *hasher.finalize().as_bytes();
     if let Ok(mut guard) = shard.write() {
         if guard.len() >= FILE_HASH_MAX_ENTRIES_PER_SHARD {
             let target_keep = FILE_HASH_MAX_ENTRIES_PER_SHARD * 3 / 4;
@@ -2401,6 +2562,66 @@ fn sanitize_git_error_text(raw: &str, redacted_paths: &Mutex<Vec<String>>) -> St
     text
 }
 
+fn strip_subrepo_prefix_from_token(tok: &str, prefix: &str) -> Option<String> {
+    let norm = tok.replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./");
+    if trimmed == prefix || trimmed.trim_end_matches('/') == prefix {
+        return Some(".".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix(prefix)
+        && let Some(inner) = rest.strip_prefix('/')
+    {
+        return Some(if inner.is_empty() {
+            ".".to_string()
+        } else {
+            inner.to_string()
+        });
+    }
+    None
+}
+
+fn rewrite_git_args_for_subrepo(
+    parsed: &[String],
+    consumed_values: &[bool],
+    sub: &olem_proto::DiscoveredSubrepo,
+) -> (Vec<String>, bool) {
+    let mut out = Vec::with_capacity(parsed.len());
+    out.push(parsed[0].clone());
+    let mut matched_any = false;
+    let mut after_dashdash = false;
+    for (idx, tok) in parsed.iter().enumerate().skip(1) {
+        if consumed_values[idx] {
+            out.push(tok.clone());
+            continue;
+        }
+        if !after_dashdash && tok == "--" {
+            after_dashdash = true;
+            out.push(tok.clone());
+            continue;
+        }
+        if !after_dashdash && tok.starts_with('-') {
+            out.push(tok.clone());
+            continue;
+        }
+        if !after_dashdash
+            && let Some((lhs, rhs)) = tok.split_once(':')
+            && !lhs.is_empty()
+            && let Some(rewritten_rhs) = strip_subrepo_prefix_from_token(rhs, &sub.rel_prefix)
+        {
+            matched_any = true;
+            out.push(format!("{lhs}:{rewritten_rhs}"));
+            continue;
+        }
+        if let Some(rewritten) = strip_subrepo_prefix_from_token(tok, &sub.rel_prefix) {
+            matched_any = true;
+            out.push(rewritten);
+            continue;
+        }
+        out.push(tok.clone());
+    }
+    (out, matched_any)
+}
+
 fn execute_readonly_git(
     canon_root: &Path,
     raw_args: &str,
@@ -2440,7 +2661,207 @@ fn execute_readonly_git(
     }
 
     let consumed_values = validate_readonly_git_options(sub, &parsed, redacted_paths)?;
-    let object_type_specs = collect_git_object_type_specs(sub, &parsed, &consumed_values)?;
+
+    // Fast path for normal Git worktrees (zero subrepo probing overhead).
+    if olem_proto::discover_repo_fast(canon_root).is_git_repo {
+        return execute_readonly_git_on_repo(
+            canon_root,
+            raw_args,
+            &parsed,
+            &consumed_values,
+            redacted_paths,
+        );
+    }
+
+    // Non-Git container root: drill down to nested Git subrepos when present.
+    let topo = olem_proto::discover_container_topology(canon_root);
+    let git_subs: Vec<&olem_proto::DiscoveredSubrepo> = topo.git_subrepos().collect();
+    if git_subs.is_empty() {
+        return execute_readonly_git_on_repo(
+            canon_root,
+            raw_args,
+            &parsed,
+            &consumed_values,
+            redacted_paths,
+        );
+    }
+
+    // Pre-validate workspace escape & sensitivity against container root before routing.
+    let mut after_dashdash = false;
+    let mut matched_sub_indices: Vec<usize> = Vec::new();
+    let mut unmatched_explicit_paths: Vec<String> = Vec::new();
+    for (tok_idx, tok) in parsed.iter().enumerate().skip(1) {
+        if consumed_values[tok_idx] {
+            continue;
+        }
+        if !after_dashdash && tok == "--" {
+            after_dashdash = true;
+            continue;
+        }
+        if !after_dashdash && tok.starts_with('-') {
+            continue;
+        }
+        if !after_dashdash && let Some(rhs_clean) = extract_git_colon_path(tok) {
+            if has_unsafe_git_path_escape(rhs_clean, true) {
+                return Err(format!("disallowed path escape in git revision '{tok}'"));
+            }
+            if is_sensitive_git_rel_path(rhs_clean) {
+                record_redacted_git_path(redacted_paths, rhs_clean);
+                return Err(format!(
+                    "git query blocked by sensitivity policy: sensitive path '{rhs_clean}'"
+                ));
+            }
+            if let Some((m_idx, _)) = git_subs
+                .iter()
+                .enumerate()
+                .find(|(_, s)| strip_subrepo_prefix_from_token(rhs_clean, &s.rel_prefix).is_some())
+                && !matched_sub_indices.contains(&m_idx)
+            {
+                matched_sub_indices.push(m_idx);
+            }
+            continue;
+        }
+        if has_unsafe_git_path_escape(tok, after_dashdash) {
+            return Err(format!(
+                "disallowed out-of-workspace path '{tok}' in read-only git query"
+            ));
+        }
+        if sub != "check-ignore" && is_sensitive_git_rel_path(tok) {
+            record_redacted_git_path(redacted_paths, tok);
+            return Err(format!(
+                "git query blocked by sensitivity policy: sensitive path '{tok}'"
+            ));
+        }
+        if after_dashdash || sub == "check-ignore" {
+            let cand = canon_root.join(tok);
+            if cand.exists() && resolve_safe_path_with_canon(canon_root, tok).is_none() {
+                return Err(format!("path '{tok}' resolves outside workspace root"));
+            }
+        }
+        if let Some((m_idx, _)) = git_subs
+            .iter()
+            .enumerate()
+            .find(|(_, s)| strip_subrepo_prefix_from_token(tok, &s.rel_prefix).is_some())
+        {
+            if !matched_sub_indices.contains(&m_idx) {
+                matched_sub_indices.push(m_idx);
+            }
+        } else if after_dashdash || matches!(sub, "blame" | "check-ignore") {
+            unmatched_explicit_paths.push(tok.clone());
+        }
+    }
+
+    if matched_sub_indices.len() == 1 && unmatched_explicit_paths.is_empty() {
+        let target_sub = git_subs[matched_sub_indices[0]];
+        let (rewritten, _) = rewrite_git_args_for_subrepo(&parsed, &consumed_values, target_sub);
+        let out = execute_readonly_git_on_repo(
+            &target_sub.abs_root,
+            raw_args,
+            &rewritten,
+            &consumed_values,
+            redacted_paths,
+        )?;
+        let header = format!("[subrepo: {}/]", target_sub.rel_prefix);
+        if out.is_empty() {
+            return Ok(if sub == "status" {
+                format!("{header}\n(clean)")
+            } else {
+                header
+            });
+        }
+        return Ok(format!("{header}\n{out}"));
+    }
+
+    if !unmatched_explicit_paths.is_empty() {
+        let known = git_subs
+            .iter()
+            .map(|s| format!("{}/", s.rel_prefix))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "path '{}' is not inside any discovered git subrepo (available: {known})",
+            unmatched_explicit_paths[0]
+        ));
+    }
+
+    if matched_sub_indices.len() > 1 {
+        let matched_list = matched_sub_indices
+            .iter()
+            .map(|&i| format!("{}/", git_subs[i].rel_prefix))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "git query spans multiple nested git subrepos ({matched_list}); run separate git queries scoped to one subrepo at a time"
+        ));
+    }
+
+    // Aggregate workspace-wide read-only git query across nested git subrepos.
+    const MAX_AGGREGATED_GIT_SUBREPOS: usize = 16;
+    const MAX_GIT_BYTES: usize = 16 * 1024;
+    let total_subs = git_subs.len();
+    let mut sections: Vec<String> = Vec::new();
+    let mut clean_count = 0usize;
+    let mut first_err: Option<String> = None;
+
+    for target_sub in git_subs.iter().take(MAX_AGGREGATED_GIT_SUBREPOS) {
+        match execute_readonly_git_on_repo(
+            &target_sub.abs_root,
+            raw_args,
+            &parsed,
+            &consumed_values,
+            redacted_paths,
+        ) {
+            Ok(out) => {
+                if out.trim().is_empty() {
+                    clean_count += 1;
+                    if sub == "status" {
+                        sections.push(format!("=== subrepo: {}/ ===\n(clean)", target_sub.rel_prefix));
+                    }
+                } else {
+                    sections.push(format!("=== subrepo: {}/ ===\n{out}", target_sub.rel_prefix));
+                }
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(format!("[{}] {err}", target_sub.rel_prefix));
+                }
+            }
+        }
+    }
+
+    if sections.is_empty() {
+        if clean_count > 0 {
+            return Ok(format!("(all {clean_count} git subrepos clean)"));
+        }
+        return Err(first_err.unwrap_or_else(|| "no nested git subrepos returned output".to_string()));
+    }
+    if total_subs > MAX_AGGREGATED_GIT_SUBREPOS {
+        sections.push(format!(
+            "...[+{} more git subrepos omitted; scope with a subrepo pathspec]",
+            total_subs - MAX_AGGREGATED_GIT_SUBREPOS
+        ));
+    }
+    let mut combined = sections.join("\n\n");
+    if combined.len() > MAX_GIT_BYTES {
+        let mut cut = MAX_GIT_BYTES;
+        while cut > 0 && !combined.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        combined.truncate(cut);
+        combined.push_str("\n...[git output truncated at 16KB]");
+    }
+    Ok(combined)
+}
+
+fn execute_readonly_git_on_repo(
+    canon_root: &Path,
+    raw_args: &str,
+    parsed: &[String],
+    consumed_values: &[bool],
+    redacted_paths: &Mutex<Vec<String>>,
+) -> std::result::Result<String, String> {
+    let sub = parsed[0].as_str();
+    let object_type_specs = collect_git_object_type_specs(sub, parsed, consumed_values)?;
     let object_types = resolve_git_object_types(canon_root, &object_type_specs);
     let is_blob_spec = |spec: &str| object_types.get(spec).map(String::as_str) == Some("blob");
 
@@ -3304,10 +3725,12 @@ fn execute_query_group_single_pass(
                 mask | if enabled { 1u64 << qi } else { 0 }
             });
         let high_queries_active = active.iter().skip(64).any(|&enabled| enabled);
+        let io_bucket = olem_proto::current_disk_io_bucket();
         let chunk_res: Vec<ScannedFileBatchItem> = if let Some(ref cands) = trigram_candidates {
             cands[cursor..end]
                 .par_iter()
                 .filter_map(|&(fi, cmask)| {
+                    let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
                     let m = cmask & mask_now;
                     if m != 0 || high_queries_active {
                         scan_one((fi, m), &active)
@@ -3319,7 +3742,10 @@ fn execute_query_group_single_pass(
         } else {
             (cursor..end)
                 .into_par_iter()
-                .filter_map(|fi| scan_one((fi, mask_now), &active))
+                .filter_map(|fi| {
+                    let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
+                    scan_one((fi, mask_now), &active)
+                })
                 .collect()
         };
         merge_batch_results(
@@ -4096,10 +4522,12 @@ fn fallback_multiword_lexical_search_with_stats(
         let end = (next + chunk_len).min(ordered.len());
         let chunk = &ordered[next..end];
         files_scored += chunk.len();
+        let io_bucket = olem_proto::current_disk_io_bucket();
         scored.extend(
             chunk
                 .par_iter()
                 .filter_map(|&(_, idx)| {
+                    let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
                     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                         return None;
                     }
@@ -4263,56 +4691,44 @@ fn collect_walk_files(
     }
 
     let has_git = canon_root.join(".git").exists();
-    let has_root_cargo = canon_root.join("Cargo.toml").is_file();
-    let root_target_dir = canon_root.join("target");
-    let search_in_node_modules = search_root
-        .components()
-        .any(|c| c.as_os_str() == "node_modules");
-    let explicit_host_dir =
-        |dir_name: &str| search_root.components().any(|c| c.as_os_str() == dir_name);
-    let (in_codex, in_claude, in_dsh, in_agents) = (
-        explicit_host_dir(".codex"),
-        explicit_host_dir(".claude"),
-        explicit_host_dir(".dsh"),
-        explicit_host_dir(".agents"),
-    );
+    let has_root_gi = olem_proto::root_has_gitignore_coverage(canon_root);
+    let extra_ignore = Arc::new(olem_proto::load_workspace_ignore_config(canon_root));
+    let extra_patterns = crate::map::build_extra_ignore_matcher(canon_root, &extra_ignore);
+    let canon_root_buf = canon_root.to_path_buf();
+    let search_root_buf = search_root.clone();
+    let extra_ignore_for_walk = Arc::clone(&extra_ignore);
 
     let mut builder = WalkBuilder::new(&search_root);
-    crate::map::configure_repo_walker(&mut builder, canon_root, &search_root);
+    let bounded_anc = crate::map::configure_repo_walker_bounded(&mut builder, canon_root, &search_root);
     builder.filter_entry(move |entry| {
-        let name = entry.file_name().to_string_lossy();
-        match name.as_ref() {
-            ".git" | ".olem-data" => false,
-            ".codex" => !entry.file_type().is_some_and(|ft| ft.is_dir()) || in_codex,
-            ".claude" => !entry.file_type().is_some_and(|ft| ft.is_dir()) || in_claude,
-            ".dsh" => !entry.file_type().is_some_and(|ft| ft.is_dir()) || in_dsh,
-            ".agents" => !entry.file_type().is_some_and(|ft| ft.is_dir()) || in_agents,
-            "node_modules" => {
-                if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                    true
-                } else {
-                    search_in_node_modules
-                }
-            }
-            "target" => {
-                // Only skip Cargo build output directories (never nested tracked source dirs like `src/target/`)!
-                if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                    return true;
-                }
-                let p = entry.path();
-                if p.join("CACHEDIR.TAG").is_file() {
-                    return false;
-                }
-                if !has_git && has_root_cargo && p == root_target_dir {
-                    return false;
-                }
-                true
-            }
-            _ => true,
+        if entry.depth() == 0 {
+            return true;
         }
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        if let Some(ref anc_gi) = bounded_anc
+            && anc_gi.matched(entry.path(), is_dir).is_ignore()
+        {
+            return false;
+        }
+        if let Some(ref pat_gi) = extra_patterns
+            && pat_gi.matched(entry.path(), is_dir).is_ignore()
+        {
+            return false;
+        }
+        let name = entry.file_name().to_string_lossy();
+        !olem_proto::should_prune_walk_entry(
+            &canon_root_buf,
+            entry.path(),
+            name.as_ref(),
+            is_dir,
+            &search_root_buf,
+            has_root_gi,
+            Some(&extra_ignore_for_walk),
+        )
     });
 
-    // Watch ancestor directories & ignore files between `canon_root` and `search_root`, plus git exclude & global gitignore.
+    // Watch ancestor directories & ignore files between `canon_root` and `search_root`, plus git
+    // exclude, global gitignore, and `[ignore]` config files.
     let mut base_ignores: Vec<(PathBuf, Option<FileStamp>)> = Vec::new();
     let mut cur = Some(search_root.as_path());
     while let Some(d) = cur {
@@ -4320,16 +4736,20 @@ fn collect_walk_files(
             let p = d.join(ign_name);
             base_ignores.push((p.clone(), path_stamp(&p)));
         }
+        if let Some(excl) = resolve_git_exclude_path(d) {
+            base_ignores.push((excl.clone(), path_stamp(&excl)));
+        }
         if d == canon_root {
             break;
         }
         cur = d.parent();
     }
-    if let Some(excl) = resolve_git_exclude_path(canon_root) {
-        base_ignores.push((excl.clone(), path_stamp(&excl)));
+    for global_ign in olem_proto::resolve_global_gitignore_candidates() {
+        let st = path_stamp(&global_ign);
+        base_ignores.push((global_ign, st));
     }
-    if let Some(global_ign) = crate::map::cached_global_gitignore() {
-        base_ignores.push((global_ign.to_path_buf(), path_stamp(global_ign)));
+    for cfg_path in &extra_ignore.watched_config_paths {
+        base_ignores.push((cfg_path.clone(), path_stamp(cfg_path)));
     }
 
     type ThreadWalkBatch = (
@@ -4343,12 +4763,27 @@ fn collect_walk_files(
     let dir_counter = std::sync::atomic::AtomicUsize::new(0);
     let aborted = AtomicBool::new(false);
 
+    const UNMANAGED_SIBLING_FILE_QUOTA: usize = 256;
+    let unmanaged_quotas: Arc<HashMap<String, std::sync::atomic::AtomicUsize>> =
+        if sub_path.is_none() && !has_git {
+            let topo = olem_proto::discover_container_topology(canon_root);
+            Arc::new(
+                topo.unmanaged_top_dirs
+                    .iter()
+                    .map(|d| (d.clone(), std::sync::atomic::AtomicUsize::new(0)))
+                    .collect(),
+            )
+        } else {
+            Arc::new(HashMap::new())
+        };
+
     let threads = rayon::current_num_threads().clamp(2, 8);
     builder.threads(threads).build_parallel().run(|| {
         let collector_ref = &collector;
         let dir_counter_ref = &dir_counter;
         let aborted_ref = &aborted;
         let search_root_ref = &search_root;
+        let unmanaged_quotas_ref = Arc::clone(&unmanaged_quotas);
         Box::new({
             struct LocalAcc<'a> {
                 collector: &'a Mutex<Vec<ThreadWalkBatch>>,
@@ -4390,12 +4825,30 @@ fn collect_walk_files(
                 let Some(ft) = entry.file_type() else {
                     return ignore::WalkState::Continue;
                 };
+                if !unmanaged_quotas_ref.is_empty()
+                    && let Ok(rel_p) = entry.path().strip_prefix(canon_root)
+                    && let Some(first) = rel_p.components().next()
+                    && let Some(counter) =
+                        unmanaged_quotas_ref.get(first.as_os_str().to_string_lossy().as_ref())
+                {
+                    if ft.is_dir() {
+                        if counter.load(Ordering::Relaxed) >= UNMANAGED_SIBLING_FILE_QUOTA {
+                            return ignore::WalkState::Skip;
+                        }
+                    } else if ft.is_file() {
+                        let prev = counter.fetch_add(1, Ordering::Relaxed);
+                        if prev >= UNMANAGED_SIBLING_FILE_QUOTA {
+                            return ignore::WalkState::Continue;
+                        }
+                    }
+                }
                 if ft.is_dir() {
                     if !acc.overflow {
                         let seen_n = dir_counter_ref.fetch_add(1, Ordering::Relaxed);
                         if seen_n >= WALK_CACHE_MAX_WATCHED_DIRS {
                             acc.overflow = true;
                         } else {
+                            let depth = entry.depth();
                             let dir_p = entry.into_path();
                             if let Some(st) = path_stamp(&dir_p) {
                                 if dir_p != *search_root_ref {
@@ -4404,6 +4857,12 @@ fn collect_walk_files(
                                         if let Some(ist) = path_stamp(&ip) {
                                             acc.ignores.push((ip, Some(ist)));
                                         }
+                                    }
+                                    if !has_git
+                                        && depth <= 2
+                                        && let Some(excl) = resolve_git_exclude_path(&dir_p)
+                                    {
+                                        acc.ignores.push((excl.clone(), path_stamp(&excl)));
                                     }
                                 }
                                 acc.dirs.push((dir_p, st));
@@ -5426,6 +5885,377 @@ pub fn after_tests_dedup() {}
             matches!(&bad_resp.results[0], ExploreResultItem::Error { message, .. } if message.contains("disallowed git option")),
             "flag-like value after -S must be rejected: {:?}",
             bad_resp.results[0]
+        );
+    }
+
+    #[test]
+    fn svn_repo_prunes_pristine_and_fingerprint_noise_while_keeping_legit_build_scripts() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        // SVN metadata + pristine copy containing the same token
+        fs::create_dir_all(root.join(".svn/pristine/aa")).unwrap();
+        fs::write(
+            root.join(".svn/pristine/aa/deadbeef.svn-base"),
+            "SHARED_TOKEN_XYZ\n",
+        )
+        .unwrap();
+
+        // Python venv with pyvenv.cfg fingerprint
+        fs::create_dir_all(root.join(".venv/lib")).unwrap();
+        fs::write(root.join(".venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(root.join(".venv/lib/mod.py"), "SHARED_TOKEN_XYZ\n").unwrap();
+
+        // Unambiguous CMake build dir
+        fs::create_dir_all(root.join("cmake-build-debug")).unwrap();
+        fs::write(root.join("cmake-build-debug/gen.c"), "SHARED_TOKEN_XYZ\n").unwrap();
+
+        // Legitimate build/ script directory (no CMakeCache/package.json/gradle fingerprint!)
+        fs::create_dir_all(root.join("build/scripts")).unwrap();
+        fs::write(
+            root.join("build/scripts/deploy.sh"),
+            "echo SHARED_TOKEN_XYZ\n",
+        )
+        .unwrap();
+
+        // Real source file
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "const S: &str = \"SHARED_TOKEN_XYZ\";\n").unwrap();
+
+        let req = ExploreRequest {
+            queries: vec![ExploreQuery::Lexical {
+                pattern: "SHARED_TOKEN_XYZ".into(),
+                path: None,
+                glob: None,
+                case_sensitive: Some(true),
+                word: Some(false),
+                output_mode: Some(olem_proto::SearchOutputMode::Content),
+                max_results: Some(20),
+            }],
+            ..Default::default()
+        };
+        let resp = execute_explore(root, &req).unwrap();
+        let ExploreResultItem::Matches { matches, .. } = &resp.results[0] else {
+            panic!("expected matches, got {:?}", resp.results[0]);
+        };
+        let files: Vec<&str> = matches.iter().map(|m| m.path.as_str()).collect();
+        assert!(files.contains(&"src/main.rs"), "files={files:?}");
+        assert!(
+            files.contains(&"build/scripts/deploy.sh"),
+            "legit build/ script dir must not be falsely pruned: {files:?}"
+        );
+        assert!(
+            !files.iter().any(|f| f.contains(".svn")
+                || f.contains(".venv")
+                || f.contains("cmake-build-debug")),
+            "VCS metadata and noise dirs must be pruned: {files:?}"
+        );
+    }
+
+    #[test]
+    fn container_workspace_throttles_unmanaged_sibling_and_routes_readonly_git_to_subrepos() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let init_sub = |name: &str, msg: &str| {
+            let sub = root.join(name);
+            fs::create_dir_all(sub.join("src")).unwrap();
+            let run = |args: &[&str]| {
+                assert!(
+                    std::process::Command::new("git")
+                        .args(args)
+                        .current_dir(&sub)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            };
+            run(&["init", "-q"]);
+            run(&["config", "user.email", "t@example.com"]);
+            run(&["config", "user.name", "t"]);
+            fs::write(sub.join("src/lib.rs"), format!("pub fn {name}_v1() {{}}\n")).unwrap();
+            run(&["add", "-A"]);
+            run(&["commit", "-q", "-m", msg]);
+            sub
+        };
+
+        let repo_a = init_sub("repo_a", "init_repo_a_marker");
+        let _repo_b = init_sub("repo_b", "init_repo_b_marker");
+        fs::write(repo_a.join("src/lib.rs"), "pub fn repo_a_v2() {}\n").unwrap();
+
+        // Unmanaged sibling dump dir with 310 files (>256 quota)
+        fs::create_dir_all(root.join("dump_noise")).unwrap();
+        for i in 0..310 {
+            fs::write(
+                root.join(format!("dump_noise/f_{i:03}.txt")),
+                "DUMP_NOISE_MARKER\n",
+            )
+            .unwrap();
+        }
+
+        // 1. Top-level full walk throttles unmanaged sibling to <= 256 files.
+        let top_walk = collect_walk_files(&olem_proto::normalize_canon_path(root), None, None, &Mutex::new(Vec::new()), None).unwrap();
+        let dump_in_top = top_walk
+            .iter()
+            .filter(|f| f.rel_path.starts_with("dump_noise/"))
+            .count();
+        assert!(
+            dump_in_top <= 256 && dump_in_top > 0,
+            "expected unmanaged sibling throttled to <=256 on top-level scan, got {dump_in_top}"
+        );
+
+        // 2. Explicit path into unmanaged sibling bypasses quota and sees all 310 files.
+        let explicit_walk = collect_walk_files(
+            &olem_proto::normalize_canon_path(root),
+            Some("dump_noise"),
+            None,
+            &Mutex::new(Vec::new()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(explicit_walk.len(), 310);
+
+        // 3. Aggregated workspace-wide git status + targeted subrepo git log + unmatched path error.
+        let req = ExploreRequest {
+            queries: vec![
+                ExploreQuery::Git {
+                    args: "status --short".into(),
+                },
+                ExploreQuery::Git {
+                    args: "log -n 1 --oneline -- repo_a/src/lib.rs".into(),
+                },
+                ExploreQuery::Git {
+                    args: "diff -- dump_noise/f_000.txt".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let resp = execute_explore(root, &req).unwrap();
+
+        let ExploreResultItem::Git { output: status_out, .. } = &resp.results[0] else {
+            panic!("expected aggregated git status, got {:?}", resp.results[0]);
+        };
+        assert!(
+            status_out.contains("=== subrepo: repo_a/ ===")
+                && status_out.contains("M src/lib.rs")
+                && status_out.contains("=== subrepo: repo_b/ ===")
+                && status_out.contains("(clean)"),
+            "unexpected aggregated git status:\n{status_out}"
+        );
+
+        let ExploreResultItem::Git { output: log_out, .. } = &resp.results[1] else {
+            panic!("expected scoped subrepo git log, got {:?}", resp.results[1]);
+        };
+        assert!(
+            log_out.contains("[subrepo: repo_a/]") && log_out.contains("init_repo_a_marker"),
+            "unexpected scoped git log:\n{log_out}"
+        );
+
+        assert!(
+            matches!(
+                &resp.results[2],
+                ExploreResultItem::Error { message, .. }
+                    if message.contains("not inside any discovered git subrepo")
+            ),
+            "expected clear error for unmanaged pathspec, got {:?}",
+            resp.results[2]
+        );
+    }
+
+    #[test]
+    fn large_binary_and_oversize_files_avoid_full_disk_reads() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. >32 MB sparse file: rejected via metadata without reading the body.
+        let oversize = dir.path().join("model.gguf");
+        let f = std::fs::File::create(&oversize).unwrap();
+        f.set_len((MAX_SEARCHABLE_FILE_BYTES + 8192) as u64).unwrap();
+        drop(f);
+        let io_before = olem_proto::snapshot_disk_io();
+        assert!(load_cached_search_entry_with_stamp(&oversize).is_none());
+        let io_delta = olem_proto::snapshot_disk_io().delta_since(io_before);
+        assert!(
+            io_delta.skipped_oversize >= 1,
+            "expected skipped_oversize increment, got {io_delta:?}"
+        );
+        assert!(
+            io_delta.read_bytes < (MAX_SEARCHABLE_FILE_BYTES as u64 / 4),
+            "oversize file must not be read into memory, got {io_delta:?}"
+        );
+
+        // 2. 4 MB binary file with NUL in header: only <=8 KB sniffed on first call,
+        //    then cached as zero-byte Binary tombstone; invalidated cleanly when rewritten as text.
+        let big_bin = dir.path().join("symbols.pdb");
+        let mut bf = std::fs::File::create(&big_bin).unwrap();
+        bf.write_all(b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\x00\x00\x00")
+            .unwrap();
+        bf.set_len(4 * 1024 * 1024).unwrap();
+        drop(bf);
+
+        let bin_before = olem_proto::snapshot_disk_io();
+        assert!(load_cached_search_entry_with_stamp(&big_bin).is_none());
+        let bin_delta = olem_proto::snapshot_disk_io().delta_since(bin_before);
+        assert!(
+            bin_delta.skipped_binary >= 1,
+            "expected skipped_binary increment, got {bin_delta:?}"
+        );
+        assert!(
+            bin_delta.read_bytes < 512 * 1024,
+            "4 MB binary should only sniff leading 8 KB, got {bin_delta:?}"
+        );
+
+        // Verify zero-byte Binary tombstone is present in the shard cache for this stamp.
+        let bin_stamp = file_stamp_from_meta(&big_bin, &std::fs::metadata(&big_bin).unwrap())
+            .expect("binary stamp");
+        {
+            let shard = &file_text_cache()[path_shard_index(&big_bin)];
+            let guard = shard.read().unwrap();
+            let cached = guard
+                .entries
+                .get(&big_bin)
+                .expect("expected cached Binary entry for >512 KB binary");
+            assert_eq!(cached.stamp, bin_stamp);
+            assert_eq!(cached.byte_len, 0);
+            assert!(matches!(cached.content, CachedFileContent::Binary));
+        }
+
+        // Second call hits cache with zero body read, then rewrite as >512 KB text invalidates it.
+        assert!(load_cached_search_entry_with_stamp(&big_bin).is_none());
+        let mut text_body = String::from("needle_after_binary_rewrite\n");
+        text_body.push_str(&"x".repeat(600 * 1024));
+        std::fs::write(&big_bin, &text_body).unwrap();
+        let (reloaded, _, _) = load_cached_search_entry_with_stamp(&big_bin)
+            .expect("rewritten text file must invalidate cached Binary entry");
+        assert!(reloaded.starts_with("needle_after_binary_rewrite"));
+
+        // 3. Large UTF-16 LE text file (>512 KB) contains NUL bytes for ASCII but MUST still load.
+        let utf16_path = dir.path().join("wide.txt");
+        let mut u16_bytes = vec![0xFFu8, 0xFEu8];
+        let payload = "utf16_searchable_marker\n".repeat(15_000);
+        for unit in payload.encode_utf16() {
+            u16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert!(u16_bytes.len() as u64 > FILE_CACHE_MAX_FILE_BYTES);
+        std::fs::write(&utf16_path, &u16_bytes).unwrap();
+        let (decoded_u16, _, _) = load_cached_search_entry_with_stamp(&utf16_path)
+            .expect("UTF-16 LE text file must not be rejected as binary");
+        assert!(decoded_u16.contains("utf16_searchable_marker"));
+
+        // 4. Streaming cached_file_blake3 matches direct blake3::hash.
+        let expected_hash = *blake3::hash(&u16_bytes).as_bytes();
+        assert_eq!(cached_file_blake3(&utf16_path), Some(expected_hash));
+    }
+
+    #[test]
+    fn explore_issue2_acceptance_suite() {
+        use std::fs;
+
+        let search_token = |root: &Path, token: &str| -> Vec<String> {
+            let req = ExploreRequest {
+                queries: vec![ExploreQuery::Lexical {
+                    pattern: token.into(),
+                    path: None,
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: Some(false),
+                    output_mode: Some(olem_proto::SearchOutputMode::FilesWithMatches),
+                    max_results: Some(100),
+                }],
+                ..Default::default()
+            };
+            let resp = execute_explore(root, &req).unwrap();
+            let ExploreResultItem::Matches { files, .. } = &resp.results[0] else {
+                panic!("expected matches, got {:?}", resp.results[0]);
+            };
+            files.clone()
+        };
+
+        // 1. Non-git workspace with .svn, 5000 .venv files (no pyvenv.cfg), IDE dirs,
+        //    arbitrary CACHEDIR.TAG dir, [ignore] config, and OS/editor junk files.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn real_fn() { /* NEEDLE_2 */ }\n").unwrap();
+
+        for (rel, body) in [
+            (".svn/pristine/app.rs.svn-base", "NEEDLE_2\n"),
+            (".idea/workspace.xml", "NEEDLE_2\n"),
+            (".vscode/settings.json", "NEEDLE_2\n"),
+            (".hg/store/app.rs.i", "NEEDLE_2\n"),
+            (".terraform/providers/x.json", "NEEDLE_2\n"),
+            (".pytest_cache/v/cache/lastfailed", "NEEDLE_2\n"),
+            (".cursor/rules.md", "NEEDLE_2\n"),
+            ("CVS/Entries", "NEEDLE_2\n"),
+            ("custom_cache/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"),
+            ("custom_cache/blob.txt", "NEEDLE_2\n"),
+            ("extra_dir/skip.rs", "NEEDLE_2\n"),
+            ("src/auto.gen.rs", "NEEDLE_2\n"),
+            (".DS_Store", "NEEDLE_2\n"),
+            ("Thumbs.db", "NEEDLE_2\n"),
+            ("desktop.ini", "NEEDLE_2\n"),
+            ("src/lib.rs~", "NEEDLE_2\n"),
+            ("src/lib.rs.orig", "NEEDLE_2\n"),
+            ("src/lib.rs.bak", "NEEDLE_2\n"),
+            ("src/lib.rs.swp", "NEEDLE_2\n"),
+            ("src/.#lib.rs", "NEEDLE_2\n"),
+            ("src/#lib.rs#", "NEEDLE_2\n"),
+        ] {
+            let p = root.join(rel);
+            if let Some(par) = p.parent() {
+                fs::create_dir_all(par).unwrap();
+            }
+            fs::write(p, body).unwrap();
+        }
+        fs::create_dir_all(root.join(".venv/lib")).unwrap();
+        for i in 0..5000 {
+            fs::write(
+                root.join(format!(".venv/lib/site_{i:04}.py")),
+                "NEEDLE_2\n",
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(root.join(".olem")).unwrap();
+        fs::write(
+            root.join(".olem/config.toml"),
+            "[ignore]\nextra_dirs = [\"extra_dir\"]\nextra_patterns = [\"*.gen.rs\"]\n",
+        )
+        .unwrap();
+
+        let files = search_token(root, "NEEDLE_2");
+        assert_eq!(files, vec!["src/lib.rs".to_string()]);
+
+        // 2. Acceptance #3: git repo with EMPTY .gitignore + Cargo.toml + target/out.txt
+        //    must exclude target/out.txt while keeping src/target/mod.rs and src/lib.rs!
+        let git_tmp = tempfile::tempdir().unwrap();
+        let groot = git_tmp.path();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(groot)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(groot.join(".gitignore"), "").unwrap();
+        fs::write(groot.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        fs::create_dir_all(groot.join("target")).unwrap();
+        fs::write(groot.join("target/out.txt"), "NEEDLE_3\n").unwrap();
+        fs::create_dir_all(groot.join("src/target")).unwrap();
+        fs::write(groot.join("src/lib.rs"), "const A: &str = \"NEEDLE_3\";\n").unwrap();
+        fs::write(groot.join("src/target/mod.rs"), "const B: &str = \"NEEDLE_3\";\n").unwrap();
+
+        let git_files = search_token(groot, "NEEDLE_3");
+        assert!(
+            git_files.contains(&"src/lib.rs".to_string())
+                && git_files.contains(&"src/target/mod.rs".to_string()),
+            "legitimate src/lib.rs and src/target/mod.rs must be returned: {git_files:?}"
+        );
+        assert!(
+            !git_files.iter().any(|f| f.starts_with("target/")),
+            "Cargo target/ must be excluded even when .gitignore is empty: {git_files:?}"
         );
     }
 }

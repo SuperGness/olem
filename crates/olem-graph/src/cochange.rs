@@ -207,14 +207,67 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
         return Ok(Vec::new());
     }
 
-    let Some(mut repo) = olem_proto::discover_gix_repo_isolated(root) else {
+    if let Some(repo) = olem_proto::discover_gix_repo_isolated(root) {
+        return compute_cochanges_in_repo(root, repo, &target_list);
+    }
+
+    // Non-Git container workspace: drill down into nested Git subrepos and re-prefix results
+    // relative to the container root so callers keep a consistent path base.
+    let topo = olem_proto::discover_container_topology(root);
+    if topo.subrepos.is_empty() {
         return Ok(Vec::new());
-    };
+    }
+    let mut grouped: std::collections::BTreeMap<usize, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for t in &target_list {
+        if let Some((sub, inner)) = topo.subrepo_for_rel_path(t)
+            && sub.vcs == olem_proto::VcsKind::Git
+            && !inner.is_empty()
+            && let Some(sub_idx) = topo
+                .subrepos
+                .iter()
+                .position(|s| s.rel_prefix == sub.rel_prefix)
+        {
+            grouped.entry(sub_idx).or_default().push(inner);
+        }
+    }
+    if grouped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut merged: Vec<CoChangeMatch> = Vec::new();
+    for (sub_idx, sub_targets) in grouped {
+        let sub = &topo.subrepos[sub_idx];
+        let Some(sub_repo) = olem_proto::discover_gix_repo_isolated(&sub.abs_root) else {
+            continue;
+        };
+        let sub_matches = compute_cochanges_in_repo(&sub.abs_root, sub_repo, &sub_targets)?;
+        for mut m in sub_matches {
+            m.target_file = format!("{}/{}", sub.rel_prefix, m.target_file);
+            m.co_file = format!("{}/{}", sub.rel_prefix, m.co_file);
+            merged.push(m);
+        }
+    }
+    merged.sort_by(|a, b| {
+        b.confidence
+            .partial_cmp(&a.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.support.cmp(&a.support))
+            .then_with(|| a.co_file.cmp(&b.co_file))
+            .then_with(|| a.target_file.cmp(&b.target_file))
+    });
+    Ok(merged)
+}
+
+fn compute_cochanges_in_repo(
+    root: &Path,
+    mut repo: gix::Repository,
+    target_list: &[String],
+) -> Result<Vec<CoChangeMatch>> {
     repo.object_cache_size_if_unset(4 * 1024 * 1024);
     let Ok(head_id) = repo.head_id() else {
         return Ok(Vec::new());
     };
-    let cache_key = cochange_cache_key(root, head_id.detach(), &target_list);
+    let cache_key = cochange_cache_key(root, head_id.detach(), target_list);
     if let Ok(mut cache) = cochange_cache().lock()
         && let Some(pos) = cache.iter().position(|(key, _)| key == &cache_key)
     {
@@ -242,7 +295,7 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
         id
     };
 
-    for t in &target_list {
+    for t in target_list {
         let _ = intern_str(t);
     }
     let target_count = target_list.len() as u32;
@@ -745,6 +798,37 @@ mod tests {
             clean
                 .iter()
                 .any(|m| m.target_file == "a/b/u.rs" && m.co_file == "a/x.rs")
+        );
+    }
+
+    #[test]
+    fn compute_cochanges_drills_into_nested_git_subrepo_and_preserves_container_rel_paths() {
+        let container = tempfile::tempdir().unwrap();
+        let backend = container.path().join("backend");
+        std::fs::create_dir_all(&backend).unwrap();
+        git(&backend, &["init", "-q"]);
+        git(&backend, &["config", "user.email", "t@example.com"]);
+        git(&backend, &["config", "user.name", "t"]);
+
+        for i in 0..4 {
+            write(&backend, "src/auth.rs", &format!("pub fn auth() {{ {i} }}\n"));
+            write(
+                &backend,
+                "src/session.rs",
+                &format!("pub fn session() {{ {i} }}\n"),
+            );
+            commit_all(&backend, &format!("cochange {i}"));
+        }
+
+        let matches =
+            compute_cochanges(container.path(), &["backend/src/auth.rs".to_string()]).unwrap();
+        assert!(
+            matches.iter().any(|m| {
+                m.target_file == "backend/src/auth.rs"
+                    && m.co_file == "backend/src/session.rs"
+                    && m.support == 4
+            }),
+            "expected container-relative co-change match from nested subrepo, got: {matches:?}"
         );
     }
 }

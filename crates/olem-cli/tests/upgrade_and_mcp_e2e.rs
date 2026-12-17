@@ -363,3 +363,119 @@ async fn global_mcp_honors_explicit_root_flag_over_process_cwd() {
     drop(stdin);
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_and_client_fallback_when_olem_cache_dir_is_readonly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("non_git_ro_cache_ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(
+        ws.join("main.rs"),
+        "pub fn readonly_cache_daemon_marker() -> i32 { 7 }\n",
+    )
+    .unwrap();
+
+    let ro_cache = tmp.path().join("ro_cache");
+    std::fs::create_dir_all(&ro_cache).unwrap();
+    std::fs::set_permissions(&ro_cache, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    struct RestorePerms(PathBuf);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _restore = RestorePerms(ro_cache.clone());
+
+    // Skip if running as root where chmod 0555 is still writable.
+    if std::fs::create_dir(ro_cache.join("root_probe")).is_ok() {
+        let _ = std::fs::remove_dir(ro_cache.join("root_probe"));
+        return;
+    }
+
+    // Spawn `olem mcp` (daemon-backed, NOT `--direct`) so client spawns detached `olem daemon`
+    // with `OLEM_CACHE_DIR` pointing at the read-only directory.
+    let mut child = Command::new(olem_bin())
+        .args(["mcp", "--root", ws.to_str().unwrap(), "--host", "agy"])
+        .env("OLEM_CACHE_DIR", &ro_cache)
+        .env_remove("OLEM_WORKSPACE_DATA_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    stdin
+        .write_all(
+            concat!(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1.0\"}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"olem_explore\",\"arguments\":{\"queries\":[{\"kind\":\"lexical\",\"pattern\":\"readonly_cache_daemon_marker\"}]}}}\n",
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(15), stdout.read_line(&mut line))
+        .await
+        .expect("mcp initialize must not time out")
+        .unwrap();
+    let init_resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(init_resp["id"], 1);
+
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(20), stdout.read_line(&mut line))
+        .await
+        .expect("daemon-backed olem_explore under read-only OLEM_CACHE_DIR must not time out")
+        .unwrap();
+    let call_resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(call_resp["id"], 2);
+    assert_eq!(call_resp["result"]["isError"], json!(false), "{call_resp}");
+    let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("readonly_cache_daemon_marker"),
+        "expected match via daemon fallback state dir: {text}"
+    );
+
+    // Verify `olem status` sees the live daemon and reports the fallback temp workspace state dir.
+    let status_out = Command::new(olem_bin())
+        .args(["status", "--root", ws.to_str().unwrap()])
+        .env("OLEM_CACHE_DIR", &ro_cache)
+        .env_remove("OLEM_WORKSPACE_DATA_DIR")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        status_out.status.success(),
+        "olem status failed: stderr={}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    let common_dir = status_json["common_dir"].as_str().unwrap_or("");
+    assert!(
+        common_dir.contains("olem-workspaces"),
+        "daemon must run out of temp olem-workspaces fallback, got status={status_json}"
+    );
+
+    // Cleanly stop the spawned daemon and shut down the MCP process.
+    let stop_out = Command::new(olem_bin())
+        .args(["stop", "--root", ws.to_str().unwrap()])
+        .env("OLEM_CACHE_DIR", &ro_cache)
+        .env_remove("OLEM_WORKSPACE_DATA_DIR")
+        .output()
+        .await
+        .unwrap();
+    assert!(stop_out.status.success());
+
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+}

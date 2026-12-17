@@ -256,6 +256,11 @@ fn remove_tx_committed_artifacts(tx_dir: &Path, op_id: &str) {
 fn remove_tx_committed_artifacts_locked(repo: &RepoIdentity, op_id: &str) {
     if let Ok(_lock) = TxLock::acquire(repo.tx_lock_path(), Duration::from_millis(50)) {
         remove_tx_committed_artifacts(&repo.tx_dir(), op_id);
+        if let Some((legacy_lock, legacy_tx_dir)) = repo.existing_legacy_in_tree_tx_paths()
+            && let Ok(_leg_lock) = TxLock::acquire(legacy_lock, Duration::from_millis(50))
+        {
+            remove_tx_committed_artifacts(&legacy_tx_dir, op_id);
+        }
     }
 }
 
@@ -925,12 +930,17 @@ pub struct OlemEngine {
     cancelled_explore_scans: Arc<AtomicU64>,
     l0_rebuild_count: Arc<AtomicU64>,
     explore_metrics: Arc<ExploreRuntimeMetrics>,
+    legacy_db_migrated: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
 }
 
 impl OlemEngine {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        let repo = discover_repo(root.as_ref());
+        Self::open_for_repo(discover_repo(root.as_ref()))
+    }
+
+    pub fn open_for_repo(mut repo: RepoIdentity) -> Result<Self> {
+        let _ = repo.ensure_olem_data_dir_in_place();
         let db_path = repo.db_path();
         Self::init_with_repo(repo, db_path)
     }
@@ -940,7 +950,27 @@ impl OlemEngine {
     }
 
     fn init_with_repo(repo: RepoIdentity, db_path: PathBuf) -> Result<Self> {
-        let store = StoreHandle::open(db_path)?;
+        let legacy_db_opt = repo.existing_legacy_in_tree_db_path().filter(|leg| {
+            olem_proto::normalize_canon_path(leg) != olem_proto::normalize_canon_path(&db_path)
+        });
+        let (store, legacy_db_migrated) = if let Some(ref legacy_db) = legacy_db_opt {
+            let legacy_lock_path = repo.worktree_root.join(".olem-data/olem/tx.lock");
+            if !TxLock::is_held(&legacy_lock_path).unwrap_or(true)
+                && let Ok(_new_lock) =
+                    TxLock::acquire(repo.tx_lock_path(), Duration::from_millis(50))
+                && let Ok(_leg_lock) = TxLock::acquire(&legacy_lock_path, Duration::from_millis(50))
+            {
+                let store = StoreHandle::open_with_legacy_op_db(
+                    &db_path,
+                    Some((legacy_db.as_path(), true)),
+                )?;
+                (store, true)
+            } else {
+                (StoreHandle::open(&db_path)?, false)
+            }
+        } else {
+            (StoreHandle::open(&db_path)?, true)
+        };
         let runtime_instance_id: Arc<str> = Arc::from(next_op_id());
         register_live_engine_instance(&runtime_instance_id);
         let engine = Self {
@@ -963,10 +993,76 @@ impl OlemEngine {
             cancelled_explore_scans: Arc::new(AtomicU64::new(0)),
             l0_rebuild_count: Arc::new(AtomicU64::new(0)),
             explore_metrics: Arc::new(ExploreRuntimeMetrics::default()),
+            legacy_db_migrated: Arc::new(AtomicBool::new(legacy_db_migrated)),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
         };
+        engine.try_recover_legacy_in_tree_journals_on_open();
         engine.reconcile_startup_orphans();
         Ok(engine)
+    }
+
+    pub(super) async fn ensure_legacy_sqlite_ops_migrated(&self, locks_already_held: bool) {
+        if self.legacy_db_migrated.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(legacy_db) = self.repo.existing_legacy_in_tree_db_path().filter(|leg| {
+            olem_proto::normalize_canon_path(leg)
+                != olem_proto::normalize_canon_path(self.store.db_path())
+        }) else {
+            self.legacy_db_migrated.store(true, Ordering::Release);
+            return;
+        };
+        if locks_already_held {
+            if self.store.import_legacy_op_kv(legacy_db, true).await.is_ok() {
+                self.legacy_db_migrated.store(true, Ordering::Release);
+            }
+            return;
+        }
+        let legacy_lock_path = self.repo.worktree_root.join(".olem-data/olem/tx.lock");
+        if TxLock::is_held(&legacy_lock_path).unwrap_or(true) {
+            let _ = self.store.import_legacy_op_kv(legacy_db, false).await;
+            return;
+        }
+        let locked = TxLock::acquire(self.repo.tx_lock_path(), Duration::from_millis(25))
+            .ok()
+            .zip(TxLock::acquire(&legacy_lock_path, Duration::from_millis(25)).ok());
+        let mark = locked.is_some();
+        if self.store.import_legacy_op_kv(legacy_db, mark).await.is_ok() && mark {
+            self.legacy_db_migrated.store(true, Ordering::Release);
+        }
+        drop(locked);
+    }
+
+    fn try_recover_legacy_in_tree_journals_on_open(&self) {
+        let Some((legacy_lock_path, legacy_tx_dir)) = self.repo.existing_legacy_in_tree_tx_paths()
+        else {
+            return;
+        };
+        // Never touch an in-flight legacy v0.1.10 transaction while another process holds its lock.
+        if TxLock::is_held(&legacy_lock_path).unwrap_or(true) {
+            return;
+        }
+        let Ok(_new_lock) = TxLock::acquire(self.repo.tx_lock_path(), Duration::from_millis(50))
+        else {
+            return;
+        };
+        let Ok(_legacy_lock) = TxLock::acquire(&legacy_lock_path, Duration::from_millis(50)) else {
+            return;
+        };
+        match recover_pending_journals(&legacy_tx_dir) {
+            Ok(notes) => {
+                for note in notes {
+                    olem_proto::log_daemon_event("warn", "apply_recovery", &note);
+                }
+            }
+            Err(err) => {
+                olem_proto::log_daemon_event(
+                    "warn",
+                    "legacy_apply_recovery_deferred",
+                    &format!("path={} error={err:#}", legacy_tx_dir.display()),
+                );
+            }
+        }
     }
 
     fn reconcile_startup_orphans(&self) {
@@ -974,9 +1070,14 @@ impl OlemEngine {
             return;
         };
         // This only warms the in-memory cache. Recovery and operation lookups report disk errors.
-        let Ok(records) = list_tx_committed_records(&self.repo.tx_dir()) else {
-            return;
-        };
+        let mut records = list_tx_committed_records(&self.repo.tx_dir()).unwrap_or_default();
+        if let Some((legacy_lock_path, legacy_tx_dir)) =
+            self.repo.existing_legacy_in_tree_tx_paths()
+            && let Ok(_leg_lock) = TxLock::acquire(legacy_lock_path, Duration::from_millis(15))
+            && let Ok(leg_records) = list_tx_committed_records(&legacy_tx_dir)
+        {
+            records.extend(leg_records);
+        }
         let mut g = self.recent_ops.lock();
         for (_, mut rec) in records {
             if self.reconcile_orphaned_op_record(&mut rec) {
@@ -1080,14 +1181,39 @@ impl OlemEngine {
     pub async fn recover_journals_locked(&self) -> Result<Vec<String>> {
         let _guard = self.tx_mutex.lock().await;
         let (lock_path, tx_dir) = (self.repo.tx_lock_path(), self.repo.tx_dir());
+        let legacy_olem_dir = self.repo.existing_legacy_in_tree_olem_data_dir();
+        let legacy_tx_flush = legacy_olem_dir
+            .as_ref()
+            .map(|d| d.join("tx"))
+            .filter(|d| d.is_dir());
+        let has_legacy_olem = legacy_olem_dir.is_some();
         let tx_dir_flush = tx_dir.clone();
-        let (notes, os_tx_lock) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let tx_lock = TxLock::acquire(&lock_path, TX_LOCK_TIMEOUT)?;
-            Ok((recover_pending_journals(&tx_dir)?, tx_lock))
-        })
-        .await??;
+        let (notes, os_tx_lock, legacy_os_tx_lock) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let tx_lock = TxLock::acquire(&lock_path, TX_LOCK_TIMEOUT)?;
+                let mut notes = Vec::new();
+                let mut leg_lock_opt = None;
+                if let Some(leg_olem) = legacy_olem_dir {
+                    let leg_lock = TxLock::acquire(leg_olem.join("tx.lock"), TX_LOCK_TIMEOUT)?;
+                    let leg_tx_dir = leg_olem.join("tx");
+                    if leg_tx_dir.is_dir() {
+                        notes.extend(recover_pending_journals(&leg_tx_dir)?);
+                    }
+                    leg_lock_opt = Some(leg_lock);
+                }
+                notes.extend(recover_pending_journals(&tx_dir)?);
+                Ok((notes, tx_lock, leg_lock_opt))
+            })
+            .await??;
 
+        if has_legacy_olem {
+            self.ensure_legacy_sqlite_ops_migrated(true).await;
+        }
+        if let Some(ref legacy_dir) = legacy_tx_flush {
+            self.flush_committed_records(legacy_dir).await?;
+        }
         self.flush_committed_records(&tx_dir_flush).await?;
+        drop(legacy_os_tx_lock);
         drop(os_tx_lock);
         Ok(notes)
     }
