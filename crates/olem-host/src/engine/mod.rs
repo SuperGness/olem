@@ -1438,11 +1438,10 @@ pub(crate) fn parse_read_file_spec(spec: &str) -> SliceRequest {
 }
 
 fn git_head_commit(root: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(root)
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("git");
+    cmd.args(["rev-parse", "HEAD"]).current_dir(root);
+    olem_proto::configure_no_window_std(&mut cmd, false);
+    let out = cmd.output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())

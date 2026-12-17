@@ -42,8 +42,8 @@ pub use license::{
 };
 pub use proc_exec::{
     BoundedOutput, JobQuotaLimits, ProcessTreeGuard, capture_client_toolchain_env,
-    release_process_freed_memory, run_command_bounded_sync, run_command_bounded_sync_with_stdin,
-    spawn_detached_daemon,
+    configure_no_window_std, configure_no_window_tokio, release_process_freed_memory,
+    run_command_bounded_sync, run_command_bounded_sync_with_stdin, spawn_detached_daemon,
 };
 pub use protocol::*;
 pub use sensitive::is_sensitive_path;

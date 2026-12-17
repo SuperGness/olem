@@ -2080,6 +2080,7 @@ async fn async_main(command: Commands) -> Result<()> {
                 .kill_on_drop(true);
             #[cfg(unix)]
             proc_cmd.process_group(0);
+            olem_proto::configure_no_window_tokio(&mut proc_cmd, true);
 
             let mut child = proc_cmd
                 .spawn()
@@ -2219,9 +2220,11 @@ fn run_license_audit(
     write_notices: Option<&Path>,
     as_json: bool,
 ) -> Result<()> {
-    let output = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--locked"])
-        .current_dir(workspace_root)
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--format-version", "1", "--locked"])
+        .current_dir(workspace_root);
+    olem_proto::configure_no_window_std(&mut cmd, false);
+    let output = cmd
         .output()
         .context("failed to execute `cargo metadata --format-version 1 --locked`")?;
     if !output.status.success() {
@@ -2894,16 +2897,15 @@ fn spawn_prewarm_if_unlocked(canon: &Path, lpath: &Path) {
         .is_ok();
     if acquired {
         if let Ok(exe) = std::env::current_exe() {
-            if Command::new(exe)
-                .arg("prewarm")
+            let mut cmd = Command::new(exe);
+            cmd.arg("prewarm")
                 .arg("--root")
                 .arg(canon)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .is_err()
-            {
+                .stderr(std::process::Stdio::null());
+            olem_proto::configure_no_window_std(&mut cmd, true);
+            if cmd.spawn().is_err() {
                 let _ = std::fs::remove_file(lpath);
             }
         } else {

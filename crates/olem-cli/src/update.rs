@@ -547,22 +547,23 @@ fn resolve_latest_release_tag(repo: &str) -> Result<SemVer> {
 
     // 1. Prefer redirect URL resolution — avoids GitHub REST API 60 req/hr unauthenticated rate limit.
     if let Some(curl) = find_curl_bin() {
-        let out = Command::new(&curl)
-            .args([
-                "-fsSLI",
-                "--connect-timeout",
-                "15",
-                "--max-time",
-                "30",
-                "--retry",
-                "2",
-                "-o",
-                dev_null_path(),
-                "-w",
-                "%{url_effective}",
-                &latest_url,
-            ])
-            .output();
+        let mut cmd = Command::new(&curl);
+        cmd.args([
+            "-fsSLI",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "30",
+            "--retry",
+            "2",
+            "-o",
+            dev_null_path(),
+            "-w",
+            "%{url_effective}",
+            &latest_url,
+        ]);
+        olem_proto::configure_no_window_std(&mut cmd, false);
+        let out = cmd.output();
         match out {
             Ok(o) if o.status.success() => {
                 let effective = String::from_utf8_lossy(&o.stdout);
@@ -671,6 +672,7 @@ fn fetch_text_api(url: &str) -> Result<String> {
             cmd.args(["-K", "-"]).stdin(Stdio::piped());
         }
         cmd.arg(url).stdout(Stdio::piped()).stderr(Stdio::piped());
+        olem_proto::configure_no_window_std(&mut cmd, false);
         let mut child = cmd.spawn().context("failed to spawn curl")?;
         if let Some(tok) = token
             && let Some(mut stdin) = child.stdin.take()
@@ -696,8 +698,10 @@ fn fetch_text_api(url: &str) -> Result<String> {
             env!("CARGO_PKG_VERSION"),
             url.replace('\'', "''")
         );
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", &script]);
+        olem_proto::configure_no_window_std(&mut cmd, false);
+        let out = cmd
             .output()
             .context("failed to run powershell for HTTP request")?;
         if !out.status.success() {
@@ -753,6 +757,7 @@ fn download_file(url: &str, dest: &Path) -> Result<()> {
             cmd.args(["-K", "-"]).stdin(Stdio::piped());
         }
         cmd.arg(url).stdout(Stdio::null()).stderr(Stdio::piped());
+        olem_proto::configure_no_window_std(&mut cmd, false);
         let mut child = cmd.spawn().context("failed to spawn curl")?;
         if let Some(tok) = token
             && let Some(mut stdin) = child.stdin.take()
@@ -775,8 +780,10 @@ fn download_file(url: &str, dest: &Path) -> Result<()> {
             url.replace('\'', "''"),
             dest.to_string_lossy().replace('\'', "''")
         );
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", &script]);
+        olem_proto::configure_no_window_std(&mut cmd, false);
+        let out = cmd
             .output()
             .context("failed to spawn powershell to download release")?;
         if !out.status.success() {
@@ -812,12 +819,10 @@ fn extract_archive(archive: &Path, extract_dir: &Path, is_zip: bool) -> Result<(
     if is_zip {
         // Windows 10/11 includes bsdtar (`tar.exe`) which extracts .zip reliably and fast.
         if let Some(tar_bin) = find_executable_in_path("tar") {
-            let out = Command::new(&tar_bin)
-                .arg("-xf")
-                .arg(archive)
-                .arg("-C")
-                .arg(extract_dir)
-                .output();
+            let mut cmd = Command::new(&tar_bin);
+            cmd.arg("-xf").arg(archive).arg("-C").arg(extract_dir);
+            olem_proto::configure_no_window_std(&mut cmd, false);
+            let out = cmd.output();
             if let Ok(o) = out
                 && o.status.success()
             {
@@ -831,10 +836,10 @@ fn extract_archive(archive: &Path, extract_dir: &Path, is_zip: bool) -> Result<(
                 archive.to_string_lossy().replace('\'', "''"),
                 extract_dir.to_string_lossy().replace('\'', "''")
             );
-            let out = Command::new("powershell")
-                .args(["-NoProfile", "-Command", &script])
-                .output()
-                .context("failed to run Expand-Archive")?;
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", &script]);
+            olem_proto::configure_no_window_std(&mut cmd, false);
+            let out = cmd.output().context("failed to run Expand-Archive")?;
             if !out.status.success() {
                 bail!(
                     "Expand-Archive failed: {}",
@@ -1014,8 +1019,10 @@ impl Drop for TempFileGuard {
 
 /// Executes `<bin> --version` to verify architecture, dynamic linking, and integrity before swapping.
 fn verify_staged_binary(staged_bin: &Path) -> Result<Option<SemVer>> {
-    let out = Command::new(staged_bin)
-        .arg("--version")
+    let mut cmd = Command::new(staged_bin);
+    cmd.arg("--version");
+    olem_proto::configure_no_window_std(&mut cmd, false);
+    let out = cmd
         .output()
         .with_context(|| {
             format!(

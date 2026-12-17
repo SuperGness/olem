@@ -66,9 +66,10 @@ function main() {
     process.exit(1);
   }
 
+  const isHeadless = !process.stdin.isTTY && !process.stdout.isTTY && !process.stderr.isTTY;
   const result = spawnSync(binPath, process.argv.slice(2), {
     stdio: "inherit",
-    windowsHide: false,
+    windowsHide: isHeadless,
   });
 
   if (result.error) {

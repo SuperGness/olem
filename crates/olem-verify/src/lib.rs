@@ -2294,6 +2294,7 @@ fn build_sandboxed_command(spec: &SandboxSpec, shell_cmd: &str) -> tokio::proces
                 .arg("/s")
                 .arg("/c")
                 .raw_arg(format_windows_cmd_raw_arg(shell_cmd));
+            olem_proto::configure_no_window_tokio(&mut c, true);
             c
         }
         #[cfg(not(windows))]
@@ -2307,7 +2308,6 @@ fn build_sandboxed_command(spec: &SandboxSpec, shell_cmd: &str) -> tokio::proces
     }
 }
 
-#[cfg_attr(not(unix), allow(unused_mut))]
 pub(crate) fn build_sandboxed_argv_command(
     spec: &SandboxSpec,
     program: &OsStr,
@@ -2349,6 +2349,7 @@ pub(crate) fn build_sandboxed_argv_command(
     };
     #[cfg(unix)]
     cmd.process_group(0);
+    olem_proto::configure_no_window_tokio(&mut cmd, true);
     #[cfg(target_os = "linux")]
     if spec.linux_landlock_abi >= 1 {
         let (writable, target, abi) = (
@@ -4013,11 +4014,10 @@ fn plan_cargo_verify(
 }
 
 fn detect_git_changed_files(root: &Path) -> Vec<String> {
-    let Ok(out) = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(root)
-        .output()
-    else {
+    let mut cmd = Command::new("git");
+    cmd.args(["status", "--porcelain"]).current_dir(root);
+    olem_proto::configure_no_window_std(&mut cmd, false);
+    let Ok(out) = cmd.output() else {
         return vec![];
     };
     if !out.status.success() {

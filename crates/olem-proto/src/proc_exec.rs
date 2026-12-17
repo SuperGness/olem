@@ -34,6 +34,52 @@ pub fn capture_client_toolchain_env() -> BTreeMap<String, String> {
     map
 }
 
+/// Prevents Windows from allocating or flashing a console window (or opening Windows Terminal
+/// via ConPTY) when a detached daemon or headless host spawns a console-subsystem subprocess.
+/// Set `new_process_group = true` to also isolate the child into its own process group.
+#[inline]
+pub fn configure_no_window_std(cmd: &mut StdCommand, new_process_group: bool) -> &mut StdCommand {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+        let flags = if new_process_group {
+            CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        } else {
+            CREATE_NO_WINDOW
+        };
+        cmd.creation_flags(flags);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = new_process_group;
+    }
+    cmd
+}
+
+/// Tokio counterpart to [`configure_no_window_std`].
+#[inline]
+pub fn configure_no_window_tokio(
+    cmd: &mut tokio::process::Command,
+    new_process_group: bool,
+) -> &mut tokio::process::Command {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+        let flags = if new_process_group {
+            CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        } else {
+            CREATE_NO_WINDOW
+        };
+        cmd.creation_flags(flags);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = new_process_group;
+    }
+    cmd
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JobQuotaLimits {
     pub process_memory_bytes: Option<usize>,
@@ -280,12 +326,7 @@ fn run_command_bounded_inner(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-    }
+    configure_no_window_std(&mut cmd, true);
 
     let mut child = cmd
         .spawn()

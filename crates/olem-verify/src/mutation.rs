@@ -496,12 +496,12 @@ fn collect_changed_line_ranges(
     if target_files.is_empty() {
         return HashMap::new();
     }
-    let Ok(out) = StdCommand::new("git")
-        .current_dir(canon_root)
+    let mut cmd = StdCommand::new("git");
+    cmd.current_dir(canon_root)
         .args(["diff", "-U0", "--no-color", "HEAD", "--"])
-        .args(target_files)
-        .output()
-    else {
+        .args(target_files);
+    olem_proto::configure_no_window_std(&mut cmd, false);
+    let Ok(out) = cmd.output() else {
         return HashMap::new();
     };
     if !out.status.success() {

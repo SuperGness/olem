@@ -2591,6 +2591,7 @@ fn batch_git_dotenv_statuses(root: &Path, rels: &[String]) -> HashMap<String, St
             .env("GIT_OPTIONAL_LOCKS", "0")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
+        olem_proto::configure_no_window_std(&mut cmd, false);
         if with_stdin {
             cmd.stdin(std::process::Stdio::piped());
         } else {

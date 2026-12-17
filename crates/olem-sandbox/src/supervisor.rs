@@ -695,6 +695,7 @@ pub async fn run_code_mode(
 
     #[cfg(unix)]
     cmd.process_group(0);
+    olem_proto::configure_no_window_tokio(&mut cmd, true);
 
     #[cfg(target_os = "linux")]
     if !disable_os_sandbox {
