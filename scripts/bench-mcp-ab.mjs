@@ -2,7 +2,7 @@
 // 失败运行仍保留在 JSON 报告，顺序由 --seed 随机决定且可复现。
 import {spawn} from 'node:child_process';
 import {existsSync, mkdirSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
-import {isAbsolute, join, relative, resolve} from 'node:path';
+import {isAbsolute, join, relative, resolve, sep} from 'node:path';
 import {createInterface} from 'node:readline';
 
 const usage = `用法:
@@ -66,12 +66,13 @@ function assertOutsideRepos(file, repos) {
   for (const repo of repos) {
     const repoRoot = realpathSync(repo);
     const rel = relative(repoRoot, candidate);
-    if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) throw new Error(`报告或评分文件必须位于被测仓库之外: ${file} ∈ ${repo}`);
+    const outside = rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+    if (rel === '' || !outside) throw new Error(`报告或评分文件必须位于被测仓库之外: ${file} ∈ ${repo}`);
   }
 }
 function csv(value) {
   const text = String(value ?? '');
-  return /[",\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 const median = xs => xs.length ? [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)] : null;
 function nextRandom() { seed = (Math.imul(1664525, seed) + 1013904223) >>> 0; return seed / 2 ** 32; }
@@ -102,8 +103,12 @@ function withTimeout(promise, ms, label) {
 
 async function measure(bin, call) {
   const repo = bin === binB && repoB ? repoB : repoA;
-  if (cold) rmSync(join(repo, '.git', 'olem'), {recursive: true, force: true});
-  const child = spawn(bin, ['mcp', '--direct', '--host', 'claude', '--root', repo], {cwd: repo, stdio: ['pipe', 'pipe', 'ignore']});
+  if (cold) rmSync(join(repo, '.git', 'olem'), {recursive: true, force: true, maxRetries: 5, retryDelay: 50});
+  const mcpArgs = ['mcp', '--direct', '--host', 'claude', '--root', repo];
+  const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
+  const child = isWinBatch
+    ? spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', bin, ...mcpArgs], {cwd: repo, stdio: ['pipe', 'pipe', 'ignore']})
+    : spawn(bin, mcpArgs, {cwd: repo, stdio: ['pipe', 'pipe', 'ignore']});
   let spawnError;
   child.on('error', error => { spawnError = error; });
   const exited = new Promise(resolveExit => child.on('close', (code, signal) => resolveExit({code, signal})));
@@ -143,7 +148,10 @@ async function measure(bin, call) {
   } finally {
     child.stdin.end();
     await Promise.race([exited, new Promise(resolveExit => setTimeout(resolveExit, 1000))]);
-    if (!child.killed && child.exitCode === null) child.kill('SIGTERM');
+    if (!child.killed && child.exitCode === null) {
+      child.kill(process.platform === 'win32' ? undefined : 'SIGTERM');
+      await Promise.race([exited, new Promise(resolveExit => setTimeout(resolveExit, 1500))]);
+    }
   }
 }
 
