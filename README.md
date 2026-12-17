@@ -274,3 +274,9 @@ node scripts/release.mjs 0.1.6 git@github.com:SuperGness/olem.git   # 指定通�
 ### 开源许可证
 
 本项目采用 [GNU Affero General Public License v3.0 (AGPL-3.0-only)](LICENSE) 开源协议授权：任何对本项目的修改、衍生分发或通过网络提供服务的使用方式均须遵守 AGPL-3.0-only 的开源义务。第三方构建依赖继续遵循宽松协议准入策略，可通过 `olem audit-licenses` 审计全量构建依赖的许可证合规性，第三方开源组件声明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
+### 致谢
+
+由 [SuperGness](https://github.com/SuperGness) 创建和维护，感谢 [linuxdo](https://linux.do/) 社区的讨论、分享与反馈。
