@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag matching the Cargo version (e.g. v0.1.0)"
+        description: "Existing release tag matching the Cargo version (e.g. v0.1.10)"
         required: true
         type: string
+      notes_only:
+        description: "Only regenerate & update GitHub Release notes (skip build, npm & Homebrew)"
+        required: false
+        default: false
+        type: boolean
       npm_package_name:
         description: "npm main package name (e.g. @olemer/cli)"
         required: false
@@ -17,8 +22,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
@@ -31,8 +35,94 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  release-notes:
+    name: Generate Release Notes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      copilot-requests: write
+    steps:
+      - name: Validate release tag
+        shell: bash
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag must use the format vX.Y.Z."
+            exit 1
+          fi
+
+      # Checkout the workflow's own commit with full history and tags so
+      # workflow_dispatch (notes_only=true) can backfill historical tags using
+      # the current release-notes script and prompt template.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Collect git release context
+        id: context
+        run: |
+          node scripts/release-notes.mjs collect \
+            --tag "$RELEASE_TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --out-dir dist/release-notes \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Install GitHub Copilot CLI
+        id: copilot_cli
+        if: steps.context.outputs.has_changes == 'true'
+        continue-on-error: true
+        run: npm install -g @github/copilot
+
+      - name: Generate AI release notes via GitHub Copilot
+        id: ai_notes
+        if: steps.context.outputs.has_changes == 'true' && steps.copilot_cli.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/ai-inference@v3
+        with:
+          prompt-file: .github/prompts/release-notes.prompt.yml
+          model: ${{ vars.RELEASE_NOTES_MODEL || 'gpt-4.1' }}
+          input: |
+            tag: "${{ env.RELEASE_TAG }}"
+            prev_tag: "${{ steps.context.outputs.prev_tag || '(initial release)' }}"
+            repo: "${{ github.repository }}"
+            commit_count: "${{ steps.context.outputs.commit_count }}"
+          file_input: |
+            context: dist/release-notes/context.md
+        env:
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Finalize release notes
+        id: finalize
+        run: |
+          node scripts/release-notes.mjs finalize \
+            --meta dist/release-notes/meta.json \
+            --ai-file "${{ steps.ai_notes.outputs.response-file }}" \
+            --ai-outcome "${{ steps.ai_notes.outcome }}" \
+            --fallback dist/release-notes/fallback-body.md \
+            --out dist/release-notes/release-notes.md \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release notes artifact
+        uses: actions/upload-artifact@v7
+        with:
+          # Intentionally does NOT start with "release-" so publish's
+          # `pattern: release-*` only picks up binary platform archives.
+          name: changelog-notes
+          path: dist/release-notes/release-notes.md
+          if-no-files-found: error
+
   build:
     name: Build (${{ matrix.target }})
+    if: ${{ !inputs.notes_only }}
+    permissions:
+      contents: read
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -139,7 +229,11 @@ jobs:
 
   publish:
     name: Publish GitHub Release, npm & Homebrew Tap
-    needs: [build]
+    needs: [build, release-notes]
+    if: ${{ !inputs.notes_only }}
+    permissions:
+      contents: write
+      id-token: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -159,6 +253,12 @@ jobs:
           pattern: release-*
           merge-multiple: true
 
+      - name: Download release notes artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: changelog-notes
+          path: dist/release-notes
+
       - name: Assemble release bundle & render Homebrew Formula
         run: |
           cat dist/releases/*.sha256 > dist/releases/SHA256SUMS
@@ -174,7 +274,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          generate_release_notes: true
+          body_path: dist/release-notes/release-notes.md
           files: dist/releases/*
 
       - name: Check optional registry credentials
@@ -233,3 +333,29 @@ jobs:
             git commit -m "olem ${RELEASE_TAG#v}"
             git push origin HEAD
           fi
+
+  update-release-notes:
+    name: Update Existing GitHub Release Notes
+    needs: [release-notes]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.notes_only }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release notes artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: changelog-notes
+          path: dist/release-notes
+
+      - name: Update GitHub Release body
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "::error::GitHub Release $RELEASE_TAG does not exist yet. Run a full release (notes_only=false) first. Generated notes are available in the job summary and changelog-notes artifact."
+            exit 1
+          fi
+          gh release edit "$RELEASE_TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --notes-file dist/release-notes/release-notes.md
