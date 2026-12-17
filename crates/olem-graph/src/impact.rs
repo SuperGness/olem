@@ -748,9 +748,11 @@ fn shell_quote_simple(arg: &str) -> String {
     if !arg.is_empty()
         && arg
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'\\'))
     {
         arg.to_string()
+    } else if cfg!(windows) {
+        format!("\"{}\"", arg.replace('"', "\"\"").replace('%', "%%"))
     } else {
         format!("'{}'", arg.replace('\'', "'\\''"))
     }
@@ -859,10 +861,19 @@ impl ProbeCache {
             } else {
                 worktree_root.join(&anc).join("node_modules/.bin")
             };
-            let has_bin = self.check_file(bin_dir.join(bin_name))
-                || (cfg!(windows) && self.check_file(bin_dir.join(format!("{bin_name}.cmd"))));
+            let has_cmd = cfg!(windows) && self.check_file(bin_dir.join(format!("{bin_name}.cmd")));
+            let has_bin = has_cmd || self.check_file(bin_dir.join(bin_name));
             if has_bin {
-                found_bin = Some(if up_hops == 0 {
+                found_bin = Some(if has_cmd {
+                    if up_hops == 0 {
+                        format!(r".\node_modules\.bin\{bin_name}.cmd")
+                    } else {
+                        let ups = std::iter::repeat_n("..", up_hops)
+                            .collect::<Vec<_>>()
+                            .join(r"\");
+                        format!(r"{ups}\node_modules\.bin\{bin_name}.cmd")
+                    }
+                } else if up_hops == 0 {
                     format!("./node_modules/.bin/{bin_name}")
                 } else {
                     let ups = std::iter::repeat_n("..", up_hops)
@@ -1193,12 +1204,24 @@ fn build_offline_suggested_checks(
     let has_gradle = worktree_root.join("build.gradle").is_file()
         || worktree_root.join("build.gradle.kts").is_file();
     let touched_java = all_touched_files.iter().any(|f| f.ends_with(".java"));
-    let mvn_bin = if worktree_root.join("mvnw").is_file() {
+    let mvn_bin = if cfg!(windows) {
+        if worktree_root.join("mvnw.cmd").is_file() {
+            r".\mvnw.cmd"
+        } else {
+            "mvn"
+        }
+    } else if worktree_root.join("mvnw").is_file() {
         "./mvnw"
     } else {
         "mvn"
     };
-    let gradle_bin = if worktree_root.join("gradlew").is_file() {
+    let gradle_bin = if cfg!(windows) {
+        if worktree_root.join("gradlew.bat").is_file() {
+            r".\gradlew.bat"
+        } else {
+            "gradle"
+        }
+    } else if worktree_root.join("gradlew").is_file() {
         "./gradlew"
     } else {
         "gradle"
@@ -1221,12 +1244,14 @@ fn build_offline_suggested_checks(
     }
 
     let has_cmake = probe.check_file(worktree_root.join("CMakeLists.txt"));
-    let pytest_bin = if probe.check_file(worktree_root.join(".venv/bin/pytest")) {
+    let pytest_bin = if cfg!(windows) && probe.check_file(worktree_root.join(".venv/Scripts/pytest.exe")) {
+        r".\.venv\Scripts\pytest.exe"
+    } else if cfg!(windows) && probe.check_file(worktree_root.join("venv/Scripts/pytest.exe")) {
+        r".\venv\Scripts\pytest.exe"
+    } else if probe.check_file(worktree_root.join(".venv/bin/pytest")) {
         "./.venv/bin/pytest"
     } else if probe.check_file(worktree_root.join("venv/bin/pytest")) {
         "./venv/bin/pytest"
-    } else if cfg!(windows) && probe.check_file(worktree_root.join(".venv/Scripts/pytest.exe")) {
-        ".venv/Scripts/pytest.exe"
     } else {
         "pytest"
     };
@@ -1903,10 +1928,15 @@ mod tests {
             !resp.affected_tests.iter().any(|t| t.contains("bad.rs")),
             "non-UTF8 .rs file must not be treated as inline unit tests"
         );
+        let expected_go = if cfg!(windows) {
+            "go test \"./pkg/my svc\""
+        } else {
+            "go test './pkg/my svc'"
+        };
         assert!(
             resp.suggested_checks
                 .iter()
-                .any(|c| { c.command.as_deref() == Some("go test './pkg/my svc'") })
+                .any(|c| { c.command.as_deref() == Some(expected_go) })
         );
         assert!(resp.suggested_checks.iter().any(|c| {
             c.command.as_deref() == Some("./.venv/bin/pytest -q tests/test_worker.py")

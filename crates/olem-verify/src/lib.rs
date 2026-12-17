@@ -86,6 +86,16 @@ fn check_shell_syntax_for_platform(cmd: &str, windows: bool) -> ShellCheckResult
             error: Some("empty shell command".into()),
         };
     }
+    if windows {
+        // Windows verification commands run under `cmd.exe /d /s /c`, not bash;
+        // running tree-sitter-bash here false-positives on valid cmd syntax
+        // (e.g. `if exist ...`, `for %i`, single quotes like `it's`, backslashes).
+        return ShellCheckResult {
+            command: cmd.into(),
+            valid: true,
+            error: None,
+        };
+    }
     let Some(tree) = parse_tree(GrammarId::Bash, trimmed) else {
         return ShellCheckResult {
             command: cmd.into(),
@@ -186,72 +196,11 @@ fn aborted_verify_response(
 }
 
 fn current_process_live_rss_bytes() -> u64 {
-    #[cfg(target_os = "macos")]
-    {
-        #[repr(C)]
-        struct TimeValueT {
-            seconds: i32,
-            microseconds: i32,
-        }
-        #[repr(C)]
-        struct MachTaskBasicInfo {
-            virtual_size: u64,
-            resident_size: u64,
-            resident_size_max: u64,
-            user_time: TimeValueT,
-            system_time: TimeValueT,
-            policy: i32,
-            suspend_count: i32,
-        }
-        unsafe extern "C" {
-            fn mach_task_self() -> u32;
-            fn task_info(
-                target_task: u32,
-                flavor: u32,
-                task_info_out: *mut MachTaskBasicInfo,
-                task_info_out_cnt: *mut u32,
-            ) -> i32;
-        }
-        let mut info = std::mem::MaybeUninit::<MachTaskBasicInfo>::zeroed();
-        let mut count =
-            (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
-        if unsafe { task_info(mach_task_self(), 20, info.as_mut_ptr(), &mut count) } == 0 {
-            return unsafe { info.assume_init().resident_size };
-        }
-        0
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(statm) = fs::read_to_string("/proc/self/statm")
-            && let Some(pages) = statm
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse::<u64>().ok())
-        {
-            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-            return pages.saturating_mul(page);
-        }
-        0
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        0
-    }
+    olem_proto::current_live_rss_bytes()
 }
 
 fn current_process_peak_rss_bytes() -> u64 {
-    #[cfg(unix)]
-    {
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 && usage.ru_maxrss > 0 {
-            let raw = usage.ru_maxrss as u64;
-            if cfg!(target_os = "macos") || cfg!(target_os = "ios") {
-                return raw;
-            }
-            return raw.saturating_mul(1024);
-        }
-    }
-    0
+    olem_proto::current_peak_rss_bytes()
 }
 
 struct ExecutedCmdSpan {
@@ -832,6 +781,11 @@ impl Drop for SnapshotTempDir {
                 let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
             }
         }
+        #[cfg(windows)]
+        if let SnapshotBacking::Ephemeral(t) = &self.backing {
+            // Clear FILE_ATTRIBUTE_READONLY on copied regular files before TempDir::drop removes them.
+            make_tree_writable_for_remove(t.path());
+        }
         if let SnapshotBacking::Persistent { meta_dir, .. } = &self.backing
             && let Some(mut meta) = read_cache_entry_meta(meta_dir)
         {
@@ -1263,7 +1217,13 @@ fn find_matching_java_test_stems(work_root: &Path, changed_files: &[String]) -> 
 }
 
 fn plan_maven_verify(work_root: &Path, request: &VerifyRequest, allow_network: bool) -> VerifyPlan {
-    let runner = if work_root.join("mvnw").is_file() {
+    let runner = if cfg!(windows) {
+        if work_root.join("mvnw.cmd").is_file() {
+            r".\mvnw.cmd"
+        } else {
+            "mvn"
+        }
+    } else if work_root.join("mvnw").is_file() {
         "./mvnw"
     } else {
         "mvn"
@@ -1304,7 +1264,13 @@ fn plan_gradle_verify(
     request: &VerifyRequest,
     allow_network: bool,
 ) -> VerifyPlan {
-    let runner = if work_root.join("gradlew").is_file() {
+    let runner = if cfg!(windows) {
+        if work_root.join("gradlew.bat").is_file() {
+            r".\gradlew.bat"
+        } else {
+            "gradle"
+        }
+    } else if work_root.join("gradlew").is_file() {
         "./gradlew"
     } else {
         "gradle"
@@ -1519,8 +1485,8 @@ pub fn compute_verify_plan_id(
     work_root: &Path,
     request: &VerifyRequest,
 ) -> Option<String> {
-    let canon_orig = fs::canonicalize(orig_root).unwrap_or_else(|_| orig_root.to_path_buf());
-    let canon_work = fs::canonicalize(work_root).unwrap_or_else(|_| work_root.to_path_buf());
+    let canon_orig = olem_proto::normalize_canon_path(orig_root);
+    let canon_work = olem_proto::normalize_canon_path(work_root);
     Some(hash_verify_plan_id(
         request.scope,
         &resolve_verify_plan(&canon_orig, &canon_work, request)?,
@@ -2427,6 +2393,7 @@ async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(
 // Kills the entire process tree and synchronously reaps the child before releasing cache leases.
 pub(crate) struct VerifyProcessGuard {
     pub(crate) inner: olem_proto::ProcessTreeGuard,
+    #[cfg(unix)]
     pid: Option<u32>,
     reaped: bool,
 }
@@ -2434,6 +2401,7 @@ pub(crate) struct VerifyProcessGuard {
 impl VerifyProcessGuard {
     pub(crate) fn new(child: &tokio::process::Child, limits: olem_proto::JobQuotaLimits) -> Self {
         Self {
+            #[cfg(unix)]
             pid: child.id(),
             inner: olem_proto::ProcessTreeGuard::attach_tokio_child(child, limits),
             reaped: false,
@@ -2462,6 +2430,8 @@ impl Drop for VerifyProcessGuard {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+        #[cfg(windows)]
+        self.inner.wait_terminated(Duration::from_millis(200));
     }
 }
 
@@ -2549,8 +2519,9 @@ async fn execute_process_without_queue(
     let mut tree_guard = VerifyProcessGuard::new(
         &child,
         olem_proto::JobQuotaLimits {
-            process_memory_bytes: Some(4usize * 1024 * 1024 * 1024),
+            process_memory_bytes: usize::try_from(4u64 * 1024 * 1024 * 1024).ok(),
             active_processes: Some(64),
+            cpu_time_limit_ms: None,
             isolate_ui: true,
         },
     );
@@ -2687,9 +2658,42 @@ fn append_cleaned_command_output(
         canon_target_dir.to_string_lossy(),
         snap_path.to_string_lossy(),
     );
+    #[cfg(windows)]
+    let win_variants: Vec<(String, &'static str)> = {
+        let mut v = Vec::new();
+        for (raw, repl) in [
+            (tp.as_ref(), "<olem-verify-cache>"),
+            (sp.as_ref(), "<verified-workspace-snapshot>"),
+        ] {
+            if raw.is_empty() {
+                continue;
+            }
+            let slash = raw.replace('\\', "/");
+            if slash != raw {
+                v.push((slash.clone(), repl));
+            }
+            // Also match lowercase/uppercase drive letter variants (e.g. `c:\...` / `c:/...`).
+            let bytes = raw.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                let flipped = if bytes[0].is_ascii_uppercase() {
+                    bytes[0].to_ascii_lowercase() as char
+                } else {
+                    bytes[0].to_ascii_uppercase() as char
+                };
+                let alt_bs = format!("{flipped}{}", &raw[1..]);
+                let alt_sl = format!("{flipped}{}", &slash[1..]);
+                v.push((alt_bs, repl));
+                if alt_sl != raw {
+                    v.push((alt_sl, repl));
+                }
+            }
+        }
+        v
+    };
     for stream in [&run_out.stderr, &run_out.stdout] {
         if !stream.is_empty() {
             let lossy = String::from_utf8_lossy(stream);
+            let before_len = combined_raw.len();
             append_stream_replacing_two_paths(
                 combined_raw,
                 lossy.as_ref(),
@@ -2698,6 +2702,22 @@ fn append_cleaned_command_output(
                 sp.as_ref(),
                 "<verified-workspace-snapshot>",
             );
+            #[cfg(windows)]
+            if win_variants
+                .iter()
+                .any(|(needle, _)| combined_raw[before_len..].contains(needle.as_str()))
+            {
+                let mut scrubbed = combined_raw[before_len..].to_string();
+                for (needle, repl) in &win_variants {
+                    if scrubbed.contains(needle.as_str()) {
+                        scrubbed = scrubbed.replace(needle.as_str(), repl);
+                    }
+                }
+                combined_raw.truncate(before_len);
+                combined_raw.push_str(&scrubbed);
+            }
+            #[cfg(not(windows))]
+            let _ = before_len;
             if !combined_raw.ends_with('\n') {
                 combined_raw.push('\n');
             }
@@ -4321,7 +4341,7 @@ fn snapshot_paths<'a>(root: &Path, paths: impl Iterator<Item = &'a String>) -> R
                         .with_context(|| format!("cannot resolve expected file {path:?}"));
                 }
             };
-            let rel = resolved.strip_prefix(root).with_context(|| {
+            let rel = olem_proto::strip_prefix_platform(&resolved, root).with_context(|| {
                 format!("expected_post_apply_hashes[{path:?}] is outside the workspace")
             })?;
             let norm = rel
@@ -4625,6 +4645,8 @@ fn remove_path_any(path: &Path) {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
         }
+        #[cfg(windows)]
+        make_tree_writable_for_remove(path);
         let _ = fs::remove_dir_all(path);
     } else {
         let _ = remove_file_or_symlink(path, &meta);
@@ -4643,7 +4665,7 @@ fn make_tree_writable_for_remove(dir: &Path) {
             make_tree_writable_for_remove(&entry.path());
         }
         #[cfg(windows)]
-        if !ft.is_dir()
+        if ft.is_file()
             && let Ok(m) = entry.metadata()
         {
             let mut perms = m.permissions();
@@ -5132,19 +5154,79 @@ fn try_clone_dir_cow(src_dir: &Path, dst_dir: &Path) -> bool {
     false
 }
 
+#[cfg(windows)]
+fn copy_dir_bounded(src: &Path, dst: &Path, max_entries: usize) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+    let mut seen = 0usize;
+    while let Some((cur_src, cur_dst)) = stack.pop() {
+        for entry in fs::read_dir(&cur_src)? {
+            let entry = entry?;
+            seen += 1;
+            anyhow::ensure!(
+                seen <= max_entries,
+                "directory copy fallback exceeded {max_entries} entries"
+            );
+            let ft = entry.file_type()?;
+            let s = entry.path();
+            let d = cur_dst.join(entry.file_name());
+            if ft.is_symlink() {
+                // Skip nested links during fallback copy to avoid symlink cycles.
+                continue;
+            } else if ft.is_dir() {
+                fs::create_dir_all(&d)?;
+                stack.push((s, d));
+            } else if ft.is_file() {
+                clone_or_copy_file(&s, &d)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_windows_dir_link_or_copy(
+    target_abs: &Path,
+    dst: &Path,
+    allow_copy_fallback: bool,
+) -> Result<()> {
+    if olem_proto::create_windows_junction(target_abs, dst).is_ok() {
+        return Ok(());
+    }
+    if std::os::windows::fs::symlink_dir(target_abs, dst).is_ok() {
+        return Ok(());
+    }
+    if allow_copy_fallback {
+        return copy_dir_bounded(target_abs, dst, 50_000);
+    }
+    std::os::windows::fs::symlink_dir(target_abs, dst)
+        .with_context(|| format!("failed to link directory {} -> {}", dst.display(), target_abs.display()))
+}
+
 fn copy_dep_symlink_safe(ws_root: &Path, orig_from: &Path, to: &Path) -> Result<()> {
     let target = fs::read_link(orig_from)?;
-    let resolved = lexical_normalize_path(
-        &orig_from
-            .parent()
-            .context("missing dependency parent")?
-            .join(&target),
-    );
-    if target.is_absolute() || !resolved.starts_with(ws_root) || is_sensitive_path(&resolved) {
+    #[cfg(not(windows))]
+    if target.is_absolute() {
+        return Ok(());
+    }
+    let resolved = if target.is_absolute() {
+        olem_proto::normalize_canon_path(&target)
+    } else {
+        lexical_normalize_path(
+            &orig_from
+                .parent()
+                .context("missing dependency parent")?
+                .join(&target),
+        )
+    };
+    if olem_proto::strip_prefix_platform(&resolved, ws_root).is_none()
+        || is_sensitive_path(&resolved)
+    {
         return Ok(());
     }
     if let Ok(actual) = olem_proto::try_normalize_canon_path(orig_from)
-        && (!actual.starts_with(ws_root) || is_sensitive_path(&actual))
+        && (olem_proto::strip_prefix_platform(&actual, ws_root).is_none()
+            || is_sensitive_path(&actual))
     {
         return Ok(());
     }
@@ -5155,9 +5237,16 @@ fn copy_dep_symlink_safe(ws_root: &Path, orig_from: &Path, to: &Path) -> Result<
     std::os::unix::fs::symlink(target, to)?;
     #[cfg(windows)]
     if orig_from.is_dir() {
-        std::os::windows::fs::symlink_dir(target, to)?;
-    } else if std::os::windows::fs::symlink_file(target, to).is_err() {
-        clone_or_copy_file(&fs::canonicalize(orig_from)?, to)?;
+        let target_abs = olem_proto::try_normalize_canon_path(orig_from).unwrap_or(resolved);
+        if target.is_relative() {
+            if std::os::windows::fs::symlink_dir(&target, to).is_err() {
+                create_windows_dir_link_or_copy(&target_abs, to, true)?;
+            }
+        } else {
+            create_windows_dir_link_or_copy(&target_abs, to, true)?;
+        }
+    } else if std::os::windows::fs::symlink_file(&target, to).is_err() {
+        clone_or_copy_file(&olem_proto::try_normalize_canon_path(orig_from)?, to)?;
     }
     Ok(())
 }
@@ -5703,9 +5792,31 @@ fn sync_node_dependencies_isolated(
                             std::os::unix::fs::symlink(tgt, &s_dst)?;
                             #[cfg(windows)]
                             if b_src.is_dir() {
-                                std::os::windows::fs::symlink_dir(tgt, &s_dst)?;
-                            } else if std::os::windows::fs::symlink_file(tgt, &s_dst).is_err() {
-                                clone_or_copy_file(&fs::canonicalize(&b_src)?, &s_dst)?;
+                                let target_abs = olem_proto::try_normalize_canon_path(&b_src)
+                                    .unwrap_or_else(|_| {
+                                        if tgt.is_absolute() {
+                                            olem_proto::normalize_canon_path(&tgt)
+                                        } else {
+                                            lexical_normalize_path(
+                                                &b_src
+                                                    .parent()
+                                                    .unwrap_or(Path::new("."))
+                                                    .join(&tgt),
+                                            )
+                                        }
+                                    });
+                                if tgt.is_relative() {
+                                    if std::os::windows::fs::symlink_dir(&tgt, &s_dst).is_err() {
+                                        create_windows_dir_link_or_copy(&target_abs, &s_dst, true)?;
+                                    }
+                                } else {
+                                    create_windows_dir_link_or_copy(&target_abs, &s_dst, true)?;
+                                }
+                            } else if std::os::windows::fs::symlink_file(&tgt, &s_dst).is_err() {
+                                clone_or_copy_file(
+                                    &olem_proto::try_normalize_canon_path(&b_src)?,
+                                    &s_dst,
+                                )?;
                             }
                         }
                     }
@@ -5755,7 +5866,7 @@ fn link_shared_dependencies_multi(
         #[cfg(unix)]
         std::os::unix::fs::symlink(&src, &dst)?;
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&src, &dst)?;
+        create_windows_dir_link_or_copy(&olem_proto::normalize_canon_path(&src), &dst, false)?;
     }
     Ok(Some(reason))
 }
@@ -5856,10 +5967,48 @@ fn remove_path_with_meta(path: &Path, meta: &fs::Metadata) {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
         }
+        #[cfg(windows)]
+        make_tree_writable_for_remove(path);
         let _ = fs::remove_dir_all(path);
     } else {
         let _ = remove_file_or_symlink(path, meta);
     }
+}
+
+fn set_file_modified_preserving_readonly(
+    dst: &Path,
+    mtime: std::time::SystemTime,
+    restore_perms: Option<fs::Permissions>,
+) -> bool {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut cleared_readonly = false;
+    let file = match fs::OpenOptions::new().write(true).open(dst) {
+        Ok(f) => Ok(f),
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            if let Ok(m) = fs::symlink_metadata(dst) {
+                let mut p = m.permissions();
+                if p.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    p.set_readonly(false);
+                    if fs::set_permissions(dst, p).is_ok() {
+                        cleared_readonly = true;
+                    }
+                }
+            }
+            fs::OpenOptions::new().write(true).open(dst)
+        }
+        Err(e) => Err(e),
+    };
+    let ok = file.is_ok_and(|f| f.set_modified(mtime).is_ok());
+    if let Some(perms) = restore_perms {
+        let _ = fs::set_permissions(dst, perms);
+    } else if cleared_readonly && let Ok(m) = fs::symlink_metadata(dst) {
+        let mut p = m.permissions();
+        p.set_readonly(true);
+        let _ = fs::set_permissions(dst, p);
+    }
+    ok
 }
 
 fn sync_one_snapshot_file(
@@ -5994,11 +6143,12 @@ fn sync_one_snapshot_file(
     {
         let min_s = prev.dst_mtime_secs.max(now_ts.0).saturating_add(1);
         if min_s > 0
-            && let Ok(f) = fs::OpenOptions::new().write(true).open(dst)
-            && f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(min_s as u64))
-                .is_ok()
+            && set_file_modified_preserving_readonly(
+                dst,
+                std::time::UNIX_EPOCH + Duration::from_secs(min_s as u64),
+                Some(src_meta.permissions()),
+            )
         {
-            let _ = fs::set_permissions(dst, src_meta.permissions());
             if let Ok(m2) = fs::symlink_metadata(dst)
                 && let Some((s2, n2, _)) = metadata_mtime_tuple(&m2)
             {
@@ -6195,12 +6345,15 @@ fn create_frozen_snapshot_for_repo(
                         std::os::windows::fs::symlink_file(&link_target, &dst)
                     };
                     if sym_res.is_err()
-                        && let Ok(ct) = fs::canonicalize(src)
-                        && ct.starts_with(&canon_root)
+                        && let Ok(ct) = olem_proto::try_normalize_canon_path(src)
+                        && olem_proto::strip_prefix_platform(&ct, &canon_root).is_some()
                         && !is_sensitive_path(&ct)
-                        && ct.is_file()
                     {
-                        let _ = clone_or_copy_file(&ct, &dst);
+                        if ct.is_file() {
+                            let _ = clone_or_copy_file(&ct, &dst);
+                        } else if ct.is_dir() {
+                            let _ = create_windows_dir_link_or_copy(&ct, &dst, true);
+                        }
                     }
                 }
                 symlink_targets.insert(rel_norm, link_target.to_string_lossy().into_owned());
@@ -6930,12 +7083,11 @@ fn clone_or_copy_with_meta(
         }
     };
     if let Some(m) = m_opt {
-        if let Ok(mt) = m.modified()
-            && let Ok(f) = fs::OpenOptions::new().write(true).open(dst)
-        {
-            let _ = f.set_modified(mt);
+        if let Ok(mt) = m.modified() {
+            let _ = set_file_modified_preserving_readonly(dst, mt, Some(m.permissions()));
+        } else {
+            let _ = fs::set_permissions(dst, m.permissions());
         }
-        let _ = fs::set_permissions(dst, m.permissions());
     }
     Ok(false)
 }
@@ -7046,7 +7198,12 @@ mod tests {
     fn shell_precheck_and_cargo_selection_work() {
         assert!(check_shell_syntax("cargo test --lib").valid);
         assert!(
-            !check_shell_syntax("if true; then echo hi").valid && !check_shell_syntax("   ").valid
+            !check_shell_syntax_for_platform("if true; then echo hi", false).valid
+                && !check_shell_syntax("   ").valid
+        );
+        assert!(
+            check_shell_syntax_for_platform(r#"if exist src (echo it's ok) && .\mvnw.cmd -B test"#, true)
+                .valid
         );
         let commands = CargoTargetSelection {
             lib_filters: ["billing", "billing::tests", "other"]
@@ -8745,6 +8902,7 @@ mod tests {
 
         let cache_root = olem_cache_root();
         let repo = discover_repo(&root);
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
         let slot_manifest = cache_root
             .join("snapshots")
             .join(format!(

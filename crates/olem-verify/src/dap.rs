@@ -105,12 +105,14 @@ pub fn probe_dap_adapter() -> DapProbeOutcome {
         }
     }
 
-    for cand in [
+    let candidates: &[&str] = &[
         "lldb-dap",
         "lldb-vscode",
         "codelldb",
+        #[cfg(target_os = "macos")]
         "/Library/Developer/CommandLineTools/usr/bin/lldb-dap",
-    ] {
+    ];
+    for &cand in candidates {
         if let Some(found) = resolve_executable(cand) {
             let label = found
                 .file_name()
@@ -135,21 +137,21 @@ fn resolve_executable(name: &str) -> Option<PathBuf> {
     if p.is_absolute() {
         return p.is_file().then(|| p.to_path_buf());
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(name);
-        if cand.is_file() {
-            return Some(cand);
-        }
-        #[cfg(windows)]
-        if !name.to_ascii_lowercase().ends_with(".exe") {
-            let cand_exe = dir.join(format!("{name}.exe"));
-            if cand_exe.is_file() {
-                return Some(cand_exe);
+    #[cfg(windows)]
+    {
+        olem_proto::resolve_windows_command_program(name, Path::new("."))
+    }
+    #[cfg(not(windows))]
+    {
+        let path_var = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
             }
         }
+        None
     }
-    None
 }
 
 pub(crate) async fn capture_failure_diagnostic(
@@ -928,47 +930,70 @@ fn cargo_single_test_command(original: &str, failed_test: &str) -> Option<String
 }
 
 pub(crate) fn quote_shell_arg(arg: &str) -> String {
+    quote_shell_arg_for_platform(arg, cfg!(windows))
+}
+
+fn quote_shell_arg_for_platform(arg: &str, windows: bool) -> String {
     if !arg.is_empty()
         && arg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
     {
         arg.to_string()
-    } else {
-        #[cfg(windows)]
-        {
-            let mut out = String::with_capacity(arg.len() + 2);
-            out.push('"');
-            let mut backslashes = 0usize;
-            for ch in arg.chars() {
-                match ch {
-                    '\\' => backslashes += 1,
-                    '"' => {
-                        for _ in 0..(backslashes * 2 + 1) {
+    } else if windows {
+        // Safely quote an argument destined for `cmd.exe /d /s /c` + MSVC CRT argv parsing:
+        // - Neutralize `%VAR%` expansion via `"^%"` outside quotes (doubling preceding `\`).
+        // - Track `cmd.exe`'s quote-parity across `\"` so metacharacters cannot execute unquoted.
+        let mut out = String::with_capacity(arg.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        let mut cmd_in_quotes = true;
+        for ch in arg.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    for _ in 0..(backslashes * 2 + 1) {
+                        out.push('\\');
+                    }
+                    out.push('"');
+                    backslashes = 0;
+                    cmd_in_quotes = !cmd_in_quotes;
+                }
+                '%' => {
+                    if cmd_in_quotes {
+                        for _ in 0..(backslashes * 2) {
                             out.push('\\');
                         }
-                        out.push('"');
-                        backslashes = 0;
-                    }
-                    _ => {
+                        out.push_str(r#""^%""#);
+                    } else {
                         for _ in 0..backslashes {
                             out.push('\\');
                         }
-                        backslashes = 0;
-                        out.push(ch);
+                        out.push_str("^%");
                     }
+                    backslashes = 0;
+                }
+                _ => {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                    backslashes = 0;
+                    if !cmd_in_quotes
+                        && matches!(ch, '&' | '|' | '<' | '>' | '(' | ')' | '^' | '!')
+                    {
+                        out.push('^');
+                    }
+                    out.push(ch);
                 }
             }
-            for _ in 0..(backslashes * 2) {
-                out.push('\\');
-            }
-            out.push('"');
-            out
         }
-        #[cfg(not(windows))]
-        {
-            format!("'{}'", arg.replace('\'', "'\\''"))
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
         }
+        out.push('"');
+        out
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
     }
 }
 
@@ -1173,7 +1198,11 @@ fn extract_failed_test_name(toolchain: &str, output: &str) -> Option<String> {
                 return Some(truncate_str(before.trim(), 80));
             }
             let tok = t.strip_prefix("[ERROR]")?.split_whitespace().next()?;
-            (tok.contains('.') && tok.contains(':'))
+            let is_win_drive = tok.len() >= 3
+                && tok.as_bytes()[0].is_ascii_alphabetic()
+                && tok.as_bytes()[1] == b':'
+                && matches!(tok.as_bytes()[2], b'\\' | b'/');
+            (!is_win_drive && tok.contains('.') && tok.contains(':'))
                 .then(|| {
                     tok.split(':')
                         .next()
@@ -1356,26 +1385,16 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
                     Path::new(&file_part).extension().and_then(|e| e.to_str()),
                     Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
                 ) {
-                    push_frame(
-                        fn_part.into(),
-                        file_part.strip_prefix("file://").unwrap_or(&file_part),
-                        ln,
-                    );
+                    let clean = strip_file_uri(&file_part);
+                    push_frame(fn_part.into(), &clean, ln);
                 }
             } else if let Some(rest) = trimmed.strip_prefix("at ")
                 && !rest.contains('(')
                 && let Some((p, ln)) = parse_file_line(rest)
             {
-                push_frame(
-                    "js_frame".into(),
-                    p.strip_prefix("file://").unwrap_or(&p),
-                    ln,
-                );
-            } else if trimmed.contains(".go:")
-                && let Some(first) = trimmed.split_whitespace().next()
-                && let Some((p, ln)) = parse_file_line(first.trim_end_matches(':'))
-                && p.ends_with(".go")
-            {
+                let clean = strip_file_uri(&p);
+                push_frame("js_frame".into(), &clean, ln);
+            } else if let Some((p, ln)) = parse_go_frame_line(trimmed) {
                 let fn_name = i
                     .checked_sub(1)
                     .and_then(|pi| lines.get(pi))
@@ -1397,13 +1416,7 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
                     .and_then(|(_, r)| r.split_once(" at "))
                     .map_or("cpp_frame", |(f, _)| f.trim());
                 push_frame(fn_name.into(), &p, ln);
-            } else if let Some(first) = trimmed.split_whitespace().next()
-                && let Some((p, ln)) = parse_file_line(first.trim_end_matches(':'))
-                && matches!(
-                    Path::new(&p).extension().and_then(|e| e.to_str()),
-                    Some("c" | "cc" | "cpp" | "cxx" | "h" | "hpp")
-                )
-            {
+            } else if let Some((p, ln)) = parse_cpp_diagnostic_line(trimmed) {
                 push_frame("cpp_diagnostic".into(), &p, ln);
             }
         }
@@ -1478,19 +1491,128 @@ fn parse_file_line(s: &str) -> Option<(String, usize)> {
     None
 }
 
-fn strip_windows_verbatim(p: &str) -> &str {
-    p.strip_prefix("//?/UNC/")
-        .or_else(|| p.strip_prefix("//?/"))
-        .unwrap_or(p)
+fn strip_file_uri(raw: &str) -> String {
+    if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("file://") {
+        if let Some(p) = olem_proto::parse_file_uri_or_path(raw) {
+            return p.to_string_lossy().into_owned();
+        }
+        return raw[7..].to_string();
+    }
+    raw.to_string()
+}
+
+fn parse_go_frame_line(trimmed: &str) -> Option<(String, usize)> {
+    let idx = trimmed.find(".go:")?;
+    let after = &trimmed[idx + 4..];
+    let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    if let Some(next) = after.as_bytes().get(digits_len)
+        && !matches!(next, b':' | b' ' | b'\t')
+    {
+        return None;
+    }
+    let ln = after[..digits_len].parse::<usize>().ok()?;
+    let raw_path = trimmed[..idx + 3].rsplit('\t').next()?.trim();
+    if raw_path.is_empty() || raw_path.contains(": ") {
+        return None;
+    }
+    Some((raw_path.to_string(), ln))
+}
+
+fn is_cpp_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp"
+    )
+}
+
+fn parse_cpp_diagnostic_line(trimmed: &str) -> Option<(String, usize)> {
+    // 1. MSVC format: `C:\Users\John Doe\src\main.cpp(42): error C2065:` or `(42,5):`
+    if let Some(close_idx) = trimmed.find("):") {
+        let prefix_with_paren = &trimmed[..close_idx];
+        if let Some(open_idx) = prefix_with_paren.rfind('(') {
+            let loc = &prefix_with_paren[open_idx + 1..];
+            let line_str = loc.split_once(',').map_or(loc, |(l, c)| {
+                if !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()) {
+                    l
+                } else {
+                    ""
+                }
+            });
+            if !line_str.is_empty()
+                && line_str.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(ln) = line_str.parse::<usize>()
+            {
+                let path = prefix_with_paren[..open_idx].trim();
+                if let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str())
+                    && is_cpp_ext(ext)
+                {
+                    return Some((path.to_string(), ln));
+                }
+            }
+        }
+    }
+    // 2. GCC / Clang format (including Windows paths containing spaces): `path.cpp:42:5: error:`
+    let lower = trimmed.to_ascii_lowercase();
+    for needle in [".cpp:", ".cxx:", ".hpp:", ".cc:", ".c:", ".h:"] {
+        if let Some(idx) = lower.find(needle) {
+            let ext_end = idx + needle.len() - 1;
+            let after = &trimmed[ext_end + 1..];
+            let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len == 0 {
+                continue;
+            }
+            if let Some(next) = after.as_bytes().get(digits_len)
+                && !matches!(next, b':' | b' ' | b'\t')
+            {
+                continue;
+            }
+            if let Ok(ln) = after[..digits_len].parse::<usize>() {
+                let path = trimmed[..ext_end].trim();
+                if !path.is_empty() && !path.contains(": ") {
+                    return Some((path.to_string(), ln));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn strip_windows_verbatim(p: &str) -> std::borrow::Cow<'_, str> {
+    if p.len() >= 8 && p[..8].eq_ignore_ascii_case("//?/UNC/") {
+        std::borrow::Cow::Owned(format!("//{}", &p[8..]))
+    } else if p.len() >= 4 && p[..4].eq_ignore_ascii_case("//?/") {
+        std::borrow::Cow::Borrowed(&p[4..])
+    } else {
+        std::borrow::Cow::Borrowed(p)
+    }
+}
+
+fn strip_prefix_platform_slash<'a>(path: &'a str, prefix: &str, windows: bool) -> Option<&'a str> {
+    if windows {
+        if path.len() >= prefix.len()
+            && path.is_char_boundary(prefix.len())
+            && path[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            Some(&path[prefix.len()..])
+        } else {
+            None
+        }
+    } else {
+        path.strip_prefix(prefix)
+    }
 }
 
 fn normalize_frame_path(raw: &str, snap_path: &Path) -> String {
     let raw_slash = raw.trim().replace('\\', "/");
-    let cleaned = strip_windows_verbatim(&raw_slash).trim_start_matches("./");
+    let cleaned_cow = strip_windows_verbatim(&raw_slash);
+    let cleaned = cleaned_cow.trim_start_matches("./");
     let snap_slash = snap_path.to_string_lossy().replace('\\', "/");
-    let snap_clean = strip_windows_verbatim(&snap_slash).trim_end_matches('/');
-    cleaned
-        .strip_prefix(snap_clean)
+    let snap_clean_cow = strip_windows_verbatim(&snap_slash);
+    let snap_clean = snap_clean_cow.trim_end_matches('/');
+    strip_prefix_platform_slash(cleaned, snap_clean, cfg!(windows))
         .and_then(|r| r.strip_prefix('/'))
         .unwrap_or(cleaned)
         .to_string()
@@ -1500,10 +1622,17 @@ fn is_workspace_source(norm_path: &str, snap_path: &Path) -> bool {
     if norm_path.starts_with("/rustc/") || norm_path.contains("/.cargo/registry/") {
         return false;
     }
-    if Path::new(norm_path).is_absolute() {
+    let is_win_abs = norm_path.len() >= 3
+        && norm_path.as_bytes()[0].is_ascii_alphabetic()
+        && norm_path.as_bytes()[1] == b':'
+        && norm_path.as_bytes()[2] == b'/';
+    if Path::new(norm_path).is_absolute() || is_win_abs {
         let snap_slash = snap_path.to_string_lossy().replace('\\', "/");
-        let snap_clean = strip_windows_verbatim(&snap_slash).trim_end_matches('/');
-        return norm_path.starts_with(snap_clean) || Path::new(norm_path).starts_with(snap_path);
+        let snap_clean_cow = strip_windows_verbatim(&snap_slash);
+        let snap_clean = snap_clean_cow.trim_end_matches('/');
+        return strip_prefix_platform_slash(norm_path, snap_clean, cfg!(windows))
+            .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+            || olem_proto::strip_prefix_platform(Path::new(norm_path), snap_path).is_some();
     }
     snap_path.join(norm_path).is_file()
 }
@@ -1959,5 +2088,47 @@ mod tests {
             "test verification failed"
         );
         assert!(parse_backtrace_frames(cmd_with_panic_literal, root).is_empty());
+    }
+
+    #[test]
+    fn windows_dap_helpers_handle_unc_uri_msvc_go_and_cmd_quoting() {
+        assert_eq!(
+            strip_windows_verbatim("//?/UNC/server/share/repo/src/lib.rs"),
+            "//server/share/repo/src/lib.rs"
+        );
+        assert_eq!(strip_windows_verbatim("//?/C:/repo/src/lib.rs"), "C:/repo/src/lib.rs");
+        assert_eq!(
+            strip_prefix_platform_slash("c:/Repo/src/lib.rs", "C:/repo", true),
+            Some("/src/lib.rs")
+        );
+        assert_eq!(
+            parse_go_frame_line("\tC:\\Users\\John Doe\\repo\\pkg\\foo.go:42 +0x1a"),
+            Some((r"C:\Users\John Doe\repo\pkg\foo.go".to_string(), 42))
+        );
+        assert_eq!(
+            parse_cpp_diagnostic_line(
+                r"C:\Users\John Doe\repo\src\main.cpp(12,5): error C2065: 'x'"
+            ),
+            Some((r"C:\Users\John Doe\repo\src\main.cpp".to_string(), 12))
+        );
+        assert_eq!(
+            parse_cpp_diagnostic_line(r"C:\Users\John Doe\repo\src\main.cpp:42:5: error: boom"),
+            Some((r"C:\Users\John Doe\repo\src\main.cpp".to_string(), 42))
+        );
+        assert_eq!(
+            extract_failed_test_name(
+                "maven",
+                "[ERROR] C:\\repo\\src\\Foo.java:[12,5] cannot find symbol\n"
+            ),
+            None
+        );
+        assert_eq!(
+            quote_shell_arg_for_platform(r"foo%PATH%bar", true),
+            r#""foo"^%"PATH"^%"bar""#
+        );
+        assert_eq!(
+            quote_shell_arg_for_platform(r#"a"b&calc"#, true),
+            r#""a\"b^&calc""#
+        );
     }
 }

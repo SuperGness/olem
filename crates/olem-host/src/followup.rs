@@ -484,17 +484,15 @@ pub(crate) fn impact_followup_slice_requests(
 }
 
 fn is_test_like_rel_path(p: &str) -> bool {
-    if p.starts_with("tests/")
-        || p.starts_with("test/")
-        || p.contains("/tests/")
-        || p.contains("/__tests__/")
+    let norm = p.replace('\\', "/");
+    if norm.starts_with("tests/")
+        || norm.starts_with("test/")
+        || norm.contains("/tests/")
+        || norm.contains("/__tests__/")
     {
         return true;
     }
-    let fname = Path::new(p)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(p);
+    let fname = norm.rsplit('/').next().unwrap_or(&norm);
     fname.starts_with("test_")
         || fname.ends_with("_test.rs")
         || fname.ends_with("_tests.rs")
@@ -542,6 +540,7 @@ fn is_diagnostic_continuation_line(raw: &str, trimmed: &str) -> bool {
 fn extract_output_file_line_sites(root: &Path, output: &str) -> Vec<(String, usize)> {
     let mut sites = Vec::new();
     let mut in_warning_block = false;
+    let canon_root = olem_proto::normalize_canon_path(root);
     for raw_line in output.lines() {
         if raw_line.starts_with("$ ") {
             continue;
@@ -570,22 +569,55 @@ fn extract_output_file_line_sites(root: &Path, output: &str) -> Vec<(String, usi
             if tok.is_empty() || tok.contains("://") {
                 continue;
             }
-            let mut parts = tok.split(':');
-            let Some(raw_path) = parts.next() else {
+            // Skip Windows drive colon `C:\...` or `C:/...` before splitting `path:line[:col]`.
+            let colon_search_start = if tok.len() >= 3
+                && tok.as_bytes()[0].is_ascii_alphabetic()
+                && tok.as_bytes()[1] == b':'
+                && matches!(tok.as_bytes()[2], b'\\' | b'/')
+            {
+                2
+            } else {
+                0
+            };
+            let Some(rel_colon) = tok[colon_search_start..].find(':') else {
                 continue;
             };
-            let Some(line_part) = parts.next() else {
-                continue;
-            };
-            let path = raw_path.strip_prefix("./").unwrap_or(raw_path);
-            if !path.contains('.') {
-                continue;
-            }
+            let colon_idx = colon_search_start + rel_colon;
+            let raw_path = &tok[..colon_idx];
+            let rest = &tok[colon_idx + 1..];
+            let line_part = rest.split(':').next().unwrap_or("");
             let Ok(line) = line_part.parse::<usize>() else {
                 continue;
             };
-            if line > 0 && is_safe_rel_workspace_file(root, path) {
-                sites.push((path.to_string(), line));
+            if line == 0 {
+                continue;
+            }
+            let stripped = raw_path
+                .strip_prefix("./")
+                .or_else(|| raw_path.strip_prefix(r".\"))
+                .unwrap_or(raw_path);
+            let rel_candidate = if Path::new(stripped).is_absolute()
+                || (stripped.len() >= 3
+                    && stripped.as_bytes()[0].is_ascii_alphabetic()
+                    && stripped.as_bytes()[1] == b':'
+                    && matches!(stripped.as_bytes()[2], b'\\' | b'/'))
+            {
+                let norm_abs = olem_proto::strip_windows_verbatim_prefix_str(stripped)
+                    .unwrap_or_else(|| stripped.to_string());
+                let Some(rel) = olem_proto::strip_prefix_platform(Path::new(&norm_abs), &canon_root)
+                    .or_else(|| olem_proto::strip_prefix_platform(Path::new(&norm_abs), root))
+                else {
+                    continue;
+                };
+                rel.to_string_lossy().replace('\\', "/")
+            } else {
+                stripped.replace('\\', "/")
+            };
+            if !rel_candidate.contains('.') {
+                continue;
+            }
+            if is_safe_rel_workspace_file(root, &rel_candidate) {
+                sites.push((rel_candidate, line));
             }
         }
     }

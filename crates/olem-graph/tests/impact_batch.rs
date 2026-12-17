@@ -180,11 +180,19 @@ fn suggested_commands_keep_each_test_name_in_one_argument() {
             .collect::<Vec<_>>()
     };
     let first = commands();
-    assert!(first.contains(&"cargo test --test 'a b'".into()));
-    assert!(first.contains(&r"mvn -B -o test -Dtest='Team'\''sTest'".into()));
+    if cfg!(windows) {
+        assert!(first.contains(&"cargo test --test \"a b\"".into()));
+        assert!(first.contains(&"mvn -B -o test -Dtest=\"Team'sTest\"".into()));
+    } else {
+        assert!(first.contains(&"cargo test --test 'a b'".into()));
+        assert!(first.contains(&r"mvn -B -o test -Dtest='Team'\''sTest'".into()));
+    }
     std::fs::remove_file(dir.path().join("pom.xml")).unwrap();
     std::fs::write(dir.path().join("build.gradle"), "").unwrap();
-    assert!(
-        commands().contains(&r"gradle --no-daemon --offline test --tests '*Team'\''sTest'".into())
-    );
+    let expected_gradle = if cfg!(windows) {
+        "gradle --no-daemon --offline test --tests \"*Team'sTest\""
+    } else {
+        r"gradle --no-daemon --offline test --tests '*Team'\''sTest'"
+    };
+    assert!(commands().contains(&expected_gradle.into()));
 }
