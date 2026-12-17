@@ -258,25 +258,12 @@ olem verify --root . --scope affected --changed crates/olem-edit/src/lib.rs
 
 ---
 
-## 版本发布与许可证
-
-### 发布流程
-
-在工作区干净的 `main` 分支上执行（需安装 Node.js 与 Rust `1.96+`，并具备远端仓库推送权限）：
-
-```bash
-node scripts/release.mjs 0.1.6
-node scripts/release.mjs 0.1.6 git@github.com:SuperGness/olem.git   # 指定通过 SSH 远端推送
-```
-
-发布脚本会自动同步 `Cargo.toml` 与 `Cargo.lock` 版本号、生成发布提交与 Git 标签并推送远端；6 个目标平台全部通过 [GitHub Actions](https://github.com/SuperGness/olem/actions) 构建、测试与门禁校验后自动产出正式 Release。
-
-### 开源许可证
+## 开源许可证
 
 本项目采用 [GNU Affero General Public License v3.0 (AGPL-3.0-only)](LICENSE) 开源协议授权：任何对本项目的修改、衍生分发或通过网络提供服务的使用方式均须遵守 AGPL-3.0-only 的开源义务。第三方构建依赖继续遵循宽松协议准入策略，可通过 `olem audit-licenses` 审计全量构建依赖的许可证合规性，第三方开源组件声明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ---
 
-### 致谢
+## 致谢
 
 由 [SuperGness](https://github.com/SuperGness) 创建和维护，感谢 [linuxdo](https://linux.do/) 社区的讨论、分享与反馈。
