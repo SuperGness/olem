@@ -159,6 +159,7 @@ function initQr() {
   const seen = () => {
     localStorage.setItem("olem-qr-seen", "1");
     document.documentElement.classList.add("qr-seen");
+    fab?.classList.remove("tip");
   };
   const desktop = () => matchMedia("(hover: hover) and (min-width: 861px)").matches;
   let pinned = false, timer = 0, opener = null;
@@ -214,7 +215,14 @@ function initQr() {
   }
   if (fab) {
     const hero = $("#hero"), watched = new Map();
-    const vis = () => fab.classList.toggle("show", scrollY > hero.offsetHeight * 0.6 && ![...watched.values()].some(Boolean));
+    let tipped = !!localStorage.getItem("olem-qr-tip");
+    const tip = () => {
+      if (tipped || document.documentElement.classList.contains("qr-seen")) return;
+      tipped = true;
+      localStorage.setItem("olem-qr-tip", "1");
+      setTimeout(() => (fab.classList.add("tip"), setTimeout(() => fab.classList.remove("tip"), 6000)), 800);
+    };
+    const vis = () => fab.classList.toggle("show", scrollY > hero.offsetHeight * 0.6 && ![...watched.values()].some(Boolean)) && tip();
     const io = "IntersectionObserver" in window ? new IntersectionObserver((es) => {
       es.forEach((e) => watched.set(e.target, e.isIntersecting));
       vis();

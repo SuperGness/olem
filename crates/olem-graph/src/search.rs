@@ -4068,12 +4068,15 @@ fn resolve_safe_path_with_canon(canon_root: &Path, sub: &str) -> Option<PathBuf>
     } else {
         canon_root.join(sub)
     };
-    let canon_cand = olem_proto::try_normalize_canon_path(&candidate).ok()?;
+    // Keep the representation returned by canonicalize when it already matches
+    // the caller's root. Windows may return a verbatim `\\?\` path here, and
+    // callers use the same root representation for ordinary `strip_prefix`.
+    let canon_cand = std::fs::canonicalize(&candidate).ok()?;
     if canon_cand.starts_with(canon_root) {
-        Some(canon_cand)
-    } else {
-        None
+        return Some(canon_cand);
     }
+    let normalized = olem_proto::strip_windows_verbatim_prefix(canon_cand);
+    normalized.starts_with(canon_root).then_some(normalized)
 }
 
 pub(crate) fn collect_walk_files_cached(canon_root: &Path) -> Result<Arc<Vec<WalkedFileEntry>>> {

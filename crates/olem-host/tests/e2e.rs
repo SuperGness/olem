@@ -2356,8 +2356,11 @@ test('value after release', async () => {{\n\
     );
     fs::write(root.join("tests/value.test.cjs"), slow_test).unwrap();
 
+    // Keep the commit phase on the normal timeout. Windows runners can need
+    // more than one second for the first filesystem transaction. The short
+    // timeout is applied only to the verification request below.
     unsafe {
-        std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", "1");
+        std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", "20");
     }
 
     let engine_a = OlemEngine::open(&root).unwrap();
@@ -2393,11 +2396,38 @@ test('value after release', async () => {{\n\
         best_effort: false,
     };
 
-    let first = DaemonClient::apply_two_phase(&sock_a, &root, req.clone())
+    let DaemonResponse::ApplyCommitted {
+        op_id: committed_op_id,
+        response: first,
+        post_apply_hashes,
+    } = DaemonClient::send(&sock_a, &DaemonRequest::ApplyCommit(req.clone()))
         .await
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected ApplyCommitted response");
+    };
+    assert_eq!(committed_op_id, op_id);
     assert_eq!(first.edit_status, EditStatus::Committed);
-    assert_eq!(first.verify_status, VerifyStatus::InfraError);
+
+    unsafe {
+        std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", "1");
+    }
+    let verify_req = olem_proto::VerifyRequest {
+        worktree_root: Some(root.clone()),
+        scope: VerifyScope::Full,
+        changed_files: first.files.iter().map(|f| f.path.clone()).collect(),
+        expected_post_apply_hashes: post_apply_hashes,
+        op_id: Some(op_id.clone()),
+        client_env: olem_proto::capture_client_toolchain_env(),
+        ..Default::default()
+    };
+    let verify_error = DaemonClient::send(&sock_a, &DaemonRequest::Verify(verify_req))
+        .await
+        .expect_err("verification should still be running when the client times out");
+    assert!(
+        verify_error.to_string().contains("daemon request timed out"),
+        "unexpected verification error: {verify_error:#}"
+    );
 
     match DaemonClient::send(
         &sock_a,
