@@ -17,17 +17,13 @@ pub fn dynamic_grammar_dir() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(d));
     }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        return Some(
-            PathBuf::from(home)
-                .join(".cache")
-                .join("olem")
-                .join("grammars"),
-        );
+    if let Some(home) = olem_proto::user_home_dir() {
+        return Some(home.join(".cache").join("olem").join("grammars"));
     }
     None
 }
 
+#[cfg(unix)]
 fn dynamic_grammar_spec(grammar: GrammarId) -> Option<(&'static [&'static str], &'static str)> {
     match grammar {
         GrammarId::CSharp => Some((

@@ -226,10 +226,11 @@ struct IndexFileIdentity {
     mode: u32,
 }
 
-fn index_file_identity(meta: &fs::Metadata) -> Option<IndexFileIdentity> {
+fn index_file_identity(path: &Path, meta: &fs::Metadata) -> Option<IndexFileIdentity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = path;
         Some(IndexFileIdentity {
             len: meta.len(),
             dev: meta.dev(),
@@ -241,9 +242,32 @@ fn index_file_identity(meta: &fs::Metadata) -> Option<IndexFileIdentity> {
             mode: meta.mode(),
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = meta;
+        let (dev, ino, ctime_secs, ctime_nanos) = olem_proto::query_file_os_identity(path)?;
+        let mtime = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some(IndexFileIdentity {
+            len: meta.len(),
+            dev,
+            ino,
+            mtime_secs: mtime.as_secs() as i64,
+            mtime_nanos: mtime.subsec_nanos() as i64,
+            ctime_secs,
+            ctime_nanos,
+            mode: if meta.permissions().readonly() {
+                0o444
+            } else {
+                0o644
+            },
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
         None
     }
 }
@@ -312,7 +336,7 @@ fn scan_index_candidates(root: &Path, manifest: &IndexManifest) -> Vec<IndexCand
         if !meta.is_file() {
             continue;
         }
-        let identity = index_file_identity(&meta);
+        let identity = index_file_identity(&path, &meta);
         let rel = path
             .strip_prefix(root)
             .unwrap_or(&path)
@@ -347,7 +371,7 @@ fn read_index_file(
     let path_before = fs::symlink_metadata(&path)?;
     anyhow::ensure!(path_before.is_file(), "index input is not a regular file");
     let mut input = fs::File::open(&path)?;
-    let before = index_file_identity(&input.metadata()?);
+    let before = index_file_identity(&path, &input.metadata()?);
     let mut bytes = Vec::new();
     (&mut input)
         .take(retain_bytes.saturating_add(1) as u64)
@@ -367,7 +391,7 @@ fn read_index_file(
     } else {
         Some(bytes)
     };
-    let after = index_file_identity(&input.metadata()?);
+    let after = index_file_identity(&path, &input.metadata()?);
     let path_after = fs::symlink_metadata(&path)?;
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -375,8 +399,8 @@ fn read_index_file(
     let identity = before.filter(|id| {
         path_after.is_file()
             && Some(id) == after.as_ref()
-            && Some(id) == index_file_identity(&path_before).as_ref()
-            && Some(id) == index_file_identity(&path_after).as_ref()
+            && Some(id) == index_file_identity(&path, &path_before).as_ref()
+            && Some(id) == index_file_identity(&path, &path_after).as_ref()
             && id.mtime_secs.max(id.ctime_secs).saturating_add(2) <= now_s
     });
     Ok(PreparedIndexFile {

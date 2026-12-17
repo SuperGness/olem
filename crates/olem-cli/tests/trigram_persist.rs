@@ -1,5 +1,3 @@
-#![cfg(any(target_os = "macos", target_os = "linux"))]
-
 use olem_graph::execute_explore;
 use olem_graph::trigram::{
     clear_trigram_memory_cache_for_tests, trigram_index_counters,

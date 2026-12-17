@@ -177,7 +177,7 @@ pub fn load_tsconfig_resolved(root: &Path) -> TsConfigResolved {
             TsConfigResolved::default()
         };
 
-        if let Ok(rel) = canon.strip_prefix(root) {
+        if let Some(rel) = olem_proto::strip_prefix_platform(&canon, root) {
             merged
                 .source_files
                 .push(rel.to_string_lossy().replace('\\', "/"));
@@ -343,6 +343,19 @@ fn normalize_rel_path(path: &Path) -> String {
     parts.join("/")
 }
 
+fn lookup_known_ts_file(cand: &str, known_files: &HashSet<String>) -> Option<String> {
+    if known_files.contains(cand) {
+        return Some(cand.to_string());
+    }
+    if cfg!(windows) {
+        return known_files
+            .iter()
+            .find(|k| k.eq_ignore_ascii_case(cand))
+            .cloned();
+    }
+    None
+}
+
 fn try_match_ts_file(candidate_rel: &str, known_files: &HashSet<String>) -> Option<String> {
     let norm = normalize_rel_path(Path::new(candidate_rel));
     // TypeScript NodeNext / Node16 extension substitution rules:
@@ -351,8 +364,8 @@ fn try_match_ts_file(candidate_rel: &str, known_files: &HashSet<String>) -> Opti
     if let Some(stem) = norm.strip_suffix(".mjs") {
         for ext in [".mts", ".d.mts", ".mjs"] {
             let cand = format!("{stem}{ext}");
-            if known_files.contains(&cand) {
-                return Some(cand);
+            if let Some(hit) = lookup_known_ts_file(&cand, known_files) {
+                return Some(hit);
             }
         }
         return None;
@@ -360,8 +373,8 @@ fn try_match_ts_file(candidate_rel: &str, known_files: &HashSet<String>) -> Opti
     if let Some(stem) = norm.strip_suffix(".cjs") {
         for ext in [".cts", ".d.cts", ".cjs"] {
             let cand = format!("{stem}{ext}");
-            if known_files.contains(&cand) {
-                return Some(cand);
+            if let Some(hit) = lookup_known_ts_file(&cand, known_files) {
+                return Some(hit);
             }
         }
         return None;
@@ -369,8 +382,8 @@ fn try_match_ts_file(candidate_rel: &str, known_files: &HashSet<String>) -> Opti
     if let Some(stem) = norm.strip_suffix(".js") {
         for ext in [".ts", ".tsx", ".d.ts", ".js", ".jsx"] {
             let cand = format!("{stem}{ext}");
-            if known_files.contains(&cand) {
-                return Some(cand);
+            if let Some(hit) = lookup_known_ts_file(&cand, known_files) {
+                return Some(hit);
             }
         }
         return None;
@@ -378,22 +391,22 @@ fn try_match_ts_file(candidate_rel: &str, known_files: &HashSet<String>) -> Opti
     if let Some(stem) = norm.strip_suffix(".jsx") {
         for ext in [".tsx", ".ts", ".d.ts", ".jsx", ".js"] {
             let cand = format!("{stem}{ext}");
-            if known_files.contains(&cand) {
-                return Some(cand);
+            if let Some(hit) = lookup_known_ts_file(&cand, known_files) {
+                return Some(hit);
             }
         }
         return None;
     }
 
-    if known_files.contains(&norm) {
-        return Some(norm);
+    if let Some(hit) = lookup_known_ts_file(&norm, known_files) {
+        return Some(hit);
     }
     for ext in [
         ".ts", ".tsx", ".mts", ".cts", ".d.ts", ".d.mts", ".d.cts", ".js", ".jsx", ".mjs", ".cjs",
     ] {
         let cand = format!("{norm}{ext}");
-        if known_files.contains(&cand) {
-            return Some(cand);
+        if let Some(hit) = lookup_known_ts_file(&cand, known_files) {
+            return Some(hit);
         }
     }
     for idx in [
@@ -408,8 +421,8 @@ fn try_match_ts_file(candidate_rel: &str, known_files: &HashSet<String>) -> Opti
         "/index.cjs",
     ] {
         let cand = format!("{norm}{idx}");
-        if known_files.contains(&cand) {
-            return Some(cand);
+        if let Some(hit) = lookup_known_ts_file(&cand, known_files) {
+            return Some(hit);
         }
     }
     None

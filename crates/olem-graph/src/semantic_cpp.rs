@@ -517,13 +517,28 @@ fn resolve_cpp_include(
         cands.push(format!("{from_dir}/{inc}"));
     }
     cands.extend([inc.clone(), format!("include/{inc}"), format!("src/{inc}")]);
-    if let Some(hit) = cands.into_iter().find(|c| known_files.contains(c)) {
+    if let Some(hit) = cands.iter().find(|c| known_files.contains(*c)) {
+        return Some(hit.clone());
+    }
+    if cfg!(windows)
+        && let Some(hit) = cands.iter().find_map(|c| {
+            known_files
+                .iter()
+                .find(|k| k.eq_ignore_ascii_case(c))
+                .cloned()
+        })
+    {
         return Some(hit);
     }
     let suffix = format!("/{inc}");
     let matches: Vec<&String> = known_files
         .iter()
-        .filter(|f| f.ends_with(&suffix))
+        .filter(|f| {
+            f.ends_with(&suffix)
+                || (cfg!(windows)
+                    && f.len() >= suffix.len()
+                    && f[f.len() - suffix.len()..].eq_ignore_ascii_case(&suffix))
+        })
         .collect();
     (matches.len() == 1).then(|| matches[0].clone())
 }

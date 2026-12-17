@@ -93,8 +93,10 @@ impl WatchRing {
     }
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 const MAX_PENDING_DIR_PREFIXES: usize = 64;
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 enum WatchVerdict {
     Accept,
@@ -102,6 +104,7 @@ enum WatchVerdict {
     Overflow,
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 #[derive(Default)]
 struct DirFilter {
     known_dirs: Option<HashSet<PathBuf>>,

@@ -34,10 +34,7 @@ pub fn cached_global_gitignore() -> Option<&'static Path> {
                     return Some(cand);
                 }
             }
-            if let Ok(home) = std::env::var("HOME")
-                && !home.trim().is_empty()
-            {
-                let h = PathBuf::from(home);
+            if let Some(h) = olem_proto::user_home_dir() {
                 for rel in [".config/git/ignore", ".gitignore_global"] {
                     let cand = h.join(rel);
                     if cand.is_file() {
@@ -120,7 +117,8 @@ pub fn is_agent_host_config_rel(rel: &str) -> bool {
 }
 
 pub fn is_aux_or_archive_rel(rel: &str) -> bool {
-    rel.rsplit_once('/').is_some_and(|(dirs, _)| {
+    let norm = rel.replace('\\', "/");
+    norm.rsplit_once('/').is_some_and(|(dirs, _)| {
         dirs.split('/').any(|seg| {
             matches!(
                 seg.to_ascii_lowercase().as_str(),
@@ -599,7 +597,7 @@ pub fn build_l0_map(root: &Path, max_bytes: usize, budget_ms: u64) -> L0RepoMap 
 pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0RepoMap {
     let started = Instant::now();
     let max_bytes = max_bytes.clamp(256, 4096);
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_root = olem_proto::normalize_canon_path(root);
     let toolchain = detect_toolchain(&canon_root);
     let (scan_deadline, walk_deadline) = (
         started + Duration::from_millis(budget_ms),
@@ -1076,7 +1074,7 @@ fn detect_toolchain(root: &Path) -> String {
 
 pub fn compute_worktree_l0_stamp(root: &Path, git_dir: &Path) -> Option<String> {
     let full_deadline = Instant::now() + Duration::from_millis(5);
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_root = olem_proto::normalize_canon_path(root);
     let mut base = blake3::Hasher::new();
     hash_meta_stamp(&mut base, b"ROOT:", &canon_root);
     if let Ok(head_raw) = fs::read(git_dir.join("HEAD")) {

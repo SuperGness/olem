@@ -402,7 +402,7 @@ fn extract_file_trigrams(abs_path: &Path) -> FileExtractOutcome {
     let Ok(meta) = std::fs::metadata(abs_path) else {
         return FileExtractOutcome::BinaryOrMissing { stamp: None };
     };
-    let stamp = file_stamp_from_meta(&meta);
+    let stamp = file_stamp_from_meta(abs_path, &meta);
     if meta.len() > FILE_CACHE_MAX_FILE_BYTES {
         return FileExtractOutcome::Oversize { stamp };
     };
@@ -1396,8 +1396,10 @@ fn spawn_persist_index(
                     let _ = std::fs::create_dir_all(parent);
                 }
                 let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-                if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
+                if std::fs::write(&tmp, &bytes).is_ok()
+                    && olem_proto::rename_with_windows_retry(&tmp, &path).is_err()
+                {
+                    let _ = olem_proto::remove_file_with_windows_retry(&tmp);
                 }
                 inflight.lock().remove(&canon_root);
                 TRIGRAM_PENDING_SAVES.fetch_sub(1, Ordering::AcqRel);

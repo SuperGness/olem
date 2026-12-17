@@ -57,17 +57,19 @@ pub(crate) struct FileStamp {
     len: u64,
     mtime_secs: i64,
     mtime_nanos: u32,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     ino: u64,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     ctime_secs: i64,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     ctime_nanos: i64,
 }
 
 #[cfg(unix)]
 pub(crate) const FILE_STAMP_PLATFORM_TAG: u8 = 1;
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) const FILE_STAMP_PLATFORM_TAG: u8 = 3;
+#[cfg(not(any(unix, windows)))]
 pub(crate) const FILE_STAMP_PLATFORM_TAG: u8 = 2;
 
 impl FileStamp {
@@ -79,7 +81,7 @@ impl FileStamp {
         out.extend_from_slice(&self.len.to_le_bytes());
         out.extend_from_slice(&self.mtime_secs.to_le_bytes());
         out.extend_from_slice(&self.mtime_nanos.to_le_bytes());
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             out.extend_from_slice(&self.ino.to_le_bytes());
             out.extend_from_slice(&self.ctime_secs.to_le_bytes());
@@ -99,7 +101,7 @@ impl FileStamp {
         let len = u64::from_le_bytes(take::<8>(buf)?);
         let mtime_secs = i64::from_le_bytes(take::<8>(buf)?);
         let mtime_nanos = u32::from_le_bytes(take::<4>(buf)?);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let ino = u64::from_le_bytes(take::<8>(buf)?);
             let ctime_secs = i64::from_le_bytes(take::<8>(buf)?);
@@ -113,7 +115,7 @@ impl FileStamp {
                 ctime_nanos,
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             Some(Self {
                 len,
@@ -124,7 +126,7 @@ impl FileStamp {
     }
 }
 
-pub(crate) fn file_stamp_from_meta(meta: &std::fs::Metadata) -> Option<FileStamp> {
+pub(crate) fn file_stamp_from_meta(path: &Path, meta: &std::fs::Metadata) -> Option<FileStamp> {
     let mt = meta.modified().ok()?;
     let (mtime_secs, mtime_nanos) = match mt.duration_since(UNIX_EPOCH) {
         Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
@@ -135,6 +137,7 @@ pub(crate) fn file_stamp_from_meta(meta: &std::fs::Metadata) -> Option<FileStamp
     };
     #[cfg(unix)]
     {
+        let _ = path;
         use std::os::unix::fs::MetadataExt;
         Some(FileStamp {
             len: meta.len(),
@@ -145,8 +148,21 @@ pub(crate) fn file_stamp_from_meta(meta: &std::fs::Metadata) -> Option<FileStamp
             ctime_nanos: meta.ctime_nsec(),
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        let (_dev, ino, ctime_secs, ctime_nanos) = olem_proto::query_file_os_identity(path)?;
+        Some(FileStamp {
+            len: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+            ino,
+            ctime_secs,
+            ctime_nanos,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
         Some(FileStamp {
             len: meta.len(),
             mtime_secs,
@@ -158,7 +174,7 @@ pub(crate) fn file_stamp_from_meta(meta: &std::fs::Metadata) -> Option<FileStamp
 pub(crate) fn path_stamp(path: &Path) -> Option<FileStamp> {
     std::fs::metadata(path)
         .ok()
-        .and_then(|m| file_stamp_from_meta(&m))
+        .and_then(|m| file_stamp_from_meta(path, &m))
 }
 
 fn path_shard_index(path: &Path) -> usize {
@@ -414,7 +430,7 @@ fn load_cached_search_entry(abs_path: &Path) -> Option<SearchEntryPair> {
 
 fn load_cached_search_entry_with_stamp(abs_path: &Path) -> Option<SearchEntryTriple> {
     let meta = std::fs::metadata(abs_path).ok()?;
-    let stamp = file_stamp_from_meta(&meta);
+    let stamp = file_stamp_from_meta(abs_path, &meta);
     let cacheable = meta.len() <= FILE_CACHE_MAX_FILE_BYTES && stamp.is_some();
 
     if cacheable {
@@ -501,7 +517,7 @@ fn load_cached_search_entry_with_stamp(abs_path: &Path) -> Option<SearchEntryTri
 /// `(mtime, ctime, ino, len)` matches identically.
 pub(crate) fn cached_file_blake3(abs_path: &Path) -> Option<[u8; 32]> {
     let meta = std::fs::metadata(abs_path).ok()?;
-    let stamp = file_stamp_from_meta(&meta)?;
+    let stamp = file_stamp_from_meta(abs_path, &meta)?;
     let shard = &file_hash_cache()[path_shard_index(abs_path)];
     if let Ok(guard) = shard.read()
         && let Some(entry) = guard.get(abs_path)
@@ -803,7 +819,7 @@ pub fn execute_explore(root: &Path, request: &ExploreRequest) -> Result<ExploreR
                 let shard = &file_outline_cache()[path_shard_index(&full)];
                 if let Ok(meta) = std::fs::metadata(&full)
                     && meta.is_file()
-                    && let Some(st) = file_stamp_from_meta(&meta)
+                    && let Some(st) = file_stamp_from_meta(&full, &meta)
                     && let Ok(guard) = shard.read()
                     && let Some(entry) = guard.get(&full)
                     && entry.stamp == st
@@ -828,7 +844,7 @@ pub fn execute_explore(root: &Path, request: &ExploreRequest) -> Result<ExploreR
                         return None;
                     }
                 };
-                let stamp = file_stamp_from_meta(&meta);
+                let stamp = file_stamp_from_meta(&full, &meta);
                 let decoded_text = DecodedFile::decode_text(&bytes);
                 let grammar = GrammarId::from_path(&full);
                 let outline = if let Some(tree) =
@@ -3614,6 +3630,9 @@ fn scan_cap(max_results: usize, output_mode: Option<SearchOutputMode>) -> usize 
 }
 
 fn resolve_safe_path_with_canon(canon_root: &Path, sub: &str) -> Option<PathBuf> {
+    if olem_proto::is_drive_relative_path(sub) {
+        return None;
+    }
     let candidate = if Path::new(sub).is_absolute() {
         PathBuf::from(sub)
     } else {
@@ -3676,7 +3695,7 @@ fn fuzzy_path_score(rel_path: &str, pattern: &str) -> Option<i32> {
     if pat.is_empty() || pat == "*" {
         return Some(1);
     }
-    let pat_lower = pat.to_ascii_lowercase();
+    let pat_lower = pat.replace('\\', "/").to_ascii_lowercase();
     let rel_lower = rel_path.to_ascii_lowercase();
     let basename_lower = rel_lower.rsplit('/').next().unwrap_or(&rel_lower);
     let len_penalty = (rel_path.len() as i32).min(120) / 4;
