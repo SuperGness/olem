@@ -3,6 +3,7 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
 use crate::outline::extract_outline;
 
@@ -467,15 +468,64 @@ pub fn short_scip_symbol_name(scip_sym: &str) -> String {
         .replace('`', "")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ScipDocState {
+    Fresh,
+    Stale,
+    Missing,
+}
+
+pub(crate) fn scip_doc_state(
+    worktree_root: &Path,
+    rel: &str,
+    index_mtime: Option<SystemTime>,
+) -> ScipDocState {
+    let full = worktree_root.join(rel);
+    if !full.is_file() {
+        return ScipDocState::Missing;
+    }
+    let Some(index_mtime) = index_mtime else {
+        return ScipDocState::Fresh;
+    };
+    match std::fs::metadata(&full).and_then(|m| m.modified()) {
+        Ok(t) if t <= index_mtime => ScipDocState::Fresh,
+        _ => ScipDocState::Stale,
+    }
+}
+
+fn normalize_symbol_separators(name: &str) -> String {
+    name.replace("::", ".")
+}
+
+fn resolve_stale_def_line(
+    spans: &[(usize, usize, String)],
+    short: &str,
+    scip_line: usize,
+) -> Option<usize> {
+    let want = normalize_symbol_separators(short);
+    let want_last = want.rsplit('.').next().unwrap_or(&want);
+    let pick = |matches: &dyn Fn(&str) -> bool| {
+        spans
+            .iter()
+            .filter(|(_, _, name)| matches(&normalize_symbol_separators(name)))
+            .map(|(s, _, _)| *s)
+            .min_by_key(|s| (s.abs_diff(scip_line), *s))
+    };
+    pick(&|n| n == want).or_else(|| pick(&|n| n.rsplit('.').next() == Some(want_last)))
+}
+
 /// Extracts cross-file `SemanticEdge`s from a decoded `ScipIndex`, scoped to documents
 /// belonging to `lang_filter` (`"rust"` or `"typescript"`) whose paths exist in `worktree_root`.
+/// Documents modified after `index_mtime` only contribute re-resolved definitions; their
+/// occurrences and relationships are dropped as stale.
 pub fn extract_edges_from_scip(
     worktree_root: &Path,
     index: &ScipIndex,
     lang_filter: &str,
     source: EdgeSource,
+    index_mtime: Option<SystemTime>,
 ) -> Option<Vec<SemanticEdge>> {
-    let mut matching_docs: Vec<&ScipDocument> = Vec::new();
+    let mut matching_docs: Vec<(&ScipDocument, ScipDocState)> = Vec::new();
     for doc in &index.documents {
         let norm_rel = doc.relative_path.replace('\\', "/");
         if norm_rel.is_empty() {
@@ -497,11 +547,11 @@ pub fn extract_edges_from_scip(
         if !lang_match {
             continue;
         }
-        // Reject stale SCIP index if any indexed file does not exist in this worktree/branch
-        if !worktree_root.join(&norm_rel).is_file() {
-            return None;
+        let state = scip_doc_state(worktree_root, &norm_rel, index_mtime);
+        if state == ScipDocState::Missing {
+            continue;
         }
-        matching_docs.push(doc);
+        matching_docs.push((doc, state));
     }
 
     if matching_docs.is_empty() {
@@ -512,7 +562,7 @@ pub fn extract_edges_from_scip(
     let mut defs: HashMap<String, (String, usize, String)> = HashMap::new();
     let doc_rels: Vec<String> = matching_docs
         .iter()
-        .map(|doc| {
+        .map(|(doc, _)| {
             if doc.relative_path.contains('\\') {
                 doc.relative_path.replace('\\', "/")
             } else {
@@ -546,12 +596,22 @@ pub fn extract_edges_from_scip(
         file_enclosing.insert(rel, spans);
     }
 
-    for (doc, rel) in matching_docs.iter().zip(&doc_rels) {
+    for ((doc, state), rel) in matching_docs.iter().zip(&doc_rels) {
         for occ in &doc.occurrences {
             if occ.is_definition() && !occ.symbol.is_empty() && !occ.symbol.starts_with("local ") {
                 let short = short_scip_symbol_name(&occ.symbol);
+                let line = if *state == ScipDocState::Fresh {
+                    occ.start_line_1based()
+                } else {
+                    let Some(line) = file_enclosing.get(rel).and_then(|spans| {
+                        resolve_stale_def_line(spans, &short, occ.start_line_1based())
+                    }) else {
+                        continue;
+                    };
+                    line
+                };
                 defs.entry(occ.symbol.clone())
-                    .or_insert_with(|| (rel.clone(), occ.start_line_1based(), short));
+                    .or_insert_with(|| (rel.clone(), line, short));
             }
         }
     }
@@ -579,7 +639,17 @@ pub fn extract_edges_from_scip(
     let mut edges = Vec::new();
     let mut seen = HashSet::new();
 
-    for doc in &matching_docs {
+    let fresh_files: HashSet<&str> = matching_docs
+        .iter()
+        .zip(&doc_rels)
+        .filter(|((_, state), _)| *state == ScipDocState::Fresh)
+        .map(|(_, rel)| rel.as_str())
+        .collect();
+
+    for (doc, state) in &matching_docs {
+        if *state != ScipDocState::Fresh {
+            continue;
+        }
         let rel = doc.relative_path.replace('\\', "/");
         for occ in &doc.occurrences {
             if occ.is_definition() || occ.symbol.is_empty() || occ.symbol.starts_with("local ") {
@@ -627,6 +697,9 @@ pub fn extract_edges_from_scip(
             let Some((from_file, from_line, from_sym)) = defs.get(&sym_info.symbol) else {
                 continue;
             };
+            if !fresh_files.contains(from_file.as_str()) {
+                continue;
+            }
             for rel_item in &sym_info.relationships {
                 let Some((to_file, to_line, to_sym)) = defs.get(&rel_item.symbol) else {
                     continue;
@@ -666,7 +739,7 @@ pub fn extract_edges_from_scip(
     Some(edges)
 }
 
-pub const SCIP_OVERLAY_VERSION: &str = "scip-overlay-v1";
+pub const SCIP_OVERLAY_VERSION: &str = "scip-overlay-v2";
 
 fn resolve_scip_index_path(root: &Path) -> Option<std::path::PathBuf> {
     if let Ok(env_path) = std::env::var("OLEM_SCIP_PATH")
@@ -693,10 +766,43 @@ pub fn compute_scip_stamps(root: &Path) -> (String, String) {
     };
     cfg.update(b"\0");
     cfg.update(scip_path.to_string_lossy().as_bytes());
-    let stamp = crate::search::cached_file_blake3(&scip_path)
-        .map(|h| blake3::Hash::from_bytes(h).to_hex().to_string())
-        .unwrap_or_else(crate::semantic_common::empty_tree_stamp);
+    let Some(file_hash) = crate::search::cached_file_blake3(&scip_path) else {
+        return (
+            cfg.finalize().to_hex().to_string(),
+            crate::semantic_common::empty_tree_stamp(),
+        );
+    };
+    let file_hex = blake3::Hash::from_bytes(file_hash).to_hex().to_string();
+    let stamp = match load_scip_index_memoized(&scip_path) {
+        Some(idx) => {
+            let index_mtime = scip_index_mtime(&scip_path);
+            let mut states: Vec<(String, u8)> = idx
+                .documents
+                .par_iter()
+                .map(|doc| {
+                    let rel = doc.relative_path.replace('\\', "/");
+                    let state = scip_doc_state(&canon_root, &rel, index_mtime);
+                    (rel, state as u8)
+                })
+                .collect();
+            states.sort();
+            let mut tree = blake3::Hasher::new();
+            tree.update(file_hex.as_bytes());
+            for (rel, state) in &states {
+                tree.update(rel.as_bytes());
+                tree.update(b"\0");
+                tree.update(&[*state]);
+                tree.update(b"\n");
+            }
+            tree.finalize().to_hex().to_string()
+        }
+        None => file_hex,
+    };
     (cfg.finalize().to_hex().to_string(), stamp)
+}
+
+pub(crate) fn scip_index_mtime(scip_path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(scip_path).and_then(|m| m.modified()).ok()
 }
 
 const SCIP_MEMO_CAP: usize = 4;
@@ -750,7 +856,13 @@ pub fn index_external_scip_worktree(
     let Some(idx) = load_scip_index_memoized(&scip_path) else {
         return Ok(None);
     };
-    let Some(edges) = extract_edges_from_scip(&canon_root, &idx, "all", EdgeSource::Scip) else {
+    let Some(edges) = extract_edges_from_scip(
+        &canon_root,
+        &idx,
+        "all",
+        EdgeSource::Scip,
+        scip_index_mtime(&scip_path),
+    ) else {
         return Ok(None);
     };
     if edges.is_empty() {
@@ -810,5 +922,155 @@ mod scip_memo_tests {
         let a3 = load_scip_index_memoized(&scip_file).unwrap();
         assert!(!Arc::ptr_eq(&a1, &a3));
         assert_eq!(a3.documents.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod scip_freshness_tests {
+    use super::*;
+    use std::time::Duration;
+
+    const CALLEE_SYM: &str = "rust-analyzer cargo demo 0.1.0 callee().";
+    const CALLER_SYM: &str = "rust-analyzer cargo demo 0.1.0 caller().";
+
+    fn set_mtime(path: &Path, t: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
+    fn occ(line: i32, symbol: &str, roles: i32) -> ScipOccurrence {
+        ScipOccurrence {
+            range: vec![line, 0, 5],
+            symbol: symbol.into(),
+            symbol_roles: roles,
+        }
+    }
+
+    fn doc(rel: &str, occurrences: Vec<ScipOccurrence>) -> ScipDocument {
+        ScipDocument {
+            relative_path: rel.into(),
+            language: "rust".into(),
+            occurrences,
+            symbols: vec![],
+        }
+    }
+
+    fn index() -> ScipIndex {
+        ScipIndex {
+            documents: vec![
+                doc(
+                    "caller.rs",
+                    vec![
+                        occ(0, CALLER_SYM, SCIP_ROLE_DEFINITION),
+                        occ(1, CALLEE_SYM, 0),
+                    ],
+                ),
+                doc("callee.rs", vec![occ(0, CALLEE_SYM, SCIP_ROLE_DEFINITION)]),
+            ],
+        }
+    }
+
+    const CALLER_SRC: &str = "fn caller() {\n    callee();\n}\n";
+    const CALLEE_SRC: &str = "pub fn callee() {}\n";
+
+    fn setup() -> (tempfile::TempDir, SystemTime) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::write(dir.path().join("caller.rs"), CALLER_SRC).unwrap();
+        std::fs::write(dir.path().join("callee.rs"), CALLEE_SRC).unwrap();
+        for f in ["caller.rs", "callee.rs"] {
+            set_mtime(&dir.path().join(f), t - Duration::from_secs(60));
+        }
+        (dir, t)
+    }
+
+    fn make_stale(root: &Path, rel: &str, content: &str, t: SystemTime) {
+        std::fs::write(root.join(rel), content).unwrap();
+        set_mtime(&root.join(rel), t + Duration::from_secs(60));
+    }
+
+    fn extract(root: &Path, t: SystemTime) -> Vec<SemanticEdge> {
+        extract_edges_from_scip(root, &index(), "rust", EdgeSource::Scip, Some(t)).unwrap()
+    }
+
+    #[test]
+    fn fresh_docs_yield_scip_call_edge() {
+        let (dir, t) = setup();
+        let edges = extract(dir.path(), t);
+        let e = edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::Calls)
+            .expect("call edge");
+        assert_eq!(e.source, EdgeSource::Scip);
+        assert_eq!(
+            (e.from_file.as_str(), e.to_file.as_str()),
+            ("caller.rs", "callee.rs")
+        );
+        assert_eq!(e.to_line, 1);
+    }
+
+    #[test]
+    fn stale_caller_emits_no_scip_edges() {
+        let (dir, t) = setup();
+        make_stale(dir.path(), "caller.rs", CALLER_SRC, t);
+        let edges = extract(dir.path(), t);
+        assert!(edges.iter().all(|e| e.from_file != "caller.rs"));
+    }
+
+    #[test]
+    fn stale_callee_definition_is_re_resolved_or_dropped() {
+        let (dir, t) = setup();
+        make_stale(dir.path(), "callee.rs", "\n\n\n\npub fn callee() {}\n", t);
+        let edges = extract(dir.path(), t);
+        let e = edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::Calls)
+            .expect("edge kept");
+        assert_eq!(e.to_line, 5);
+
+        let (dir, t) = setup();
+        make_stale(dir.path(), "callee.rs", "pub fn renamed() {}\n", t);
+        let edges = extract(dir.path(), t);
+        assert!(edges.iter().all(|e| e.kind != EdgeKind::Calls));
+    }
+
+    #[test]
+    fn missing_doc_does_not_reject_whole_index() {
+        let (dir, t) = setup();
+        std::fs::write(dir.path().join("extra.rs"), "fn x() {}\n").unwrap();
+        let mut idx = index();
+        idx.documents.push(doc("gone.rs", vec![]));
+        let edges =
+            extract_edges_from_scip(dir.path(), &idx, "rust", EdgeSource::Scip, Some(t)).unwrap();
+        assert!(edges.iter().any(|e| e.kind == EdgeKind::Calls));
+    }
+
+    #[test]
+    fn scip_stamps_track_document_state() {
+        let (dir, _) = setup();
+        let root = dir.path();
+        std::fs::write(root.join("index.scip"), encode_scip_index(&index())).unwrap();
+        let t = std::fs::metadata(root.join("index.scip"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        for f in ["caller.rs", "callee.rs"] {
+            set_mtime(&root.join(f), t - Duration::from_secs(60));
+        }
+        let (_, base) = compute_scip_stamps(root);
+        assert_eq!(compute_scip_stamps(root).1, base);
+
+        set_mtime(&root.join("caller.rs"), t + Duration::from_secs(60));
+        let (_, stale) = compute_scip_stamps(root);
+        assert_ne!(stale, base);
+
+        std::fs::remove_file(root.join("callee.rs")).unwrap();
+        let (_, missing) = compute_scip_stamps(root);
+        assert_ne!(missing, stale);
+        assert_ne!(missing, base);
     }
 }

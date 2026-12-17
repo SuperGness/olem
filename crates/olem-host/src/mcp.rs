@@ -3479,10 +3479,19 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
                     span_covers(e.from_file.as_str(), e.from_line)
                         && span_covers(e.to_file.as_str(), e.to_line)
                 });
-        let guidance = if all_callers_covered {
-            "exhaustive 1-hop & 2-hop workspace callers covered (unshown lines/files have 0 references); edit attached slices directly via olem_apply without follow-up olem_explore"
+        let graph_exhaustive =
+            resp.unresolved_lexical_hits.is_empty() && !resp.lexical_audit_incomplete;
+        let guidance = if all_callers_covered && graph_exhaustive {
+            "exhaustive 1-hop & 2-hop workspace callers covered (unshown lines/files have 0 references); edit attached slices directly via olem_apply without follow-up olem_explore".to_string()
+        } else if all_callers_covered && !resp.unresolved_lexical_hits.is_empty() {
+            format!(
+                "all discovered static callers sliced below, plus {} unverified lexical candidate(s) listed below — inspect those before cross-module signature edits",
+                resp.unresolved_lexical_hits.len()
+            )
+        } else if all_callers_covered {
+            "all discovered static callers sliced below (syntax-inferred; high-frequency symbol skipped exhaustive 0-reference proof — verify via olem_apply)".to_string()
         } else {
-            "edit full slices directly via olem_apply without re-reading; query only uncovered callers"
+            "edit full slices directly via olem_apply without re-reading; query only uncovered callers".to_string()
         };
         middle.push(rendered_slices.join("\n\n"));
         top.insert(
@@ -3523,6 +3532,18 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
         middle.push(format!(
             "=== Dynamic Candidates ({}) ===\n{}",
             resp.dynamic_candidates.len(),
+            lines.join("\n")
+        ));
+    }
+    if !resp.unresolved_lexical_hits.is_empty() {
+        let lines: Vec<String> = resp
+            .unresolved_lexical_hits
+            .iter()
+            .map(|h| format!("  [lexical?] {h}"))
+            .collect();
+        middle.push(format!(
+            "=== Unresolved Lexical Candidates ({}) ===\n{}",
+            lines.len(),
             lines.join("\n")
         ));
     }
@@ -3595,8 +3616,9 @@ pub fn render_impact_u_shaped(resp: &ImpactResponse) -> String {
     }
 }
 
-const IMPACT_SACRIFICE_ORDER: [&str; 7] = [
+const IMPACT_SACRIFICE_ORDER: [&str; 8] = [
     "=== Slice ",
+    "=== Unresolved Lexical Candidates",
     "=== Inferred Edges",
     "=== Dynamic Candidates",
     "=== Exact Callers",
@@ -3789,10 +3811,12 @@ fn render_impact_u_shaped_capped_with_delivered(
                 if delivered_slice_descs.is_empty() {
                     None
                 } else {
-                    let guidance = if !any_slice_truncated
-                        && l.contains("exhaustive 1-hop & 2-hop workspace callers covered")
-                    {
-                        "exhaustive 1-hop & 2-hop workspace callers covered (unshown lines/files have 0 references); edit attached slices directly via olem_apply without follow-up olem_explore"
+                    let guidance = if !any_slice_truncated {
+                        l.split_once(" — ")
+                            .and_then(|(_, rhs)| rhs.strip_suffix(']'))
+                            .unwrap_or(
+                                "edit full slices directly via olem_apply without re-reading; query only uncovered callers",
+                            )
                     } else {
                         "edit full slices directly via olem_apply without re-reading; query only uncovered callers"
                     };
@@ -6847,6 +6871,7 @@ mod tests {
             verify_report: None,
             warnings: vec!["first warning".into(), "second warning".into()],
             duration_ms: 1,
+            ..Default::default()
         };
         let full = render_impact_u_shaped(&resp(40));
         assert!(
@@ -7374,6 +7399,7 @@ mod tests {
             verify_report: None,
             warnings: Vec::new(),
             duration_ms: 1,
+            ..Default::default()
         };
         let uncapped = render_impact_u_shaped(&resp);
         assert!(
@@ -7478,6 +7504,7 @@ mod tests {
             verify_report: None,
             warnings: Vec::new(),
             duration_ms: 1,
+            ..Default::default()
         };
         let rendered = render_impact_u_shaped(&resp);
         assert!(
@@ -8114,6 +8141,7 @@ mod tests {
             verify_report: None,
             warnings: Vec::new(),
             duration_ms: 1,
+            ..Default::default()
         };
         let reqs = crate::followup::impact_followup_slice_requests(root2, &imp_req, &imp_resp);
         assert!(
@@ -8445,6 +8473,7 @@ mod tests {
                 saved_bytes: 0,
                 content: slice_lines.join("\n"),
             }],
+            ..Default::default()
         };
 
         // Force tight caps where hard truncation triggers across or before the slice body.
@@ -9009,5 +9038,122 @@ mod tests {
         let imp_n: ImpactRequest = serde_json::from_value(Value::Object(imp_null)).unwrap();
         assert_eq!(imp_n.symbols, vec!["my_fn"]);
         assert_eq!(imp_n.paths, vec!["src/lib.rs"]);
+    }
+
+    #[tokio::test]
+    async fn mcp_impact_covers_same_file_2hop_rust_callers_and_withholds_exhaustive_claim_on_macro_residual()
+    {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"mcp_impact_repro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub mod a;\npub mod flow;\npub mod other;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/a.rs"),
+            concat!(
+                "pub struct A;\n",
+                "impl A {\n",
+                "    pub fn calc(&self) -> i32 { 1 }\n",
+                "    pub fn get(&self) -> i32 { 2 }\n",
+                "}\n",
+                "pub fn wrap(a: &A) -> i32 {\n",
+                "    a.calc()\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/flow.rs"),
+            "pub fn mainflow() -> i32 {\n    crate::a::wrap(&crate::a::A)\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/other.rs"),
+            "use crate::a::A;\npub fn other_call() -> i32 {\n    A.calc()\n}\n",
+        )
+        .unwrap();
+
+        let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
+        let McpCallOutcome::Ok(clean_out) = srv
+            .handle_tool_call(
+                "olem_impact",
+                call_args(json!({
+                    "symbols": ["A::calc"],
+                    "paths": ["src/a.rs"]
+                })),
+            )
+            .await
+        else {
+            panic!("expected Ok from olem_impact");
+        };
+        assert!(
+            clean_out.contains("wrap") && clean_out.contains("mainflow") && clean_out.contains("other_call"),
+            "must discover wrap, 2-hop mainflow, and other_call:\n{clean_out}"
+        );
+        assert!(
+            clean_out.contains("exhaustive 1-hop & 2-hop workspace callers covered (unshown lines/files have 0 references)"),
+            "zero-residual workspace should confirm exhaustive 0-reference coverage:\n{clean_out}"
+        );
+
+        // High-frequency short method name `A::get` skips lexical scan and withholds 0-reference claim
+        let McpCallOutcome::Ok(hf_out) = srv
+            .handle_tool_call(
+                "olem_impact",
+                call_args(json!({
+                    "symbols": ["A::get"],
+                    "paths": ["src/a.rs"]
+                })),
+            )
+            .await
+        else {
+            panic!("expected Ok for A::get");
+        };
+        assert!(
+            !hf_out.contains("unshown lines/files have 0 references"),
+            "high-frequency method tail must not claim 0 unshown references:\n{hf_out}"
+        );
+
+        // Add a macro-hidden call (`println!("{}", opaque().calc())`) that Tree-sitter cannot parse as call_expression
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub mod a;\npub mod flow;\npub mod other;\npub mod macro_hidden;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/macro_hidden.rs"),
+            "fn opaque() -> crate::a::A { crate::a::A }\npub fn log_val() {\n    println!(\"{}\", opaque().calc());\n}\n",
+        )
+        .unwrap();
+
+        let srv2 = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
+        let McpCallOutcome::Ok(residual_out) = srv2
+            .handle_tool_call(
+                "olem_impact",
+                call_args(json!({
+                    "symbols": ["A::calc"],
+                    "paths": ["src/a.rs"]
+                })),
+            )
+            .await
+        else {
+            panic!("expected Ok from olem_impact with macro residual");
+        };
+        assert!(
+            !residual_out.contains("unshown lines/files have 0 references"),
+            "must withhold 0-reference claim when unresolved macro call exists:\n{residual_out}"
+        );
+        assert!(
+            residual_out.contains("=== Unresolved Lexical Candidates (1) ===")
+                && residual_out.contains("src/macro_hidden.rs:L3:"),
+            "must surface macro-hidden call site in Unresolved Lexical Candidates:\n{residual_out}"
+        );
     }
 }

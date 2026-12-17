@@ -98,6 +98,11 @@ fn is_test_path(rel: &str) -> bool {
         || (basename.starts_with("Test") && basename.ends_with(".java"));
     let is_py_test = ends_with_ci(rel, "_test.py")
         || (starts_with_ci(basename, "test_") && ends_with_ci(basename, ".py"));
+    let is_gd_test = ends_with_ci(rel, "_test.gd")
+        || ((starts_with_ci(basename, "test_")
+            || starts_with_ci(rel, "test/")
+            || contains_ci(rel, "/test/"))
+            && ends_with_ci(basename, ".gd"));
     let is_cpp_test = ends_with_ci(rel, "_test.c")
         || ends_with_ci(rel, "_test.cc")
         || ends_with_ci(rel, "_test.cpp")
@@ -124,6 +129,7 @@ fn is_test_path(rel: &str) -> bool {
         || starts_with_ci(rel, "test_")
         || is_java_test
         || is_py_test
+        || is_gd_test
         || is_cpp_test
 }
 
@@ -687,6 +693,17 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     );
     suggested_checks = deduplicate_suggested_checks(suggested_checks);
 
+    let (unresolved_lexical_hits, lexical_audit_incomplete) = audit_unresolved_lexical_callsites(
+        &canon_root,
+        &target_symbols,
+        &all_touched_files,
+        csr,
+        &all_exports,
+        &exact_edges,
+        &inferred_edges,
+        &dynamic_candidates,
+    );
+
     Ok(ImpactResponse {
         exact_edges,
         inferred_edges,
@@ -700,8 +717,354 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         historical_hints: vec![],
         verify_report: None,
         warnings,
+        unresolved_lexical_hits,
+        lexical_audit_incomplete,
         duration_ms: t0.elapsed().as_millis() as u64,
     })
+}
+
+const MAX_LEXICAL_AUDIT_FILES: usize = 32;
+const MAX_UNRESOLVED_LEXICAL_HITS: usize = 12;
+
+fn is_high_frequency_symbol_tail(tail: &str) -> bool {
+    tail.len() < 3
+        || matches!(
+            tail,
+            "new"
+                | "get"
+                | "set"
+                | "add"
+                | "run"
+                | "map"
+                | "fmt"
+                | "from"
+                | "into"
+                | "next"
+                | "iter"
+                | "clone"
+                | "default"
+                | "write"
+                | "read"
+                | "open"
+                | "close"
+                | "build"
+                | "parse"
+                | "len"
+                | "push"
+                | "insert"
+                | "remove"
+                | "contains"
+                | "unwrap"
+                | "expect"
+        )
+}
+
+fn is_code_grammar_for_lexical_audit(g: GrammarId) -> bool {
+    matches!(
+        g,
+        GrammarId::Rust
+            | GrammarId::TypeScript
+            | GrammarId::Tsx
+            | GrammarId::JavaScript
+            | GrammarId::Python
+            | GrammarId::Go
+            | GrammarId::Java
+            | GrammarId::C
+            | GrammarId::Cpp
+            | GrammarId::Gdscript
+            | GrammarId::Vue
+            | GrammarId::Svelte
+    )
+}
+
+#[inline]
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn line_has_unresolved_call_token(line: &str, tail: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with("--")
+        || trimmed.starts_with("use ")
+        || trimmed.starts_with("pub use ")
+        || trimmed.starts_with("import ")
+        || trimmed.starts_with("from ")
+    {
+        return false;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let tbytes = tail.as_bytes();
+    if bytes.len() < tbytes.len() {
+        return false;
+    }
+
+    let mut pos = 0usize;
+    while let Some(rel_idx) = trimmed[pos..].find(tail) {
+        let idx = pos + rel_idx;
+        let end = idx + tbytes.len();
+        pos = idx + 1;
+
+        if (idx > 0 && is_ident_byte(bytes[idx - 1]))
+            || (end < bytes.len() && is_ident_byte(bytes[end]))
+        {
+            continue;
+        }
+
+        // Ignore occurrences inside simple double-quoted string literals or trailing `//` comments.
+        let before = &trimmed[..idx];
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut in_line_comment = false;
+        let b_bytes = before.as_bytes();
+        let mut bi = 0usize;
+        while bi < b_bytes.len() {
+            let c = b_bytes[bi];
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if c == b'\\' {
+                    escaped = true;
+                } else if c == b'"' {
+                    in_str = false;
+                }
+            } else if c == b'"' {
+                in_str = true;
+            } else if c == b'/' && bi + 1 < b_bytes.len() && b_bytes[bi + 1] == b'/' {
+                in_line_comment = true;
+                break;
+            }
+            bi += 1;
+        }
+        if in_str || in_line_comment {
+            continue;
+        }
+
+        let before_trim = before.trim_end();
+        let prev_word = before_trim
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        if matches!(prev_word, "fn" | "def" | "function") {
+            continue;
+        }
+        if trimmed.starts_with("func ")
+            && !before_trim.contains('=')
+            && !before_trim.ends_with('.')
+        {
+            continue;
+        }
+
+        let after_trim = trimmed[end..].trim_start();
+        let is_call_like = after_trim.starts_with('(') || after_trim.starts_with("::<");
+        let is_path_ref = before_trim.ends_with("::") && !after_trim.starts_with("::");
+        if !is_call_like && !is_path_ref {
+            continue;
+        }
+
+        // Skip class/type method declarations in TS/Java/C++ (e.g. `public int calc(int x) {` or `calc(x: number) {`).
+        if is_call_like
+            && !before_trim.ends_with('.')
+            && !before_trim.ends_with("->")
+            && !before_trim.ends_with("::")
+        {
+            if before_trim.is_empty() && trimmed.ends_with('{') {
+                continue;
+            }
+            if !prev_word.is_empty()
+                && !matches!(
+                    prev_word,
+                    "return"
+                        | "throw"
+                        | "new"
+                        | "await"
+                        | "yield"
+                        | "case"
+                        | "if"
+                        | "elif"
+                        | "while"
+                        | "assert"
+                        | "not"
+                        | "and"
+                        | "or"
+                        | "go"
+                        | "defer"
+                )
+            {
+                continue;
+            }
+        }
+        // C++ out-of-line method definition `RetType Class::method(...)`
+        if is_call_like
+            && before_trim.ends_with("::")
+            && let Some((pre_scope, _)) = before_trim.trim_end_matches("::").rsplit_once(' ')
+        {
+            let pre_tok = pre_scope.trim_end();
+            if !pre_tok.is_empty()
+                && pre_tok
+                    .bytes()
+                    .last()
+                    .is_some_and(|b| is_ident_byte(b) || matches!(b, b'*' | b'&' | b'>'))
+                && !pre_tok.ends_with("return")
+            {
+                continue;
+            }
+        }
+
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_unresolved_lexical_callsites(
+    canon_root: &Path,
+    target_symbols: &BTreeSet<&str>,
+    touched_files: &BTreeSet<String>,
+    csr: &CsrSemanticGraph,
+    all_exports: &[&ExportedSymbolSig],
+    exact_edges: &[SemanticEdge],
+    inferred_edges: &[SemanticEdge],
+    dynamic_candidates: &[SemanticEdge],
+) -> (Vec<String>, bool) {
+    if target_symbols.is_empty()
+        || touched_files.is_empty()
+        || !touched_files.iter().any(|f| canon_root.join(f).is_file())
+    {
+        return (Vec::new(), false);
+    }
+
+    if !exact_edges.is_empty()
+        && inferred_edges.is_empty()
+        && dynamic_candidates.is_empty()
+        && !csr.edges.is_empty()
+        && csr.edges.iter().all(|e| e.source().is_exact())
+    {
+        return (Vec::new(), false);
+    }
+
+    let mut tails: Vec<&str> = Vec::new();
+    for &sym in target_symbols {
+        let t = symbol_tail_name(sym).trim();
+        if !t.is_empty() && !tails.contains(&t) {
+            tails.push(t);
+        }
+    }
+    if tails.is_empty() {
+        return (Vec::new(), false);
+    }
+    if tails.iter().any(|t| is_high_frequency_symbol_tail(t)) {
+        return (Vec::new(), true);
+    }
+
+    let mut covered_lines: HashSet<(String, usize)> = HashSet::new();
+    for e in exact_edges
+        .iter()
+        .chain(inferred_edges.iter())
+        .chain(dynamic_candidates.iter())
+    {
+        if e.from_line > 0 {
+            covered_lines.insert((norm_rel_path(&e.from_file), e.from_line));
+        }
+        if e.to_line > 0 {
+            covered_lines.insert((norm_rel_path(&e.to_file), e.to_line));
+        }
+    }
+    for exp in all_exports {
+        if tails.contains(&symbol_tail_name(&exp.symbol)) && exp.line > 0 {
+            covered_lines.insert((norm_rel_path(&exp.file), exp.line));
+        }
+    }
+    // Subtract call sites that static analysis positively resolved to a DIFFERENT type's same-named method.
+    for &tail in &tails {
+        for &eid in csr.rev_tail_edges_by_name(tail) {
+            let ce = csr.edges[eid as usize];
+            if ce.from_line > 0 {
+                covered_lines.insert((
+                    norm_rel_path(csr.arena.file_str(ce.from_file)),
+                    ce.from_line as usize,
+                ));
+            }
+            if ce.to_line > 0 {
+                covered_lines.insert((
+                    norm_rel_path(csr.arena.file_str(ce.to_file)),
+                    ce.to_line as usize,
+                ));
+            }
+        }
+    }
+
+    let Ok(walk_files) = collect_walk_files_cached(canon_root) else {
+        return (Vec::new(), true);
+    };
+    let candidate_indices: Vec<usize> = if walk_files.len() >= crate::trigram::TRIGRAM_MIN_FILES {
+        let per_query: Vec<Vec<u32>> = tails
+            .iter()
+            .map(|t| {
+                let mut out = Vec::new();
+                crate::trigram::extract_literal_trigrams(t, true, &mut out);
+                out
+            })
+            .collect();
+        if let Some(hits) =
+            crate::trigram::query_candidate_files(canon_root, &walk_files, &per_query, None)
+        {
+            if hits.len() > MAX_LEXICAL_AUDIT_FILES * 2 {
+                return (Vec::new(), true);
+            }
+            hits.into_iter().map(|(idx, _)| idx).collect()
+        } else {
+            (0..walk_files.len()).collect()
+        }
+    } else {
+        (0..walk_files.len()).collect()
+    };
+
+    let mut matched_files = 0usize;
+    let mut unresolved = Vec::new();
+    for idx in candidate_indices {
+        let entry = &walk_files[idx];
+        if !is_code_grammar_for_lexical_audit(entry.grammar) {
+            continue;
+        }
+        let Some(text) = load_cached_search_text(&entry.abs_path) else {
+            continue;
+        };
+        if !tails.iter().any(|t| text.contains(t)) {
+            continue;
+        }
+        matched_files += 1;
+        if matched_files > MAX_LEXICAL_AUDIT_FILES {
+            return (Vec::new(), true);
+        }
+        let rel = norm_rel_path(&entry.rel_path);
+        for (line_idx, line) in text.lines().enumerate() {
+            let line_no = line_idx + 1;
+            if !tails.iter().any(|t| line.contains(t)) {
+                continue;
+            }
+            if covered_lines.contains(&(rel.clone(), line_no)) {
+                continue;
+            }
+            if tails
+                .iter()
+                .any(|t| line_has_unresolved_call_token(line, t))
+            {
+                let snippet: String = line.trim().chars().take(96).collect();
+                unresolved.push(format!("{rel}:L{line_no}: {snippet}"));
+                if unresolved.len() >= MAX_UNRESOLVED_LEXICAL_HITS {
+                    return (unresolved, false);
+                }
+            }
+        }
+    }
+
+    (unresolved, false)
 }
 
 const TS_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts"];
@@ -1244,6 +1607,32 @@ fn build_offline_suggested_checks(
     }
 
     let has_cmake = probe.check_file(worktree_root.join("CMakeLists.txt"));
+    let touched_gd: Vec<&String> = all_touched_files
+        .iter()
+        .filter(|f| f.ends_with(".gd") || f.ends_with(".tscn"))
+        .collect();
+    if !touched_gd.is_empty()
+        || (fallback_root_probe && probe.check_file(worktree_root.join("project.godot")))
+    {
+        let mut godot_projects: BTreeSet<(String, String)> = BTreeSet::new();
+        for f in &touched_gd {
+            if let Some(found) = probe.nearest_config(worktree_root, f, &["project.godot"]) {
+                godot_projects.insert(found);
+            }
+        }
+        if godot_projects.is_empty() && probe.check_file(worktree_root.join("project.godot")) {
+            godot_projects.insert((String::new(), "project.godot".to_string()));
+        }
+        for (gdir, gcfg) in godot_projects {
+            checks.push(SuggestedCheck {
+                kind: "typecheck".to_string(),
+                target: gcfg,
+                command: Some(prefix_workdir(&gdir, "godot --headless --quit")),
+                reason: "validate Godot project scripts, class_name registry, and autoloads"
+                    .to_string(),
+            });
+        }
+    }
     let pytest_bin = if cfg!(windows) && probe.check_file(worktree_root.join(".venv/Scripts/pytest.exe")) {
         r".\.venv\Scripts\pytest.exe"
     } else if cfg!(windows) && probe.check_file(worktree_root.join("venv/Scripts/pytest.exe")) {
@@ -1377,6 +1766,44 @@ fn build_offline_suggested_checks(
                 "{pytest_bin} -q {}",
                 shell_quote_simple(test_target)
             ))
+        } else if test_target.ends_with(".gd") {
+            if let Some((gdir, _)) =
+                probe.nearest_config(worktree_root, test_target, &["project.godot"])
+            {
+                let base = if gdir.is_empty() {
+                    worktree_root.to_path_buf()
+                } else {
+                    worktree_root.join(&gdir)
+                };
+                let rel_in_proj = if gdir.is_empty() {
+                    test_target.as_str()
+                } else {
+                    test_target
+                        .strip_prefix(&format!("{gdir}/"))
+                        .unwrap_or(test_target)
+                };
+                if probe.check_file(base.join("addons/gut/gut_cmdln.gd")) {
+                    let res_arg = shell_quote_simple(&format!("-gtest=res://{rel_in_proj}"));
+                    Some(prefix_workdir(
+                        &gdir,
+                        &format!(
+                            "godot --headless -s addons/gut/gut_cmdln.gd {res_arg} -gexit"
+                        ),
+                    ))
+                } else if probe.check_file(base.join("addons/gdUnit4/bin/GdUnitCmdTool.gd")) {
+                    let res_arg = shell_quote_simple(&format!("res://{rel_in_proj}"));
+                    Some(prefix_workdir(
+                        &gdir,
+                        &format!(
+                            "godot --headless -s addons/gdUnit4/bin/GdUnitCmdTool.gd -a {res_arg} --ignoreHeadlessMode"
+                        ),
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else if has_cmake
             && (test_target.ends_with(".c")
                 || test_target.ends_with(".cc")

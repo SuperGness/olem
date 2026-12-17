@@ -1322,7 +1322,7 @@ pub struct ImpactRequest {
     pub run_checks: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImpactResponse {
     pub exact_edges: Vec<SemanticEdge>,
     pub inferred_edges: Vec<SemanticEdge>,
@@ -1346,6 +1346,10 @@ pub struct ImpactResponse {
     pub verify_report: Option<VerifyResponse>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_lexical_hits: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lexical_audit_incomplete: bool,
     pub duration_ms: u64,
 }
 
@@ -1694,6 +1698,7 @@ mod file_edit_inference_tests {
             verify_report: None,
             warnings: vec![],
             duration_ms: 17,
+            ..Default::default()
         }));
         let json = serde_json::to_string(&resp).unwrap();
         let val: serde_json::Value = serde_json::from_str(&json).unwrap();

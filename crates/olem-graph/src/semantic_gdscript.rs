@@ -1734,5 +1734,13 @@ class Inner:
                 .any(|e| e.from_symbol == "entry" && e.to_symbol == "caller" && e.from_file == "combat.gd"),
             "expected semantic 2-hop upstream edge entry -> caller, got edges={all_sem_edges:?}"
         );
+        assert!(
+            !impact
+                .unresolved_lexical_hits
+                .iter()
+                .any(|h| h.contains("caller")),
+            "same-script caller should resolve semantically, not only lexically: {:?}",
+            impact.unresolved_lexical_hits
+        );
     }
 }

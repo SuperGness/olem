@@ -1481,6 +1481,7 @@ mod tests {
             warnings: Vec::new(),
             duration_ms: 1,
             caller_slices: vec![],
+            ..Default::default()
         }
     }
 
@@ -1974,6 +1975,7 @@ assertion `left == right` failed
             warnings: Vec::new(),
             duration_ms: 2,
             caller_slices: vec![],
+            ..Default::default()
         };
         let reqs = impact_followup_slice_requests(root, &req, &resp);
         assert!(

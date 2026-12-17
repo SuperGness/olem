@@ -226,7 +226,7 @@ pub(crate) fn is_ts_source_file(rel: &str) -> bool {
 }
 
 /// Bump whenever TypeScript/NodeNext/CommonJS resolution rules change so stale SQLite snapshots invalidate.
-pub const TS_SEMANTIC_ANALYZER_VERSION: &str = "ts-sem-v5";
+pub const TS_SEMANTIC_ANALYZER_VERSION: &str = "ts-sem-v6";
 
 /// Computes `(config_hash, tree_stamp)` for TypeScript/TSX sources and tsconfig/package.json.
 pub fn compute_ts_stamps(root: &Path) -> (String, String) {
@@ -304,9 +304,13 @@ pub(crate) fn ts_stamps_from_walk(
         .filter(|e| is_ts_source_file(&e.rel_path))
         .map(|e| (e.rel_path.as_str(), e.abs_path.as_path()))
         .collect();
+    let io_bucket = olem_proto::current_disk_io_bucket();
     let ts_hashes: Vec<(&str, Option<[u8; 32]>)> = src_files
         .par_iter()
-        .map(|&(rel, path)| (rel, cached_file_blake3(path)))
+        .map(|&(rel, path)| {
+            let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
+            (rel, cached_file_blake3(path))
+        })
         .collect();
     let mut hashes = HashMap::with_capacity(ts_hashes.len());
     for (rel, hash_opt) in ts_hashes {
@@ -1540,21 +1544,23 @@ fn index_typescript_worktree_inner(
         .ok()
         .map(PathBuf::from)
         .unwrap_or_else(|| canon_root.join("index.scip"));
+    let mut scip_seed_edges: Vec<SemanticEdge> = Vec::new();
     if scip_path.is_file()
         && let Some(idx) = crate::scip_wire::load_scip_index_memoized(&scip_path)
-        && let Some(edges) =
-            extract_edges_from_scip(&canon_root, &idx, "typescript", EdgeSource::Scip)
-        && !edges.is_empty()
+        && let Some(edges) = extract_edges_from_scip(
+            &canon_root,
+            &idx,
+            "typescript",
+            EdgeSource::Scip,
+            crate::scip_wire::scip_index_mtime(&scip_path),
+        )
     {
-        return Ok(SemanticIndexSnapshot {
-            worktree_id: worktree_id.to_string(),
-            lang: "typescript".to_string(),
-            config_hash,
-            tree_stamp,
-            edges,
-            exports,
-        });
+        scip_seed_edges = edges;
     }
+    let scip_covered: HashSet<String> = scip_seed_edges
+        .iter()
+        .map(|e| e.from_file.clone())
+        .collect();
 
     let mut resolver = TsExportResolver {
         tsconfig: &tsconfig,
@@ -1563,8 +1569,11 @@ fn index_typescript_worktree_inner(
         memo: HashMap::new(),
         cycle_hits: 0,
     };
-    let mut all_edges = Vec::new();
+    let mut all_edges = scip_seed_edges;
     for (rel, extracted, _) in &extracted_files {
+        if scip_covered.contains(rel) {
+            continue;
+        }
         let mut seen = HashSet::new();
         let mut push_edge = |edge: SemanticEdge| {
             let key = (
@@ -1747,4 +1756,76 @@ fn index_typescript_worktree_inner(
         edges: all_edges,
         exports,
     })
+}
+
+#[cfg(test)]
+mod scip_freshness_tests {
+    use super::*;
+    use crate::scip_wire::{
+        SCIP_ROLE_DEFINITION, ScipDocument, ScipIndex, ScipOccurrence, encode_scip_index,
+    };
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn stale_ts_file_falls_back_to_syntax_inference() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("lib.ts"), "export function helper() {}\n").unwrap();
+        std::fs::write(
+            root.join("a.ts"),
+            "import { helper } from './lib';\nexport function fromA() {\n  helper();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("b.ts"),
+            "import { helper } from './lib';\nexport function fromB() {\n  helper();\n}\n",
+        )
+        .unwrap();
+        let sym = "scip-typescript npm demo 1.0.0 src/`lib.ts`/helper().";
+        let occ = |line: i32, roles: i32| ScipOccurrence {
+            range: vec![line, 0, 6],
+            symbol: sym.into(),
+            symbol_roles: roles,
+        };
+        let doc = |rel: &str, occurrences| ScipDocument {
+            relative_path: rel.into(),
+            language: "typescript".into(),
+            occurrences,
+            symbols: vec![],
+        };
+        let index = ScipIndex {
+            documents: vec![
+                doc("lib.ts", vec![occ(0, SCIP_ROLE_DEFINITION)]),
+                doc("a.ts", vec![occ(2, 0)]),
+                doc("b.ts", vec![occ(2, 0)]),
+            ],
+        };
+        let scip_path = root.join("index.scip");
+        std::fs::write(&scip_path, encode_scip_index(&index)).unwrap();
+        let t = SystemTime::now() - Duration::from_secs(3600);
+        let set_mtime = |rel: &str, t: SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(rel))
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        set_mtime("index.scip", t);
+        for f in ["lib.ts", "a.ts"] {
+            set_mtime(f, t - Duration::from_secs(60));
+        }
+        set_mtime("b.ts", t + Duration::from_secs(60));
+
+        let snap = index_typescript_worktree(root, "wt-ts-scip-fresh").unwrap();
+        let from = |file: &str, source: EdgeSource| {
+            snap.edges
+                .iter()
+                .any(|e| e.from_file == file && e.source == source)
+        };
+        assert!(from("a.ts", EdgeSource::Scip), "{:?}", snap.edges);
+        assert!(!from("a.ts", EdgeSource::SyntaxInferred));
+        assert!(from("b.ts", EdgeSource::SyntaxInferred), "{:?}", snap.edges);
+        assert!(!from("b.ts", EdgeSource::Scip));
+    }
 }

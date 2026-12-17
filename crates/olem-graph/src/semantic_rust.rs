@@ -127,6 +127,7 @@ struct RustCallSite {
     callee: String,
     is_method: bool,
     on_self: bool,
+    receiver_type: Option<String>,
 }
 
 type RustTraitImpl = (String, String, String, usize, Vec<(String, usize)>);
@@ -136,7 +137,7 @@ fn normalize_sig(raw: &str) -> String {
 }
 
 /// Bump whenever Rust semantic resolution rules change so stale SQLite snapshots invalidate.
-pub const RUST_SEMANTIC_ANALYZER_VERSION: &str = "rust-sem-v12";
+pub const RUST_SEMANTIC_ANALYZER_VERSION: &str = "rust-sem-v14";
 
 static SEMANTIC_POOL_INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -223,9 +224,13 @@ pub(crate) fn rust_stamps_from_walk(
         cfg_hasher.update(&hash);
     }
 
+    let io_bucket = olem_proto::current_disk_io_bucket();
     let rs_hashes: Vec<(&str, Option<[u8; 32]>)> = rs_files
         .par_iter()
-        .map(|&(rel, path)| (rel, cached_file_blake3(path)))
+        .map(|&(rel, path)| {
+            let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
+            (rel, cached_file_blake3(path))
+        })
         .collect();
     let mut hashes = HashMap::with_capacity(rs_hashes.len());
     for (rel, hash_opt) in rs_hashes {
@@ -1781,18 +1786,354 @@ fn extract_rust_file_ast(
     (defs, imports, trait_impls, calls, exports)
 }
 
+fn clean_rust_type_expr(raw: &str, owner: Option<&str>) -> Option<String> {
+    let mut s = raw.trim();
+    loop {
+        let prev = s;
+        s = s.trim();
+        if let Some(rest) = s.strip_prefix('&') {
+            s = rest.trim_start();
+            if s.starts_with('\'')
+                && let Some(idx) = s.find(char::is_whitespace)
+            {
+                s = s[idx..].trim_start();
+            }
+        }
+        if let Some(rest) = s.strip_prefix("mut ") {
+            s = rest.trim_start();
+        }
+        if let Some(rest) = s.strip_prefix("dyn ") {
+            s = rest.trim_start();
+        }
+        if let Some(rest) = s.strip_prefix("impl ") {
+            s = rest.trim_start();
+        }
+        if s.starts_with('(') && s.ends_with(')') && !s[1..s.len() - 1].contains(',') {
+            s = s[1..s.len() - 1].trim();
+        }
+        let mut unwrapped_wrapper = false;
+        for wrap in [
+            "Box<",
+            "Arc<",
+            "Rc<",
+            "Pin<",
+            "Ref<",
+            "RefMut<",
+            "MutexGuard<",
+            "RwLockReadGuard<",
+            "RwLockWriteGuard<",
+            "std::sync::Arc<",
+            "std::boxed::Box<",
+            "std::rc::Rc<",
+        ] {
+            if let Some(inner) = s.strip_prefix(wrap).and_then(|r| r.strip_suffix('>')) {
+                s = inner.trim();
+                unwrapped_wrapper = true;
+                break;
+            }
+        }
+        if !unwrapped_wrapper && s == prev {
+            break;
+        }
+    }
+    let no_generics = s.split('<').next().unwrap_or(s).replace(' ', "");
+    let clean = no_generics.trim_end_matches("::");
+    if clean.is_empty()
+        || clean.contains(['(', ')', '[', ']', ';', ',', '+', '!', '='])
+        || matches!(
+            clean,
+            "_" | "str"
+                | "bool"
+                | "char"
+                | "usize"
+                | "isize"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "f32"
+                | "f64"
+        )
+    {
+        return None;
+    }
+    if clean == "Self" {
+        return owner.map(str::to_string);
+    }
+    if let Some(rest) = clean.strip_prefix("Self::")
+        && let Some(o) = owner
+    {
+        return Some(format!("{o}::{rest}"));
+    }
+    Some(clean.to_string())
+}
+
+fn extract_pattern_ident<'a>(pat: Node<'_>, source: &'a str) -> Option<&'a str> {
+    match pat.kind() {
+        "identifier" => {
+            let s = source[pat.start_byte()..pat.end_byte()].trim();
+            (!s.is_empty() && s != "_" && s != "self").then_some(s)
+        }
+        "mut_pattern" | "reference_pattern" => {
+            let mut c = pat.walk();
+            for ch in pat.named_children(&mut c) {
+                if let Some(id) = extract_pattern_ident(ch, source) {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn collect_struct_field_types(
+    node: Node<'_>,
+    cur_mod: &str,
+    source: &str,
+    out: &mut HashMap<(String, String), HashMap<String, String>>,
+) {
+    match node.kind() {
+        "mod_item" => {
+            if let Some(name_node) = node.child_by_field_name("name")
+                && let Some(body) = node.child_by_field_name("body")
+            {
+                let mname = source[name_node.start_byte()..name_node.end_byte()].trim();
+                let sub_mod = format!("{cur_mod}::{mname}");
+                let mut c = body.walk();
+                for ch in body.named_children(&mut c) {
+                    collect_struct_field_types(ch, &sub_mod, source, out);
+                }
+            }
+            return;
+        }
+        "struct_item" => {
+            if let Some(name_node) = node.child_by_field_name("name")
+                && let Some(body) = node.child_by_field_name("body")
+                && body.kind() == "field_declaration_list"
+            {
+                let sname = source[name_node.start_byte()..name_node.end_byte()]
+                    .trim()
+                    .to_string();
+                let mut fields = HashMap::new();
+                let mut c = body.walk();
+                for ch in body.named_children(&mut c) {
+                    if ch.kind() == "field_declaration"
+                        && let Some(fn_node) = ch.child_by_field_name("name")
+                        && let Some(ty_node) = ch.child_by_field_name("type")
+                    {
+                        let fname = source[fn_node.start_byte()..fn_node.end_byte()]
+                            .trim()
+                            .to_string();
+                        let raw_ty = &source[ty_node.start_byte()..ty_node.end_byte()];
+                        if let Some(clean_ty) = clean_rust_type_expr(raw_ty, Some(&sname)) {
+                            fields.insert(fname, clean_ty);
+                        }
+                    }
+                }
+                if !fields.is_empty() {
+                    out.insert((cur_mod.to_string(), sname), fields);
+                }
+            }
+            return;
+        }
+        "function_item" | "impl_item" | "trait_item" => return,
+        _ => {}
+    }
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        collect_struct_field_types(ch, cur_mod, source, out);
+    }
+}
+
+fn infer_rust_expr_type(
+    expr: Node<'_>,
+    source: &str,
+    cur_mod: &str,
+    owner: Option<&str>,
+    local_types: &HashMap<String, String>,
+    struct_fields: &HashMap<(String, String), HashMap<String, String>>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 6 {
+        return None;
+    }
+    match expr.kind() {
+        "identifier" => {
+            let ident = source[expr.start_byte()..expr.end_byte()].trim();
+            if ident == "self" {
+                return owner.map(str::to_string);
+            }
+            if let Some(ty) = local_types.get(ident) {
+                return Some(ty.clone());
+            }
+            if ident == "Self" {
+                return owner.map(str::to_string);
+            }
+            if ident.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                return Some(ident.to_string());
+            }
+            None
+        }
+        "scoped_identifier" => {
+            let raw = source[expr.start_byte()..expr.end_byte()]
+                .trim()
+                .replace(' ', "");
+            let tail = raw.rsplit("::").next().unwrap_or(&raw);
+            if tail == "Self" || tail.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                return clean_rust_type_expr(&raw, owner);
+            }
+            None
+        }
+        "struct_expression" => expr
+            .child_by_field_name("name")
+            .and_then(|n| clean_rust_type_expr(&source[n.start_byte()..n.end_byte()], owner)),
+        "field_expression" => {
+            let val = expr.child_by_field_name("value")?;
+            let fld = expr.child_by_field_name("field")?;
+            let fname = source[fld.start_byte()..fld.end_byte()].trim();
+            let val_ty = infer_rust_expr_type(
+                val,
+                source,
+                cur_mod,
+                owner,
+                local_types,
+                struct_fields,
+                depth + 1,
+            )?;
+            let ty_tail = val_ty.rsplit("::").next().unwrap_or(&val_ty);
+            struct_fields
+                .get(&(cur_mod.to_string(), ty_tail.to_string()))
+                .and_then(|m| m.get(fname).cloned())
+        }
+        "call_expression" => {
+            let func = expr.child_by_field_name("function")?;
+            if func.kind() == "field_expression" {
+                let inner_val = func.child_by_field_name("value")?;
+                let fld = func.child_by_field_name("field")?;
+                let mname = source[fld.start_byte()..fld.end_byte()].trim();
+                if matches!(
+                    mname,
+                    "clone"
+                        | "as_ref"
+                        | "as_mut"
+                        | "borrow"
+                        | "borrow_mut"
+                        | "deref"
+                        | "unwrap"
+                        | "expect"
+                        | "lock"
+                        | "read"
+                        | "write"
+                ) {
+                    return infer_rust_expr_type(
+                        inner_val,
+                        source,
+                        cur_mod,
+                        owner,
+                        local_types,
+                        struct_fields,
+                        depth + 1,
+                    );
+                }
+                return None;
+            }
+            let raw_fn = source[func.start_byte()..func.end_byte()]
+                .trim()
+                .replace(' ', "");
+            let clean_fn = raw_fn.split("::<").next().unwrap_or(&raw_fn);
+            if let Some((prefix, method)) = clean_fn.rsplit_once("::") {
+                let prefix_tail = prefix.rsplit("::").next().unwrap_or(prefix);
+                if matches!(prefix_tail, "Box" | "Arc" | "Rc")
+                    && method == "new"
+                    && let Some(args) = expr.child_by_field_name("arguments")
+                {
+                    let mut c = args.walk();
+                    if let Some(first_arg) = args.named_children(&mut c).next() {
+                        return infer_rust_expr_type(
+                            first_arg,
+                            source,
+                            cur_mod,
+                            owner,
+                            local_types,
+                            struct_fields,
+                            depth + 1,
+                        );
+                    }
+                }
+                if (prefix_tail == "Self"
+                    || prefix_tail
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_uppercase()))
+                    && !matches!(
+                        prefix_tail,
+                        "Option" | "Result" | "Vec" | "String" | "HashMap" | "BTreeMap"
+                    )
+                {
+                    return clean_rust_type_expr(prefix, owner);
+                }
+            } else if clean_fn
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase())
+            {
+                // Tuple struct constructor `A(...)`
+                return clean_rust_type_expr(clean_fn, owner);
+            }
+            None
+        }
+        "parenthesized_expression"
+        | "reference_expression"
+        | "unary_expression"
+        | "try_expression"
+        | "await_expression" => {
+            let mut c = expr.walk();
+            for ch in expr.named_children(&mut c) {
+                if ch.kind() != "mutable_specifier"
+                    && let Some(ty) = infer_rust_expr_type(
+                        ch,
+                        source,
+                        cur_mod,
+                        owner,
+                        local_types,
+                        struct_fields,
+                        depth + 1,
+                    )
+                {
+                    return Some(ty);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn collect_rust_calls_from_root(
     root: Node<'_>,
     file_root_mod: &str,
     source: &str,
     calls: &mut Vec<RustCallSite>,
 ) {
+    let mut struct_fields: HashMap<(String, String), HashMap<String, String>> = HashMap::new();
+    collect_struct_field_types(root, file_root_mod, source, &mut struct_fields);
+
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         node: Node<'_>,
         source: &str,
         cur_mod: &str,
         owner: Option<&str>,
         cur_fn: Option<&str>,
+        local_types: &mut HashMap<String, String>,
+        struct_fields: &HashMap<(String, String), HashMap<String, String>>,
         calls: &mut Vec<RustCallSite>,
     ) {
         match node.kind() {
@@ -1801,9 +2142,19 @@ fn collect_rust_calls_from_root(
                     let mname = source[name_node.start_byte()..name_node.end_byte()].trim();
                     let sub_mod = format!("{cur_mod}::{mname}");
                     if let Some(body) = node.child_by_field_name("body") {
+                        let mut sub_locals = HashMap::new();
                         let mut c = body.walk();
                         for ch in body.named_children(&mut c) {
-                            walk(ch, source, &sub_mod, None, None, calls);
+                            walk(
+                                ch,
+                                source,
+                                &sub_mod,
+                                None,
+                                None,
+                                &mut sub_locals,
+                                struct_fields,
+                                calls,
+                            );
                         }
                     }
                 }
@@ -1823,7 +2174,16 @@ fn collect_rust_calls_from_root(
                 });
                 let mut c = node.walk();
                 for ch in node.named_children(&mut c) {
-                    walk(ch, source, cur_mod, ty.as_deref(), cur_fn, calls);
+                    walk(
+                        ch,
+                        source,
+                        cur_mod,
+                        ty.as_deref(),
+                        cur_fn,
+                        local_types,
+                        struct_fields,
+                        calls,
+                    );
                 }
                 return;
             }
@@ -1836,8 +2196,79 @@ fn collect_rust_calls_from_root(
                     Some(o) => format!("{o}::{fname}"),
                     None => fname,
                 };
+                let mut fn_locals = HashMap::new();
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    let mut pc = params.walk();
+                    for p in params.named_children(&mut pc) {
+                        if p.kind() == "parameter"
+                            && let Some(pat) = p.child_by_field_name("pattern")
+                            && let Some(ty_n) = p.child_by_field_name("type")
+                            && let Some(ident) = extract_pattern_ident(pat, source)
+                            && let Some(clean_ty) = clean_rust_type_expr(
+                                &source[ty_n.start_byte()..ty_n.end_byte()],
+                                owner,
+                            )
+                        {
+                            fn_locals.insert(ident.to_string(), clean_ty);
+                        }
+                    }
+                }
                 if let Some(body) = node.child_by_field_name("body") {
-                    walk(body, source, cur_mod, owner, Some(&full), calls);
+                    walk(
+                        body,
+                        source,
+                        cur_mod,
+                        owner,
+                        Some(&full),
+                        &mut fn_locals,
+                        struct_fields,
+                        calls,
+                    );
+                }
+                return;
+            }
+            "let_declaration" => {
+                let pat_ident = node
+                    .child_by_field_name("pattern")
+                    .and_then(|p| extract_pattern_ident(p, source))
+                    .map(str::to_string);
+                let explicit_ty = node
+                    .child_by_field_name("type")
+                    .and_then(|t| clean_rust_type_expr(&source[t.start_byte()..t.end_byte()], owner));
+                let inferred_ty = if explicit_ty.is_none() {
+                    node.child_by_field_name("value").and_then(|val| {
+                        infer_rust_expr_type(
+                            val,
+                            source,
+                            cur_mod,
+                            owner,
+                            local_types,
+                            struct_fields,
+                            0,
+                        )
+                    })
+                } else {
+                    None
+                };
+                // Walk initializer expressions BEFORE updating `local_types` so shadowing
+                // `let a = a.into_other();` sees the prior `a` during RHS evaluation!
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    walk(
+                        ch,
+                        source,
+                        cur_mod,
+                        owner,
+                        cur_fn,
+                        local_types,
+                        struct_fields,
+                        calls,
+                    );
+                }
+                if let Some(id) = pat_ident
+                    && let Some(ty) = explicit_ty.or(inferred_ty)
+                {
+                    local_types.insert(id, ty);
                 }
                 return;
             }
@@ -1851,9 +2282,24 @@ fn collect_rust_calls_from_root(
                             let mname = source[field_n.start_byte()..field_n.end_byte()]
                                 .trim()
                                 .to_string();
-                            let on_self = func_node
-                                .child_by_field_name("value")
+                            let val_node = func_node.child_by_field_name("value");
+                            let on_self = val_node
                                 .is_some_and(|v| &source[v.start_byte()..v.end_byte()] == "self");
+                            let receiver_type = if on_self {
+                                None
+                            } else {
+                                val_node.and_then(|v| {
+                                    infer_rust_expr_type(
+                                        v,
+                                        source,
+                                        cur_mod,
+                                        owner,
+                                        local_types,
+                                        struct_fields,
+                                        0,
+                                    )
+                                })
+                            };
                             calls.push(RustCallSite {
                                 caller_fn: caller,
                                 call_mod: cur_mod.to_string(),
@@ -1862,6 +2308,7 @@ fn collect_rust_calls_from_root(
                                 callee: mname,
                                 is_method: true,
                                 on_self,
+                                receiver_type,
                             });
                         }
                     } else {
@@ -1878,6 +2325,7 @@ fn collect_rust_calls_from_root(
                             callee: clean,
                             is_method: false,
                             on_self: false,
+                            receiver_type: None,
                         });
                     }
                 }
@@ -1887,11 +2335,30 @@ fn collect_rust_calls_from_root(
 
         let mut c = node.walk();
         for ch in node.named_children(&mut c) {
-            walk(ch, source, cur_mod, owner, cur_fn, calls);
+            walk(
+                ch,
+                source,
+                cur_mod,
+                owner,
+                cur_fn,
+                local_types,
+                struct_fields,
+                calls,
+            );
         }
     }
 
-    walk(root, source, file_root_mod, None, None, calls);
+    let mut root_locals = HashMap::new();
+    walk(
+        root,
+        source,
+        file_root_mod,
+        None,
+        None,
+        &mut root_locals,
+        &struct_fields,
+        calls,
+    );
 }
 
 /// Computes exported signature diffs between a previous and current snapshot for Rust or TS.
@@ -1947,9 +2414,8 @@ pub(crate) fn diff_exported_signatures_matching(
 }
 
 /// Builds the cross-file Rust semantic index for a worktree:
-/// 1. Existing fresh `index.scip` (`EdgeSource::Scip`)
-/// 2. Runnable `rust-analyzer scip` (`EdgeSource::RustAnalyzer`)
-/// 3. Traceable Tree-sitter cross-file inference (`EdgeSource::SyntaxInferred`)
+/// 1. External `index.scip` / `OLEM_SCIP_PATH` for files not modified since it was generated (`EdgeSource::Scip`)
+/// 2. Traceable Tree-sitter cross-file inference for every other file (`EdgeSource::SyntaxInferred`)
 pub fn index_rust_worktree(root: &Path, worktree_id: &str) -> Result<SemanticIndexSnapshot> {
     index_rust_worktree_with_ra_bin(root, worktree_id, None)
 }
@@ -2067,6 +2533,9 @@ fn compute_rust_file_fingerprints(
     }
     for c in calls {
         push_ident_hash(&mut ref_hashes, symbol_tail_name(&c.callee));
+        if let Some(ref rt) = c.receiver_type {
+            push_ident_hash(&mut ref_hashes, symbol_tail_name(rt));
+        }
     }
     (
         def_h.finish(),
@@ -2459,6 +2928,9 @@ fn resolve_rust_files_subset(
                 }
                 for c in &ext.calls {
                     add(&mut tails, &c.callee);
+                    if let Some(ref rt) = c.receiver_type {
+                        add(&mut tails, rt);
+                    }
                 }
             }
             for target in unit_reexports
@@ -3003,77 +3475,223 @@ fn resolve_rust_files_subset(
                 }
             }
 
+            let mut dynamic_drs: Vec<(DefRef, String)> = Vec::new();
+            let mut extra_trait_dr: Option<(DefRef, String)> = None;
+
             if is_method && target_dr.is_none() {
                 if let Some(ids) = by_name.get(callee) {
-                    let cross: Vec<DefRef> = ids
+                    let cands: Vec<DefRef> = ids
                         .iter()
                         .copied()
                         .filter(|&dr| {
-                            if dr.file_idx as usize == file_idx {
-                                return false;
-                            }
                             let d =
                                 &extracted_files[dr.file_idx as usize].1.defs[dr.def_idx as usize];
-                            d.kind == RustItemKind::Fn && d.qualified.is_some()
+                            d.kind == RustItemKind::Fn
+                                && d.qualified.is_some()
+                                && !(dr.file_idx as usize == file_idx
+                                    && d.qualified_str() == caller_fn)
                         })
                         .collect();
-                    let imported_matches: Vec<DefRef> = cross
-                        .iter()
-                        .copied()
-                        .filter(|&dr| {
-                            let d =
-                                &extracted_files[dr.file_idx as usize].1.defs[dr.def_idx as usize];
-                            let owner = d.qualified_str().split("::").next().unwrap_or("");
-                            alias_map.get(owner).is_some_and(|mapped| {
+
+                    if let Some(ref raw_rt) = call.receiver_type {
+                        let owner_dr = alias_map
+                            .get(raw_rt.as_str())
+                            .and_then(|mapped| {
                                 resolve_target_in_unit(caller_pkg_dir, caller_unit, mapped)
-                                    .is_some_and(|odr| odr.file_idx == dr.file_idx)
                             })
-                        })
-                        .collect();
-                    if imported_matches.len() == 1 {
-                        target_dr = Some(imported_matches[0]);
-                        detail = format!("rust_method_call:.{callee}");
-                    } else if imported_matches.len() > 1 {
-                        // In Rust, calling a trait method on a concrete type requires importing both the trait
-                        // and the concrete type. Collapse candidates belonging strictly to one trait method family.
-                        let mut canonical: Option<DefRef> = None;
-                        let mut same_family = true;
-                        for &dr in &imported_matches {
-                            let root = impl_method_to_trait_method.get(&dr).copied().unwrap_or(dr);
-                            match canonical {
-                                None => canonical = Some(root),
-                                Some(prev) if prev == root => {}
-                                Some(_) => {
-                                    same_family = false;
-                                    break;
+                            .or_else(|| {
+                                if let Some((head, tail)) = raw_rt.split_once("::") {
+                                    if let Some(mapped_head) = alias_map.get(head) {
+                                        resolve_target_in_unit(
+                                            caller_pkg_dir,
+                                            caller_unit,
+                                            &format!("{mapped_head}::{tail}"),
+                                        )
+                                    } else {
+                                        let rel_full = resolve_relative_rust_path(call_mod, raw_rt);
+                                        resolve_target_in_unit(
+                                            caller_pkg_dir,
+                                            caller_unit,
+                                            &rel_full,
+                                        )
+                                        .or_else(|| {
+                                            resolve_target_in_unit(
+                                                caller_pkg_dir,
+                                                caller_unit,
+                                                &format!("{call_mod}::{raw_rt}"),
+                                            )
+                                        })
+                                    }
+                                } else {
+                                    resolve_target_in_unit(
+                                        caller_pkg_dir,
+                                        caller_unit,
+                                        &format!("{call_mod}::{raw_rt}"),
+                                    )
+                                    .or_else(|| {
+                                        glob_mods.iter().find_map(|gm| {
+                                            resolve_target_in_unit(
+                                                caller_pkg_dir,
+                                                caller_unit,
+                                                &format!("{gm}::{raw_rt}"),
+                                            )
+                                        })
+                                    })
+                                    .or_else(|| {
+                                        let local_types: Vec<DefRef> = by_name
+                                            .get(raw_rt.as_str())?
+                                            .iter()
+                                            .copied()
+                                            .filter(|&dr| {
+                                                dr.file_idx as usize == file_idx
+                                                    && matches!(
+                                                        extracted_files[dr.file_idx as usize]
+                                                            .1
+                                                            .defs[dr.def_idx as usize]
+                                                            .kind,
+                                                        RustItemKind::Struct
+                                                            | RustItemKind::Enum
+                                                            | RustItemKind::Trait
+                                                            | RustItemKind::Type
+                                                    )
+                                            })
+                                            .collect();
+                                        (local_types.len() == 1).then(|| local_types[0])
+                                    })
+                                }
+                            });
+
+                        if let Some(odr) = owner_dr {
+                            let o_ext = &extracted_files[odr.file_idx as usize].1;
+                            let o_def = &o_ext.defs[odr.def_idx as usize];
+                            let owner_name = o_def.name.as_ref();
+                            let want_qual = format!("{owner_name}::{callee}");
+                            let typed_hits: Vec<DefRef> = cands
+                                .iter()
+                                .copied()
+                                .filter(|&dr| {
+                                    let ext = &extracted_files[dr.file_idx as usize].1;
+                                    let d = &ext.defs[dr.def_idx as usize];
+                                    d.qualified_str() == want_qual
+                                        && ext.unit_id.as_ref() == o_ext.unit_id.as_ref()
+                                })
+                                .collect();
+                            let picked = if typed_hits.len() == 1 {
+                                Some(typed_hits[0])
+                            } else {
+                                let same_owner_file: Vec<DefRef> = typed_hits
+                                    .iter()
+                                    .copied()
+                                    .filter(|dr| dr.file_idx == odr.file_idx)
+                                    .collect();
+                                (same_owner_file.len() == 1).then(|| same_owner_file[0])
+                            };
+                            if let Some(dr) = picked {
+                                target_dr = Some(dr);
+                                detail = format!("rust_typed_method:{owner_name}.{callee}");
+                                if let Some(&tm_dr) = impl_method_to_trait_method.get(&dr)
+                                    && tm_dr != dr
+                                {
+                                    extra_trait_dr = Some((
+                                        tm_dr,
+                                        format!("rust_trait_method_call:.{callee}"),
+                                    ));
                                 }
                             }
                         }
-                        if same_family
-                            && let Some(root_dr) = canonical
-                            && imported_matches
-                                .iter()
-                                .any(|dr| impl_method_to_trait_method.get(dr) == Some(&root_dr))
-                        {
-                            target_dr = Some(root_dr);
-                            detail = format!("rust_trait_method_call:.{callee}");
-                        }
-                    } else if imported_matches.is_empty() {
-                        let same_unit: Vec<DefRef> = cross
+                    }
+
+                    if target_dr.is_none() {
+                        let in_scope_matches: Vec<DefRef> = cands
                             .iter()
                             .copied()
                             .filter(|&dr| {
-                                extracted_files[dr.file_idx as usize].1.unit_id.as_ref()
-                                    == caller_unit
+                                let ext = &extracted_files[dr.file_idx as usize].1;
+                                let d = &ext.defs[dr.def_idx as usize];
+                                if dr.file_idx as usize == file_idx
+                                    || (ext.unit_id.as_ref() == caller_unit
+                                        && ext.def_mod_path_str(d) == call_mod)
+                                {
+                                    return true;
+                                }
+                                let owner = d.qualified_str().split("::").next().unwrap_or("");
+                                if alias_map.get(owner).is_some_and(|mapped| {
+                                    resolve_target_in_unit(caller_pkg_dir, caller_unit, mapped)
+                                        .is_some_and(|odr| odr.file_idx == dr.file_idx)
+                                }) {
+                                    return true;
+                                }
+                                glob_mods.iter().any(|gm| {
+                                    resolve_target_in_unit(
+                                        caller_pkg_dir,
+                                        caller_unit,
+                                        &format!("{gm}::{owner}"),
+                                    )
+                                    .is_some_and(|odr| odr.file_idx == dr.file_idx)
+                                })
                             })
                             .collect();
-                        if same_unit.len() == 1 {
-                            target_dr = Some(same_unit[0]);
-                            detail = format!("rust_unique_method:.{callee}");
-                        } else if same_unit.is_empty() && cross.len() == 1 && !glob_mods.is_empty()
-                        {
-                            target_dr = Some(cross[0]);
-                            detail = format!("rust_unique_method:.{callee}");
+
+                        if in_scope_matches.len() == 1 {
+                            target_dr = Some(in_scope_matches[0]);
+                            detail = format!("rust_method_call:.{callee}");
+                        } else if in_scope_matches.len() > 1 {
+                            // In Rust, calling a trait method on a concrete type requires importing both the trait
+                            // and the concrete type. Collapse candidates belonging strictly to one trait method family.
+                            let mut canonical: Option<DefRef> = None;
+                            let mut same_family = true;
+                            for &dr in &in_scope_matches {
+                                let root =
+                                    impl_method_to_trait_method.get(&dr).copied().unwrap_or(dr);
+                                match canonical {
+                                    None => canonical = Some(root),
+                                    Some(prev) if prev == root => {}
+                                    Some(_) => {
+                                        same_family = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if same_family
+                                && let Some(root_dr) = canonical
+                                && in_scope_matches
+                                    .iter()
+                                    .any(|dr| impl_method_to_trait_method.get(dr) == Some(&root_dr))
+                            {
+                                target_dr = Some(root_dr);
+                                detail = format!("rust_trait_method_call:.{callee}");
+                            } else if in_scope_matches.len() <= 4 {
+                                for &dr in &in_scope_matches {
+                                    dynamic_drs
+                                        .push((dr, format!("rust_ambiguous_method:.{callee}")));
+                                }
+                            }
+                        } else {
+                            let same_unit: Vec<DefRef> = cands
+                                .iter()
+                                .copied()
+                                .filter(|&dr| {
+                                    extracted_files[dr.file_idx as usize].1.unit_id.as_ref()
+                                        == caller_unit
+                                })
+                                .collect();
+                            if same_unit.len() == 1 {
+                                target_dr = Some(same_unit[0]);
+                                detail = format!("rust_unique_method:.{callee}");
+                            } else if same_unit.len() > 1 && same_unit.len() <= 4 {
+                                for &dr in &same_unit {
+                                    dynamic_drs.push((
+                                        dr,
+                                        format!("rust_ambiguous_unit_method:.{callee}"),
+                                    ));
+                                }
+                            } else if same_unit.is_empty()
+                                && cands.len() == 1
+                                && !glob_mods.is_empty()
+                            {
+                                target_dr = Some(cands[0]);
+                                detail = format!("rust_unique_method:.{callee}");
+                            }
                         }
                     }
                 }
@@ -3197,6 +3815,44 @@ fn resolve_rust_files_subset(
                     source: EdgeSource::SyntaxInferred,
                     detail,
                 });
+                if let Some((tm_dr, tm_detail)) = extra_trait_dr {
+                    let (ref tf, ref text) = extracted_files[tm_dr.file_idx as usize];
+                    let tdef = &text.defs[tm_dr.def_idx as usize];
+                    let tqual = tdef.qualified_str();
+                    if !(tm_dr.file_idx as usize == file_idx && tqual == caller_fn) {
+                        push_local(SemanticEdge {
+                            from_file: rel.clone(),
+                            from_symbol: caller_fn.to_string(),
+                            from_line: call_line,
+                            to_file: tf.clone(),
+                            to_symbol: tqual.to_string(),
+                            to_line: tdef.line as usize,
+                            kind: EdgeKind::Calls,
+                            source: EdgeSource::SyntaxInferred,
+                            detail: tm_detail,
+                        });
+                    }
+                }
+            } else if !dynamic_drs.is_empty() {
+                for (dr, dyn_detail) in dynamic_drs {
+                    let (ref to_f, ref to_ext) = extracted_files[dr.file_idx as usize];
+                    let def = &to_ext.defs[dr.def_idx as usize];
+                    let to_qual = def.qualified_str();
+                    if dr.file_idx as usize == file_idx && to_qual == caller_fn {
+                        continue;
+                    }
+                    push_local(SemanticEdge {
+                        from_file: rel.clone(),
+                        from_symbol: caller_fn.to_string(),
+                        from_line: call_line,
+                        to_file: to_f.clone(),
+                        to_symbol: to_qual.to_string(),
+                        to_line: def.line as usize,
+                        kind: EdgeKind::Calls,
+                        source: EdgeSource::DynamicCandidate,
+                        detail: dyn_detail,
+                    });
+                }
             }
         }
         (file_idx, local_edges)
@@ -3477,7 +4133,13 @@ fn index_rust_worktree_inner(
         .unwrap_or_else(|| canon_root.join("index.scip"));
     if scip_path.is_file()
         && let Some(idx) = crate::scip_wire::load_scip_index_memoized(&scip_path)
-        && let Some(edges) = extract_edges_from_scip(&canon_root, &idx, "rust", EdgeSource::Scip)
+        && let Some(edges) = extract_edges_from_scip(
+            &canon_root,
+            &idx,
+            "rust",
+            EdgeSource::Scip,
+            crate::scip_wire::scip_index_mtime(&scip_path),
+        )
         && !edges.is_empty()
     {
         exact_seed_edges = edges;
@@ -3739,5 +4401,200 @@ pub fn ambiguous_caller(c: &UnrelatedCache) -> u64 {
             "affected test billing_test.rs must be discovered: {:?}",
             impact.affected_tests
         );
+    }
+}
+
+#[cfg(test)]
+mod scip_freshness_tests {
+    use super::*;
+    use crate::scip_wire::{
+        SCIP_ROLE_DEFINITION, ScipDocument, ScipIndex, ScipOccurrence, encode_scip_index,
+    };
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn stale_rust_file_falls_back_to_syntax_inference() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub mod util;\npub mod a;\npub mod b;\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/util.rs"), "pub fn helper() {}\n").unwrap();
+        let caller = |name: &str| format!("pub fn {name}() {{\n    crate::util::helper();\n}}\n");
+        fs::write(root.join("src/a.rs"), caller("from_a")).unwrap();
+        fs::write(root.join("src/b.rs"), caller("from_b")).unwrap();
+
+        let sym = "rust-analyzer cargo demo 0.1.0 util/helper().";
+        let occ = |line: i32, roles: i32| ScipOccurrence {
+            range: vec![line, 0, 6],
+            symbol: sym.into(),
+            symbol_roles: roles,
+        };
+        let doc = |rel: &str, occurrences| ScipDocument {
+            relative_path: rel.into(),
+            language: "rust".into(),
+            occurrences,
+            symbols: vec![],
+        };
+        let index = ScipIndex {
+            documents: vec![
+                doc("src/util.rs", vec![occ(0, SCIP_ROLE_DEFINITION)]),
+                doc("src/a.rs", vec![occ(1, 0)]),
+                doc("src/b.rs", vec![occ(1, 0)]),
+            ],
+        };
+        fs::write(root.join("index.scip"), encode_scip_index(&index)).unwrap();
+        let t = SystemTime::now() - Duration::from_secs(3600);
+        let set_mtime = |rel: &str, t: SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(root.join(rel))
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        set_mtime("index.scip", t);
+        for f in ["src/lib.rs", "src/util.rs", "src/a.rs"] {
+            set_mtime(f, t - Duration::from_secs(60));
+        }
+        set_mtime("src/b.rs", t + Duration::from_secs(60));
+
+        let snap = index_rust_worktree(root, "wt-rust-scip-fresh").unwrap();
+        let from = |file: &str, source: EdgeSource| {
+            snap.edges
+                .iter()
+                .any(|e| e.from_file == file && e.source == source)
+        };
+        assert!(from("src/a.rs", EdgeSource::Scip), "{:?}", snap.edges);
+        assert!(!from("src/a.rs", EdgeSource::SyntaxInferred));
+        assert!(
+            from("src/b.rs", EdgeSource::SyntaxInferred),
+            "{:?}",
+            snap.edges
+        );
+        assert!(!from("src/b.rs", EdgeSource::Scip));
+    }
+
+    #[test]
+    fn same_file_method_wrapper_connects_cross_module_2hop_callers_without_distractor_hijack() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"method_chain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub mod a;\npub mod flow;\npub mod other;\npub mod distractor;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/a.rs"),
+            concat!(
+                "pub struct A;\n",
+                "impl A {\n",
+                "    pub fn calc(&self) -> i32 { 42 }\n",
+                "}\n",
+                "pub fn wrap(a: &A) -> i32 {\n",
+                "    a.calc()\n",
+                "}\n",
+                "pub fn unit_wrap() -> i32 {\n",
+                "    A.calc()\n",
+                "}\n",
+                "pub struct Holder { inner: A }\n",
+                "impl Holder {\n",
+                "    pub fn via_field(&self) -> i32 {\n",
+                "        self.inner.calc()\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/flow.rs"),
+            "pub fn mainflow() -> i32 {\n    let a = crate::a::A;\n    crate::a::wrap(&a)\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/other.rs"),
+            "use crate::a::A;\npub fn other_call() -> i32 {\n    let a = A;\n    a.calc()\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/distractor.rs"),
+            concat!(
+                "pub struct B;\n",
+                "impl B {\n",
+                "    pub fn calc(&self) -> i32 { 7 }\n",
+                "}\n",
+                "pub fn distractor_wrap(b: &B) -> i32 {\n",
+                "    b.calc()\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let snap = index_rust_worktree(root, "wt-same-file-method-2hop").unwrap();
+        let impact_a = crate::impact::analyze_impact(crate::impact::ImpactInput {
+            worktree_root: root,
+            snapshots: std::slice::from_ref(&snap),
+            prev_exports: &[],
+            symbols: &["A::calc".to_string()],
+            paths: &["src/a.rs".to_string()],
+            line: None,
+            var: None,
+        })
+        .unwrap();
+
+        let callers_a: Vec<&str> = impact_a
+            .exact_edges
+            .iter()
+            .chain(impact_a.inferred_edges.iter())
+            .map(|e| e.from_symbol.as_str())
+            .collect();
+        for expected in ["wrap", "unit_wrap", "Holder::via_field", "other_call", "mainflow"] {
+            assert!(
+                callers_a.contains(&expected),
+                "expected caller '{expected}' for A::calc, got: {callers_a:?}"
+            );
+        }
+        assert!(
+            !callers_a.contains(&"distractor_wrap"),
+            "distractor B::calc caller must not bleed into A::calc: {callers_a:?}"
+        );
+        assert!(
+            impact_a.unresolved_lexical_hits.is_empty() && !impact_a.lexical_audit_incomplete,
+            "all .calc() call sites were resolved, expected 0 unresolved lexical hits: {:?}",
+            impact_a.unresolved_lexical_hits
+        );
+
+        // Verify reverse direction: same-file callers in src/a.rs must NOT hijack into B::calc!
+        let impact_b = crate::impact::analyze_impact(crate::impact::ImpactInput {
+            worktree_root: root,
+            snapshots: &[snap],
+            prev_exports: &[],
+            symbols: &["B::calc".to_string()],
+            paths: &["src/distractor.rs".to_string()],
+            line: None,
+            var: None,
+        })
+        .unwrap();
+        let callers_b: Vec<&str> = impact_b
+            .exact_edges
+            .iter()
+            .chain(impact_b.inferred_edges.iter())
+            .map(|e| e.from_symbol.as_str())
+            .collect();
+        assert_eq!(callers_b, vec!["distractor_wrap"]);
     }
 }
