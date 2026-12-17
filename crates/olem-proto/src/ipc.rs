@@ -4,8 +4,9 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::protocol::{DaemonRequest, DaemonResponse};
@@ -514,22 +515,131 @@ fn encode_framed_ipc_request(req: &DaemonRequest) -> Result<Vec<u8>> {
     Ok(framed)
 }
 
+const SYNC_CANCEL_POLL_SLICE: Duration = Duration::from_millis(25);
+
+fn check_sync_deadline(
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<Duration> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "daemon IPC cancelled at cooperative deadline",
+        ));
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "daemon IPC deadline expired",
+        ));
+    }
+    Ok(remaining)
+}
+
+#[cfg(unix)]
+struct UnixTimedStream<'a> {
+    stream: std::os::unix::net::UnixStream,
+    deadline: Instant,
+    cancel: Option<&'a AtomicBool>,
+}
+
+#[cfg(unix)]
+impl UnixTimedStream<'_> {
+    fn next_slice(&self) -> std::io::Result<Duration> {
+        let remaining = check_sync_deadline(self.deadline, self.cancel)?;
+        let slice = if self.cancel.is_some() {
+            remaining.min(SYNC_CANCEL_POLL_SLICE)
+        } else {
+            remaining
+        };
+        // Avoid sub-microsecond durations rounding to 0 (infinite timeout in SO_RCVTIMEO/SO_SNDTIMEO).
+        Ok(slice.max(Duration::from_millis(1)))
+    }
+}
+
+#[cfg(unix)]
+impl Read for UnixTimedStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let slice = self.next_slice()?;
+            let _ = self.stream.set_read_timeout(Some(slice));
+            match self.stream.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Write for UnixTimedStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        loop {
+            let slice = self.next_slice()?;
+            let _ = self.stream.set_write_timeout(Some(slice));
+            match self.stream.write(buf) {
+                Ok(n) => return Ok(n),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 /// Synchronous single-request IPC helper used inside QuickJS `olem-sandbox` worker and sync CLI hooks.
 pub fn send_daemon_sync(
     endpoint: &Path,
     req: &DaemonRequest,
     timeout: Duration,
 ) -> Result<DaemonResponse> {
+    send_daemon_sync_cancellable(endpoint, req, Instant::now() + timeout, None)
+}
+
+/// Absolute-deadline synchronous IPC helper that responds promptly (`<= 25ms`) to `cancel`
+/// while enforcing a single shared `deadline` across connect, request write, response read, and ack.
+pub fn send_daemon_sync_cancellable(
+    endpoint: &Path,
+    req: &DaemonRequest,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Result<DaemonResponse> {
+    check_sync_deadline(deadline, cancel)?;
     #[cfg(unix)]
     let mut stream = {
         let stream = std::os::unix::net::UnixStream::connect(endpoint)
             .with_context(|| format!("failed to connect daemon socket {}", endpoint.display()))?;
-        let _ = stream.set_write_timeout(Some(timeout));
-        let _ = stream.set_read_timeout(Some(timeout));
-        stream
+        UnixTimedStream {
+            stream,
+            deadline,
+            cancel,
+        }
     };
     #[cfg(windows)]
-    let mut stream = open_windows_pipe_sync(endpoint, timeout)?;
+    let mut stream = open_windows_pipe_sync(endpoint, deadline, cancel)?;
     let mut exchange = |request: &DaemonRequest| -> Result<DaemonResponse> {
         stream.write_all(&encode_framed_ipc_request(request)?)?;
         stream.flush()?;
@@ -539,7 +649,9 @@ pub fn send_daemon_sync(
         Ok(serde_json::from_slice(&resp_bytes)?)
     };
     let mut response = exchange(req)?;
-    if let Some(ack) = response.take_explore_ack(req) {
+    if let Some(ack) = response.take_explore_ack(req)
+        && check_sync_deadline(deadline, cancel).is_ok()
+    {
         match exchange(&ack) {
             Ok(DaemonResponse::SessionAck { .. }) => {}
             Ok(_) => crate::log_daemon_event(
@@ -568,7 +680,7 @@ pub fn send_daemon_oneway_sync(endpoint: &Path, req: &DaemonRequest, timeout: Du
     }
     #[cfg(windows)]
     {
-        if let Ok(mut file) = open_windows_pipe_sync(endpoint, timeout) {
+        if let Ok(mut file) = open_windows_pipe_sync(endpoint, Instant::now() + timeout, None) {
             let _ = file.write_all(&framed);
             let _ = file.flush();
         }
@@ -576,13 +688,14 @@ pub fn send_daemon_oneway_sync(endpoint: &Path, req: &DaemonRequest, timeout: Du
 }
 
 #[cfg(windows)]
-struct WindowsTimedPipe {
+struct WindowsTimedPipe<'a> {
     handle: windows_sys::Win32::Foundation::HANDLE,
-    timeout: Duration,
+    deadline: Instant,
+    cancel: Option<&'a AtomicBool>,
 }
 
 #[cfg(windows)]
-impl Drop for WindowsTimedPipe {
+impl Drop for WindowsTimedPipe<'_> {
     fn drop(&mut self) {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
@@ -595,7 +708,7 @@ impl Drop for WindowsTimedPipe {
 }
 
 #[cfg(windows)]
-impl WindowsTimedPipe {
+impl WindowsTimedPipe<'_> {
     fn wait_overlapped(
         &self,
         ov: &mut windows_sys::Win32::System::IO::OVERLAPPED,
@@ -605,36 +718,51 @@ impl WindowsTimedPipe {
         use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
-        let wait_ms = self.timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
-        let wait_res = unsafe { WaitForSingleObject(event, wait_ms) };
-        if wait_res == WAIT_OBJECT_0 {
-            let mut transferred: u32 = 0;
-            let ok = unsafe { GetOverlappedResult(self.handle, ov, &mut transferred, 0) };
-            if ok != 0 {
-                Ok(transferred as usize)
+        loop {
+            let slice = match check_sync_deadline(self.deadline, self.cancel) {
+                Ok(remaining) => {
+                    if self.cancel.is_some() {
+                        remaining.min(SYNC_CANCEL_POLL_SLICE)
+                    } else {
+                        remaining
+                    }
+                }
+                Err(err) => {
+                    unsafe {
+                        let _ = CancelIoEx(self.handle, ov);
+                        let mut ignored: u32 = 0;
+                        let _ = GetOverlappedResult(self.handle, ov, &mut ignored, 1);
+                    }
+                    return Err(err);
+                }
+            };
+            let wait_ms = slice.as_millis().clamp(1, u32::MAX as u128 - 1) as u32;
+            let wait_res = unsafe { WaitForSingleObject(event, wait_ms) };
+            if wait_res == WAIT_OBJECT_0 {
+                let mut transferred: u32 = 0;
+                let ok = unsafe { GetOverlappedResult(self.handle, ov, &mut transferred, 0) };
+                return if ok != 0 {
+                    Ok(transferred as usize)
+                } else {
+                    Err(std::io::Error::last_os_error())
+                };
+            } else if wait_res == WAIT_TIMEOUT {
+                continue;
             } else {
-                Err(std::io::Error::last_os_error())
-            }
-        } else {
-            unsafe {
-                let _ = CancelIoEx(self.handle, ov);
-                let mut ignored: u32 = 0;
-                let _ = GetOverlappedResult(self.handle, ov, &mut ignored, 1);
-            }
-            if wait_res == WAIT_TIMEOUT {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Windows named pipe I/O timed out",
-                ))
-            } else {
-                Err(std::io::Error::last_os_error())
+                let os_err = std::io::Error::last_os_error();
+                unsafe {
+                    let _ = CancelIoEx(self.handle, ov);
+                    let mut ignored: u32 = 0;
+                    let _ = GetOverlappedResult(self.handle, ov, &mut ignored, 1);
+                }
+                return Err(os_err);
             }
         }
     }
 }
 
 #[cfg(windows)]
-impl Read for WindowsTimedPipe {
+impl Read for WindowsTimedPipe<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         use windows_sys::Win32::Foundation::{
             CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, GetLastError,
@@ -646,6 +774,7 @@ impl Read for WindowsTimedPipe {
         if buf.is_empty() {
             return Ok(0);
         }
+        check_sync_deadline(self.deadline, self.cancel)?;
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         if event.is_null() {
             return Err(std::io::Error::last_os_error());
@@ -678,7 +807,7 @@ impl Read for WindowsTimedPipe {
 }
 
 #[cfg(windows)]
-impl Write for WindowsTimedPipe {
+impl Write for WindowsTimedPipe<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GetLastError};
         use windows_sys::Win32::Storage::FileSystem::WriteFile;
@@ -688,6 +817,7 @@ impl Write for WindowsTimedPipe {
         if buf.is_empty() {
             return Ok(0);
         }
+        check_sync_deadline(self.deadline, self.cancel)?;
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         if event.is_null() {
             return Err(std::io::Error::last_os_error());
@@ -720,7 +850,11 @@ impl Write for WindowsTimedPipe {
 }
 
 #[cfg(windows)]
-fn open_windows_pipe_sync(endpoint: &Path, timeout: Duration) -> Result<WindowsTimedPipe> {
+fn open_windows_pipe_sync<'a>(
+    endpoint: &Path,
+    deadline: Instant,
+    cancel: Option<&'a AtomicBool>,
+) -> Result<WindowsTimedPipe<'a>> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{
@@ -731,13 +865,15 @@ fn open_windows_pipe_sync(endpoint: &Path, timeout: Duration) -> Result<WindowsT
     };
     use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 
+    let remaining = check_sync_deadline(deadline, cancel)?;
     let pipe_name = to_windows_pipe_name(endpoint);
     let wide: Vec<u16> = OsStr::new(&pipe_name)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let deadline = std::time::Instant::now() + timeout.min(Duration::from_millis(250));
+    let connect_deadline = deadline.min(Instant::now() + remaining.min(Duration::from_millis(250)));
     loop {
+        check_sync_deadline(deadline, cancel)?;
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -750,16 +886,25 @@ fn open_windows_pipe_sync(endpoint: &Path, timeout: Duration) -> Result<WindowsT
             )
         };
         if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
-            return Ok(WindowsTimedPipe { handle, timeout });
+            return Ok(WindowsTimedPipe {
+                handle,
+                deadline,
+                cancel,
+            });
         }
         let code = unsafe { GetLastError() };
         if code == ERROR_PIPE_BUSY {
-            if std::time::Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= connect_deadline {
                 return Err(std::io::Error::from_raw_os_error(code as i32))
                     .with_context(|| format!("daemon pipe busy: {pipe_name}"));
             }
+            let wait_ms = connect_deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 15) as u32;
             unsafe {
-                let _ = WaitNamedPipeW(wide.as_ptr(), 15);
+                let _ = WaitNamedPipeW(wide.as_ptr(), wait_ms);
             }
         } else {
             return Err(std::io::Error::from_raw_os_error(code as i32))
@@ -918,5 +1063,72 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(b, c);
         assert!(a.starts_with(r"\\.\pipe\olem-ep-"));
+    }
+
+    #[tokio::test]
+    async fn send_daemon_sync_cancellable_aborts_blocked_read_promptly_on_cancel_flag() {
+        let endpoint = std::env::temp_dir().join(format!(
+            "olem-ipc-cancel-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut listener = IpcListener::bind(&endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            // Accept connection and intentionally withhold response to simulate a stalled daemon scan.
+            if let Ok(stream) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                drop(stream);
+            }
+        });
+
+        // Already-expired deadline fails immediately without waiting.
+        let expired_err = send_daemon_sync_cancellable(
+            &endpoint,
+            &DaemonRequest::Ping,
+            Instant::now(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{expired_err:#}").contains("deadline"),
+            "unexpected expired error: {expired_err:#}"
+        );
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_trigger = std::sync::Arc::clone(&cancel);
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_trigger.store(true, Ordering::Release);
+        });
+
+        let ep = endpoint.clone();
+        let t0 = Instant::now();
+        let err = tokio::task::spawn_blocking(move || {
+            send_daemon_sync_cancellable(
+                &ep,
+                &DaemonRequest::Ping,
+                Instant::now() + Duration::from_secs(5),
+                Some(&cancel),
+            )
+            .unwrap_err()
+        })
+        .await
+        .unwrap();
+        let elapsed = t0.elapsed();
+        cancel_thread.join().unwrap();
+        server.abort();
+        cleanup_endpoint_file(&endpoint);
+
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "cancellable sync IPC took too long ({elapsed:?}); err={err:#}"
+        );
+        assert!(
+            format!("{err:#}").contains("cancelled"),
+            "expected cancellation error, got: {err:#}"
+        );
     }
 }

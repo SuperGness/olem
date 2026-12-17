@@ -5495,6 +5495,9 @@ pub async fn run_stdio_mcp_with_options(
         return res;
     }
 
+    if mode != OlemMode::Lite {
+        olem_sandbox::spawn_worker_warmup_background();
+    }
     let server = Arc::new(OlemMcpServer::direct_with_options(
         OlemEngine::open(&repo.worktree_root)?,
         mode,
@@ -5521,6 +5524,9 @@ pub async fn run_stdio_mcp_global_with_options(
     mode: OlemMode,
     host: HostKind,
 ) -> Result<()> {
+    if mode != OlemMode::Lite {
+        olem_sandbox::spawn_worker_warmup_background();
+    }
     let exe_watch = olem_bin
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_exe().ok());

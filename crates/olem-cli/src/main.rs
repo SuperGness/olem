@@ -403,6 +403,9 @@ fn main() -> Result<()> {
     // Zero-Clap, zero-Tokio fast path for isolated Code Mode worker, mock DAP adapter & lifecycle hooks
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if raw_args.get(1).and_then(|s| s.to_str()) == Some("__code-mode-worker") {
+        if raw_args.get(2).and_then(|s| s.to_str()) == Some("--warmup") {
+            return Ok(());
+        }
         return olem_sandbox::run_worker_stdio();
     }
     olem_sandbox::mark_current_exe_as_worker_host();

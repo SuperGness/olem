@@ -8,7 +8,8 @@ use olem_graph::{
 use olem_proto::{
     CodeModeRequest, CodeModeResponse, CodeModeStatus, DaemonRequest, DaemonResponse, DecodedFile,
     ExploreQuery, ExploreRequest, GrammarId, ImpactRequest, Lock as Mutex, MAX_EXPLORE_OUTLINES,
-    MAX_EXPLORE_QUERIES, MAX_EXPLORE_SLICES, discover_repo, send_daemon_sync,
+    MAX_EXPLORE_QUERIES, MAX_EXPLORE_SLICES, discover_repo, now_epoch_ms,
+    send_daemon_sync_cancellable,
 };
 use rquickjs::function::Opt;
 use rquickjs::{Context as JsContext, Ctx, Error as JsError, Function, Object, Runtime, Value};
@@ -194,6 +195,13 @@ pub struct WorkerEnvelope {
     pub daemon_socket: Option<PathBuf>,
     #[serde(default)]
     pub db_path: Option<PathBuf>,
+    /// Wall-clock UNIX epoch ms recorded when the supervisor started timing this request.
+    /// Clamped deduction removes OS spawn / antivirus cold-start clock skew from child deadlines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_epoch_ms: Option<u64>,
+    /// Remaining cooperative budget computed by the supervisor immediately after spawning the child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_coop_ms: Option<u64>,
     pub request: CodeModeRequest,
 }
 
@@ -229,7 +237,8 @@ impl SdkBridge {
         let Some(ref sock) = self.daemon_socket else {
             anyhow::bail!("no daemon socket configured");
         };
-        send_daemon_sync(sock, req, self.remaining_timeout()?)
+        self.remaining_timeout()?;
+        send_daemon_sync_cancellable(sock, req, self.deadline, Some(&self.cancel_flag))
     }
 
     fn explore_json(&self, req_json: &str) -> Result<String> {
@@ -842,6 +851,23 @@ pub fn execute_worker_envelope(
     execute_worker_envelope_at(envelope, external_cancel, Instant::now())
 }
 
+fn effective_coop_timeout_ms(envelope: &WorkerEnvelope, coop_timeout_ms: u64) -> u64 {
+    let mut effective = envelope
+        .remaining_coop_ms
+        .map_or(coop_timeout_ms, |rem| rem.min(coop_timeout_ms));
+    if let Some(parent_start_ms) = envelope.started_at_epoch_ms {
+        let now_ms = now_epoch_ms();
+        if now_ms > parent_start_ms {
+            let wall_elapsed = now_ms - parent_start_ms;
+            // Guard against large forward clock jumps while deducting genuine spawn/AV delay.
+            if wall_elapsed <= MAX_TIMEOUT_MS {
+                effective = effective.min(coop_timeout_ms.saturating_sub(wall_elapsed));
+            }
+        }
+    }
+    effective
+}
+
 fn execute_worker_envelope_at(
     envelope: WorkerEnvelope,
     external_cancel: Option<Arc<AtomicBool>>,
@@ -856,9 +882,10 @@ fn execute_worker_envelope_at(
         .managed_quota_bytes
         .unwrap_or(DEFAULT_MANAGED_QUOTA_BYTES);
     let coop_timeout_ms = req.coop_timeout_ms.unwrap_or(DEFAULT_COOP_TIMEOUT_MS);
+    let effective_coop_ms = effective_coop_timeout_ms(&envelope, coop_timeout_ms);
     let max_output_bytes = req.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
 
-    let coop_deadline = started + Duration::from_millis(coop_timeout_ms);
+    let coop_deadline = started + Duration::from_millis(effective_coop_ms);
     let cancel_flag = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let expired = || Instant::now() >= coop_deadline || cancel_flag.load(Ordering::Acquire);
     if expired() {
@@ -1058,7 +1085,18 @@ fn execute_worker_envelope_at(
     if expired() || coop_triggered.load(Ordering::Acquire) {
         response.status = CodeModeStatus::TimedOutCooperative;
         response.output.clear();
-        response.error = Some("interrupted at code_mode absolute deadline".to_string());
+        let detail = response
+            .error
+            .as_deref()
+            .filter(|e| {
+                !e.is_empty()
+                    && !e.contains("interrupted at code_mode absolute deadline")
+                    && !e.contains("code_mode interrupted at absolute deadline")
+            })
+            .map(|e| format!("interrupted at code_mode absolute deadline ({e})"));
+        response.error = Some(detail.unwrap_or_else(|| {
+            "interrupted at code_mode absolute deadline".to_string()
+        }));
     }
     limit_response(&mut response, max_output_bytes);
     response
@@ -1499,6 +1537,8 @@ mod tests {
             worktree_root: PathBuf::from("."),
             daemon_socket: None,
             db_path: None,
+            started_at_epoch_ms: None,
+            remaining_coop_ms: None,
             request: CodeModeRequest {
                 code: code.to_owned(),
                 coop_timeout_ms: Some(3000),
@@ -1714,6 +1754,8 @@ mod tests {
             worktree_root: dir.clone(),
             daemon_socket: None,
             db_path: None,
+            started_at_epoch_ms: None,
+            remaining_coop_ms: None,
             request: CodeModeRequest {
                 code: code.to_owned(),
                 coop_timeout_ms: Some(15_000),
@@ -1834,5 +1876,25 @@ mod tests {
         let r_undef = execute_worker_envelope(envelope("let x = 1;"), false, None);
         assert_eq!(r_undef.status, CodeModeStatus::Ok, "{r_undef:?}");
         assert_eq!(r_undef.output, "undefined");
+    }
+
+    #[test]
+    fn parent_spawn_clock_skew_is_deducted_from_worker_coop_deadline() {
+        let mut stale = envelope("return 1 + 1;");
+        stale.request.coop_timeout_ms = Some(2_000);
+        stale.request.kill_timeout_ms = Some(2_500);
+        stale.started_at_epoch_ms = Some(now_epoch_ms().saturating_sub(2_500));
+        assert_eq!(effective_coop_timeout_ms(&stale, 2_000), 0);
+        let resp = execute_worker_envelope(stale, false, None);
+        assert_eq!(resp.status, CodeModeStatus::TimedOutCooperative, "{resp:?}");
+
+        let mut tighter = envelope("return 1;");
+        tighter.remaining_coop_ms = Some(150);
+        assert_eq!(effective_coop_timeout_ms(&tighter, 5_000), 150);
+
+        // Implausibly large forward clock jump (> MAX_TIMEOUT_MS) is ignored safely.
+        let mut ntp_jump = envelope("return 1;");
+        ntp_jump.started_at_epoch_ms = Some(now_epoch_ms().saturating_sub(MAX_TIMEOUT_MS + 10_000));
+        assert_eq!(effective_coop_timeout_ms(&ntp_jump, 3_000), 3_000);
     }
 }

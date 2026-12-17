@@ -516,6 +516,7 @@ impl DaemonServer {
                 repo_id: self.engine.repo.repo_id.clone(),
                 started_at_epoch_secs: now_epoch_secs(),
             });
+        olem_sandbox::spawn_worker_warmup_background();
 
         let shutdown_notify = Arc::new(Notify::new());
         let (shutdown_tx, _) = watch::channel(false);

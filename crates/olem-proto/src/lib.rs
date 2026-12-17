@@ -37,7 +37,8 @@ pub use grammar::GrammarId;
 pub use ipc::{
     IpcListener, IpcStream, MAX_IPC_REQUEST_BYTES, MAX_IPC_RESPONSE_BYTES, cleanup_endpoint_file,
     endpoint_exists, read_ipc_frame_async, read_ipc_frame_sync, send_daemon_oneway_sync,
-    send_daemon_sync, sweep_stale_ipc_endpoints, write_ipc_frame_async, write_ipc_frame_sync,
+    send_daemon_sync, send_daemon_sync_cancellable, sweep_stale_ipc_endpoints,
+    write_ipc_frame_async, write_ipc_frame_sync,
 };
 pub use license::{
     AuditReport, CrateLicenseAudit, EmbeddedComponentAudit, LicenseAuditError, LicenseDecision,

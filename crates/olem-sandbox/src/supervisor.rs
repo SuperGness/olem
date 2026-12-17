@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use olem_proto::{CodeModeRequest, CodeModeResponse, CodeModeStatus};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -129,16 +130,17 @@ async fn transfer_and_wait(
     mut stdin: impl AsyncWrite + Unpin,
     payload: &[u8],
     coop: Instant,
+    stdin_flushed: &AtomicBool,
 ) -> std::io::Result<std::process::ExitStatus> {
     let first_stage = tokio::time::timeout_at(coop.into(), async {
         match stdin.write_all(payload).await {
-            Ok(()) => {
-                if let Err(err) = stdin.flush().await
-                    && err.kind() != std::io::ErrorKind::BrokenPipe
-                {
-                    return Err(err);
+            Ok(()) => match stdin.flush().await {
+                Ok(()) => {
+                    stdin_flushed.store(true, Ordering::Release);
                 }
-            }
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Err(err) => return Err(err),
+            },
             // If the worker exited early before consuming stdin, preserve its exit status and
             // captured stderr instead of masking them behind a bare `Broken pipe` error.
             Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
@@ -161,26 +163,69 @@ fn worker_rss(pid: u32) -> Option<u64> {
     olem_proto::process_rss_bytes(pid)
 }
 
-async fn rss_exceeded(pid: Option<u32>) -> u64 {
+async fn rss_exceeded(pid: Option<u32>, peak_rss: Arc<AtomicU64>) -> u64 {
     let mut interval = tokio::time::interval(Duration::from_millis(10));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
-        if let Some(rss) = pid
-            .and_then(worker_rss)
-            .filter(|rss| *rss > RSS_BACKSTOP_BYTES)
-        {
-            return rss;
+        if let Some(rss) = pid.and_then(worker_rss) {
+            peak_rss.fetch_max(rss, Ordering::Relaxed);
+            if rss > RSS_BACKSTOP_BYTES {
+                return rss;
+            }
         }
     }
 }
 
 static EXE_IS_WORKER_HOST: AtomicBool = AtomicBool::new(false);
+static WARMUP_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Declares that this process's executable handles `__code-mode-worker`, so code mode can
 /// re-spawn it even when the binary is not named `olem`.
 pub fn mark_current_exe_as_worker_host() {
     EXE_IS_WORKER_HOST.store(true, Ordering::Relaxed);
+}
+
+/// Best-effort one-shot background warmup of `olem __code-mode-worker --warmup` so OS loader
+/// pages and Windows Defender/SmartScreen scans finish before the first `olem_code_mode` request,
+/// without consuming `WORKER_SLOTS` or touching workspace files.
+pub fn spawn_worker_warmup_background() {
+    if std::env::var("OLEM_DISABLE_WORKER_WARMUP").ok().as_deref() == Some("1") {
+        return;
+    }
+    if WARMUP_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(olem_bin) = resolve_olem_worker_bin() else {
+        return;
+    };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let mut cmd = Command::new(&olem_bin);
+        cmd.arg("__code-mode-worker")
+            .arg("--warmup")
+            .env_remove("SSH_AUTH_SOCK")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        olem_proto::configure_no_window_tokio(&mut cmd, true);
+        let Ok(mut child) = cmd.spawn() else {
+            return;
+        };
+        if tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+        }
+    });
 }
 
 fn pick_worker_bin(
@@ -601,6 +646,7 @@ pub async fn run_code_mode(
     req: CodeModeRequest,
 ) -> Result<CodeModeResponse> {
     let started = Instant::now();
+    let started_at_epoch_ms = olem_proto::now_epoch_ms();
     if let Err(error) = validate_request(&req) {
         return Ok(failure_response(
             started,
@@ -633,24 +679,7 @@ pub async fn run_code_mode(
     let (coop_ms, kill_ms) = resolve_timeout_ms(&req);
 
     let olem_bin = resolve_olem_worker_bin()?;
-    let envelope = WorkerEnvelope {
-        worktree_root: worktree_root.to_path_buf(),
-        daemon_socket: daemon_socket.map(Path::to_path_buf),
-        db_path: db_path.map(Path::to_path_buf),
-        request: req,
-    };
-    let payload = match encode_envelope(&envelope) {
-        Ok(payload) => payload,
-        Err(error) => {
-            return Ok(failure_response(
-                started,
-                CodeModeStatus::RuntimeError,
-                &error.to_string(),
-            ));
-        }
-    };
     let deadlines = Deadlines::new(started, coop_ms, kill_ms);
-    drop(envelope);
 
     #[cfg(target_os = "linux")]
     let disable_os_sandbox =
@@ -700,9 +729,34 @@ pub async fn run_code_mode(
             "code_mode deadline expired during worker preparation",
         ));
     }
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn {}", olem_bin.display()))?;
+    let remaining_coop_ms = deadlines
+        .coop
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u64;
+    let envelope = WorkerEnvelope {
+        worktree_root: worktree_root.to_path_buf(),
+        daemon_socket: daemon_socket.map(Path::to_path_buf),
+        db_path: db_path.map(Path::to_path_buf),
+        started_at_epoch_ms: Some(started_at_epoch_ms),
+        remaining_coop_ms: Some(remaining_coop_ms),
+        request: req,
+    };
+    let payload = match encode_envelope(&envelope) {
+        Ok(payload) => payload,
+        Err(error) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout_at(deadlines.reap.into(), child.wait()).await;
+            return Ok(failure_response(
+                started,
+                CodeModeStatus::RuntimeError,
+                &error.to_string(),
+            ));
+        }
+    };
+    drop(envelope);
     supervise_child(child, &payload, started, deadlines, max_output).await
 }
 
@@ -736,6 +790,12 @@ async fn supervise_child(
     let mut stdout_task = CaptureTask::spawn(stdout, MAX_STDOUT_BYTES);
     let mut stderr_task = CaptureTask::spawn(stderr, MAX_STDERR_BYTES);
 
+    let stdin_flushed = AtomicBool::new(false);
+    let peak_rss = Arc::new(AtomicU64::new(0));
+    if let Some(rss) = pid.and_then(worker_rss) {
+        peak_rss.fetch_max(rss, Ordering::Relaxed);
+    }
+
     enum Completion {
         Finished(Result<(std::process::ExitStatus, Capture, Capture)>),
         TimedOut,
@@ -743,7 +803,9 @@ async fn supervise_child(
     }
     let completion = {
         let exchange = async {
-            let status = transfer_and_wait(&mut child, stdin, payload, deadlines.coop).await?;
+            let status =
+                transfer_and_wait(&mut child, stdin, payload, deadlines.coop, &stdin_flushed)
+                    .await?;
             let (out, err) = tokio::join!(
                 stdout_task.finish(deadlines.kill),
                 stderr_task.finish(deadlines.kill)
@@ -756,9 +818,15 @@ async fn supervise_child(
                 Ok(result) if Instant::now() < deadlines.kill => Completion::Finished(result),
                 _ => Completion::TimedOut,
             },
-            rss = rss_exceeded(pid) => Completion::Rss(rss),
+            rss = rss_exceeded(pid, Arc::clone(&peak_rss)) => Completion::Rss(rss),
         }
     };
+
+    if matches!(completion, Completion::TimedOut)
+        && let Some(rss) = pid.and_then(worker_rss)
+    {
+        peak_rss.fetch_max(rss, Ordering::Relaxed);
+    }
 
     // Kill descendants even after the direct child exits: they may still own inherited pipes.
     // No new relative timeout is granted to transfer, readers or reaping.
@@ -770,11 +838,19 @@ async fn supervise_child(
     tokio::join!(stdout_task.abort_and_join(), stderr_task.abort_and_join());
 
     let mut response = match completion {
-        Completion::TimedOut => failure_response(
-            started,
-            CodeModeStatus::TimedOutKilled,
-            "code_mode worker exceeded its absolute hard deadline (including transport and capture)",
-        ),
+        Completion::TimedOut => {
+            let sampled_rss = peak_rss.load(Ordering::Relaxed);
+            let message = if !stdin_flushed.load(Ordering::Acquire) {
+                "code_mode worker exceeded its absolute hard deadline before receiving request (process spawn/stdin stalled; possible OS or antivirus cold-start delay)"
+            } else if sampled_rss == 0 {
+                "code_mode worker exceeded its absolute hard deadline (including transport and capture; worker process did not report memory usage — possible OS or antivirus cold-start stall)"
+            } else {
+                "code_mode worker exceeded its absolute hard deadline (including transport and capture)"
+            };
+            let mut response = failure_response(started, CodeModeStatus::TimedOutKilled, message);
+            response.rss_bytes = sampled_rss;
+            response
+        }
         Completion::Rss(rss) => {
             let mut response = failure_response(
                 started,
@@ -1195,5 +1271,51 @@ mod tests {
         };
         assert_eq!(resolve_timeout_ms(&ceiling_coop), (29_950, 30_000));
         assert!(validate_request(&ceiling_coop).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hard_timeout_reports_phase_and_sampled_rss() {
+        // 1. Blocked stdin reports that the worker never finished receiving the request.
+        let started = Instant::now();
+        let child = shell("exec sleep 5");
+        let payload = vec![b'x'; 1024 * 1024];
+        let blocked = supervise_child(
+            child,
+            &payload,
+            started,
+            Deadlines::new(started, 50, 150),
+            128,
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked.status, CodeModeStatus::TimedOutKilled);
+        assert!(
+            blocked
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("before receiving request"),
+            "expected spawn/stdin phase diagnostic, got: {blocked:?}"
+        );
+
+        // 2. Worker that consumes stdin then stalls retains sampled non-zero peak RSS.
+        let started = Instant::now();
+        let child = shell("read -r _line; exec sleep 5");
+        let stalled = supervise_child(
+            child,
+            b"{}\n",
+            started,
+            Deadlines::new(started, 50, 180),
+            128,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stalled.status, CodeModeStatus::TimedOutKilled);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(
+            stalled.rss_bytes > 0,
+            "expected non-zero sampled RSS on hard kill, got: {stalled:?}"
+        );
     }
 }
