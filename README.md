@@ -107,7 +107,7 @@
 | `olem_explore` | 全部模式 | 批量检索与源码切片 | 单次支持最多 20 条查询（词法 / 正则 / `ast-grep` / Git 只读）与 40 份文件大纲；支持 `path#Symbol` 与 `path:start-end` 精确切片；已交付且未变更行自动去重 |
 | `olem_impact` | `full` / `ultra` | 变更波及面分析 | 输出二跳调用图（标注 `exact` 与 `inferred`）、Trait / Interface 实现候选、受影响测试集、Git 历史共变文件及变更片段、函数内逆向切片 |
 | `olem_apply` | 全部模式 | 语法门禁与事务编辑 | 内存合并 → Tree-sitter 语法门禁 → `Prepared` 日志 + `fsync` + 原子 `rename`；强制校验行范围与版本锁 `rev`；支持内联触发 `verify` |
-| `olem_verify` | 全部模式 | 快照隔离测试验证 | 基于 APFS `clonefile` / Linux `reflink` 快照与 Seatbelt / Landlock 写围栏运行测试；失败时附加 `≤ 1.5 KB` DAP 栈帧快照；`ultra` 模式支持并行变异测试 |
+| `olem_verify` | 全部模式 | 快照隔离测试验证 | 基于 APFS `clonefile` / Linux `reflink` 快照与 Seatbelt / Landlock 写围栏运行测试；失败时附加 `≤ 1.5 KB` DAP 栈帧快照；`ultra` 模式追加变异测试（cargo 项目合并为一次插桩编译） |
 | `olem_code_mode` | `full` / `ultra` | TypeScript 只读编排 | Oxc 转译后在独立 QuickJS Worker 进程中调用只读 `olem.*` SDK，单次往返完成多步复杂查询（`64 MB` JS 堆上限、`500 ms` 协作式中断） |
 
 ### 上下文防火墙 (`olem-firewall`)
@@ -132,7 +132,7 @@ Cargo 工作区由 **9 个职责正交的 Crate** 组成，静态链接 SQLite�
 | `olem-graph` | 语法检索与影响面 | Tree-sitter + `ast-grep` 检索引擎、`L0`/`L1` 代码地图、多语言调用图与逆向切片、SCIP 索引叠加、Git 共变挖掘 |
 | `olem-firewall` | 上下文防火墙 | 敏感路径策略拦截、多模式凭据脱敏、构建与测试日志折叠、大输出 FTS5 溢出摘要、U 型注意力排序 |
 | `olem-edit` | 原子事务编辑 | 符号级 / 行范围 / 容错块替换、落盘前 Tree-sitter 语法门禁、`fsync` 预写事务日志与崩溃三态恢复 |
-| `olem-verify` | 快照隔离验证 | CoW 快照生命周期管理、Seatbelt / Landlock 写围栏、受影响测试筛选、DAP 栈帧采集、并行变异测试 |
+| `olem-verify` | 快照隔离验证 | CoW 快照生命周期管理、Seatbelt / Landlock 写围栏、受影响测试筛选、DAP 栈帧采集、变异测试 |
 | `olem-sandbox` | TS 编排沙箱 | Oxc 高速 TS 转译、独立进程 QuickJS 运行时、双层内存配额（`64 MB` / `128 MB`）与两级超时回收 |
 | `olem-host` | 守护进程与宿主适配 | 多工作树共享守护进程、跨仓库动态路由 MCP 服务、四宿主事务化安装器与冲突扫描 |
 | `olem-cli` | 统一命令行入口 | Daemon / MCP / Hook / CLI 直调调度、交互式 `setup` 向导、`doctor` 健康诊断与 `gain` 双层遥测面板 |
@@ -198,7 +198,7 @@ olem update                                   # 校验 SHA-256 自升级二进�
 | :--- | :--- | :---: | :--- |
 | `lite` | `explore` · `apply` · `verify` | `1,905 B` | 追求极致上下文裕度或轻量单点修改 |
 | `full`（默认） | 全部 5 个 MCP 工具 | `2,482 B` | 日常功能研发、跨文件重构与缺陷定位 |
-| `ultra` | 全部 5 个工具 + 核心路径并行变异测试 | `2,482 B` | 核心模块高可靠变更（验证测试断言有效性） |
+| `ultra` | 全部 5 个工具 + 核心路径变异测试 | `2,482 B` | 核心模块高可靠变更（验证测试断言有效性） |
 
 ### 4. 命令行参考
 
@@ -232,8 +232,11 @@ olem verify --root . --scope affected --changed crates/olem-edit/src/lib.rs
 | 配置项 | 配置路径 / 环境变量 | 安全与行为说明 |
 | :--- | :--- | :--- |
 | **验证环境联网开关** | `~/.config/olem/config.toml` 中 `[verify] allow_network = true`，或 `OLEM_VERIFY_ALLOW_NETWORK=1` | **默认严格禁网**；仅允许用户在本机显式开启，模型无法通过任何 MCP 参数越权放行网络访问 |
-| **本地推理侧车** | `<repo>/.olem/config.toml` 中 `[sidecar]`，或 `OLEM_SIDECAR_URL` / `OLEM_SIDECAR_BACKEND` / `OLEM_SIDECAR_MODEL` | 可选接入 vLLM、SGLang、MLX、MindIE 等 OpenAI 兼容本地服务；未配置时自动隐藏关联 Schema 字段 |
-| **外部 SCIP 索引** | `OLEM_SCIP_PATH` | 叠加编译器导出的 SCIP 语义索引，将跨模块推断调用边升级为编译器级精确边 |
+| **索引与快照忽略规则** | 仓库根 `.ignore` / `.gitignore`（非 Git 目录同样生效）、全局 `~/.config/git/ignore`（含 `verify` 快照），以及 `<repo>/.olem/config.toml` 或 `~/.config/olem/config.toml` 中 `[ignore] extra_dirs = [...]` / `extra_patterns = [...]` | `explore`、L0 地图、`verify` 快照与文件监听共用同一套过滤：自动跳过 VCS 元数据、常见 IDE/虚拟环境/缓存构建目录、任意含 `CACHEDIR.TAG` 的目录及系统/编辑器临时文件；Git 已追踪文件在 `verify` 快照中始终保留（避免全局 gitignore 误伤测试夹具）；`olem_apply` 同时默认拒绝写入 VCS、`.olem/`、IDE 本地状态、缓存及 `extra_dirs` 等非源码目录 |
+| **推理侧车** | `<repo>/.olem/config.toml` 或 `~/.config/olem/config.toml` 中 `[sidecar]`，或 `OLEM_SIDECAR_URL` / `OLEM_SIDECAR_BACKEND` / `OLEM_SIDECAR_MODEL` | 可选接入 vLLM、SGLang、MLX、MindIE 等 OpenAI 兼容服务；仓库级配置仅接受本机回环 `http://` 端点，远程 `https://` 端点只能写在用户级配置或环境变量中（经系统 `curl` 传输）；未配置时自动隐藏关联 Schema 字段 |
+| **外部 SCIP 索引** | `OLEM_SCIP_PATH`（缺省读取仓库根 `index.scip`） | 叠加编译器导出的 SCIP 语义索引，将跨模块推断调用边升级为编译器级精确边；索引生成后被修改的文件自动回退为语法推断 |
+| **原生文件监听开关** | `OLEM_DISABLE_FSWATCH=1` | 关闭 FSEvents / inotify / ReadDirectoryChangesW 监听，统一改用元数据校验（用于排查监听异常） |
+| **变异合并编译开关** | `OLEM_DISABLE_MUTANT_SCHEMATA=1` | 关闭 cargo 变异体的合并插桩编译，恢复为逐个变异体重新构建 |
 
 ---
 
@@ -249,12 +252,12 @@ olem verify --root . --scope affected --changed crates/olem-edit/src/lib.rs
 
 ### 已知工程边界
 
-- **静态调用链精度**：纯 Tree-sitter 语法层解析出的多态或跨模块调用边均显式标记为 `inferred`；对精度要求极高的场景建议通过 `OLEM_SCIP_PATH` 叠加编译器 SCIP 索引。
-- **隔离验证与变异开销**：构建快照与 `ultra` 模式并行变异测试会增加单次验证的本地墙钟耗时，常规迭代推荐使用默认的 `full` 模式与 `affected` 测试范围。
-- **macOS 调试器栈帧采集**：`olem_verify` 附加 DAP 采集失败栈帧需系统已启用开发者调试权限（`DevToolsSecurity -enable`），未启用时自动降级为静态日志诊断。
-- **推理侧车传输协议**：内置侧车客户端仅使用轻量本地明文 HTTP/1.1，连接远程 HTTPS 推理端点需通过本机反向代理转发。
-- **Antigravity 遥测解析**：`olem gain` 的 Antigravity L2 精细解析依赖宿主内部日志结构，宿主格式变更时会自动平滑回退至 L1 通用统计。
-- **绕过引擎的外部修改**：IDE 或手工直接改盘依赖 macOS FSEvents / Linux inotify 触发增量索引刷新；不支持文件事件的环境自动回退至 `250 ms` 元数据租约校验。
+- **静态调用链精度**：纯 Tree-sitter 语法层解析出的多态或跨模块调用边均显式标记为 `inferred`；精确边只来自 `OLEM_SCIP_PATH`（或仓库根 `index.scip`）叠加的外部 SCIP 索引，Olem 不会自行运行编译器索引器。索引生成之后修改过的文件按修改时间判为过期并回退到语法推断，重新生成索引后恢复精确边。
+- **隔离验证与变异开销**：构建快照与 `ultra` 模式变异测试会增加单次验证的本地墙钟耗时。cargo 项目的变异体合并为一次插桩编译后逐个运行；插桩构建无法通过编译或基线测试时（如 `no_std`、`const` 上下文），以及其他工具链，仍逐个变异体重新构建。常规迭代推荐使用默认的 `full` 模式与 `affected` 测试范围。
+- **macOS 调试器栈帧采集**：`olem_verify` 附加 DAP 采集失败栈帧（目前仅 cargo 工具链）需系统已启用开发者调试权限（`sudo DevToolsSecurity -enable`），这是系统安全策略，Olem 不会绕过；未启用时自动降级为静态日志诊断，`olem doctor` 会在 Rust 仓库中给出提示，启用后一分钟内生效，无需重启守护进程。
+- **推理侧车传输协议**：仓库级 `.olem/config.toml` 中的端点限定为本机回环明文 HTTP/1.1，避免仓库配置把源码发往外部；远程端点必须是 `https://` 并写在用户级配置或 `OLEM_SIDECAR_URL` 中，依赖系统 `curl`，不跟随重定向。
+- **Antigravity 遥测解析**：`olem gain` 的 Antigravity L2 精细解析依赖宿主内部日志结构；解析失败或解码值明显不合理（时间戳、Token 数、模型名越界）时回退至 L1 通用统计，量级相近的字段错位无法识别。
+- **绕过引擎的外部修改**：IDE 或手工直接改盘依赖 macOS FSEvents / Linux inotify / Windows ReadDirectoryChangesW 触发增量索引刷新；网络盘、FUSE、9p 等事件不可靠的挂载，以及其他不支持文件事件的环境，自动回退至 `250 ms` 元数据租约校验。
 
 ---
 
