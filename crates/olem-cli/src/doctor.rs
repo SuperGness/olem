@@ -210,10 +210,27 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
     let mut recommendations = Vec::new();
 
     if !in_path {
-        recommendations.push(format!(
-            "Add '{}' to your shell PATH (or run `olem setup`) so CLI and portable hooks resolve `olem` directly.",
-            gp.bin_install_dir.display()
-        ));
+        #[cfg(windows)]
+        {
+            if olem_host::is_dir_in_windows_user_path(&gp.bin_install_dir) {
+                recommendations.push(format!(
+                    "'{}' is in Windows User PATH, but not active in this terminal. Open a new terminal (CMD / PowerShell) to run `olem` directly.",
+                    gp.bin_install_dir.display()
+                ));
+            } else {
+                recommendations.push(format!(
+                    "Add '{}' to your Windows User PATH (or run `olem setup`, then open a new terminal) so `olem` works directly in CMD and PowerShell.",
+                    gp.bin_install_dir.display()
+                ));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let dir = gp.bin_install_dir.display();
+            recommendations.push(format!(
+                "Add '{dir}' to your shell PATH (e.g. `export PATH=\"{dir}:$PATH\"` in ~/.zshrc or ~/.bashrc) so CLI and portable hooks resolve `olem` directly."
+            ));
+        }
     }
 
     // 1. Google Antigravity

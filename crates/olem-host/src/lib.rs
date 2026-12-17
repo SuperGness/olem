@@ -20,9 +20,9 @@ pub use installer::{
     extract_managed_block_mode, extract_managed_block_version, find_executable_in_path,
     find_olem_in_path, install_agy, install_agy_global, install_claude, install_claude_global,
     install_codex, install_codex_global, install_dsh, install_dsh_global, install_dsh_profile,
-    install_dsh_with_profile, uninstall_agy, uninstall_agy_global, uninstall_claude,
-    uninstall_claude_global, uninstall_codex, uninstall_codex_global, uninstall_dsh,
-    uninstall_dsh_global, uninstall_dsh_profile,
+    install_dsh_with_profile, is_dir_in_windows_user_path, is_ephemeral_exec_path, uninstall_agy,
+    uninstall_agy_global, uninstall_claude, uninstall_claude_global, uninstall_codex,
+    uninstall_codex_global, uninstall_dsh, uninstall_dsh_global, uninstall_dsh_profile,
 };
 pub use jsonrpc::McpToolDef;
 pub use mcp::{

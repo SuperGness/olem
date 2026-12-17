@@ -8,12 +8,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 use olem_graph::{build_l0_map_fast, compute_worktree_l0_stamp};
 use olem_host::{
     ConflictSeverity, DaemonClient, DaemonServer, GlobalHostPaths, InstallOptions, OlemEngine,
-    detect_host_statuses, detect_workspace_host_statuses, disable_hard_conflicts, install_agy,
-    install_agy_global, install_claude, install_claude_global, install_codex, install_codex_global,
-    install_dsh, install_dsh_global, install_dsh_with_profile, run_stdio_mcp_global_with_options,
-    run_stdio_mcp_with_options, scan_host_conflicts, uninstall_agy, uninstall_agy_global,
-    uninstall_claude, uninstall_claude_global, uninstall_codex, uninstall_codex_global,
-    uninstall_dsh, uninstall_dsh_global, uninstall_dsh_profile,
+    detect_host_statuses, detect_workspace_host_statuses, disable_hard_conflicts,
+    ensure_permanent_global_binary, find_olem_in_path, install_agy, install_agy_global,
+    install_claude, install_claude_global, install_codex, install_codex_global, install_dsh,
+    install_dsh_global, install_dsh_with_profile, is_ephemeral_exec_path,
+    run_stdio_mcp_global_with_options, run_stdio_mcp_with_options, scan_host_conflicts,
+    uninstall_agy, uninstall_agy_global, uninstall_claude, uninstall_claude_global,
+    uninstall_codex, uninstall_codex_global, uninstall_dsh, uninstall_dsh_global,
+    uninstall_dsh_profile,
 };
 use olem_proto::{
     ApplyRequest, DaemonRequest, DaemonResponse, DecodedFile, ExploreQuery, ExploreRequest,
@@ -548,7 +550,36 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                     setup_ui::PromptOutcome::Cancelled => return Ok(None),
                     setup_ui::PromptOutcome::Confirmed(ids) => {
                         if ids.is_empty() {
-                            println!("Run `olem setup` anytime to configure AI coding hosts.");
+                            if is_ephemeral_exec_path(&bin) || find_olem_in_path().is_none() {
+                                let (resolved, act, warnings) =
+                                    ensure_permanent_global_binary(&bin, &gpaths, dry_run)?;
+                                if act.is_some() {
+                                    println!(
+                                        "Staged Olem v{} binary at {}",
+                                        env!("CARGO_PKG_VERSION"),
+                                        resolved.display()
+                                    );
+                                }
+                                for w in warnings {
+                                    eprintln!("  [note] {w}");
+                                }
+                            }
+                            if find_olem_in_path().is_some() {
+                                println!("Run `olem setup` anytime to configure AI coding hosts.");
+                            } else {
+                                #[cfg(windows)]
+                                {
+                                    println!(
+                                        "Open a new terminal (CMD / PowerShell), then run `olem setup` anytime to configure AI coding hosts."
+                                    );
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    println!(
+                                        "Run `olem setup` anytime to configure AI coding hosts."
+                                    );
+                                }
+                            }
                             return Ok(None);
                         }
                         ids.into_iter().filter_map(map_host_id).collect()
@@ -688,9 +719,32 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                         detected_hard_conflicts.len()
                     );
                 }
-                println!(
-                    "\nRun `olem doctor` anytime to verify host connections and daemon health."
-                );
+                if find_olem_in_path().is_some() {
+                    println!(
+                        "\nRun `olem doctor` anytime to verify host connections and daemon health."
+                    );
+                } else {
+                    #[cfg(windows)]
+                    {
+                        if olem_host::is_dir_in_windows_user_path(&gpaths.bin_install_dir) {
+                            println!(
+                                "\nOpen a new terminal (CMD / PowerShell), then run `olem doctor` anytime to verify host connections and daemon health."
+                            );
+                        } else {
+                            println!(
+                                "\nAfter adding '{}' to your Windows User PATH and opening a new terminal, run `olem doctor` anytime to verify host connections and daemon health.",
+                                gpaths.bin_install_dir.display()
+                            );
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        println!(
+                            "\nAfter adding '{}' to your shell PATH, run `olem doctor` anytime to verify host connections and daemon health.",
+                            gpaths.bin_install_dir.display()
+                        );
+                    }
+                }
             }
             Ok(None)
         }
@@ -2861,12 +2915,10 @@ fn resolve_dsh_home_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
     {
         return Ok(PathBuf::from(env_p));
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .ok_or_else(|| {
-            anyhow::anyhow!("cannot determine HOME for --dsh-profile; pass --dsh-home")
-        })?;
-    Ok(PathBuf::from(home).join(".dsh"))
+    let home = olem_proto::user_home_dir().ok_or_else(|| {
+        anyhow::anyhow!("cannot determine HOME for --dsh-profile; pass --dsh-home")
+    })?;
+    Ok(home.join(".dsh"))
 }
 
 fn ensure_git_info_excludes(git_dir: &Path) {

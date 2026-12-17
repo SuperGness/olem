@@ -122,9 +122,7 @@ impl GlobalHostPaths {
     }
 
     pub fn from_env() -> Result<Self> {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
+        let home = olem_proto::user_home_dir()
             .ok_or_else(|| anyhow::anyhow!("cannot determine user HOME directory"))?;
         let mut p = Self::under_home(&home);
         let env_path = |k: &str| {
@@ -552,12 +550,12 @@ fn write_config_atomic_with_backup(path: &Path, content: &str) -> Result<()> {
         f.sync_all()
     })();
     if let Err(err) = written {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = olem_proto::remove_file_with_windows_retry(&tmp_path);
         return Err(err)
             .with_context(|| format!("failed to write temp config for {}", path.display()));
     }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(err) = olem_proto::rename_with_windows_retry(&tmp_path, path) {
+        let _ = olem_proto::remove_file_with_windows_retry(&tmp_path);
         return Err(err).with_context(|| {
             format!(
                 "failed to replace {}; existing file left unchanged",
@@ -741,32 +739,45 @@ fn clean_olem_entries_from_claude_settings_obj(obj: &mut Map<String, Value>) -> 
     changed
 }
 
-pub fn find_executable_in_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+fn find_executable_in_path_in_var(
+    path_var: &std::ffi::OsStr,
+    name: &str,
+    mut accept: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
         #[cfg(windows)]
         let cands = [
             dir.join(format!("{name}.exe")),
             dir.join(format!("{name}.cmd")),
-            dir.join(name),
+            dir.join(format!("{name}.bat")),
+            dir.join(format!("{name}.com")),
         ];
         #[cfg(not(windows))]
         let cands = [dir.join(name)];
-        if let Some(found) = cands.into_iter().find(|c| c.is_file()) {
+        if let Some(found) = cands.into_iter().find(|c| c.is_file() && accept(c)) {
             return Some(found);
         }
     }
     None
 }
 
+pub fn find_executable_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    find_executable_in_path_in_var(&path_var, name, |_| true)
+}
+
 pub fn find_olem_in_path() -> Option<PathBuf> {
-    find_executable_in_path("olem")
+    let path_var = std::env::var_os("PATH")?;
+    find_executable_in_path_in_var(&path_var, "olem", |p| !is_ephemeral_exec_path(p))
 }
 
 fn same_canonical_file(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => a == b,
+    match (
+        olem_proto::try_normalize_canon_path(a),
+        olem_proto::try_normalize_canon_path(b),
+    ) {
+        (Ok(ca), Ok(cb)) => olem_proto::paths_eq_platform(&ca, &cb),
+        _ => olem_proto::paths_eq_platform(a, b),
     }
 }
 
@@ -806,7 +817,25 @@ fn format_shell_hook_cmd(bin_cmd: &str, tail_args: &str) -> String {
     }
     #[cfg(windows)]
     {
-        format!("\"{}\" {tail_args}", bin_cmd.replace('"', "\\\""))
+        if find_olem_in_path().is_some_and(|p| same_canonical_file(&p, Path::new(bin_cmd))) {
+            return format!("olem {tail_args}");
+        }
+        let clean = olem_proto::strip_windows_verbatim_prefix_str(bin_cmd)
+            .unwrap_or_else(|| bin_cmd.to_string());
+        let safe_unquoted = !clean.is_empty()
+            && clean.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '\\' | '/' | ':' | '.' | '_' | '-')
+            });
+        if tail_args.contains("--host codex") {
+            // Codex executes hooks via PowerShell on Windows, where leading `"..."` is a syntax error.
+            if safe_unquoted {
+                return format!("{clean} {tail_args}");
+            }
+            return format!("& '{}' {tail_args}", clean.replace('\'', "''"));
+        }
+        // Claude Code / AGY hooks may run in Git Bash or cmd.exe; forward slashes inside quotes work in both.
+        let slash = clean.replace('\\', "/");
+        format!("\"{}\" {tail_args}", slash.replace('"', "\\\""))
     }
     #[cfg(not(windows))]
     if bin_cmd
@@ -820,18 +849,563 @@ fn format_shell_hook_cmd(bin_cmd: &str, tail_args: &str) -> String {
 }
 
 pub fn is_ephemeral_exec_path(exe: &Path) -> bool {
-    let s = exe.to_string_lossy();
+    let norm = exe
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     [
         "_npx",
         "/npx-",
-        "\\npx-",
-        "npm-cache",
-        "\\AppData\\Local\\Temp\\",
+        "/npm-cache/",
+        "/appdata/local/temp/",
+        "/dlx/",
+        "/bunx-",
     ]
     .iter()
-    .any(|p| s.contains(p))
-        || s.starts_with("/tmp/")
-        || s.starts_with("/private/tmp/")
+    .any(|p| norm.contains(p))
+        || norm.starts_with("/tmp/")
+        || norm.starts_with("/private/tmp/")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UserPathRegistration {
+    Added,
+    AlreadyPresent,
+    Skipped,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_windows_path_entry(entry: &str) -> String {
+    let trimmed = entry.trim().trim_matches('"').trim();
+    let trimmed = trimmed.replace('/', "\\");
+    let no_trailing = trimmed.trim_end_matches('\\');
+    if no_trailing.len() == 2 && no_trailing.ends_with(':') {
+        format!("{no_trailing}\\")
+    } else {
+        no_trailing.to_string()
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn expand_windows_percent_vars(raw: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('%') {
+            let var_name = &after_start[..end];
+            if !var_name.is_empty()
+                && let Some(val) = lookup(var_name)
+            {
+                out.push_str(&val);
+            } else {
+                out.push('%');
+                out.push_str(var_name);
+                out.push('%');
+            }
+            rest = &after_start[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_path_contains_dir(
+    existing: &str,
+    target_dir: &str,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> bool {
+    let norm_target = normalize_windows_path_entry(target_dir);
+    if norm_target.is_empty() {
+        return true;
+    }
+    existing.split(';').any(|entry| {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let norm_raw = normalize_windows_path_entry(trimmed);
+        if norm_raw.eq_ignore_ascii_case(&norm_target) {
+            return true;
+        }
+        if trimmed.contains('%') {
+            let expanded = expand_windows_percent_vars(trimmed, lookup);
+            normalize_windows_path_entry(&expanded).eq_ignore_ascii_case(&norm_target)
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn prepend_windows_path_entry(
+    existing: Option<&str>,
+    target_dir: &str,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let clean_target = normalize_windows_path_entry(target_dir);
+    if clean_target.is_empty() {
+        return None;
+    }
+    match existing {
+        Some(raw) if windows_path_contains_dir(raw, &clean_target, lookup) => None,
+        Some(raw) => {
+            let trimmed_tail = raw.trim().trim_start_matches(';');
+            if trimmed_tail.is_empty() {
+                Some(clean_target)
+            } else {
+                Some(format!("{clean_target};{trimmed_tail}"))
+            }
+        }
+        None => Some(clean_target),
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_env_truthy_str(raw: Option<&str>) -> bool {
+    raw.map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
+    if path.starts_with(prefix) {
+        return true;
+    }
+    let p = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let pref = prefix
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if pref.is_empty() {
+        return false;
+    }
+    p == pref || p.starts_with(&format!("{pref}/"))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn should_auto_register_user_path_with(
+    dir: &Path,
+    temp_dir: &Path,
+    no_path_update_env: Option<&str>,
+) -> bool {
+    if is_env_truthy_str(no_path_update_env) {
+        return false;
+    }
+    if dir.as_os_str().is_empty() || is_ephemeral_exec_path(dir) {
+        return false;
+    }
+    if !temp_dir.as_os_str().is_empty() && path_starts_with_ci(dir, temp_dir) {
+        return false;
+    }
+    true
+}
+
+#[cfg(windows)]
+mod win_user_path {
+    use super::*;
+    use std::collections::HashSet;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_CREATE_KEY_DISPOSITION,
+        REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+        RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    };
+
+    struct RegKeyGuard(HKEY);
+
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn env_lookup_ci(name: &str) -> Option<String> {
+        std::env::var(name).ok().or_else(|| {
+            std::env::vars()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v)
+        })
+    }
+
+    fn read_reg_path(hkey: HKEY) -> Result<(Option<String>, REG_VALUE_TYPE)> {
+        let val_name = to_wide_nul("Path");
+        let mut val_type: REG_VALUE_TYPE = REG_EXPAND_SZ;
+        let mut byte_len: u32 = 0;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                ptr::null(),
+                &mut val_type,
+                ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok((None, REG_EXPAND_SZ));
+        }
+        if rc != ERROR_SUCCESS {
+            anyhow::bail!(
+                "RegQueryValueExW(HKCU\\Environment\\Path) failed with Win32 error {rc}"
+            );
+        }
+        if byte_len == 0 {
+            return Ok((Some(String::new()), val_type));
+        }
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let mut actual_len = (buf.len() * 2) as u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                ptr::null(),
+                &mut val_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut actual_len,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            anyhow::bail!(
+                "RegQueryValueExW(HKCU\\Environment\\Path) data read failed with Win32 error {rc}"
+            );
+        }
+        let units = (actual_len as usize / 2).min(buf.len());
+        let mut slice = &buf[..units];
+        while let Some(&0) = slice.last() {
+            slice = &slice[..slice.len() - 1];
+        }
+        Ok((Some(String::from_utf16_lossy(slice)), val_type))
+    }
+
+    pub fn is_dir_in_user_path(dir: &Path) -> bool {
+        let clean = olem_proto::strip_windows_verbatim_prefix(dir.to_path_buf());
+        let dir_str = clean.to_string_lossy();
+        let subkey = to_wide_nul("Environment");
+        let mut hkey: HKEY = ptr::null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return false;
+        }
+        let _guard = RegKeyGuard(hkey);
+        match read_reg_path(hkey) {
+            Ok((Some(existing), _)) => {
+                windows_path_contains_dir(&existing, &dir_str, &env_lookup_ci)
+            }
+            _ => false,
+        }
+    }
+
+    fn process_added_dirs() -> &'static Mutex<HashSet<String>> {
+        static ADDED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        ADDED.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    pub fn ensure_dir_in_user_path(dir: &Path, dry_run: bool) -> Result<UserPathRegistration> {
+        let clean = olem_proto::strip_windows_verbatim_prefix(dir.to_path_buf());
+        let no_update = std::env::var("OLEM_NO_PATH_UPDATE").ok();
+        let temp_dir = std::env::temp_dir();
+        if !should_auto_register_user_path_with(&clean, &temp_dir, no_update.as_deref()) {
+            return Ok(UserPathRegistration::Skipped);
+        }
+        if let Ok(canon_temp) = fs::canonicalize(&temp_dir) {
+            let canon_temp = olem_proto::strip_windows_verbatim_prefix(canon_temp);
+            if path_starts_with_ci(&clean, &canon_temp) {
+                return Ok(UserPathRegistration::Skipped);
+            }
+        }
+
+        let norm_key = normalize_windows_path_entry(&clean.to_string_lossy()).to_ascii_lowercase();
+        if process_added_dirs()
+            .lock()
+            .is_ok_and(|set| set.contains(&norm_key))
+        {
+            return Ok(UserPathRegistration::Added);
+        }
+
+        // Never mutate the host user's HKCU registry during unit test runs.
+        if cfg!(test) {
+            return Ok(UserPathRegistration::Skipped);
+        }
+
+        let dir_str = clean.to_string_lossy();
+        let subkey = to_wide_nul("Environment");
+        let mut hkey: HKEY = ptr::null_mut();
+        let mut disposition: REG_CREATE_KEY_DISPOSITION = 0;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                ptr::null(),
+                &mut hkey,
+                &mut disposition,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            anyhow::bail!("RegCreateKeyExW(HKCU\\Environment) failed with Win32 error {rc}");
+        }
+        let _guard = RegKeyGuard(hkey);
+
+        let (existing, existing_type) = read_reg_path(hkey)?;
+        let Some(new_path) =
+            prepend_windows_path_entry(existing.as_deref(), &dir_str, &env_lookup_ci)
+        else {
+            return Ok(UserPathRegistration::AlreadyPresent);
+        };
+
+        if dry_run {
+            return Ok(UserPathRegistration::Added);
+        }
+
+        let write_type = if existing_type == REG_SZ && !new_path.contains('%') {
+            REG_SZ
+        } else {
+            REG_EXPAND_SZ
+        };
+        let val_name = to_wide_nul("Path");
+        let wide = to_wide_nul(&new_path);
+        let byte_len = u32::try_from(wide.len() * 2)
+            .context("Windows User PATH length exceeds u32 byte limit")?;
+        let rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                write_type,
+                wide.as_ptr().cast::<u8>(),
+                byte_len,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            anyhow::bail!(
+                "RegSetValueExW(HKCU\\Environment\\Path) failed with Win32 error {rc}"
+            );
+        }
+
+        let env_wide = to_wide_nul("Environment");
+        let mut _broadcast_res: usize = 0;
+        unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                env_wide.as_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                1000,
+                &mut _broadcast_res,
+            );
+        }
+
+        if let Ok(mut set) = process_added_dirs().lock() {
+            set.insert(norm_key);
+        }
+        Ok(UserPathRegistration::Added)
+    }
+}
+
+pub fn is_dir_in_windows_user_path(dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        win_user_path::is_dir_in_user_path(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+fn stage_binary_file(current_exe: &Path, staged_dest: &Path) -> Result<()> {
+    let dest_dir = staged_dest.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "staged binary '{}' has no parent directory",
+            staged_dest.display()
+        )
+    })?;
+    fs::create_dir_all(dest_dir)?;
+    #[cfg(windows)]
+    let tmp_name = format!(".olem-bin-tmp-{}.exe", std::process::id());
+    #[cfg(not(windows))]
+    let tmp_name = format!(".olem-bin-tmp-{}", std::process::id());
+    let tmp_dest = dest_dir.join(tmp_name);
+    fs::copy(current_exe, &tmp_dest).with_context(|| {
+        format!(
+            "failed to stage permanent olem binary to {}",
+            staged_dest.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o755));
+    }
+    #[cfg(windows)]
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let backup = PathBuf::from(format!(
+            "{}.old.{}.{nanos}",
+            staged_dest.display(),
+            std::process::id()
+        ));
+        let had_existing = staged_dest.exists();
+        if had_existing && let Err(err) = olem_proto::rename_with_windows_retry(staged_dest, &backup) {
+            let _ = olem_proto::remove_file_with_windows_retry(&tmp_dest);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to move existing binary '{}' aside to '{}' before staging",
+                    staged_dest.display(),
+                    backup.display()
+                )
+            });
+        }
+        if let Err(err) = olem_proto::rename_with_windows_retry(&tmp_dest, staged_dest) {
+            if had_existing {
+                let _ = olem_proto::rename_with_windows_retry(&backup, staged_dest);
+            }
+            let _ = olem_proto::remove_file_with_windows_retry(&tmp_dest);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to stage permanent olem binary to {}",
+                    staged_dest.display()
+                )
+            });
+        }
+        let _ = olem_proto::remove_file_with_windows_retry(&backup);
+        // Best-effort sweep of older `.old*` backups left by previously running binaries.
+        if let (Some(parent), Some(base_name)) = (
+            staged_dest.parent(),
+            staged_dest.file_name().and_then(|n| n.to_str()),
+        ) {
+            let old_prefix = format!("{base_name}.old");
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str()
+                        && name.starts_with(&old_prefix)
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if fs::rename(&tmp_dest, staged_dest).is_err() {
+            let _ = fs::remove_file(staged_dest);
+            if let Err(err) = fs::rename(&tmp_dest, staged_dest) {
+                let _ = fs::remove_file(&tmp_dest);
+                return Err(err.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn record_user_path_guidance(
+    staged_dest: &Path,
+    bin_install_dir: &Path,
+    staged_now: bool,
+    dry_run: bool,
+    warnings: &mut Vec<String>,
+) {
+    #[cfg(windows)]
+    {
+        let staged_prefix = if staged_now {
+            format!("Staged permanent binary to '{}'. ", staged_dest.display())
+        } else {
+            String::new()
+        };
+        match win_user_path::ensure_dir_in_user_path(bin_install_dir, dry_run) {
+            Ok(UserPathRegistration::Added) => {
+                if dry_run {
+                    warnings.push(format!(
+                        "{staged_prefix}[dry-run] Would add '{}' to Windows User PATH.",
+                        bin_install_dir.display()
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "{staged_prefix}Added '{}' to Windows User PATH. Open a new terminal (CMD / PowerShell) to run `olem` directly.",
+                        bin_install_dir.display()
+                    ));
+                }
+            }
+            Ok(UserPathRegistration::AlreadyPresent) => {
+                warnings.push(format!(
+                    "{staged_prefix}'{}' is in Windows User PATH, but not active in this terminal. Open a new terminal (CMD / PowerShell) to run `olem` directly.",
+                    bin_install_dir.display()
+                ));
+            }
+            Ok(UserPathRegistration::Skipped) => {
+                warnings.push(format!(
+                    "{staged_prefix}Add '{}' to your Windows User PATH for direct `olem` CLI usage (global MCP & hooks are already bound to the full path).",
+                    bin_install_dir.display()
+                ));
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "{staged_prefix}Could not automatically update Windows User PATH ({err}). Add '{}' to your User PATH manually, then open a new terminal for direct `olem` CLI usage.",
+                    bin_install_dir.display()
+                ));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dry_run;
+        let staged_prefix = if staged_now {
+            format!("Staged permanent binary to '{}'. ", staged_dest.display())
+        } else {
+            String::new()
+        };
+        warnings.push(format!(
+            "{staged_prefix}Add '{}' to your shell PATH (e.g. `export PATH=\"{}:$PATH\"` in ~/.zshrc or ~/.bashrc) for direct `olem` CLI usage (global MCP & hooks are already bound to the full path).",
+            bin_install_dir.display(),
+            bin_install_dir.display()
+        ));
+    }
 }
 
 pub fn ensure_permanent_global_binary(
@@ -845,55 +1419,41 @@ pub fn ensure_permanent_global_binary(
     let bin_name = "olem";
     let staged_dest = paths.bin_install_dir.join(bin_name);
     let in_path = find_olem_in_path();
+    let already_at_staged =
+        current_exe.is_file() && same_canonical_file(current_exe, &staged_dest);
     let needs_stage = current_exe.is_file()
-        && (is_ephemeral_exec_path(current_exe)
-            || (in_path.is_none() && current_exe != staged_dest));
+        && !already_at_staged
+        && (is_ephemeral_exec_path(current_exe) || in_path.is_none());
     let mut warnings = Vec::new();
+    let mut staged_act = None;
+
     if needs_stage {
         if !dry_run {
-            fs::create_dir_all(&paths.bin_install_dir)?;
-            let tmp_dest = paths
-                .bin_install_dir
-                .join(format!(".olem-bin-tmp-{}", std::process::id()));
-            fs::copy(current_exe, &tmp_dest).with_context(|| {
-                format!(
-                    "failed to stage permanent olem binary to {}",
-                    staged_dest.display()
-                )
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o755));
-            }
-            if fs::rename(&tmp_dest, &staged_dest).is_err() {
-                let _ = fs::remove_file(&staged_dest);
-                if let Err(err) = fs::rename(&tmp_dest, &staged_dest) {
-                    let _ = fs::remove_file(&tmp_dest);
-                    return Err(err.into());
-                }
-            }
+            stage_binary_file(current_exe, &staged_dest)?;
         }
-        if in_path.is_none() {
-            warnings.push(format!(
-                "Staged permanent binary to '{}'. Add '{}' to your shell PATH for direct `olem` CLI usage (global MCP & hooks are already bound to the full path).",
-                staged_dest.display(),
-                paths.bin_install_dir.display()
-            ));
-        }
-        let act = plan(
+        staged_act = Some(plan(
             staged_dest.clone(),
             format!(
                 "stage permanent self-contained olem binary (v{})",
                 env!("CARGO_PKG_VERSION")
             ),
             dry_run,
-        );
-        return Ok((staged_dest, Some(act), warnings));
+        ));
     }
-    if let Some(path_bin) = in_path
-        && !is_ephemeral_exec_path(&path_bin)
-    {
+
+    if needs_stage || (already_at_staged && in_path.is_none()) {
+        if in_path.is_none() {
+            record_user_path_guidance(
+                &staged_dest,
+                &paths.bin_install_dir,
+                needs_stage,
+                dry_run,
+                &mut warnings,
+            );
+        }
+        return Ok((staged_dest, staged_act, warnings));
+    }
+    if let Some(path_bin) = in_path {
         return Ok((path_bin, None, warnings));
     }
     if current_exe.is_file() {
@@ -2161,6 +2721,7 @@ pub fn detect_host_statuses(paths: &GlobalHostPaths) -> Vec<DetectedHostInfo> {
         .agy_config_dir
         .parent()
         .unwrap_or(&paths.agy_config_dir);
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut agy_signals = collect_signals(&[agy_root], "agy");
     #[cfg(target_os = "macos")]
     if paths
@@ -2666,5 +3227,219 @@ mod atomic_write_tests {
             strip_invalid_frontmatter("---\r\ntrigger: always_on\r\n---\r\n# Body\r\n"),
             "# Body\r\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod path_and_staging_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn ephemeral_exec_path_detection_handles_windows_and_unix_caches() {
+        assert!(is_ephemeral_exec_path(Path::new(
+            r"C:\Users\HappyBoy\AppData\Local\npm-cache\_npx\abc123\node_modules\.bin\olem.cmd"
+        )));
+        assert!(is_ephemeral_exec_path(Path::new(
+            r"c:\users\happyboy\appdata\local\temp\olem-test\olem.exe"
+        )));
+        assert!(is_ephemeral_exec_path(Path::new(
+            "/Users/dev/.npm/_npx/deadbeef/node_modules/@olemer/cli/bin/olem"
+        )));
+        assert!(is_ephemeral_exec_path(Path::new(
+            "/Users/dev/Library/Caches/pnpm/dlx/1234/olem"
+        )));
+        assert!(is_ephemeral_exec_path(Path::new("/tmp/olem-stage/olem")));
+
+        assert!(!is_ephemeral_exec_path(Path::new(
+            r"C:\Users\HappyBoy\AppData\Local\olem\bin\olem.exe"
+        )));
+        assert!(!is_ephemeral_exec_path(Path::new(
+            "/Users/dev/.local/bin/olem"
+        )));
+        assert!(!is_ephemeral_exec_path(Path::new(
+            "/opt/homebrew/bin/olem"
+        )));
+    }
+
+    #[test]
+    fn path_lookup_skips_ephemeral_npx_shims_and_finds_permanent_olem() {
+        let dir = tempdir().unwrap();
+        let npx_bin = dir
+            .path()
+            .join("npm-cache")
+            .join("_npx")
+            .join("hash1")
+            .join("node_modules")
+            .join(".bin");
+        let perm_bin = dir.path().join("permanent_bin");
+        fs::create_dir_all(&npx_bin).unwrap();
+        fs::create_dir_all(&perm_bin).unwrap();
+
+        #[cfg(windows)]
+        let (npx_shim, perm_exe) = (npx_bin.join("olem.cmd"), perm_bin.join("olem.exe"));
+        #[cfg(not(windows))]
+        let (npx_shim, perm_exe) = (npx_bin.join("olem"), perm_bin.join("olem"));
+
+        fs::write(&npx_shim, "npx shim").unwrap();
+        fs::write(&perm_exe, "permanent bin").unwrap();
+
+        // Ephemeral-only PATH must yield None when filtering out ephemeral shims
+        let only_npx = std::env::join_paths([&npx_bin]).unwrap();
+        assert_eq!(
+            find_executable_in_path_in_var(&only_npx, "olem", |p| !is_ephemeral_exec_path(p)),
+            None
+        );
+        // Raw lookup still sees it
+        assert_eq!(
+            find_executable_in_path_in_var(&only_npx, "olem", |_| true),
+            Some(npx_shim.clone())
+        );
+
+        // When ephemeral dir precedes permanent dir, non-ephemeral lookup skips ephemeral and returns permanent
+        let combined = std::env::join_paths([&npx_bin, &perm_bin]).unwrap();
+        // perm_bin itself is under tempdir, so test with an explicit custom predicate matching the npx filter
+        let found = find_executable_in_path_in_var(&combined, "olem", |p| {
+            !p.to_string_lossy().contains("_npx")
+        });
+        assert_eq!(found, Some(perm_exe));
+    }
+
+    #[test]
+    fn windows_user_path_prepend_dedups_case_slashes_quotes_and_preserves_expand_vars() {
+        let lookup = |name: &str| match name.to_ascii_uppercase().as_str() {
+            "LOCALAPPDATA" => Some(r"C:\Users\HappyBoy\AppData\Local".to_string()),
+            "USERPROFILE" => Some(r"C:\Users\HappyBoy".to_string()),
+            _ => None,
+        };
+        let target = r"C:\Users\HappyBoy\AppData\Local\olem\bin";
+
+        // Missing or empty PATH -> creates clean entry
+        assert_eq!(
+            prepend_windows_path_entry(None, target, &lookup),
+            Some(target.to_string())
+        );
+        assert_eq!(
+            prepend_windows_path_entry(Some("  ; "), target, &lookup),
+            Some(target.to_string())
+        );
+
+        // Prepends while preserving unexpanded %USERPROFILE% entries and avoiding leading ;;
+        assert_eq!(
+            prepend_windows_path_entry(
+                Some(r";%USERPROFILE%\.cargo\bin;C:\Program Files\nodejs"),
+                r"C:\Users\HappyBoy\AppData\Local\olem\bin\",
+                &lookup
+            ),
+            Some(format!(
+                r"{target};%USERPROFILE%\.cargo\bin;C:\Program Files\nodejs"
+            ))
+        );
+
+        // Case-insensitive + trailing slash dedup
+        assert_eq!(
+            prepend_windows_path_entry(
+                Some(r"C:\Windows\System32;c:\users\happyboy\appdata\local\olem\bin\"),
+                target,
+                &lookup
+            ),
+            None
+        );
+
+        // Quoted entry + forward slashes dedup
+        assert_eq!(
+            prepend_windows_path_entry(
+                Some(r#""C:/Users/HappyBoy/AppData/Local/olem/bin";C:\tools"#),
+                target,
+                &lookup
+            ),
+            None
+        );
+
+        // Unexpanded %LOCALAPPDATA% entry dedup
+        assert_eq!(
+            prepend_windows_path_entry(
+                Some(r"%LOCALAPPDATA%\olem\bin;C:\tools"),
+                target,
+                &lookup
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn auto_register_user_path_guard_rejects_temp_ephemeral_and_opt_out() {
+        let temp = Path::new(r"C:\Users\runneradmin\AppData\Local\Temp");
+        let real = Path::new(r"C:\Users\HappyBoy\AppData\Local\olem\bin");
+
+        assert!(should_auto_register_user_path_with(real, temp, None));
+        assert!(should_auto_register_user_path_with(real, temp, Some("0")));
+        assert!(!should_auto_register_user_path_with(real, temp, Some("1")));
+        assert!(!should_auto_register_user_path_with(
+            real,
+            temp,
+            Some("true")
+        ));
+        assert!(!should_auto_register_user_path_with(
+            Path::new(r"C:\Users\runneradmin\AppData\Local\Temp\.tmpXYZ\olem\bin"),
+            temp,
+            None
+        ));
+        assert!(!should_auto_register_user_path_with(
+            Path::new(r"c:\users\runneradmin\appdata\local\temp\sub\bin"),
+            temp,
+            None
+        ));
+        assert!(!should_auto_register_user_path_with(
+            Path::new(r"C:\Users\HappyBoy\AppData\Local\npm-cache\_npx\123\bin"),
+            temp,
+            None
+        ));
+    }
+
+    #[test]
+    fn ensure_permanent_global_binary_stages_replaces_and_respects_dry_run() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let gpaths = GlobalHostPaths::under_home(&home);
+
+        let src_dir = dir.path().join("npm-cache").join("_npx").join("pkg");
+        fs::create_dir_all(&src_dir).unwrap();
+        #[cfg(windows)]
+        let bin_name = "olem.exe";
+        #[cfg(not(windows))]
+        let bin_name = "olem";
+        let src_bin = src_dir.join(bin_name);
+        fs::write(&src_bin, b"binary-v1").unwrap();
+
+        // Dry run must not create destination file
+        let (dry_dest, dry_act, _warnings) =
+            ensure_permanent_global_binary(&src_bin, &gpaths, true).unwrap();
+        assert_eq!(dry_dest, gpaths.bin_install_dir.join(bin_name));
+        assert!(dry_act.is_some());
+        assert!(!dry_dest.exists());
+
+        // Real staging writes binary and leaves no temp files
+        let (staged, act, _warnings) =
+            ensure_permanent_global_binary(&src_bin, &gpaths, false).unwrap();
+        assert_eq!(staged, gpaths.bin_install_dir.join(bin_name));
+        assert!(act.is_some());
+        assert_eq!(fs::read(&staged).unwrap(), b"binary-v1");
+
+        // Re-staging overwrites existing binary cleanly without leftover tmp/backup files
+        fs::write(&src_bin, b"binary-v2").unwrap();
+        let (staged2, act2, _warnings2) =
+            ensure_permanent_global_binary(&src_bin, &gpaths, false).unwrap();
+        assert_eq!(staged2, staged);
+        assert!(act2.is_some());
+        assert_eq!(fs::read(&staged2).unwrap(), b"binary-v2");
+
+        let leftovers: Vec<String> = fs::read_dir(&gpaths.bin_install_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".olem-bin-tmp-") || n.contains(".old"))
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected leftovers: {leftovers:?}");
     }
 }

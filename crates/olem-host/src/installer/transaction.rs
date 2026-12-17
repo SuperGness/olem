@@ -332,10 +332,11 @@ fn finish_replace<T>(
     let result = staged.and_then(|value| {
         // Check the live file after staging to catch edits made while the replacement was written.
         verify()?;
-        fs::rename(temp, path).with_context(|| format!("failed to replace {}", path.display()))?;
+        olem_proto::rename_with_windows_retry(temp, path)
+            .with_context(|| format!("failed to replace {}", path.display()))?;
         Ok(value)
     });
-    result.map_err(|cause| match fs::remove_file(temp) {
+    result.map_err(|cause| match olem_proto::remove_file_with_windows_retry(temp) {
         Ok(()) => cause,
         Err(err) if err.kind() == ErrorKind::NotFound => cause,
         Err(err) => cause.context(format!(

@@ -108,6 +108,7 @@ pub enum KeyAction {
     SelectDetected,
     Confirm,
     Cancel,
+    #[cfg_attr(windows, allow(dead_code))]
     Ignore,
 }
 
@@ -398,25 +399,37 @@ pub fn is_interactive_setup_terminal() -> bool {
     if env_is_truthy("CI") || env_is_truthy("OLEM_NON_INTERACTIVE") {
         return false;
     }
-    if !io::stdout().is_terminal() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        io::stdin().is_terminal()
-            || std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/tty")
-                .is_ok()
-    }
     #[cfg(windows)]
     {
-        io::stdin().is_terminal()
+        if io::stdout().is_terminal() && io::stdin().is_terminal() {
+            return true;
+        }
+        // Git Bash / MSYS2 mintty emulates PTYs over named pipes so `IsTerminal` returns false;
+        // allow falling back to the numbered interactive prompt there.
+        let is_mintty = std::env::var_os("MSYSTEM").is_some_and(|v| !v.is_empty())
+            || std::env::var("TERM_PROGRAM")
+                .ok()
+                .is_some_and(|v| v.eq_ignore_ascii_case("mintty"));
+        return is_mintty;
     }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(windows))]
     {
-        false
+        if !io::stdout().is_terminal() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            io::stdin().is_terminal()
+                || std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/tty")
+                    .is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 }
 
@@ -833,6 +846,8 @@ mod windows_tty {
     const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
     const ENABLE_LINE_INPUT: u32 = 0x0002;
     const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+    const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001;
     const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
     const KEY_EVENT: u16 = 0x0001;
     const VK_RETURN: u16 = 0x0D;
@@ -902,8 +917,12 @@ mod windows_tty {
                     return None;
                 }
                 let raw_in = orig_in_mode
-                    & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
-                let vt_out = orig_out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+                    & !(ENABLE_LINE_INPUT
+                        | ENABLE_ECHO_INPUT
+                        | ENABLE_PROCESSED_INPUT
+                        | ENABLE_VIRTUAL_TERMINAL_INPUT);
+                let vt_out =
+                    orig_out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
                 if SetConsoleMode(out_handle, vt_out) == 0 {
                     return None;
                 }
@@ -1012,8 +1031,11 @@ mod windows_tty {
             write!(stdout, "\x1b[{rendered_lines}A\r\x1b[J")?;
             stdout.flush()?;
         }
-        drop(guard);
+        // Keep VT output mode active while printing the colored summary on legacy conhost.exe.
+        let _ = stdout.write_all(b"\x1b[?25h");
+        let _ = stdout.flush();
         print_final_summary(&mut stdout, &outcome, state, use_color)?;
+        drop(guard);
         Ok(Some(outcome))
     }
 }
