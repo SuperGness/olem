@@ -23,8 +23,36 @@ const SOFT_SOLO_OUTLINE_PER_FILE_BYTES: usize = 3_500;
 const SOFT_SOLO_OUTLINE_TOTAL_BYTES: usize = 12_000;
 const SOFT_MIXED_WHOLE_FILE_BYTES: usize = 8 * 1024;
 const SOFT_MIXED_WHOLE_TOTAL_BYTES: usize = 16 * 1024;
+const SOFT_BATCH_WHOLE_TOTAL_MAX_BYTES: usize = 36 * 1024;
 const SOFT_SOLO_WHOLE_FILE_BYTES: usize = 24 * 1024;
 const SOFT_CONVERTED_OUTLINE_BUDGET_BYTES: usize = 1_800;
+
+/// Returns `(single_file_limit, batch_total_limit)` for unranged whole-file soft outline conversion.
+/// Solo reads keep the `24 KB` guard; mixed discovery+read calls keep tight `8 KB / 16 KB` limits;
+/// pure multi-file batch reads scale with `slice_budget` up to `36 KB` total (`<= 24 KB` per file)
+/// so large-window hosts avoid unnecessary pagination while small-window hosts stay unchanged.
+fn whole_file_soft_limits(has_qo: bool, real_count: usize, slice_budget: usize) -> (usize, usize) {
+    if !has_qo && real_count <= 1 {
+        return (SOFT_SOLO_WHOLE_FILE_BYTES, SOFT_SOLO_WHOLE_FILE_BYTES);
+    }
+    if has_qo {
+        return (SOFT_MIXED_WHOLE_FILE_BYTES, SOFT_MIXED_WHOLE_TOTAL_BYTES);
+    }
+    let total_limit = (slice_budget.saturating_mul(3) / 4)
+        .min(SOFT_BATCH_WHOLE_TOTAL_MAX_BYTES)
+        .max(SOFT_MIXED_WHOLE_TOTAL_BYTES.min(slice_budget));
+    let single_limit = (total_limit.saturating_mul(2) / 3)
+        .clamp(SOFT_MIXED_WHOLE_FILE_BYTES, SOFT_SOLO_WHOLE_FILE_BYTES)
+        .min(total_limit);
+    (single_limit, total_limit)
+}
+
+fn suggested_outline_read_end(total_lines: usize, raw_bytes: usize, follow_budget: usize) -> usize {
+    let total = total_lines.max(1);
+    let avg_line_bytes = (raw_bytes / total).max(24);
+    let target_bytes = (follow_budget.saturating_mul(3) / 4).max(1_600);
+    (target_bytes / avg_line_bytes).clamp(20, 600).min(total)
+}
 
 #[derive(Default)]
 struct ByteCounter(usize);
@@ -206,10 +234,10 @@ fn outline_prefix_mask_text_len(
         }
     }
     if total_lines >= 200 {
-        let sample_end = total_lines.clamp(1, 80);
+        let sample_end = total_lines.clamp(1, 200);
         let _ = write!(
             out,
-            "\n  [Tip: read spans via read_files \"{path}#Symbol\" or \"{path}:1-{sample_end}\"]"
+            "\n  [Tip: read spans via read_files \"{path}#Symbol\", \"{path}:1-{sample_end}\", or \"{path}?full\"]"
         );
     }
     out.0
@@ -1135,12 +1163,25 @@ impl OlemEngine {
             .shortcut
             .as_ref()
             .map_or(st.slice.content.len(), |sc| sc.estimated_content_bytes);
-        let sample_end = st.slice.total_lines.clamp(1, 80);
+        let follow_budget = plan.batch_budget.min(DEFAULT_SLICE_INLINE_CAP_BYTES);
+        let fits_single_followup = st.effective_len() <= follow_budget;
+        let sample_end = if fits_single_followup {
+            st.slice.total_lines.max(1)
+        } else {
+            suggested_outline_read_end(st.slice.total_lines, raw_bytes, follow_budget)
+        };
         let note = ExploreResultItem::Note {
-            text: format!(
-                "[{path}: full file is {}L ({raw_bytes} B) > inline budget — outline shown instead; read spans with \"{path}:1-{sample_end}\" or \"{path}#Symbol\"]",
-                st.slice.total_lines
-            ),
+            text: if fits_single_followup {
+                format!(
+                    "[{path}: full file is {}L ({raw_bytes} B) > soft cap — outline shown instead; read \"{path}#Symbol\", \"{path}:1-{sample_end}\", or \"{path}?full\"]",
+                    st.slice.total_lines
+                )
+            } else {
+                format!(
+                    "[{path}: full file is {}L ({raw_bytes} B) > inline budget — outline shown instead; read spans with \"{path}:1-{sample_end}\" or \"{path}#Symbol\"]",
+                    st.slice.total_lines
+                )
+            },
         };
         let note_cost = explore_item_text_len(&note) + JOIN_BYTES;
         let (trimmed, trim) = degrade_outline(&outline, outline_budget_fn(note_cost), pin_hints);
@@ -1227,7 +1268,6 @@ impl OlemEngine {
         let shortcuts_ref = pending.as_ref().map(|p| &p.whole_file_shortcuts);
         let unranged_ref = pending.as_ref().map(|p| &p.unranged_whole_file_indices);
         let (mut fixed, mut d_n, mut d_s) = (0usize, 0usize, 0usize);
-        let mut has_soft_oversized_whole_file = false;
         let has_qo = has_queries_or_outlines(&resp.results, None);
         for item in &resp.results {
             match item {
@@ -1241,6 +1281,26 @@ impl OlemEngine {
                         .sum::<usize>();
                 }
                 ExploreResultItem::Slices { slices } => {
+                    for (idx, s) in slices.iter().enumerate() {
+                        let sc = shortcuts_ref.and_then(|m| m.get(&idx));
+                        let len = effective_slice_section_len(s, sc) + JOIN_BYTES;
+                        if sc.is_some() || is_real_slice(s) {
+                            d_s += len;
+                        } else {
+                            fixed += len;
+                        }
+                    }
+                }
+                other => fixed += section_total(other),
+            }
+        }
+        let mut has_soft_oversized_whole_file = false;
+        if economic_budget {
+            let est_slice_budget = budget
+                .saturating_sub(fixed + d_n)
+                .min(DEFAULT_SLICE_INLINE_CAP_BYTES);
+            for item in &resp.results {
+                if let ExploreResultItem::Slices { slices } = item {
                     let real_count = slices
                         .iter()
                         .enumerate()
@@ -1248,35 +1308,24 @@ impl OlemEngine {
                             shortcuts_ref.and_then(|m| m.get(idx)).is_some() || is_real_slice(s)
                         })
                         .count();
-                    let mixed = has_qo || real_count > 1;
-                    let single_limit = if mixed {
-                        SOFT_MIXED_WHOLE_FILE_BYTES
-                    } else {
-                        SOFT_SOLO_WHOLE_FILE_BYTES
-                    };
+                    let (single_limit, total_limit) =
+                        whole_file_soft_limits(has_qo, real_count, est_slice_budget);
                     let mut cum_whole = 0usize;
                     for (idx, s) in slices.iter().enumerate() {
                         let sc = shortcuts_ref.and_then(|m| m.get(&idx));
-                        let len = effective_slice_section_len(s, sc) + JOIN_BYTES;
-                        if sc.is_some() || is_real_slice(s) {
-                            d_s += len;
-                            if economic_budget
-                                && unranged_ref.is_some_and(|set| set.contains(&idx))
-                                && is_whole_file(s, s.end_line)
-                            {
-                                cum_whole += len;
-                                if len > single_limit
-                                    || (mixed && cum_whole > SOFT_MIXED_WHOLE_TOTAL_BYTES)
-                                {
-                                    has_soft_oversized_whole_file = true;
-                                }
+                        if (sc.is_some() || is_real_slice(s))
+                            && unranged_ref.is_some_and(|set| set.contains(&idx))
+                            && is_whole_file(s, s.end_line)
+                        {
+                            let len = effective_slice_section_len(s, sc) + JOIN_BYTES;
+                            cum_whole += len;
+                            if len > single_limit || cum_whole > total_limit {
+                                has_soft_oversized_whole_file = true;
+                                break;
                             }
-                        } else {
-                            fixed += len;
                         }
                     }
                 }
-                other => fixed += section_total(other),
             }
         }
         if !has_soft_oversized_whole_file
@@ -1382,8 +1431,8 @@ impl OlemEngine {
             })
             .collect();
 
-        let mixed_batch = has_queries_or_outlines(&base, Some(slices_pos))
-            || states.iter().filter(|s| s.real).count() > 1;
+        let has_qo = has_queries_or_outlines(&base, Some(slices_pos));
+        let real_count = states.iter().filter(|s| s.real).count();
         let fixed = base
             .iter()
             .enumerate()
@@ -1449,11 +1498,8 @@ impl OlemEngine {
         };
 
         if economic_budget {
-            let single_limit = if mixed_batch {
-                SOFT_MIXED_WHOLE_FILE_BYTES
-            } else {
-                SOFT_SOLO_WHOLE_FILE_BYTES
-            };
+            let (single_limit, total_limit) =
+                whole_file_soft_limits(has_qo, real_count, slice_budget);
             let mut cum_whole = 0usize;
             for i in 0..plan.states.len() {
                 documents.check_cancelled()?;
@@ -1462,9 +1508,7 @@ impl OlemEngine {
                     continue;
                 }
                 let eff = st.effective_len();
-                if eff <= single_limit
-                    && !(mixed_batch && cum_whole + eff > SOFT_MIXED_WHOLE_TOTAL_BYTES)
-                {
+                if eff <= single_limit && cum_whole + eff <= total_limit {
                     cum_whole += eff;
                     continue;
                 }
@@ -2030,5 +2074,63 @@ mod tests {
             started.elapsed()
         );
         assert!(result.symbols.is_empty() || outline_text_len(&result) <= target);
+    }
+
+    #[test]
+    fn whole_file_soft_limits_scale_only_for_pure_batch_reads() {
+        // Solo reads keep 24 KB across all hosts
+        assert_eq!(
+            whole_file_soft_limits(false, 1, olem_proto::CLAUDE_TOTAL_INLINE_CAP_BYTES),
+            (SOFT_SOLO_WHOLE_FILE_BYTES, SOFT_SOLO_WHOLE_FILE_BYTES)
+        );
+        // Mixed discovery + read keeps tight 8 KB / 16 KB across all hosts
+        assert_eq!(
+            whole_file_soft_limits(true, 3, olem_proto::CLAUDE_TOTAL_INLINE_CAP_BYTES),
+            (SOFT_MIXED_WHOLE_FILE_BYTES, SOFT_MIXED_WHOLE_TOTAL_BYTES)
+        );
+        // Pure batch read on small hosts stays bounded by host slice budget
+        let (dsh_single, dsh_total) =
+            whole_file_soft_limits(false, 3, olem_proto::DSH_TOTAL_INLINE_CAP_BYTES);
+        assert_eq!(dsh_total, olem_proto::DSH_TOTAL_INLINE_CAP_BYTES);
+        assert_eq!(dsh_single, olem_proto::DSH_TOTAL_INLINE_CAP_BYTES);
+
+        let (agy_single, agy_total) =
+            whole_file_soft_limits(false, 3, olem_proto::AGY_TOTAL_INLINE_CAP_BYTES);
+        assert_eq!(agy_total, olem_proto::AGY_TOTAL_INLINE_CAP_BYTES);
+        assert_eq!(agy_single, SOFT_MIXED_WHOLE_FILE_BYTES);
+
+        // Pure batch read on large hosts scales up smoothly
+        let (codex_single, codex_total) =
+            whole_file_soft_limits(false, 3, olem_proto::CODEX_TOTAL_INLINE_CAP_BYTES);
+        assert_eq!(codex_total, 22_500);
+        assert_eq!(codex_single, 15_000);
+
+        let (claude_single, claude_total) =
+            whole_file_soft_limits(false, 3, olem_proto::CLAUDE_TOTAL_INLINE_CAP_BYTES);
+        assert_eq!(claude_total, 34_500);
+        assert_eq!(claude_single, 23_000);
+
+        let (auto_single, auto_total) =
+            whole_file_soft_limits(false, 3, olem_proto::DEFAULT_SLICE_INLINE_CAP_BYTES);
+        assert_eq!(auto_total, SOFT_BATCH_WHOLE_TOTAL_MAX_BYTES);
+        assert_eq!(auto_single, SOFT_SOLO_WHOLE_FILE_BYTES);
+    }
+
+    #[test]
+    fn suggested_outline_read_end_scales_with_host_budget_and_line_width() {
+        // Normal 60 B/line file on Claude (46 KB) suggests ~575 lines, not 80
+        let claude_page =
+            suggested_outline_read_end(1_500, 90_000, olem_proto::CLAUDE_TOTAL_INLINE_CAP_BYTES);
+        assert!((500..=600).contains(&claude_page), "got {claude_page}");
+
+        // Normal 40 B/line file on AGY (9.5 KB) suggests ~178 lines (< 9.5 KB)
+        let agy_page =
+            suggested_outline_read_end(400, 16_000, olem_proto::AGY_TOTAL_INLINE_CAP_BYTES);
+        assert!((150..=200).contains(&agy_page), "got {agy_page}");
+
+        // Wide 200 B/line file on AGY shrinks safely instead of overshooting
+        let wide_agy_page =
+            suggested_outline_read_end(400, 80_000, olem_proto::AGY_TOTAL_INLINE_CAP_BYTES);
+        assert!((20..=45).contains(&wide_agy_page), "got {wide_agy_page}");
     }
 }

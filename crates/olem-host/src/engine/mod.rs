@@ -1515,10 +1515,26 @@ fn parse_line_range_token(token: &str) -> Option<(usize, usize)> {
         .map(|n| (n, n))
 }
 
+fn strip_read_file_query_flags(spec: &str) -> (&str, bool, bool) {
+    let Some((base, query)) = spec.rsplit_once('?') else {
+        return (spec, false, false);
+    };
+    if base.is_empty() || query.is_empty() {
+        return (spec, false, false);
+    }
+    let (mut fresh, mut full) = (false, false);
+    for token in query.split('&') {
+        match token {
+            "fresh" => fresh = true,
+            "full" => full = true,
+            _ => return (spec, false, false),
+        }
+    }
+    (base, fresh, full)
+}
+
 pub(crate) fn parse_read_file_spec(spec: &str) -> SliceRequest {
-    let (spec_clean, fresh) = spec
-        .strip_suffix("?fresh")
-        .map_or((spec, false), |s| (s, true));
+    let (spec_clean, fresh, full) = strip_read_file_query_flags(spec);
     if let Some((path, frag)) = spec_clean.rsplit_once('#')
         && !path.is_empty()
         && !frag.is_empty()
@@ -1530,6 +1546,7 @@ pub(crate) fn parse_read_file_spec(spec: &str) -> SliceRequest {
                 end_line: Some(e),
                 symbol: None,
                 fresh,
+                full,
                 ..Default::default()
             },
             None => SliceRequest {
@@ -1538,6 +1555,7 @@ pub(crate) fn parse_read_file_spec(spec: &str) -> SliceRequest {
                 end_line: None,
                 symbol: Some(frag.into()),
                 fresh,
+                full,
                 ..Default::default()
             },
         };
@@ -1551,6 +1569,7 @@ pub(crate) fn parse_read_file_spec(spec: &str) -> SliceRequest {
             end_line: Some(e),
             symbol: None,
             fresh,
+            full,
             ..Default::default()
         };
     }
@@ -1560,6 +1579,7 @@ pub(crate) fn parse_read_file_spec(spec: &str) -> SliceRequest {
         end_line: None,
         symbol: None,
         fresh,
+        full,
         ..Default::default()
     }
 }

@@ -85,6 +85,8 @@ pub struct SliceRequest {
     pub symbol: Option<String>,
     #[serde(default)]
     pub fresh: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub full: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_whole_file_lines: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -665,6 +665,20 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                     take_alias(obj, "path", "file");
                     take_alias(obj, "start_line", "start");
                     take_alias(obj, "end_line", "end");
+                    fn append_read_file_flag(spec: &mut String, flag: &str) {
+                        if let Some((_, query)) = spec.rsplit_once('?')
+                            && !query.is_empty()
+                            && query.split('&').all(|t| matches!(t, "fresh" | "full"))
+                        {
+                            if !query.split('&').any(|t| t == flag) {
+                                spec.push('&');
+                                spec.push_str(flag);
+                            }
+                            return;
+                        }
+                        spec.push('?');
+                        spec.push_str(flag);
+                    }
                     check_keys(
                         obj,
                         &[
@@ -677,11 +691,13 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                             "end_line",
                             "symbol",
                             "fresh",
+                            "full",
                         ],
                         &format!("queries[{i}]"),
                         EX,
                     )?;
                     let fresh_flag = obj.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+                    let full_flag = obj.get("full").and_then(Value::as_bool).unwrap_or(false);
                     let has_slice_opts = obj.contains_key("start_line")
                         || obj.contains_key("end_line")
                         || obj.contains_key("symbol");
@@ -690,7 +706,7 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                         .any(|k| obj.get(*k).is_some_and(Value::is_array));
                     if has_slice_opts && !has_multi_paths {
                         let mut sobj = JsonObject::new();
-                        for k in ["path", "start_line", "end_line", "symbol", "fresh"] {
+                        for k in ["path", "start_line", "end_line", "symbol", "fresh", "full"] {
                             if let Some(v) = obj.get(k) {
                                 sobj.insert(k.into(), v.clone());
                             }
@@ -702,11 +718,13 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                             if s.is_empty() {
                                 return;
                             }
-                            let spec = if fresh_flag && !s.contains("?fresh") && !s.contains("&fresh") {
-                                format!("{s}?fresh")
-                            } else {
-                                s.to_string()
-                            };
+                            let mut spec = s.to_string();
+                            if fresh_flag {
+                                append_read_file_flag(&mut spec, "fresh");
+                            }
+                            if full_flag {
+                                append_read_file_flag(&mut spec, "full");
+                            }
                             lifted_files.push(Value::String(spec));
                         };
                         if let Some(p) = obj.get("path").and_then(Value::as_str) {
@@ -745,34 +763,44 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                     args.remove("queries");
                 }
             }
-            if let Some(top_fresh) = args.remove("fresh") {
-                match top_fresh {
-                    Value::Null | Value::Bool(false) => {}
-                    Value::Bool(true) => {
-                        if let Some(Value::Array(rf)) = args.get_mut("read_files") {
-                            for item in rf.iter_mut() {
-                                if let Value::String(s) = item
-                                    && !s.contains("?fresh")
-                                    && !s.contains("&fresh")
-                                {
-                                    s.push_str("?fresh");
+            for flag in ["fresh", "full"] {
+                if let Some(top_flag) = args.remove(flag) {
+                    match top_flag {
+                        Value::Null | Value::Bool(false) => {}
+                        Value::Bool(true) => {
+                            if let Some(Value::Array(rf)) = args.get_mut("read_files") {
+                                for item in rf.iter_mut() {
+                                    if let Value::String(s) = item {
+                                        if let Some((_, query)) = s.rsplit_once('?')
+                                            && !query.is_empty()
+                                            && query.split('&').all(|t| matches!(t, "fresh" | "full"))
+                                        {
+                                            if !query.split('&').any(|t| t == flag) {
+                                                s.push('&');
+                                                s.push_str(flag);
+                                            }
+                                        } else {
+                                            s.push('?');
+                                            s.push_str(flag);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(Value::Array(rs)) = args.get_mut("read_slices") {
+                                for item in rs.iter_mut() {
+                                    if let Some(sobj) = item.as_object_mut() {
+                                        sobj.entry(flag).or_insert(Value::Bool(true));
+                                    }
                                 }
                             }
                         }
-                        if let Some(Value::Array(rs)) = args.get_mut("read_slices") {
-                            for item in rs.iter_mut() {
-                                if let Some(sobj) = item.as_object_mut() {
-                                    sobj.entry("fresh").or_insert(Value::Bool(true));
-                                }
-                            }
+                        _ => {
+                            return Err(fail_fast_err(
+                                "E_INVALID_ARGS",
+                                &format!("top-level '{flag}' in olem_explore must be a boolean"),
+                                EX,
+                            ));
                         }
-                    }
-                    _ => {
-                        return Err(fail_fast_err(
-                            "E_INVALID_ARGS",
-                            "top-level 'fresh' in olem_explore must be a boolean",
-                            EX,
-                        ));
                     }
                 }
             }
@@ -1611,7 +1639,7 @@ pub fn tool_definitions_with_options(
         ),
         (
             "read_files".into(),
-            json!({ "type": "array", "description": "path[:s-e|#Sym][?fresh]", "items": { "type": "string" } }),
+            json!({ "type": "array", "description": "path[:s-e|#Sym][?fresh|full]", "items": { "type": "string" } }),
         ),
     ]);
     if sidecar_active {
@@ -2646,10 +2674,11 @@ fn write_outline_section<W: fmt::Write + ?Sized>(
         *tip_emitted = true;
         write!(
             out,
-            "\n  [Tip: read spans via read_files \"{}#Symbol\" or \"{}:1-{}\"]",
+            "\n  [Tip: read spans via read_files \"{}#Symbol\", \"{}:1-{}\", or \"{}?full\"]",
             o.path,
             o.path,
-            o.total_lines.clamp(1, 80)
+            o.total_lines.clamp(1, 200),
+            o.path
         )?;
     }
     Ok(())
@@ -9038,6 +9067,209 @@ mod tests {
         let imp_n: ImpactRequest = serde_json::from_value(Value::Object(imp_null)).unwrap();
         assert_eq!(imp_n.symbols, vec!["my_fn"]);
         assert_eq!(imp_n.paths, vec!["src/lib.rs"]);
+    }
+
+    #[test]
+    fn parse_and_normalize_read_file_full_and_fresh_flags() {
+        let s1 = crate::engine::parse_read_file_spec("src/a.ts?full");
+        assert_eq!(s1.path, "src/a.ts");
+        assert!(!s1.fresh && s1.full);
+
+        let s2 = crate::engine::parse_read_file_spec("src/a.ts?full&fresh");
+        assert_eq!(s2.path, "src/a.ts");
+        assert!(s2.fresh && s2.full);
+
+        let s3 = crate::engine::parse_read_file_spec("src/a.ts?fresh&full");
+        assert_eq!(s3.path, "src/a.ts");
+        assert!(s3.fresh && s3.full);
+
+        let s4 = crate::engine::parse_read_file_spec("src/a.ts?unknown");
+        assert_eq!(s4.path, "src/a.ts?unknown");
+        assert!(!s4.fresh && !s4.full);
+
+        // Top-level fresh + existing ?full merges with &fresh (idempotently)
+        let mut args = call_args(json!({
+            "read_files": ["src/a.ts?full", "src/b.ts?fresh"],
+            "fresh": true,
+            "full": true
+        }));
+        validate_and_prepare_mcp_args("olem_explore", &mut args).unwrap();
+        let req: ExploreRequest = serde_json::from_value(Value::Object(args)).unwrap();
+        assert_eq!(
+            req.read_files,
+            vec!["src/a.ts?full&fresh", "src/b.ts?fresh&full"]
+        );
+
+        // Lifted query read_file preserves both fresh and full flags
+        let mut lifted = call_args(json!({
+            "queries": [{ "kind": "read_file", "path": "src/c.ts", "fresh": true, "full": true }]
+        }));
+        validate_and_prepare_mcp_args("olem_explore", &mut lifted).unwrap();
+        let lifted_req: ExploreRequest = serde_json::from_value(Value::Object(lifted)).unwrap();
+        assert_eq!(lifted_req.read_files, vec!["src/c.ts?fresh&full"]);
+    }
+
+    #[tokio::test]
+    async fn adaptive_batch_soft_budget_dynamic_hints_and_full_flag_work_across_hosts() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"adaptive-budget-demo","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        // Three medium TS files (~10 KB each, total ~30 KB)
+        for name in ["alpha", "beta", "gamma"] {
+            let mut body = String::new();
+            for i in 1..=140 {
+                body.push_str(&format!(
+                    "export function {name}_fn_{i}(v: number): number {{ return v + {i}; }} // pad\n"
+                ));
+            }
+            std::fs::write(root.join(format!("src/{name}.ts")), body).unwrap();
+        }
+        // One long TS file (~31 KB: > 24 KB solo soft cap, <= 46 KB Claude inline cap)
+        let mut long_body = String::new();
+        for i in 1..=420 {
+            long_body.push_str(&format!(
+                "export function long_fn_{i}(v: number): number {{ return v * {i}; }} // padding\n"
+            ));
+        }
+        std::fs::write(root.join("src/long.ts"), &long_body).unwrap();
+
+        // One huge TS file (~66 KB: exceeds Claude 46 KB inline cap)
+        let mut huge_body = String::new();
+        for i in 1..=900 {
+            huge_body.push_str(&format!(
+                "export function huge_fn_{i}(v: number): number {{ return v + {i}; }} // padding\n"
+            ));
+        }
+        std::fs::write(root.join("src/huge.ts"), &huge_body).unwrap();
+
+        // 1. Claude pure 3-file batch read returns all 3 full slices in 1 call (no outline downgrade)
+        let claude = OlemMcpServer::direct_with_options(
+            OlemEngine::open(root).unwrap(),
+            OlemMode::Full,
+            HostKind::Claude,
+        );
+        let McpCallOutcome::Ok(batch_resp) = claude
+            .handle_tool_call(
+                "olem_explore",
+                call_args(json!({
+                    "read_files": ["src/alpha.ts", "src/beta.ts", "src/gamma.ts"]
+                })),
+            )
+            .await
+        else {
+            panic!("expected Ok for Claude 3-file batch read");
+        };
+        assert!(batch_resp.len() <= olem_proto::CLAUDE_TOTAL_INLINE_CAP_BYTES);
+        assert!(
+            !batch_resp.contains("outline shown instead"),
+            "3 medium files (~30 KB) must fit in one Claude pure batch call: {}",
+            &batch_resp[..batch_resp.len().min(600)]
+        );
+        assert!(
+            batch_resp.contains("alpha_fn_140")
+                && batch_resp.contains("beta_fn_140")
+                && batch_resp.contains("gamma_fn_140")
+        );
+
+        // 2. Mixed discovery + read (queries + read_files) still enforces tight 8 KB / 16 KB soft cap
+        let claude_mixed = OlemMcpServer::direct_with_options(
+            OlemEngine::open(root).unwrap(),
+            OlemMode::Full,
+            HostKind::Claude,
+        );
+        let McpCallOutcome::Ok(mixed_resp) = claude_mixed
+            .handle_tool_call(
+                "olem_explore",
+                call_args(json!({
+                    "queries": [{ "kind": "lexical", "pattern": "alpha_fn_1" }],
+                    "read_files": ["src/alpha.ts", "src/beta.ts", "src/gamma.ts"]
+                })),
+            )
+            .await
+        else {
+            panic!("expected Ok for Claude mixed explore");
+        };
+        assert!(
+            mixed_resp.contains("outline shown instead"),
+            "mixed discovery+read should still fold >8 KB bare files to outlines"
+        );
+
+        // 3. Long solo file (~31 KB) bare read returns outline with single-call 1-420 & ?full hint
+        let McpCallOutcome::Ok(long_outline) = claude
+            .handle_tool_call(
+                "olem_explore",
+                call_args(json!({ "read_files": ["src/long.ts"] })),
+            )
+            .await
+        else {
+            panic!("expected Ok for long bare read");
+        };
+        assert!(long_outline.contains("=== Outline src/long.ts"));
+        assert!(
+            long_outline.contains("src/long.ts:1-420") && long_outline.contains("src/long.ts?full"),
+            "expected single-followup hint for soft-capped file, got: {long_outline}"
+        );
+        assert!(
+            !long_outline.contains("src/long.ts:1-80"),
+            "must not emit hardcoded 1-80 hint"
+        );
+
+        // 4. Same long file with ?full bypasses outline conversion and returns full source in 1 call
+        let McpCallOutcome::Ok(long_full) = claude
+            .handle_tool_call(
+                "olem_explore",
+                call_args(json!({ "read_files": ["src/long.ts?full"] })),
+            )
+            .await
+        else {
+            panic!("expected Ok for long ?full read");
+        };
+        assert!(long_full.len() <= olem_proto::CLAUDE_TOTAL_INLINE_CAP_BYTES);
+        assert!(!long_full.contains("=== Outline src/long.ts"));
+        assert!(long_full.contains("long_fn_1(") && long_full.contains("long_fn_420("));
+
+        // 5. Huge file (~66 KB > 46 KB Claude cap) with ?full uses shortcut head-prefix trim (no outline)
+        let McpCallOutcome::Ok(huge_full) = claude
+            .handle_tool_call(
+                "olem_explore",
+                call_args(json!({ "read_files": ["src/huge.ts?full"] })),
+            )
+            .await
+        else {
+            panic!("expected Ok for huge ?full read");
+        };
+        assert!(huge_full.len() <= olem_proto::CLAUDE_TOTAL_INLINE_CAP_BYTES);
+        assert!(!huge_full.contains("=== Outline src/huge.ts"));
+        assert!(huge_full.contains("huge_fn_1("));
+        assert!(huge_full.contains("continue with read_files="));
+
+        // 6. Small-window host (Antigravity 9.5 KB) stays strictly <= 9.5 KB with dynamic pagination hint
+        let agy = OlemMcpServer::direct_with_options(
+            OlemEngine::open(root).unwrap(),
+            OlemMode::Full,
+            HostKind::Agy,
+        );
+        let McpCallOutcome::Ok(agy_resp) = agy
+            .handle_tool_call(
+                "olem_explore",
+                call_args(json!({ "read_files": ["src/long.ts"] })),
+            )
+            .await
+        else {
+            panic!("expected Ok for AGY long bare read");
+        };
+        assert!(agy_resp.len() <= olem_proto::AGY_TOTAL_INLINE_CAP_BYTES);
+        assert!(agy_resp.contains("=== Outline src/long.ts"));
+        assert!(
+            agy_resp.contains("inline budget") && !agy_resp.contains("src/long.ts:1-80"),
+            "AGY outline hint should scale dynamically (> 80 lines), got: {agy_resp}"
+        );
     }
 
     #[tokio::test]

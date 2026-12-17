@@ -419,6 +419,7 @@ impl ExploreDocuments {
             bytes.len() <= MAX_EXPLORE_FILE_BYTES,
             "file exceeds explore execution byte limit"
         );
+        olem_proto::record_disk_read(bytes.len() as u64);
         if let Some(ref m) = self.metrics {
             m.files_read.fetch_add(1, Ordering::Relaxed);
             m.bytes_read
@@ -561,11 +562,14 @@ fn coalesce_same_call_slices(slices: Vec<SliceRequest>) -> Vec<SliceRequest> {
         .collect();
 
     let mut out: Vec<SliceRequest> = Vec::with_capacity(slices.len());
-    let mut seen_whole: HashSet<(String, bool)> = HashSet::new();
+    let mut seen_whole: HashMap<(String, bool), usize> = HashMap::new();
     for mut sr in slices {
         let key = (sr.path.clone(), sr.fresh);
         if is_whole(&sr) {
-            if seen_whole.insert(key) {
+            if let Some(&idx) = seen_whole.get(&key) {
+                out[idx].full |= sr.full;
+            } else {
+                seen_whole.insert(key, out.len());
                 out.push(sr);
             }
             continue;
@@ -2129,6 +2133,7 @@ impl OlemEngine {
                 req_path: String,
                 fresh: bool,
                 is_unranged_whole_file: bool,
+                allow_outline_conversion: bool,
                 canon_file: PathBuf,
                 hash: String,
                 document: Arc<ExploreDocument>,
@@ -2203,6 +2208,7 @@ impl OlemEngine {
                         req_path: req.path.clone(),
                         fresh: req.fresh,
                         is_unranged_whole_file: true,
+                        allow_outline_conversion: !req.full,
                         canon_file,
                         hash,
                         document,
@@ -2248,6 +2254,7 @@ impl OlemEngine {
                             req_path: req.path.clone(),
                             fresh: req.fresh,
                             is_unranged_whole_file: false,
+                            allow_outline_conversion: false,
                             canon_file: canon_file.clone(),
                             hash: hash.clone(),
                             document: Arc::clone(&document),
@@ -2304,6 +2311,7 @@ impl OlemEngine {
                 req_path: req.path.clone(),
                 fresh: req.fresh,
                 is_unranged_whole_file,
+                allow_outline_conversion: is_unranged_whole_file && !req.full,
                 canon_file,
                 hash,
                 document,
@@ -2359,6 +2367,7 @@ impl OlemEngine {
                                         req_path: found_rel.clone(),
                                         fresh: req.fresh,
                                         is_unranged_whole_file: false,
+                                        allow_outline_conversion: false,
                                         canon_file: found_canon.clone(),
                                         hash: target_doc.hash.clone(),
                                         document: target_doc,
@@ -2480,6 +2489,7 @@ impl OlemEngine {
                     req_path,
                     fresh,
                     is_unranged_whole_file,
+                    allow_outline_conversion,
                     canon_file,
                     hash,
                     document,
@@ -2545,8 +2555,10 @@ impl OlemEngine {
                         }
                         candidates.insert(out.len(), ranges);
                     }
-                    if is_unranged_whole_file {
+                    if allow_outline_conversion {
                         plan.unranged_whole_file_indices.insert(out.len());
+                    }
+                    if is_unranged_whole_file {
                         let estimated_content_bytes =
                             estimate_whole_file_formatted_bytes(&document);
                         if candidates.get(&out.len()).is_none_or(Vec::is_empty)
