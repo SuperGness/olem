@@ -473,6 +473,7 @@ struct TargetPlatform {
 
 fn detect_target_platform() -> Result<TargetPlatform> {
     let os = std::env::consts::OS;
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut arch = std::env::consts::ARCH;
 
     // On Apple Silicon running inside x86_64 Rosetta, prefer native arm64 binary
@@ -585,16 +586,17 @@ fn resolve_latest_release_tag(repo: &str) -> Result<SemVer> {
             }
         }
     } else if let Some(wget) = find_executable_in_path("wget") {
-        let out = Command::new(&wget)
-            .args([
-                "--server-response",
-                "--max-redirect=5",
-                "--timeout=15",
-                "-O",
-                dev_null_path(),
-                &latest_url,
-            ])
-            .output();
+        let mut cmd = Command::new(&wget);
+        cmd.args([
+            "--server-response",
+            "--max-redirect=5",
+            "--timeout=15",
+            "-O",
+            dev_null_path(),
+            &latest_url,
+        ]);
+        olem_proto::configure_no_window_std(&mut cmd, false);
+        let out = cmd.output();
         if let Ok(o) = out {
             let stderr = String::from_utf8_lossy(&o.stderr);
             if let Some(loc) = stderr
@@ -690,7 +692,9 @@ fn fetch_text_api(url: &str) -> Result<String> {
     #[cfg(windows)]
     {
         let script = format!(
-            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             $ProgressPreference = 'SilentlyContinue'; \
+             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; \
              $h = @{{ 'User-Agent' = 'olem/{}'; 'Accept' = 'application/vnd.github+json' }}; \
              if ($env:GITHUB_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:GITHUB_TOKEN }} \
              elseif ($env:GH_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:GH_TOKEN }}; \
@@ -775,8 +779,13 @@ fn download_file(url: &str, dest: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         let script = format!(
-            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-             Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing -TimeoutSec 180",
+            "$ProgressPreference = 'SilentlyContinue'; \
+             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; \
+             $h = @{{ 'User-Agent' = 'olem/{}' }}; \
+             if ($env:GITHUB_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:GITHUB_TOKEN }} \
+             elseif ($env:GH_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:GH_TOKEN }}; \
+             Invoke-WebRequest -Uri '{}' -OutFile '{}' -Headers $h -UseBasicParsing -TimeoutSec 180",
+            env!("CARGO_PKG_VERSION"),
             url.replace('\'', "''"),
             dest.to_string_lossy().replace('\'', "''")
         );
@@ -814,11 +823,32 @@ fn download_file(url: &str, dest: &Path) -> Result<()> {
     }
 }
 
+fn find_tar_bin() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        // Prefer Windows built-in bsdtar (`%SystemRoot%\System32\tar.exe`) over GNU tar from
+        // Git/MSYS2, which misinterprets `C:\...` drive letters as remote host specs.
+        for key in ["SystemRoot", "WINDIR"] {
+            if let Some(root) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+                let sys_tar = PathBuf::from(root).join("System32").join("tar.exe");
+                if sys_tar.is_file() {
+                    return Some(sys_tar);
+                }
+            }
+        }
+        let default_sys_tar = PathBuf::from(r"C:\Windows\System32\tar.exe");
+        if default_sys_tar.is_file() {
+            return Some(default_sys_tar);
+        }
+    }
+    find_executable_in_path("tar")
+}
+
 fn extract_archive(archive: &Path, extract_dir: &Path, is_zip: bool) -> Result<()> {
     fs::create_dir_all(extract_dir)?;
     if is_zip {
         // Windows 10/11 includes bsdtar (`tar.exe`) which extracts .zip reliably and fast.
-        if let Some(tar_bin) = find_executable_in_path("tar") {
+        if let Some(tar_bin) = find_tar_bin() {
             let mut cmd = Command::new(&tar_bin);
             cmd.arg("-xf").arg(archive).arg("-C").arg(extract_dir);
             olem_proto::configure_no_window_std(&mut cmd, false);
@@ -865,15 +895,12 @@ fn extract_archive(archive: &Path, extract_dir: &Path, is_zip: bool) -> Result<(
             bail!("unable to extract .zip archive (install 'unzip' or provide a .tar.gz archive)");
         }
     } else {
-        let tar_bin = find_executable_in_path("tar")
+        let tar_bin = find_tar_bin()
             .ok_or_else(|| anyhow::anyhow!("required command 'tar' was not found in PATH"))?;
-        let out = Command::new(&tar_bin)
-            .arg("-xzf")
-            .arg(archive)
-            .arg("-C")
-            .arg(extract_dir)
-            .output()
-            .context("failed to spawn tar")?;
+        let mut cmd = Command::new(&tar_bin);
+        cmd.arg("-xzf").arg(archive).arg("-C").arg(extract_dir);
+        olem_proto::configure_no_window_std(&mut cmd, false);
+        let out = cmd.output().context("failed to spawn tar")?;
         if !out.status.success() {
             bail!(
                 "tar extraction failed: {}",
@@ -934,8 +961,12 @@ fn probe_dir_writable(dest_dir: &Path) -> Result<()> {
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            #[cfg(windows)]
+            let hint = "Run your terminal as Administrator";
+            #[cfg(not(windows))]
+            let hint = "Re-run with elevated permissions (e.g. sudo)";
             bail!(
-                "permission denied writing to '{}'. Re-run with elevated permissions (e.g. sudo) or specify a writable path via `--binary`.",
+                "permission denied writing to '{}'. {hint} or specify a writable path via `--binary`.",
                 dest_dir.display()
             );
         }
@@ -1097,11 +1128,17 @@ fn prepare_staged_binary(src: &Path, dest_bin: &Path) -> Result<(PathBuf, TempFi
 fn swap_binary_atomic(staged_path: &Path, dest_bin: &Path, mut guard: TempFileGuard) -> Result<()> {
     #[cfg(windows)]
     {
-        let backup = PathBuf::from(format!("{}.old", dest_bin.display()));
-        let _ = fs::remove_file(&backup);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let backup = PathBuf::from(format!(
+            "{}.old.{}.{nanos}",
+            dest_bin.display(),
+            std::process::id()
+        ));
         let had_existing = dest_bin.exists();
         if had_existing {
-            fs::rename(dest_bin, &backup).with_context(|| {
+            olem_proto::rename_with_windows_retry(dest_bin, &backup).with_context(|| {
                 format!(
                     "failed to move current binary '{}' aside to '{}' before replacement",
                     dest_bin.display(),
@@ -1109,9 +1146,9 @@ fn swap_binary_atomic(staged_path: &Path, dest_bin: &Path, mut guard: TempFileGu
                 )
             })?;
         }
-        if let Err(err) = fs::rename(staged_path, dest_bin) {
+        if let Err(err) = olem_proto::rename_with_windows_retry(staged_path, dest_bin) {
             if had_existing {
-                let _ = fs::rename(&backup, dest_bin);
+                let _ = olem_proto::rename_with_windows_retry(&backup, dest_bin);
             }
             return Err(err).with_context(|| {
                 format!(
@@ -1121,8 +1158,9 @@ fn swap_binary_atomic(staged_path: &Path, dest_bin: &Path, mut guard: TempFileGu
             });
         }
         guard.disarm();
-        // Best-effort cleanup; if currently running on Windows, `.old` is removed on next update/uninstall.
-        let _ = fs::remove_file(&backup);
+        // Best-effort cleanup; if currently running on Windows, `.old*` is swept on next update/uninstall.
+        let _ = olem_proto::remove_file_with_windows_retry(&backup);
+        cleanup_stale_windows_backup(dest_bin);
         Ok(())
     }
 
@@ -1138,9 +1176,20 @@ fn swap_binary_atomic(staged_path: &Path, dest_bin: &Path, mut guard: TempFileGu
 fn cleanup_stale_windows_backup(dest_bin: &Path) {
     #[cfg(windows)]
     {
-        let backup = PathBuf::from(format!("{}.old", dest_bin.display()));
-        if backup.exists() {
-            let _ = fs::remove_file(&backup);
+        if let (Some(parent), Some(base_name)) = (
+            dest_bin.parent(),
+            dest_bin.file_name().and_then(|n| n.to_str()),
+        ) {
+            let old_prefix = format!("{base_name}.old");
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str()
+                        && name.starts_with(&old_prefix)
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
         }
     }
     #[cfg(not(windows))]
@@ -1161,6 +1210,7 @@ fn refresh_configured_hosts(
             .unwrap_or("full")
             .to_string();
         let mut cmd = Command::new(new_binary);
+        olem_proto::configure_no_window_std(&mut cmd, false);
         if let Some(dir) = bin_dir {
             cmd.env("OLEM_INSTALL_DIR", dir);
         }
@@ -1228,8 +1278,7 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
         Some(b) => b.clone(),
         None => std::env::current_exe().context("cannot determine current olem binary path")?,
     };
-    let resolved_target_bin =
-        fs::canonicalize(&raw_target_bin).unwrap_or_else(|_| raw_target_bin.clone());
+    let resolved_target_bin = olem_proto::normalize_canon_path(&raw_target_bin);
     let origin = classify_install_origin(&raw_target_bin, &resolved_target_bin);
 
     // Offline local archive path (`--from-archive`)

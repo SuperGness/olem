@@ -23,6 +23,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {
+    # Ignore on runtimes where TLS policy is managed by the OS.
+}
 
 if ($Help.IsPresent) {
     @"
@@ -459,7 +465,17 @@ function Show-OlemHostSelector([object[]]$HostItems, [string]$ActiveMode) {
 }
 
 function Get-OlemTargetTriple {
-    $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+    $arch = ''
+    try {
+        $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+    } catch {
+        $rawArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+        switch (($rawArch + '').ToLowerInvariant()) {
+            'arm64' { $arch = 'arm64' }
+            'amd64' { $arch = 'x64' }
+            default { $arch = $rawArch }
+        }
+    }
     switch ($arch) {
         'arm64' { return 'aarch64-pc-windows-msvc' }
         'x64'   { return 'x86_64-pc-windows-msvc' }
@@ -475,6 +491,96 @@ function Resolve-LatestTag([string]$RepoSlug) {
         throw "Could not resolve latest release tag from $apiUrl"
     }
     return [string]$resp.tag_name
+}
+
+function Normalize-OlemPathEntry([string]$Entry) {
+    if (-not $Entry) { return '' }
+    $trimmed = $Entry.Trim().Trim('"').Trim().Replace('/', '\')
+    $noTrail = $trimmed.TrimEnd('\')
+    if ($noTrail.Length -eq 2 -and $noTrail.EndsWith(':')) {
+        return "$noTrail\"
+    }
+    return $noTrail
+}
+
+function Send-OlemEnvSettingChange {
+    try {
+        if (-not ('OlemInternal.NativeEnv' -as [type])) {
+            $memberDef = @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern IntPtr SendMessageTimeout(
+    IntPtr hWnd,
+    uint Msg,
+    UIntPtr wParam,
+    string lParam,
+    uint fuFlags,
+    uint uTimeout,
+    out UIntPtr lpdwResult);
+'@
+            Add-Type -Namespace 'OlemInternal' -Name 'NativeEnv' -MemberDefinition $memberDef -ErrorAction Stop | Out-Null
+        }
+        $result = [UIntPtr]::Zero
+        [void][OlemInternal.NativeEnv]::SendMessageTimeout(
+            [IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 0x0002, 1000, [ref]$result
+        )
+    } catch {
+        # Best-effort broadcast; registry value is already persisted.
+    }
+}
+
+function Add-OlemToUserPath([string]$TargetDir) {
+    $normTarget = Normalize-OlemPathEntry $TargetDir
+    if (-not $normTarget) { return $false }
+
+    $regKey = $null
+    try {
+        $regKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+        $existing = [string]$regKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $existingKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        try {
+            $existingKind = $regKey.GetValueKind('Path')
+        } catch {
+            $existingKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        }
+
+        $entries = if ($existing) { $existing -split ';' } else { @() }
+        foreach ($entry in $entries) {
+            if (-not $entry -or -not $entry.Trim()) { continue }
+            $normEntry = Normalize-OlemPathEntry $entry
+            if ($normEntry -ieq $normTarget) {
+                return $false
+            }
+            if ($entry.Contains('%')) {
+                $expanded = Normalize-OlemPathEntry ([Environment]::ExpandEnvironmentVariables($entry))
+                if ($expanded -ieq $normTarget) {
+                    return $false
+                }
+            }
+        }
+
+        $cleanTail = if ($existing) { $existing.Trim().TrimStart(';') } else { '' }
+        $newPath = if ($cleanTail) { "$normTarget;$cleanTail" } else { $normTarget }
+        $writeKind = if ($existingKind -eq [Microsoft.Win32.RegistryValueKind]::String -and (-not $newPath.Contains('%'))) {
+            [Microsoft.Win32.RegistryValueKind]::String
+        } else {
+            [Microsoft.Win32.RegistryValueKind]::ExpandString
+        }
+        $regKey.SetValue('Path', $newPath, $writeKind)
+        Send-OlemEnvSettingChange
+        return $true
+    } catch {
+        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        $pathEntries = if ($userPath) { $userPath -split ';' } else { @() }
+        if (-not ($pathEntries | Where-Object { (Normalize-OlemPathEntry $_) -ieq $normTarget })) {
+            $cleanTail = if ($userPath) { $userPath.Trim().TrimStart(';') } else { '' }
+            $newUserPath = if ($cleanTail) { "$normTarget;$cleanTail" } else { $normTarget }
+            [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
+            return $true
+        }
+        return $false
+    } finally {
+        if ($regKey) { $regKey.Dispose() }
+    }
 }
 
 # Step 1: Resolve host selection before downloading/modifying disk
@@ -562,22 +668,44 @@ try {
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     $DestBin = Join-Path $InstallDir 'olem.exe'
-    $StageBin = Join-Path $InstallDir (".olem-tmp-" + $PID + ".exe")
+    $StageBin = Join-Path $InstallDir (".olem-tmp-" + $PID + "." + [DateTime]::UtcNow.Ticks + ".exe")
+    $BackupBin = "$DestBin.old.$PID.$([DateTime]::UtcNow.Ticks)"
     Copy-Item -LiteralPath $BinItem.FullName -Destination $StageBin -Force
-    Move-Item -LiteralPath $StageBin -Destination $DestBin -Force
+    $HadExisting = Test-Path -LiteralPath $DestBin
+    if ($HadExisting) {
+        Move-Item -LiteralPath $DestBin -Destination $BackupBin -Force
+    }
+    try {
+        Move-Item -LiteralPath $StageBin -Destination $DestBin -Force
+    } catch {
+        if ($HadExisting -and (Test-Path -LiteralPath $BackupBin) -and (-not (Test-Path -LiteralPath $DestBin))) {
+            Move-Item -LiteralPath $BackupBin -Destination $DestBin -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $StageBin) {
+            Remove-Item -LiteralPath $StageBin -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+    if (Test-Path -LiteralPath $BackupBin) {
+        Remove-Item -LiteralPath $BackupBin -Force -ErrorAction SilentlyContinue
+    }
+    Get-ChildItem -LiteralPath $InstallDir -Filter 'olem.exe.old*' -File -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
 
-    $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $PathEntries = if ($UserPath) { $UserPath -split ';' } else { @() }
-    if (-not ($PathEntries | Where-Object { $_.TrimEnd('\') -ieq $InstallDir.TrimEnd('\') })) {
-        $NewUserPath = if ($UserPath) { "$InstallDir;$UserPath" } else { $InstallDir }
-        [Environment]::SetEnvironmentVariable('Path', $NewUserPath, 'User')
+    $NormInstallDir = Normalize-OlemPathEntry $InstallDir
+    $WasInCurrentPath = [bool](($env:Path -split ';') | Where-Object { (Normalize-OlemPathEntry $_) -ieq $NormInstallDir })
+    $AddedToUserPath = Add-OlemToUserPath $InstallDir
+    if ($AddedToUserPath) {
         Write-OlemLog "Added '$InstallDir' to User PATH."
     }
-    if (-not (($env:Path -split ';') | Where-Object { $_.TrimEnd('\') -ieq $InstallDir.TrimEnd('\') })) {
+    if (-not $WasInCurrentPath) {
         $env:Path = "$InstallDir;$env:Path"
     }
 
     $VerOut = & $DestBin --version
+    if ($LASTEXITCODE -ne 0) {
+        throw "Installed binary verification failed (`"$DestBin --version`" exited with code $LASTEXITCODE)"
+    }
     Write-OlemLog "Installed $VerOut -> $DestBin"
 
     if (-not $IsNoSetup) {
@@ -585,9 +713,18 @@ try {
             Write-OlemLog "Configuring selected host(s): $SelectedHosts (mode=$Mode)..."
             $env:OLEM_INSTALL_DIR = $InstallDir
             & $DestBin setup --mode $Mode --binary $DestBin --host $SelectedHosts
+            if ($LASTEXITCODE -ne 0) {
+                throw "Host configuration failed (`"olem setup`" exited with code $LASTEXITCODE)"
+            }
         } else {
             Write-OlemLog "Skipped host configuration. Run 'olem setup' anytime to interactively select AI coding tools."
         }
+    }
+
+    if ($AddedToUserPath) {
+        Write-OlemLog "Open a new terminal (CMD / PowerShell) for 'olem' to be available in PATH (already active in this PowerShell window)."
+    } elseif (-not $WasInCurrentPath) {
+        Write-OlemLog "Note: '$InstallDir' is in Windows User PATH; open a new terminal if other CMD / PowerShell windows still cannot find 'olem'."
     }
 } finally {
     if (Test-Path -LiteralPath $TmpDir) {

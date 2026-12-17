@@ -104,7 +104,12 @@ function Get-OlemManagedVersion([string]$FilePath) {
 function Get-OlemCacheDir {
     if ($env:OLEM_CACHE_DIR) { return $env:OLEM_CACHE_DIR }
     if ($env:LOCALAPPDATA) { return (Join-Path $env:LOCALAPPDATA 'olem\cache') }
-    return (Join-Path $HOME '.cache\olem')
+    return (Join-Path ([System.IO.Path]::GetTempPath()) 'olem-cache')
+}
+
+function Write-OlemUtf8NoBom([string]$Path, [string]$Content) {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
 }
 
 function Format-OlemDirSize([string]$DirPath) {
@@ -254,7 +259,7 @@ function Get-OlemUninstallItems {
             $script:BinPath = $src
             $script:OlemBin = $src
             $binPresent = $true
-            if ($src -like '*node_modules*' -or $src -like '*npm*' -or $src -like '*.cmd') {
+            if ($src -like '*node_modules*' -or $src -like '*npm*' -or $src -like '*.cmd' -or $src -like '*.ps1') {
                 $script:BinKind = 'npm'
                 $binInfo = 'npm (npm uninstall -g @olemer/cli)'
                 $binDefault = $false
@@ -522,7 +527,7 @@ function Remove-OlemManagedBlock([string]$FilePath, [string]$StartMarker, [strin
             Write-OlemLog "[dry-run] Would remove OLEM_MANAGED block from $FilePath"
         } else {
             Copy-Item -LiteralPath $FilePath -Destination "$FilePath.olem.bak" -Force -ErrorAction SilentlyContinue
-            Set-Content -LiteralPath $FilePath -Value $updated -NoNewline -Encoding UTF8
+            Write-OlemUtf8NoBom -Path $FilePath -Content $updated
             Write-OlemLog "Removed OLEM_MANAGED block from $FilePath"
         }
     }
@@ -562,7 +567,7 @@ function Invoke-OlemHostUninstall([string]$HostId) {
                         } else {
                             Copy-Item -LiteralPath $claudeJson -Destination "$claudeJson.olem.bak" -Force -ErrorAction SilentlyContinue
                             $obj.mcpServers.PSObject.Properties.Remove('olem')
-                            ($obj | ConvertTo-Json -Depth 16) + "`n" | Set-Content -LiteralPath $claudeJson -NoNewline -Encoding UTF8
+                            Write-OlemUtf8NoBom -Path $claudeJson -Content (($obj | ConvertTo-Json -Depth 16) + "`n")
                             Write-OlemLog "Removed mcpServers.olem from $claudeJson"
                         }
                     }
@@ -583,7 +588,7 @@ function Invoke-OlemHostUninstall([string]$HostId) {
                         Write-OlemLog "[dry-run] Would remove [mcp_servers.olem] from $codexToml"
                     } else {
                         Copy-Item -LiteralPath $codexToml -Destination "$codexToml.olem.bak" -Force -ErrorAction SilentlyContinue
-                        Set-Content -LiteralPath $codexToml -Value $cleaned -NoNewline -Encoding UTF8
+                        Write-OlemUtf8NoBom -Path $codexToml -Content $cleaned
                         Write-OlemLog "Removed [mcp_servers.olem] from $codexToml"
                     }
                 }
@@ -613,19 +618,104 @@ function Invoke-OlemHostUninstall([string]$HostId) {
     }
 }
 
+function Normalize-OlemPathEntry([string]$Entry) {
+    if (-not $Entry) { return '' }
+    $trimmed = $Entry.Trim().Trim('"').Trim().Replace('/', '\')
+    $noTrail = $trimmed.TrimEnd('\')
+    if ($noTrail.Length -eq 2 -and $noTrail.EndsWith(':')) {
+        return "$noTrail\"
+    }
+    return $noTrail
+}
+
+function Send-OlemEnvSettingChange {
+    try {
+        if (-not ('OlemInternal.NativeEnv' -as [type])) {
+            $memberDef = @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern IntPtr SendMessageTimeout(
+    IntPtr hWnd,
+    uint Msg,
+    UIntPtr wParam,
+    string lParam,
+    uint fuFlags,
+    uint uTimeout,
+    out UIntPtr lpdwResult);
+'@
+            Add-Type -Namespace 'OlemInternal' -Name 'NativeEnv' -MemberDefinition $memberDef -ErrorAction Stop | Out-Null
+        }
+        $result = [UIntPtr]::Zero
+        [void][OlemInternal.NativeEnv]::SendMessageTimeout(
+            [IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 0x0002, 1000, [ref]$result
+        )
+    } catch {
+        # Best-effort broadcast; registry value is already persisted.
+    }
+}
+
 function Remove-OlemFromUserPath([string]$TargetDir) {
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if (-not $userPath) { return }
-    $normTarget = $TargetDir.TrimEnd('\')
-    $entries = $userPath -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ine $normTarget) }
-    $newPath = $entries -join ';'
-    if ($newPath -ne $userPath) {
+    $normTarget = Normalize-OlemPathEntry $TargetDir
+    if (-not $normTarget) { return }
+
+    $regKey = $null
+    try {
+        $regKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', (-not $IsDryRun))
+        if (-not $regKey) { return }
+        $existing = [string]$regKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if (-not $existing) { return }
+        $existingKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        try {
+            $existingKind = $regKey.GetValueKind('Path')
+        } catch {
+            $existingKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        }
+
+        $removed = $false
+        $kept = @()
+        foreach ($entry in ($existing -split ';')) {
+            if (-not $entry -or -not $entry.Trim()) { continue }
+            $normEntry = Normalize-OlemPathEntry $entry
+            $isMatch = ($normEntry -ieq $normTarget)
+            if ((-not $isMatch) -and $entry.Contains('%')) {
+                $expanded = Normalize-OlemPathEntry ([Environment]::ExpandEnvironmentVariables($entry))
+                $isMatch = ($expanded -ieq $normTarget)
+            }
+            if ($isMatch) {
+                $removed = $true
+            } else {
+                $kept += $entry
+            }
+        }
+        if (-not $removed) { return }
+
         if ($IsDryRun) {
             Write-OlemLog "[dry-run] Would remove '$TargetDir' from User PATH"
         } else {
-            [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+            $newPath = $kept -join ';'
+            $writeKind = if ($existingKind -eq [Microsoft.Win32.RegistryValueKind]::String -and (-not $newPath.Contains('%'))) {
+                [Microsoft.Win32.RegistryValueKind]::String
+            } else {
+                [Microsoft.Win32.RegistryValueKind]::ExpandString
+            }
+            $regKey.SetValue('Path', $newPath, $writeKind)
+            Send-OlemEnvSettingChange
             Write-OlemLog "Removed '$TargetDir' from User PATH."
         }
+    } catch {
+        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        if (-not $userPath) { return }
+        $entries = @($userPath -split ';' | Where-Object { $_ -and ((Normalize-OlemPathEntry $_) -ine $normTarget) })
+        $newPath = $entries -join ';'
+        if ($newPath -ne $userPath) {
+            if ($IsDryRun) {
+                Write-OlemLog "[dry-run] Would remove '$TargetDir' from User PATH"
+            } else {
+                [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+                Write-OlemLog "Removed '$TargetDir' from User PATH."
+            }
+        }
+    } finally {
+        if ($regKey) { $regKey.Dispose() }
     }
 }
 
@@ -668,12 +758,22 @@ if ($allItems[4].Checked) {
                 if ($IsDryRun) {
                     Write-OlemLog "[dry-run] Would remove binary: $($script:BinPath)"
                 } else {
-                    Remove-Item -LiteralPath $script:BinPath -Force
-                    Write-OlemLog "Removed binary: $($script:BinPath)"
-                    $oldBackup = "$($script:BinPath).old"
-                    if (Test-Path -LiteralPath $oldBackup) {
-                        Remove-Item -LiteralPath $oldBackup -Force -ErrorAction SilentlyContinue
+                    try {
+                        Remove-Item -LiteralPath $script:BinPath -Force -ErrorAction Stop
+                        Write-OlemLog "Removed binary: $($script:BinPath)"
+                    } catch {
+                        $movedAside = "$($script:BinPath).old.$PID.$([DateTime]::UtcNow.Ticks)"
+                        try {
+                            Move-Item -LiteralPath $script:BinPath -Destination $movedAside -Force -ErrorAction Stop
+                            Write-OlemLog "Binary is currently in use; moved '$($script:BinPath)' aside to '$movedAside'. Delete it after active Olem processes exit."
+                        } catch {
+                            throw "Failed to remove running binary '$($script:BinPath)': $($_.Exception.Message). Close running Olem/AI host processes and re-run uninstall."
+                        }
                     }
+                    $binParentForOld = Split-Path -Parent $script:BinPath
+                    $binNameForOld = Split-Path -Leaf $script:BinPath
+                    Get-ChildItem -LiteralPath $binParentForOld -Filter "$binNameForOld.old*" -File -ErrorAction SilentlyContinue |
+                        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
                 }
                 Remove-OlemFromUserPath (Split-Path -Parent $script:BinPath)
                 $binParent = Split-Path -Parent $script:BinPath

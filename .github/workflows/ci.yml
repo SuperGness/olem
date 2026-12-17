@@ -76,3 +76,29 @@ jobs:
           /tmp/olem-ci-bin/olem doctor --json
           sh -n ./uninstall.sh
           HOME=/tmp/olem-ci-home sh ./uninstall.sh --install-dir /tmp/olem-ci-bin --yes
+
+      - name: Smoke test install.ps1 / uninstall.ps1 archive flow (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = Join-Path $env:RUNNER_TEMP 'olem-ci-ps1'
+          $pkg = Join-Path $base 'pkg'
+          $binDir = Join-Path $base 'bin'
+          $zip = Join-Path $base 'olem-ci.zip'
+          New-Item -ItemType Directory -Path $pkg, $binDir -Force | Out-Null
+          Copy-Item -LiteralPath 'target\debug\olem.exe' -Destination (Join-Path $pkg 'olem.exe') -Force
+          Compress-Archive -Path (Join-Path $pkg 'olem.exe') -DestinationPath $zip -Force
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$zip.sha256", "$hash  olem-ci.zip`n", [System.Text.UTF8Encoding]::new($false))
+          & .\install.ps1 -FromArchive $zip -InstallDir $binDir -NoSetup
+          $installedBin = Join-Path $binDir 'olem.exe'
+          if (-not (Test-Path -LiteralPath $installedBin)) { throw "Expected installed binary at $installedBin" }
+          & $installedBin doctor --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "olem.exe doctor --json failed with exit code $LASTEXITCODE" }
+          # Verify uninstall.ps1 syntax & clean removal
+          $parseErrs = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path '.\uninstall.ps1').Path, [ref]$null, [ref]$parseErrs)
+          if ($parseErrs.Count -gt 0) { throw "uninstall.ps1 parse errors: $($parseErrs -join '; ')" }
+          & .\uninstall.ps1 -InstallDir $binDir -Yes
+          if (Test-Path -LiteralPath $installedBin) { throw "Expected uninstall.ps1 to remove $installedBin" }

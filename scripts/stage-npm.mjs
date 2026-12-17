@@ -151,7 +151,13 @@ async function extractBinaryFromArchive(archivePath, binName, destPath) {
         await execFileAsync("unzip", ["-q", archivePath, "-d", tmpDir]);
       }
     } else {
-      await execFileAsync("tar", ["-xzf", archivePath, "-C", tmpDir]);
+      let tarBin = "tar";
+      if (process.platform === "win32") {
+        const sysRoot = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
+        const winTar = path.join(sysRoot, "System32", "tar.exe");
+        if (fs.existsSync(winTar)) tarBin = winTar;
+      }
+      await execFileAsync(tarBin, ["-xzf", archivePath, "-C", tmpDir]);
     }
     const candidate = path.join(tmpDir, binName);
     if (!fs.existsSync(candidate)) {
@@ -291,13 +297,32 @@ function npmRegistryBaseUrl() {
 
 function runNpm(args, options = {}) {
   const isWindows = process.platform === "win32";
-  const command = isWindows ? "npm.cmd" : "npm";
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd: options.cwd,
-      shell: isWindows,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    let child;
+    if (isWindows) {
+      // Prefer invoking npm-cli.js directly via node.exe (zero shell, avoids Node DEP0190).
+      const npmCli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+      if (fs.existsSync(npmCli)) {
+        child = spawn(process.execPath, [npmCli, ...args], {
+          cwd: options.cwd,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } else {
+        const comSpec = process.env.ComSpec || "cmd.exe";
+        const quoteCmd = (s) => (/[\s"&|<>^()%!]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
+        const cmdLine = ["npm.cmd", ...args.map(quoteCmd)].join(" ");
+        child = spawn(comSpec, ["/d", "/s", "/c", cmdLine], {
+          cwd: options.cwd,
+          windowsVerbatimArguments: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      }
+    } else {
+      child = spawn("npm", args, {
+        cwd: options.cwd,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    }
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8");
