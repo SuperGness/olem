@@ -94,7 +94,7 @@ class Olem < Formula
   desc "Cross-host AI coding acceleration & deterministic verification engine"
   homepage "https://github.com/${opts.repo}"
   version "${version}"
-  license any_of: ["MIT", "Apache-2.0"]
+  license "AGPL-3.0-only"
 
   on_macos do
     if Hardware::CPU.arm?

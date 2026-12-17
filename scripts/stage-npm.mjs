@@ -189,7 +189,7 @@ async function stagePlatformPackage(p, opts, version, sourceBinOrArchive) {
     name: pkgName,
     version,
     description: `Prebuilt ${p.triple} binary for ${opts.mainName}`,
-    license: "MIT OR Apache-2.0",
+    license: "AGPL-3.0-only",
     homepage: `https://github.com/${opts.repo}`,
     repository: {
       type: "git",
@@ -198,13 +198,18 @@ async function stagePlatformPackage(p, opts, version, sourceBinOrArchive) {
     os: [p.os],
     cpu: [p.cpu],
     ...(p.libc ? { libc: [p.libc] } : {}),
-    files: ["bin/"],
+    files: ["bin/", "LICENSE", "THIRD_PARTY_NOTICES.md"],
     preferUnplugged: true,
   };
   fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify(pkgJson, null, 2) + "\n");
   fs.writeFileSync(
     path.join(pkgDir, "README.md"),
     `# \`${pkgName}\`\n\nPlatform-specific \`${p.triple}\` binary package for \`${opts.mainName}\`.\n`
+  );
+  fs.copyFileSync(path.join(REPO_ROOT, "LICENSE"), path.join(pkgDir, "LICENSE"));
+  fs.copyFileSync(
+    path.join(REPO_ROOT, "THIRD_PARTY_NOTICES.md"),
+    path.join(pkgDir, "THIRD_PARTY_NOTICES.md")
   );
   return { pkgName, pkgDir };
 }
@@ -254,6 +259,11 @@ function stageMainPackage(opts, version, stagedPlatformKeys) {
   const rootReadme = path.join(REPO_ROOT, "README.md");
   const npmReadme = path.join(templateDir, "README.md");
   fs.copyFileSync(fs.existsSync(npmReadme) ? npmReadme : rootReadme, path.join(mainDir, "README.md"));
+  fs.copyFileSync(path.join(REPO_ROOT, "LICENSE"), path.join(mainDir, "LICENSE"));
+  fs.copyFileSync(
+    path.join(REPO_ROOT, "THIRD_PARTY_NOTICES.md"),
+    path.join(mainDir, "THIRD_PARTY_NOTICES.md")
+  );
   return mainDir;
 }
 

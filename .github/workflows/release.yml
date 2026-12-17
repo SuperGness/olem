@@ -113,17 +113,16 @@ jobs:
 
           mkdir -p dist/releases stage-bin
           cp "$BIN_PATH" "stage-bin/${{ matrix.bin }}"
-          cp README.md THIRD_PARTY_NOTICES.md stage-bin/
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md stage-bin/
 
           ARCHIVE_BASE="olem-${RELEASE_TAG}-${{ matrix.target }}"
           if [ "${{ matrix.archive }}" = "zip" ]; then
             ARCHIVE_FILE="dist/releases/${ARCHIVE_BASE}.zip"
-            (cd stage-bin && 7z a -tzip "../${ARCHIVE_FILE}" "${{ matrix.bin }}" README.md THIRD_PARTY_NOTICES.md)
+            (cd stage-bin && 7z a -tzip "../${ARCHIVE_FILE}" "${{ matrix.bin }}" README.md LICENSE THIRD_PARTY_NOTICES.md)
           else
             ARCHIVE_FILE="dist/releases/${ARCHIVE_BASE}.tar.gz"
-            tar -czf "${ARCHIVE_FILE}" -C stage-bin "${{ matrix.bin }}" README.md THIRD_PARTY_NOTICES.md
+            tar -czf "${ARCHIVE_FILE}" -C stage-bin "${{ matrix.bin }}" README.md LICENSE THIRD_PARTY_NOTICES.md
           fi
-
           if command -v sha256sum >/dev/null 2>&1; then
             (cd dist/releases && sha256sum "$(basename "$ARCHIVE_FILE")" > "$(basename "$ARCHIVE_FILE").sha256")
           else

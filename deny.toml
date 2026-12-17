@@ -1,5 +1,6 @@
-# Olem license policy
-# Enforces permissive-only allowlist and blocks MPL-2.0 (incl. uluru) and copyleft/source-available licenses.
+# Olem third-party dependency license policy
+# Olem itself is licensed under AGPL-3.0-only; all third-party dependencies remain restricted to the
+# permissive-only allowlist below (blocking MPL-2.0 incl. uluru and third-party copyleft/source-available licenses).
 
 [graph]
 all-features = false
@@ -21,8 +22,17 @@ allow = [
     "Unicode-DFS-2016",
     "Zlib",
 ]
-exceptions = []
-
+exceptions = [
+    { name = "olem-proto", allow = ["AGPL-3.0-only"] },
+    { name = "olem-store", allow = ["AGPL-3.0-only"] },
+    { name = "olem-graph", allow = ["AGPL-3.0-only"] },
+    { name = "olem-firewall", allow = ["AGPL-3.0-only"] },
+    { name = "olem-edit", allow = ["AGPL-3.0-only"] },
+    { name = "olem-verify", allow = ["AGPL-3.0-only"] },
+    { name = "olem-sandbox", allow = ["AGPL-3.0-only"] },
+    { name = "olem-host", allow = ["AGPL-3.0-only"] },
+    { name = "olem-cli", allow = ["AGPL-3.0-only"] },
+]
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"

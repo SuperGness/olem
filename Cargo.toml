@@ -15,7 +15,7 @@ members = [
 [workspace.package]
 version = "0.1.8"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "AGPL-3.0-only"
 rust-version = "1.96"
 description = "Cross-host AI coding acceleration & deterministic verification engine for Claude Code, Antigravity, Codex, and DeepSeek Harness"
 homepage = "https://github.com/SuperGness/olem"

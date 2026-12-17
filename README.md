@@ -12,7 +12,7 @@
 [![Rust 2024](https://img.shields.io/badge/Rust-2024_Edition_(1.96%2B)-F74C00?logo=rust)](Cargo.toml)
 [![Hosts](https://img.shields.io/badge/Hosts-Claude_Code_%7C_Codex_%7C_Antigravity_%7C_DSH-3B82F6)](crates/olem-host/src/installer.rs)
 [![Benchmark](https://img.shields.io/badge/A%2FB-360_runs_%C2%B7_172%2F288_better_%C2%B7_0_worse-10B981)](#ab-实测结果)
-[![License](https://img.shields.io/badge/License-MIT_OR_Apache--2.0-64748B)](THIRD_PARTY_NOTICES.md)
+[![License](https://img.shields.io/badge/License-AGPL--3.0--only-64748B)](LICENSE)
 
 [官网与交互式实测面板](https://olemer.com) · [设计定位](#设计定位) · [核心工作流](#核心工作流) · [A/B 实测](#ab-实测结果) · [MCP 工具集](#mcp-工具集与上下文防火墙) · [系统架构](#系统架构) · [快速开始](#快速开始) · [测试方案](docs/benchmark.md)
 
@@ -273,4 +273,4 @@ node scripts/release.mjs 0.1.6 git@github.com:SuperGness/olem.git   # 指定通�
 
 ### 开源许可证
 
-本项目采用 [MIT OR Apache-2.0](Cargo.toml) 双许可证授权。可通过 `olem audit-licenses` 审计全量构建依赖的许可证合规性，第三方开源组件声明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目采用 [GNU Affero General Public License v3.0 (AGPL-3.0-only)](LICENSE) 开源协议授权：任何对本项目的修改、衍生分发或通过网络提供服务的使用方式均须遵守 AGPL-3.0-only 的开源义务。第三方构建依赖继续遵循宽松协议准入策略，可通过 `olem audit-licenses` 审计全量构建依赖的许可证合规性，第三方开源组件声明详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
