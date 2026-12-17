@@ -165,7 +165,7 @@ pub struct GainReport {
 }
 
 pub async fn run_gain(opts: &GainOptions) -> Result<GainReport> {
-    let canon_root = fs::canonicalize(&opts.root).unwrap_or_else(|_| opts.root.clone());
+    let canon_root = olem_proto::normalize_canon_path(&opts.root);
     let repo = discover_repo(&canon_root);
     let db_path = repo.db_path();
 
@@ -228,34 +228,64 @@ pub async fn compute_gain_report(
     };
 
     // 3. Resolve host log directories (explicit flags override default home paths)
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let claude_dir = opts.claude_dir.clone().or_else(|| {
-        home.as_ref()
-            .map(|h| h.join(".claude/projects"))
-            .filter(|p| p.exists())
-    });
-    let codex_dir = opts.codex_dir.clone().or_else(|| {
-        home.as_ref()
-            .map(|h| h.join(".codex/sessions"))
-            .filter(|p| p.exists())
-            .or_else(|| {
-                home.as_ref()
-                    .map(|h| h.join(".codex"))
-                    .filter(|p| p.exists())
+    let home = olem_proto::user_home_dir();
+    let env_dir = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let claude_dir = opts
+        .claude_dir
+        .clone()
+        .or_else(|| {
+            env_dir("CLAUDE_CONFIG_DIR")
+                .map(|d| d.join("projects"))
+                .filter(|p| p.exists())
+        })
+        .or_else(|| {
+            home.as_ref()
+                .map(|h| h.join(".claude").join("projects"))
+                .filter(|p| p.exists())
+        });
+    let codex_dir = opts
+        .codex_dir
+        .clone()
+        .or_else(|| {
+            env_dir("CODEX_HOME").and_then(|d| {
+                let sessions = d.join("sessions");
+                if sessions.exists() {
+                    Some(sessions)
+                } else if d.exists() {
+                    Some(d)
+                } else {
+                    None
+                }
             })
-    });
+        })
+        .or_else(|| {
+            home.as_ref()
+                .map(|h| h.join(".codex").join("sessions"))
+                .filter(|p| p.exists())
+                .or_else(|| {
+                    home.as_ref()
+                        .map(|h| h.join(".codex"))
+                        .filter(|p| p.exists())
+                })
+        });
     let agy_dirs: Vec<PathBuf> = if let Some(ref dir) = opts.agy_dir {
         vec![dir.clone()]
+    } else if let Some(gemini_root) = env_dir("GEMINI_HOME") {
+        ["antigravity", "antigravity-cli", "antigravity-ide"]
+            .into_iter()
+            .map(|sub| gemini_root.join(sub))
+            .filter(|p| p.exists())
+            .collect()
     } else if let Some(ref h) = home {
-        [
-            ".gemini/antigravity",
-            ".gemini/antigravity-cli",
-            ".gemini/antigravity-ide",
-        ]
-        .into_iter()
-        .map(|rel| h.join(rel))
-        .filter(|p| p.exists())
-        .collect()
+        ["antigravity", "antigravity-cli", "antigravity-ide"]
+            .into_iter()
+            .map(|sub| h.join(".gemini").join(sub))
+            .filter(|p| p.exists())
+            .collect()
     } else {
         Vec::new()
     };
@@ -263,11 +293,7 @@ pub async fn compute_gain_report(
     let dsh_dir = opts
         .dsh_dir
         .clone()
-        .or_else(|| {
-            std::env::var_os("DSH_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.exists())
-        })
+        .or_else(|| env_dir("DSH_HOME").filter(|p| p.exists()))
         .or_else(|| home.as_ref().map(|h| h.join(".dsh")).filter(|p| p.exists()));
 
     let mut measured = Vec::new();
@@ -530,14 +556,26 @@ struct JsonlStamp {
     size: u64,
 }
 
-fn jsonl_stamp(meta: &fs::Metadata) -> JsonlStamp {
+fn jsonl_stamp(path: &Path, meta: &fs::Metadata) -> JsonlStamp {
     #[cfg(unix)]
     let identity = {
         use std::os::unix::fs::MetadataExt;
+        let _ = path;
         format!("{}:{}", meta.dev(), meta.ino())
     };
-    #[cfg(not(unix))]
-    let identity = format!("{:?}", meta.created().ok());
+    #[cfg(windows)]
+    let identity = {
+        if let Some((dev, ino, ctime_secs, ctime_nanos)) = olem_proto::query_file_os_identity(path) {
+            format!("{dev}:{ino}:{ctime_secs}:{ctime_nanos}")
+        } else {
+            format!("{:?}", meta.created().ok())
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let identity = {
+        let _ = path;
+        format!("{:?}", meta.created().ok())
+    };
     JsonlStamp {
         identity,
         modified_ns: meta
@@ -548,6 +586,11 @@ fn jsonl_stamp(meta: &fs::Metadata) -> JsonlStamp {
             .unwrap_or(0),
         size: meta.len(),
     }
+}
+
+fn file_content_guards(path: &Path, size: u64) -> Option<[String; 2]> {
+    let mut file = File::open(path).ok()?;
+    jsonl_guards(&mut file, size).ok()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -584,14 +627,14 @@ async fn cached_jsonl_usage(
     host: &str,
     store: Option<&StoreHandle>,
 ) -> Result<JsonlUsage> {
-    let path = fs::canonicalize(path)?;
+    let path = olem_proto::try_normalize_canon_path(path)?;
     let source_key = format!("gain-jsonl-v2:{host}:{}", path.to_string_lossy());
     let previous = match store {
         Some(store) => store.load_log_watermark(&source_key).await.ok().flatten(),
         None => None,
     };
     let mut file = File::open(&path)?;
-    let stamp = jsonl_stamp(&file.metadata()?);
+    let stamp = jsonl_stamp(&path, &file.metadata()?);
     let mut offset = 0;
     let mut committed = JsonlUsage::default();
     if let Some(wm) = previous
@@ -633,10 +676,10 @@ async fn cached_jsonl_usage(
     let mut totals = committed.clone();
     totals.add(&terminal);
     if let Some(store) = store
-        && jsonl_stamp(&file.metadata()?) == stamp
+        && jsonl_stamp(&path, &file.metadata()?) == stamp
     {
         let guards = jsonl_guards(&mut file, stamp.size)?;
-        if jsonl_stamp(&file.metadata()?) == stamp {
+        if jsonl_stamp(&path, &file.metadata()?) == stamp {
             let cache = JsonlCache {
                 stamp: stamp.clone(),
                 guards,
@@ -786,6 +829,8 @@ enum DshFileOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DshFileCache {
     stamp: JsonlStamp,
+    #[serde(default)]
+    guards: Option<[String; 2]>,
     outcome: DshFileOutcome,
 }
 
@@ -863,13 +908,19 @@ async fn parse_dsh_logs_cached(
     let mut outcomes: Vec<(&PathBuf, DshFileOutcome)> = Vec::with_capacity(files.len());
 
     for path in &files {
-        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-        let stamp_opt = fs::metadata(&canon).ok().map(|m| jsonl_stamp(&m));
+        let canon = olem_proto::normalize_canon_path(path);
+        let stamp_opt = fs::metadata(&canon)
+            .ok()
+            .map(|m| jsonl_stamp(&canon, &m));
+        let guards_opt = stamp_opt
+            .as_ref()
+            .and_then(|s| file_content_guards(&canon, s.size));
         let wm_key = format!("gain-dsh-v1:{}", canon.to_string_lossy());
         if let (Some(store), Some(stamp)) = (store, stamp_opt.as_ref())
             && let Some(wm) = store.load_log_watermark(&wm_key).await.ok().flatten()
             && let Ok(cached) = serde_json::from_str::<DshFileCache>(&wm.state_json)
             && &cached.stamp == stamp
+            && cached.guards == guards_opt
         {
             outcomes.push((path, cached.outcome));
             continue;
@@ -878,9 +929,11 @@ async fn parse_dsh_logs_cached(
         if let (Some(store), Some(stamp)) = (store, stamp_opt)
             && fs::metadata(&canon)
                 .ok()
-                .is_some_and(|m| jsonl_stamp(&m) == stamp)
+                .is_some_and(|m| jsonl_stamp(&canon, &m) == stamp)
+            && file_content_guards(&canon, stamp.size) == guards_opt
             && let Ok(state_json) = serde_json::to_string(&DshFileCache {
                 stamp: stamp.clone(),
+                guards: guards_opt,
                 outcome: outcome.clone(),
             })
         {
@@ -992,6 +1045,10 @@ struct AgyTranscriptWatermark {
 struct AgyLayer2Stamp {
     db_stamp: JsonlStamp,
     wal_stamp: Option<JsonlStamp>,
+    #[serde(default)]
+    db_guards: Option<[String; 2]>,
+    #[serde(default)]
+    wal_guards: Option<[String; 2]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1008,12 +1065,20 @@ fn agy_db_wal_path(db_path: &Path) -> PathBuf {
 
 fn agy_layer2_stamp(db_path: &Path) -> Option<AgyLayer2Stamp> {
     let db_meta = fs::metadata(db_path).ok()?;
-    let wal_stamp = fs::metadata(agy_db_wal_path(db_path))
+    let db_stamp = jsonl_stamp(db_path, &db_meta);
+    let db_guards = file_content_guards(db_path, db_stamp.size);
+    let wal_path = agy_db_wal_path(db_path);
+    let wal_stamp = fs::metadata(&wal_path)
         .ok()
-        .map(|m| jsonl_stamp(&m));
+        .map(|m| jsonl_stamp(&wal_path, &m));
+    let wal_guards = wal_stamp
+        .as_ref()
+        .and_then(|ws| file_content_guards(&wal_path, ws.size));
     Some(AgyLayer2Stamp {
-        db_stamp: jsonl_stamp(&db_meta),
+        db_stamp,
         wal_stamp,
+        db_guards,
+        wal_guards,
     })
 }
 
@@ -1024,7 +1089,7 @@ async fn enrich_agy_conversation_db_cached(
     if !db_path.is_file() {
         return None;
     }
-    let canon = fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let canon = olem_proto::normalize_canon_path(db_path);
     let stamp_opt = agy_layer2_stamp(&canon);
     let wm_key = format!("gain-agy-l2-v1:{}", canon.to_string_lossy());
     if let (Some(store), Some(stamp)) = (store, stamp_opt.as_ref())
@@ -1067,7 +1132,7 @@ async fn parse_antigravity_dual_layer(
         for p in collect_files_matching(agy_dir, 5, &|p| {
             p.file_name().and_then(|s| s.to_str()) == Some("transcript.jsonl")
         }) {
-            let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            let key = olem_proto::normalize_canon_path(&p);
             if seen_canon.insert(key) {
                 transcripts.push((agy_dir.clone(), p));
             }
@@ -1091,12 +1156,12 @@ async fn parse_antigravity_dual_layer(
 
     for (agy_dir, path) in &transcripts {
         let display_path = path.to_string_lossy().to_string();
-        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let canon = olem_proto::normalize_canon_path(path);
         let wm_key = format!("gain-agy-l1-v2:{}", canon.to_string_lossy());
         let Ok(meta) = fs::metadata(&canon) else {
             continue;
         };
-        let stamp = jsonl_stamp(&meta);
+        let stamp = jsonl_stamp(&canon, &meta);
         let file_size = stamp.size;
         let mtime_ms = (stamp.modified_ns / 1_000_000) as i64;
 
@@ -1132,13 +1197,13 @@ async fn parse_antigravity_dual_layer(
             && !was_hit
             && fs::metadata(&canon)
                 .ok()
-                .is_some_and(|m| jsonl_stamp(&m) == stamp)
+                .is_some_and(|m| jsonl_stamp(&canon, &m) == stamp)
         {
             let head_len = file_size.min(4096) as usize;
             if let Some(head_hash) = read_head_blake3(&canon, head_len)
                 && fs::metadata(&canon)
                     .ok()
-                    .is_some_and(|m| jsonl_stamp(&m) == stamp)
+                    .is_some_and(|m| jsonl_stamp(&canon, &m) == stamp)
                 && let Ok(state_json) = serde_json::to_string(&AgyTranscriptWatermark {
                     stamp: stamp.clone(),
                     head_len,
@@ -2469,7 +2534,7 @@ mod tests {
 
         let (m1, _) = parse_dsh_logs_cached(&dsh_dir, Some(&store)).await;
         assert_eq!((m1.input_tokens, m1.cache_read_tokens), (100, 900));
-        let canon_sess = fs::canonicalize(&sess_path).unwrap();
+        let canon_sess = olem_proto::normalize_canon_path(&sess_path);
         let dsh_wm_key = format!("gain-dsh-v1:{}", canon_sess.to_string_lossy());
         assert!(
             store
@@ -2522,7 +2587,7 @@ mod tests {
             (enr1.thinking_tokens, enr1.visible_output_tokens),
             (111, 222)
         );
-        let canon_db = fs::canonicalize(&conv_db).unwrap();
+        let canon_db = olem_proto::normalize_canon_path(&conv_db);
         let l2_wm_key = format!("gain-agy-l2-v1:{}", canon_db.to_string_lossy());
         assert!(
             store
