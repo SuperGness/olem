@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
 use olem_proto::{
-    ApplyRequest, ApplyResponse, DAEMON_PROTOCOL_VERSION, DaemonDiagnostics, DaemonDiscoveryRecord,
-    DaemonRequest, DaemonResponse, EditStatus, FlightEntry, IpcListener, IpcStream, LeaderLock,
-    Lock, MAX_IPC_REQUEST_BYTES, MAX_IPC_RESPONSE_BYTES, TxLock, VerifyRequest, VerifyStatus,
-    cleanup_endpoint_file, endpoint_exists, init_flight_log_file, log_daemon_event, next_req_id,
-    now_epoch_ms, read_ipc_frame_async, recent_flights, record_flight, sweep_stale_ipc_endpoints,
-    write_ipc_frame_async,
+    ApplyRequest, ApplyResponse, CodeModeStatus, DAEMON_PROTOCOL_VERSION, DaemonDiagnostics,
+    DaemonDiscoveryRecord, DaemonRequest, DaemonResponse, EditStatus, FlightEntry, IpcListener,
+    IpcStream, LeaderLock, Lock, MAX_IPC_REQUEST_BYTES, MAX_IPC_RESPONSE_BYTES, TxLock,
+    VerifyRequest, VerifyStatus, cleanup_endpoint_file, endpoint_exists, init_flight_log_file,
+    log_daemon_event, next_req_id, now_epoch_ms, read_ipc_frame_async, recent_flights,
+    record_flight, sweep_stale_ipc_endpoints, write_ipc_frame_async,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1377,43 +1377,10 @@ async fn handle_connection(
         };
 
         if !matches!(flight_tool, "status" | "ping" | "explore_session_ack") {
-            let (status, error_code) = match &response {
-                DaemonResponse::Error { message } => {
-                    ("error", Some(message.chars().take(120).collect()))
-                }
-                DaemonResponse::Apply(result)
-                | DaemonResponse::ApplyCommitted {
-                    response: result, ..
-                } => {
-                    if let Some(id) = &result.op_id {
-                        flight_op_id = Some(id.clone());
-                    }
-                    if result.edit_status != EditStatus::Committed {
-                        ("error", Some(format!("{:?}", result.edit_status)))
-                    } else if !matches!(
-                        result.verify_status,
-                        VerifyStatus::NotRequested | VerifyStatus::Passed
-                    ) {
-                        ("error", Some(format!("{:?}", result.verify_status)))
-                    } else if result.error.is_some() {
-                        ("warn", Some("committed_with_warning".into()))
-                    } else {
-                        ("ok", None)
-                    }
-                }
-                DaemonResponse::Verify(report)
-                    if !report.passed || report.tainted_by_concurrent_edit =>
-                {
-                    (
-                        "error",
-                        Some(format!("{:?}", verify_status_from_report(report))),
-                    )
-                }
-                DaemonResponse::Verify(report) if report.persistence_warning.is_some() => {
-                    ("warn", Some("verify_receipt_warning".into()))
-                }
-                _ => ("ok", None),
-            };
+            let (status, error_code, op_id_override) = classify_flight_outcome(&response);
+            if let Some(id) = op_id_override {
+                flight_op_id = Some(id);
+            }
             record_flight(FlightEntry {
                 ts_ms: now_epoch_ms(),
                 req_id,
@@ -1439,6 +1406,65 @@ async fn handle_connection(
         }
     }
     Ok(())
+}
+
+fn summarize_flight_error(raw: &str) -> String {
+    let (redacted, _) = olem_firewall::redact_secrets(raw);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(120).collect()
+}
+
+fn classify_flight_outcome(
+    response: &DaemonResponse,
+) -> (&'static str, Option<String>, Option<String>) {
+    match response {
+        DaemonResponse::Error { message } => {
+            ("error", Some(summarize_flight_error(message)), None)
+        }
+        DaemonResponse::Apply(result)
+        | DaemonResponse::ApplyCommitted {
+            response: result, ..
+        } => {
+            let op_id = result.op_id.clone();
+            if result.edit_status != EditStatus::Committed {
+                ("error", Some(format!("{:?}", result.edit_status)), op_id)
+            } else if !matches!(
+                result.verify_status,
+                VerifyStatus::NotRequested | VerifyStatus::Passed
+            ) {
+                ("error", Some(format!("{:?}", result.verify_status)), op_id)
+            } else if result.error.is_some() {
+                ("warn", Some("committed_with_warning".into()), op_id)
+            } else {
+                ("ok", None, op_id)
+            }
+        }
+        DaemonResponse::Verify(report)
+            if !report.passed || report.tainted_by_concurrent_edit =>
+        {
+            (
+                "error",
+                Some(format!("{:?}", verify_status_from_report(report))),
+                None,
+            )
+        }
+        DaemonResponse::Verify(report) if report.persistence_warning.is_some() => {
+            ("warn", Some("verify_receipt_warning".into()), None)
+        }
+        DaemonResponse::CodeMode { result } if result.status != CodeModeStatus::Ok => {
+            let detail = result
+                .error
+                .as_deref()
+                .map(summarize_flight_error)
+                .filter(|s| !s.is_empty());
+            let code = match detail {
+                Some(msg) => format!("{:?}: {msg}", result.status),
+                None => format!("{:?}", result.status),
+            };
+            ("error", Some(code), None)
+        }
+        _ => ("ok", None, None),
+    }
 }
 
 async fn execute_apply_two_phase<F, Fut>(
@@ -2813,5 +2839,55 @@ mod tests {
             Some("symbols=2 paths=1 line=true")
         );
         assert_eq!(request_flight_shape(&DaemonRequest::Ping), None);
+    }
+
+    #[test]
+    fn flight_outcome_records_code_mode_failures_and_redacts_secrets() {
+        use olem_proto::CodeModeResponse;
+
+        let ok = DaemonResponse::CodeMode {
+            result: CodeModeResponse {
+                status: CodeModeStatus::Ok,
+                output: "1".into(),
+                truncated: false,
+                js_heap_peak_bytes: 0,
+                managed_heap_peak_bytes: 0,
+                rss_bytes: 0,
+                duration_ms: 12,
+                sdk_calls: 1,
+                error: None,
+            },
+        };
+        assert_eq!(classify_flight_outcome(&ok), ("ok", None, None));
+
+        let secret = format!("ghp_{}", "A1b2C3d4E5f6".repeat(3));
+        let timed_out = DaemonResponse::CodeMode {
+            result: CodeModeResponse {
+                status: CodeModeStatus::TimedOutKilled,
+                output: String::new(),
+                truncated: false,
+                js_heap_peak_bytes: 0,
+                managed_heap_peak_bytes: 0,
+                rss_bytes: 0,
+                duration_ms: 660,
+                sdk_calls: 0,
+                error: Some(format!("worker failed\ntoken={secret}")),
+            },
+        };
+        let (status, code, op_id) = classify_flight_outcome(&timed_out);
+        assert_eq!(status, "error");
+        assert!(op_id.is_none());
+        let code = code.expect("expected flight error code");
+        assert!(code.starts_with("TimedOutKilled: worker failed"), "{code}");
+        assert!(!code.contains('\n'), "error_code must stay single-line: {code}");
+        assert!(!code.contains(&secret), "secret leaked into flight log: {code}");
+
+        let err_resp = DaemonResponse::Error {
+            message: format!("boom {secret}"),
+        };
+        let (err_status, err_code, _) = classify_flight_outcome(&err_resp);
+        assert_eq!(err_status, "error");
+        let err_code = err_code.unwrap();
+        assert!(!err_code.contains(&secret), "secret leaked: {err_code}");
     }
 }

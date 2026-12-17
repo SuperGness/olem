@@ -1791,6 +1791,13 @@ async fn async_main(command: Commands) -> Result<()> {
                     log_tail.extend(raw.lines().rev().take(15));
                     log_tail.reverse();
                 }
+                let daemon_log_path = repo.daemon_log_path();
+                let daemon_log = std::fs::read_to_string(&daemon_log_path);
+                let mut daemon_log_tail = Vec::new();
+                if let Ok(raw) = &daemon_log {
+                    daemon_log_tail.extend(raw.lines().rev().take(15));
+                    daemon_log_tail.reverse();
+                }
                 let live_status = DaemonClient::send(&sock, &DaemonRequest::Status).await;
                 println!(
                     "{}",
@@ -1806,6 +1813,9 @@ async fn async_main(command: Commands) -> Result<()> {
                         "flight_log_path": flight_log_path,
                         "flight_log_error": log.as_ref().err().map(ToString::to_string),
                         "flight_log_tail": log_tail,
+                        "daemon_log_path": daemon_log_path,
+                        "daemon_log_error": daemon_log.as_ref().err().map(ToString::to_string),
+                        "daemon_log_tail": daemon_log_tail,
                     }))?
                 );
             } else {
