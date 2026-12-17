@@ -1091,7 +1091,7 @@ async fn enrich_agy_conversation_db_cached(
     }
     let canon = olem_proto::normalize_canon_path(db_path);
     let stamp_opt = agy_layer2_stamp(&canon);
-    let wm_key = format!("gain-agy-l2-v1:{}", canon.to_string_lossy());
+    let wm_key = format!("gain-agy-l2-v2:{}", canon.to_string_lossy());
     if let (Some(store), Some(stamp)) = (store, stamp_opt.as_ref())
         && let Some(wm) = store.load_log_watermark(&wm_key).await.ok().flatten()
         && let Ok(cached) = serde_json::from_str::<AgyLayer2Cache>(&wm.state_json)
@@ -1505,6 +1505,9 @@ fn enrich_agy_conversation_db_readonly(db_path: &Path) -> Option<SingleConvEnric
             let (gen_idx, blob) = row;
             let parsed = decode_gen_metadata_proto(&blob);
             if let Some(model) = parsed.upstream_model {
+                if !agy_model_name_plausible(&model) {
+                    return None;
+                }
                 model_by_gen.insert(gen_idx, model.clone());
                 for sid in parsed.step_indices {
                     model_by_step.insert(sid, model.clone());
@@ -1527,6 +1530,9 @@ fn enrich_agy_conversation_db_readonly(db_path: &Path) -> Option<SingleConvEnric
         steps_seen += 1;
         let (step_idx, blob) = row;
         let meta = decode_step_metadata_proto(&blob);
+        if !agy_step_meta_plausible(&meta) {
+            return None;
+        }
         thinking_tokens += meta.thinking_tokens;
         visible_output_tokens += meta.visible_output_tokens;
         if let (Some(created), Some(first_tok)) = (meta.created_ms, meta.first_token_ms)
@@ -1557,6 +1563,25 @@ fn enrich_agy_conversation_db_readonly(db_path: &Path) -> Option<SingleConvEnric
         visible_output_tokens,
         upstream_models,
     })
+}
+
+const AGY_MIN_PLAUSIBLE_MS: i64 = 1_577_836_800_000;
+const AGY_MAX_PLAUSIBLE_MS: i64 = 4_102_444_800_000;
+const AGY_MAX_PLAUSIBLE_TOKENS: u64 = 10_000_000;
+const AGY_MAX_MODEL_NAME_BYTES: usize = 128;
+
+fn agy_model_name_plausible(model: &str) -> bool {
+    model.len() <= AGY_MAX_MODEL_NAME_BYTES && !model.chars().any(char::is_control)
+}
+
+fn agy_step_meta_plausible(meta: &ProtoStepMeta) -> bool {
+    let ts_ok = |t: Option<i64>| {
+        t.is_none_or(|ms| (AGY_MIN_PLAUSIBLE_MS..=AGY_MAX_PLAUSIBLE_MS).contains(&ms))
+    };
+    ts_ok(meta.created_ms)
+        && ts_ok(meta.first_token_ms)
+        && meta.thinking_tokens <= AGY_MAX_PLAUSIBLE_TOKENS
+        && meta.visible_output_tokens <= AGY_MAX_PLAUSIBLE_TOKENS
 }
 
 // --- Zero-dependency Protobuf wire decoder for Antigravity conversations/<id>.db ---
@@ -2088,6 +2113,76 @@ mod tests {
         assert!(rendered.contains("provenance=missing"));
     }
 
+    fn write_agy_l2_db(path: &Path, created_s: u64, thinking: u64, model: &[u8]) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+        let mut usage_pb = Vec::new();
+        encode_field_varint(9, thinking, &mut usage_pb);
+        encode_field_varint(10, 222, &mut usage_pb);
+        let mut step_pb = Vec::new();
+        encode_field_bytes(1, &encode_timestamp(created_s, 0), &mut step_pb);
+        encode_field_bytes(9, &usage_pb, &mut step_pb);
+        conn.execute("INSERT INTO steps(idx, metadata) VALUES (1, ?1)", [step_pb])
+            .unwrap();
+        let mut chat_pb = Vec::new();
+        encode_field_bytes(19, model, &mut chat_pb);
+        let mut gen_pb = Vec::new();
+        encode_field_bytes(1, &chat_pb, &mut gen_pb);
+        encode_field_varint(2, 1, &mut gen_pb);
+        conn.execute(
+            "INSERT INTO gen_metadata(idx, data) VALUES (0, ?1)",
+            [gen_pb],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn agy_layer2_rejects_implausible_decoded_values() {
+        let dir = tempdir().unwrap();
+        let ok = dir.path().join("ok.db");
+        write_agy_l2_db(&ok, 1_700_000_000, 777, b"gemini-3.5-pro-upstream");
+        let enriched = enrich_agy_conversation_db_readonly(&ok).expect("valid fixture enriches");
+        assert_eq!(enriched.thinking_tokens, 777);
+
+        for (name, created_s, thinking, model) in [
+            ("tokens", 1_700_000_000, 50_000_000, &b"gemini"[..]),
+            ("seconds_ts", 1, 777, &b"gemini"[..]),
+            ("model_ctrl", 1_700_000_000, 777, &b"gem\x01ini"[..]),
+            ("model_long", 1_700_000_000, 777, &[b'a'; 129][..]),
+        ] {
+            let db = dir.path().join(format!("{name}.db"));
+            write_agy_l2_db(&db, created_s, thinking, model);
+            assert!(
+                enrich_agy_conversation_db_readonly(&db).is_none(),
+                "{name} must fall back to layer 1"
+            );
+        }
+    }
+
+    #[test]
+    fn agy_plausibility_predicates_enforce_bounds() {
+        assert!(agy_model_name_plausible("gemini-3.5-pro"));
+        assert!(agy_model_name_plausible("Gemini 3.5 Pro (高速)"));
+        assert!(!agy_model_name_plausible("bad\x01name"));
+        assert!(!agy_model_name_plausible(&"a".repeat(129)));
+        let meta = |created_ms, thinking_tokens| ProtoStepMeta {
+            created_ms,
+            first_token_ms: None,
+            thinking_tokens,
+            visible_output_tokens: 0,
+            gen_idx: None,
+        };
+        assert!(agy_step_meta_plausible(&meta(None, 10_000_000)));
+        assert!(!agy_step_meta_plausible(&meta(None, 10_000_001)));
+        assert!(agy_step_meta_plausible(&meta(Some(1_577_836_800_000), 0)));
+        assert!(!agy_step_meta_plausible(&meta(Some(1_577_836_799_999), 0)));
+        assert!(!agy_step_meta_plausible(&meta(Some(4_102_444_800_001), 0)));
+    }
+
     #[tokio::test]
     async fn agy_dual_layer_handles_rewind_checkpoint_drops_watermark_and_protobuf_enrichment() {
         let dir = tempdir().unwrap();
@@ -2588,7 +2683,7 @@ mod tests {
             (111, 222)
         );
         let canon_db = olem_proto::normalize_canon_path(&conv_db);
-        let l2_wm_key = format!("gain-agy-l2-v1:{}", canon_db.to_string_lossy());
+        let l2_wm_key = format!("gain-agy-l2-v2:{}", canon_db.to_string_lossy());
         assert!(
             store
                 .load_log_watermark(&l2_wm_key)
