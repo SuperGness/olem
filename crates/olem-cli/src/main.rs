@@ -2383,6 +2383,49 @@ fn is_safe_line_truncation_filter(rhs_raw: &str) -> bool {
     }
 }
 
+fn is_already_olem_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    lower.starts_with("olem ")
+        || lower.starts_with("olem.exe ")
+        || lower.contains(" olem ")
+        || lower.contains(" olem.exe ")
+        || lower.contains("/olem ")
+        || lower.contains("/olem.exe ")
+        || lower.contains("\\olem ")
+        || lower.contains("\\olem.exe ")
+        || lower.contains("/olem\" ")
+        || lower.contains("/olem.exe\" ")
+        || lower.contains("\\olem\" ")
+        || lower.contains("\\olem.exe\" ")
+}
+
+fn format_bash_path_arg(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    let stripped = olem_proto::strip_windows_verbatim_prefix_str(&raw);
+    let s = stripped.as_deref().unwrap_or(raw.as_ref());
+    let normalized = if cfg!(windows)
+        || (s.len() >= 3
+            && s.as_bytes()[0].is_ascii_alphabetic()
+            && s.as_bytes()[1] == b':'
+            && s.as_bytes()[2] == b'\\')
+        || s.starts_with(r"\\")
+    {
+        s.replace('\\', "/")
+    } else {
+        s.to_string()
+    };
+    let mut escaped = String::with_capacity(normalized.len() + 2);
+    escaped.push('"');
+    for ch in normalized.chars() {
+        if matches!(ch, '"' | '\\' | '$' | '`') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('"');
+    escaped
+}
+
 pub(crate) fn rewrite_bash_for_olem(
     exe: &Path,
     root: &Path,
@@ -2390,11 +2433,7 @@ pub(crate) fn rewrite_bash_for_olem(
 ) -> Option<Value> {
     let raw_cmd = tool_input.get("command").and_then(Value::as_str)?;
     let mut cmd = raw_cmd.trim();
-    if cmd.is_empty()
-        || cmd.starts_with("olem ")
-        || cmd.contains(" olem ")
-        || cmd.contains("/olem ")
-    {
+    if cmd.is_empty() || is_already_olem_command(cmd) {
         return None;
     }
 
@@ -2416,11 +2455,11 @@ pub(crate) fn rewrite_bash_for_olem(
             && !dir_unquoted.contains([';', '|', '&', '$', '`', '<', '>', '\n', '\r']);
         let matches_root = dir_safe
             && (dir_unquoted == "."
-                || Path::new(dir_unquoted) == root
-                || std::fs::canonicalize(dir_unquoted)
+                || olem_proto::paths_eq_platform(Path::new(dir_unquoted), root)
+                || olem_proto::try_normalize_canon_path(Path::new(dir_unquoted))
                     .ok()
-                    .zip(std::fs::canonicalize(root).ok())
-                    .is_some_and(|(a, b)| a == b));
+                    .zip(olem_proto::try_normalize_canon_path(root).ok())
+                    .is_some_and(|(a, b)| olem_proto::paths_eq_platform(&a, &b)));
         if !matches_root {
             return None;
         }
@@ -2449,11 +2488,7 @@ pub(crate) fn rewrite_bash_for_olem(
         cmd = base;
     }
 
-    if cmd.is_empty()
-        || cmd.starts_with("olem ")
-        || cmd.contains(" olem ")
-        || cmd.contains("/olem ")
-    {
+    if cmd.is_empty() || is_already_olem_command(cmd) {
         return None;
     }
     if cmd.contains('|')
@@ -2485,8 +2520,14 @@ pub(crate) fn rewrite_bash_for_olem(
         "go test",
         "mvn test",
         "./mvnw test",
+        "mvnw.cmd test",
+        "./mvnw.cmd test",
+        r".\mvnw.cmd test",
         "gradle test",
         "./gradlew test",
+        "gradlew.bat test",
+        "./gradlew.bat test",
+        r".\gradlew.bat test",
         "ctest",
     ];
 
@@ -2503,11 +2544,9 @@ pub(crate) fn rewrite_bash_for_olem(
         PROBE_BINS.contains(&first)
             && toks.any(|arg| {
                 let unquoted = arg.trim_matches(['"', '\'']);
-                let fname = Path::new(unquoted)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(unquoted);
-                fname == ".env" || fname.starts_with(".env.")
+                let fname = unquoted.rsplit(['/', '\\']).next().unwrap_or(unquoted);
+                let lower = fname.to_ascii_lowercase();
+                lower == ".env" || lower.starts_with(".env.")
             })
     };
     if !matches_allowed && !is_dotenv_read_probe {
@@ -2515,9 +2554,9 @@ pub(crate) fn rewrite_bash_for_olem(
     }
 
     let rewritten = format!(
-        "\"{}\" exec --root \"{}\" -- {}",
-        exe.display(),
-        root.display(),
+        "{} exec --root {} -- {}",
+        format_bash_path_arg(exe),
+        format_bash_path_arg(root),
         cmd
     );
     let mut updated = tool_input.clone();
