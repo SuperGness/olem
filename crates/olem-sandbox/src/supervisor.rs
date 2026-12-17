@@ -10,9 +10,8 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::worker::{
-    DEFAULT_COOP_TIMEOUT_MS, DEFAULT_KILL_TIMEOUT_MS, DEFAULT_MAX_OUTPUT_BYTES, MAX_ERROR_BYTES,
-    MAX_OUTPUT_BYTES, WorkerEnvelope, encode_envelope, failure_response, limit_response,
-    validate_request,
+    DEFAULT_MAX_OUTPUT_BYTES, MAX_ERROR_BYTES, MAX_OUTPUT_BYTES, WorkerEnvelope, encode_envelope,
+    failure_response, limit_response, resolve_timeout_ms, validate_request,
 };
 
 const MAX_CONCURRENT_WORKERS: usize = 4;
@@ -37,8 +36,9 @@ impl Deadlines {
         Self {
             coop: started + Duration::from_millis(coop_ms),
             kill,
-            // Fixed absolute cleanup allowance: default kill at 650ms, reap by 690ms.
-            reap: kill + Duration::from_millis(40),
+            // Fixed absolute cleanup allowance (40ms on Unix keeps 650ms hard-kill tests < 700ms;
+            // 200ms on Windows accommodates Job Object termination + handle reaping).
+            reap: kill + Duration::from_millis(if cfg!(windows) { 200 } else { 40 }),
         }
     }
 }
@@ -147,7 +147,7 @@ async fn transfer_and_wait(
         child.wait().await
     })
     .await;
-    // Includes a blocked/partial stdin write: EOF is still sent at the same absolute 500ms point.
+    // Includes a blocked/partial stdin write: EOF is still sent at the same absolute cooperative deadline.
     drop(stdin);
     match first_stage {
         Ok(result) => result,
@@ -616,8 +616,8 @@ pub(crate) fn apply_macos_worker_seatbelt(
 
 /// Spawns a fresh worker/runtime after bounded, fail-fast admission. Absolute deadlines
 /// start at entry and cover preparation, transfer, native work, JS, serialization and pipes:
-/// 500ms closes stdin, 650ms kills the tree, with an absolute 40ms reap allowance, so with the
-/// default deadlines the caller gets its result within `< 700 ms`.
+/// `coop_timeout_ms` (default 5s) closes stdin for cooperative interrupt, `kill_timeout_ms`
+/// (default +500ms) kills the process tree, plus a bounded reap allowance.
 pub async fn run_code_mode(
     worktree_root: &Path,
     daemon_socket: Option<&Path>,
@@ -654,11 +654,7 @@ pub async fn run_code_mode(
         ));
     }
     let max_output = req.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
-    let coop_ms = req.coop_timeout_ms.unwrap_or(DEFAULT_COOP_TIMEOUT_MS);
-    let kill_ms = req
-        .kill_timeout_ms
-        .unwrap_or(DEFAULT_KILL_TIMEOUT_MS)
-        .max(coop_ms.saturating_add(50));
+    let (coop_ms, kill_ms) = resolve_timeout_ms(&req);
 
     let olem_bin = resolve_olem_worker_bin()?;
     let envelope = WorkerEnvelope {
@@ -1182,5 +1178,40 @@ mod tests {
     #[test]
     fn rss_sampling_uses_an_available_unprivileged_platform_api() {
         assert!(worker_rss(std::process::id()).is_some_and(|bytes| bytes > 0));
+    }
+
+    #[test]
+    fn timeout_resolution_applies_default_headroom_and_bounded_grace() {
+        let default_req = CodeModeRequest {
+            code: "return 1;".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_timeout_ms(&default_req), (5_000, 5_500));
+        assert!(validate_request(&default_req).is_ok());
+
+        let short_coop = CodeModeRequest {
+            code: "return 1;".to_owned(),
+            coop_timeout_ms: Some(200),
+            ..Default::default()
+        };
+        assert_eq!(resolve_timeout_ms(&short_coop), (200, 700));
+        assert!(validate_request(&short_coop).is_ok());
+
+        let explicit_pair = CodeModeRequest {
+            code: "return 1;".to_owned(),
+            coop_timeout_ms: Some(500),
+            kill_timeout_ms: Some(650),
+            ..Default::default()
+        };
+        assert_eq!(resolve_timeout_ms(&explicit_pair), (500, 650));
+        assert!(validate_request(&explicit_pair).is_ok());
+
+        let ceiling_coop = CodeModeRequest {
+            code: "return 1;".to_owned(),
+            coop_timeout_ms: Some(29_950),
+            ..Default::default()
+        };
+        assert_eq!(resolve_timeout_ms(&ceiling_coop), (29_950, 30_000));
+        assert!(validate_request(&ceiling_coop).is_ok());
     }
 }

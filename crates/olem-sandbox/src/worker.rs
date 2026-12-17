@@ -26,14 +26,27 @@ use crate::allocator::{
 };
 use crate::transpile::transpile_typescript;
 
-pub const DEFAULT_COOP_TIMEOUT_MS: u64 = 500;
-pub const DEFAULT_KILL_TIMEOUT_MS: u64 = 650;
+pub const DEFAULT_COOP_TIMEOUT_MS: u64 = 5_000;
+pub(crate) const DEFAULT_KILL_GRACE_MS: u64 = 500;
+pub const DEFAULT_KILL_TIMEOUT_MS: u64 = DEFAULT_COOP_TIMEOUT_MS + DEFAULT_KILL_GRACE_MS;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 6 * 1024;
 pub const MAX_CODE_BYTES: usize = 256 * 1024;
 pub const MAX_ENVELOPE_BYTES: usize = 6 * MAX_CODE_BYTES + 16 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub const MAX_ERROR_BYTES: usize = 4 * 1024;
-const MAX_TIMEOUT_MS: u64 = 30_000;
+pub(crate) const MAX_TIMEOUT_MS: u64 = 30_000;
+
+pub(crate) fn resolve_timeout_ms(req: &CodeModeRequest) -> (u64, u64) {
+    let coop = req.coop_timeout_ms.unwrap_or(DEFAULT_COOP_TIMEOUT_MS);
+    let kill = req
+        .kill_timeout_ms
+        .unwrap_or_else(|| {
+            coop.saturating_add(DEFAULT_KILL_GRACE_MS)
+                .min(MAX_TIMEOUT_MS)
+        })
+        .max(coop.saturating_add(50));
+    (coop, kill)
+}
 
 /// Policy ceilings, not caller-controlled allocations. Validate before copying or transpiling.
 pub(crate) fn validate_request(req: &CodeModeRequest) -> Result<()> {
@@ -53,8 +66,7 @@ pub(crate) fn validate_request(req: &CodeModeRequest) -> Result<()> {
         js <= DEFAULT_JS_QUOTA_BYTES && managed <= DEFAULT_MANAGED_QUOTA_BYTES && js <= managed,
         "code_mode memory quota exceeds policy or managed quota is smaller than JS quota"
     );
-    let coop = req.coop_timeout_ms.unwrap_or(DEFAULT_COOP_TIMEOUT_MS);
-    let kill = req.kill_timeout_ms.unwrap_or(DEFAULT_KILL_TIMEOUT_MS);
+    let (coop, kill) = resolve_timeout_ms(req);
     anyhow::ensure!(
         coop <= MAX_TIMEOUT_MS - 50 && kill <= MAX_TIMEOUT_MS,
         "code_mode timeout exceeds {MAX_TIMEOUT_MS}ms policy"
