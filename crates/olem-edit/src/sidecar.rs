@@ -4,10 +4,12 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PROBE_TIMEOUT_MS: u64 = 150;
+const REMOTE_PROBE_TIMEOUT_MS: u64 = 1_500;
 const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 5_000;
 const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -18,6 +20,7 @@ pub struct SidecarConfig {
     pub model: String,
     pub api_key: Option<String>,
     pub timeout_ms: u64,
+    pub allow_remote: bool,
 }
 
 impl std::fmt::Debug for SidecarConfig {
@@ -25,46 +28,59 @@ impl std::fmt::Debug for SidecarConfig {
         f.debug_struct("SidecarConfig")
             .field("backend", &self.backend)
             .field("timeout_ms", &self.timeout_ms)
+            .field("allow_remote", &self.allow_remote)
             .finish_non_exhaustive()
     }
 }
 
 impl SidecarConfig {
-    /// Resolves optional local loopback sidecar config from env (`OLEM_SIDECAR_*`) or `.olem/config.toml`.
+    /// Resolves optional sidecar config from env (`OLEM_SIDECAR_*`), then `<repo>/.olem/config.toml`
+    /// (loopback only), then the user-level `olem/config.toml` (may use remote `https://`).
     pub fn from_env_or_repo(root: &Path) -> Option<Self> {
-        if std::env::var("OLEM_SIDECAR_DISABLE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        {
+        resolve_sidecar(
+            root,
+            &|key| std::env::var(key).ok(),
+            &olem_proto::user_config_candidates(),
+        )
+    }
+}
+
+fn resolve_sidecar(
+    root: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    user_candidates: &[PathBuf],
+) -> Option<SidecarConfig> {
+    if env("OLEM_SIDECAR_DISABLE")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return None;
+    }
+    if let Some(url) = env("OLEM_SIDECAR_URL") {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
             return None;
         }
-        if let Ok(url) = std::env::var("OLEM_SIDECAR_URL") {
-            let trimmed = url.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            return Some(Self {
-                endpoint: trimmed.to_string(),
-                backend: std::env::var("OLEM_SIDECAR_BACKEND")
-                    .ok()
-                    .map(|s| SidecarBackend::from_str_lossy(&s))
-                    .unwrap_or(SidecarBackend::OpenAiCompatible),
-                model: std::env::var("OLEM_SIDECAR_MODEL")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "olem-fast-apply".to_string()),
-                api_key: std::env::var("OLEM_SIDECAR_API_KEY")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty()),
-                timeout_ms: std::env::var("OLEM_SIDECAR_TIMEOUT_MS")
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .filter(|&v| v >= 200)
-                    .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS),
-            });
-        }
-        load_sidecar_from_olem_config(root)
+        return Some(SidecarConfig {
+            endpoint: trimmed.to_string(),
+            backend: env("OLEM_SIDECAR_BACKEND")
+                .map(|s| SidecarBackend::from_str_lossy(&s))
+                .unwrap_or(SidecarBackend::OpenAiCompatible),
+            model: env("OLEM_SIDECAR_MODEL")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "olem-fast-apply".to_string()),
+            api_key: env("OLEM_SIDECAR_API_KEY").filter(|s| !s.trim().is_empty()),
+            timeout_ms: env("OLEM_SIDECAR_TIMEOUT_MS")
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&v| v >= 200)
+                .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS),
+            allow_remote: true,
+        });
     }
+    load_sidecar_from_config(&root.join(".olem/config.toml"), false).or_else(|| {
+        user_candidates
+            .iter()
+            .find_map(|path| load_sidecar_from_config(path, true))
+    })
 }
 
 fn strip_toml_comment_quoted(line: &str) -> &str {
@@ -85,8 +101,8 @@ fn strip_toml_comment_quoted(line: &str) -> &str {
     line
 }
 
-fn load_sidecar_from_olem_config(root: &Path) -> Option<SidecarConfig> {
-    let raw = fs::read_to_string(root.join(".olem/config.toml")).ok()?;
+fn load_sidecar_from_config(path: &Path, allow_remote: bool) -> Option<SidecarConfig> {
+    let raw = fs::read_to_string(path).ok()?;
     let (mut in_sec, mut endpoint, mut backend, mut model, mut api_key, mut timeout_ms) = (
         false,
         None,
@@ -131,6 +147,7 @@ fn load_sidecar_from_olem_config(root: &Path) -> Option<SidecarConfig> {
         model,
         api_key,
         timeout_ms,
+        allow_remote,
     })
 }
 
@@ -205,14 +222,202 @@ fn parse_loopback_endpoint(endpoint: &str) -> Result<(Vec<SocketAddr>, String, S
     Ok((addrs, authority.to_string(), base_path))
 }
 
-fn auth_header(cfg: &SidecarConfig) -> Result<String> {
+enum SidecarTarget {
+    Loopback {
+        addrs: Vec<SocketAddr>,
+        authority: String,
+        base_path: String,
+    },
+    RemoteHttps {
+        base_url: String,
+    },
+}
+
+fn resolve_target(cfg: &SidecarConfig) -> Result<SidecarTarget> {
+    let trimmed = cfg.endpoint.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        let (addrs, authority, base_path) = parse_loopback_endpoint(&cfg.endpoint)?;
+        return Ok(SidecarTarget::Loopback {
+            addrs,
+            authority,
+            base_path,
+        });
+    };
+    anyhow::ensure!(
+        cfg.allow_remote,
+        "remote sidecar endpoints must be configured in ~/.config/olem/config.toml or OLEM_SIDECAR_URL, not in the repository"
+    );
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!("invalid sidecar endpoint");
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') || rest.contains(['?', '#']) {
+        anyhow::bail!("use a remote sidecar base URL without credentials, query or fragment");
+    }
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        let (h, suffix) = after
+            .split_once(']')
+            .ok_or_else(|| anyhow::anyhow!("unclosed IPv6 host in sidecar endpoint"))?;
+        let port = match suffix {
+            "" => None,
+            _ => Some(
+                suffix
+                    .strip_prefix(':')
+                    .context("expected :port after IPv6 host")?,
+            ),
+        };
+        (h, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    anyhow::ensure!(
+        !host.is_empty() && (authority.starts_with('[') || !host.contains(':')),
+        "invalid sidecar endpoint host"
+    );
+    if let Some(port) = port {
+        anyhow::ensure!(
+            port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p != 0),
+            "sidecar port must be a number from 1 to 65535"
+        );
+    }
+    Ok(SidecarTarget::RemoteHttps {
+        base_url: trimmed.trim_end_matches('/').to_string(),
+    })
+}
+
+fn checked_api_key(cfg: &SidecarConfig) -> Result<Option<&str>> {
     match cfg.api_key.as_deref().filter(|k| !k.is_empty()) {
-        None => Ok(String::new()),
         Some(k) if k.bytes().any(|b| b.is_ascii_control()) => {
             anyhow::bail!("invalid sidecar api_key containing control bytes")
         }
-        Some(k) => Ok(format!("Authorization: Bearer {k}\r\n")),
+        key => Ok(key),
     }
+}
+
+fn auth_header(cfg: &SidecarConfig) -> Result<String> {
+    Ok(match checked_api_key(cfg)? {
+        None => String::new(),
+        Some(k) => format!("Authorization: Bearer {k}\r\n"),
+    })
+}
+
+fn curl_config_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn curl_config_stdin(cfg: &SidecarConfig) -> Result<String> {
+    Ok(match checked_api_key(cfg)? {
+        None => String::new(),
+        Some(k) => format!(
+            "header = \"Authorization: Bearer {}\"\n",
+            curl_config_escape(k)
+        ),
+    })
+}
+
+fn parse_curl_output(stdout: &[u8]) -> Result<(u16, Vec<u8>)> {
+    let split = stdout
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .ok_or_else(|| anyhow::anyhow!("malformed sidecar transport output"))?;
+    let (body, tail) = (&stdout[..split], &stdout[split + 1..]);
+    let status = std::str::from_utf8(tail)
+        .ok()
+        .filter(|t| t.len() == 3 && t.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|t| t.parse::<u16>().ok())
+        .filter(|s| (100..600).contains(s))
+        .ok_or_else(|| anyhow::anyhow!("malformed sidecar transport status"))?;
+    Ok((status, body.to_vec()))
+}
+
+struct TempBodyFile(PathBuf);
+
+impl TempBodyFile {
+    fn create(body: &[u8]) -> Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "olem-sidecar-{}-{nanos}-{}.json",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut file = opts.open(&path).context("sidecar request temp file")?;
+        let guard = Self(path);
+        file.write_all(body).context("sidecar request temp file")?;
+        Ok(guard)
+    }
+}
+
+impl Drop for TempBodyFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn curl_https(
+    post: bool,
+    url: &str,
+    body: Option<&[u8]>,
+    cfg: &SidecarConfig,
+    deadline: Instant,
+) -> Result<(u16, Vec<u8>)> {
+    let rem = remaining(deadline)?;
+    let backend = cfg.backend.as_str();
+    let stdin = curl_config_stdin(cfg)?;
+    let body_file = body.map(TempBodyFile::create).transpose()?;
+    let mut args: Vec<String> = [
+        "-q",
+        "--silent",
+        "--show-error",
+        "--proto",
+        "=https",
+        "--max-time",
+    ]
+    .map(String::from)
+    .into();
+    args.push(format!("{:.3}", rem.as_secs_f64()));
+    args.extend(["--write-out", "\n%{http_code}", "-K", "-"].map(String::from));
+    if post {
+        args.extend(["-X", "POST", "-H", "Content-Type: application/json"].map(String::from));
+        if let Some(file) = &body_file {
+            args.push("--data-binary".into());
+            args.push(format!("@{}", file.0.display()));
+        }
+    }
+    args.push(url.to_string());
+    let out = olem_proto::run_command_bounded_sync_with_stdin(
+        "curl",
+        &args,
+        &std::env::temp_dir(),
+        &[],
+        rem,
+        MAX_HTTP_RESPONSE_BYTES,
+        stdin.as_bytes(),
+    )
+    .map_err(|e| {
+        e.context("sidecar stage=transport: `curl` is required for https sidecar endpoints")
+    })?;
+    drop(body_file);
+    anyhow::ensure!(!out.timed_out, "sidecar total deadline exceeded");
+    anyhow::ensure!(
+        out.truncated_bytes == 0,
+        "sidecar HTTP body exceeded byte safety cap"
+    );
+    anyhow::ensure!(
+        out.success,
+        "sidecar stage=transport backend={backend} curl exit {}",
+        out.exit_code
+    );
+    parse_curl_output(&out.stdout)
 }
 
 fn remaining(deadline: Instant) -> io::Result<Duration> {
@@ -437,8 +642,20 @@ fn read_http_response_bounded(
 
 pub fn probe_sidecar_available(cfg: &SidecarConfig) -> bool {
     (|| -> Result<bool> {
+        let (addrs, authority, base_path) = match resolve_target(cfg)? {
+            SidecarTarget::RemoteHttps { base_url } => {
+                let deadline = Instant::now() + Duration::from_millis(REMOTE_PROBE_TIMEOUT_MS);
+                let (status, _) =
+                    curl_https(false, &format!("{base_url}/v1/models"), None, cfg, deadline)?;
+                return Ok((200..300).contains(&status));
+            }
+            SidecarTarget::Loopback {
+                addrs,
+                authority,
+                base_path,
+            } => (addrs, authority, base_path),
+        };
         let deadline = Instant::now() + Duration::from_millis(PROBE_TIMEOUT_MS);
-        let (addrs, authority, base_path) = parse_loopback_endpoint(&cfg.endpoint)?;
         let mut stream = connect_loopback(&addrs, deadline)?;
         let auth = auth_header(cfg)?;
         let req = format!(
@@ -530,29 +747,43 @@ pub fn post_chat_completion_with_deadline(
     deadline: Instant,
 ) -> Result<String> {
     remaining(deadline)?;
-    let (addrs, authority, base_path) = parse_loopback_endpoint(&cfg.endpoint)?;
-    let auth = auth_header(cfg)?;
+    let target = resolve_target(cfg)?;
     let backend = cfg.backend.as_str();
-    let mut stream = connect_loopback(&addrs, deadline).with_context(|| {
-        format!("sidecar stage=connect backend={backend}; check the local service and port")
-    })?;
     let body_bytes = serde_json::to_vec(&build_completion_payload(
         cfg,
         system_prompt,
         user_prompt,
         max_tokens,
     ))?;
-    let header = format!(
-        "POST {base_path}/v1/chat/completions HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}Connection: close\r\n\r\n",
-        body_bytes.len()
-    );
-    for bytes in [header.as_bytes(), body_bytes.as_slice()] {
-        write_with_deadline(&mut stream, bytes, deadline)
-            .with_context(|| format!("sidecar stage=write backend={backend}"))?;
-    }
-
-    let (status, body) = read_http_response_bounded(&mut stream, MAX_HTTP_RESPONSE_BYTES, deadline)
-        .with_context(|| format!("sidecar stage=read backend={backend}"))?;
+    let (status, body) = match target {
+        SidecarTarget::Loopback {
+            addrs,
+            authority,
+            base_path,
+        } => {
+            let auth = auth_header(cfg)?;
+            let mut stream = connect_loopback(&addrs, deadline).with_context(|| {
+                format!("sidecar stage=connect backend={backend}; check the local service and port")
+            })?;
+            let header = format!(
+                "POST {base_path}/v1/chat/completions HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}Connection: close\r\n\r\n",
+                body_bytes.len()
+            );
+            for bytes in [header.as_bytes(), body_bytes.as_slice()] {
+                write_with_deadline(&mut stream, bytes, deadline)
+                    .with_context(|| format!("sidecar stage=write backend={backend}"))?;
+            }
+            read_http_response_bounded(&mut stream, MAX_HTTP_RESPONSE_BYTES, deadline)
+                .with_context(|| format!("sidecar stage=read backend={backend}"))?
+        }
+        SidecarTarget::RemoteHttps { base_url } => curl_https(
+            true,
+            &format!("{base_url}/v1/chat/completions"),
+            Some(&body_bytes),
+            cfg,
+            deadline,
+        )?,
+    };
     anyhow::ensure!(status != 206, "sidecar returned HTTP 206 Partial Content");
     if !(200..300).contains(&status) {
         // A backend error can echo the entire prompt, including private source code.
@@ -714,6 +945,7 @@ mod tests {
                 model: "local".into(),
                 api_key: None,
                 timeout_ms: 2_000,
+                allow_remote: false,
             };
             let merged = merge_fast_apply_draft(&cfg, "a.rs", "fn a() {}", "fn ok() {}").unwrap();
             let _ = done_tx.send(());
@@ -740,6 +972,7 @@ mod tests {
                 model: "local".into(),
                 api_key: None,
                 timeout_ms: 2_000,
+                allow_remote: false,
             };
             let server = std::thread::spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
@@ -791,6 +1024,7 @@ mod tests {
             model: "local".into(),
             api_key: Some("private-key".into()),
             timeout_ms: 2_000,
+            allow_remote: false,
         };
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
@@ -868,6 +1102,7 @@ mod tests {
                 model: "m".into(),
                 api_key: None,
                 timeout_ms: 2_000,
+                allow_remote: false,
             };
             build_completion_payload(&cfg, "sys", "usr", 512)
         };
@@ -906,9 +1141,139 @@ mod tests {
             "[sidecar]\nendpoint = \"http://127.0.0.1:8000\" # local server\nbackend = \"mindie\"\napi_key = \"sk-abc#123\"\n",
         )
         .unwrap();
-        let cfg = load_sidecar_from_olem_config(dir.path()).unwrap();
+        let cfg = load_sidecar_from_config(&dir.path().join(".olem/config.toml"), false).unwrap();
         assert_eq!(cfg.endpoint, "http://127.0.0.1:8000");
         assert_eq!(cfg.backend, SidecarBackend::MindIe);
         assert_eq!(cfg.api_key.as_deref(), Some("sk-abc#123"));
+    }
+
+    fn remote_cfg(endpoint: &str, allow_remote: bool) -> SidecarConfig {
+        SidecarConfig {
+            endpoint: endpoint.into(),
+            backend: SidecarBackend::OpenAiCompatible,
+            model: "m".into(),
+            api_key: None,
+            timeout_ms: 2_000,
+            allow_remote,
+        }
+    }
+
+    #[test]
+    fn repo_level_https_endpoint_is_rejected_before_any_transport() {
+        let cfg = remote_cfg("https://api.example.com", false);
+        for err in [
+            merge_fast_apply_draft(&cfg, "a.rs", "fn a() {}", "fn b() {}").unwrap_err(),
+            post_chat_completion(&cfg, "sys", "usr", 8).unwrap_err(),
+        ] {
+            assert!(
+                err.to_string()
+                    .contains("must be configured in ~/.config/olem/config.toml"),
+                "{err}"
+            );
+        }
+        assert!(!probe_sidecar_available(&cfg));
+        assert!(resolve_target(&remote_cfg("http://example.com", true)).is_err());
+    }
+
+    #[test]
+    fn resolve_target_validates_remote_https_endpoints() {
+        let Ok(SidecarTarget::RemoteHttps { base_url }) =
+            resolve_target(&remote_cfg("https://api.example.com/base/", true))
+        else {
+            panic!("expected remote target");
+        };
+        assert_eq!(base_url, "https://api.example.com/base");
+        assert!(resolve_target(&remote_cfg("https://[::1]:8443", true)).is_ok());
+        for bad in [
+            "https://user@host",
+            "https://host/p?x=1",
+            "https://host/p#f",
+            "https://host:0",
+            "https://host:99999",
+            "https://host:",
+            "https://",
+            "https://:443",
+            "https://ho st",
+        ] {
+            assert!(
+                resolve_target(&remote_cfg(bad, true)).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+    }
+
+    fn write_user_cfg(dir: &Path, endpoint: &str) -> PathBuf {
+        let path = dir.join("olem/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("[sidecar]\nendpoint = \"{endpoint}\"\n")).unwrap();
+        path
+    }
+
+    #[test]
+    fn sidecar_resolution_order_is_env_then_repo_then_user() {
+        let repo = tempdir().unwrap();
+        let user = tempdir().unwrap();
+        let user_cfg = write_user_cfg(user.path(), "https://user.example.com");
+        let no_env = |_: &str| None;
+
+        let cfg = resolve_sidecar(repo.path(), &no_env, std::slice::from_ref(&user_cfg)).unwrap();
+        assert_eq!(cfg.endpoint, "https://user.example.com");
+        assert!(cfg.allow_remote);
+
+        fs::create_dir_all(repo.path().join(".olem")).unwrap();
+        fs::write(
+            repo.path().join(".olem/config.toml"),
+            "[sidecar]\nendpoint = \"https://repo.example.com\"\n",
+        )
+        .unwrap();
+        let cfg = resolve_sidecar(repo.path(), &no_env, std::slice::from_ref(&user_cfg)).unwrap();
+        assert_eq!(cfg.endpoint, "https://repo.example.com");
+        assert!(!cfg.allow_remote);
+
+        let env =
+            |k: &str| (k == "OLEM_SIDECAR_URL").then(|| "https://env.example.com".to_string());
+        let cfg = resolve_sidecar(repo.path(), &env, std::slice::from_ref(&user_cfg)).unwrap();
+        assert_eq!(cfg.endpoint, "https://env.example.com");
+        assert!(cfg.allow_remote);
+
+        let disabled = |k: &str| (k == "OLEM_SIDECAR_DISABLE").then(|| "1".to_string());
+        assert!(resolve_sidecar(repo.path(), &disabled, &[user_cfg]).is_none());
+    }
+
+    #[test]
+    fn curl_output_parser_splits_body_and_status() {
+        assert_eq!(
+            parse_curl_output(b"{\"a\":1}\n200").unwrap(),
+            (200, b"{\"a\":1}".to_vec())
+        );
+        assert_eq!(
+            parse_curl_output(b"line1\nline2\n\n404").unwrap(),
+            (404, b"line1\nline2\n".to_vec())
+        );
+        assert_eq!(parse_curl_output(b"\n500").unwrap(), (500, Vec::new()));
+        for bad in [
+            &b"body"[..],
+            b"body\n",
+            b"body\nabc",
+            b"body\n20",
+            b"body\n000",
+            b"body\n2000",
+        ] {
+            assert!(parse_curl_output(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn curl_config_escapes_and_rejects_unsafe_api_keys() {
+        assert_eq!(curl_config_escape(r#"a\b"c"#), r#"a\\b\"c"#);
+        let mut cfg = remote_cfg("https://h", true);
+        assert_eq!(curl_config_stdin(&cfg).unwrap(), "");
+        cfg.api_key = Some(r#"k"1\"#.into());
+        assert_eq!(
+            curl_config_stdin(&cfg).unwrap(),
+            "header = \"Authorization: Bearer k\\\"1\\\\\"\n"
+        );
+        cfg.api_key = Some("bad\nkey".into());
+        assert!(curl_config_stdin(&cfg).is_err());
     }
 }

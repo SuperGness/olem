@@ -55,3 +55,23 @@ pub use proc_exec::{
 pub use protocol::*;
 pub use sensitive::is_sensitive_path;
 pub use sync_id::{Lock, RwLock, TempDirGuard, next_unique_id};
+pub fn user_config_candidates() -> Vec<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    for (var, sub) in [
+        ("XDG_CONFIG_HOME", "olem/config.toml"),
+        ("HOME", ".config/olem/config.toml"),
+    ] {
+        if let Ok(v) = std::env::var(var)
+            && !v.trim().is_empty()
+        {
+            candidates.push(std::path::PathBuf::from(v).join(sub));
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(a) = std::env::var("APPDATA")
+        && !a.trim().is_empty()
+    {
+        candidates.push(std::path::PathBuf::from(a).join("olem/config.toml"));
+    }
+    candidates
+}
