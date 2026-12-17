@@ -87,6 +87,8 @@ fn strip_host_wrapper_fields(args: &mut JsonObject) {
         "waitForPreviousTools",
         "sandbox_permissions",
         "justification",
+        "with_escalated_permissions",
+        "prefix_rule",
     ] {
         args.remove(key);
     }
@@ -133,6 +135,12 @@ fn normalize_explore_query(obj: &mut JsonObject, kind: &str) -> String {
         "lexical" | "regex" | "ast" | "files" => {
             take_alias(obj, "pattern", "query");
             take_alias(obj, "pattern", "args");
+            take_alias(obj, "max_results", "limit");
+            take_alias(obj, "path", "file");
+            take_alias(obj, "path", "dir");
+            if kind == "ast" {
+                take_alias(obj, "lang", "language");
+            }
             if obj.contains_key("pattern") {
                 obj.remove("args");
             }
@@ -170,21 +178,50 @@ fn normalize_explore_query(obj: &mut JsonObject, kind: &str) -> String {
         "git" => {
             take_alias(obj, "args", "query");
             take_alias(obj, "args", "pattern");
+            take_alias(obj, "args", "cmd");
+            take_alias(obj, "args", "command");
             obj.remove("max_results");
             obj.remove("max_bytes");
+            for key in ["limit", "max_output_bytes", "max_output_tokens", "max_tokens"] {
+                if obj
+                    .get(key)
+                    .is_some_and(|v| v.is_null() || v.as_u64().is_some())
+                {
+                    obj.remove(key);
+                }
+            }
         }
         "outline" => {
-            if let Some(Value::String(p)) = obj.remove("path")
-                && let Value::Array(a) = obj
-                    .entry("paths")
-                    .or_insert_with(|| Value::Array(Vec::new()))
-                && !a.iter().any(|x| x.as_str() == Some(p.as_str()))
-            {
-                a.push(Value::String(p));
+            if obj.get("paths").is_some_and(Value::is_null) {
+                obj.remove("paths");
+            }
+            if let Some(Value::String(p)) = obj.get("paths").cloned() {
+                obj.insert("paths".into(), json!([p]));
+            }
+            if obj.get("files").is_some_and(Value::is_array) {
+                take_alias(obj, "paths", "files");
+            }
+            for key in ["path", "file"] {
+                if obj.get(key).is_some_and(Value::is_string)
+                    && let Some(Value::String(p)) = obj.remove(key)
+                    && let Value::Array(a) = obj
+                        .entry("paths")
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                    && !a.iter().any(|x| x.as_str() == Some(p.as_str()))
+                {
+                    a.push(Value::String(p));
+                }
             }
             obj.remove("max_results");
+            if obj
+                .get("limit")
+                .is_some_and(|v| v.is_null() || v.as_u64().is_some())
+            {
+                obj.remove("limit");
+            }
         }
         "spill" => {
+            take_alias(obj, "spill_id", "id");
             take_alias(obj, "query", "pattern");
             take_alias(obj, "limit", "max_results");
         }
@@ -193,12 +230,156 @@ fn normalize_explore_query(obj: &mut JsonObject, kind: &str) -> String {
     kind.to_string()
 }
 
+const BYTES_PER_TOKEN_ESTIMATE: u64 = 4;
+
+struct OutputBudgetSpec<'a> {
+    canonical: Option<&'a str>,
+    byte_aliases: &'a [&'a str],
+    token_aliases: &'a [&'a str],
+    byte_narrow_ceiling: Option<usize>,
+    token_narrow_ceiling: Option<usize>,
+}
+
+/// Normalizes output-budget aliases without inflating default caps:
+/// - `byte_aliases` map to `canonical` (when `byte_narrow_ceiling` is set, values `>= ceiling` are
+///   dropped so stray large aliases never widen default limits).
+/// - `token_aliases` (`tokens * 4`) only narrow: values `< token_narrow_ceiling` set `canonical`
+///   when absent; larger values are dropped so Codex/API default `max_output_tokens` (e.g. 10k-20k)
+///   never inflate `olem_code_mode` above 6 KiB or disable `olem_explore` economic budgeting.
+/// Returns `true` when `canonical` was populated from an alias rather than passed explicitly.
+fn normalize_output_budget_aliases(
+    args: &mut JsonObject,
+    spec: OutputBudgetSpec<'_>,
+    ctx: &str,
+    example: &str,
+) -> Result<bool> {
+    match spec.canonical {
+        Some(canon) => {
+            if args.get(canon).is_some_and(Value::is_null) {
+                args.remove(canon);
+            }
+            let had_explicit_canon = args.contains_key(canon);
+            for &alias in spec.byte_aliases {
+                if args.get(alias).is_some_and(Value::is_null) {
+                    args.remove(alias);
+                    continue;
+                }
+                if let Some(ceiling) = spec.byte_narrow_ceiling
+                    && !args.contains_key(canon)
+                    && args
+                        .get(alias)
+                        .and_then(Value::as_u64)
+                        .is_some_and(|b| b == 0 || b >= ceiling as u64)
+                {
+                    args.remove(alias);
+                    continue;
+                }
+                take_alias(args, canon, alias);
+            }
+            for &alias in spec.token_aliases {
+                let Some(val) = args.remove(alias) else {
+                    continue;
+                };
+                if val.is_null() {
+                    continue;
+                }
+                let Some(tokens) = val.as_u64() else {
+                    return Err(fail_fast_err(
+                        "E_INVALID_ARGS",
+                        &format!("'{alias}' in {ctx} must be a non-negative integer"),
+                        example,
+                    ));
+                };
+                if tokens == 0 {
+                    continue;
+                }
+                if !args.contains_key(canon) {
+                    let bytes = tokens.saturating_mul(BYTES_PER_TOKEN_ESTIMATE);
+                    if spec
+                        .token_narrow_ceiling
+                        .is_none_or(|ceiling| bytes < ceiling as u64)
+                    {
+                        args.insert(canon.into(), Value::Number(bytes.into()));
+                    }
+                }
+            }
+            Ok(!had_explicit_canon && args.contains_key(canon))
+        }
+        None => {
+            for &alias in spec.byte_aliases.iter().chain(spec.token_aliases.iter()) {
+                if args
+                    .get(alias)
+                    .is_some_and(|v| v.is_null() || v.as_u64().is_some())
+                {
+                    args.remove(alias);
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn normalize_string_list_aliases(
+    args: &mut JsonObject,
+    canonical: &str,
+    singular_aliases: &[&str],
+    array_aliases: &[&str],
+) {
+    if args.get(canonical).is_some_and(Value::is_null) {
+        args.remove(canonical);
+    }
+    if let Some(Value::String(s)) = args.get(canonical).cloned() {
+        args.insert(canonical.into(), json!([s]));
+    }
+    for &alias in array_aliases {
+        if args.get(alias).is_some_and(Value::is_null) {
+            args.remove(alias);
+        } else if args.get(alias).is_some_and(Value::is_array) {
+            take_alias(args, canonical, alias);
+        } else if args.get(alias).is_some_and(Value::is_string)
+            && !args.contains_key(canonical)
+            && let Some(Value::String(s)) = args.remove(alias)
+        {
+            args.insert(canonical.into(), json!([s]));
+        }
+    }
+    for &alias in singular_aliases {
+        if args.get(alias).is_some_and(Value::is_null) {
+            args.remove(alias);
+        } else if args.get(alias).is_some_and(Value::is_string)
+            && args.get(canonical).is_none_or(Value::is_array)
+        {
+            let Some(Value::String(s)) = args.remove(alias) else {
+                continue;
+            };
+            if let Value::Array(arr) = args
+                .entry(canonical)
+                .or_insert_with(|| Value::Array(Vec::new()))
+                && !arr.iter().any(|x| x.as_str() == Some(s.as_str()))
+            {
+                arr.push(Value::String(s));
+            }
+        } else if args.get(alias).is_some_and(Value::is_array) {
+            take_alias(args, canonical, alias);
+        }
+    }
+}
+
 fn normalize_worktree_root_aliases(args: &mut JsonObject) {
     let is_blank = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
     if args.get("worktree_root").is_some_and(is_blank) {
         args.remove("worktree_root");
     }
-    for alias in ["cwd", "root", "workspace_root", "repo_root"] {
+    for alias in [
+        "cwd",
+        "root",
+        "workspace_root",
+        "repo_root",
+        "workdir",
+        "working_dir",
+        "working_directory",
+        "project_root",
+    ] {
         if args.get(alias).is_some_and(is_blank) {
             args.remove(alias);
             continue;
@@ -260,7 +441,14 @@ fn expand_rev_guarded_line_blocks(edits: &mut Vec<Value>) {
             let valid_keys = bobj.keys().all(|k| {
                 matches!(
                     k.as_str(),
-                    "start_line" | "end_line" | "replacement" | "new_string" | "new_text" | "rev"
+                    "start_line"
+                        | "end_line"
+                        | "replacement"
+                        | "new_string"
+                        | "new_text"
+                        | "rev"
+                        | "revision"
+                        | "hash"
                 )
             });
             let (Some(s), Some(e)) = (
@@ -275,7 +463,11 @@ fn expand_rev_guarded_line_blocks(edits: &mut Vec<Value>) {
                 .or_else(|| bobj.get("new_string"))
                 .or_else(|| bobj.get("new_text"))
                 .and_then(Value::as_str);
-            let blk_rev_opt = match bobj.get("rev") {
+            let blk_rev_opt = match bobj
+                .get("rev")
+                .or_else(|| bobj.get("revision"))
+                .or_else(|| bobj.get("hash"))
+            {
                 None => outer_rev,
                 Some(v) if v.is_null() => outer_rev,
                 Some(v) => v.as_str().map(str::trim).filter(|r| !r.is_empty()),
@@ -469,7 +661,10 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                         kept_queries.push(q);
                         continue;
                     }
-                    let obj = q.as_object().expect("checked above");
+                    let obj = q.as_object_mut().expect("checked above");
+                    take_alias(obj, "path", "file");
+                    take_alias(obj, "start_line", "start");
+                    take_alias(obj, "end_line", "end");
                     check_keys(
                         obj,
                         &[
@@ -608,6 +803,23 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                     }
                 }
             }
+            let budget_from_alias = normalize_output_budget_aliases(
+                args,
+                OutputBudgetSpec {
+                    canonical: Some("max_inline_bytes"),
+                    byte_aliases: &[
+                        "max_output_bytes",
+                        "max_bytes",
+                        "max_chars",
+                        "max_output_chars",
+                    ],
+                    token_aliases: &["max_output_tokens", "max_tokens", "max_inline_tokens"],
+                    byte_narrow_ceiling: Some(DEFAULT_TOTAL_INLINE_CAP_BYTES),
+                    token_narrow_ceiling: Some(olem_proto::DSH_TOTAL_INLINE_CAP_BYTES),
+                },
+                "olem_explore",
+                EX,
+            )?;
             check_keys(
                 args,
                 &[
@@ -623,6 +835,9 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                 "olem_explore",
                 EX,
             )?;
+            if budget_from_alias {
+                args.insert("economic_budget".into(), Value::Bool(true));
+            }
             let query_count = args
                 .get("queries")
                 .and_then(Value::as_array)
@@ -810,15 +1025,18 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                 outline_count <= MAX_EXPLORE_OUTLINES,
                 "[E_TOO_MANY_OUTLINES] outline paths has {outline_count} items; max supported per request is {MAX_EXPLORE_OUTLINES}"
             );
-            if let Some(Value::Array(slices)) = args.get("read_slices") {
-                for (i, s) in slices.iter().enumerate() {
-                    let obj = s.as_object().ok_or_else(|| {
+            if let Some(Value::Array(slices)) = args.get_mut("read_slices") {
+                for (i, s) in slices.iter_mut().enumerate() {
+                    let obj = s.as_object_mut().ok_or_else(|| {
                         fail_fast_err(
                             "E_INVALID_SLICE",
                             &format!("read_slices[{i}] must be a JSON object"),
                             r#"{"path":"src/lib.rs","start_line":1,"end_line":40}"#,
                         )
                     })?;
+                    take_alias(obj, "path", "file");
+                    take_alias(obj, "start_line", "start");
+                    take_alias(obj, "end_line", "end");
                     check_keys(
                         obj,
                         &["path", "start_line", "end_line", "symbol", "fresh"],
@@ -831,6 +1049,18 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
         }
         "olem_apply" => {
             const EX: &str = r#"{"edits":[{"path":"src/lib.rs","start_line":10,"end_line":20,"rev":"a1b2c3","replacement":"new"}],"verify":"affected"}"#;
+            normalize_output_budget_aliases(
+                args,
+                OutputBudgetSpec {
+                    canonical: None,
+                    byte_aliases: &["max_output_bytes", "max_inline_bytes"],
+                    token_aliases: &["max_output_tokens", "max_tokens"],
+                    byte_narrow_ceiling: None,
+                    token_narrow_ceiling: None,
+                },
+                "olem_apply",
+                EX,
+            )?;
             check_keys(
                 args,
                 &["edits", "best_effort", "verify", "op_id", "worktree_root"],
@@ -916,6 +1146,17 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                         EX,
                     )
                 })?;
+            for edit in edits.iter_mut() {
+                if let Some(obj) = edit.as_object_mut() {
+                    take_alias(obj, "path", "file");
+                    take_alias(obj, "target", "old_string");
+                    take_alias(obj, "target", "old_text");
+                    take_alias(obj, "replacement", "new_string");
+                    take_alias(obj, "replacement", "new_text");
+                    take_alias(obj, "rev", "revision");
+                    take_alias(obj, "rev", "hash");
+                }
+            }
             expand_rev_guarded_line_blocks(edits);
             for (i, edit) in edits.iter_mut().enumerate() {
                 let obj = edit.as_object_mut().ok_or_else(|| {
@@ -1110,6 +1351,25 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
         "olem_verify" => {
             const EX: &str = r#"{"scope":"affected","changed_files":["src/lib.rs"]}"#;
             args.remove("run_checks");
+            normalize_output_budget_aliases(
+                args,
+                OutputBudgetSpec {
+                    canonical: None,
+                    byte_aliases: &["max_output_bytes", "max_inline_bytes"],
+                    token_aliases: &["max_output_tokens", "max_tokens"],
+                    byte_narrow_ceiling: None,
+                    token_narrow_ceiling: None,
+                },
+                "olem_verify",
+                EX,
+            )?;
+            normalize_string_list_aliases(
+                args,
+                "changed_files",
+                &["file", "path"],
+                &["files", "paths"],
+            );
+            normalize_string_list_aliases(args, "commands", &["command", "cmd"], &[]);
             if let Some(Value::String(s)) = args.get("scope").cloned()
                 && matches!(
                     s.trim().to_ascii_lowercase().as_str(),
@@ -1163,6 +1423,25 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                     "olem_impact analyzes callers/co-changes for 'symbols'/'paths' and does not accept 'queries'/'read_files'; call 'olem_explore' for search queries or file slices",
                     r#"olem_explore: {"queries":[{"kind":"lexical","pattern":"my_fn"}]} | olem_impact: {"symbols":["my_fn"],"paths":["src/lib.rs"]}"#,
                 ));
+            }
+            normalize_output_budget_aliases(
+                args,
+                OutputBudgetSpec {
+                    canonical: None,
+                    byte_aliases: &["max_output_bytes", "max_inline_bytes"],
+                    token_aliases: &["max_output_tokens", "max_tokens"],
+                    byte_narrow_ceiling: None,
+                    token_narrow_ceiling: None,
+                },
+                "olem_impact",
+                EX,
+            )?;
+            normalize_string_list_aliases(args, "symbols", &["symbol", "sym"], &[]);
+            normalize_string_list_aliases(args, "paths", &["path", "file"], &["files"]);
+            if args.get("variable").is_some_and(Value::is_null) {
+                args.remove("variable");
+            } else {
+                take_alias(args, "var", "variable");
             }
             check_keys(
                 args,
@@ -1236,6 +1515,26 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
         }
         "olem_code_mode" => {
             const EX: &str = r#"{"code":"return olem.outline(['src/lib.rs']);"}"#;
+            for alias in ["script", "ts", "js"] {
+                take_alias(args, "code", alias);
+            }
+            normalize_output_budget_aliases(
+                args,
+                OutputBudgetSpec {
+                    canonical: Some("max_output_bytes"),
+                    byte_aliases: &[
+                        "max_bytes",
+                        "max_chars",
+                        "max_output_chars",
+                        "max_inline_bytes",
+                    ],
+                    token_aliases: &["max_output_tokens", "max_tokens"],
+                    byte_narrow_ceiling: None,
+                    token_narrow_ceiling: Some(olem_sandbox::DEFAULT_MAX_OUTPUT_BYTES),
+                },
+                "olem_code_mode",
+                EX,
+            )?;
             check_keys(
                 args,
                 &["code", "max_output_bytes", "worktree_root"],
@@ -5047,7 +5346,7 @@ impl OlemMcpServer {
                         r#"{"queries":[{"kind":"lexical","pattern":"fn main"}],"read_files":["src/lib.rs:1-40"]}"#,
                     ));
                 }
-                if !req.internal_peek && req.max_inline_bytes.is_none() {
+                if !req.internal_peek && (req.economic_budget || req.max_inline_bytes.is_none()) {
                     req.economic_budget = true;
                     let default_max = if req.queries.len() >= 3 {
                         12
@@ -8474,5 +8773,224 @@ mod tests {
             !argv_txt.contains("diagnostic (FallbackBacktraceSlice)"),
             "generic empty fallback diagnostic must be omitted: {argv_txt}"
         );
+    }
+
+    #[test]
+    fn mcp_normalizes_output_budget_host_bleed_and_schema_aliases() {
+        // 1. olem_code_mode: large max_output_tokens never inflates the 6 KiB default cap,
+        //    tight max_output_tokens narrows max_output_bytes, and script/workdir/host wrappers work.
+        let mut cm_tok = call_args(json!({
+            "code": "return olem.outline(['src/lib.rs']);",
+            "max_output_tokens": 2000,
+            "workdir": "/tmp/ws",
+            "with_escalated_permissions": false,
+            "prefix_rule": ["git"]
+        }));
+        strip_host_wrapper_fields(&mut cm_tok);
+        validate_and_prepare_mcp_args("olem_code_mode", &mut cm_tok).expect("code_mode tokens ok");
+        let cm_req: CodeModeRequest = serde_json::from_value(Value::Object(cm_tok)).unwrap();
+        assert_eq!(cm_req.max_output_bytes, None);
+        assert_eq!(
+            cm_req.worktree_root.as_deref(),
+            Some(Path::new("/tmp/ws"))
+        );
+
+        let mut cm_big_tok = call_args(json!({
+            "script": "return 1;",
+            "max_output_tokens": 20_000
+        }));
+        validate_and_prepare_mcp_args("olem_code_mode", &mut cm_big_tok)
+            .expect("large token budget keeps compact default cap");
+        let cm_big_req: CodeModeRequest =
+            serde_json::from_value(Value::Object(cm_big_tok)).unwrap();
+        assert_eq!(cm_big_req.code, "return 1;");
+        assert_eq!(cm_big_req.max_output_bytes, None);
+
+        // Explicit max_output_bytes takes precedence over stray max_output_tokens
+        let mut cm_both = call_args(json!({
+            "code": "return 1;",
+            "max_output_bytes": 12_000,
+            "max_output_tokens": 500
+        }));
+        validate_and_prepare_mcp_args("olem_code_mode", &mut cm_both).unwrap();
+        let cm_both_req: CodeModeRequest = serde_json::from_value(Value::Object(cm_both)).unwrap();
+        assert_eq!(cm_both_req.max_output_bytes, Some(12_000));
+
+        // Tight max_output_tokens (< 6 KiB) narrows max_output_bytes; null canonical yields to it
+        let mut cm_null = call_args(json!({
+            "code": "return 1;",
+            "max_output_bytes": null,
+            "max_output_tokens": 500
+        }));
+        validate_and_prepare_mcp_args("olem_code_mode", &mut cm_null).unwrap();
+        assert_eq!(cm_null.get("max_output_bytes").and_then(Value::as_u64), Some(2_000));
+
+        let mut cm_chars = call_args(json!({ "code": "return 1;", "max_output_chars": 4096 }));
+        validate_and_prepare_mcp_args("olem_code_mode", &mut cm_chars).unwrap();
+        assert_eq!(cm_chars.get("max_output_bytes").and_then(Value::as_u64), Some(4096));
+
+        // Invalid token type and conflicting byte aliases still fail fast
+        let mut cm_bad_tok = call_args(json!({ "code": "return 1;", "max_output_tokens": -1 }));
+        assert!(
+            validate_and_prepare_mcp_args("olem_code_mode", &mut cm_bad_tok)
+                .unwrap_err()
+                .to_string()
+                .contains("[E_INVALID_ARGS]")
+        );
+        let mut cm_conflict = call_args(json!({
+            "code": "return 1;",
+            "max_output_bytes": 4096,
+            "max_bytes": 2048
+        }));
+        assert!(
+            validate_and_prepare_mcp_args("olem_code_mode", &mut cm_conflict)
+                .unwrap_err()
+                .to_string()
+                .contains("[E_UNKNOWN_FIELD]")
+        );
+
+        // 2. olem_explore: tight aliases preserve economic_budget; large token/byte bleed never
+        //    inflates budget or disables economic_budget; external economic_budget stays rejected.
+        let mut exp_args = call_args(json!({
+            "max_output_tokens": 1500,
+            "queries": [
+                { "kind": "lexical", "pattern": "foo", "limit": 5, "file": "src/lib.rs" },
+                { "kind": "ast", "pattern": "fn $N()", "language": "rust", "limit": 10 },
+                { "kind": "git", "cmd": "status -s", "max_output_tokens": 1000 },
+                { "kind": "outline", "paths": "src/lib.rs", "limit": 1 },
+                { "kind": "spill", "id": "spill-1", "pattern": "err" }
+            ],
+            "read_slices": [
+                { "file": "src/lib.rs", "start": 1, "end": 20 }
+            ]
+        }));
+        validate_and_prepare_mcp_args("olem_explore", &mut exp_args)
+            .expect("explore aliases ok");
+        let exp: ExploreRequest = serde_json::from_value(Value::Object(exp_args)).unwrap();
+        assert_eq!(exp.max_inline_bytes, Some(6_000));
+        assert!(exp.economic_budget, "alias budget must keep economic_budget enabled");
+        assert_eq!(exp.queries.len(), 5);
+        assert_eq!(exp.read_slices.len(), 1);
+        assert_eq!(
+            (
+                exp.read_slices[0].path.as_str(),
+                exp.read_slices[0].start_line,
+                exp.read_slices[0].end_line
+            ),
+            ("src/lib.rs", Some(1), Some(20))
+        );
+
+        let mut exp_big_tok = call_args(json!({
+            "max_output_tokens": 10_000,
+            "queries": [{ "kind": "lexical", "pattern": "foo" }]
+        }));
+        validate_and_prepare_mcp_args("olem_explore", &mut exp_big_tok).unwrap();
+        let exp_big: ExploreRequest = serde_json::from_value(Value::Object(exp_big_tok)).unwrap();
+        assert_eq!(exp_big.max_inline_bytes, None);
+
+        let mut exp_big_bytes = call_args(json!({
+            "max_output_bytes": 200_000,
+            "queries": [{ "kind": "lexical", "pattern": "foo" }]
+        }));
+        validate_and_prepare_mcp_args("olem_explore", &mut exp_big_bytes).unwrap();
+        let exp_big_b: ExploreRequest =
+            serde_json::from_value(Value::Object(exp_big_bytes)).unwrap();
+        assert_eq!(exp_big_b.max_inline_bytes, None);
+
+        let mut exp_small_bytes = call_args(json!({
+            "max_output_bytes": 9_000,
+            "queries": [{ "kind": "lexical", "pattern": "foo" }]
+        }));
+        validate_and_prepare_mcp_args("olem_explore", &mut exp_small_bytes).unwrap();
+        let exp_small_b: ExploreRequest =
+            serde_json::from_value(Value::Object(exp_small_bytes)).unwrap();
+        assert_eq!(exp_small_b.max_inline_bytes, Some(9_000));
+        assert!(exp_small_b.economic_budget);
+
+        let mut exp_direct_econ = call_args(json!({
+            "economic_budget": true,
+            "queries": [{ "kind": "lexical", "pattern": "foo" }]
+        }));
+        assert!(
+            validate_and_prepare_mcp_args("olem_explore", &mut exp_direct_econ)
+                .unwrap_err()
+                .to_string()
+                .contains("[E_UNKNOWN_FIELD]")
+        );
+        // 3. olem_apply: old_string/new_string/old_text/new_text/revision/hash/file + token bleed
+        let mut ap_args = call_args(json!({
+            "max_output_tokens": 2000,
+            "edits": [
+                { "file": "src/a.rs", "old_string": "foo", "new_string": "bar" },
+                { "path": "src/b.rs", "start_line": 1, "end_line": 2, "revision": "a1b2c3", "new_text": "ok\n" },
+                { "path": "src/c.rs", "hash": "d4e5f6", "blocks": [{ "start_line": 3, "end_line": 4, "new_string": "hi\n" }] }
+            ]
+        }));
+        validate_and_prepare_mcp_args("olem_apply", &mut ap_args).expect("apply aliases ok");
+        let ap: ApplyRequest = serde_json::from_value(Value::Object(ap_args)).unwrap();
+        assert_eq!(ap.edits.len(), 3);
+
+        let mut ap_conflict = call_args(json!({
+            "edits": [{ "path": "src/a.rs", "target": "a", "old_string": "b", "replacement": "c" }]
+        }));
+        assert!(
+            validate_and_prepare_mcp_args("olem_apply", &mut ap_conflict)
+                .unwrap_err()
+                .to_string()
+                .contains("[E_UNKNOWN_FIELD]")
+        );
+
+        // 4. olem_impact & olem_verify: singular/plural aliases + token bleed
+        let mut imp_args = call_args(json!({
+            "max_output_tokens": 2000,
+            "symbol": "my_fn",
+            "file": "src/lib.rs",
+            "line": 10,
+            "variable": "total"
+        }));
+        validate_and_prepare_mcp_args("olem_impact", &mut imp_args).expect("impact aliases ok");
+        let imp: ImpactRequest = serde_json::from_value(Value::Object(imp_args)).unwrap();
+        assert_eq!(imp.symbols, vec!["my_fn"]);
+        assert_eq!(imp.paths, vec!["src/lib.rs"]);
+        assert_eq!(imp.var.as_deref(), Some("total"));
+
+        let mut ver_args = call_args(json!({
+            "max_output_tokens": 2000,
+            "files": ["src/lib.rs"],
+            "command": "cargo test"
+        }));
+        validate_and_prepare_mcp_args("olem_verify", &mut ver_args).expect("verify aliases ok");
+        let ver: VerifyRequest = serde_json::from_value(Value::Object(ver_args)).unwrap();
+        assert_eq!(ver.changed_files, vec!["src/lib.rs"]);
+        assert_eq!(ver.commands, vec!["cargo test"]);
+
+        // 5. Zero-value token/byte aliases do not wipe output; null canonical + singular alias preserves value
+        let mut cm_zero = call_args(json!({ "code": "return 1;", "max_output_tokens": 0 }));
+        validate_and_prepare_mcp_args("olem_code_mode", &mut cm_zero).unwrap();
+        assert_eq!(cm_zero.get("max_output_bytes"), None);
+
+        let mut exp_zero = call_args(json!({
+            "max_output_tokens": 0,
+            "max_output_bytes": 0,
+            "queries": [{ "kind": "outline", "paths": null, "path": "src/lib.rs" }]
+        }));
+        validate_and_prepare_mcp_args("olem_explore", &mut exp_zero).unwrap();
+        let exp_z: ExploreRequest = serde_json::from_value(Value::Object(exp_zero)).unwrap();
+        assert_eq!(exp_z.max_inline_bytes, None);
+        assert!(matches!(
+            &exp_z.queries[0],
+            olem_proto::ExploreQuery::Outline { paths } if paths == &["src/lib.rs"]
+        ));
+
+        let mut imp_null = call_args(json!({
+            "symbols": null,
+            "symbol": "my_fn",
+            "paths": null,
+            "path": "src/lib.rs"
+        }));
+        validate_and_prepare_mcp_args("olem_impact", &mut imp_null).unwrap();
+        let imp_n: ImpactRequest = serde_json::from_value(Value::Object(imp_null)).unwrap();
+        assert_eq!(imp_n.symbols, vec!["my_fn"]);
+        assert_eq!(imp_n.paths, vec!["src/lib.rs"]);
     }
 }

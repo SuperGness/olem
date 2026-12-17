@@ -119,6 +119,474 @@ fn validate_explore_bounds(req: &ExploreRequest) -> Result<()> {
     Ok(())
 }
 
+fn take_json_alias(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    canonical: &str,
+    alias: &str,
+) {
+    let Some(v) = obj.get(alias) else { return };
+    match obj.get(canonical) {
+        None => {
+            let v = v.clone();
+            obj.remove(alias);
+            obj.insert(canonical.into(), v);
+        }
+        Some(c) if c == v => {
+            obj.remove(alias);
+        }
+        Some(_) => {}
+    }
+}
+
+fn strip_sandbox_non_query_keys(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    for key in [
+        "cwd",
+        "worktree_root",
+        "root",
+        "workspace_root",
+        "repo_root",
+        "workdir",
+        "working_dir",
+        "working_directory",
+        "project_root",
+        "max_output_tokens",
+        "max_tokens",
+        "max_output_bytes",
+        "max_bytes",
+        "max_chars",
+        "max_output_chars",
+        "max_inline_tokens",
+    ] {
+        obj.remove(key);
+    }
+}
+
+fn normalize_sandbox_slice_obj(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    strip_sandbox_non_query_keys(obj);
+    take_json_alias(obj, "path", "file");
+    take_json_alias(obj, "start_line", "start");
+    take_json_alias(obj, "end_line", "end");
+}
+
+const EXPLORE_USAGE_HINT: &str = "Usage: olem.explore(\"pat\" | {pattern, path?, kind?} | {queries?, read_files?, outline_paths?}); SDK: search, explore, read, outline, slice, astSearch, callers, cochange, querySpill";
+
+fn normalize_sandbox_explore_value(val: &mut serde_json::Value) {
+    use serde_json::{Map, Value, json};
+
+    match val {
+        Value::String(pat) => {
+            if !pat.trim().is_empty() {
+                let pat = std::mem::take(pat);
+                *val = json!({ "queries": [{ "kind": "lexical", "pattern": pat }] });
+            }
+            return;
+        }
+        Value::Array(items) => {
+            if !items.is_empty()
+                && items
+                    .iter()
+                    .all(|item| item.is_object() || item.as_str().is_some_and(|s| !s.trim().is_empty()))
+            {
+                let normalized: Vec<Value> = std::mem::take(items)
+                    .into_iter()
+                    .map(|item| match item {
+                        Value::String(pat) => json!({ "kind": "lexical", "pattern": pat }),
+                        other => other,
+                    })
+                    .collect();
+                *val = json!({ "queries": normalized });
+            } else {
+                return;
+            }
+        }
+        Value::Object(_) => {}
+        _ => return,
+    }
+
+    let Some(args) = val.as_object_mut() else {
+        return;
+    };
+    strip_sandbox_non_query_keys(args);
+
+    let has_request_envelope_key = [
+        "queries",
+        "read_files",
+        "read_slices",
+        "outline_paths",
+        "git_args",
+    ]
+    .iter()
+    .any(|k| args.contains_key(*k));
+    let has_single_query_key = [
+        "kind",
+        "pattern",
+        "query",
+        "args",
+        "cmd",
+        "command",
+        "spill_id",
+        "lang",
+        "language",
+        "glob",
+    ]
+    .iter()
+    .any(|k| args.contains_key(*k));
+    if !has_request_envelope_key && has_single_query_key {
+        let single = std::mem::take(args);
+        args.insert("queries".into(), Value::Array(vec![Value::Object(single)]));
+    }
+
+    for list_key in ["read_files", "outline_paths"] {
+        if let Some(Value::String(single)) = args.get(list_key).cloned() {
+            let trimmed = single.trim();
+            if !trimmed.is_empty() {
+                args.insert(list_key.into(), json!([trimmed]));
+            }
+        }
+    }
+
+    if !args.contains_key("path") && !has_single_query_key {
+        take_json_alias(args, "path", "file");
+    }
+
+    if let Some(Value::String(top_path)) = args.get("path").cloned() {
+        let trimmed = top_path.trim();
+        if trimmed.is_empty() {
+            args.remove("path");
+        } else {
+            let mut applied = false;
+            if let Some(Value::Array(queries)) = args.get_mut("queries")
+                && !queries.is_empty()
+            {
+                let prefix_slash = format!("{}/", top_path.trim_end_matches('/'));
+                for q in queries.iter_mut() {
+                    let Some(qobj) = q.as_object_mut() else {
+                        continue;
+                    };
+                    let qkind = qobj
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("lexical");
+                    match qkind {
+                        "lexical" | "regex" | "ast" => {
+                            if !qobj.contains_key("path") && !qobj.contains_key("paths") {
+                                qobj.insert("path".into(), Value::String(top_path.clone()));
+                            }
+                            applied = true;
+                        }
+                        "files" => {
+                            let pat_scoped = qobj
+                                .get("pattern")
+                                .and_then(Value::as_str)
+                                .is_some_and(|p| p == top_path || p.starts_with(&prefix_slash));
+                            if !qobj.contains_key("path")
+                                && !qobj.contains_key("paths")
+                                && !pat_scoped
+                            {
+                                qobj.insert("path".into(), Value::String(top_path.clone()));
+                            }
+                            applied = true;
+                        }
+                        "outline" if !qobj.contains_key("paths") && !qobj.contains_key("path") => {
+                            qobj.insert("paths".into(), json!([top_path.clone()]));
+                            applied = true;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                let no_targets = ["read_files", "read_slices", "outline_paths"]
+                    .iter()
+                    .all(|k| {
+                        args.get(*k)
+                            .and_then(Value::as_array)
+                            .is_none_or(Vec::is_empty)
+                    });
+                if no_targets {
+                    args.insert("read_files".into(), json!([top_path]));
+                    applied = true;
+                }
+            }
+            if applied {
+                args.remove("path");
+            }
+        }
+    }
+
+    if let Some(Value::String(ga)) = args.remove("git_args")
+        && !ga.trim().is_empty()
+        && let Value::Array(queries) = args
+            .entry("queries")
+            .or_insert_with(|| Value::Array(Vec::new()))
+    {
+        queries.push(json!({ "kind": "git", "args": ga }));
+    }
+
+    if let Some(Value::Array(queries)) = args.get_mut("queries") {
+        let mut lifted_files: Vec<Value> = Vec::new();
+        let mut lifted_slices: Vec<Value> = Vec::new();
+        let mut kept: Vec<Value> = Vec::with_capacity(queries.len());
+        for mut q in queries.drain(..) {
+            if let Value::String(pat) = q {
+                if !pat.trim().is_empty() {
+                    kept.push(json!({ "kind": "lexical", "pattern": pat }));
+                } else {
+                    kept.push(Value::String(pat));
+                }
+                continue;
+            }
+            let Some(obj) = q.as_object_mut() else {
+                kept.push(q);
+                continue;
+            };
+            strip_sandbox_non_query_keys(obj);
+            if !obj.contains_key("kind") {
+                let has_pat = obj.get("pattern").is_some_and(Value::is_string)
+                    || obj.get("query").is_some_and(Value::is_string);
+                let has_lang = obj.contains_key("lang") || obj.contains_key("language");
+                let has_git_cmd = ["args", "cmd", "command"]
+                    .iter()
+                    .any(|k| obj.get(*k).is_some_and(Value::is_string));
+                if obj.contains_key("spill_id") {
+                    obj.insert("kind".into(), Value::String("spill".into()));
+                } else if has_pat && has_lang {
+                    obj.insert("kind".into(), Value::String("ast".into()));
+                } else if has_pat && !has_git_cmd {
+                    obj.insert("kind".into(), Value::String("lexical".into()));
+                } else if has_git_cmd && !has_pat {
+                    obj.insert("kind".into(), Value::String("git".into()));
+                } else if obj.contains_key("paths") && !has_pat {
+                    obj.insert("kind".into(), Value::String("outline".into()));
+                }
+            }
+            let kind = obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if matches!(
+                kind.as_str(),
+                "read_files" | "read_file" | "file" | "read" | "slice" | "read_slices"
+            ) {
+                take_json_alias(obj, "path", "file");
+                take_json_alias(obj, "start_line", "start");
+                take_json_alias(obj, "end_line", "end");
+                let fresh_flag = obj.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+                let has_slice_opts = obj.contains_key("start_line")
+                    || obj.contains_key("end_line")
+                    || obj.contains_key("symbol");
+                let has_multi_paths = ["paths", "files", "read_files"]
+                    .iter()
+                    .any(|k| obj.get(*k).is_some_and(Value::is_array));
+                if has_slice_opts && !has_multi_paths {
+                    let mut sobj = Map::new();
+                    for k in ["path", "start_line", "end_line", "symbol", "fresh"] {
+                        if let Some(v) = obj.get(k) {
+                            sobj.insert(k.into(), v.clone());
+                        }
+                    }
+                    lifted_slices.push(Value::Object(sobj));
+                } else {
+                    let mut push_spec = |raw: &str| {
+                        let s = raw.trim();
+                        if s.is_empty() {
+                            return;
+                        }
+                        let spec = if fresh_flag && !s.contains("?fresh") && !s.contains("&fresh") {
+                            format!("{s}?fresh")
+                        } else {
+                            s.to_string()
+                        };
+                        lifted_files.push(Value::String(spec));
+                    };
+                    if let Some(p) = obj.get("path").and_then(Value::as_str) {
+                        push_spec(p);
+                    }
+                    for key in ["paths", "files", "read_files"] {
+                        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                            for item in arr {
+                                if let Some(p) = item.as_str() {
+                                    push_spec(p);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            match kind.as_str() {
+                "lexical" | "regex" | "ast" | "files" => {
+                    take_json_alias(obj, "pattern", "query");
+                    take_json_alias(obj, "pattern", "args");
+                    take_json_alias(obj, "max_results", "limit");
+                    take_json_alias(obj, "path", "file");
+                    take_json_alias(obj, "path", "dir");
+                    if kind == "ast" {
+                        take_json_alias(obj, "lang", "language");
+                    }
+                    if obj.contains_key("pattern") {
+                        obj.remove("args");
+                    }
+                    if kind == "files" && !obj.contains_key("pattern") {
+                        obj.insert("pattern".into(), Value::String("*".into()));
+                    }
+                    if !obj.contains_key("path") {
+                        let single = match obj.get("paths") {
+                            Some(Value::Array(a)) if a.len() == 1 => {
+                                a[0].as_str().map(str::to_string)
+                            }
+                            _ => None,
+                        };
+                        if let Some(p) = single {
+                            obj.remove("paths");
+                            obj.insert("path".into(), Value::String(p));
+                        }
+                    }
+                    if kind == "ast"
+                        && obj
+                            .get("pattern")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| s.trim().is_empty())
+                        && let Some(p) = obj
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    {
+                        obj.clear();
+                        obj.insert("kind".into(), Value::String("outline".into()));
+                        obj.insert("paths".into(), json!([p]));
+                    }
+                }
+                "git" => {
+                    take_json_alias(obj, "args", "query");
+                    take_json_alias(obj, "args", "pattern");
+                    take_json_alias(obj, "args", "cmd");
+                    take_json_alias(obj, "args", "command");
+                    obj.remove("max_results");
+                    obj.remove("limit");
+                }
+                "outline" => {
+                    if obj.get("paths").is_some_and(Value::is_null) {
+                        obj.remove("paths");
+                    }
+                    if let Some(Value::String(p)) = obj.get("paths").cloned() {
+                        obj.insert("paths".into(), json!([p]));
+                    }
+                    if obj.get("files").is_some_and(Value::is_array) {
+                        take_json_alias(obj, "paths", "files");
+                    }
+                    for key in ["path", "file"] {
+                        if obj.get(key).is_some_and(Value::is_string)
+                            && let Some(Value::String(p)) = obj.remove(key)
+                            && let Value::Array(a) = obj
+                                .entry("paths")
+                                .or_insert_with(|| Value::Array(Vec::new()))
+                            && !a.iter().any(|x| x.as_str() == Some(p.as_str()))
+                        {
+                            a.push(Value::String(p));
+                        }
+                    }
+                    obj.remove("max_results");
+                    obj.remove("limit");
+                }
+                "spill" => {
+                    take_json_alias(obj, "spill_id", "id");
+                    take_json_alias(obj, "query", "pattern");
+                    take_json_alias(obj, "limit", "max_results");
+                }
+                _ => {}
+            }
+            kept.push(q);
+        }
+        *queries = kept;
+        let queries_empty = queries.is_empty();
+        if !lifted_files.is_empty()
+            && let Value::Array(rf) = args
+                .entry("read_files")
+                .or_insert_with(|| Value::Array(Vec::new()))
+        {
+            rf.extend(lifted_files);
+        }
+        if !lifted_slices.is_empty()
+            && let Value::Array(rs) = args
+                .entry("read_slices")
+                .or_insert_with(|| Value::Array(Vec::new()))
+        {
+            rs.extend(lifted_slices);
+        }
+        if queries_empty {
+            args.remove("queries");
+        }
+    }
+
+    if let Some(Value::Bool(true)) = args.remove("fresh") {
+        if let Some(Value::Array(rf)) = args.get_mut("read_files") {
+            for item in rf.iter_mut() {
+                if let Value::String(s) = item
+                    && !s.contains("?fresh")
+                    && !s.contains("&fresh")
+                {
+                    s.push_str("?fresh");
+                }
+            }
+        }
+        if let Some(Value::Array(rs)) = args.get_mut("read_slices") {
+            for item in rs.iter_mut() {
+                if let Some(sobj) = item.as_object_mut() {
+                    sobj.entry("fresh").or_insert(Value::Bool(true));
+                }
+            }
+        }
+    }
+
+    if let Some(Value::Array(slices)) = args.get_mut("read_slices") {
+        for s in slices.iter_mut() {
+            if let Some(sobj) = s.as_object_mut() {
+                normalize_sandbox_slice_obj(sobj);
+            }
+        }
+    }
+}
+
+fn normalize_sandbox_impact_value(val: &mut serde_json::Value) {
+    use serde_json::{Value, json};
+
+    let Some(args) = val.as_object_mut() else {
+        return;
+    };
+    strip_sandbox_non_query_keys(args);
+    for (canon, singular, array_aliases) in [
+        ("symbols", &["symbol", "sym"][..], &[][..]),
+        ("paths", &["path", "file"][..], &["files"][..]),
+    ] {
+        if args.get(canon).is_some_and(Value::is_null) {
+            args.remove(canon);
+        }
+        if let Some(Value::String(s)) = args.get(canon).cloned() {
+            args.insert(canon.into(), json!([s]));
+        }
+        for &alias in array_aliases {
+            if args.get(alias).is_some_and(Value::is_array) {
+                take_json_alias(args, canon, alias);
+            }
+        }
+        for &alias in singular {
+            if args.get(alias).is_some_and(Value::is_string)
+                && let Some(Value::String(s)) = args.remove(alias)
+                && let Value::Array(arr) = args
+                    .entry(canon)
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                && !arr.iter().any(|x| x.as_str() == Some(s.as_str()))
+            {
+                arr.push(Value::String(s));
+            }
+        }
+    }
+    take_json_alias(args, "var", "variable");
+}
+
 pub(crate) fn limit_response(resp: &mut CodeModeResponse, max_output: usize) {
     resp.truncated |= truncate_utf8_in_place(&mut resp.output, max_output.min(MAX_OUTPUT_BYTES));
     if let Some(error) = &mut resp.error {
@@ -242,8 +710,24 @@ impl SdkBridge {
     }
 
     fn explore_json(&self, req_json: &str) -> Result<String> {
-        let req: ExploreRequest = serde_json::from_str(req_json)
-            .context("olem.explore expects a valid ExploreRequest JSON/object")?;
+        let mut val: serde_json::Value = serde_json::from_str(req_json).map_err(|e| {
+            anyhow::anyhow!(
+                "olem.explore expects a valid ExploreRequest JSON/object: {e}. {EXPLORE_USAGE_HINT}"
+            )
+        })?;
+        normalize_sandbox_explore_value(&mut val);
+        let req: ExploreRequest = serde_json::from_value(val).map_err(|e| {
+            anyhow::anyhow!(
+                "olem.explore expects a valid ExploreRequest JSON/object: {e}. {EXPLORE_USAGE_HINT}"
+            )
+        })?;
+        anyhow::ensure!(
+            !req.queries.is_empty()
+                || !req.outline_paths.is_empty()
+                || !req.read_files.is_empty()
+                || !req.read_slices.is_empty(),
+            "olem.explore requires at least one query, read_files, read_slices, or outline_paths target. {EXPLORE_USAGE_HINT}"
+        );
         self.explore_req(req)
     }
 
@@ -489,7 +973,7 @@ impl SdkBridge {
 
     fn callers_json(&self, arg_json: &str) -> Result<String> {
         self.bump_call()?;
-        let val: serde_json::Value = serde_json::from_str(arg_json)?;
+        let mut val: serde_json::Value = serde_json::from_str(arg_json)?;
         let req = if let Some(sym) = val.as_str() {
             ImpactRequest {
                 worktree_root: Some(self.worktree_root.clone()),
@@ -497,6 +981,7 @@ impl SdkBridge {
                 ..Default::default()
             }
         } else {
+            normalize_sandbox_impact_value(&mut val);
             let mut ir: ImpactRequest = serde_json::from_value(val)?;
             ir.worktree_root = Some(self.worktree_root.clone());
             ir.run_checks = false; // Code Mode SDK is strictly read-only!
@@ -688,7 +1173,7 @@ fn value_to_json_string<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> rquickjs::Resul
 
 fn throw_js_error<'js>(ctx: &Ctx<'js>, msg: impl std::fmt::Display) -> JsError {
     ctx.throw(
-        rquickjs::String::from_str(ctx.clone(), &msg.to_string())
+        rquickjs::String::from_str(ctx.clone(), &format!("{msg:#}"))
             .map(|s| s.into_value())
             .unwrap_or_else(|_| Value::new_undefined(ctx.clone())),
     )
@@ -1119,7 +1604,8 @@ fn install_readonly_sdk<'js>(
             "explore",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, arg: Value<'js>| -> rquickjs::Result<Value<'js>> {
+                move |ctx: Ctx<'js>, arg: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                    let arg = arg.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
                     let raw = value_to_json_string(&ctx, arg)?;
                     match b.explore_json(&raw) {
                         Ok(resp) => ctx.json_parse(resp.as_str()),
@@ -1135,9 +1621,18 @@ fn install_readonly_sdk<'js>(
             "search",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, arg: Value<'js>| -> rquickjs::Result<Value<'js>> {
+                move |ctx: Ctx<'js>, arg: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                    let arg = arg.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
                     if let Some(s) = arg.as_string() {
                         let pat = s.to_string()?;
+                        if pat.trim().is_empty() {
+                            return Err(throw_js_error(
+                                &ctx,
+                                format!(
+                                    "olem.search requires a non-empty pattern. {EXPLORE_USAGE_HINT}"
+                                ),
+                            ));
+                        }
                         let req = ExploreRequest {
                             queries: vec![ExploreQuery::Lexical {
                                 pattern: pat,
@@ -1156,28 +1651,7 @@ fn install_readonly_sdk<'js>(
                         };
                     }
                     let raw = value_to_json_string(&ctx, arg)?;
-                    let normalized = match serde_json::from_str::<serde_json::Value>(&raw) {
-                        Ok(serde_json::Value::String(pat)) => serde_json::json!({
-                            "queries": [{ "kind": "lexical", "pattern": pat }]
-                        })
-                        .to_string(),
-                        Ok(serde_json::Value::Object(mut obj)) => {
-                            if obj.contains_key("queries") {
-                                serde_json::Value::Object(obj).to_string()
-                            } else {
-                                if !obj.contains_key("kind") {
-                                    obj.insert(
-                                        "kind".into(),
-                                        serde_json::Value::String("lexical".into()),
-                                    );
-                                }
-                                serde_json::json!({ "queries": [serde_json::Value::Object(obj)] })
-                                    .to_string()
-                            }
-                        }
-                        _ => raw,
-                    };
-                    match b.explore_json(&normalized) {
+                    match b.explore_json(&raw) {
                         Ok(resp) => ctx.json_parse(resp.as_str()),
                         Err(e) => Err(throw_js_error(&ctx, e)),
                     }
@@ -1262,7 +1736,13 @@ fn install_readonly_sdk<'js>(
                     };
                     if arg1.is_object() {
                         let raw = value_to_json_string(&ctx, arg1)?;
-                        let sr: olem_proto::SliceRequest = serde_json::from_str(&raw)
+                        let mut val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+                            throw_js_error(&ctx, format!("invalid olem.slice object: {e}"))
+                        })?;
+                        if let Some(obj) = val.as_object_mut() {
+                            normalize_sandbox_slice_obj(obj);
+                        }
+                        let sr: olem_proto::SliceRequest = serde_json::from_value(val)
                             .map_err(|e| throw_js_error(&ctx, format!("invalid olem.slice object: {e}")))?;
                         let req = ExploreRequest {
                             read_slices: vec![sr],
@@ -1876,6 +2356,161 @@ mod tests {
         let r_undef = execute_worker_envelope(envelope("let x = 1;"), false, None);
         assert_eq!(r_undef.status, CodeModeStatus::Ok, "{r_undef:?}");
         assert_eq!(r_undef.output, "undefined");
+    }
+
+    #[test]
+    fn sandbox_sdk_normalizes_cwd_budget_and_query_aliases() {
+        let dir = std::env::temp_dir().join(format!(
+            "olem-worker-norm-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("demo.py"),
+            "BONUS_RATE = 1.5\ndef calc(x):\n    return x * BONUS_RATE\n",
+        )
+        .unwrap();
+        let make = |code: &str| WorkerEnvelope {
+            worktree_root: dir.clone(),
+            daemon_socket: None,
+            db_path: None,
+            started_at_epoch_ms: None,
+            remaining_coop_ms: None,
+            request: CodeModeRequest {
+                code: code.to_owned(),
+                ..Default::default()
+            },
+        };
+
+        // 1. olem.explore with cwd, max_output_tokens, query/limit aliases, omitted kind, outline path
+        let r_exp = execute_worker_envelope(
+            make(
+                "return olem.explore({ queries: [{ kind: 'lexical', query: 'BONUS_RATE', limit: 5 }, { pattern: 'calc' }, { kind: 'outline', path: 'demo.py' }], cwd: '/tmp/ignored', max_output_tokens: 2000 });",
+            ),
+            false,
+            None,
+        );
+        assert_eq!(r_exp.status, CodeModeStatus::Ok, "{r_exp:?}");
+        assert!(r_exp.output.contains("demo.py"), "{}", r_exp.output);
+
+        // 2. olem.explore with top-level path shorthand
+        let r_path = execute_worker_envelope(
+            make("return olem.explore({ path: 'demo.py:1-2', cwd: '/tmp/ignored' });"),
+            false,
+            None,
+        );
+        assert_eq!(r_path.status, CodeModeStatus::Ok, "{r_path:?}");
+        assert!(r_path.output.contains("BONUS_RATE"), "{}", r_path.output);
+
+        // 3. olem.search object with cwd / query / limit / file aliases (ExploreQuery has deny_unknown_fields)
+        let r_search = execute_worker_envelope(
+            make("return olem.search({ query: 'BONUS_RATE', file: 'demo.py', limit: 5, cwd: '/tmp/ignored' });"),
+            false,
+            None,
+        );
+        assert_eq!(r_search.status, CodeModeStatus::Ok, "{r_search:?}");
+        assert!(r_search.output.contains("demo.py"), "{}", r_search.output);
+
+        // 4. olem.slice object with file/start/end/cwd aliases (SliceRequest has deny_unknown_fields)
+        let r_slice = execute_worker_envelope(
+            make("return olem.slice({ file: 'demo.py', start: 1, end: 2, cwd: '/tmp/ignored' });"),
+            false,
+            None,
+        );
+        assert_eq!(r_slice.status, CodeModeStatus::Ok, "{r_slice:?}");
+        assert!(r_slice.output.contains("BONUS_RATE"), "{}", r_slice.output);
+
+        // 5. olem.callers with singular symbol/file/cwd aliases
+        let r_callers = execute_worker_envelope(
+            make("return olem.callers({ symbol: 'calc', file: 'demo.py', cwd: '/tmp/ignored' });"),
+            false,
+            None,
+        );
+        assert_eq!(r_callers.status, CodeModeStatus::Ok, "{r_callers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn olem_explore_normalizes_shorthands_and_exposes_self_healing_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "olem-worker-shorthand-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("demo.py"),
+            "BONUS_RATE = 1.5\ndef calc(x):\n    return x * BONUS_RATE\n",
+        )
+        .unwrap();
+        let make = |code: &str| WorkerEnvelope {
+            worktree_root: dir.clone(),
+            daemon_socket: None,
+            db_path: None,
+            started_at_epoch_ms: None,
+            remaining_coop_ms: None,
+            request: CodeModeRequest {
+                code: code.to_owned(),
+                ..Default::default()
+            },
+        };
+
+        // String shorthand, single-query object, array shorthand, single-string list fields, and file alias.
+        for code in [
+            "return olem.explore('BONUS_RATE');",
+            "return olem.explore({ pattern: 'BONUS_RATE', path: 'demo.py' });",
+            "return olem.explore(['BONUS_RATE', { pattern: 'calc', path: 'demo.py' }]);",
+            "return olem.explore({ queries: ['BONUS_RATE'] });",
+            "return olem.explore({ read_files: 'demo.py:1-2' });",
+            "return olem.explore({ outline_paths: 'demo.py' });",
+            "return olem.explore({ file: 'demo.py:1-2' });",
+        ] {
+            let r = execute_worker_envelope(make(code), false, None);
+            assert_eq!(r.status, CodeModeStatus::Ok, "failed for `{code}`: {r:?}");
+            assert!(
+                r.output.contains("demo.py") || r.output.contains("BONUS_RATE"),
+                "unexpected empty output for `{code}`: {}",
+                r.output
+            );
+            assert_eq!(r.sdk_calls, 1, "expected 1 sdk_call for `{code}`");
+        }
+
+        // Empty or unknown-only requests must fail explicitly instead of silently returning empty results.
+        for bad in [
+            "return olem.explore({});",
+            "return olem.explore({ bogus: 1 });",
+            "return olem.explore();",
+        ] {
+            let r = execute_worker_envelope(make(bad), false, None);
+            assert_eq!(r.status, CodeModeStatus::RuntimeError, "{bad}: {r:?}");
+            assert_eq!(r.sdk_calls, 0, "{bad}: {r:?}");
+            let err = r.error.unwrap_or_default();
+            assert!(
+                err.contains("Usage: olem.explore") && err.contains("SDK:"),
+                "missing self-healing usage hint for `{bad}`: {err}"
+            );
+        }
+
+        // Underlying serde field errors must NOT be swallowed by anyhow .to_string().
+        let bad_field = execute_worker_envelope(
+            make("return olem.explore({ queries: [{ kind: 'lexical', pattern: 'BONUS_RATE', extra_bad: 1 }] });"),
+            false,
+            None,
+        );
+        assert_eq!(bad_field.status, CodeModeStatus::RuntimeError, "{bad_field:?}");
+        let err = bad_field.error.unwrap_or_default();
+        assert!(
+            err.contains("unknown field") && err.contains("extra_bad") && err.contains("Usage: olem.explore"),
+            "underlying serde cause was swallowed: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
