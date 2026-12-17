@@ -14,6 +14,7 @@ pub enum GrammarId {
     C,
     Cpp,
     Bash,
+    Gdscript,
     Vue,
     Svelte,
     CSharp,
@@ -44,6 +45,7 @@ impl GrammarId {
                 | Self::C
                 | Self::Cpp
                 | Self::Bash
+                | Self::Gdscript
                 | Self::Vue
                 | Self::Svelte
                 | Self::CSharp
@@ -76,6 +78,7 @@ impl GrammarId {
             b"c" | b"h" => Self::C,
             b"cc" | b"cpp" | b"cxx" | b"hpp" | b"hh" | b"hxx" => Self::Cpp,
             b"sh" | b"bash" | b"zsh" => Self::Bash,
+            b"gd" => Self::Gdscript,
             b"vue" => Self::Vue,
             b"svelte" => Self::Svelte,
             b"cs" => Self::CSharp,
@@ -110,6 +113,7 @@ impl GrammarId {
             b"c" => Some(Self::C),
             b"cpp" | b"c++" | b"cxx" => Some(Self::Cpp),
             b"bash" | b"sh" | b"shell" => Some(Self::Bash),
+            b"gdscript" | b"gd" | b"godot" => Some(Self::Gdscript),
             b"vue" => Some(Self::Vue),
             b"svelte" => Some(Self::Svelte),
             b"csharp" | b"c#" | b"c_sharp" | b"cs" => Some(Self::CSharp),
@@ -138,6 +142,7 @@ impl GrammarId {
             Self::C => "c",
             Self::Cpp => "cpp",
             Self::Bash => "bash",
+            Self::Gdscript => "gdscript",
             Self::Vue => "vue",
             Self::Svelte => "svelte",
             Self::CSharp => "csharp",

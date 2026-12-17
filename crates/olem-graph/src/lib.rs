@@ -10,6 +10,7 @@ pub mod scip_wire;
 pub mod search;
 pub(crate) mod semantic_common;
 pub mod semantic_cpp;
+pub mod semantic_gdscript;
 pub mod semantic_go;
 pub mod semantic_java;
 pub mod semantic_python;
@@ -45,6 +46,7 @@ pub use search::{
 };
 pub use semantic_common::{AllSemanticStamps, compute_all_semantic_stamps};
 pub use semantic_cpp::{compute_cpp_stamps, index_cpp_worktree};
+pub use semantic_gdscript::{compute_gdscript_stamps, index_gdscript_worktree};
 pub use semantic_go::{compute_go_stamps, index_go_worktree};
 pub use semantic_java::{compute_java_stamps, index_java_worktree};
 pub use semantic_python::{compute_python_stamps, index_python_worktree};

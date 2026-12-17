@@ -122,6 +122,7 @@ pub fn ts_language(grammar: GrammarId) -> Option<TSLanguage> {
         GrammarId::C => tree_sitter_c::LANGUAGE.into(),
         GrammarId::Cpp => tree_sitter_cpp::LANGUAGE.into(),
         GrammarId::Bash => tree_sitter_bash::LANGUAGE.into(),
+        GrammarId::Gdscript => tree_sitter_gdscript::LANGUAGE.into(),
         GrammarId::CSharp
         | GrammarId::Kotlin
         | GrammarId::Swift
@@ -156,6 +157,7 @@ fn grammar_pool_slot(grammar: GrammarId) -> Option<usize> {
         GrammarId::Swift => Some(12),
         GrammarId::Ruby => Some(13),
         GrammarId::Php => Some(14),
+        GrammarId::Gdscript => Some(15),
         GrammarId::Vue
         | GrammarId::Svelte
         | GrammarId::Markdown
@@ -167,7 +169,7 @@ fn grammar_pool_slot(grammar: GrammarId) -> Option<usize> {
     }
 }
 
-const GRAMMAR_POOL_SLOTS: usize = 15;
+const GRAMMAR_POOL_SLOTS: usize = 16;
 
 thread_local! {
     static TLS_PARSER_POOL: RefCell<[Option<Parser>; GRAMMAR_POOL_SLOTS]> =
@@ -233,8 +235,25 @@ impl Language for AstLang {
                     i += 1;
                 }
                 let dollars = i - start;
-                let followed_by_var =
-                    i < chars.len() && (chars[i].is_ascii_uppercase() || chars[i] == '_');
+                let followed_by_var = if self.0 == GrammarId::Gdscript {
+                    if i < chars.len() && (chars[i].is_ascii_uppercase() || chars[i] == '_') {
+                        let mut end = i + 1;
+                        let mut all_meta_chars = true;
+                        while end < chars.len()
+                            && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                        {
+                            if chars[end].is_ascii_lowercase() {
+                                all_meta_chars = false;
+                            }
+                            end += 1;
+                        }
+                        all_meta_chars && chars.get(end) != Some(&'/')
+                    } else {
+                        false
+                    }
+                } else {
+                    i < chars.len() && (chars[i].is_ascii_uppercase() || chars[i] == '_')
+                };
                 if followed_by_var && (dollars == 1 || dollars == 3) {
                     for _ in 0..dollars {
                         out.push(expando);
@@ -255,6 +274,8 @@ impl Language for AstLang {
     fn expando_char(&self) -> char {
         match self.0 {
             GrammarId::JavaScript | GrammarId::TypeScript | GrammarId::Tsx | GrammarId::Java => '$',
+            // tree-sitter-gdscript restricts identifiers to ASCII `[a-zA-Z_][a-zA-Z0-9_]*`
+            GrammarId::Gdscript => '_',
             // Valid identifier character across Rust, Python, Go, C, C++, Bash
             _ => 'µ',
         }
@@ -350,6 +371,11 @@ mod tests {
                 "namespace demo { int f(int x) { return x; } }",
             ),
             (GrammarId::Bash, "if [[", "run_task() {\n  echo ok\n}\n"),
+            (
+                GrammarId::Gdscript,
+                "func broken(:",
+                "extends Node\nfunc move(delta: float) -> void:\n\tposition.x += delta\n",
+            ),
         ];
         for (grammar, broken_src, valid_src) in cases {
             let _ = parse_tree(grammar, broken_src).unwrap();
@@ -363,5 +389,56 @@ mod tests {
                 "sexp mismatch after error recovery for {grammar:?}"
             );
         }
+    }
+
+    #[test]
+    fn gdscript_ast_grep_patterns_and_get_node_paths_coexist() {
+        use ast_grep_core::AstGrep;
+
+        let lang = AstLang::from_grammar(GrammarId::Gdscript).expect("gdscript AstLang");
+        let src = r#"@tool
+class_name Player
+extends CharacterBody2D
+
+signal health_changed(new_hp: int)
+enum State { IDLE, RUN }
+const Bullet = preload("res://bullet.tscn")
+@export var speed: float = 300.0
+
+func _init(p_name: String = "Hero") -> void:
+	pass
+
+func update_ui(hp: int) -> void:
+	$Sprite2D.visible = true
+	$UI/HealthBar.value = hp
+"#;
+        let doc = AstGrep::new(src, lang);
+
+        let fn_pat = Pattern::try_new("func $NAME($$$ARGS) -> $RET:\n\t$$$BODY", lang).unwrap();
+        assert!(
+            doc.root().find(&fn_pat).is_some(),
+            "should match typed GDScript func definition"
+        );
+
+        let call_ready_pat = Pattern::try_new("func _init($$$ARGS) -> void:\n\t$$$BODY", lang)
+            .expect("_init literal underscore identifier must not collide with _ expando");
+        assert!(
+            doc.root().find(&call_ready_pat).is_some(),
+            "should match _init constructor without treating _init as metavar"
+        );
+
+        let sprite_pat = Pattern::try_new("$Sprite2D.visible = $VAL", lang)
+            .expect("$Sprite2D get_node + $VAL metavar should compile");
+        assert!(
+            doc.root().find(&sprite_pat).is_some(),
+            "should match $Sprite2D.visible = true"
+        );
+
+        let path_pat = Pattern::try_new("$UI/HealthBar.value = $HP", lang)
+            .expect("$UI/HealthBar node path + $HP metavar should compile");
+        assert!(
+            doc.root().find(&path_pat).is_some(),
+            "should match $UI/HealthBar.value = hp"
+        );
     }
 }

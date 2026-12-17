@@ -134,3 +134,82 @@ async fn cross_language_second_hops_survive_store_projection_and_reopen() {
     }
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn gdscript_host_engine_impact_and_explore_work_end_to_end() {
+    use olem_proto::{ExploreQuery, ExploreRequest};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::write(
+        root.join("project.godot"),
+        "[application]\nconfig/name=\"Arena\"\n\n[autoload]\nBus=\"*res://bus.gd\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("bus.gd"),
+        "extends Node\n\nfunc notify_hit(dmg: int) -> void:\n\tpass\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("turret.gd"),
+        "class_name Turret\nextends Node2D\n\nfunc _on_fire_pressed() -> void:\n\tBus.notify_hit(25)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("turret.tscn"),
+        "[gd_scene load_steps=2 format=3]\n[ext_resource type=\"Script\" path=\"res://turret.gd\" id=\"1_t\"]\n[node name=\"Turret\" type=\"Node2D\"]\nscript = ExtResource(\"1_t\")\n[node name=\"FireBtn\" type=\"Button\" parent=\".\"]\n[connection signal=\"pressed\" from=\"FireBtn\" to=\".\" method=\"_on_fire_pressed\"]\n",
+    )
+    .unwrap();
+
+    let db = root.join("gd_impact.sqlite");
+    let engine = OlemEngine::open_with_db(&root, &db).unwrap();
+
+    // 1. `engine.impact` traces `notify_hit` -> `turret.gd::_on_fire_pressed` -> `turret.tscn` (2-hop!)
+    let impact = engine
+        .impact(ImpactRequest {
+            symbols: vec!["notify_hit".into()],
+            paths: vec!["bus.gd".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        impact
+            .inferred_edges
+            .iter()
+            .any(|e| e.from_file == "turret.gd" && e.to_file == "bus.gd"),
+        "expected turret.gd -> bus.gd autoload call edge, got {:?}",
+        impact.inferred_edges
+    );
+    assert!(
+        impact
+            .dynamic_candidates
+            .iter()
+            .any(|e| e.from_file == "turret.tscn" && e.to_file == "turret.gd"),
+        "expected 2-hop turret.tscn -> turret.gd signal edge, got {:?}",
+        impact.dynamic_candidates
+    );
+
+    // 2. `engine.explore` supports AST queries and `#Symbol` reads on `.gd` files
+    let explore = engine
+        .explore(ExploreRequest {
+            queries: vec![ExploreQuery::Ast {
+                pattern: "Bus.notify_hit($DMG)".into(),
+                lang: Some("gdscript".into()),
+                path: None,
+                glob: None,
+                max_results: Some(10),
+            }],
+            read_files: vec!["turret.gd#_on_fire_pressed".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        !explore.results.is_empty(),
+        "expected AST search + symbol slice results"
+    );
+
+    engine.shutdown().await;
+}

@@ -4,7 +4,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 
 ## Summary
 
-- **External runtime & build crates audited**: 306
+- **External runtime & build crates audited**: 307
 - **Cargo legacy `/` separator crates parsed as SPDX `OR`**: 10
 - **Multi-license crates with copyleft branch excluded via permissive `OR` selection**: 2
 - **`uluru` (MPL-2.0) present in dependency graph**: No (verified absent)
@@ -321,6 +321,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `tree-sitter-bash` | `0.25.1` | `MIT` | `MIT` |
 | `tree-sitter-c` | `0.24.2` | `MIT` | `MIT` |
 | `tree-sitter-cpp` | `0.23.4` | `MIT` | `MIT` |
+| `tree-sitter-gdscript` | `6.1.0` | `MIT` | `MIT` |
 | `tree-sitter-go` | `0.25.0` | `MIT` | `MIT` |
 | `tree-sitter-java` | `0.23.5` | `MIT` | `MIT` |
 | `tree-sitter-javascript` | `0.25.0` | `MIT` | `MIT` |

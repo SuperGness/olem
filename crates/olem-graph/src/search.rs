@@ -897,7 +897,9 @@ fn run_single_plain_literal_with_lines(
         cur_line += 1;
     }
 }
-const ALL_AST_GRAMMARS: [GrammarId; 10] = [
+const AST_GRAMMAR_COUNT: usize = 11;
+
+const ALL_AST_GRAMMARS: [GrammarId; AST_GRAMMAR_COUNT] = [
     GrammarId::Rust,
     GrammarId::TypeScript,
     GrammarId::Tsx,
@@ -908,6 +910,7 @@ const ALL_AST_GRAMMARS: [GrammarId; 10] = [
     GrammarId::C,
     GrammarId::Cpp,
     GrammarId::Bash,
+    GrammarId::Gdscript,
 ];
 
 fn grammar_slot(g: GrammarId) -> Option<usize> {
@@ -922,6 +925,7 @@ fn grammar_slot(g: GrammarId) -> Option<usize> {
         GrammarId::C => Some(7),
         GrammarId::Cpp => Some(8),
         GrammarId::Bash => Some(9),
+        GrammarId::Gdscript => Some(10),
         _ => None,
     }
 }
@@ -1072,7 +1076,7 @@ enum CompiledMatcher {
     },
     Ast {
         target_grammar: Option<GrammarId>,
-        patterns_by_slot: [Option<Pattern>; 10],
+        patterns_by_slot: [Option<Pattern>; AST_GRAMMAR_COUNT],
         required_literals: Vec<String>,
     },
 }
@@ -3249,7 +3253,7 @@ fn extract_ast_required_literals(pattern_src: &str) -> Vec<String> {
 }
 
 type AstMatcherCacheKey = (String, Option<GrammarId>);
-type AstMatcherCacheVal = ([Option<Pattern>; 10], Vec<String>);
+type AstMatcherCacheVal = ([Option<Pattern>; AST_GRAMMAR_COUNT], Vec<String>);
 
 fn compile_ast_matcher(
     pattern_src: &str,
@@ -3277,7 +3281,7 @@ fn compile_ast_matcher(
         });
     }
 
-    let mut patterns_by_slot: [Option<Pattern>; 10] = std::array::from_fn(|_| None);
+    let mut patterns_by_slot: [Option<Pattern>; AST_GRAMMAR_COUNT] = std::array::from_fn(|_| None);
 
     if let Some(g) = target_grammar {
         let Some(slot) = grammar_slot(g) else {

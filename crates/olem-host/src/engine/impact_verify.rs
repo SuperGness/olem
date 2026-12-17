@@ -915,7 +915,7 @@ impl OlemEngine {
             projected_langs.push("typescript");
         }
 
-        let specs: [(&'static str, &str, &str, SemanticBuilderFn); 5] = [
+        let specs: [(&'static str, &str, &str, SemanticBuilderFn); 6] = [
             ("go", &all.go.0, &all.go.1, |r, id| {
                 index_go_worktree(r, id).map(Some)
             }),
@@ -927,6 +927,9 @@ impl OlemEngine {
             }),
             ("cpp", &all.cpp.0, &all.cpp.1, |r, id| {
                 index_cpp_worktree(r, id).map(Some)
+            }),
+            ("gdscript", &all.gdscript.0, &all.gdscript.1, |r, id| {
+                index_gdscript_worktree(r, id).map(Some)
             }),
             (
                 "scip",

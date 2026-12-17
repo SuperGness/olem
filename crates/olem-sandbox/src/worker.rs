@@ -2,8 +2,8 @@ use anyhow::{Context as AnyhowContext, Result};
 use olem_graph::{
     ImpactInput, analyze_impact, backward_slice, compute_cochanges,
     execute_explore_indexed_cancellable, extract_outline, index_cpp_worktree,
-    index_external_scip_worktree, index_go_worktree, index_java_worktree, index_python_worktree,
-    index_rust_worktree, index_typescript_worktree, is_sensitive_path,
+    index_external_scip_worktree, index_gdscript_worktree, index_go_worktree, index_java_worktree,
+    index_python_worktree, index_rust_worktree, index_typescript_worktree, is_sensitive_path,
 };
 use olem_proto::{
     CodeModeRequest, CodeModeResponse, CodeModeStatus, DaemonRequest, DaemonResponse, DecodedFile,
@@ -1000,13 +1000,14 @@ impl SdkBridge {
         let mut snaps = Vec::new();
         type WorktreeIndexer =
             fn(&std::path::Path, &str) -> Result<olem_proto::SemanticIndexSnapshot>;
-        let indexers: [WorktreeIndexer; 6] = [
+        let indexers: [WorktreeIndexer; 7] = [
             index_rust_worktree,
             index_typescript_worktree,
             index_go_worktree,
             index_java_worktree,
             index_python_worktree,
             index_cpp_worktree,
+            index_gdscript_worktree,
         ];
         for indexer in indexers {
             self.remaining_timeout()?;

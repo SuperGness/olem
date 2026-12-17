@@ -203,6 +203,8 @@ fn is_function_kind(kind: &str) -> bool {
             | "method_declaration"
             | "constructor_declaration"
             | "compact_constructor_declaration"
+            | "constructor_definition"
+            | "lambda"
     )
 }
 
@@ -283,6 +285,22 @@ fn extract_function_name(node: Node<'_>, src: &[u8]) -> Option<String> {
             return Some(name);
         }
     }
+    // GDScript `func _init(...)` uses `constructor_definition` without a `name` field
+    if node.kind() == "constructor_definition" {
+        let mut p = node.parent();
+        while let Some(anc) = p {
+            if anc.kind() == "class_definition"
+                && let Some(cn) = anc.child_by_field_name("name")
+            {
+                let cname = node_text(cn, src).trim();
+                if !cname.is_empty() {
+                    return Some(format!("{cname}._init"));
+                }
+            }
+            p = anc.parent();
+        }
+        return Some("_init".to_string());
+    }
     // C / C++ `function_definition` name lives inside `declarator`
     if node.kind() == "function_definition"
         && let Some(cname) = extract_cpp_fn_name(node, src)
@@ -342,6 +360,12 @@ fn extract_pattern_bindings_and_defaults(
 ) {
     match node.kind() {
         "identifier" | "shorthand_property_identifier_pattern" => {
+            let name = node_text(node, src).trim();
+            if !name.is_empty() && name != "_" && !is_keyword_or_primitive(name) {
+                bindings.push(name.to_string());
+            }
+        }
+        "name" if node.named_child_count() == 0 => {
             let name = node_text(node, src).trim();
             if !name.is_empty() && name != "_" && !is_keyword_or_primitive(name) {
                 bindings.push(name.to_string());
@@ -463,11 +487,21 @@ fn extract_pattern_bindings_and_defaults(
             }
         }
         "default_parameter" | "typed_default_parameter" => {
-            // Python `x: int = expr`
+            // Python `x: int = expr` (`name` field) and GDScript `x: int = expr` (unnamed identifier child)
+            let val_opt = node.child_by_field_name("value");
             if let Some(name) = node.child_by_field_name("name") {
                 extract_pattern_bindings_and_defaults(name, src, bindings, default_reads);
+            } else {
+                let ty_id = node.child_by_field_name("type").map(|t| t.id());
+                let val_id = val_opt.map(|v| v.id());
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if Some(ch.id()) != ty_id && Some(ch.id()) != val_id {
+                        extract_pattern_bindings_and_defaults(ch, src, bindings, default_reads);
+                    }
+                }
             }
-            if let Some(val) = node.child_by_field_name("value") {
+            if let Some(val) = val_opt {
                 collect_expr_reads(val, src, default_reads);
             }
         }
@@ -565,6 +599,7 @@ fn collect_expr_reads(node: Node<'_>, src: &[u8], reads: &mut Vec<String>) {
                 .or_else(|| node.child_by_field_name("object"))
                 .or_else(|| node.child_by_field_name("operand"))
                 .or_else(|| node.child_by_field_name("argument"))
+                .or_else(|| (node.kind() == "attribute").then(|| node.named_child(0)).flatten())
             {
                 collect_expr_reads(obj, src, reads);
             }
@@ -690,6 +725,7 @@ fn extract_lhs_root_var(node: Node<'_>, src: &[u8]) -> (Option<String>, bool) {
                 .or_else(|| node.child_by_field_name("object"))
                 .or_else(|| node.child_by_field_name("operand"))
                 .or_else(|| node.child_by_field_name("argument"))
+                .or_else(|| (node.kind() == "attribute").then(|| node.named_child(0)).flatten())
             {
                 let (inner, _) = extract_lhs_root_var(obj, src);
                 (inner, true) // field write mutates object/borrowed ref
@@ -1069,7 +1105,12 @@ impl<'a> Builder<'a> {
         let end_line = node.end_position().row + 1;
 
         match node.kind() {
-            "block" | "statement_block" | "compound_statement" | "constructor_body"
+            "block"
+            | "body"
+            | "match_body"
+            | "statement_block"
+            | "compound_statement"
+            | "constructor_body"
             | "statement_list" => self.walk_block(node, control_parents, loop_ancestors, try_owner),
             "if_expression" | "if_statement" => {
                 self.walk_if(node, control_parents, loop_ancestors, try_owner)
@@ -1083,6 +1124,7 @@ impl<'a> Builder<'a> {
             | "for_range_loop"
             | "loop_expression" => self.walk_loop(node, control_parents, loop_ancestors, try_owner),
             "match_expression"
+            | "match_statement"
             | "switch_statement"
             | "switch_expression"
             | "expression_switch_statement"
@@ -1100,7 +1142,9 @@ impl<'a> Builder<'a> {
             | "short_var_declaration"
             | "var_declaration"
             | "var_spec"
-            | "declaration" => {
+            | "declaration"
+            | "variable_statement"
+            | "const_statement" => {
                 vec![self.record_var_decl(node, control_parents, loop_ancestors, try_owner)]
             }
             "expression_statement" => {
@@ -1172,7 +1216,18 @@ impl<'a> Builder<'a> {
         try_owner: Option<usize>,
     ) -> Vec<usize> {
         let start_line = node.start_position().row + 1;
-        let cond_node = node.child_by_field_name("condition");
+        let cond_node = node.child_by_field_name("condition").or_else(|| {
+            matches!(node.kind(), "if_statement" | "elif_clause")
+                .then(|| {
+                    node.named_child(0).filter(|c| {
+                        !matches!(
+                            c.kind(),
+                            "body" | "elif_clause" | "else_clause" | "annotations"
+                        )
+                    })
+                })
+                .flatten()
+        });
         let cond_end_line = cond_node
             .map(|c| c.end_position().row + 1)
             .unwrap_or(start_line);
@@ -1216,7 +1271,10 @@ impl<'a> Builder<'a> {
             out.extend(ids.into_iter().filter(|&sid| stmts[sid].is_early_exit));
         };
 
-        if let Some(conseq) = node.child_by_field_name("consequence") {
+        if let Some(conseq) = node
+            .child_by_field_name("consequence")
+            .or_else(|| node.child_by_field_name("body"))
+        {
             let ids = self.walk_stmt(conseq, &nested_ctrl, loop_ancestors, try_owner);
             collect_exits(ids, &self.stmts, &mut exit_children);
         }
@@ -1680,7 +1738,7 @@ impl<'a> Builder<'a> {
                     ));
                 }
             }
-            "short_var_declaration" | "var_spec" => {
+            "short_var_declaration" | "var_spec" | "variable_statement" | "const_statement" => {
                 pairs.push((
                     node.child_by_field_name("left")
                         .or_else(|| node.child_by_field_name("name")),
@@ -1960,7 +2018,9 @@ pub fn backward_slice(
     let func_start_line = func_node.start_position().row + 1;
     let body_node = func_node.child_by_field_name("body");
     let sig_end_line = match body_node {
-        Some(b) if grammar == GrammarId::Python => b.start_position().row.max(func_start_line),
+        Some(b) if matches!(grammar, GrammarId::Python | GrammarId::Gdscript) => {
+            b.start_position().row.max(func_start_line)
+        }
         Some(b) => (b.start_position().row + 1).max(func_start_line),
         None => func_start_line,
     };

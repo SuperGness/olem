@@ -344,6 +344,16 @@ pub fn find_import_block_span_with_tree(
             GrammarId::Python => matches!(kind, "import_statement" | "import_from_statement"),
             GrammarId::Go | GrammarId::Java => kind == "import_declaration",
             GrammarId::C | GrammarId::Cpp => kind == "preproc_include",
+            GrammarId::Gdscript => {
+                let text = source[child.byte_range()].trim_start();
+                matches!(
+                    kind,
+                    "tool_statement" | "class_name_statement" | "extends_statement"
+                ) || (kind == "annotation"
+                    && (text.starts_with("@tool") || text.starts_with("@icon")))
+                    || (kind == "const_statement"
+                        && (text.contains("preload(") || text.contains("load(")))
+            }
             GrammarId::Bash
             | GrammarId::Vue
             | GrammarId::Svelte
@@ -473,7 +483,9 @@ pub fn leading_attributed_start_byte_with_offsets(
             continue;
         }
         if (prev.starts_with("#[") && !prev.starts_with("#!["))
-            || prev.starts_with('@')
+            || (prev.starts_with('@')
+                && !prev.starts_with("@tool")
+                && !prev.starts_with("@icon"))
             || prev.starts_with("///")
         {
             cur -= 1;
@@ -1057,7 +1069,18 @@ fn collect_sql_spans(source: &str) -> Vec<SymbolSpan> {
 }
 
 fn first_line_signature(source: &str, node: Node<'_>) -> String {
-    let slice = &source[node.start_byte()..node.end_byte()];
+    let decl_start = node
+        .named_child(0)
+        .filter(|c| c.kind() == "annotations")
+        .and_then(|ann| {
+            let after = source.get(ann.end_byte()..node.end_byte())?;
+            after.starts_with(['\r', '\n']).then(|| {
+                let trimmed = after.trim_start_matches(['\r', '\n']);
+                node.end_byte() - trimmed.len()
+            })
+        })
+        .unwrap_or_else(|| node.start_byte());
+    let slice = &source[decl_start..node.end_byte()];
     let raw_first = match memchr::memchr(b'\n', slice.as_bytes()) {
         Some(nl) => &slice[..nl],
         None => slice,
@@ -1120,6 +1143,32 @@ fn extract_c_declarator_name(node: Node<'_>, source: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_gdscript_symbol_name(node: Node<'_>, source: &str) -> Option<String> {
+    if let Some(name) = child_by_field_text(node, "name", source)
+        && !name.is_empty()
+    {
+        return Some(name);
+    }
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        if matches!(ch.kind(), "name" | "identifier") {
+            let s = node_text(ch, source).trim();
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_gdscript_class_scope_member(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|p| {
+        matches!(p.kind(), "source" | "class_body")
+            || (p.kind() == "body"
+                && p.parent().is_some_and(|gp| gp.kind() == "class_definition"))
+    })
 }
 
 fn classify_symbol(
@@ -1281,6 +1330,44 @@ fn classify_symbol(
             }
             _ => None,
         },
+        GrammarId::Gdscript => match kind {
+            "function_definition" => {
+                let name = extract_gdscript_symbol_name(node, source)?;
+                Some((name, "func".into(), None))
+            }
+            "constructor_definition" => Some(("_init".into(), "func".into(), None)),
+            "class_definition" => {
+                let name = extract_gdscript_symbol_name(node, source)?;
+                Some((name.clone(), "class".into(), Some(name)))
+            }
+            "class_name_statement" => {
+                let name = extract_gdscript_symbol_name(node, source)?;
+                Some((name, "class_name".into(), None))
+            }
+            "signal_statement" => {
+                let name = extract_gdscript_symbol_name(node, source)?;
+                Some((name, "signal".into(), None))
+            }
+            "enum_definition" => {
+                let name = extract_gdscript_symbol_name(node, source)?;
+                Some((name, "enum".into(), None))
+            }
+            "const_statement" => {
+                if !is_gdscript_class_scope_member(node) {
+                    return None;
+                }
+                let name = extract_gdscript_symbol_name(node, source)?;
+                Some((name, "const".into(), None))
+            }
+            "variable_statement" => {
+                if !is_gdscript_class_scope_member(node) {
+                    return None;
+                }
+                let name = extract_gdscript_symbol_name(node, source)?;
+                Some((name, "var".into(), None))
+            }
+            _ => None,
+        },
         GrammarId::Vue
         | GrammarId::Svelte
         | GrammarId::CSharp
@@ -1436,5 +1523,66 @@ mod p1_outline_tests {
         });
         assert!(visited > 50);
         assert!(max_depth >= 8);
+    }
+
+    #[test]
+    fn gdscript_outline_import_block_and_multiline_annotations_work() {
+        let gd_src = r#"@tool
+class_name PlayerController
+extends CharacterBody2D
+
+const BulletScene = preload("res://scenes/bullet.tscn")
+signal health_changed(current: int, maximum: int)
+enum State { IDLE, RUNNING }
+@export var move_speed: float = 240.0
+
+func _init(initial_hp: int = 100) -> void:
+	var local_only := initial_hp
+
+@rpc("any_peer", "call_local")
+func sync_motion(vel: Vector2) -> void:
+	var step := vel * move_speed
+	velocity = step
+
+class Stats:
+	const MAX_LEVEL = 99
+	var level: int = 1
+	func next_xp() -> int:
+		var base := 100
+		return level * base
+"#;
+        let out = extract_outline("player.gd", GrammarId::Gdscript, gd_src);
+        assert_eq!(out.grammar, GrammarId::Gdscript);
+        let names: Vec<(&str, &str)> = out
+            .symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind.as_str()))
+            .collect();
+        assert!(names.contains(&("PlayerController", "class_name")), "{names:?}");
+        assert!(names.contains(&("BulletScene", "const")), "{names:?}");
+        assert!(names.contains(&("health_changed", "signal")), "{names:?}");
+        assert!(names.contains(&("State", "enum")), "{names:?}");
+        assert!(names.contains(&("move_speed", "var")), "{names:?}");
+        assert!(names.contains(&("_init", "func")), "{names:?}");
+        assert!(names.contains(&("sync_motion", "func")), "{names:?}");
+        assert!(names.contains(&("Stats", "class")), "{names:?}");
+        assert!(names.contains(&("Stats::MAX_LEVEL", "const")), "{names:?}");
+        assert!(names.contains(&("Stats::level", "var")), "{names:?}");
+        assert!(names.contains(&("Stats::next_xp", "func")), "{names:?}");
+        assert!(
+            !out.symbols.iter().any(|s| s.name.contains("local_only") || s.name.contains("step") || s.name.contains("base")),
+            "function-local vars must not pollute file outline: {names:?}"
+        );
+
+        let sync_sym = out.symbols.iter().find(|s| s.name == "sync_motion").unwrap();
+        assert!(
+            sync_sym.signature.starts_with("func sync_motion("),
+            "multiline @rpc annotation must not hide func signature, got: {}",
+            sync_sym.signature
+        );
+
+        let imp = find_import_block_span(GrammarId::Gdscript, gd_src).expect("gdscript header span");
+        assert_eq!(imp.start_line, 1);
+        assert_eq!(imp.end_line, 5);
     }
 }

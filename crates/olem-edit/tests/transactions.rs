@@ -211,3 +211,41 @@ fn recovery_never_removes_an_identical_file_under_a_redirected_parent() {
     recover_pending_journals(&tx).unwrap();
     assert!(!root.join("new").exists());
 }
+
+#[test]
+fn gdscript_ast_gate_blocks_broken_syntax_and_supports_symbol_edits() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("player.gd");
+    let initial = "@tool\nclass_name Player\nextends Node2D\n\nfunc move(delta: float) -> void:\n\tposition.x += delta\n";
+    fs::write(&file, initial).unwrap();
+
+    // 1. Broken GDScript syntax must be rejected by the Tree-sitter AST gate without modifying disk.
+    let bad_req = ApplyRequest {
+        edits: vec![FileEdit::ReplaceSymbolBody {
+            path: "player.gd".into(),
+            symbol: "move".into(),
+            replacement: "func move(delta: float -> void:\n\tposition.x += (delta\n".into(),
+            rev: None,
+        }],
+        ..Default::default()
+    };
+    let bad_resp = apply_edits(dir.path(), &bad_req).unwrap();
+    assert_ne!(bad_resp.edit_status, EditStatus::Committed, "{bad_resp:?}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), initial);
+
+    // 2. Valid GDScript symbol replacement succeeds and preserves file header.
+    let good_req = ApplyRequest {
+        edits: vec![FileEdit::ReplaceSymbolBody {
+            path: "player.gd".into(),
+            symbol: "move".into(),
+            replacement: "func move(delta: float) -> void:\n\tposition.x += delta * 2.0".into(),
+            rev: None,
+        }],
+        ..Default::default()
+    };
+    let good_resp = apply_edits(dir.path(), &good_req).unwrap();
+    assert_eq!(good_resp.edit_status, EditStatus::Committed, "{good_resp:?}");
+    let updated = fs::read_to_string(&file).unwrap();
+    assert!(updated.starts_with("@tool\nclass_name Player\nextends Node2D\n"));
+    assert!(updated.contains("delta * 2.0"));
+}

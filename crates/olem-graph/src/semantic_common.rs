@@ -448,6 +448,7 @@ pub struct AllSemanticStamps {
     pub java: (String, String),
     pub python: (String, String),
     pub cpp: (String, String),
+    pub gdscript: (String, String),
     pub scip: (String, String),
 }
 
@@ -497,21 +498,25 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
         let (ts_cfg, ts_tree, _) =
             crate::semantic_ts::ts_stamps_from_walk(&canon_root, &tsconfig, &walked);
 
-        const GO_SRC: u8 = 1 << 0;
-        const GO_CFG: u8 = 1 << 1;
-        const JAVA_SRC: u8 = 1 << 2;
-        const JAVA_CFG: u8 = 1 << 3;
-        const PY_SRC: u8 = 1 << 4;
-        const PY_CFG: u8 = 1 << 5;
-        const CPP_SRC: u8 = 1 << 6;
-        const CPP_CFG: u8 = 1 << 7;
+        const GO_SRC: u16 = 1 << 0;
+        const GO_CFG: u16 = 1 << 1;
+        const JAVA_SRC: u16 = 1 << 2;
+        const JAVA_CFG: u16 = 1 << 3;
+        const PY_SRC: u16 = 1 << 4;
+        const PY_CFG: u16 = 1 << 5;
+        const CPP_SRC: u16 = 1 << 6;
+        const CPP_CFG: u16 = 1 << 7;
+        const GD_SRC: u16 = 1 << 8;
+        const GD_CFG: u16 = 1 << 9;
 
-        let tagged: Vec<(String, [u8; 32], u8)> = walked
+        let io_bucket = olem_proto::current_disk_io_bucket();
+        let tagged: Vec<(String, [u8; 32], u16)> = walked
             .par_iter()
             .filter_map(|e| {
+                let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
                 let rel_cow = norm_rel_cow(&e.rel_path);
                 let r = rel_cow.as_ref();
-                let mut mask = 0u8;
+                let mut mask = 0u16;
                 if r.ends_with(".go") {
                     mask |= GO_SRC;
                 }
@@ -557,6 +562,12 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
                 {
                     mask |= CPP_CFG;
                 }
+                if crate::semantic_gdscript::is_gdscript_source(r) {
+                    mask |= GD_SRC;
+                }
+                if crate::semantic_gdscript::is_gdscript_config(r) {
+                    mask |= GD_CFG;
+                }
                 if mask == 0 {
                     return None;
                 }
@@ -568,6 +579,7 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
         let (mut jv_c, mut jv_s) = (Vec::new(), Vec::new());
         let (mut py_c, mut py_s) = (Vec::new(), Vec::new());
         let (mut cp_c, mut cp_s) = (Vec::new(), Vec::new());
+        let (mut gd_c, mut gd_s) = (Vec::new(), Vec::new());
         for (rel, h, mask) in &tagged {
             let r = rel.as_str();
             if mask & GO_CFG != 0 {
@@ -594,6 +606,12 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
             if mask & CPP_SRC != 0 {
                 cp_s.push((r, h));
             }
+            if mask & GD_CFG != 0 {
+                gd_c.push((r, h));
+            }
+            if mask & GD_SRC != 0 {
+                gd_s.push((r, h));
+            }
         }
 
         let go = finalize_lang_pair(crate::semantic_go::GO_SEMANTIC_ANALYZER_VERSION, go_c, go_s);
@@ -612,6 +630,11 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
             cp_c,
             cp_s,
         );
+        let gdscript = finalize_lang_pair(
+            crate::semantic_gdscript::GDSCRIPT_SEMANTIC_ANALYZER_VERSION,
+            gd_c,
+            gd_s,
+        );
         let scip = crate::scip_wire::compute_scip_stamps(&canon_root);
         AllSemanticStamps {
             rust: (rs_cfg, rs_tree),
@@ -620,6 +643,7 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
             java,
             python,
             cpp,
+            gdscript,
             scip,
         }
     })

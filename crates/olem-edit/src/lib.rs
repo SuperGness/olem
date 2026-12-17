@@ -2277,7 +2277,13 @@ fn find_import_insert_offset(grammar: GrammarId, text: &str) -> usize {
             || t.starts_with("#!")
             || t.starts_with("//!")
             || (grammar == GrammarId::Rust && t.starts_with("#!["))
-            || (matches!(grammar, GrammarId::Go | GrammarId::Java) && t.starts_with("package "));
+            || (matches!(grammar, GrammarId::Go | GrammarId::Java) && t.starts_with("package "))
+            || (grammar == GrammarId::Gdscript
+                && (t == "@tool"
+                    || t == "tool"
+                    || t.starts_with("@icon(")
+                    || t.starts_with("class_name ")
+                    || t.starts_with("extends ")));
         if keep {
             pos += seg.len();
         } else {
