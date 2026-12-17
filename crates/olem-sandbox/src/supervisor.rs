@@ -158,31 +158,7 @@ async fn transfer_and_wait(
 /// Best-effort resident-memory sampling, not an OS hard RSS limit. Unix JobQuotaLimits
 /// are intentionally NOT relied on. No cgroups, task_for_pid rights or sandbox widening.
 fn worker_rss(pid: u32) -> Option<u64> {
-    #[cfg(target_os = "macos")]
-    unsafe {
-        let mut info: libc::proc_taskinfo = std::mem::zeroed();
-        let size = std::mem::size_of_val(&info) as libc::c_int;
-        let read = libc::proc_pidinfo(
-            pid as libc::c_int,
-            libc::PROC_PIDTASKINFO,
-            0,
-            (&mut info as *mut libc::proc_taskinfo).cast(),
-            size,
-        );
-        (read == size).then_some(info.pti_resident_size)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let raw = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-        let pages = raw.split_whitespace().nth(1)?.parse::<u64>().ok()?;
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        (page_size > 0).then(|| pages.saturating_mul(page_size as u64))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = pid;
-        None
-    }
+    olem_proto::process_rss_bytes(pid)
 }
 
 async fn rss_exceeded(pid: Option<u32>) -> u64 {
@@ -221,7 +197,7 @@ fn pick_worker_bin(
         return Some(exe.to_path_buf());
     }
     let exe_name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if exe_name == "olem" || exe_name == "olem.exe" {
+    if exe_name == "olem" || exe_name.eq_ignore_ascii_case("olem.exe") {
         return Some(exe.to_path_buf());
     }
     // Inside `cargo test`, `current_exe()` is `target/{debug,release}/deps/<test-bin>`.
@@ -737,12 +713,18 @@ async fn supervise_child(
     deadlines: Deadlines,
     max_output: usize,
 ) -> Result<CodeModeResponse> {
+    let cpu_limit_ms = (deadlines
+        .kill
+        .saturating_duration_since(started)
+        .as_millis() as u64)
+        .max(5_000);
     let mut tree_guard = KillTreeOnDrop(Some(olem_proto::ProcessTreeGuard::attach_tokio_child(
         &child,
         olem_proto::JobQuotaLimits {
             // Effective on Windows only (Job process committed-memory limit, not RSS).
             process_memory_bytes: Some(RSS_BACKSTOP_BYTES as usize),
             active_processes: Some(4),
+            cpu_time_limit_ms: Some(cpu_limit_ms),
             isolate_ui: true,
         },
     )));

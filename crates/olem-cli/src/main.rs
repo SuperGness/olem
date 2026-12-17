@@ -1093,16 +1093,14 @@ impl ExecTee {
             })
             .is_ok();
         let committed = if write_ok {
-            #[cfg(windows)]
-            let _ = std::fs::remove_file(&self.path);
-            if std::fs::rename(&temp_path, &self.path).is_err() {
-                let _ = std::fs::remove_file(&temp_path);
+            if olem_proto::rename_with_windows_retry(&temp_path, &self.path).is_err() {
+                let _ = olem_proto::remove_file_with_windows_retry(&temp_path);
                 false
             } else {
                 true
             }
         } else {
-            let _ = std::fs::remove_file(&temp_path);
+            let _ = olem_proto::remove_file_with_windows_retry(&temp_path);
             false
         };
         if committed {
@@ -2079,7 +2077,13 @@ async fn async_main(command: Commands) -> Result<()> {
                 .filter(|&n| n >= 1)
                 .unwrap_or(110);
 
-            let mut proc_cmd = tokio::process::Command::new(&command[0]);
+            #[cfg(windows)]
+            let resolved_prog =
+                olem_proto::resolve_windows_command_program(&command[0], &repo.worktree_root)
+                    .unwrap_or_else(|| PathBuf::from(&command[0]));
+            #[cfg(not(windows))]
+            let resolved_prog = PathBuf::from(&command[0]);
+            let mut proc_cmd = tokio::process::Command::new(&resolved_prog);
             proc_cmd
                 .args(&command[1..])
                 .current_dir(&repo.worktree_root)

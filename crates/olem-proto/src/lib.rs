@@ -14,8 +14,8 @@ pub mod sync_id;
 
 pub use arena_csr::{
     CompactEdge, CompactExport, CsrSemanticGraph, EncodedSegment, ReadOnlyMmap, SegmentedDeltaPlan,
-    SegmentedGraphBuilder, SegmentedSemanticGraph, StringArena, current_peak_rss_bytes,
-    norm_rel_path,
+    SegmentedGraphBuilder, SegmentedSemanticGraph, StringArena, current_live_rss_bytes,
+    current_peak_rss_bytes, norm_rel_path, process_rss_bytes,
 };
 pub use encoding::{DecodedFile, LineEnding, read_regular_file, read_regular_file_with_metadata};
 pub use flight_log::{
@@ -43,10 +43,13 @@ pub use license::{
     AuditReport, CrateLicenseAudit, EmbeddedComponentAudit, LicenseAuditError, LicenseDecision,
     audit_cargo_metadata, evaluate_license_expression, render_third_party_notices,
 };
+#[cfg(windows)]
+pub use proc_exec::create_windows_junction;
 pub use proc_exec::{
     BoundedOutput, JobQuotaLimits, ProcessTreeGuard, capture_client_toolchain_env,
     configure_no_window_std, configure_no_window_tokio, release_process_freed_memory,
-    run_command_bounded_sync, run_command_bounded_sync_with_stdin, spawn_detached_daemon,
+    resolve_windows_command_program, run_command_bounded_sync, run_command_bounded_sync_with_stdin,
+    spawn_detached_daemon,
 };
 pub use protocol::*;
 pub use sensitive::is_sensitive_path;

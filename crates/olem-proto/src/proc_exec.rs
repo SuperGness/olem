@@ -22,6 +22,11 @@ pub fn capture_client_toolchain_env() -> BTreeMap<String, String> {
         "PYENV_ROOT",
         "NVM_DIR",
         "VOLTA_HOME",
+        "PATHEXT",
+        "CONDA_PREFIX",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
     ];
     let mut map = BTreeMap::new();
     for &k in KEYS {
@@ -84,19 +89,22 @@ pub fn configure_no_window_tokio(
 pub struct JobQuotaLimits {
     pub process_memory_bytes: Option<usize>,
     pub active_processes: Option<u32>,
+    pub cpu_time_limit_ms: Option<u64>,
     pub isolate_ui: bool,
 }
 
 /// Cross-platform child process-tree supervisor guard.
 /// - On Unix: tracks the leader PID (spawned with `process_group(0)`) for `kill(-pid, SIGKILL)`.
 /// - On Windows: creates a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
-///   plus optional memory/process/UI restrictions so child trees (`cargo`, `rustc`, `node`, `pytest`)
-///   cannot leak orphans or exceed memory quotas.
+///   plus optional memory/process/CPU/UI restrictions so child trees (`cargo`, `rustc`, `node`, `pytest`)
+///   cannot leak orphans or exceed quotas, plus a duplicated process handle for bounded exit wait.
 pub struct ProcessTreeGuard {
     #[cfg(unix)]
     pgid: Option<u32>,
     #[cfg(windows)]
     job_handle: isize,
+    #[cfg(windows)]
+    proc_handle: isize,
 }
 
 impl ProcessTreeGuard {
@@ -105,20 +113,43 @@ impl ProcessTreeGuard {
         proc_raw_handle: std::os::windows::io::RawHandle,
         quotas: JobQuotaLimits,
     ) -> Self {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle,
+        };
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-            JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
+            JOB_OBJECT_LIMIT_PROCESS_TIME, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
         };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const UI_RESTRICT_ALL: u32 = 0x0000_00FF;
 
         unsafe {
+            let mut dup_proc: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+            let cur = GetCurrentProcess();
+            let dup_ok = DuplicateHandle(
+                cur,
+                proc_raw_handle,
+                cur,
+                &mut dup_proc,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            );
+            let proc_handle = if dup_ok != 0 && !dup_proc.is_null() {
+                dup_proc as isize
+            } else {
+                0
+            };
+
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
-                return Self { job_handle: 0 };
+                return Self {
+                    job_handle: 0,
+                    proc_handle,
+                };
             }
 
             let mut ext: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
@@ -130,6 +161,12 @@ impl ProcessTreeGuard {
             if let Some(procs) = quotas.active_processes {
                 flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
                 ext.BasicLimitInformation.ActiveProcessLimit = procs;
+            }
+            if let Some(cpu_ms) = quotas.cpu_time_limit_ms {
+                flags |= JOB_OBJECT_LIMIT_PROCESS_TIME;
+                // PerProcessUserTimeLimit is in 100-nanosecond ticks (1 ms = 10_000 ticks).
+                ext.BasicLimitInformation.PerProcessUserTimeLimit =
+                    i64::try_from(cpu_ms).unwrap_or(i64::MAX / 10_000).saturating_mul(10_000);
             }
             ext.BasicLimitInformation.LimitFlags = flags;
 
@@ -154,11 +191,15 @@ impl ProcessTreeGuard {
 
             if AssignProcessToJobObject(job, proc_raw_handle) == 0 {
                 let _ = CloseHandle(job);
-                return Self { job_handle: 0 };
+                return Self {
+                    job_handle: 0,
+                    proc_handle,
+                };
             }
 
             Self {
                 job_handle: job as isize,
+                proc_handle,
             }
         }
     }
@@ -189,7 +230,10 @@ impl ProcessTreeGuard {
             if let Some(raw) = child.raw_handle() {
                 Self::attach_windows_raw_handle(raw, quotas)
             } else {
-                Self { job_handle: 0 }
+                Self {
+                    job_handle: 0,
+                    proc_handle: 0,
+                }
             }
         }
     }
@@ -204,11 +248,35 @@ impl ProcessTreeGuard {
             }
         }
         #[cfg(windows)]
-        if self.job_handle != 0 {
-            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-            unsafe {
-                let _ = TerminateJobObject(self.job_handle as _, 124);
+        {
+            if self.job_handle != 0 {
+                use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+                unsafe {
+                    let _ = TerminateJobObject(self.job_handle as _, 124);
+                }
+            } else if self.proc_handle != 0 {
+                use windows_sys::Win32::System::Threading::TerminateProcess;
+                unsafe {
+                    let _ = TerminateProcess(self.proc_handle as _, 124);
+                }
             }
+        }
+    }
+
+    /// Waits up to `timeout` for the attached Windows process handle to exit after termination
+    /// so file handles inside temporary snapshots/worktrees are released before cleanup.
+    pub fn wait_terminated(&self, timeout: Duration) {
+        #[cfg(windows)]
+        if self.proc_handle != 0 {
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+            unsafe {
+                let _ = WaitForSingleObject(self.proc_handle as _, ms);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = timeout;
         }
     }
 }
@@ -216,13 +284,228 @@ impl ProcessTreeGuard {
 impl Drop for ProcessTreeGuard {
     fn drop(&mut self) {
         #[cfg(windows)]
-        if self.job_handle != 0 {
+        {
             use windows_sys::Win32::Foundation::CloseHandle;
-            unsafe {
-                let _ = CloseHandle(self.job_handle as _);
+            if self.job_handle != 0 {
+                unsafe {
+                    let _ = CloseHandle(self.job_handle as _);
+                }
+            }
+            if self.proc_handle != 0 {
+                unsafe {
+                    let _ = CloseHandle(self.proc_handle as _);
+                }
             }
         }
     }
+}
+
+/// Resolves a command program on Windows by searching `.exe`, `.cmd`, `.bat`, `.com` (avoiding
+/// extensionless POSIX shims such as npm's `#!/bin/sh` wrapper). On non-Windows returns `None`.
+pub fn resolve_windows_command_program(program: &str, cwd: &Path) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let trimmed = program.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let exts = windows_command_extensions();
+        let has_sep = trimmed.contains('\\') || trimmed.contains('/');
+        let p = Path::new(trimmed);
+        let has_win_ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| exts.iter().any(|cand| cand.eq_ignore_ascii_case(e)));
+        if has_sep {
+            let base = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                cwd.join(p)
+            };
+            if has_win_ext && base.is_file() {
+                return Some(base);
+            }
+            for ext in &exts {
+                let mut os = base.as_os_str().to_os_string();
+                os.push(".");
+                os.push(ext);
+                let cand = std::path::PathBuf::from(os);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            return base.is_file().then_some(base);
+        }
+        let path_var = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_var) {
+            if has_win_ext {
+                let cand = dir.join(trimmed);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+                continue;
+            }
+            for ext in &exts {
+                let cand = dir.join(format!("{trimmed}.{ext}"));
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (program, cwd);
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_command_extensions() -> Vec<String> {
+    let mut exts = vec![
+        "exe".to_string(),
+        "cmd".to_string(),
+        "bat".to_string(),
+        "com".to_string(),
+    ];
+    if let Ok(pathext) = std::env::var("PATHEXT") {
+        let mut ordered = Vec::new();
+        for tok in pathext.split(';') {
+            let ext = tok.trim().trim_start_matches('.').to_ascii_lowercase();
+            if matches!(ext.as_str(), "exe" | "cmd" | "bat" | "com") && !ordered.contains(&ext) {
+                ordered.push(ext);
+            }
+        }
+        for fallback in exts {
+            if !ordered.contains(&fallback) {
+                ordered.push(fallback);
+            }
+        }
+        exts = ordered;
+    }
+    // Always prefer native `.exe` before `.cmd`/`.bat` shims in the same directory.
+    if let Some(pos) = exts.iter().position(|e| e == "exe")
+        && pos > 0
+    {
+        exts.remove(pos);
+        exts.insert(0, "exe".to_string());
+    }
+    exts
+}
+
+/// Builds a Win32 `REPARSE_DATA_BUFFER` payload for `IO_REPARSE_TAG_MOUNT_POINT` (NTFS junction).
+#[cfg(any(windows, test))]
+pub(crate) fn build_mount_point_reparse_buffer(target: &Path) -> std::io::Result<Vec<u8>> {
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    let raw = target.to_string_lossy().replace('/', r"\");
+    let print_name = crate::strip_windows_verbatim_prefix_str(&raw).unwrap_or(raw);
+    let sub_name = if let Some(unc_rest) = print_name.strip_prefix(r"\\") {
+        format!(r"\??\UNC\{unc_rest}")
+    } else {
+        format!(r"\??\{print_name}")
+    };
+    let sub_u16: Vec<u16> = sub_name.encode_utf16().collect();
+    let print_u16: Vec<u16> = print_name.encode_utf16().collect();
+    let sub_bytes = sub_u16.len().checked_mul(2).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "junction target too long")
+    })?;
+    let print_bytes = print_u16.len().checked_mul(2).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "junction target too long")
+    })?;
+    let path_buf_bytes = sub_bytes + 2 + print_bytes + 2;
+    let reparse_data_len = 8 + path_buf_bytes;
+    if reparse_data_len > u16::MAX as usize || sub_bytes > u16::MAX as usize || print_bytes > u16::MAX as usize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target exceeds reparse buffer limit",
+        ));
+    }
+    let mut buf = Vec::with_capacity(8 + reparse_data_len);
+    buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buf.extend_from_slice(&(reparse_data_len as u16).to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes()); // Reserved
+    buf.extend_from_slice(&0u16.to_le_bytes()); // SubstituteNameOffset
+    buf.extend_from_slice(&(sub_bytes as u16).to_le_bytes()); // SubstituteNameLength
+    buf.extend_from_slice(&((sub_bytes + 2) as u16).to_le_bytes()); // PrintNameOffset
+    buf.extend_from_slice(&(print_bytes as u16).to_le_bytes()); // PrintNameLength
+    for u in &sub_u16 {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    for u in &print_u16 {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    Ok(buf)
+}
+
+/// Creates an unprivileged Windows NTFS directory junction (`link` -> `target`).
+/// Unlike `symlink_dir`, NTFS junctions do NOT require Administrator privileges or Developer Mode.
+#[cfg(windows)]
+pub fn create_windows_junction(target: &Path, link: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+
+    let abs_target = crate::normalize_canon_path(target);
+    let reparse_buf = build_mount_point_reparse_buffer(&abs_target)?;
+
+    let link_wide: Vec<u16> = link
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    if unsafe { CreateDirectoryW(link_wide.as_ptr(), std::ptr::null()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let handle = unsafe {
+        CreateFileW(
+            link_wide.as_ptr(),
+            FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(link);
+        return Err(err);
+    }
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            reparse_buf.as_ptr().cast(),
+            reparse_buf.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    let last_err = if ok == 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if let Some(err) = last_err {
+        let _ = std::fs::remove_dir(link);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -308,7 +591,11 @@ fn run_command_bounded_inner(
     max_stream_bytes: usize,
     stdin_bytes: Option<Vec<u8>>,
 ) -> Result<BoundedOutput> {
-    let mut cmd = StdCommand::new(program);
+    let resolved_prog = resolve_windows_command_program(program, cwd);
+    let mut cmd = match resolved_prog.as_deref() {
+        Some(p) => StdCommand::new(p),
+        None => StdCommand::new(program),
+    };
     cmd.args(args)
         .current_dir(cwd)
         .stdin(if stdin_bytes.is_some() {
@@ -547,10 +834,10 @@ pub fn spawn_detached_daemon(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::{
-            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
-        };
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+        // Avoid `DETACHED_PROCESS`: keeping a hidden console via `CREATE_NO_WINDOW` lets child
+        // tools (`cargo`, `npm`, `pytest`) inherit it silently instead of flashing console windows.
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
 
     let mut child = cmd
@@ -732,5 +1019,35 @@ time.sleep(5)
             elapsed < Duration::from_millis(1500),
             "bounded runner hung waiting on escaped pipe holder: {elapsed:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod reparse_tests {
+    use super::*;
+
+    #[test]
+    fn mount_point_reparse_buffer_layout_matches_win32_spec() {
+        let buf = build_mount_point_reparse_buffer(Path::new(r"\\?\C:\repo\node_modules")).unwrap();
+        let tag = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let data_len = u16::from_le_bytes(buf[4..6].try_into().unwrap()) as usize;
+        let sub_off = u16::from_le_bytes(buf[8..10].try_into().unwrap()) as usize;
+        let sub_len = u16::from_le_bytes(buf[10..12].try_into().unwrap()) as usize;
+        let print_off = u16::from_le_bytes(buf[12..14].try_into().unwrap()) as usize;
+        let print_len = u16::from_le_bytes(buf[14..16].try_into().unwrap()) as usize;
+
+        assert_eq!(tag, 0xA000_0003);
+        assert_eq!(buf.len(), 8 + data_len);
+        assert_eq!(sub_off, 0);
+        assert_eq!(print_off, sub_len + 2);
+        let sub_expected = r"\??\C:\repo\node_modules";
+        let print_expected = r"C:\repo\node_modules";
+        assert_eq!(sub_len, sub_expected.len() * 2);
+        assert_eq!(print_len, print_expected.len() * 2);
+        assert_eq!(data_len, 8 + sub_len + 2 + print_len + 2);
+
+        let unc = build_mount_point_reparse_buffer(Path::new(r"\\?\UNC\srv\share\nm")).unwrap();
+        let unc_sub_len = u16::from_le_bytes(unc[10..12].try_into().unwrap()) as usize;
+        assert_eq!(unc_sub_len, r"\??\UNC\srv\share\nm".len() * 2);
     }
 }

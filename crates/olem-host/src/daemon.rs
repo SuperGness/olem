@@ -2000,6 +2000,11 @@ impl DaemonClient {
         }
         err.chain().any(|c| {
             c.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                #[cfg(windows)]
+                if matches!(e.raw_os_error(), Some(231 | 233)) {
+                    // ERROR_PIPE_BUSY (231) / ERROR_PIPE_NOT_CONNECTED (233)
+                    return true;
+                }
                 matches!(
                     e.kind(),
                     std::io::ErrorKind::NotFound
@@ -2013,6 +2018,7 @@ impl DaemonClient {
         }) || {
             let msg = err.to_string();
             msg.contains("failed to connect to daemon socket")
+                || msg.contains("failed to connect to daemon pipe")
                 || msg.contains("daemon closed connection without replying")
         }
     }

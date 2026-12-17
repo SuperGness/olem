@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
@@ -178,15 +180,25 @@ pub async fn read_ipc_frame_async<R: AsyncRead + Unpin>(
     Ok(Some(payload))
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn normalize_windows_pipe_name_str(raw: &str) -> String {
+    let slash_norm = raw.replace('/', r"\");
+    if slash_norm
+        .as_bytes()
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case(br"\\.\pipe\"))
+    {
+        return format!(r"\\.\pipe\{}", &slash_norm[9..]);
+    }
+    let stripped = crate::strip_windows_verbatim_prefix_str(&slash_norm).unwrap_or(slash_norm);
+    let lowered = stripped.to_ascii_lowercase();
+    let hash = blake3::hash(lowered.as_bytes()).to_hex();
+    format!(r"\\.\pipe\olem-ep-{}", &hash.as_str()[..20])
+}
+
 #[cfg(windows)]
 pub fn to_windows_pipe_name(endpoint: &Path) -> String {
-    let raw = endpoint.to_string_lossy();
-    if raw.starts_with(r"\\.\pipe\") {
-        raw.into_owned()
-    } else {
-        let hash = blake3::hash(raw.as_bytes()).to_hex();
-        format!(r"\\.\pipe\olem-ep-{}", &hash.as_str()[..20])
-    }
+    normalize_windows_pipe_name_str(&endpoint.to_string_lossy())
 }
 
 pub enum IpcStream {
@@ -400,8 +412,24 @@ pub fn endpoint_exists(endpoint: &Path) -> bool {
     }
     #[cfg(windows)]
     {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, GetLastError};
+        use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
         let pipe_name = to_windows_pipe_name(endpoint);
-        Path::new(&pipe_name).exists()
+        let wide: Vec<u16> = OsStr::new(&pipe_name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16; `WaitNamedPipeW(..., 1)` probes pipe existence
+        // without opening/consuming a listening pipe server instance.
+        let ok = unsafe { WaitNamedPipeW(wide.as_ptr(), 1) };
+        if ok != 0 {
+            return true;
+        }
+        let err = unsafe { GetLastError() };
+        err == ERROR_SEM_TIMEOUT || err == ERROR_PIPE_BUSY
     }
 }
 
@@ -548,37 +576,194 @@ pub fn send_daemon_oneway_sync(endpoint: &Path, req: &DaemonRequest, timeout: Du
 }
 
 #[cfg(windows)]
-fn open_windows_pipe_sync(endpoint: &Path, timeout: Duration) -> Result<std::fs::File> {
+struct WindowsTimedPipe {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    timeout: Duration,
+}
+
+#[cfg(windows)]
+impl Drop for WindowsTimedPipe {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl WindowsTimedPipe {
+    fn wait_overlapped(
+        &self,
+        ov: &mut windows_sys::Win32::System::IO::OVERLAPPED,
+        event: windows_sys::Win32::Foundation::HANDLE,
+    ) -> std::io::Result<usize> {
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let wait_ms = self.timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+        let wait_res = unsafe { WaitForSingleObject(event, wait_ms) };
+        if wait_res == WAIT_OBJECT_0 {
+            let mut transferred: u32 = 0;
+            let ok = unsafe { GetOverlappedResult(self.handle, ov, &mut transferred, 0) };
+            if ok != 0 {
+                Ok(transferred as usize)
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        } else {
+            unsafe {
+                let _ = CancelIoEx(self.handle, ov);
+                let mut ignored: u32 = 0;
+                let _ = GetOverlappedResult(self.handle, ov, &mut ignored, 1);
+            }
+            if wait_res == WAIT_TIMEOUT {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Windows named pipe I/O timed out",
+                ))
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Read for WindowsTimedPipe {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, GetLastError,
+        };
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event;
+        let to_read = buf.len().min(u32::MAX as usize) as u32;
+        let mut read_now: u32 = 0;
+        let ok = unsafe { ReadFile(self.handle, buf.as_mut_ptr(), to_read, &mut read_now, &mut ov) };
+        let res = if ok != 0 {
+            Ok(read_now as usize)
+        } else {
+            let code = unsafe { GetLastError() };
+            if code == ERROR_IO_PENDING {
+                self.wait_overlapped(&mut ov, event)
+            } else if code == ERROR_BROKEN_PIPE {
+                Ok(0)
+            } else {
+                Err(std::io::Error::from_raw_os_error(code as i32))
+            }
+        };
+        unsafe {
+            let _ = CloseHandle(event);
+        }
+        match res {
+            Err(err) if err.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => Ok(0),
+            other => other,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Write for WindowsTimedPipe {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GetLastError};
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event;
+        let to_write = buf.len().min(u32::MAX as usize) as u32;
+        let mut written_now: u32 = 0;
+        let ok =
+            unsafe { WriteFile(self.handle, buf.as_ptr(), to_write, &mut written_now, &mut ov) };
+        let res = if ok != 0 {
+            Ok(written_now as usize)
+        } else {
+            let code = unsafe { GetLastError() };
+            if code == ERROR_IO_PENDING {
+                self.wait_overlapped(&mut ov, event)
+            } else {
+                Err(std::io::Error::from_raw_os_error(code as i32))
+            }
+        };
+        unsafe {
+            let _ = CloseHandle(event);
+        }
+        res
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn open_windows_pipe_sync(endpoint: &Path, timeout: Duration) -> Result<WindowsTimedPipe> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+    use windows_sys::Win32::Foundation::{
+        ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+    };
     use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 
     let pipe_name = to_windows_pipe_name(endpoint);
+    let wide: Vec<u16> = OsStr::new(&pipe_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     let deadline = std::time::Instant::now() + timeout.min(Duration::from_millis(250));
     loop {
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&pipe_name)
-        {
-            Ok(f) => return Ok(f),
-            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(err).with_context(|| format!("daemon pipe busy: {pipe_name}"));
-                }
-                let wide: Vec<u16> = OsStr::new(&pipe_name)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                unsafe {
-                    let _ = WaitNamedPipeW(wide.as_ptr(), 15);
-                }
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+            return Ok(WindowsTimedPipe { handle, timeout });
+        }
+        let code = unsafe { GetLastError() };
+        if code == ERROR_PIPE_BUSY {
+            if std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::from_raw_os_error(code as i32))
+                    .with_context(|| format!("daemon pipe busy: {pipe_name}"));
             }
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("failed to connect daemon pipe {pipe_name}"));
+            unsafe {
+                let _ = WaitNamedPipeW(wide.as_ptr(), 15);
             }
+        } else {
+            return Err(std::io::Error::from_raw_os_error(code as i32))
+                .with_context(|| format!("failed to connect daemon pipe {pipe_name}"));
         }
     }
 }
@@ -715,5 +900,23 @@ mod tests {
         ))
         .unwrap_err();
         assert_eq!(aerr.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn windows_pipe_name_normalizes_prefix_case_and_separators() {
+        assert_eq!(
+            normalize_windows_pipe_name_str(r"\\.\PIPE\olem-p3-abc"),
+            r"\\.\pipe\olem-p3-abc"
+        );
+        assert_eq!(
+            normalize_windows_pipe_name_str("//./pipe/olem-p3-abc"),
+            r"\\.\pipe\olem-p3-abc"
+        );
+        let a = normalize_windows_pipe_name_str(r"C:\Temp\Olem.sock");
+        let b = normalize_windows_pipe_name_str("c:/temp/olem.sock");
+        let c = normalize_windows_pipe_name_str(r"\\?\C:\Temp\Olem.sock");
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        assert!(a.starts_with(r"\\.\pipe\olem-ep-"));
     }
 }

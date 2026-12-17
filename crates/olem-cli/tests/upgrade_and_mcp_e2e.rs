@@ -99,7 +99,7 @@ async fn spawn_mock_v2_daemon(
 #[tokio::test]
 async fn global_mcp_2025_11_25_retires_v2_daemon_and_runs_single_v3_daemon() {
     let dir = tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = olem_proto::normalize_canon_path(dir.path());
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(
         root.join("src/lib.rs"),
@@ -215,7 +215,14 @@ async fn global_mcp_2025_11_25_retires_v2_daemon_and_runs_single_v3_daemon() {
     // 3. Verify v2 exited and exactly one v3 daemon is serving this repo.
     assert!(v2_shutdown.load(Ordering::Acquire));
     v2_task.await.unwrap();
-    assert!(!v2_ep.exists(), "legacy v2 socket should be cleaned up");
+    let v2_clean_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while olem_proto::endpoint_exists(&v2_ep) && tokio::time::Instant::now() < v2_clean_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !olem_proto::endpoint_exists(&v2_ep),
+        "legacy v2 endpoint should be cleaned up"
+    );
 
     let disc = repo
         .read_any_live_daemon_discovery()
@@ -261,7 +268,7 @@ async fn global_mcp_2025_11_25_retires_v2_daemon_and_runs_single_v3_daemon() {
 #[tokio::test]
 async fn olem_stop_retires_running_legacy_v2_daemon() {
     let dir = tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = olem_proto::normalize_canon_path(dir.path());
     assert!(
         std::process::Command::new("git")
             .args(["init", "-q"])
