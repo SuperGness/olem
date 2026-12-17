@@ -25,10 +25,13 @@ pub use flight_log::{
 pub use git::{
     DaemonDiscoveryRecord, LeaderLock, ProcessIdentity, RepoIdentity, TxLock,
     capture_process_identity, current_parent_pid, discover_gix_repo, discover_gix_repo_isolated,
-    discover_repo, discover_repo_fast, is_pid_alive, is_same_process_alive, is_user_home_dir,
+    discover_repo, discover_repo_fast, has_ntfs_ads_str, has_windows_reserved_device_name,
+    is_drive_relative_path, is_pid_alive, is_same_process_alive, is_user_home_dir,
     is_user_home_dir_with_home, normalize_canon_path, parse_file_uri_or_path,
-    parse_file_uri_str_for_platform, query_file_os_identity, strip_windows_verbatim_prefix,
-    strip_windows_verbatim_prefix_str, terminate_pid_gracefully, try_normalize_canon_path,
+    parse_file_uri_str_for_platform, paths_eq_platform, query_file_os_identity,
+    remove_file_with_windows_retry, rename_with_windows_retry, strip_prefix_platform,
+    strip_windows_verbatim_prefix, strip_windows_verbatim_prefix_str, terminate_pid_gracefully,
+    try_normalize_canon_path, user_home_dir,
 };
 pub use grammar::GrammarId;
 pub use ipc::{

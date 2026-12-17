@@ -298,13 +298,14 @@ impl SdkBridge {
         }
         // Also handle read_files / read_slices locally when invoked standalone without a daemon
         if !req.read_files.is_empty() || !req.read_slices.is_empty() {
-            let canon_root = fs::canonicalize(&self.worktree_root)
-                .unwrap_or_else(|_| self.worktree_root.clone());
+            let canon_root = olem_proto::normalize_canon_path(&self.worktree_root);
             let mut specs: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
             for raw_spec in &req.read_files {
-                let no_q = raw_spec
-                    .split_once('?')
-                    .map_or(raw_spec.as_str(), |(p, _)| p)
+                let trimmed = raw_spec.trim();
+                let no_q = trimmed
+                    .rsplit_once('?')
+                    .filter(|(p, _)| !p.is_empty() && !p.ends_with(r"\\") && !p.ends_with("//"))
+                    .map_or(trimmed, |(p, _)| p)
                     .trim();
                 let (path_part, range_part) = no_q
                     .rsplit_once(':')
@@ -330,11 +331,14 @@ impl SdkBridge {
             let mut slices = Vec::new();
             for (rel, start_opt, end_opt) in specs {
                 self.remaining_timeout()?;
+                if olem_proto::is_drive_relative_path(&rel) {
+                    continue;
+                }
                 let abs = canon_root.join(&rel);
-                let Ok(canon_abs) = fs::canonicalize(&abs) else {
+                let Ok(canon_abs) = olem_proto::try_normalize_canon_path(&abs) else {
                     continue;
                 };
-                if !canon_abs.starts_with(&canon_root) {
+                if olem_proto::strip_prefix_platform(&canon_abs, &canon_root).is_none() {
                     continue;
                 }
                 if is_sensitive_path(&canon_abs) {

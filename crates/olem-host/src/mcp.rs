@@ -425,7 +425,7 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                             .get("path")
                             .and_then(Value::as_str)
                             .map(str::trim)
-                            .filter(|p| !matches!(*p, "" | "." | "./"))
+                            .filter(|p| !matches!(*p, "" | "." | "./" | r".\"))
                             .map(str::to_string);
                         let valid_max = obj.get("max_results").and_then(Value::as_u64) != Some(0);
                         let keys_ok = obj.keys().all(|key| {
@@ -444,7 +444,7 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                         if is_text_kind && empty_pat && valid_max && keys_ok
                             && let Some(p) = non_root_path
                         {
-                            let leaf = p.rsplit('/').next().unwrap_or(&p);
+                            let leaf = p.rsplit(['/', '\\']).next().unwrap_or(&p);
                             if leaf.contains('.') && !p.contains(['*', '?', '{', '[']) {
                                 let end = obj
                                     .get("max_results")
@@ -2503,19 +2503,23 @@ pub(crate) fn serialize_code_mode_bounded(
 }
 
 fn extract_safe_dotenv_keys(root: &Path, rel_path: &str) -> Option<Vec<String>> {
-    let p = Path::new(rel_path);
-    let fname = p.file_name()?.to_str()?;
-    if fname != ".env" && !fname.starts_with(".env.") {
+    if olem_proto::is_drive_relative_path(rel_path) {
         return None;
     }
-    let canon_root = std::fs::canonicalize(root).ok()?;
-    let canon = std::fs::canonicalize(if p.is_absolute() {
+    let p = Path::new(rel_path);
+    let fname = p.file_name()?.to_str()?;
+    let lower = fname.to_ascii_lowercase();
+    if lower != ".env" && !lower.starts_with(".env.") {
+        return None;
+    }
+    let canon_root = olem_proto::try_normalize_canon_path(root).ok()?;
+    let canon = olem_proto::try_normalize_canon_path(&if p.is_absolute() {
         p.to_path_buf()
     } else {
         canon_root.join(p)
     })
     .ok()?;
-    if !canon.starts_with(&canon_root) {
+    if olem_proto::strip_prefix_platform(&canon, &canon_root).is_none() {
         return None;
     }
     let mut bytes = Vec::new();

@@ -47,6 +47,16 @@ pub struct ContextRedactor {
     files: HashMap<String, Option<CachedFile>>,
 }
 
+fn context_cache_key(rel_path: &str) -> String {
+    let norm = rel_path.replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./");
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 impl ContextRedactor {
     pub fn new() -> Self {
         Self::default()
@@ -55,7 +65,8 @@ impl ContextRedactor {
     /// Pre-seeds an already-decoded in-memory document so subsequent `redact_match` and
     /// `inside_private_key_block` calls never re-read the file from disk.
     pub fn seed_in_memory(&mut self, rel_path: &str, text: &str) {
-        if self.files.contains_key(rel_path) {
+        let key = context_cache_key(rel_path);
+        if self.files.contains_key(&key) {
             return;
         }
         let raw = LineView::new(text.to_string());
@@ -75,7 +86,7 @@ impl ContextRedactor {
             WholeFileRedaction::WindowFallback
         };
         self.files.insert(
-            rel_path.to_string(),
+            key,
             Some(CachedFile {
                 raw,
                 whole_file_redacted,
@@ -169,8 +180,9 @@ impl ContextRedactor {
     }
 
     fn file(&mut self, root: &Path, rel_path: &str) -> Option<&mut CachedFile> {
+        let key = context_cache_key(rel_path);
         self.files
-            .entry(rel_path.to_string())
+            .entry(key)
             .or_insert_with(|| {
                 let bytes = std::fs::read(root.join(rel_path)).ok()?;
                 let text = DecodedFile::decode_text(&bytes);

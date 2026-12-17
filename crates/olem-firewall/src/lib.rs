@@ -365,6 +365,7 @@ fn is_passing_test_line(trimmed: &str) -> bool {
     let matches_pass = (trimmed.starts_with("test ") && trimmed.ends_with(" ... ok"))
         || trimmed.starts_with("PASS ")
         || trimmed.starts_with("✓ ")
+        || trimmed.starts_with("√ ")
         || trimmed.starts_with("ok  \t")
         || trimmed.starts_with("--- PASS:");
     matches_pass && !contains_diagnostic_signal(trimmed)
@@ -721,6 +722,20 @@ pub fn focus_failure_windows(text: &str, max_bytes: usize) -> String {
     out.text
 }
 
+fn find_path_colon_skip_windows_drive(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let start = if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        2
+    } else {
+        0
+    };
+    s[start..].find(':').map(|off| start + off)
+}
+
 fn extract_file_groups(folded_text: &str) -> Vec<(String, Vec<&str>)> {
     let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
     let mut index_by_path: std::collections::HashMap<&str, usize> =
@@ -729,7 +744,15 @@ fn extract_file_groups(folded_text: &str) -> Vec<(String, Vec<&str>)> {
 
     for line in folded_text.lines() {
         if let Some(rest) = line.strip_prefix("=== Slice ") {
-            let path = rest.split(':').next().unwrap_or("").trim();
+            let path = rest
+                .split(":L")
+                .next()
+                .filter(|p| p.len() < rest.len())
+                .unwrap_or_else(|| match find_path_colon_skip_windows_drive(rest) {
+                    Some(idx) => &rest[..idx],
+                    None => rest,
+                })
+                .trim();
             if !path.is_empty() {
                 let idx = *index_by_path.entry(path).or_insert_with(|| {
                     let i = groups.len();
@@ -753,7 +776,7 @@ fn extract_file_groups(folded_text: &str) -> Vec<(String, Vec<&str>)> {
         } else if line.starts_with("=== ") {
             cur_group = None;
             continue;
-        } else if let Some(colon1) = line.find(':') {
+        } else if let Some(colon1) = find_path_colon_skip_windows_drive(line) {
             let prefix = &line[..colon1];
             let after = &line[colon1 + 1..];
             let has_line_num = after
@@ -761,7 +784,7 @@ fn extract_file_groups(folded_text: &str) -> Vec<(String, Vec<&str>)> {
                 .next()
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
             if has_line_num
-                && (prefix.contains('/') || prefix.contains('.'))
+                && (prefix.contains('/') || prefix.contains('\\') || prefix.contains('.'))
                 && !prefix.contains(' ')
             {
                 let idx = *index_by_path.entry(prefix).or_insert_with(|| {

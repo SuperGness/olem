@@ -408,6 +408,9 @@ fn is_variable_reference(val: &str) -> bool {
             .strip_prefix('{')
             .and_then(|n| n.strip_suffix('}'))
             .unwrap_or(name);
+        if name.len() > 4 && name[..4].eq_ignore_ascii_case("env:") {
+            return is_identifier(&name[4..]);
+        }
         return is_identifier(name);
     }
     val.len() > 2

@@ -46,20 +46,223 @@ pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
+/// Returns the current user's home directory with platform-native environment precedence:
+/// - On Windows: prefers non-empty `%USERPROFILE%`, falling back to non-empty `HOME`.
+/// - On Unix: prefers non-empty `$HOME`, falling back to non-empty `USERPROFILE`.
+pub fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    }
+}
+
+/// Returns `true` when `raw` is a Windows drive-relative path such as `C:foo.txt` or `C:`
+/// (drive prefix without a following `\` or `/`).
+pub fn is_drive_relative_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && !matches!(bytes.get(2), Some(b'/' | b'\\'))
+}
+
+/// Returns `true` when any non-drive path segment contains an NTFS Alternate Data Stream
+/// separator (`:`), such as `foo.txt::$DATA` or `dir/file:stream`.
+pub fn has_ntfs_ads_str(raw: &str) -> bool {
+    let rest = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+        .or_else(|| raw.strip_prefix(r"\\?\"))
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+        .unwrap_or(raw);
+    let bytes = rest.as_bytes();
+    let after_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &rest[2..]
+    } else {
+        rest
+    };
+    after_drive.contains(':')
+}
+
+/// Returns `true` when any path component matches a Windows reserved DOS device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, with or without extensions).
+pub fn has_windows_reserved_device_name(path: &Path) -> bool {
+    for comp in path.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            let s = seg.to_string_lossy();
+            let base = s.split(['.', ':']).next().unwrap_or("").trim_end_matches(' ');
+            if is_windows_reserved_device_stem(base) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_windows_reserved_device_stem(stem: &str) -> bool {
+    let bytes = stem.as_bytes();
+    match bytes.len() {
+        3 => {
+            stem.eq_ignore_ascii_case("CON")
+                || stem.eq_ignore_ascii_case("PRN")
+                || stem.eq_ignore_ascii_case("AUX")
+                || stem.eq_ignore_ascii_case("NUL")
+        }
+        4 => {
+            matches!(bytes[3], b'1'..=b'9')
+                && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
+        }
+        _ => false,
+    }
+}
+
+/// Strips `base` from `path`, matching case-insensitively (and without `\\?\` mismatch) on Windows.
+pub fn strip_prefix_platform(path: &Path, base: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(base) {
+        return Some(rel.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let norm_p = strip_windows_verbatim_prefix(path.to_path_buf());
+        let norm_b = strip_windows_verbatim_prefix(base.to_path_buf());
+        if let Ok(rel) = norm_p.strip_prefix(&norm_b) {
+            return Some(rel.to_path_buf());
+        }
+        let p_comps: Vec<_> = norm_p.components().collect();
+        let b_comps: Vec<_> = norm_b.components().collect();
+        if b_comps.len() <= p_comps.len()
+            && b_comps.iter().zip(p_comps.iter()).all(|(bc, pc)| {
+                bc.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&pc.as_os_str().to_string_lossy())
+            })
+        {
+            let mut out = PathBuf::new();
+            for c in &p_comps[b_comps.len()..] {
+                out.push(c.as_os_str());
+            }
+            return Some(out);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Compares two paths for equality (case-insensitive and verbatim-normalized on Windows).
+pub fn paths_eq_platform(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let na = strip_windows_verbatim_prefix(a.to_path_buf());
+        let nb = strip_windows_verbatim_prefix(b.to_path_buf());
+        na.to_string_lossy()
+            .replace('/', r"\")
+            .eq_ignore_ascii_case(&nb.to_string_lossy().replace('/', r"\"))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Renames `src` to `dst`, retrying briefly on Windows transient sharing/AV-scanner violations.
+pub fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+        const BACKOFF_MS: &[u64] = &[2, 4, 8, 16, 32];
+        let mut last_err = None;
+        for (attempt, &delay_ms) in std::iter::once(&0u64).chain(BACKOFF_MS.iter()).enumerate() {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(code)
+                            if code == ERROR_SHARING_VIOLATION as i32
+                                || code == ERROR_ACCESS_DENIED as i32
+                    ) =>
+                {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
+}
+
+/// Removes `path`, retrying briefly on Windows transient sharing/AV-scanner violations.
+pub fn remove_file_with_windows_retry(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+        const BACKOFF_MS: &[u64] = &[2, 4, 8, 16, 32];
+        let mut last_err = None;
+        for (attempt, &delay_ms) in std::iter::once(&0u64).chain(BACKOFF_MS.iter()).enumerate() {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            match fs::remove_file(path) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(code)
+                            if code == ERROR_SHARING_VIOLATION as i32
+                                || code == ERROR_ACCESS_DENIED as i32
+                    ) =>
+                {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "remove_file failed")
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
+    }
+}
+
 /// Returns `true` when `path` resolves to the supplied `home` directory after canonical normalization.
 pub fn is_user_home_dir_with_home(path: &Path, home: Option<&Path>) -> bool {
     let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) else {
         return false;
     };
-    normalize_canon_path(path) == normalize_canon_path(home)
+    paths_eq_platform(&normalize_canon_path(path), &normalize_canon_path(home))
 }
 
 /// Returns `true` when `path` resolves to the current user's `$HOME` / `%USERPROFILE%` directory.
 pub fn is_user_home_dir(path: &Path) -> bool {
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from);
+    let home = user_home_dir();
     is_user_home_dir_with_home(path, home.as_deref())
 }
 
@@ -273,8 +476,7 @@ impl RepoIdentity {
         if rec.repo_id != self.repo_id || !is_pid_alive(rec.pid) {
             return None;
         }
-        #[cfg(unix)]
-        if !Path::new(&rec.endpoint).exists() {
+        if !crate::endpoint_exists(Path::new(&rec.endpoint)) {
             return None;
         }
         Some(rec)
@@ -305,7 +507,7 @@ impl RepoIdentity {
         let tmp_path = info_path.with_extension(format!("json.tmp.{}", std::process::id()));
         let payload = serde_json::to_vec_pretty(rec)?;
         fs::write(&tmp_path, payload)?;
-        fs::rename(&tmp_path, &info_path)?;
+        rename_with_windows_retry(&tmp_path, &info_path)?;
         Ok(())
     }
 
@@ -487,10 +689,23 @@ impl TxLock {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(err),
         };
-        match file.try_lock() {
-            Ok(()) => Ok(false),
-            Err(fs::TryLockError::WouldBlock) => Ok(true),
-            Err(fs::TryLockError::Error(err)) => Err(err),
+        #[cfg(windows)]
+        {
+            match win_try_lock_exclusive(&file)? {
+                true => {
+                    win_unlock_exclusive(&file);
+                    Ok(false)
+                }
+                false => Ok(true),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match file.try_lock() {
+                Ok(()) => Ok(false),
+                Err(fs::TryLockError::WouldBlock) => Ok(true),
+                Err(fs::TryLockError::Error(err)) => Err(err),
+            }
         }
     }
 
@@ -877,7 +1092,8 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Sends a graceful termination signal (`SIGTERM` on Unix) to a verified non-self local PID.
+/// Sends a termination signal (`SIGTERM` on Unix, `TerminateProcess` on Windows)
+/// to a verified non-self local PID.
 pub fn terminate_pid_gracefully(pid: u32) -> bool {
     if pid == 0 || pid == std::process::id() {
         return false;
@@ -887,7 +1103,24 @@ pub fn terminate_pid_gracefully(pid: u32) -> bool {
         // SAFETY: caller verified `pid` identity via repo-scoped handshake/discovery and non-self check.
         unsafe { libc::kill(pid as i32, libc::SIGTERM) == 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+        // SAFETY: caller verified `pid` identity via repo-scoped handshake/discovery and non-self check.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let ok = TerminateProcess(h, 0) != 0;
+            let _ = CloseHandle(h);
+            ok
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false
@@ -1199,5 +1432,34 @@ mod tests {
             ),
             Some((1_700_000_000, 123_456_700))
         );
+    }
+
+    #[test]
+    fn windows_path_security_helpers_catch_drive_relative_ads_and_devices() {
+        assert!(is_drive_relative_path("C:foo.txt"));
+        assert!(is_drive_relative_path("c:"));
+        assert!(!is_drive_relative_path(r"C:\foo.txt"));
+        assert!(!is_drive_relative_path("C:/foo.txt"));
+        assert!(!is_drive_relative_path("src/lib.rs"));
+
+        assert!(has_ntfs_ads_str(".env::$DATA"));
+        assert!(has_ntfs_ads_str(r"C:\repo\.env:secret"));
+        assert!(has_ntfs_ads_str(r"\\?\C:\repo\lib.rs:zone"));
+        assert!(!has_ntfs_ads_str(r"C:\repo\src\lib.rs"));
+        assert!(!has_ntfs_ads_str(r"\\?\C:\repo\src\lib.rs"));
+        assert!(!has_ntfs_ads_str(r"\\?\UNC\server\share\lib.rs"));
+
+        for bad in ["CON", "con.txt", "NUL", "aux.rs", "PRN ", "COM1", "lpt9.log", "src/nul.txt"] {
+            assert!(
+                has_windows_reserved_device_name(Path::new(bad)),
+                "{bad} should be rejected as reserved device name"
+            );
+        }
+        for ok in ["src/console.rs", "src/null.rs", "com10.txt", "lpt0.rs", "config.toml"] {
+            assert!(
+                !has_windows_reserved_device_name(Path::new(ok)),
+                "{ok} should be allowed"
+            );
+        }
     }
 }

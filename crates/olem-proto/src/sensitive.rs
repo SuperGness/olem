@@ -144,6 +144,16 @@ fn with_ascii_lower_str(raw: &str, f: impl FnOnce(&str) -> bool) -> bool {
 ///   sensitive at arbitrary nesting depth (e.g. `.ssh/sub/key`, `.aws/sso/cache/token.json`), plus
 ///   `.docker/config.json` (and backup suffixes thereof).
 /// - Zero heap allocations for valid UTF-8 paths with filenames up to 256 bytes.
+fn strip_windows_ads_and_trailing(name: &str) -> &str {
+    // Windows NTFS Alternate Data Streams (`file.env::$DATA`, `.env:stream`) and Win32
+    // silent stripping of trailing dots/spaces (`.env `, `server.pem.`) resolve to the base file.
+    let base = match name.split_once(':') {
+        Some((before, _)) if !before.is_empty() => before,
+        _ => name,
+    };
+    base.trim_end_matches(['.', ' '])
+}
+
 pub fn is_sensitive_path(path: &Path) -> bool {
     let Some(os_name) = path.file_name() else {
         return false;
@@ -152,14 +162,18 @@ pub fn is_sensitive_path(path: &Path) -> bool {
     if lossy_name.is_empty() {
         return false;
     }
-    with_ascii_lower_str(&lossy_name, |name| {
+    let clean_name = strip_windows_ads_and_trailing(&lossy_name);
+    if clean_name.is_empty() {
+        return false;
+    }
+    with_ascii_lower_str(clean_name, |name| {
         if sensitive_file_name(name) {
             return true;
         }
         let mut rest = name;
         let mut stripped = false;
         while let Some(next) = BACKUP_SUFFIXES.iter().find_map(|s| rest.strip_suffix(s)) {
-            rest = next;
+            rest = next.trim_end_matches(['.', ' ']);
             stripped = true;
         }
         if stripped && !rest.is_empty() && sensitive_file_name(rest) {
@@ -167,14 +181,16 @@ pub fn is_sensitive_path(path: &Path) -> bool {
         }
         if let Some(parent) = path.parent() {
             if let Some(imm) = parent.file_name()
-                && imm.to_string_lossy().eq_ignore_ascii_case(".docker")
+                && strip_windows_ads_and_trailing(&imm.to_string_lossy())
+                    .eq_ignore_ascii_case(".docker")
                 && (name == "config.json" || (stripped && rest == "config.json"))
             {
                 return true;
             }
             for comp in parent.components() {
                 if let Component::Normal(dir_os) = comp {
-                    let dir_name = dir_os.to_string_lossy();
+                    let dir_raw = dir_os.to_string_lossy();
+                    let dir_name = strip_windows_ads_and_trailing(&dir_raw);
                     if SECRET_DIRS
                         .iter()
                         .any(|secret_dir| dir_name.eq_ignore_ascii_case(secret_dir))
@@ -238,6 +254,18 @@ mod tests {
             ".gnupg/private-keys-v1.d/key.grip",
             ".kube/clusters/prod/config",
             ".docker/config.json.bak",
+            ".env::$DATA",
+            ".env:secret",
+            ".env ",
+            ".env.",
+            "certs/server.pem::$DATA",
+            "certs/server.pem.",
+            "certs/server.pem ",
+            "credentials.json ",
+            ".npmrc::$DATA",
+            ".ssh /id_rsa",
+            ".docker /config.json ",
+            "id_rsa.bak ",
         ] {
             assert!(is_sensitive_path(Path::new(p)), "{p} should be sensitive");
         }
