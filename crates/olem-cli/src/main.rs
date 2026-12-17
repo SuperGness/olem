@@ -4119,10 +4119,10 @@ mod tests {
         let legacy_lock = dir.path().join("prewarm.lock");
         std::fs::write(&legacy_lock, "").unwrap();
 
-        let lock = PrewarmLock::try_acquire_for_run(&wt_lock, None)
+        let mut lock = PrewarmLock::try_acquire_for_run(&wt_lock, None)
             .unwrap()
             .expect("first manual prewarm must acquire lock");
-        let content = std::fs::read_to_string(&wt_lock).unwrap();
+        let (content, _) = read_locked_file_state(&mut lock.file);
         assert!(content.starts_with("running pid="), "unexpected: {content}");
 
         // Concurrent manual run and hook spawn reservation must both skip without deleting the lock.

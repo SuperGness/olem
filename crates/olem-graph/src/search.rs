@@ -4068,7 +4068,7 @@ fn resolve_safe_path_with_canon(canon_root: &Path, sub: &str) -> Option<PathBuf>
     } else {
         canon_root.join(sub)
     };
-    let canon_cand = std::fs::canonicalize(&candidate).ok()?;
+    let canon_cand = olem_proto::try_normalize_canon_path(&candidate).ok()?;
     if canon_cand.starts_with(canon_root) {
         Some(canon_cand)
     } else {

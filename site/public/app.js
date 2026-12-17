@@ -150,31 +150,82 @@ function initNav() {
 // Feedback group QR lives on the CDN and rotates; a daily ?v= busts caches, and a failed load hides every entry.
 const QR_SRC = "https://oss.olemer.com/olem-qr.png";
 function initQr() {
-  const img = $("#qr-img"), box = $("#qr"), btn = $("#qr-btn");
+  const img = $("#qr-img"), box = $("#qr"), btn = $("#qr-btn"), dlg = $("#qr-dlg"), fab = $(".qr-fab");
   if (!img) return;
   const src = `${QR_SRC}?v=${new Date().toLocaleDateString("sv-SE").replaceAll("-", "")}`;
   img.addEventListener("error", () => document.documentElement.classList.add("no-qr"), { once: true });
   $$("[data-qr]").forEach((el) => (el.src = src));
-  let pinned = false, timer = 0;
+  if (localStorage.getItem("olem-qr-seen")) document.documentElement.classList.add("qr-seen");
+  const seen = () => {
+    localStorage.setItem("olem-qr-seen", "1");
+    document.documentElement.classList.add("qr-seen");
+  };
+  const desktop = () => matchMedia("(hover: hover) and (min-width: 861px)").matches;
+  let pinned = false, timer = 0, opener = null;
   const isOpen = () => box.classList.contains("open");
   const set = (open) => {
     clearTimeout(timer);
     box.classList.toggle("open", open);
     btn.setAttribute("aria-expanded", open);
     pinned = open && pinned;
+    if (open) seen();
+  };
+  const openDlg = (from) => {
+    if (!dlg?.showModal) return;
+    set(false);
+    if (!dlg.open) opener = from || document.activeElement;
+    if (!dlg.open) dlg.showModal();
+    seen();
+    $(".qr-close", dlg)?.focus();
+  };
+  const hideDlg = () => {
+    if (!dlg.open || dlg.classList.contains("closing")) return;
+    if (reduceMotion) return dlg.close();
+    dlg.classList.add("closing");
+    setTimeout(() => (dlg.classList.remove("closing"), dlg.close()), 190);
   };
   btn.addEventListener("click", () => {
+    if (!desktop()) return openDlg(btn);
     const pin = !pinned;
     pinned = pin;
     set(pin);
   });
-  if (matchMedia("(hover: hover)").matches) {
-    box.addEventListener("pointerenter", () => (clearTimeout(timer), (timer = setTimeout(() => set(true), 120))));
-    box.addEventListener("pointerleave", () => pinned || (clearTimeout(timer), (timer = setTimeout(() => set(false), 240))));
-  }
+  box.addEventListener("pointerenter", () => desktop() && (clearTimeout(timer), (timer = setTimeout(() => set(true), 120))));
+  box.addEventListener("pointerleave", () => pinned || (clearTimeout(timer), (timer = setTimeout(() => set(false), 240))));
   document.addEventListener("pointerdown", (e) => isOpen() && !box.contains(e.target) && set(false));
   document.addEventListener("keydown", (e) => e.key === "Escape" && isOpen() && (set(false), btn.focus()));
-  addEventListener("qr:open", () => ((pinned = true), set(true), btn.focus()));
+  addEventListener("qr:open", () => openDlg(btn));
+  document.addEventListener("click", (e) => {
+    const t = e.target.closest("[data-qr-open]");
+    if (t) openDlg(t);
+  });
+  if (dlg) {
+    $(".qr-hint", dlg).textContent = matchMedia("(pointer: coarse)").matches
+      ? "在微信里打开本页可长按二维码识别；其他浏览器可长按保存图片，再在微信「扫一扫」里从相册选取。"
+      : "打开微信，点右上角「+」→「扫一扫」。";
+    $(".qr-close", dlg).addEventListener("click", hideDlg);
+    dlg.addEventListener("cancel", (e) => (e.preventDefault(), hideDlg()));
+    dlg.addEventListener("click", (e) => e.target === dlg && hideDlg());
+    dlg.addEventListener("close", () => {
+      seen();
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
+      opener = null;
+    });
+  }
+  if (fab) {
+    const hero = $("#hero"), watched = new Map();
+    const vis = () => fab.classList.toggle("show", scrollY > hero.offsetHeight * 0.6 && ![...watched.values()].some(Boolean));
+    const io = "IntersectionObserver" in window ? new IntersectionObserver((es) => {
+      es.forEach((e) => watched.set(e.target, e.isIntersecting));
+      vis();
+    }) : null;
+    [".qr-help", ".foot-qr"].forEach((sel) => {
+      const el = $(sel);
+      if (el && io) io.observe(el);
+      else if (el) watched.set(el, false);
+    });
+    onScrollFrame(vis);
+  }
 }
 
 // Hero copy drifts up and fades while the graph sinks behind it.
@@ -318,7 +369,7 @@ function initCmdk() {
     { g: "操作", ic: "$", t: "复制 olem doctor", h: "检查安装结果", k: "copy doctor fuzhi", run: () => copy("olem doctor") },
     { g: "操作", ic: "◐", t: "切换明暗主题", h: "深色 / 浅色", k: "theme dark light zhuti", run: () => $("#theme-toggle").click() },
     { g: "操作", ic: "↻", t: "重放对比回放", h: "原生工具 vs 接入 Olem", k: "replay race chongfang", run: () => (go("#race-sec"), setTimeout(() => $("#race-replay")?.click(), 700)) },
-    { g: "社区", ic: "◎", t: "问题反馈", h: "微信扫码进群", k: "feedback wenti fankui wechat weixin qun qr", when: () => !document.documentElement.classList.contains("no-qr"),
+    { g: "社区", ic: "◎", t: "微信交流群", h: "扫码进群", k: "feedback wenti fankui wechat weixin qun qr jiaoliuqun", when: () => !document.documentElement.classList.contains("no-qr"),
       run: () => dispatchEvent(new Event("qr:open")) },
     { g: "链接", ic: "↗", t: "GitHub 仓库", h: "SuperGness/olem", k: "github repo", run: () => open("https://github.com/SuperGness/olem", "_blank", "noopener") },
     { g: "链接", ic: "↗", t: "提交 Issue", h: "GitHub Issues", k: "issue bug feedback fankui", run: () => open("https://github.com/SuperGness/olem/issues", "_blank", "noopener") },

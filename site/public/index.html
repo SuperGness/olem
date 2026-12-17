@@ -47,13 +47,15 @@
           <svg class="i-sun" viewBox="0 0 24 24" width="16" height="16"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
         </button>
         <div class="qr" id="qr">
-          <button class="icon-btn qr-btn" id="qr-btn" type="button" aria-label="问题反馈" aria-expanded="false" aria-controls="qr-pop">
-            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M20 12.4a7.6 7.6 0 0 1-11.1 6.7L4 20.4l1.3-4.5A7.6 7.6 0 1 1 20 12.4z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M12.4 8.6v4.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="12.4" cy="15.7" r="1" fill="currentColor"/></svg>
+          <button class="qr-btn" id="qr-btn" type="button" aria-label="微信交流群" aria-expanded="false" aria-controls="qr-pop">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9.4 3.5C5.2 3.5 2 6.2 2 9.7c0 1.9 1 3.5 2.6 4.6l-.7 2.5 2.8-1.5c.8.2 1.7.4 2.7.4 4.2 0 7.5-2.7 7.5-6S13.6 3.5 9.4 3.5Z" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/><path d="M15.6 9.3c3.4.3 5.9 2.3 5.9 4.9 0 1.5-.8 2.8-2.1 3.7l.6 2-2.3-1.2c-.7.2-1.4.3-2.2.3-2.7 0-5-1.3-5.8-3.1" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/><circle cx="6.8" cy="8.7" r=".9" fill="currentColor"/><circle cx="12" cy="8.7" r=".9" fill="currentColor"/></svg>
+            <span class="qr-label">交流群</span>
+            <i class="qr-dot" aria-hidden="true"></i>
           </button>
-          <div class="qr-pop" id="qr-pop" role="dialog" aria-label="Olem 问题反馈群二维码">
-            <div class="qr-code"><img id="qr-img" data-qr alt="Olem 问题反馈群二维码" width="568" height="620" decoding="async"><i class="qr-scan" aria-hidden="true"></i></div>
-            <b>问题反馈</b>
-            <p>微信扫码进群，遇到问题、有建议都可以直接说。</p>
+          <div class="qr-pop" id="qr-pop" role="dialog" aria-label="Olem 微信交流群二维码">
+            <div class="qr-code"><img id="qr-img" data-qr alt="Olem 微信交流群二维码" width="568" height="620" decoding="async"><i class="qr-scan" aria-hidden="true"></i></div>
+            <b>加入 Olem 微信交流群</b>
+            <p>微信扫一扫进群，安装问题、使用疑问、功能建议都能直接问。</p>
             <a class="qr-alt" href="https://github.com/SuperGness/olem/issues" target="_blank" rel="noopener">也可以在 GitHub 提交 Issue<em aria-hidden="true">→</em></a>
           </div>
         </div>
@@ -507,6 +509,14 @@ args = ["mcp"]
             <button class="more-cmd" type="button" data-copy="olem install --host claude --target-dir ." aria-label="复制 olem install 命令"><code>olem install --host claude --target-dir .</code><span>只接入当前项目，可加 <code>--dry-run</code> 预览</span><span class="cmd-icon" aria-hidden="true"></span></button>
             <button class="more-cmd" type="button" data-copy="olem gain" aria-label="复制 olem gain"><code>olem gain</code><span>查看本机的 Token 用量、缓存命中和节省量</span><span class="cmd-icon" aria-hidden="true"></span></button>
           </div>
+          <div class="qr-help" data-reveal>
+            <button class="qr-zoom" type="button" data-qr-open aria-label="放大微信交流群二维码"><span class="qr-code"><img data-qr alt="Olem 微信交流群二维码" width="568" height="620" loading="lazy" decoding="async"></span></button>
+            <div>
+              <b>装不上、跑不通？</b>
+              <p>微信扫码进交流群直接问，附上 <code>olem doctor</code> 的输出能更快定位问题。</p>
+              <div class="qr-help-actions"><button type="button" data-qr-open>放大二维码</button><a href="https://github.com/SuperGness/olem/issues" target="_blank" rel="noopener">或提交 GitHub Issue</a></div>
+            </div>
+          </div>
         </header>
         <div class="install-main" data-reveal>
           <div class="term">
@@ -572,8 +582,8 @@ args = ["mcp"]
           <a href="#method">测试方法</a>
         </nav>
         <div class="foot-qr">
-          <div class="qr-code"><img data-qr alt="Olem 问题反馈群二维码" width="568" height="620" loading="lazy" decoding="async"></div>
-          <p><b>问题反馈</b><span>微信扫码进群，遇到问题直接说</span></p>
+          <button class="qr-zoom" type="button" data-qr-open aria-label="放大微信交流群二维码"><span class="qr-code"><img data-qr alt="Olem 微信交流群二维码" width="568" height="620" loading="lazy" decoding="async"></span></button>
+          <p><b>微信交流群</b><span>扫码加入，问题和建议直接说</span><span class="foot-qr-zoom">点击二维码可放大</span></p>
         </div>
       </div>
       <div class="foot-sign">
@@ -595,5 +605,20 @@ args = ["mcp"]
       <div class="cmdk-foot"><span><kbd>↑</kbd><kbd>↓</kbd>选择</span><span><kbd>↵</kbd>执行</span><span class="cmdk-brand"><i></i>olem</span></div>
     </div>
   </dialog>
+
+  <dialog class="qr-dlg" id="qr-dlg" aria-labelledby="qr-dlg-title">
+    <button class="qr-close" type="button" aria-label="关闭"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="m3.5 3.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></button>
+    <div class="qr-code"><img data-qr alt="Olem 微信交流群二维码" width="568" height="620" decoding="async"><i class="qr-scan" aria-hidden="true"></i></div>
+    <h3 id="qr-dlg-title">加入 Olem 微信交流群</h3>
+    <p>安装问题、使用疑问、功能建议，都可以在群里直接说。</p>
+    <p class="qr-hint"></p>
+    <a class="qr-alt" href="https://github.com/SuperGness/olem/issues" target="_blank" rel="noopener">二维码失效或不方便扫码？在 GitHub 提交 Issue <em aria-hidden="true">→</em></a>
+  </dialog>
+
+  <button class="qr-fab" type="button" data-qr-open aria-label="加入微信交流群">
+    <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M9.4 3.5C5.2 3.5 2 6.2 2 9.7c0 1.9 1 3.5 2.6 4.6l-.7 2.5 2.8-1.5c.8.2 1.7.4 2.7.4 4.2 0 7.5-2.7 7.5-6S13.6 3.5 9.4 3.5Z" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/><path d="M15.6 9.3c3.4.3 5.9 2.3 5.9 4.9 0 1.5-.8 2.8-2.1 3.7l.6 2-2.3-1.2c-.7.2-1.4.3-2.2.3-2.7 0-5-1.3-5.8-3.1" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/><circle cx="6.8" cy="8.7" r=".9" fill="currentColor"/><circle cx="12" cy="8.7" r=".9" fill="currentColor"/></svg>
+    <span class="fab-full">微信交流群</span><span class="fab-short">交流群</span>
+    <i class="qr-dot" aria-hidden="true"></i>
+  </button>
 </body>
 </html>

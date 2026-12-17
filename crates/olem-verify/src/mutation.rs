@@ -280,6 +280,13 @@ pub(crate) async fn run_mutation_testing_inner(
         });
     }
 
+    // Landlock can grant Cargo permission to move artifacts within the target only if it exists.
+    fs::create_dir_all(canon_target_dir).with_context(|| {
+        format!(
+            "failed to create mutation build directory {}",
+            canon_target_dir.display()
+        )
+    })?;
     let mut spec = build_sandbox_spec(
         canon_root,
         common_dir,
