@@ -501,13 +501,6 @@ impl OlemEngine {
                 &vresp.toolchain,
             )
             .await;
-        append_continuity_entry(
-            &wt_repo,
-            &format!(
-                "verify scope={:?} passed={} tests={:?} snapshot={}",
-                vresp.scope, vresp.passed, vresp.executed_test_count, vresp.input_snapshot_id
-            ),
-        );
         Ok(vresp)
     }
 

@@ -29,12 +29,11 @@ pub use flight_log::{
 };
 pub use git::{
     DaemonDiscoveryRecord, LeaderLock, ProcessIdentity, RepoIdentity, TxLock,
-    capture_process_identity, collect_git_tracked_rel_paths, current_parent_pid,
-    discover_repo, discover_repo_fast, gc_stale_non_git_workspaces,
-    gc_stale_non_git_workspaces_in, git_readonly, has_ntfs_ads_str, has_windows_reserved_device_name,
-    is_drive_relative_path, is_pid_alive, is_same_process_alive, is_user_home_dir,
-    is_user_home_dir_with_home, non_git_workspaces_root, normalize_canon_path, olem_cache_root,
-    parse_file_uri_or_path, parse_file_uri_str_for_platform, paths_eq_platform,
+    capture_process_identity, collect_git_tracked_rel_paths, discover_repo, discover_repo_fast,
+    gc_stale_non_git_workspaces, gc_stale_non_git_workspaces_in, git_readonly, has_ntfs_ads_str,
+    has_windows_reserved_device_name, is_drive_relative_path, is_pid_alive, is_same_process_alive,
+    is_user_home_dir, is_user_home_dir_with_home, non_git_workspaces_root, normalize_canon_path,
+    olem_cache_root, parse_file_uri_or_path, parse_file_uri_str_for_platform, paths_eq_platform,
     query_file_os_identity, remove_file_with_windows_retry, rename_with_windows_retry,
     strip_prefix_platform, strip_windows_verbatim_prefix, strip_windows_verbatim_prefix_str,
     terminate_pid_gracefully, try_normalize_canon_path, user_home_dir,

@@ -17,6 +17,7 @@ use olem_host::{
     uninstall_claude_global, uninstall_codex, uninstall_codex_global, uninstall_dsh,
     uninstall_dsh_global, uninstall_dsh_profile, uninstall_pi, uninstall_pi_global,
 };
+use olem_host::{InstallPolicy, RulePolicy, installer};
 use olem_proto::{
     ApplyRequest, DaemonRequest, DaemonResponse, DecodedFile, ExploreQuery, ExploreRequest,
     GrammarId, HostKind, OlemMode, VerifyRequest, VerifyScope, audit_cargo_metadata, discover_repo,
@@ -99,6 +100,122 @@ impl From<CliScope> for VerifyScope {
             CliScope::Affected => VerifyScope::Affected,
             CliScope::Full => VerifyScope::Full,
         }
+    }
+}
+
+#[derive(clap::Args, Debug, Default, Clone)]
+struct PolicyArgs {
+    /// Workflow guidance. New installs prefer Olem while allowing independent checks.
+    #[arg(long, value_parser = ["strict","prefer","off"], conflicts_with="no_rules")]
+    rules: Option<String>,
+    /// Disable workflow guidance, equivalent to --rules off.
+    #[arg(long)]
+    no_rules: bool,
+    /// Wrap supported standalone Bash commands on Pi and Claude.
+    #[arg(long, conflicts_with = "no_rewrite")]
+    rewrite: bool,
+    /// Keep original shell output (including any sensitive values) and execution semantics.
+    #[arg(long)]
+    no_rewrite: bool,
+}
+
+impl CliHost {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Dsh => "dsh",
+            Self::Pi => "pi",
+        }
+    }
+}
+
+impl PolicyArgs {
+    fn resolve(
+        &self,
+        host: CliHost,
+        dir: &Path,
+        mode: Option<CliMode>,
+        statuses: &[olem_host::DetectedHostInfo],
+    ) -> Result<(OlemMode, InstallPolicy)> {
+        let previous = statuses.iter().find(|h| h.id == host.id() && h.configured);
+        let (saved, previous) = match installer::installation(dir) {
+            Ok(saved) => (saved, previous),
+            Err(err) if err.is::<serde_json::Error>() => {
+                eprintln!(
+                    "olem: {err:#}. Rebuilding preferences from defaults and explicit options."
+                );
+                // Damaged preferences do not imply a legacy strict/rewrite install.
+                (None, None)
+            }
+            Err(err) => return Err(err),
+        };
+        let legacy_mode = previous
+            .and_then(|h| h.configured_mode.as_deref())
+            .map(|m| match m {
+                "lite" => OlemMode::Lite,
+                "ultra" => OlemMode::Ultra,
+                _ => OlemMode::Full,
+            });
+        let mode = mode
+            .map(OlemMode::from)
+            .or_else(|| saved.as_ref().map(|s| s.mode))
+            .or(legacy_mode)
+            .unwrap_or_default();
+        let mut policy = if let Some(saved) = saved {
+            saved.policy
+        } else if let Some(previous) = previous {
+            // A standalone Pi MCP entry never installed a Bash handler.
+            let static_pi = matches!(host, CliHost::Pi)
+                && !installer::is_managed_pi_extension(&dir.join("extensions/olem.ts"));
+            InstallPolicy {
+                rules: if static_pi && previous.configured_version.is_none() {
+                    RulePolicy::Prefer
+                } else {
+                    RulePolicy::Strict
+                },
+                rewrite: !static_pi && matches!(host, CliHost::Claude | CliHost::Pi),
+            }
+        } else {
+            InstallPolicy::default()
+        };
+        if self.no_rules {
+            policy.rules = RulePolicy::Off;
+        }
+        if let Some(value) = self.rules.as_deref() {
+            policy.rules = match value {
+                "strict" => RulePolicy::Strict,
+                "prefer" => RulePolicy::Prefer,
+                "off" => RulePolicy::Off,
+                _ => unreachable!(),
+            };
+        }
+        if self.no_rewrite || self.rewrite {
+            policy.rewrite = self.rewrite;
+        }
+        if !matches!(host, CliHost::Claude | CliHost::Pi) {
+            policy.rewrite = false;
+        }
+        Ok((mode, policy))
+    }
+}
+
+fn install_global(
+    host: CliHost,
+    paths: &GlobalHostPaths,
+    bin: &Path,
+    mode: OlemMode,
+    policy: InstallPolicy,
+    profile: Option<&str>,
+    dry_run: bool,
+) -> Result<olem_host::InstallReport> {
+    match host {
+        CliHost::Claude => install_claude_global(paths, bin, mode, policy, dry_run),
+        CliHost::Codex => install_codex_global(paths, bin, mode, policy, dry_run),
+        CliHost::Agy => install_agy_global(paths, bin, mode, policy, dry_run),
+        CliHost::Pi => install_pi_global(paths, bin, mode, policy, dry_run),
+        CliHost::Dsh => install_dsh_global(paths, bin, mode, policy, profile, dry_run),
     }
 }
 
@@ -199,6 +316,9 @@ enum Commands {
     },
     /// Execute a test/check command through Olem's firewall distiller with raw failure teeing.
     Exec {
+        /// Run the command in this directory, independent of the repository metadata root.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
         #[arg(long, default_value = ".")]
         root: PathBuf,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
@@ -226,8 +346,10 @@ enum Commands {
         /// Non-interactive mode: auto-configure all detected hosts without prompting.
         #[arg(short = 'y', long, default_value_t = false)]
         yes: bool,
-        #[arg(long, value_enum, default_value_t = CliMode::Full)]
-        mode: CliMode,
+        #[arg(long, value_enum)]
+        mode: Option<CliMode>,
+        #[command(flatten)]
+        policy: PolicyArgs,
         #[arg(long)]
         binary: Option<PathBuf>,
         #[arg(long)]
@@ -263,8 +385,10 @@ enum Commands {
         repo_root: Option<PathBuf>,
         #[arg(long)]
         binary: Option<PathBuf>,
-        #[arg(long, value_enum, default_value_t = CliMode::Full)]
-        mode: CliMode,
+        #[arg(long, value_enum)]
+        mode: Option<CliMode>,
+        #[command(flatten)]
+        policy: PolicyArgs,
         /// Optional DeepSeek Harness profile name (e.g. `web`, `desktop`, `headless`) to patch in `$DSH_HOME/profiles/<name>/cordis.patch.yml`.
         #[arg(long)]
         dsh_profile: Option<String>,
@@ -513,6 +637,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
             all,
             yes,
             mode,
+            policy,
             binary,
             dsh_profile,
             dsh_home,
@@ -528,7 +653,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
             if let Some(dh) = dsh_home {
                 gpaths.dsh_dir = dh;
             }
-            let olem_mode: OlemMode = mode.into();
+            let olem_mode: OlemMode = mode.map(OlemMode::from).unwrap_or_default();
             let host_statuses = detect_host_statuses(&gpaths);
 
             let map_host_id = |name: &str| match name {
@@ -637,28 +762,28 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
             let mut reports = Vec::new();
             let mut selected_host_ids: Vec<&'static str> = Vec::new();
             for h in selected_hosts {
-                selected_host_ids.push(match h {
-                    CliHost::Agy => "agy",
-                    CliHost::Claude => "claude",
-                    CliHost::Codex => "codex",
-                    CliHost::Dsh => "dsh",
-                    CliHost::Pi => "pi",
-                });
-                let rep = match h {
-                    CliHost::Agy => install_agy_global(&gpaths, &bin, olem_mode, dry_run)?,
-                    CliHost::Claude => install_claude_global(&gpaths, &bin, olem_mode, dry_run)?,
-                    CliHost::Codex => install_codex_global(&gpaths, &bin, olem_mode, dry_run)?,
-                    CliHost::Dsh => install_dsh_global(
-                        &gpaths,
-                        &bin,
-                        olem_mode,
-                        dsh_profile.as_deref(),
-                        dry_run,
-                    )?,
-                    CliHost::Pi => install_pi_global(&gpaths, &bin, olem_mode, dry_run)?,
-                };
+                selected_host_ids.push(h.id());
+                let (actual_mode, policy) =
+                    policy.resolve(h, &gpaths.config_dir(h.id()), mode, &host_statuses)?;
+                let rep = install_global(
+                    h,
+                    &gpaths,
+                    &bin,
+                    actual_mode,
+                    policy,
+                    dsh_profile.as_deref(),
+                    dry_run,
+                )?;
                 reports.push(rep);
             }
+            let modes_consistent = reports.iter().all(|r| r.mode == reports[0].mode);
+            let mode_label = if modes_consistent {
+                reports
+                    .first()
+                    .map_or(olem_mode.as_str(), |r| r.mode.as_str())
+            } else {
+                "mixed"
+            };
 
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let detected_hard_conflicts: Vec<_> = scan_host_conflicts(&gpaths, &cwd)
@@ -687,7 +812,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                     serde_json::to_string_pretty(&json!({
                         "version": env!("CARGO_PKG_VERSION"),
                         "scope": "global",
-                        "mode": olem_mode,
+                        "mode": mode_label,
                         "dry_run": dry_run,
                         "reports": reports,
                         "detected_hard_conflicts": detected_hard_conflicts,
@@ -698,7 +823,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                 println!(
                     "Olem v{} global setup complete (mode={}, dry_run={}):",
                     env!("CARGO_PKG_VERSION"),
-                    olem_mode.as_str(),
+                    mode_label,
                     dry_run
                 );
                 let mut printed_warnings = std::collections::HashSet::new();
@@ -772,6 +897,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
             repo_root,
             binary,
             mode,
+            policy,
             dsh_profile,
             dsh_home,
             dry_run,
@@ -785,20 +911,21 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                 if let Some(dh) = dsh_home {
                     gpaths.dsh_dir = dh;
                 }
-                let olem_mode: OlemMode = mode.into();
-                let report = match host {
-                    CliHost::Claude => install_claude_global(&gpaths, &bin, olem_mode, dry_run)?,
-                    CliHost::Codex => install_codex_global(&gpaths, &bin, olem_mode, dry_run)?,
-                    CliHost::Agy => install_agy_global(&gpaths, &bin, olem_mode, dry_run)?,
-                    CliHost::Dsh => install_dsh_global(
-                        &gpaths,
-                        &bin,
-                        olem_mode,
-                        dsh_profile.as_deref(),
-                        dry_run,
-                    )?,
-                    CliHost::Pi => install_pi_global(&gpaths, &bin, olem_mode, dry_run)?,
-                };
+                let (mode, policy) = policy.resolve(
+                    host,
+                    &gpaths.config_dir(host.id()),
+                    mode,
+                    &detect_host_statuses(&gpaths),
+                )?;
+                let report = install_global(
+                    host,
+                    &gpaths,
+                    &bin,
+                    mode,
+                    policy,
+                    dsh_profile.as_deref(),
+                    dry_run,
+                )?;
                 for warn in &report.warnings {
                     eprintln!("[olem install warning] {warn}");
                 }
@@ -806,11 +933,18 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
             } else {
                 let resolved_target = target_dir.unwrap_or_else(|| PathBuf::from("."));
                 let repo = repo_root.unwrap_or_else(|| resolved_target.clone());
+                let (mode, policy) = policy.resolve(
+                    host,
+                    &installer::workspace_config_dir(&resolved_target, host.id()),
+                    mode,
+                    &detect_workspace_host_statuses(&resolved_target),
+                )?;
                 let opts = InstallOptions {
                     target_dir: resolved_target,
                     olem_binary: bin,
                     repo_root: repo,
-                    mode: mode.into(),
+                    mode,
+                    policy,
                     dry_run,
                 };
                 let repo_for_warm = opts.repo_root.clone();
@@ -1964,13 +2098,12 @@ async fn async_main(command: Commands) -> Result<()> {
             } else {
                 None
             };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "verify_cache": verify_gc,
-                    "store": store_gc,
-                }))?
-            );
+            let mut report = json!({ "verify_cache": verify_gc, "store": store_gc });
+            match tokio::task::spawn_blocking(move || olem_host::session::gc(&repo)).await? {
+                Ok(removed) => report["sessions_removed"] = json!(removed),
+                Err(err) => report["sessions_error"] = json!(format!("{err:#}")),
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Hook { .. }
         | Commands::ExecSlice { .. }
@@ -2177,10 +2310,11 @@ async fn async_main(command: Commands) -> Result<()> {
                 std::process::exit(cli_failure_exit_code(resp.exit_code));
             }
         }
-        Commands::Exec { root, command } => {
+        Commands::Exec { root, cwd, command } => {
             use std::io::IsTerminal;
 
             let repo = discover_repo(&root);
+            let cwd = cwd.as_deref().unwrap_or(&repo.worktree_root);
             let stream_live = std::io::stdout().is_terminal()
                 || std::env::var("OLEM_EXEC_STREAM")
                     .ok()
@@ -2192,15 +2326,14 @@ async fn async_main(command: Commands) -> Result<()> {
                 .unwrap_or(110);
 
             #[cfg(windows)]
-            let resolved_prog =
-                olem_proto::resolve_windows_command_program(&command[0], &repo.worktree_root)
-                    .unwrap_or_else(|| PathBuf::from(&command[0]));
+            let resolved_prog = olem_proto::resolve_windows_command_program(&command[0], cwd)
+                .unwrap_or_else(|| PathBuf::from(&command[0]));
             #[cfg(not(windows))]
             let resolved_prog = PathBuf::from(&command[0]);
             let mut proc_cmd = tokio::process::Command::new(&resolved_prog);
             proc_cmd
                 .args(&command[1..])
-                .current_dir(&repo.worktree_root)
+                .current_dir(cwd)
                 .env("CARGO_TERM_COLOR", "never")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
@@ -2411,40 +2544,6 @@ fn cli_failure_exit_code(exit_code: i32) -> i32 {
     }
 }
 
-fn is_safe_line_truncation_filter(rhs_raw: &str) -> bool {
-    let mut rhs = rhs_raw.trim();
-    if let Some(prefix) = rhs.strip_suffix("2>&1")
-        && prefix.ends_with(char::is_whitespace)
-    {
-        rhs = prefix.trim_end();
-    }
-    if rhs.contains(['|', '>', '<', '&', ';', '\n', '\r', '`', '$', '\'', '"']) {
-        return false;
-    }
-    let parts: Vec<&str> = rhs.split_whitespace().collect();
-    let is_line_count = |s: &str| -> bool {
-        let digits = s
-            .strip_prefix('+')
-            .or_else(|| s.strip_prefix('-'))
-            .unwrap_or(s);
-        (1..=5).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
-    };
-    match parts.as_slice() {
-        ["tail" | "head"] => true,
-        ["tail" | "head", arg] => {
-            if let Some(num) = arg.strip_prefix("-n") {
-                is_line_count(num)
-            } else if let Some(num) = arg.strip_prefix('-') {
-                (1..=5).contains(&num.len()) && num.bytes().all(|b| b.is_ascii_digit())
-            } else {
-                false
-            }
-        }
-        ["tail" | "head", "-n" | "--lines", num] => is_line_count(num),
-        _ => false,
-    }
-}
-
 fn is_already_olem_command(cmd: &str) -> bool {
     let lower = cmd.to_ascii_lowercase();
     lower.starts_with("olem ")
@@ -2494,65 +2593,12 @@ pub(crate) fn rewrite_bash_for_olem(
     tool_input: &serde_json::Map<String, Value>,
 ) -> Option<Value> {
     let raw_cmd = tool_input.get("command").and_then(Value::as_str)?;
-    let mut cmd = raw_cmd.trim();
+    let cmd = raw_cmd.trim();
     if cmd.is_empty() || is_already_olem_command(cmd) {
         return None;
     }
 
-    // Safely unwrap optional leading `cd <same_root> && ` prefix emitted by host Bash wrappers
-    if let Some(after_cd) = cmd.strip_prefix("cd ")
-        && let Some((dir_part, rest)) = after_cd.split_once("&&")
-    {
-        let dir_raw = dir_part.trim();
-        let dir_unquoted = dir_raw
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .or_else(|| {
-                dir_raw
-                    .strip_prefix('\'')
-                    .and_then(|s| s.strip_suffix('\''))
-            })
-            .unwrap_or(dir_raw);
-        let dir_safe = !dir_unquoted.is_empty()
-            && !dir_unquoted.contains([';', '|', '&', '$', '`', '<', '>', '\n', '\r']);
-        let matches_root = dir_safe
-            && (dir_unquoted == "."
-                || olem_proto::paths_eq_platform(Path::new(dir_unquoted), root)
-                || olem_proto::try_normalize_canon_path(Path::new(dir_unquoted))
-                    .ok()
-                    .zip(olem_proto::try_normalize_canon_path(root).ok())
-                    .is_some_and(|(a, b)| olem_proto::paths_eq_platform(&a, &b)));
-        if !matches_root {
-            return None;
-        }
-        cmd = rest.trim();
-    }
-
-    // Safely strip harmless trailing `2>&1` (olem exec already merges stdout + stderr)
-    if let Some(prefix) = cmd.strip_suffix("2>&1")
-        && prefix.ends_with(char::is_whitespace)
-    {
-        cmd = prefix.trim_end();
-    }
-
-    // Safely unwrap a single pure trailing `| tail ...` or `| head ...` line-truncation pipe
-    // (common LLM Bash pattern like `cargo test 2>&1 | tail -60` which otherwise swallows non-zero
-    // exit status and bypasses Olem's log-noise folding & secret redaction firewall).
-    if let Some((lhs, rhs)) = cmd.split_once('|')
-        && is_safe_line_truncation_filter(rhs)
-    {
-        let mut base = lhs.trim_end();
-        if let Some(prefix) = base.strip_suffix("2>&1")
-            && prefix.ends_with(char::is_whitespace)
-        {
-            base = prefix.trim_end();
-        }
-        cmd = base;
-    }
-
-    if cmd.is_empty() || is_already_olem_command(cmd) {
-        return None;
-    }
+    // Shell redirections and pipelines have their own output and exit status.
     if cmd.contains('|')
         || cmd.contains('>')
         || cmd.contains('<')
@@ -2616,7 +2662,7 @@ pub(crate) fn rewrite_bash_for_olem(
     }
 
     let rewritten = format!(
-        "{} exec --root {} -- {}",
+        "{} exec --root {} --cwd . -- {}",
         format_bash_path_arg(exe),
         format_bash_path_arg(root),
         cmd
@@ -2694,6 +2740,18 @@ fn extract_hook_payload_root(p: &Value) -> Option<PathBuf> {
     None
 }
 
+// Session metadata is optional. Keep stdout a valid host response even when
+// the store is read-only or another process holds the progress lock.
+fn hook_session_result<T>(event: &str, result: Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(err) => {
+            eprintln!("[olem] session storage failed during {event}: {err:#}");
+            None
+        }
+    }
+}
+
 fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Result<()> {
     let mut stdin_buf = String::new();
     if !atty_stdin() {
@@ -2715,6 +2773,21 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
 
     // Handle PreToolUse: intercept noisy standalone Bash test/check invocations (< 2 ms)
     if event.eq_ignore_ascii_case("pre-tool-use") || event.eq_ignore_ascii_case("PreToolUse") {
+        if host == "claude" {
+            let root = discover_repo_fast(&target_root).worktree_root;
+            let rewrite = match installer::effective_installation(&root, "claude") {
+                Ok(Some((settings, _))) => settings.policy.rewrite,
+                Ok(None) => true, // A legacy Bash hook opted into rewriting on installation.
+                Err(err) => {
+                    eprintln!("[olem] leaving Bash command unchanged: {err:#}");
+                    false
+                }
+            };
+            if !rewrite {
+                println!("{{}}");
+                return Ok(());
+            }
+        }
         if let Some(ref p) = payload
             && p.get("tool_name")
                 .and_then(Value::as_str)
@@ -2732,6 +2805,60 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
 
     // Handle PostToolUse (Claude Code fast acknowledgement < 2 ms)
     if event.eq_ignore_ascii_case("post-tool-use") || event.eq_ignore_ascii_case("PostToolUse") {
+        println!("{{}}");
+        return Ok(());
+    }
+
+    let effective_host = resolve_effective_hook_host(host, payload.as_ref());
+    let session_id = payload
+        .as_ref()
+        .and_then(|p| {
+            // Codex reports the parent session ID and the child thread's
+            // agent_id together when compacting a spawned agent.
+            if effective_host == "codex"
+                && let Some(id) = p["agent_id"].as_str().filter(|v| !v.trim().is_empty())
+            {
+                return Some(id);
+            }
+            [
+                "session_id",
+                "sessionId",
+                "conversationId",
+                "conversation_id",
+            ]
+            .into_iter()
+            .find_map(|k| p.get(k)?.as_str().filter(|v| !v.trim().is_empty()))
+        })
+        .map(str::to_owned)
+        .or_else(|| {
+            olem_host::session::host_session_id(match effective_host {
+                "agy" => HostKind::Agy,
+                "codex" => HostKind::Codex,
+                "pi" => HostKind::Pi,
+                _ => HostKind::Claude,
+            })
+        });
+    let session_for = |repo: &olem_proto::RepoIdentity| {
+        session_id
+            .as_deref()
+            .map(|id| olem_host::session::Session::new(repo, effective_host, id))
+    };
+    let reset_anonymous = |repo: &olem_proto::RepoIdentity| {
+        if effective_host != "pi" {
+            hook_session_result(
+                event,
+                olem_host::session::reset_anonymous(repo, effective_host),
+            );
+        }
+    };
+
+    if event.eq_ignore_ascii_case("session-end") || event.eq_ignore_ascii_case("SessionEnd") {
+        if effective_host == "claude"
+            && payload.as_ref().is_some_and(|p| p["reason"] == "clear")
+            && let Some(session) = session_for(&discover_repo_fast(&target_root))
+        {
+            hook_session_result(event, session.retire());
+        }
         println!("{{}}");
         return Ok(());
     }
@@ -2771,63 +2898,45 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
         };
 
         if is_compact_cmd {
-            let _ = std::fs::create_dir_all(repo.olem_data_dir());
-            let _ = std::fs::write(repo.compact_flag_path(), "1");
-            notify_daemon_clear_reads(&repo, payload.as_ref());
-            println!("{{}}");
+            reset_anonymous(&repo);
+            if let Some(session) = session_for(&repo) {
+                hook_session_result(event, session.before_compact(true));
+            }
+        } else if let Some(session) = session_for(&repo)
+            && let Some(digest) = hook_session_result(event, session.take_pending())
+            && !digest.is_empty()
+        {
+            let msg = format!("[olem continuity digest]\n{digest}");
+            let out = if effective_host == "agy" {
+                json!({"injectSteps":[{"systemMessage":{"systemMessage":msg}}]})
+            } else {
+                json!({"hookSpecificOutput":{"hookEventName":"PreInvocation","additionalContext":msg}})
+            };
+            println!("{out}");
             return Ok(());
         }
+        println!("{{}}");
+        return Ok(());
+    }
 
-        let compact_flag = repo.compact_flag_path();
-        if compact_flag.exists() {
-            let _ = std::fs::remove_file(&compact_flag);
-            if let Ok(digest) = std::fs::read_to_string(repo.continuity_path()) {
-                let trimmed = digest.trim();
-                if !trimmed.is_empty() {
-                    let msg = format!("[olem continuity digest]\n{trimmed}");
-                    let effective_host = resolve_effective_hook_host(host, payload.as_ref());
-                    let out = if effective_host == "agy" {
-                        json!({
-                            "injectSteps": [
-                                {
-                                    "systemMessage": {
-                                        "systemMessage": msg
-                                    }
-                                }
-                            ]
-                        })
-                    } else {
-                        json!({
-                            "hookSpecificOutput": {
-                                "hookEventName": "PreInvocation",
-                                "additionalContext": msg
-                            }
-                        })
-                    };
-                    println!("{}", serde_json::to_string(&out)?);
-                    return Ok(());
-                }
-            }
+    if event.eq_ignore_ascii_case("clear-reads") || event.eq_ignore_ascii_case("ClearReads") {
+        let repo = discover_repo_fast(&target_root);
+        reset_anonymous(&repo);
+        if let Some(session) = session_for(&repo) {
+            hook_session_result(event, session.switch_branch());
         }
         println!("{{}}");
         return Ok(());
     }
-
-    // Handle ClearReads (e.g. Pi /tree branch switch or /fork): clear SessionReadMap
-    // without arming post-compact continuity digest (< 2 ms).
-    if event.eq_ignore_ascii_case("clear-reads") || event.eq_ignore_ascii_case("ClearReads") {
-        let repo = discover_repo_fast(&target_root);
-        notify_daemon_clear_reads(&repo, payload.as_ref());
-        println!("{{}}");
-        return Ok(());
-    }
-
-    // Handle PreCompact: synchronously notify daemon to clear SessionReadMap AND set compact flag (< 2 ms)
     if event.eq_ignore_ascii_case("pre-compact") || event.eq_ignore_ascii_case("PreCompact") {
-        let repo = discover_repo_fast(&target_root);
-        let _ = std::fs::create_dir_all(repo.olem_data_dir());
-        let _ = std::fs::write(repo.compact_flag_path(), "1");
-        notify_daemon_clear_reads(&repo, payload.as_ref());
+        // Pi has a success event. Older installed extensions can still call pre-compact.
+        if effective_host != "pi" {
+            let repo = discover_repo_fast(&target_root);
+            reset_anonymous(&repo);
+            if let Some(session) = session_for(&repo) {
+                hook_session_result(event, session.before_compact(false));
+            }
+        }
         println!("{{}}");
         return Ok(());
     }
@@ -2847,34 +2956,52 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
 
     // Fast warm-cache path: if pre-computed L0 cache exists for this worktree, read in ~1-2 ms!
     // Otherwise run < 6 ms fast scan, flush JSON to stdout, and spawn detached `olem prewarm`.
-    let (mut rendered, mut repo_fast, pending_prewarm) =
+    let (mut rendered, repo_fast, pending_prewarm) =
         read_or_build_l0_with_deferred_prewarm(&target_root);
-    if let Ok(now_secs) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        let _ = repo_fast.ensure_olem_data_dir_in_place();
-        let _ = std::fs::write(
-            repo_fast.olem_data_dir().join("last_session_start_ts"),
-            now_secs.as_secs().to_string(),
-        );
-    }
-    let compact_flag = repo_fast.compact_flag_path();
-    let is_post_compact = compact_flag.exists()
-        || payload
-            .as_ref()
-            .and_then(|p| p.get("source"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("compact"));
-    if is_post_compact {
-        let _ = std::fs::remove_file(&compact_flag);
-        if let Ok(digest) = std::fs::read_to_string(repo_fast.continuity_path()) {
-            let trimmed = digest.trim();
-            if !trimmed.is_empty() {
-                rendered.push_str("\n[olem continuity digest]\n");
-                rendered.push_str(trimmed);
+    if matches!(effective_host, "codex" | "claude") {
+        match installer::effective_installation(&repo_fast.worktree_root, effective_host) {
+            Ok(Some((settings, global))) => {
+                let rules = installer::workflow(
+                    effective_host,
+                    settings.mode,
+                    settings.policy.rules,
+                    global,
+                );
+                if !rules.is_empty() {
+                    rendered.push('\n');
+                    rendered.push_str(&rules);
+                }
             }
+            Ok(None) => {}
+            Err(err) => eprintln!("[olem] skipping workflow rules: {err:#}"),
         }
     }
-
-    let effective_host = resolve_effective_hook_host(host, payload.as_ref());
+    let source = payload
+        .as_ref()
+        .and_then(|p| p["source"].as_str())
+        .unwrap_or("");
+    use olem_host::session::StartKind;
+    let kind = if source.eq_ignore_ascii_case("compact") || source.eq_ignore_ascii_case("resume") {
+        StartKind::Restore
+    } else if source.eq_ignore_ascii_case("clear") || source.eq_ignore_ascii_case("tree") {
+        StartKind::Clear
+    } else {
+        StartKind::Initial
+    };
+    if kind != StartKind::Initial {
+        reset_anonymous(&repo_fast);
+    }
+    let mut restart_mcp = false;
+    if let Some(session) = session_for(&repo_fast) {
+        let result = session.start(kind);
+        restart_mcp = result
+            .as_ref()
+            .is_err_and(|err| err.is::<olem_host::session::ResetFailed>());
+        if let Some(digest) = hook_session_result(event, result).filter(|s| !s.is_empty()) {
+            rendered.push_str("\n[olem continuity digest]\n");
+            rendered.push_str(&digest);
+        }
+    }
 
     if effective_host == "agy" {
         let out = json!({
@@ -2888,12 +3015,15 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
         });
         println!("{}", serde_json::to_string(&out)?);
     } else {
-        let out = json!({
+        let mut out = json!({
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",
                 "additionalContext": rendered
             }
         });
+        if effective_host == "pi" && restart_mcp {
+            out["hookSpecificOutput"]["restartMcp"] = json!(true);
+        }
         println!("{}", serde_json::to_string(&out)?);
     }
     let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -2901,25 +3031,6 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
         spawn_prewarm_if_unlocked(&canon, &lpath);
     }
     Ok(())
-}
-
-fn notify_daemon_clear_reads(repo: &olem_proto::RepoIdentity, payload: Option<&Value>) {
-    let hook_session_id = payload.and_then(|p| {
-        p.get("conversationId")
-            .or_else(|| p.get("session_id"))
-            .or_else(|| p.get("sessionId"))
-            .or_else(|| p.get("conversation_id"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    });
-    let sock = repo.socket_path();
-    let req = DaemonRequest::ClearSessionReads {
-        session_id: hook_session_id,
-        worktree_root: Some(repo.worktree_root.clone()),
-        caller_parent_pid: olem_proto::current_parent_pid(),
-        drop_spans: Vec::new(),
-    };
-    olem_proto::send_daemon_oneway_sync(&sock, &req, std::time::Duration::from_millis(20));
 }
 
 fn read_or_build_l0_with_async_prewarm(target_root: &Path) -> String {
@@ -3773,7 +3884,8 @@ mod tests {
                 host: vec![],
                 all: false,
                 yes: false,
-                mode: CliMode::Full,
+                mode: Some(CliMode::Full),
+                policy: Default::default(),
                 binary: None,
                 dsh_profile: None,
                 dsh_home: None,
@@ -3787,7 +3899,8 @@ mod tests {
                 global: false,
                 repo_root: None,
                 binary: None,
-                mode: CliMode::Full,
+                mode: Some(CliMode::Full),
+                policy: Default::default(),
                 dsh_profile: None,
                 dsh_home: None,
                 dry_run: true,
@@ -3968,7 +4081,7 @@ mod tests {
         let updated = &out["hookSpecificOutput"]["updatedInput"];
         assert_eq!(
             updated["command"].as_str().unwrap(),
-            "\"/usr/local/bin/olem\" exec --root \"/tmp/repo\" -- cargo test --all-targets"
+            "\"/usr/local/bin/olem\" exec --root \"/tmp/repo\" --cwd . -- cargo test --all-targets"
         );
         assert_eq!(
             updated["description"].as_str().unwrap(),
@@ -3981,43 +4094,6 @@ mod tests {
                 .is_none(),
             "PreToolUse must NOT force permissionDecision=allow"
         );
-
-        // Harmless `cd <same_root> && ... 2>&1` wrapper MUST be safely distilled
-        let mut cd_in = serde_json::Map::new();
-        cd_in.insert(
-            "command".into(),
-            Value::String("cd \"/tmp/repo\" && cargo test --workspace 2>&1".into()),
-        );
-        let cd_out = rewrite_bash_for_olem(exe, root, &cd_in)
-            .expect("should rewrite cd <same_root> && cargo test 2>&1");
-        assert_eq!(
-            cd_out["hookSpecificOutput"]["updatedInput"]["command"]
-                .as_str()
-                .unwrap(),
-            "\"/usr/local/bin/olem\" exec --root \"/tmp/repo\" -- cargo test --workspace"
-        );
-
-        // Pure trailing `| tail` / `| head` line-truncation pipes on allowed test commands
-        // MUST be safely distilled through `olem exec` (preserving true exit codes & firewall folding)
-        for piped in [
-            "cargo test | head -n 20",
-            "cargo test 2>&1 | tail -80",
-            "cargo test --workspace 2>&1 | tail -n 60",
-        ] {
-            let mut pm = serde_json::Map::new();
-            pm.insert("command".into(), Value::String(piped.into()));
-            let pout = rewrite_bash_for_olem(exe, root, &pm)
-                .unwrap_or_else(|| panic!("expected '{piped}' to be distilled via olem exec"));
-            let rewritten_cmd = pout["hookSpecificOutput"]["updatedInput"]["command"]
-                .as_str()
-                .unwrap();
-            assert!(
-                rewritten_cmd
-                    .starts_with("\"/usr/local/bin/olem\" exec --root \"/tmp/repo\" -- cargo test")
-                    && !rewritten_cmd.contains('|'),
-                "unexpected rewrite for '{piped}': {rewritten_cmd}"
-            );
-        }
 
         // Maven / Gradle / CTest commands must also rewrite cleanly to `olem exec`
         for extra_cmd in [
@@ -4036,13 +4112,18 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 rewritten_cmd,
-                format!("\"/usr/local/bin/olem\" exec --root \"/tmp/repo\" -- {extra_cmd}")
+                format!("\"/usr/local/bin/olem\" exec --root \"/tmp/repo\" --cwd . -- {extra_cmd}")
             );
         }
 
         // Compound, different-dir cd, filtering/side-effect pipes, or arbitrary commands must NOT be rewritten
         for skipped in [
             "cargo test && echo done",
+            "cd \"/tmp/repo\" && cargo test --workspace 2>&1",
+            "cargo test 2>&1",
+            "cargo test | head -n 20",
+            "cargo test 2>&1 | tail -80",
+            "cargo test --workspace 2>&1 | tail -n 60",
             "cargo test | grep FAILED",
             "cargo test | tee test.log",
             "cargo test | tail -f test.log",
@@ -4063,53 +4144,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pre_compact_flag_causes_session_start_to_inject_continuity_digest() {
+    async fn cli_edits_without_an_owner_do_not_seed_an_agent_digest() {
         let dir = tempdir().unwrap();
         let root = dir.path();
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(root)
-            .status()
-            .unwrap();
-        std::fs::write(root.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
-
+        std::fs::write(root.join("demo.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
         let engine = OlemEngine::open(root).unwrap();
-        let _ = engine
-            .apply(ApplyRequest {
-                worktree_root: None,
-                op_id: None,
-                edits: vec![olem_proto::FileEdit::ReplaceSymbolBody {
-                    path: "src/lib.rs".into(),
-                    symbol: "v".into(),
-                    replacement: "pub fn v() -> i32 { 2 }".into(),
-                    rev: None,
-                }],
-                verify: None,
-                best_effort: false,
-            })
-            .await
-            .unwrap();
+        let resp = engine.apply(serde_json::from_value(json!({"edits":[{"path":"demo.rs","target":"pub fn v() -> i32 { 1 }","replacement":"pub fn v() -> i32 { 2 }"}]})).unwrap()).await.unwrap();
+        assert_eq!(resp.edit_status, olem_proto::EditStatus::Committed);
         engine.shutdown().await;
-
-        let repo = discover_repo_fast(root);
-        assert!(repo.continuity_path().exists());
-        let digest = std::fs::read_to_string(repo.continuity_path()).unwrap();
-        assert!(digest.contains("src/lib.rs"));
-
-        // Simulate PreCompact flag -> next SessionStart reads digest and consumes flag
-        std::fs::write(repo.compact_flag_path(), "1").unwrap();
-        assert!(repo.compact_flag_path().exists());
-        let mut rendered = read_or_build_l0_with_async_prewarm(root);
-        if repo.compact_flag_path().exists() {
-            let _ = std::fs::remove_file(repo.compact_flag_path());
-            let d = std::fs::read_to_string(repo.continuity_path()).unwrap();
-            rendered.push_str("\n[olem continuity digest]\n");
-            rendered.push_str(d.trim());
-        }
-        assert!(rendered.contains("[olem continuity digest]"));
-        assert!(rendered.contains("apply status=Committed"));
-        assert!(!repo.compact_flag_path().exists());
+        let session = olem_host::session::Session::new(&discover_repo_fast(root), "pi", "A");
+        assert_eq!(
+            session
+                .start(olem_host::session::StartKind::Restore)
+                .unwrap(),
+            ""
+        );
     }
 
     #[tokio::test]

@@ -28,6 +28,8 @@ pub struct HostHealth {
     pub workspace_configured: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<olem_host::InstallPolicy>,
     pub rules_up_to_date: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<DetectedConflict>,
@@ -129,6 +131,13 @@ fn read_rules_version(paths: &[PathBuf]) -> Option<String> {
     None
 }
 
+fn shared_rules_version(ws: &Path, global: &Path, host: &str) -> Option<String> {
+    [ws, global].into_iter().find_map(|dir| {
+        let text = fs::read_to_string(dir.join("AGENTS.md")).ok()?;
+        olem_host::installer::managed_version_for_host(&text, host)
+    })
+}
+
 fn json_has_olem_mcp(path: &Path) -> bool {
     fs::read_to_string(path)
         .ok()
@@ -219,6 +228,36 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
             host_conflicts
         };
 
+    let mut settings_healthy = true;
+    let mut settings = |host: &str, workspace: bool, legacy: Option<String>| {
+        let mut advisories = Vec::new();
+        let mut version = legacy;
+        let mut policy = None;
+        for (local, dir, repair) in [
+            (
+                true,
+                olem_host::installer::workspace_config_dir(ws, host),
+                "install",
+            ),
+            (false, gp.config_dir(host), "setup"),
+        ] {
+            match olem_host::installer::installation(&dir) {
+                Ok(Some(saved)) if local == workspace => {
+                    version = Some(saved.version);
+                    policy = Some(saved.policy);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    settings_healthy = false;
+                    advisories.push(format!(
+                        "Cannot read {host} preferences: {err:#}. Review your options and run `olem {repair} --host {host}`."
+                    ));
+                }
+            }
+        }
+        let current = version.as_deref().is_none_or(|v| v == cur_ver);
+        (version, policy, current, advisories)
+    };
     let mut hosts = Vec::new();
     let mut recommendations = Vec::new();
 
@@ -258,8 +297,7 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
             ws_dir.join("rules").join("AGENTS.md"),
             global_dir.join("rules").join("AGENTS.md"),
         ]);
-        let up_to_date = rver.as_deref().is_none_or(|v| v == cur_ver);
-        let mut advisories = Vec::new();
+        let (rver, policy, up_to_date, mut advisories) = settings("agy", ws_cfg, rver);
         if !up_to_date {
             advisories.push(format!(
                 "Managed Antigravity rules version ({}) differs from binary v{}; run `olem setup` to refresh.",
@@ -278,6 +316,7 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
             detected: is_detected,
             global_configured: global_cfg,
             workspace_configured: ws_cfg,
+            policy,
             rules_version: rver,
             rules_up_to_date: up_to_date,
             conflicts,
@@ -285,13 +324,42 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
         });
     }
 
+    let mut hooks_healthy = true;
     // 2. Claude Code
     {
         let global_cfg = json_has_olem_mcp(&gp.claude_json_path);
         let ws_cfg = json_has_olem_mcp(&ws.join(".mcp.json"));
         let rver = read_rules_version(&[ws.join("CLAUDE.md"), gp.claude_dir.join("CLAUDE.md")]);
-        let up_to_date = rver.as_deref().is_none_or(|v| v == cur_ver);
-        let mut advisories = Vec::new();
+        let (rver, policy, up_to_date, mut advisories) = settings("claude", ws_cfg, rver);
+        for (configured, scope, mcp, settings, repair) in [
+            (
+                global_cfg,
+                "global",
+                gp.claude_json_path.clone(),
+                gp.claude_dir.join("settings.json"),
+                "setup",
+            ),
+            (
+                ws_cfg,
+                "workspace",
+                ws.join(".mcp.json"),
+                ws.join(".claude/settings.local.json"),
+                "install",
+            ),
+        ] {
+            if !configured {
+                continue;
+            }
+            match olem_host::installer::has_claude_clear_hook(&mcp, &settings) {
+                Ok(true) => continue,
+                Ok(false) => advisories.push(format!(
+                    "Claude {scope} is missing the Olem SessionEnd hook for /clear in '{}'. Run `olem {repair} --host claude` and restart Claude Code to avoid stale cache hits.",
+                    settings.display()
+                )),
+                Err(err) => advisories.push(format!("Cannot check Claude {scope} hooks: {err:#}")),
+            }
+            hooks_healthy = false;
+        }
         if !up_to_date {
             advisories.push(format!(
                 "Managed Claude rules version ({}) differs from binary v{}; run `olem setup` to refresh.",
@@ -310,6 +378,7 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
             detected: is_detected,
             global_configured: global_cfg,
             workspace_configured: ws_cfg,
+            policy,
             rules_version: rver,
             rules_up_to_date: up_to_date,
             conflicts,
@@ -319,11 +388,33 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
 
     // 3. Codex CLI
     {
+        let ws_dir = ws.join(".codex");
         let global_cfg = toml_has_olem_mcp(&gp.codex_dir.join("config.toml"));
-        let ws_cfg = toml_has_olem_mcp(&ws.join(".codex").join("config.toml"));
-        let rver = read_rules_version(&[ws.join("AGENTS.md"), gp.codex_dir.join("AGENTS.md")]);
-        let up_to_date = rver.as_deref().is_none_or(|v| v == cur_ver);
-        let mut advisories = Vec::new();
+        let ws_cfg = toml_has_olem_mcp(&ws_dir.join("config.toml"));
+        let rver = shared_rules_version(ws, &gp.codex_dir, "codex");
+        let (rver, policy, up_to_date, mut advisories) = settings("codex", ws_cfg, rver);
+        for (configured, scope, dir, repair) in [
+            (
+                global_cfg,
+                "global",
+                &gp.codex_dir,
+                "olem setup --host codex",
+            ),
+            (ws_cfg, "workspace", &ws_dir, "olem install --host codex"),
+        ] {
+            if !configured {
+                continue;
+            }
+            match olem_host::installer::missing_codex_hooks(dir) {
+                Ok(missing) if missing.is_empty() => continue,
+                Ok(missing) => advisories.push(format!(
+                    "Codex {scope} is missing Olem hooks ({}) in '{}'. Run `{repair}` and review them in /hooks.",
+                    missing.join(", "), dir.display()
+                )),
+                Err(err) => advisories.push(format!("Cannot check Codex {scope} hooks: {err:#}")),
+            }
+            hooks_healthy = false;
+        }
         if !up_to_date {
             advisories.push(format!(
                 "Managed Codex rules version ({}) differs from binary v{}; run `olem setup` to refresh.",
@@ -342,6 +433,7 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
             detected: is_detected,
             global_configured: global_cfg,
             workspace_configured: ws_cfg,
+            policy,
             rules_version: rver,
             rules_up_to_date: up_to_date,
             conflicts,
@@ -355,9 +447,8 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
         let ws_cfg = fs::read_to_string(ws.join(".dsh").join("olem.patch.yml"))
             .ok()
             .is_some_and(|s| s.contains("mcp-olem"));
-        let rver = read_rules_version(&[ws.join("AGENTS.md"), gp.dsh_dir.join("AGENTS.md")]);
-        let up_to_date = rver.as_deref().is_none_or(|v| v == cur_ver);
-        let mut advisories = Vec::new();
+        let rver = shared_rules_version(ws, &gp.dsh_dir, "dsh");
+        let (rver, policy, up_to_date, mut advisories) = settings("dsh", ws_cfg, rver);
         if !up_to_date {
             advisories.push(format!(
                 "Managed DSH rules version ({}) differs from binary v{}; run `olem setup` to refresh.",
@@ -376,6 +467,7 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
             detected: is_detected,
             global_configured: global_cfg,
             workspace_configured: ws_cfg,
+            policy,
             rules_version: rver,
             rules_up_to_date: up_to_date,
             conflicts,
@@ -387,14 +479,20 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
     {
         let global_mcp = gp.pi_agent_dir.join("mcp.json");
         let ws_mcp = ws.join(".pi").join("mcp.json");
-        let global_cfg = json_has_olem_mcp(&global_mcp);
-        let ws_cfg = json_has_olem_mcp(&ws_mcp);
+        let global_ext = olem_host::installer::is_managed_pi_extension(
+            &gp.pi_agent_dir.join("extensions/olem.ts"),
+        );
+        let ws_ext =
+            olem_host::installer::is_managed_pi_extension(&ws.join(".pi/extensions/olem.ts"));
+        let global_static = json_has_olem_mcp(&global_mcp);
+        let local_static = json_has_olem_mcp(&ws_mcp);
+        let global_cfg = global_ext || global_static;
+        let ws_cfg = ws_ext || local_static;
         let rver = read_rules_version(&[
             ws.join(".pi").join("APPEND_SYSTEM.md"),
             gp.pi_agent_dir.join("AGENTS.md"),
         ]);
-        let up_to_date = rver.as_deref().is_none_or(|v| v == cur_ver);
-        let mut advisories = Vec::new();
+        let (rver, policy, up_to_date, mut advisories) = settings("pi", ws_cfg, rver);
         if !up_to_date {
             advisories.push(format!(
                 "Managed Pi rules version ({}) differs from binary v{}; run `olem setup --host pi` to refresh.",
@@ -402,33 +500,32 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
                 cur_ver
             ));
         }
-        if global_cfg && pi_mcp_exposure(&global_mcp).as_deref() != Some("direct") {
+        if (global_ext || ws_ext) && (global_static || local_static) {
+            advisories.push("A static mcpServers.olem overrides Pi session binding. Inspect the custom registration in mcp.json.".to_owned());
+        }
+        if global_static && pi_mcp_exposure(&global_mcp).as_deref() != Some("direct") {
             advisories.push(format!(
                 "Pi '{}' mcpServers.olem is not set to exposure=\"direct\" (Pi 1.0 defaults to codemode sandbox); run `olem setup --host pi` so Olem tools are exposed directly.",
                 global_mcp.display()
             ));
         }
-        if ws_cfg && pi_mcp_exposure(&ws_mcp).as_deref() != Some("direct") {
+        if local_static && pi_mcp_exposure(&ws_mcp).as_deref() != Some("direct") {
             advisories.push(format!(
                 "Pi '{}' mcpServers.olem is not set to exposure=\"direct\"; re-run `olem install --host pi`.",
                 ws_mcp.display()
             ));
         }
-        if global_cfg
-            && !gp
-                .pi_agent_dir
-                .join("extensions")
-                .join(olem_host::PI_EXTENSION_FILENAME)
-                .is_file()
-        {
-            advisories.push(
-                "Pi global Olem hook extension (~/.pi/agent/extensions/olem.ts) is missing; run `olem setup --host pi` to restore SessionStart/compact/branch hooks."
-                    .to_string(),
-            );
+        for (configured, managed, dir) in [
+            (global_cfg, global_ext, &gp.pi_agent_dir),
+            (ws_cfg, ws_ext, &ws.join(".pi")),
+        ] {
+            if configured && !managed {
+                advisories.push(format!("Pi has a static Olem server without a managed extension at {}. Session hooks and per-session registration are unavailable in this scope.",dir.join("extensions/olem.ts").display()));
+            }
         }
         if ws_cfg {
             advisories.push(
-                "Pi workspace config (.pi/mcp.json & .pi/extensions/olem.ts) requires Project Trust in Pi (approve the directory or run `pi -a`)."
+                "Pi workspace config (.pi/extensions/olem.ts) requires Project Trust in Pi (approve the directory or run `pi -a`)."
                     .to_string(),
             );
         }
@@ -453,6 +550,7 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
             detected: is_detected,
             global_configured: global_cfg,
             workspace_configured: ws_cfg,
+            policy,
             rules_version: rver,
             rules_up_to_date: up_to_date,
             conflicts,
@@ -522,7 +620,11 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
 
     let _ = olem_proto::gc_stale_non_git_workspaces(256, 30 * 86_400);
 
-    let healthy = schema.passed && hosts.iter().all(|h| h.rules_up_to_date) && daemon_up_to_date;
+    let healthy = schema.passed
+        && settings_healthy
+        && hosts.iter().all(|h| h.rules_up_to_date)
+        && hooks_healthy
+        && daemon_up_to_date;
 
     Ok(DoctorReport {
         healthy,
@@ -597,6 +699,13 @@ pub fn render_doctor_terminal(r: &DoctorReport) -> String {
             "not detected"
         };
         out.push_str(&format!("  - {:<7}: {status}\n", h.host));
+        if let Some(policy) = h.policy {
+            out.push_str(&format!(
+                "      rules={}, rewrite={}\n",
+                policy.rules.as_str(),
+                policy.rewrite
+            ));
+        }
         for adv in &h.advisories {
             out.push_str(&format!("      note: {adv}\n"));
         }
@@ -636,6 +745,109 @@ mod tests {
     use tempfile::tempdir;
 
     #[tokio::test]
+    async fn doctor_flags_missing_claude_clear_hook_and_reports_preferences_errors_separately() {
+        let dir = tempdir().unwrap();
+        let gp = GlobalHostPaths::under_home(&dir.path().join("home"));
+        let ws = dir.path().join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        let opts = InstallOptions {
+            target_dir: ws.clone(),
+            olem_binary: ws.join("custom-olem"),
+            repo_root: ws.clone(),
+            mode: OlemMode::Lite,
+            policy: Default::default(),
+            dry_run: false,
+        };
+        fs::write(&opts.olem_binary, b"fixture").unwrap();
+        install_claude(&opts).unwrap();
+        let settings = ws.join(".claude/settings.local.json");
+        let mut contents: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(contents["hooks"]["SessionEnd"][0]["matcher"], "clear");
+        let before = run_doctor(&ws, Some(gp.clone())).await.unwrap();
+        let claude = before.hosts.iter().find(|h| h.host == "claude").unwrap();
+        assert!(claude.advisories.is_empty(), "{:?}", claude.advisories);
+        contents["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("SessionEnd");
+        fs::write(&settings, contents.to_string()).unwrap();
+        fs::create_dir_all(&gp.claude_dir).unwrap();
+        fs::write(gp.claude_dir.join("olem-install.json"), "{").unwrap();
+        let report = run_doctor(&ws, Some(gp)).await.unwrap();
+        let claude = report.hosts.iter().find(|h| h.host == "claude").unwrap();
+        assert!(!report.healthy);
+        assert!(
+            claude
+                .advisories
+                .iter()
+                .any(|a| a.contains("SessionEnd") && a.contains("olem install --host claude"))
+        );
+        assert!(
+            claude
+                .advisories
+                .iter()
+                .any(|a| a.contains("olem-install.json") && a.contains("olem setup --host claude"))
+        );
+        assert_eq!(claude.policy, Some(opts.policy));
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_missing_codex_hooks_per_scope_and_accepts_mixed_sources() {
+        let dir = tempdir().unwrap();
+        let gp = GlobalHostPaths::under_home(&dir.path().join("home"));
+        let ws = dir.path().join("repo");
+        let local = ws.join(".codex");
+        let mcp = "[mcp_servers.olem]\ncommand = 'olem'\n";
+        for codex in [&gp.codex_dir, &local] {
+            fs::create_dir_all(codex).unwrap();
+            fs::write(codex.join("config.toml"), mcp).unwrap();
+        }
+        let session = r#"[[hooks.SessionStart]]
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "olem hook session-start --host codex"
+"#;
+        fs::write(local.join("config.toml"), format!("{mcp}{session}")).unwrap();
+        let report = run_doctor(&ws, Some(gp.clone())).await.unwrap();
+        let codex = report.hosts.iter().find(|h| h.host == "codex").unwrap();
+        assert!(codex.global_configured && codex.workspace_configured);
+        assert!(!report.healthy);
+        assert!(
+            codex
+                .advisories
+                .iter()
+                .any(|a| a.contains("olem setup --host codex")
+                    && a.contains("SessionStart")
+                    && a.contains("PreCompact"))
+        );
+        assert!(
+            codex
+                .advisories
+                .iter()
+                .any(|a| a.contains("olem install --host codex")
+                    && !a.contains("SessionStart")
+                    && a.contains("PreCompact"))
+        );
+
+        fs::remove_file(gp.codex_dir.join("config.toml")).unwrap();
+        let hooks = local.join("hooks.json");
+        fs::write(
+            &hooks,
+            r#"{"hooks":{"PreCompact":[{"hooks":[
+                {"type":"command","command":"olem hook pre-compact --host codex"}
+            ]}]}}"#,
+        )
+        .unwrap();
+        let report = run_doctor(&ws, Some(gp.clone())).await.unwrap();
+        let codex = report.hosts.iter().find(|h| h.host == "codex").unwrap();
+        assert!(codex.advisories.is_empty(), "{:?}", codex.advisories);
+        fs::write(hooks, "{invalid").unwrap();
+        let report = run_doctor(&ws, Some(gp)).await.unwrap();
+        assert!(!report.healthy);
+        assert!(render_doctor_terminal(&report).contains("hooks.json"));
+    }
+
+    #[tokio::test]
     async fn doctor_reports_pi_health_exposure_and_dual_rules_advisories() {
         let dir = tempdir().unwrap();
         let home = dir.path().join("home");
@@ -645,15 +857,13 @@ mod tests {
 
         let gp = GlobalHostPaths::under_home(&home);
         fs::create_dir_all(&gp.bin_install_dir).unwrap();
-        let bin = gp.bin_install_dir.join(if cfg!(windows) {
-            "olem.exe"
-        } else {
-            "olem"
-        });
+        let bin = gp
+            .bin_install_dir
+            .join(if cfg!(windows) { "olem.exe" } else { "olem" });
         fs::write(&bin, b"fake").unwrap();
 
         // 1. Clean global Pi install -> no exposure/extension advisories
-        install_pi_global(&gp, &bin, OlemMode::Full, false).unwrap();
+        install_pi_global(&gp, &bin, OlemMode::Full, Default::default(), false).unwrap();
         let rep1 = run_doctor(&ws, Some(gp.clone())).await.unwrap();
         let pi1 = rep1.hosts.iter().find(|h| h.host == "pi").unwrap();
         assert!(pi1.detected);
@@ -682,10 +892,14 @@ mod tests {
             olem_binary: bin.clone(),
             repo_root: ws.clone(),
             mode: OlemMode::Full,
+            policy: Default::default(),
             dry_run: false,
         };
         install_claude(&ws_opts).unwrap();
         install_codex(&ws_opts).unwrap();
+        for path in ["CLAUDE.md", "AGENTS.md"] {
+            fs::write(ws.join(path),"<!-- OLEM_MANAGED_START -->\n## Olem Workflow (mode=full, v0.1.12)\n<!-- OLEM_MANAGED_END -->\n").unwrap();
+        }
 
         let rep2 = run_doctor(&ws, Some(gp)).await.unwrap();
         let pi2 = rep2.hosts.iter().find(|h| h.host == "pi").unwrap();

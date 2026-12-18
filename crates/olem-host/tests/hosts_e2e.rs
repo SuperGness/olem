@@ -5,6 +5,7 @@ use olem_host::{
 use olem_proto::OlemMode;
 use serde_json::{Value, json};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tempfile::tempdir;
@@ -95,6 +96,717 @@ async fn send_rpc(
     let n = reader.read_line(&mut resp_line).await.unwrap();
     assert!(n > 0, "MCP server closed stdout unexpectedly");
     serde_json::from_str(resp_line.trim()).expect("valid JSON-RPC response")
+}
+
+fn isolated_command(root: &Path) -> Command {
+    let mut cmd = Command::new(resolve_olem_bin());
+    for name in [
+        "OLEM_SESSION_ID",
+        "PI_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+    ] {
+        cmd.env_remove(name);
+    }
+    let home = root.join(".test-home");
+    cmd.current_dir(root)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+        .env("CODEX_HOME", home.join(".codex"))
+        .env("OLEM_CACHE_DIR", home.join("cache"));
+    cmd
+}
+
+fn hook(root: &Path, host: &str, event: &str, payload: Value) -> (Value, String) {
+    let mut child = isolated_command(root)
+        .args(["hook", event, "--host", host, "--root"])
+        .arg(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "hook {event}: {out:?}");
+    (
+        serde_json::from_slice(&out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+struct McpProbe {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    reader: BufReader<tokio::process::ChildStdout>,
+}
+
+impl McpProbe {
+    async fn start(
+        root: &Path,
+        host: &str,
+        env: &[(&str, &str)],
+        global: bool,
+        direct: bool,
+    ) -> Self {
+        let mut cmd = AsyncCommand::from(isolated_command(root));
+        cmd.args(["mcp", "--host", host, "--mode", "lite"]);
+        if direct {
+            cmd.arg("--direct");
+        }
+        if global {
+            cmd.arg("--global");
+        } else {
+            cmd.arg("--root").arg(root);
+        }
+        let mut child = cmd
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let init = send_rpc(&mut stdin, &mut reader, json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":host,"version":"test"}}
+        })).await;
+        assert!(init["result"].is_object(), "{init}");
+        stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await
+            .unwrap();
+        Self {
+            child,
+            stdin,
+            reader,
+        }
+    }
+
+    async fn call(&mut self, name: &str, args: Value, meta: &Value) -> String {
+        let response = send_rpc(
+            &mut self.stdin,
+            &mut self.reader,
+            json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":name,"arguments":args,"_meta":meta}
+            }),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    async fn read(&mut self, cwd: Option<&Path>, meta: &Value, range: &str, hit: bool) -> String {
+        let mut args = json!({"read_files":[format!("sample.rs:{range}")]});
+        if let Some(cwd) = cwd {
+            args["cwd"] = json!(cwd);
+        }
+        let text = self.call("olem_explore", args, meta).await;
+        assert_eq!(text.contains("[Cache Hit]"), hit, "{range} {meta} {text}");
+        assert_eq!(text.contains("session body long enough"), !hit, "{text}");
+        text
+    }
+
+    async fn close(mut self) {
+        drop(self.stdin);
+        assert!(self.child.wait().await.unwrap().success());
+    }
+}
+
+fn sample_repo(root: &Path) {
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let source: String = (1..=100)
+        .map(|i| format!("// session body long enough for read deduplication {i}\n"))
+        .collect();
+    fs::write(root.join("sample.rs"), source).unwrap();
+}
+
+#[tokio::test]
+async fn pi_reads_follow_only_the_bound_session_in_direct_and_global_modes() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    sample_repo(&root);
+    for (global, bound) in [(false, true), (true, true), (false, false), (true, false)] {
+        let env: &[(&str, &str)] = if bound {
+            &[("OLEM_SESSION_ID", "A")]
+        } else {
+            &[]
+        };
+        let mut mcp = McpProbe::start(&root, "pi", env, global, true).await;
+        for (owner, range, hit) in [
+            (None, "1-20", false),
+            (Some("B"), "1-20", bound),
+            (None, "21-40", false),
+            (Some("A"), "21-40", false),
+        ] {
+            if let Some(owner) = owner {
+                hook(&root, "pi", "clear-reads", json!({"session_id":owner}));
+            }
+            mcp.read(global.then_some(root.as_path()), &Value::Null, range, hit)
+                .await;
+        }
+        mcp.close().await;
+    }
+}
+
+#[tokio::test]
+async fn native_and_anonymous_stdio_reads_deduplicate_until_compaction() {
+    for (host, key) in [
+        ("claude", Some("CLAUDE_CODE_SESSION_ID")),
+        ("claude", Some("CLAUDE_SESSION_ID")),
+        ("codex", Some("CODEX_THREAD_ID")),
+        ("agy", Some("ANTIGRAVITY_CONVERSATION_ID")),
+        ("claude", None),
+        ("codex", None),
+        ("agy", None),
+    ] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        sample_repo(root);
+        let env = key.map(|name| (name, "A")).into_iter().collect::<Vec<_>>();
+        let mut mcp = McpProbe::start(root, host, &env, false, true).await;
+        let compact = |id| {
+            let (event, payload) = if host == "agy" {
+                (
+                    "pre-invocation",
+                    json!({"conversationId":id, "lastUserInput":"/compact"}),
+                )
+            } else {
+                ("pre-compact", json!({"session_id":id}))
+            };
+            assert_eq!(hook(root, host, event, payload).0, json!({}));
+        };
+        mcp.read(None, &Value::Null, "1-20", false).await;
+        if key.is_some() {
+            compact("other");
+        }
+        mcp.read(None, &Value::Null, "1-20", true).await;
+        // An explicit repeat after a cache hit requests the full body.
+        mcp.read(None, &Value::Null, "1-20", false).await;
+        mcp.read(None, &Value::Null, "21-40", false).await;
+        compact("A");
+        mcp.read(None, &Value::Null, "21-40", false).await;
+        mcp.read(None, &Value::Null, "21-40", true).await;
+        mcp.close().await;
+    }
+}
+
+#[tokio::test]
+async fn anonymous_daemon_clients_share_resets_but_not_source_or_progress() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    sample_repo(root);
+    let mut a = McpProbe::start(root, "agy", &[], false, false).await;
+    let mut b = McpProbe::start(root, "agy", &[], false, false).await;
+    for client in [&mut a, &mut b] {
+        client.read(None, &Value::Null, "1-20", false).await;
+        client.read(None, &Value::Null, "1-20", true).await;
+        client.read(None, &Value::Null, "21-40", false).await;
+    }
+    fs::write(root.join("anonymous.rs"), "fn old() {}\n").unwrap();
+    a.call(
+        "olem_apply",
+        json!({
+            "edits":[{"path":"anonymous.rs","target":"fn old() {}","replacement":"fn new() {}"}]
+        }),
+        &Value::Null,
+    )
+    .await;
+    for prompt in ["/compact", "continue"] {
+        let (out, warnings) = hook(
+            root,
+            "agy",
+            "pre-invocation",
+            json!({
+                "conversationId":"conversation-only-known-to-hook","lastUserInput":prompt
+            }),
+        );
+        assert_eq!(out, json!({}), "{warnings}");
+    }
+    for mut client in [a, b] {
+        client.read(None, &Value::Null, "21-40", false).await;
+        client.read(None, &Value::Null, "21-40", true).await;
+        client.close().await;
+    }
+    assert!(
+        isolated_command(root)
+            .arg("stop")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[tokio::test]
+async fn claude_clear_retires_the_original_stdio_identity() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    sample_repo(root);
+    let mut mcp = McpProbe::start(
+        root,
+        "claude",
+        &[("CLAUDE_CODE_SESSION_ID", "old")],
+        false,
+        true,
+    )
+    .await;
+    mcp.read(None, &Value::Null, "1-20", false).await;
+    hook(
+        root,
+        "claude",
+        "session-end",
+        json!({"session_id":"old","reason":"clear"}),
+    );
+    hook(
+        root,
+        "claude",
+        "session-start",
+        json!({"session_id":"new","source":"clear"}),
+    );
+    mcp.read(None, &Value::Null, "1-20", false).await;
+    mcp.read(None, &Value::Null, "1-20", true).await;
+    mcp.read(None, &Value::Null, "21-40", false).await;
+    hook(root, "claude", "pre-compact", json!({"session_id":"new"}));
+    mcp.read(None, &Value::Null, "21-40", false).await;
+    fs::write(root.join("new.rs"), "fn old() {}\n").unwrap();
+    mcp.call(
+        "olem_apply",
+        json!({"edits":[{"path":"new.rs","target":"fn old() {}","replacement":"fn new() {}"}]}),
+        &Value::Null,
+    )
+    .await;
+    let (old, _) = hook(
+        root,
+        "claude",
+        "session-start",
+        json!({"session_id":"old","source":"resume"}),
+    );
+    assert!(
+        !old["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("continuity digest")
+    );
+    mcp.close().await;
+}
+
+#[tokio::test]
+async fn codex_call_metadata_owns_map_progress_and_read_window() {
+    for direct in [true, false] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        sample_repo(root);
+        let (start, _) = hook(
+            root,
+            "codex",
+            "session-start",
+            json!({"session_id":"A","source":"startup"}),
+        );
+        assert!(
+            start["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .contains("[olem L0 map]")
+        );
+        let env: &[(&str, &str)] = if direct {
+            &[]
+        } else {
+            &[("CODEX_THREAD_ID", "parent")]
+        };
+        let mut mcp = McpProbe::start(root, "codex", env, false, direct).await;
+        let a = json!({"threadId":"A","sessionId":"A","windowId":"A:0"});
+        let b = json!({"threadId":"B","sessionId":"A","windowId":"B:0"});
+        let first = mcp.read(None, &a, "1-20", false).await;
+        assert!(!first.contains("[olem L0 map]"), "{first}");
+        hook(
+            root,
+            "codex",
+            "pre-compact",
+            json!({"session_id":"A","agent_id":"B"}),
+        );
+        mcp.read(None, &a, "1-20", true).await;
+        mcp.read(None, &a, "21-40", false).await;
+        let other = mcp.read(None, &b, "21-40", false).await;
+        assert!(other.contains("[olem L0 map]"), "{other}");
+        mcp.read(None, &b, "21-40", true).await;
+        mcp.read(None, &b, "41-60", false).await;
+        let next = json!({"threadId":"B","windowId":"B:1"});
+        mcp.read(None, &next, "41-60", false).await;
+        mcp.read(None, &next, "61-80", false).await;
+        hook(
+            root,
+            "codex",
+            "pre-compact",
+            json!({"session_id":"A","agent_id":"B"}),
+        );
+        mcp.read(None, &next, "61-80", false).await;
+        mcp.read(None, &next, "61-80", true).await;
+        fs::write(root.join("b.rs"), "fn old() {}\n").unwrap();
+        mcp.call(
+            "olem_apply",
+            json!({"edits":[{"path":"b.rs","target":"fn old() {}","replacement":"fn new() {}"}]}),
+            &next,
+        )
+        .await;
+        for id in ["A", "B", "parent"] {
+            let (out, _) = hook(
+                root,
+                "codex",
+                "session-start",
+                json!({"session_id":id, "source":"compact"}),
+            );
+            let body = out["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert_eq!(body.contains("files=[b.rs"), id == "B", "{id}: {body}");
+        }
+        mcp.close().await;
+        if !direct {
+            assert!(
+                isolated_command(root)
+                    .arg("stop")
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn linked_worktrees_follow_the_same_session_reset_in_global_stdio() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("main");
+    let linked = dir.path().join("linked");
+    fs::create_dir(&root).unwrap();
+    sample_repo(&root);
+    for args in [
+        vec!["add", "sample.rs"],
+        vec![
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "base",
+        ],
+        vec![
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    for direct in [true, false] {
+        let mut mcp = McpProbe::start(&root, "pi", &[("OLEM_SESSION_ID", "A")], true, direct).await;
+        for wt in [&root, &linked] {
+            mcp.read(Some(wt), &Value::Null, "1-20", false).await;
+        }
+        hook(
+            &root,
+            "pi",
+            "session-start",
+            json!({"session_id":"A", "source":"compact"}),
+        );
+        for wt in [&linked, &root] {
+            mcp.read(Some(wt), &Value::Null, "1-20", false).await;
+            mcp.read(Some(wt), &Value::Null, "1-20", true).await;
+        }
+        mcp.read(Some(&root), &Value::Null, "41-60", false).await;
+        hook(
+            &linked,
+            "pi",
+            "session-start",
+            json!({"session_id":"A", "source":"tree"}),
+        );
+        mcp.read(Some(&root), &Value::Null, "41-60", false).await;
+        mcp.read(Some(&root), &Value::Null, "41-60", true).await;
+        mcp.close().await;
+        if !direct {
+            assert!(
+                isolated_command(&root)
+                    .arg("stop")
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn damaged_or_locked_progress_never_suppresses_hook_output_or_read_reset() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    sample_repo(root);
+    let repo = olem_proto::discover_repo_fast(root);
+    let cfg = root.join(".claude");
+    fs::create_dir(&cfg).unwrap();
+    fs::write(
+        cfg.join("olem-install.json"),
+        json!({
+            "version":env!("CARGO_PKG_VERSION"),"mode":"full","rules":"prefer","rewrite":false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let owner = json!({"session_id":"A"});
+    let start = || {
+        let (response, warnings) = hook(root, "claude", "session-start", owner.clone());
+        let body = response["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            body.contains("[olem L0 map]") && body.contains("Prefer Olem"),
+            "{body}"
+        );
+        assert!(!body.contains("continuity digest"));
+        warnings
+    };
+    start();
+    let sessions = repo.olem_data_dir().join("sessions");
+    let path = fs::read_dir(&sessions)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    fs::write(&path, "").unwrap();
+    assert!(start().contains("invalid session file"));
+    let repaired: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(repaired["map_delivered"].is_number());
+    let mut mcp = McpProbe::start(
+        root,
+        "claude",
+        &[("CLAUDE_CODE_SESSION_ID", "A")],
+        false,
+        true,
+    )
+    .await;
+    mcp.read(None, &Value::Null, "1-20", false).await;
+    fs::write(&path, "{").unwrap();
+    let (out, warnings) = hook(root, "claude", "pre-compact", owner.clone());
+    assert_eq!(out, json!({}));
+    assert!(warnings.contains("invalid session file"));
+    let repaired: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(repaired["epoch"], 1);
+    mcp.read(None, &Value::Null, "1-20", false).await;
+    mcp.read(None, &Value::Null, "1-20", true).await;
+    mcp.read(None, &Value::Null, "21-40", false).await;
+    let lock = olem_proto::TxLock::acquire(
+        sessions.join("write.lock"),
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(start().contains("timed out acquiring transaction lock"));
+    let (tree, warnings) = hook(
+        root,
+        "pi",
+        "session-start",
+        json!({"session_id":"A","source":"tree"}),
+    );
+    assert!(warnings.contains("timed out acquiring transaction lock"));
+    assert!(
+        tree["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("[olem L0 map]")
+    );
+    assert!(tree["hookSpecificOutput"].get("restartMcp").is_none());
+    let (out, warnings) = hook(root, "claude", "pre-compact", owner.clone());
+    assert_eq!(out, json!({}));
+    assert!(
+        warnings.contains("timed out acquiring transaction lock"),
+        "{warnings}"
+    );
+    mcp.read(None, &Value::Null, "21-40", false).await;
+    mcp.read(None, &Value::Null, "21-40", true).await;
+    drop(lock);
+    mcp.read(None, &Value::Null, "41-60", false).await;
+    let backup = sessions.with_file_name("offline");
+    fs::rename(&sessions, &backup).unwrap();
+    fs::write(&sessions, b"blocked").unwrap();
+    assert!(start().contains("session storage failed"));
+    mcp.read(None, &Value::Null, "41-60", false).await;
+    fs::remove_file(&sessions).unwrap();
+    fs::rename(&backup, &sessions).unwrap();
+    mcp.read(None, &Value::Null, "41-60", false).await;
+    mcp.read(None, &Value::Null, "41-60", true).await;
+    mcp.close().await;
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(start().contains("session storage failed"));
+    assert_eq!(hook(root, "claude", "pre-compact", owner).0, json!({}));
+}
+
+#[test]
+fn corrupt_preferences_are_diagnosed_and_can_be_repaired_without_enabling_rewrites() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    sample_repo(root);
+    let install = || {
+        let out = isolated_command(root)
+            .args(["install", "--host", "claude", "--target-dir"])
+            .arg(root)
+            .arg("--binary")
+            .arg(resolve_olem_bin())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    install();
+    let settings = root.join(".claude/olem-install.json");
+    fs::write(&settings, r#"{"version":"bad"}"#).unwrap();
+    let (pre, err) = hook(
+        root,
+        "claude",
+        "pre-tool-use",
+        json!({
+            "tool_name":"Bash", "tool_input":{"command":"cargo test"}
+        }),
+    );
+    assert_eq!(pre, json!({}));
+    assert!(err.contains("olem-install.json"));
+    let (start, err) = hook(root, "claude", "session-start", json!({"session_id":"A"}));
+    assert!(
+        start["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("[olem L0 map]")
+    );
+    assert!(err.contains("olem-install.json"));
+    let doctor = isolated_command(root)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(doctor.status.success(), "{doctor:?}");
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(report["healthy"], false);
+    let hosts = report["hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 5);
+    let claude = hosts.iter().find(|h| h["host"] == "claude").unwrap();
+    assert!(
+        claude["advisories"]
+            .to_string()
+            .contains("olem-install.json")
+    );
+    assert!(report["repository"].is_object());
+    install();
+    let repaired: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
+    assert_eq!(repaired["rewrite"], false);
+    assert_eq!(repaired["rules"], "prefer");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn precompact_resets_active_reads_when_the_sessions_directory_becomes_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    sample_repo(root);
+    let repo = olem_proto::discover_repo_fast(root);
+    let sessions = repo.olem_data_dir().join("sessions");
+    let mut mcp = McpProbe::start(
+        root,
+        "claude",
+        &[("CLAUDE_CODE_SESSION_ID", "A")],
+        false,
+        true,
+    )
+    .await;
+    mcp.read(None, &Value::Null, "1-20", false).await;
+    let original = fs::metadata(&sessions).unwrap().permissions();
+    fs::set_permissions(&sessions, fs::Permissions::from_mode(0o555)).unwrap();
+    let (out, _) = hook(root, "claude", "pre-compact", json!({"session_id":"A"}));
+    assert_eq!(out, json!({}));
+    mcp.read(None, &Value::Null, "1-20", false).await;
+    fs::set_permissions(&sessions, original).unwrap();
+    mcp.read(None, &Value::Null, "1-20", true).await;
+    mcp.close().await;
+}
+
+#[test]
+fn gc_preserves_successful_results_when_session_storage_is_unavailable() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    sample_repo(root);
+    let repo = olem_proto::discover_repo_fast(root);
+    fs::create_dir_all(repo.olem_data_dir()).unwrap();
+    fs::write(repo.olem_data_dir().join("sessions"), "blocked").unwrap();
+    let out = isolated_command(root).arg("gc").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["verify_cache"].is_object());
+    assert!(report.get("store").is_some());
+    assert!(
+        report["sessions_error"]
+            .as_str()
+            .unwrap()
+            .contains("sessions"),
+        "{report}"
+    );
+    assert!(report.get("sessions_removed").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn global_setup_preserves_a_stable_symlink_only_for_the_selected_binary() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("Cellar/olem/1/bin")).unwrap();
+    fs::create_dir(root.join("bin")).unwrap();
+    let versioned = "Cellar/olem/1/bin/olem";
+    fs::write(root.join(versioned), b"selected").unwrap();
+    fs::write(root.join("custom-olem"), b"custom").unwrap();
+    std::os::unix::fs::symlink(root.join(versioned), root.join("bin/olem")).unwrap();
+    for (selected, expected) in [(versioned, "bin/olem"), ("custom-olem", "custom-olem")] {
+        let out = isolated_command(&root)
+            .env("PATH", "bin:/usr/bin:/bin")
+            .args(["setup", "--host", "codex", "--binary", selected])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let cfg = root.join(".test-home/.codex");
+        let toml = fs::read_to_string(cfg.join("config.toml")).unwrap();
+        let (command, _) = olem_host::installer::codex_toml_extract_olem_cmd_args(&toml).unwrap();
+        assert_eq!(Path::new(&command), root.join(expected));
+        let hooks = fs::read_to_string(cfg.join("hooks.json")).unwrap();
+        assert!(hooks.contains(&command), "{hooks}");
+    }
 }
 
 async fn verify_host_mcp_five_tools(
@@ -343,6 +1055,7 @@ async fn all_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
         olem_binary: olem_bin.clone(),
         repo_root: claude_repo.clone(),
         mode: OlemMode::Full,
+        policy: Default::default(),
         dry_run: false,
     })
     .unwrap();
@@ -367,6 +1080,7 @@ async fn all_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
         olem_binary: olem_bin.clone(),
         repo_root: codex_repo.clone(),
         mode: OlemMode::Full,
+        policy: Default::default(),
         dry_run: false,
     })
     .unwrap();
@@ -382,6 +1096,7 @@ async fn all_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
         olem_binary: olem_bin.clone(),
         repo_root: agy_repo.clone(),
         mode: OlemMode::Full,
+        policy: Default::default(),
         dry_run: false,
     })
     .unwrap();
@@ -406,6 +1121,7 @@ async fn all_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
         olem_binary: olem_bin.clone(),
         repo_root: dsh_repo.clone(),
         mode: OlemMode::Full,
+        policy: Default::default(),
         dry_run: false,
     })
     .unwrap();
@@ -452,17 +1168,25 @@ async fn all_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
         olem_binary: olem_bin.clone(),
         repo_root: pi_repo.clone(),
         mode: OlemMode::Full,
+        policy: Default::default(),
         dry_run: false,
     })
     .unwrap();
-    let pi_mcp: Value =
-        serde_json::from_str(&fs::read_to_string(pi_repo.join(".pi/mcp.json")).unwrap()).unwrap();
-    assert_eq!(
-        pi_mcp["mcpServers"]["olem"]["exposure"].as_str(),
-        Some("direct")
-    );
-    let p_bin = pi_mcp["mcpServers"]["olem"]["command"].as_str().unwrap();
-    let p_args: Vec<String> = pi_mcp["mcpServers"]["olem"]["args"]
+    let extension = fs::read_to_string(pi_repo.join(".pi/extensions/olem.ts")).unwrap();
+    let config: Value = serde_json::from_str(
+        extension
+            .lines()
+            .nth(1)
+            .unwrap()
+            .strip_prefix("const CONFIG = ")
+            .unwrap()
+            .trim_end_matches(';'),
+    )
+    .unwrap();
+    let server = &config["server"];
+    assert_eq!(server["exposure"].as_str(), Some("direct"));
+    let p_bin = server["command"].as_str().unwrap();
+    let p_args: Vec<String> = server["args"]
         .as_array()
         .unwrap()
         .iter()
@@ -485,11 +1209,10 @@ fn antigravity_pre_invocation_compact_flow_and_codex_exec_slice_cli() {
     // Seed continuity ledger file so post-compact injection has real digest content
     let repo_id = olem_proto::discover_repo(&root);
     fs::create_dir_all(repo_id.olem_data_dir()).unwrap();
-    fs::write(
-        repo_id.continuity_path(),
-        "apply committed src/dto.rs\nverify passed affected\n",
-    )
-    .unwrap();
+    let session = olem_host::session::Session::new(&repo_id, "agy", "conv-1");
+    session
+        .record(0, None, "apply committed src/dto.rs")
+        .unwrap();
 
     let run_pre_inv = |stdin_json: &str| -> String {
         let mut child = Command::new(&olem_bin)
@@ -522,14 +1245,14 @@ fn antigravity_pre_invocation_compact_flow_and_codex_exec_slice_cli() {
     .to_string();
     let r_compact = run_pre_inv(&compact_payload);
     assert_eq!(r_compact, "{}");
-    assert!(repo_id.compact_flag_path().exists());
+    assert_eq!(session.epoch().unwrap(), 1);
 
     // 2. Empty-input subagent turn MUST skip without consuming marker!
     let r_subagent = run_pre_inv(r#"{"lastUserInput":"","invocationNum":2}"#);
     assert_eq!(r_subagent, "{}");
-    assert!(
-        repo_id.compact_flag_path().exists(),
-        "empty-input subagent MUST NOT consume post-compact continuity marker"
+    assert_eq!(
+        run_pre_inv(r#"{"lastUserInput":"normal","conversationId":"conv-2"}"#),
+        "{}"
     );
 
     // 3. Next non-empty user turn consumes marker and injects continuity digest via Antigravity `injectSteps`!
@@ -548,7 +1271,7 @@ fn antigravity_pre_invocation_compact_flow_and_codex_exec_slice_cli() {
         .expect("expected Antigravity PreInvocation injectSteps systemMessage");
     assert!(ctx.contains("[olem continuity digest]"));
     assert!(ctx.contains("apply committed src/dto.rs"));
-    assert!(!repo_id.compact_flag_path().exists());
+    assert_eq!(run_pre_inv(&next_payload), "{}");
 
     // 4. Codex CLI fallback `olem exec-slice` returns valid backward slice JSON!
     let slice_out = Command::new(&olem_bin)
@@ -573,11 +1296,10 @@ fn pi_hooks_handle_session_start_lowercase_bash_rewrite_clear_reads_and_compact(
 
     let repo_id = olem_proto::discover_repo(&root);
     fs::create_dir_all(repo_id.olem_data_dir()).unwrap();
-    fs::write(
-        repo_id.continuity_path(),
-        "apply committed src/dto.rs\nverify passed affected\n",
-    )
-    .unwrap();
+    let session = olem_host::session::Session::new(&repo_id, "pi", "pi-sess-1");
+    session
+        .record(0, None, "apply committed src/dto.rs")
+        .unwrap();
 
     let run_pi_hook = |event: &str, stdin_json: &str| -> String {
         let mut child = Command::new(&olem_bin)
@@ -635,18 +1357,24 @@ fn pi_hooks_handle_session_start_lowercase_bash_rewrite_clear_reads_and_compact(
         &json!({ "cwd": root.to_string_lossy(), "session_id": "pi-sess-1" }).to_string(),
     );
     assert_eq!(clear_out, "{}");
-    assert!(
-        !repo_id.compact_flag_path().exists(),
-        "clear-reads must not arm post-compact continuity flag"
+    assert_eq!(session.epoch().unwrap(), 1);
+    assert_eq!(
+        session
+            .start(olem_host::session::StartKind::Restore)
+            .unwrap(),
+        ""
     );
+    session
+        .record(2, None, "apply committed src/dto.rs")
+        .unwrap();
 
-    // 4. PreCompact + compact SessionStart injects continuity digest
+    // A cancelled Pi compaction has no persistent effects.
     let pc_out = run_pi_hook(
         "pre-compact",
         &json!({ "cwd": root.to_string_lossy(), "session_id": "pi-sess-1" }).to_string(),
     );
     assert_eq!(pc_out, "{}");
-    assert!(repo_id.compact_flag_path().exists());
+    assert_eq!(session.epoch().unwrap(), 2);
 
     let compact_start = run_pi_hook(
         "session-start",
@@ -663,5 +1391,5 @@ fn pi_hooks_handle_session_start_lowercase_bash_rewrite_clear_reads_and_compact(
         .expect("expected post-compact additionalContext for Pi");
     assert!(ctx.contains("[olem continuity digest]"));
     assert!(ctx.contains("apply committed src/dto.rs"));
-    assert!(!repo_id.compact_flag_path().exists());
+    assert_eq!(session.epoch().unwrap(), 3);
 }

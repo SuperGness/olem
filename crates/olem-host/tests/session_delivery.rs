@@ -236,6 +236,35 @@ async fn attachment_acknowledges_disjoint_visible_lines_only_within_the_response
 }
 
 #[tokio::test]
+async fn late_ack_and_stale_request_cannot_restore_previous_context() {
+    let server = Server::start().await;
+    let request = |epoch, start| {
+        let mut req = read("branch", start);
+        let DaemonRequest::ExploreSession { request, .. } = &mut req else {
+            unreachable!()
+        };
+        request.read_context = olem_proto::ReadContext::Bound(epoch);
+        req
+    };
+    let mut stream = IpcStream::connect(&server.endpoint).await.unwrap();
+    let old = request(1, 1);
+    let mut response = exchange(&mut stream, &old).await;
+    let ack = response.take_explore_ack(&old).unwrap();
+    assert!(!source(response).cache_hit);
+    assert!(!source(server.send(&request(2, 21)).await).cache_hit);
+    assert!(matches!(
+        exchange(&mut stream, &ack).await,
+        DaemonResponse::SessionAck { .. }
+    ));
+    assert!(!source(server.send(&request(2, 1)).await).cache_hit);
+    assert!(!source(server.send(&request(1, 21)).await).cache_hit);
+    assert!(source(server.send(&request(2, 21)).await).cache_hit);
+    assert!(!source(server.send(&request(1, 41)).await).cache_hit);
+    assert!(!source(server.send(&request(2, 41)).await).cache_hit);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn clearing_or_detaching_invalidates_pending_source() {
     let server = Server::start().await;
     for sid in ["clear", "detach"] {
@@ -244,7 +273,6 @@ async fn clearing_or_detaching_invalidates_pending_source() {
             let req = DaemonRequest::ClearSessionReads {
                 session_id: Some(sid.into()),
                 worktree_root: None,
-                caller_parent_pid: None,
                 drop_spans: Vec::new(),
             };
             assert!(matches!(
@@ -278,8 +306,6 @@ async fn pooled_and_synchronous_clients_consume_receipts_and_plain_explore_needs
         None,
         "pool".into(),
         None,
-        None,
-        None,
     );
     let req = read("pool", 1);
     assert!(!source(client.send(&req).await.unwrap()).cache_hit);
@@ -310,15 +336,7 @@ async fn missing_receipt_keeps_the_decoded_response_without_replay() {
     let root = dir.path().canonicalize().unwrap();
     let endpoint = olem_proto::discover_repo(&root).default_ipc_endpoint();
     let mut listener = IpcListener::bind(&endpoint).unwrap();
-    let client = DaemonSessionClient::new(
-        root,
-        endpoint.clone(),
-        None,
-        "lost".into(),
-        None,
-        None,
-        None,
-    );
+    let client = DaemonSessionClient::new(root, endpoint.clone(), None, "lost".into(), None);
     let task = tokio::spawn(async move {
         let mut stream = listener.accept().await.unwrap();
         let req = read_ipc_frame_async(&mut stream, MAX_IPC_REQUEST_BYTES)

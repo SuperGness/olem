@@ -219,8 +219,20 @@ pub enum ExploreQuery {
     },
 }
 
+/// The MCP adapter supplies this for both explicit and automatically attached reads.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadContext {
+    #[default]
+    Connection,
+    Bound(u64),
+    Unbound,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExploreRequest {
+    #[serde(default)]
+    pub read_context: ReadContext,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_root: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1416,10 +1428,6 @@ pub enum DaemonRequest {
         worktree_root: PathBuf,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_pid: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        parent_pid: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        host_session_id: Option<String>,
     },
     DetachSession {
         session_id: String,
@@ -1429,8 +1437,6 @@ pub enum DaemonRequest {
         session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree_root: Option<PathBuf>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        caller_parent_pid: Option<u32>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         drop_spans: Vec<(String, usize, usize)>,
     },
@@ -1477,7 +1483,7 @@ pub enum DaemonRequest {
     CodeMode(CodeModeRequest),
 }
 
-pub const DAEMON_PROTOCOL_VERSION: u32 = 3;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DaemonDiagnostics {
@@ -1671,7 +1677,6 @@ mod file_edit_inference_tests {
         let with_spans = DaemonRequest::ClearSessionReads {
             session_id: Some("s1".into()),
             worktree_root: None,
-            caller_parent_pid: None,
             drop_spans: vec![("src/lib.rs".into(), 10, 42)],
         };
         let rt: DaemonRequest =

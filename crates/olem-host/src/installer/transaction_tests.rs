@@ -7,6 +7,7 @@ fn options(root: &Path) -> InstallOptions {
         olem_binary: root.join("unused-olem"),
         repo_root: root.to_path_buf(),
         mode: OlemMode::Full,
+        policy: InstallPolicy::default(),
         dry_run: false,
     }
 }
@@ -42,21 +43,24 @@ fn installer_transaction_codex_keeps_legacy_skills_when_hooks_are_invalid() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let config = arrange(root, ".codex/config.toml", "model = 'gpt-5'\n");
-    let skill = arrange(root, ".agents/skills/olem/nested/SKILL.md", "old skill");
+    let old_skill = skill_md(OlemMode::Lite, false);
+    let skill = arrange(root, ".agents/skills/olem/SKILL.md", &old_skill);
+    let user = arrange(root, ".agents/skills/olem/nested/SKILL.md", "user skill");
     let hooks = arrange(root, ".codex/hooks.json", r#"{"hooks":[]}"#);
 
     let error = install_codex(&options(root)).unwrap_err();
     assert!(format!("{error:#}").contains("must be a JSON object"));
     assert_eq!(fs::read_to_string(&config).unwrap(), "model = 'gpt-5'\n");
-    assert_eq!(fs::read_to_string(&skill).unwrap(), "old skill");
+    assert_eq!(fs::read_to_string(&skill).unwrap(), old_skill);
     assert!(!root.join("AGENTS.md").exists());
     assert!(!root.join(".codex/config.toml.olem.bak").exists());
 
     fs::write(hooks, "{}").unwrap();
     let report = install_codex(&options(root)).unwrap();
-    assert_eq!(report.actions[0].path, root.join(".agents/skills/olem"));
+    assert_eq!(report.actions[0].path, skill);
     assert!(report.actions[0].applied);
     assert!(!skill.exists());
+    assert_eq!(fs::read_to_string(user).unwrap(), "user skill");
     assert!(codex_config_has_olem(&config));
     assert_eq!(
         fs::read_to_string(root.join(".codex/config.toml.olem.bak")).unwrap(),
@@ -99,6 +103,7 @@ fn installer_transaction_global_dsh_preserves_earlier_profile_on_late_read_error
         &paths,
         &options(root).olem_binary,
         OlemMode::Full,
+        Default::default(),
         None,
         false,
     )

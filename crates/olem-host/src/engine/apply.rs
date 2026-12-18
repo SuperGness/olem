@@ -863,7 +863,6 @@ impl OlemEngine {
                         resp.error = merge_optional_errors(resp.error.take(), Some(warning));
                     }
                 }
-                record_apply_continuity(&wt_repo, &resp);
 
                 // Release both cross-process TxLock and tx_mutex before spawning background
                 // receipt backfill or semantic warmup tasks.
@@ -1360,7 +1359,6 @@ impl OlemEngine {
         cancel_state: Option<Arc<AtomicU8>>,
     ) -> Result<ApplyResponse> {
         let root = self.resolve_root(req.worktree_root.as_ref())?;
-        let wt_repo = discover_repo(&root);
         let verify_scope = req.verify;
 
         let (op_id, mut resp, post_apply_hashes, was_reused) = self
@@ -1476,7 +1474,6 @@ impl OlemEngine {
                 pure_verify_error,
                 merge_optional_errors(commit_warning, persist_warn),
             );
-            record_apply_continuity(&wt_repo, &resp);
         }
 
         Ok(resp)

@@ -495,6 +495,7 @@ where
                         continue;
                     }
                 };
+                let meta = params_map.remove("_meta").unwrap_or(Value::Null);
                 if needs_initial_roots_fetch.swap(false, Ordering::AcqRel) {
                     trigger_roots_refresh(framing);
                 }
@@ -506,7 +507,9 @@ where
                 let mut tasks = active_tasks.lock().await;
                 let join = tokio::spawn(async move {
                     let _in_flight_until_queued = outer_in_flight;
-                    let outcome = srv.handle_tool_call(&tool_name, args).await;
+                    let outcome = srv
+                        .handle_tool_call_with_meta(&tool_name, args, &meta)
+                        .await;
                     let resp = match outcome {
                         McpCallOutcome::Ok(text) => jsonrpc_ok(
                             id,
@@ -775,8 +778,6 @@ mod tests {
                 fake_home.clone(),
                 None,
                 "mcp-roots-test".into(),
-                None,
-                None,
                 None,
                 olem_proto::OlemMode::Full,
                 olem_proto::HostKind::Agy,

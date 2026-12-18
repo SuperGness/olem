@@ -162,8 +162,6 @@ async fn dual_mcp_sessions_isolate_reads_and_mixed_explore_preserves_query_indic
                 session_id: sid.into(),
                 worktree_root: root.clone(),
                 client_pid: None,
-                parent_pid: None,
-                host_session_id: None,
             },
         )
         .await
@@ -607,7 +605,7 @@ mod tests {
     assert_eq!(replay_resp.edit_status, EditStatus::Committed);
     assert_eq!(replay_resp.op_id.as_deref(), Some("op-timeout-test-1"));
 
-    // 2. Low #1: Two MCP sessions read same file -> PreCompact with opaque host UUID clears ONLY session A;
+    // 2. Low #1: Two MCP sessions read same file -> a reset addressed to the internal connection clears ONLY session A;
     //    session B MUST keep its `[Cache Hit]`!
     for sid in ["mcp-sess-1", "mcp-sess-2"] {
         let _ = DaemonClient::send(
@@ -616,8 +614,6 @@ mod tests {
                 session_id: sid.into(),
                 worktree_root: root.clone(),
                 client_pid: Some(std::process::id()),
-                parent_pid: None,
-                host_session_id: None,
             },
         )
         .await
@@ -642,9 +638,8 @@ mod tests {
     let _ = DaemonClient::send(
         &sock,
         &DaemonRequest::ClearSessionReads {
-            session_id: Some("host-uuid-alpha".into()),
+            session_id: Some("mcp-sess-1".into()),
             worktree_root: Some(root.clone()),
-            caller_parent_pid: None,
             drop_spans: Vec::new(),
         },
     )

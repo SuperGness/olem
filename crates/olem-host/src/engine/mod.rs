@@ -494,14 +494,11 @@ type ReadHistory = HashMap<ReadKey, Vec<ReadSpanRecord>>;
 
 #[derive(Default)]
 struct SessionReadState {
-    created_seq: u64,
+    context_epoch: u64,
     call_seq: u64,
     clear_epoch: u64,
     last_active_secs: u64,
     worktree_root: Option<PathBuf>,
-    client_pid: Option<u32>,
-    parent_pid: Option<u32>,
-    host_session_alias: Option<String>,
     entries: ReadHistory,
     last_hits: ReadRanges,
 }
@@ -528,18 +525,15 @@ impl SessionReadState {
 }
 
 struct SessionShard {
-    created_seq: u64,
     last_active_secs: AtomicU64,
     state: Mutex<SessionReadState>,
 }
 
 impl SessionShard {
-    fn new(created_seq: u64, now: u64) -> Self {
+    fn new(now: u64) -> Self {
         Self {
-            created_seq,
             last_active_secs: AtomicU64::new(now),
             state: Mutex::new(SessionReadState {
-                created_seq,
                 last_active_secs: now,
                 ..Default::default()
             }),
@@ -549,7 +543,6 @@ impl SessionShard {
 
 #[derive(Default)]
 struct SessionReadRegistry {
-    next_created_seq: u64,
     sessions: HashMap<String, Arc<SessionShard>>,
 }
 
@@ -1119,8 +1112,7 @@ impl OlemEngine {
         if let Some(existing) = guard.sessions.get(session_key) {
             return Arc::clone(existing);
         }
-        guard.next_created_seq += 1;
-        let shard = Arc::new(SessionShard::new(guard.next_created_seq, now));
+        let shard = Arc::new(SessionShard::new(now));
         guard
             .sessions
             .insert(session_key.to_string(), Arc::clone(&shard));
@@ -1257,14 +1249,7 @@ impl OlemEngine {
         }
     }
 
-    pub fn register_session_meta(
-        &self,
-        session_id: &str,
-        worktree_root: &Path,
-        client_pid: Option<u32>,
-        parent_pid: Option<u32>,
-        host_session_id: Option<String>,
-    ) {
+    pub fn register_session_meta(&self, session_id: &str, worktree_root: &Path) {
         let canon_wt =
             fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
         let now = now_secs();
@@ -1274,121 +1259,22 @@ impl OlemEngine {
         sess.expire_reads(now);
         sess.last_active_secs = now;
         sess.worktree_root = Some(canon_wt);
-        if client_pid.is_some() {
-            sess.client_pid = client_pid;
-        }
-        if parent_pid.is_some() {
-            sess.parent_pid = parent_pid;
-        }
-        if host_session_id.is_some() {
-            sess.host_session_alias = host_session_id;
-        }
     }
 
     pub fn remove_session(&self, session_id: &str) {
         self.read_dedup.lock().sessions.remove(session_id);
     }
 
+    /// Explicit administrative reset, never used to resolve host hooks.
     pub fn clear_session_reads(&self, worktree_root: Option<&Path>) {
-        self.clear_session_reads_scoped(None, worktree_root, None);
+        for shard in self.read_dedup.lock().sessions.values() {
+            shard.state.lock().clear_reads(worktree_root);
+        }
     }
 
-    pub fn clear_session_reads_scoped(
-        &self,
-        session_id: Option<&str>,
-        worktree_root: Option<&Path>,
-        caller_parent_pid: Option<u32>,
-    ) {
-        let canon_wt =
-            worktree_root.map(|wt| fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf()));
-        let clear_one = |sess: &mut SessionReadState| sess.clear_reads(canon_wt.as_deref());
-        let matches_wt = |sess: &SessionReadState| -> bool {
-            canon_wt.as_ref().is_none_or(|cwt| {
-                sess.worktree_root.as_deref() == Some(cwt.as_path())
-                    || sess.entries.keys().any(|(p, _)| p.starts_with(cwt))
-            })
-        };
-        let unique_pid_match =
-            |shards: &[&Arc<SessionShard>], ppid: u32| -> Option<Arc<SessionShard>> {
-                let mut found: Option<Arc<SessionShard>> = None;
-                for shard in shards {
-                    let sess = shard.state.lock();
-                    if matches_wt(&sess)
-                        && (sess.parent_pid == Some(ppid) || sess.client_pid == Some(ppid))
-                    {
-                        if found.is_some() {
-                            return None;
-                        }
-                        found = Some(Arc::clone(shard));
-                    }
-                }
-                found
-            };
-
-        if let Some(sid) = session_id {
-            if let Some(shard) = self.session_shard_get(sid) {
-                clear_one(&mut shard.state.lock());
-                return;
-            }
-            let snapshot: Vec<(String, Arc<SessionShard>)> = self
-                .read_dedup
-                .lock()
-                .sessions
-                .iter()
-                .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                .collect();
-            for (_, shard) in &snapshot {
-                let mut sess = shard.state.lock();
-                if sess.host_session_alias.as_deref() == Some(sid) {
-                    clear_one(&mut sess);
-                    return;
-                }
-            }
-            let refs: Vec<&Arc<SessionShard>> = snapshot.iter().map(|(_, s)| s).collect();
-            if let Some(ppid) = caller_parent_pid
-                && let Some(target) = unique_pid_match(&refs, ppid)
-            {
-                let mut sess = target.state.lock();
-                sess.host_session_alias = Some(sid.to_string());
-                clear_one(&mut sess);
-                return;
-            }
-            let mut best_non_default: Option<(u64, Arc<SessionShard>)> = None;
-            let mut best_any: Option<(u64, Arc<SessionShard>)> = None;
-            for (k, shard) in &snapshot {
-                let sess = shard.state.lock();
-                if !matches_wt(&sess) || sess.host_session_alias.is_some() {
-                    continue;
-                }
-                let seq = sess.created_seq.max(shard.created_seq);
-                if k != DEFAULT_SESSION_ID
-                    && best_non_default.as_ref().is_none_or(|(b, _)| seq < *b)
-                {
-                    best_non_default = Some((seq, Arc::clone(shard)));
-                }
-                if best_any.as_ref().is_none_or(|(b, _)| seq < *b) {
-                    best_any = Some((seq, Arc::clone(shard)));
-                }
-            }
-            if let Some((_, target)) = best_non_default.or(best_any) {
-                let mut sess = target.state.lock();
-                sess.host_session_alias = Some(sid.to_string());
-                clear_one(&mut sess);
-            }
-            return;
-        }
-
-        let snapshot: Vec<Arc<SessionShard>> =
-            self.read_dedup.lock().sessions.values().cloned().collect();
-        let refs: Vec<&Arc<SessionShard>> = snapshot.iter().collect();
-        if let Some(ppid) = caller_parent_pid
-            && let Some(target) = unique_pid_match(&refs, ppid)
-        {
-            clear_one(&mut target.state.lock());
-            return;
-        }
-        for shard in snapshot {
-            clear_one(&mut shard.state.lock());
+    pub fn clear_session_reads_scoped(&self, session_id: &str, worktree_root: Option<&Path>) {
+        if let Some(shard) = self.session_shard_get(session_id) {
+            shard.state.lock().clear_reads(worktree_root);
         }
     }
 
@@ -1401,66 +1287,6 @@ impl OlemEngine {
         unregister_live_engine_instance(&self.runtime_instance_id);
         self.store.shutdown().await;
     }
-}
-
-fn record_apply_continuity(wt_repo: &RepoIdentity, resp: &ApplyResponse) {
-    let file_notes: Vec<String> = resp
-        .files
-        .iter()
-        .take(8)
-        .map(|f| {
-            if f.changed_ranges.is_empty() {
-                f.path.clone()
-            } else {
-                format!("{}({})", f.path, f.changed_ranges.join(","))
-            }
-        })
-        .collect();
-    let mut note = format!(
-        "apply status={:?} verify={:?} files=[{}]",
-        resp.edit_status,
-        resp.verify_status,
-        file_notes.join(", ")
-    );
-    if !resp.failed_files.is_empty() {
-        let failed: Vec<&str> = resp
-            .failed_files
-            .iter()
-            .take(4)
-            .map(|f| f.path.as_str())
-            .collect();
-        note.push_str(&format!(" failed=[{}]", failed.join(", ")));
-    }
-    append_continuity_entry(wt_repo, &note);
-}
-
-fn append_continuity_entry(repo: &RepoIdentity, line: &str) {
-    const MAX_LINES: usize = 12;
-    const MAX_BYTES: usize = 780;
-    let path = repo.continuity_path();
-    let Some(parent) = path.parent() else { return };
-    let _ = fs::create_dir_all(parent);
-    let mut lines: Vec<String> = fs::read_to_string(&path)
-        .ok()
-        .map(|s| s.lines().map(str::to_string).collect())
-        .unwrap_or_default();
-    lines.push(line.replace('\n', " "));
-    if lines.len() > MAX_LINES {
-        lines.drain(0..lines.len() - MAX_LINES);
-    }
-    let mut joined = lines.join("\n");
-    while joined.len() > MAX_BYTES && lines.len() > 1 {
-        lines.remove(0);
-        joined = lines.join("\n");
-    }
-    if joined.len() > MAX_BYTES {
-        let mut cut = MAX_BYTES;
-        while cut > 0 && !joined.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        joined.truncate(cut);
-    }
-    let _ = fs::write(&path, format!("{joined}\n"));
 }
 
 fn strip_copied_range_affixes(mut cur: &str) -> &str {

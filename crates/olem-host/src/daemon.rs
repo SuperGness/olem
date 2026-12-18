@@ -578,9 +578,13 @@ impl DaemonServer {
                     };
                     if maint_due {
                         let store = engine.store.clone();
+                        let repo = engine.repo.clone();
                         if maintenance.start(async move {
                             let _ = store.maintain_retention_default().await;
-                            let _ = tokio::task::spawn_blocking(olem_verify::gc_verify_cache_default).await;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                crate::session::gc_if_due(&repo);
+                                olem_verify::gc_verify_cache_default()
+                            }).await;
                         }) {
                             last_maintenance = now;
                         }
@@ -1018,18 +1022,10 @@ async fn handle_connection(
                         session_id,
                         worktree_root,
                         client_pid,
-                        parent_pid,
-                        host_session_id,
                     } => match engine.validate_worktree_root(&worktree_root) {
                         Ok(valid_wt) => {
                             conn_session_id = Some(session_id.clone());
-                            engine.register_session_meta(
-                                &session_id,
-                                &valid_wt,
-                                client_pid,
-                                parent_pid,
-                                host_session_id,
-                            );
+                            engine.register_session_meta(&session_id, &valid_wt);
                             let mut g = sessions.lock();
                             g.insert(
                                 session_id,
@@ -1076,7 +1072,6 @@ async fn handle_connection(
                     DaemonRequest::ClearSessionReads {
                         session_id,
                         worktree_root,
-                        caller_parent_pid,
                         drop_spans,
                     } => {
                         let valid_wt = match worktree_root {
@@ -1099,12 +1094,8 @@ async fn handle_connection(
                                     valid_wt.as_deref().unwrap_or(&engine.repo.worktree_root);
                                 engine.drop_session_read_spans(root_ref, sid, &drop_spans);
                             }
-                        } else {
-                            engine.clear_session_reads_scoped(
-                                session_id.as_deref(),
-                                valid_wt.as_deref(),
-                                caller_parent_pid,
-                            );
+                        } else if let Some(sid) = session_id.as_deref().or(conn_session_id.as_deref()) {
+                            engine.clear_session_reads_scoped(sid, valid_wt.as_deref());
                         }
                         DaemonResponse::ReadsCleared
                     }
@@ -2202,8 +2193,6 @@ pub struct DaemonSessionClient {
     pub olem_bin: Option<PathBuf>,
     pub session_id: String,
     pub client_pid: Option<u32>,
-    pub parent_pid: Option<u32>,
-    pub host_session_id: Option<String>,
     recovery: Arc<ConnectionRecovery>,
     endpoint_cache: Arc<Lock<Option<CachedEndpoint>>>,
     idle_stream: Arc<Lock<Option<PooledIpcStream>>>,
@@ -2216,8 +2205,6 @@ impl DaemonSessionClient {
         olem_bin: Option<PathBuf>,
         session_id: String,
         client_pid: Option<u32>,
-        parent_pid: Option<u32>,
-        host_session_id: Option<String>,
     ) -> Self {
         Self {
             root,
@@ -2225,8 +2212,6 @@ impl DaemonSessionClient {
             olem_bin,
             session_id,
             client_pid,
-            parent_pid,
-            host_session_id,
             recovery: Arc::new(ConnectionRecovery::default()),
             endpoint_cache: Arc::new(Lock::new(None)),
             idle_stream: Arc::new(Lock::new(None)),
@@ -2441,8 +2426,6 @@ impl DaemonSessionClient {
                                 session_id: self.session_id.clone(),
                                 worktree_root: self.root.clone(),
                                 client_pid: self.client_pid,
-                                parent_pid: self.parent_pid,
-                                host_session_id: self.host_session_id.clone(),
                             };
                             match DaemonClient::send(&active_ep, &attach).await? {
                                 DaemonResponse::SessionAck { .. } => {
@@ -2505,8 +2488,7 @@ mod tests {
         let root = dir.path().to_path_buf();
         let endpoint = olem_proto::discover_repo(&root).default_ipc_endpoint();
         let mut listener = IpcListener::bind(&endpoint).unwrap();
-        let client =
-            DaemonSessionClient::new(root, endpoint, None, "test".into(), None, None, None);
+        let client = DaemonSessionClient::new(root, endpoint, None, "test".into(), None);
         let server = tokio::spawn(async move {
             let mut socket = listener.accept().await.unwrap();
             read_ipc_frame_async(&mut socket, MAX_IPC_REQUEST_BYTES)

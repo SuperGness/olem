@@ -83,7 +83,7 @@ impl ConfigFile {
 
 struct FileUpdate {
     file: ConfigFile,
-    updated: Vec<u8>,
+    updated: Option<Vec<u8>>,
     permissions: Option<Permissions>,
 }
 
@@ -92,7 +92,17 @@ impl FileUpdate {
         let path = &self.file.path;
         create_parent(parent_dir(path), created_dirs)
             .with_context(|| format!("failed to create parent directory for {}", path.display()))?;
-        replace_file(path, &self.updated, self.permissions.as_ref(), || {
+        let Some(updated) = &self.updated else {
+            ensure!(
+                Snapshot::read(path)? == self.file.snapshot,
+                "configuration at {} changed during installation",
+                path.display()
+            );
+            let perms = fs::symlink_metadata(path)?.permissions();
+            fs::remove_file(path)?;
+            return Ok(perms);
+        };
+        replace_file(path, updated, self.permissions.as_ref(), || {
             ensure!(
                 Snapshot::read(path)? == self.file.snapshot,
                 "configuration at {} changed during installation",
@@ -109,11 +119,18 @@ impl FileUpdate {
         }
         let verify = || {
             let current = Snapshot::read(path)?;
+            let Some(updated) = &self.updated else {
+                ensure!(
+                    current.contents.is_none() && current.symlink.is_none(),
+                    "file {} recreated before rollback",
+                    path.display()
+                );
+                return Ok(());
+            };
             ensure!(
                 current.symlink.is_none()
                     && current.contents.is_some_and(|contents| {
-                        contents.bytes == self.updated
-                            && contents.permissions == installed_permissions
+                        contents.bytes == *updated && contents.permissions == installed_permissions
                     }),
                 "configuration at {} changed before rollback, preserved current state",
                 path.display(),
@@ -145,14 +162,27 @@ pub(super) struct ConfigTransaction {
 }
 
 impl ConfigTransaction {
+    pub(super) fn write_managed(&mut self, file: ConfigFile, content: String) {
+        self.updates.push(FileUpdate {
+            file,
+            updated: Some(content.into_bytes()),
+            permissions: None,
+        });
+    }
     pub(super) fn write(&mut self, file: ConfigFile, content: impl Into<Vec<u8>>) -> Result<()> {
+        self.stage(file, Some(content.into()))
+    }
+    pub(super) fn delete(&mut self, file: ConfigFile) -> Result<()> {
+        self.stage(file, None)
+    }
+    fn stage(&mut self, file: ConfigFile, updated: Option<Vec<u8>>) -> Result<()> {
         let permissions = if let Some(original) = &file.snapshot.contents {
             let mut backup_path = file.path.as_os_str().to_os_string();
             backup_path.push(".olem.bak");
             let backup = ConfigFile::read(backup_path.into())?;
             self.updates.push(FileUpdate {
                 file: backup,
-                updated: original.bytes.clone(),
+                updated: Some(original.bytes.clone()),
                 permissions: Some(original.permissions.clone()),
             });
             Some(original.permissions.clone())
@@ -161,7 +191,7 @@ impl ConfigTransaction {
         };
         self.updates.push(FileUpdate {
             file,
-            updated: content.into(),
+            updated,
             permissions,
         });
         Ok(())

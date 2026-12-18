@@ -5,6 +5,7 @@ mod followup;
 pub mod installer;
 pub mod jsonrpc;
 pub mod mcp;
+pub mod session;
 
 pub use conflicts::{
     ConflictDisableAction, ConflictSeverity, DetectedConflict, disable_hard_conflicts,
@@ -14,8 +15,8 @@ pub use conflicts::{
 pub use daemon::{DaemonClient, DaemonServer, DaemonSessionClient};
 pub use engine::{CommitFaultBoundary, OlemEngine, VerifyStartOutcome};
 pub use installer::{
-    DetectedHostInfo, GlobalHostPaths, InstallOptions, InstallReport, OLEM_LOGO_SVG,
-    PI_EXTENSION_FILENAME, PI_EXTENSION_MARKER, codex_config_has_olem,
+    DetectedHostInfo, GlobalHostPaths, InstallOptions, InstallPolicy, InstallReport, OLEM_LOGO_SVG,
+    PI_EXTENSION_FILENAME, PI_EXTENSION_MARKER, RulePolicy, codex_config_has_olem,
     codex_toml_extract_olem_cmd_args, detect_host_statuses, detect_installed_hosts,
     detect_workspace_host_statuses, ensure_permanent_global_binary, extract_managed_block_mode,
     extract_managed_block_version, find_executable_in_path, find_olem_in_path, install_agy,

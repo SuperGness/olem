@@ -143,13 +143,28 @@ Cargo 工作区由 **9 个职责正交的 Crate** 组成，静态链接 SQLite�
 
 | 目标宿主 | 受管配置文件（仓库级 / 全局） | 深度协同机制 |
 | :--- | :--- | :--- |
-| **Claude Code** | `.mcp.json`（或 `~/.claude.json`）、`CLAUDE.md`、`.claude/settings*.json` | MCP 条目自动标记 `alwaysLoad` 免除 `ToolSearch` 往返；注册 `SessionStart`（注入 `L0` 地图）、`PreToolUse`（改写简单文本搜索）、`PostToolUse` 与 `PreCompact`（状态同步）四类 Hook |
-| **Codex CLI** | `.codex/config.toml`、`.codex/hooks.json`、`AGENTS.md`（全局另含 `skills/olem/SKILL.md`） | 注册 MCP 服务与 `SessionStart` / `PreCompact` 生命周期 Hook；同时提供 `olem exec`（日志蒸馏）与 `olem exec-slice`（报错行逆向切片）作为命令行补充入口 |
-| **Google Antigravity** | `plugins/olem/` 原生插件包（`plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md`） | 按工具频次声明 Eager / Lazy 加载策略；`SessionStart` 与 `PreInvocation` Hook 自动识别 `/compact` 重置读去重账本并注入连续性进度摘要；检测到二进制热更新时空闲进程平滑退出 |
-| **DeepSeek Harness** | `.dsh/olem.patch.yml`、`.dsh/skills/olem/SKILL.md`、`AGENTS.md`（可选 `--dsh-profile`） | 通过 MCP `initialize.instructions` 原生注入 `L0` 项目地图；写入用户 Profile 时完整保留原有 YAML 注释与 `!!js` 自定义标签 |
-| **Pi Coding Agent** | `.pi/mcp.json`、`.pi/APPEND_SYSTEM.md`、`.pi/extensions/olem.ts`（全局为 `~/.pi/agent/` 下的 `mcp.json`、`AGENTS.md`、`extensions/olem.ts`） | MCP 条目设置 `exposure: "direct"` 直接暴露工具；受管扩展在会话启动与压缩后注入 `L0` 地图和连续性摘要，`/tree`、`/fork` 等分支切换时清空读去重账本，并改写 `bash` 中的测试命令；仓库级配置需在 Pi 中授予 Project Trust 后生效 |
+| **Claude Code** | `.mcp.json` 或 `~/.claude.json`、`.claude/settings*.json` | `SessionStart` 提供地图和规则，`PreCompact` 使已读记录失效。执行 `/clear` 时，`SessionEnd` 解除旧会话绑定。仅开启改写时注册 Bash 的 `PreToolUse` |
+| **Codex CLI** | `.codex/config.toml`、`.codex/hooks.json` | 通过 MCP 调用的 `_meta.threadId` 对应当前线程的 Hook，按 `windowId` 区分上下文窗口。全局严格模式另安装 Olem 技能 |
+| **Google Antigravity** | `plugins/olem/` 下的配置、Hook 和规则文件 | `PreInvocation` 识别 `/compact`，仅向同一会话的下一次非空输入补充进度 |
+| **DeepSeek Harness** | `.dsh/olem.patch.yml` 或指定的用户配置 | MCP 初始化时提供地图和规则。严格模式另安装 Olem 技能 |
+| **Pi Coding Agent** | `.pi/extensions/olem.ts` 或 `~/.pi/agent/extensions/olem.ts` | 扩展按会话注册 MCP 工具，成功压缩后恢复进度，切换分支时清理旧记录并重新提供地图。仓库级扩展需要在 Pi 中信任该项目 |
 
-所有安装与卸载流程均采用**幂等事务化设计**：仅增删改 Olem 受管区块与条目，修改前自动创建 `.olem.bak` 备份，任一步骤异常时按逆序原子回滚，并支持 `--dry-run` 预演全部文件变更。
+Claude、Codex 和 Antigravity 在缺少可靠会话 ID 时，仍可在同一 MCP 连接内省略重复读取的源码，但不会保存或恢复私有进度。压缩通知会使同一仓库、同一宿主的匿名连接重新读取正文。请勿在全局配置中固定 `OLEM_SESSION_ID`。
+
+### 工作流规则与命令改写
+
+```bash
+olem setup --host pi --rules prefer --no-rewrite
+olem install --host claude --rules off --no-rewrite --target-dir .
+olem install --host codex --rules strict --dry-run
+```
+
+- 新安装默认使用 `--rules prefer`，允许使用原生工具和独立验证。`strict` 沿用原有强制工作流。`off` 或 `--no-rules` 关闭工作流规则，保留工具说明、项目地图和本会话进度。`--mode` 单独控制工具集。
+- Pi 和 Claude 新安装默认关闭命令改写。启用 `--rewrite` 后，独立测试和检查命令仍在原 Shell 目录执行，管道、重定向和组合命令保留原样。未改写的原生命令输出不经过 Olem 自动脱敏，读取 `.env` 时需自行保护敏感信息。
+- 每个宿主在相应配置目录的 `olem-install.json` 保存选择。省略选项会保留已有配置。完整的旧安装首次迁移沿用原有强规则，Pi 和 Claude 保留改写。仅配置了静态 MCP 的 Pi 不会自动开启改写。希望关闭两项时请明确传入 `--no-rules --no-rewrite`。
+- `olem update` 刷新全局接入。仓库级请在对应项目执行 `olem install --host <宿主>`，重启宿主后用 `olem doctor` 检查配置。迁移会清理可识别的旧规则块，不再向共享的 `AGENTS.md`、`CLAUDE.md` 或 Pi 的 `APPEND_SYSTEM.md` 追加工作流。Pi 的自定义静态 MCP 配置优先于扩展，可能阻止会话绑定。
+
+详见[多会话隔离与宿主接入](docs/multi-agent-session-design.md)和[并发及 Pi 对照测试](docs/benchmark.md)。
 
 ---
 
@@ -188,8 +203,12 @@ olem doctor                                   # 全面自检 PATH、MCP Schema �
 olem setup --host pi,claude --mode full      # 为指定宿主配置用户级全局接入（启用 --global 动态路由）
 olem install --host claude --target-dir .     # 仅接入当前仓库（适合写入版本库供团队共享），支持 --dry-run
 olem uninstall --host claude                  # 从指定宿主无损移除 Olem 条目，完整保留用户原有配置
-olem update                                   # 校验 SHA-256 自升级二进制，并同步刷新已接入宿主的受管规则
+olem update                                   # 校验 SHA-256 自升级二进制，并刷新已接入的全局配置
 ```
+
+如果 `olem doctor` 提示 Codex 缺少 `SessionStart` 或 `PreCompact`，全局安装可重新运行 `olem setup --host codex`，仓库级安装可在仓库根目录运行 `olem install --host codex`。安装器会保留 `config.toml` 中已有的 Hook 和信任设置，在 `hooks.json` 中补齐缺失的命令。请在 Codex CLI 中用 `/hooks` 审核新增或变更的命令。
+
+如果 Claude 缺少 `SessionEnd`，请按安装范围运行 `olem setup --host claude` 或 `olem install --host claude`，然后重启 Claude Code。若 `olem-install.json` 已损坏，重新安装时请明确指定原先需要的模式、规则和改写选项。损坏的偏好无法恢复，未指定的选项采用新安装的默认值。
 
 一键彻底卸载：macOS / Linux 执行 `curl -fsSL https://raw.githubusercontent.com/SuperGness/olem/main/uninstall.sh | sh`（Windows 执行 `uninstall.ps1`；附加 `--purge` 或 `$env:OLEM_PURGE='1'` 可一并清理本地索引缓存与配置目录）。
 

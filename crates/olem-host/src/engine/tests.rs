@@ -24,7 +24,7 @@ async fn expired_read_history_is_not_reused_when_the_same_session_returns() {
         shard.last_active_secs.store(old, Ordering::Relaxed);
         shard.state.lock().last_active_secs = old;
         if sid == "reattach" {
-            engine.register_session_meta(sid, root, None, None, None);
+            engine.register_session_meta(sid, root);
             fs::write(&file, format!("{body}append\n")).unwrap();
         }
         let response = engine

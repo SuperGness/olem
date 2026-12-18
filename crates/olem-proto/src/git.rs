@@ -880,16 +880,6 @@ impl RepoIdentity {
         self.olem_data_dir().join("tx")
     }
 
-    pub fn continuity_path(&self) -> PathBuf {
-        self.olem_data_dir()
-            .join(format!("continuity-{}.txt", &self.worktree_id[..16]))
-    }
-
-    pub fn compact_flag_path(&self) -> PathBuf {
-        self.olem_data_dir()
-            .join(format!("compact-{}.flag", &self.worktree_id[..16]))
-    }
-
     pub fn tee_dir(&self) -> PathBuf {
         self.olem_data_dir().join("tee")
     }
@@ -1460,53 +1450,6 @@ pub fn terminate_pid_gracefully(pid: u32) -> bool {
     {
         let _ = pid;
         false
-    }
-}
-
-/// Returns the parent process ID (`getppid` on Unix, Toolhelp snapshot on Windows).
-pub fn current_parent_pid() -> Option<u32> {
-    #[cfg(unix)]
-    {
-        let ppid = unsafe { libc::getppid() };
-        (ppid > 1).then_some(ppid as u32)
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-            TH32CS_SNAPPROCESS,
-        };
-
-        let self_pid = std::process::id();
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-                return None;
-            }
-            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-            let mut found = None;
-            if Process32FirstW(snap, &mut entry) != 0 {
-                loop {
-                    if entry.th32ProcessID == self_pid {
-                        if entry.th32ParentProcessID > 0 {
-                            found = Some(entry.th32ParentProcessID);
-                        }
-                        break;
-                    }
-                    if Process32NextW(snap, &mut entry) == 0 {
-                        break;
-                    }
-                }
-            }
-            let _ = CloseHandle(snap);
-            found
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        None
     }
 }
 
@@ -2099,11 +2042,8 @@ mod tests {
             b"pending",
         )
         .unwrap();
-        let _held_tx = TxLock::acquire(
-            locked_expired.join("olem/tx.lock"),
-            Duration::from_secs(2),
-        )
-        .unwrap();
+        let _held_tx =
+            TxLock::acquire(locked_expired.join("olem/tx.lock"), Duration::from_secs(2)).unwrap();
 
         let removed = gc_stale_non_git_workspaces_in(&gc_base, None, 32, 30 * 86_400);
         assert_eq!(removed, 1, "only the clean expired workspace should be pruned");

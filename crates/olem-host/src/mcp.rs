@@ -4,8 +4,8 @@ use olem_proto::{
     ApplyRequest, ApplyResponse, CodeModeRequest, CodeModeStatus, DEFAULT_TOTAL_INLINE_CAP_BYTES,
     DaemonRequest, DaemonResponse, EditStatus, ExploreRequest, ExploreResponse, ExploreResultItem,
     FileSliceResult, HostKind, ImpactRequest, ImpactResponse, Lock, MAX_EXPLORE_OUTLINES,
-    MAX_EXPLORE_QUERIES, MAX_EXPLORE_SLICES, OlemMode, SliceRequest, VerifyRequest, VerifyResponse,
-    VerifyScope, VerifyStatus,
+    MAX_EXPLORE_QUERIES, MAX_EXPLORE_SLICES, OlemMode, ReadContext, SliceRequest, VerifyRequest,
+    VerifyResponse, VerifyScope, VerifyStatus,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -23,6 +23,7 @@ use crate::followup::{
     impact_followup_slice_requests, verify_failure_slice_requests,
 };
 use crate::jsonrpc::{McpCallOutcome, McpToolDef, serve_stdio_jsonrpc};
+use crate::session::{ReadTracker, Session, ToolContext, host_session_id};
 
 type JsonObject = Map<String, Value>;
 
@@ -3936,8 +3937,6 @@ pub struct DynamicDaemonRouter {
     olem_bin: Option<PathBuf>,
     session_id: String,
     client_pid: Option<u32>,
-    parent_pid: Option<u32>,
-    host_session_id: Option<String>,
     state: Arc<Lock<RouterState>>,
     requests: Arc<Lock<RouterRequests>>,
     drained: Arc<tokio::sync::Notify>,
@@ -4143,8 +4142,6 @@ impl DynamicDaemonRouter {
         olem_bin: Option<PathBuf>,
         session_id: String,
         client_pid: Option<u32>,
-        parent_pid: Option<u32>,
-        host_session_id: Option<String>,
     ) -> Self {
         Self {
             default_root,
@@ -4153,8 +4150,6 @@ impl DynamicDaemonRouter {
             olem_bin,
             session_id,
             client_pid,
-            parent_pid,
-            host_session_id,
             state: Arc::new(Lock::new(RouterState::default())),
             requests: Arc::new(Lock::new(RouterRequests::default())),
             drained: Arc::new(tokio::sync::Notify::new()),
@@ -4544,8 +4539,6 @@ impl DynamicDaemonRouter {
                 session_id: session_id.clone(),
                 worktree_root: canon.clone(),
                 client_pid: self.client_pid,
-                parent_pid: self.parent_pid,
-                host_session_id: self.host_session_id.clone(),
             };
             match DaemonClient::send(&endpoint, &attach).await {
                 Ok(DaemonResponse::SessionAck { .. }) => {}
@@ -4562,16 +4555,11 @@ impl DynamicDaemonRouter {
                 self.olem_bin.clone(),
                 session_id,
                 self.client_pid,
-                self.parent_pid,
-                self.host_session_id.clone(),
             );
             client.seed_verified_endpoint(repo.clone(), endpoint);
             WorkspaceBackend::Managed(client)
         } else {
-            let root_o = canon.clone();
-            let engine = tokio::task::spawn_blocking(move || OlemEngine::open(&root_o))
-                .await
-                .map_err(|err| anyhow::anyhow!("workspace open task failed: {err}"))??;
+            let engine = open_direct_engine(canon.clone()).await?;
             WorkspaceBackend::Direct(engine)
         };
         let now = Instant::now();
@@ -4840,6 +4828,12 @@ impl Drop for InFlightGuard {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CallIdentity {
+    id: Option<String>,
+    window: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct OlemMcpServer {
     backend: ExecutionBackend,
@@ -4848,8 +4842,10 @@ pub struct OlemMcpServer {
     host: HostKind,
     tools: Vec<McpToolDef>,
     in_flight: Arc<AtomicUsize>,
+    host_id: Option<String>,
+    read_tracker: Arc<Lock<ReadTracker>>,
     started_at_secs: u64,
-    l0_checked_roots: Arc<Lock<HashSet<PathBuf>>>,
+    l0_checked_roots: Arc<Lock<HashSet<(PathBuf, CallIdentity)>>>,
     followup_batch1_calls: Arc<AtomicU64>,
     followup_batch2_calls: Arc<AtomicU64>,
 }
@@ -4874,6 +4870,8 @@ impl OlemMcpServer {
             host,
             tools: tool_definitions_with_sidecar(mode, sidecar),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            host_id: None,
+            read_tracker: Arc::default(),
             started_at_secs: now_unix_secs(),
             l0_checked_roots: Arc::new(Lock::new(HashSet::new())),
             followup_batch1_calls: Arc::new(AtomicU64::new(0)),
@@ -4912,43 +4910,25 @@ impl OlemMcpServer {
         mode: OlemMode,
         host: HostKind,
     ) -> Self {
-        Self::via_daemon_managed(
-            root,
-            socket_path,
-            None,
-            session_id,
-            None,
-            None,
-            None,
-            mode,
-            host,
-        )
+        Self::via_daemon_managed(root, socket_path, None, session_id, None, mode, host)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn via_daemon_managed(
         root: PathBuf,
         socket_path: PathBuf,
         olem_bin: Option<PathBuf>,
         session_id: String,
         client_pid: Option<u32>,
-        parent_pid: Option<u32>,
-        host_session_id: Option<String>,
         mode: OlemMode,
         host: HostKind,
     ) -> Self {
         let sidecar = olem_edit::sidecar::is_sidecar_active(&root);
-        let client = DaemonSessionClient::new(
-            root,
-            socket_path,
-            olem_bin,
-            session_id.clone(),
-            client_pid,
-            parent_pid,
-            host_session_id,
-        );
+        let client =
+            DaemonSessionClient::new(root, socket_path, olem_bin, session_id.clone(), client_pid);
         Self {
             backend: ExecutionBackend::Daemon(client),
+            host_id: None,
+            read_tracker: Arc::default(),
             session_id,
             mode,
             host,
@@ -4961,30 +4941,23 @@ impl OlemMcpServer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn via_dynamic_daemon(
         default_root: PathBuf,
         olem_bin: Option<PathBuf>,
         session_id: String,
         client_pid: Option<u32>,
-        parent_pid: Option<u32>,
-        host_session_id: Option<String>,
         mode: OlemMode,
         host: HostKind,
     ) -> Self {
         let sidecar = olem_edit::sidecar::is_sidecar_active(&default_root);
         let in_flight = Arc::new(AtomicUsize::new(0));
-        let router = DynamicDaemonRouter::new(
-            default_root,
-            olem_bin,
-            session_id.clone(),
-            client_pid,
-            parent_pid,
-            host_session_id,
-        )
-        .with_in_flight(Arc::clone(&in_flight));
+        let router =
+            DynamicDaemonRouter::new(default_root, olem_bin, session_id.clone(), client_pid)
+                .with_in_flight(Arc::clone(&in_flight));
         Self {
             backend: ExecutionBackend::DynamicDaemon(router),
+            host_id: None,
+            read_tracker: Arc::default(),
             session_id,
             mode,
             host,
@@ -5283,6 +5256,7 @@ impl OlemMcpServer {
         root: &Path,
         requests: Vec<SliceRequest>,
         budget: usize,
+        read_context: ReadContext,
     ) -> FollowupSlices {
         if requests.is_empty() || budget < 600 {
             return FollowupSlices::default();
@@ -5295,6 +5269,7 @@ impl OlemMcpServer {
                 continue;
             }
             let req = ExploreRequest {
+                read_context,
                 read_slices: batch,
                 max_inline_bytes: Some(left),
                 worktree_root: Some(root.to_path_buf()),
@@ -5374,10 +5349,74 @@ impl OlemMcpServer {
         self.wait_for_client_roots_if_needed(&args_obj).await;
         let (effective_root, args_val) =
             self.sanitize_mcp_arguments(args_obj).map_err(redact_err)?;
-        self.dispatch_tool_text(name, effective_root, args_val)
-            .await
-            .map(|(t, _)| t)
-            .map_err(redact_err)
+        self.dispatch_tool_text(
+            name,
+            effective_root,
+            args_val,
+            &self.call_identity(&Value::Null),
+        )
+        .await
+        .map(|(t, _)| t)
+        .map_err(redact_err)
+    }
+
+    fn call_identity(&self, meta: &Value) -> CallIdentity {
+        // Codex may reuse one stdio child for multiple threads. Only trust
+        // transport metadata here, never model-provided tool arguments.
+        if self.host == HostKind::Codex {
+            let nonempty = |v: &Value| {
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            };
+            if let Some(id) = nonempty(&meta["threadId"])
+                .or_else(|| nonempty(&meta["x-codex-turn-metadata"]["thread_id"]))
+            {
+                return CallIdentity {
+                    id: Some(id),
+                    window: nonempty(&meta["windowId"]),
+                };
+            }
+        }
+        CallIdentity {
+            id: self.host_id.clone(),
+            window: None,
+        }
+    }
+
+    async fn tool_context(&self, root: &Path, identity: &CallIdentity, name: &str) -> ToolContext {
+        let host = self.host;
+        if name == "olem_code_mode"
+            || (identity.id.is_none() && matches!(host, HostKind::Auto | HostKind::Dsh))
+        {
+            return ToolContext::reads_only(ReadContext::Connection);
+        }
+        if host == HostKind::Pi && identity.id.is_none() {
+            return ToolContext::reads_only(ReadContext::Unbound);
+        }
+        let tracker = Arc::clone(&self.read_tracker);
+        let root = root.to_path_buf();
+        let identity = identity.clone();
+        let want_progress = matches!(name, "olem_apply" | "olem_verify");
+        let result = tokio::task::spawn_blocking(move || {
+            let repo = olem_proto::discover_repo_fast(&root);
+            let mut tracker = tracker.lock();
+            let context = tracker.observe(&repo, host, identity.id, identity.window, want_progress);
+            if context.is_err() {
+                tracker.forget_reads();
+            }
+            context
+        })
+        .await;
+        match result.map_err(anyhow::Error::from).and_then(|v| v) {
+            Ok(context) => context,
+            Err(err) => {
+                eprintln!(
+                    "[olem] cannot read session, returning full source without progress: {err:#}"
+                );
+                ToolContext::reads_only(ReadContext::Unbound)
+            }
+        }
     }
 
     async fn dispatch_tool_text(
@@ -5385,8 +5424,10 @@ impl OlemMcpServer {
         name: &str,
         effective_root: PathBuf,
         args_val: Value,
+        identity: &CallIdentity,
     ) -> Result<(String, bool)> {
         let host_cap = self.host.total_inline_cap_bytes();
+        let context = self.tool_context(&effective_root, identity, name).await;
         match name {
             "olem_explore" => {
                 let mut req: ExploreRequest = serde_json::from_value(args_val).map_err(|e| {
@@ -5425,6 +5466,7 @@ impl OlemMcpServer {
                     }
                 }
                 req.worktree_root = Some(effective_root.clone());
+                req.read_context = context.reads;
                 req.max_inline_bytes = effective_explore_budget(req.max_inline_bytes, self.host);
                 let resp = self.explore_session(effective_root.clone(), req).await?;
                 let is_err = !resp.results.is_empty()
@@ -5456,6 +5498,14 @@ impl OlemMcpServer {
                 })?;
                 let req_f = req.clone();
                 let resp = self.dispatch_apply(effective_root.clone(), req).await?;
+                if matches!(
+                    resp.edit_status,
+                    EditStatus::Committed | EditStatus::PartiallyCommitted
+                ) && let Some(target) = context.progress
+                    && let Err(e) = target.record_apply(&resp).await
+                {
+                    eprintln!("[olem] edit committed but progress not saved: {e:#}");
+                }
                 let cap = host_cap.unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
                 let mut text =
                     redact_secrets_keep_lines(&render_apply_mcp_text_bounded(&resp, Some(cap))).0;
@@ -5470,7 +5520,7 @@ impl OlemMcpServer {
                 if !requests.is_empty() {
                     let rem = cap.saturating_sub(text.len() + 4);
                     let slices = self
-                        .read_followup_slice_requests(&effective_root, requests, rem)
+                        .read_followup_slice_requests(&effective_root, requests, rem, context.reads)
                         .await;
                     let delivered = append_slices_within_cap(&mut text, &slices.slices, cap);
                     slices.confirm(&delivered).await;
@@ -5509,6 +5559,11 @@ impl OlemMcpServer {
                         },
                     )
                     .await?;
+                if let Some(target) = context.progress
+                    && let Err(e) = target.record_verify(&resp).await
+                {
+                    eprintln!("[olem] verification completed but progress not saved: {e:#}");
+                }
                 let mut text = redact_secrets_keep_lines(&render_verify_mcp_text(&resp)).0;
                 if !resp.passed {
                     let cap = host_cap.unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
@@ -5518,6 +5573,7 @@ impl OlemMcpServer {
                             &effective_root,
                             verify_failure_slice_requests(&effective_root, &resp),
                             rem,
+                            context.reads,
                         )
                         .await;
                     let covered = resp.diagnostic_snapshot.as_ref().is_some_and(|d| {
@@ -5557,7 +5613,7 @@ impl OlemMcpServer {
                 let rem = cap.saturating_sub(base_len + 480);
                 let requests = impact_followup_slice_requests(&effective_root, &req_f, &resp);
                 let fetched = self
-                    .read_followup_slice_requests(&effective_root, requests, rem)
+                    .read_followup_slice_requests(&effective_root, requests, rem, context.reads)
                     .await;
                 let mut used = 0usize;
                 for sl in &fetched.slices {
@@ -5615,7 +5671,23 @@ impl OlemMcpServer {
     }
 
     pub fn build_instructions(&self) -> String {
-        let base = self.base_instructions();
+        let mut instructions = self.base_instructions().to_owned();
+        if self.host == HostKind::Dsh {
+            match crate::installer::effective_installation(self.bound_root(), "dsh") {
+                Ok(Some((state, global))) if state.policy.rules != crate::RulePolicy::Off => {
+                    instructions.push('\n');
+                    instructions.push_str(&crate::installer::workflow(
+                        "dsh",
+                        self.mode,
+                        state.policy.rules,
+                        global,
+                    ));
+                }
+                Err(e) => eprintln!("[olem] cannot read DSH policy: {e:#}"),
+                _ => {}
+            }
+        }
+        let base = instructions.as_str();
         let l0_cap =
             matches!(self.host, HostKind::Dsh).then_some(olem_graph::map::DEFAULT_L0_MAX_BYTES);
         if let Some(max_bytes) = l0_cap {
@@ -5643,16 +5715,24 @@ impl OlemMcpServer {
         base.to_string()
     }
 
-    async fn pending_l0(&self, root: PathBuf, compact_if_clean: bool) -> Option<String> {
-        let (started_at, dynamic) = (self.started_at_secs, self.is_dynamic());
-        let ref_ts = if dynamic { now_unix_secs() } else { started_at };
+    async fn pending_l0(
+        &self,
+        root: PathBuf,
+        compact_if_clean: bool,
+        owner: Option<String>,
+    ) -> Option<String> {
+        let (ref_ts, dynamic) = (self.started_at_secs, self.is_dynamic());
+        let host = self.host;
         tokio::task::spawn_blocking(move || {
             let repo = olem_proto::discover_repo_fast(&root);
-            let delivered =
-                std::fs::read_to_string(repo.olem_data_dir().join("last_session_start_ts"))
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .is_some_and(|stamp| stamp + 30 >= ref_ts);
+            let session = owner.map(|id| Session::new(&repo, host.as_str(), &id));
+            let delivered = session.is_some_and(|session| match session.delivered_since(ref_ts) {
+                Ok(delivered) => delivered,
+                Err(err) => {
+                    eprintln!("[olem] cannot check map delivery: {err:#}");
+                    false
+                }
+            });
             let allow_dynamic_l0 = repo.is_git_repo
                 || olem_proto::has_any_vcs_marker(&repo.worktree_root)
                 || !olem_proto::discover_container_topology(&repo.worktree_root)
@@ -5688,10 +5768,16 @@ impl OlemMcpServer {
         .flatten()
     }
 
-    pub async fn handle_tool_call(
+    pub async fn handle_tool_call(&self, name: &str, raw_args_obj: JsonObject) -> McpCallOutcome {
+        self.handle_tool_call_with_meta(name, raw_args_obj, &Value::Null)
+            .await
+    }
+
+    pub(crate) async fn handle_tool_call_with_meta(
         &self,
         name: &str,
         mut raw_args_obj: JsonObject,
+        meta: &Value,
     ) -> McpCallOutcome {
         let _guard = self.acquire_in_flight();
         if self.mode == OlemMode::Lite && matches!(name, "olem_impact" | "olem_code_mode") {
@@ -5715,8 +5801,9 @@ impl OlemMcpServer {
             Err(err) => return McpCallOutcome::ToolError(redact_secrets(&err.to_string()).0),
         };
         let l0_root = effective_root.clone();
+        let identity = self.call_identity(meta);
         match self
-            .dispatch_tool_text(name, effective_root, args_val)
+            .dispatch_tool_text(name, effective_root, args_val, &identity)
             .await
         {
             Ok((mut text, is_err)) => {
@@ -5732,14 +5819,14 @@ impl OlemMcpServer {
                     && matches!(self.host, HostKind::Codex | HostKind::Pi)
                     && matches!(name, "olem_explore" | "olem_verify")
                     && {
-                        let key = olem_proto::normalize_canon_path(&l0_root);
+                        let key = (l0_root.clone(), identity.clone());
                         let mut seen = self.l0_checked_roots.lock();
                         if seen.len() >= 64 && !seen.contains(&key) {
                             seen.clear();
                         }
                         seen.insert(key)
                     }
-                    && let Some(l0) = self.pending_l0(l0_root, compact_l0).await
+                    && let Some(l0) = self.pending_l0(l0_root, compact_l0, identity.id).await
                     && text.len() + 2 + l0.len()
                         <= self
                             .host
@@ -5760,22 +5847,17 @@ impl OlemMcpServer {
     }
 }
 
-fn detect_host_session_id() -> Option<String> {
-    [
-        "CLAUDE_SESSION_ID",
-        "ANTIGRAVITY_CONVERSATION_ID",
-        "PI_SESSION_ID",
-        "PI_SESSION_FILE",
-        "OLEM_SESSION_ID",
-    ]
-    .into_iter()
-    .find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty()))
-}
-
 async fn serve_with_binary_watcher(
-    srv: Arc<OlemMcpServer>,
+    mut srv: Arc<OlemMcpServer>,
     exe_watch: Option<PathBuf>,
 ) -> Result<()> {
+    let server = Arc::make_mut(&mut srv);
+    server.host_id = host_session_id(server.host);
+    if server.host == HostKind::Pi && server.host_id.is_none() {
+        eprintln!(
+            "[olem] no Pi session ID, disabling cross-call source omission and progress recovery"
+        );
+    }
     let initial_sig = exe_watch.as_deref().and_then(BinarySignature::from_path);
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let shutdown_notify = Arc::new(tokio::sync::Notify::new());
@@ -5805,6 +5887,15 @@ async fn serve_with_binary_watcher(
     res
 }
 
+async fn open_direct_engine(root: PathBuf) -> Result<OlemEngine> {
+    tokio::task::spawn_blocking(move || {
+        let engine = OlemEngine::open(root)?;
+        crate::session::gc_if_due(&engine.repo);
+        Ok(engine)
+    })
+    .await?
+}
+
 pub async fn run_stdio_mcp(root: &Path, direct: bool, olem_bin: Option<&Path>) -> Result<()> {
     run_stdio_mcp_with_options(root, direct, olem_bin, OlemMode::Full, HostKind::Auto).await
 }
@@ -5828,19 +5919,13 @@ pub async fn run_stdio_mcp_with_options(
             .is_ok()
     {
         let session_id = next_mcp_session_id();
-        let (client_pid, parent_pid, host_session_id) = (
-            Some(std::process::id()),
-            olem_proto::current_parent_pid(),
-            detect_host_session_id(),
-        );
+        let client_pid = Some(std::process::id());
         let _ = DaemonClient::send(
             &repo.socket_path(),
             &DaemonRequest::AttachSession {
                 session_id: session_id.clone(),
                 worktree_root: repo.worktree_root.clone(),
                 client_pid,
-                parent_pid,
-                host_session_id: host_session_id.clone(),
             },
         )
         .await;
@@ -5850,8 +5935,6 @@ pub async fn run_stdio_mcp_with_options(
             Some(bin.clone()),
             session_id.clone(),
             client_pid,
-            parent_pid,
-            host_session_id,
             mode,
             host,
         ));
@@ -5868,7 +5951,7 @@ pub async fn run_stdio_mcp_with_options(
         olem_sandbox::spawn_worker_warmup_background();
     }
     let server = Arc::new(OlemMcpServer::direct_with_options(
-        OlemEngine::open(&repo.worktree_root)?,
+        open_direct_engine(repo.worktree_root).await?,
         mode,
         host,
     ));
@@ -5908,8 +5991,6 @@ pub async fn run_stdio_mcp_global_with_options(
             daemon_bin,
             next_mcp_session_id(),
             Some(std::process::id()),
-            olem_proto::current_parent_pid(),
-            detect_host_session_id(),
             mode,
             host,
         )
@@ -6463,13 +6544,22 @@ mod tests {
             OlemMode::Full,
             HostKind::Codex,
         );
-        let data_dir = olem_proto::discover_repo_fast(dir.path()).olem_data_dir();
-        std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::write(
-            data_dir.join("last_session_start_ts"),
-            now_unix_secs().to_string(),
+        let mut srv = srv;
+        srv.host_id = Some("session-A".into());
+        Session::new(
+            &olem_proto::discover_repo_fast(dir.path()),
+            "codex",
+            "session-A",
         )
+        .start(crate::session::StartKind::Initial)
         .unwrap();
+        let mut other = OlemMcpServer::direct_with_options(
+            OlemEngine::open(dir.path()).unwrap(),
+            OlemMode::Full,
+            HostKind::Codex,
+        );
+        other.host_id = Some("session-B".into());
+        assert!(first_explore_text(&other).await.contains("[olem L0 map]"));
         assert!(!first_explore_text(&srv).await.contains("[olem L0 map]"));
     }
 
@@ -7004,8 +7094,6 @@ mod tests {
             fake_home.clone(),
             None,
             next_mcp_session_id(),
-            None,
-            None,
             None,
             OlemMode::Full,
             HostKind::Codex,
@@ -7881,24 +7969,38 @@ mod tests {
         for mode in [OlemMode::Lite, OlemMode::Full, OlemMode::Ultra] {
             for is_global in [false, true] {
                 let dir = tempdir().unwrap();
-                let md = if is_global {
+                let policy = crate::InstallPolicy {
+                    rules: crate::RulePolicy::Strict,
+                    rewrite: false,
+                };
+                let config_dir = if is_global {
                     let gpaths = crate::installer::GlobalHostPaths::under_home(dir.path());
                     let fake_bin = dir.path().join("fake-olem");
                     std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
-                    crate::installer::install_codex_global(&gpaths, &fake_bin, mode, false)
+                    crate::installer::install_codex_global(&gpaths, &fake_bin, mode, policy, false)
                         .unwrap();
-                    std::fs::read_to_string(gpaths.codex_dir.join("AGENTS.md")).unwrap()
+                    gpaths.codex_dir
                 } else {
                     let opts = crate::installer::InstallOptions {
                         target_dir: dir.path().to_path_buf(),
+                        policy,
                         olem_binary: PathBuf::from("/usr/local/bin/olem"),
                         repo_root: dir.path().to_path_buf(),
                         mode,
                         dry_run: false,
                     };
                     crate::installer::install_codex(&opts).unwrap();
-                    std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap()
+                    dir.path().join(".codex")
                 };
+                let settings = crate::installer::installation(&config_dir)
+                    .unwrap()
+                    .unwrap();
+                let md = crate::installer::workflow(
+                    "codex",
+                    settings.mode,
+                    settings.policy.rules,
+                    is_global,
+                );
                 let byte_cap = match (mode, is_global) {
                     (OlemMode::Lite, false) => 1_020,
                     (OlemMode::Lite, true) => 1_130,
@@ -8397,8 +8499,6 @@ mod tests {
             None,
             "dyn-direct-sess".into(),
             None,
-            None,
-            None,
             OlemMode::Full,
             HostKind::Dsh,
         )
@@ -8570,7 +8670,7 @@ mod tests {
         assert!(b2.is_empty());
 
         let out = srv
-            .read_followup_slice_requests(&root, primary_only, 6_000)
+            .read_followup_slice_requests(&root, primary_only, 6_000, ReadContext::Connection)
             .await;
         assert_eq!(out.slices.len(), 2);
         assert_eq!(
@@ -8602,7 +8702,9 @@ mod tests {
         ];
         let [mb1, mb2] = OlemMcpServer::partition_followup_slice_batches(mixed.clone());
         assert_eq!((mb1.len(), mb2.len()), (2, 1));
-        let out_mixed = srv.read_followup_slice_requests(&root, mixed, 6_000).await;
+        let out_mixed = srv
+            .read_followup_slice_requests(&root, mixed, 6_000, ReadContext::Connection)
+            .await;
         assert_eq!(out_mixed.slices.len(), 3);
         assert_eq!(srv.session_followup_batch_calls(), (2, 1));
         engine.shutdown().await;
@@ -8686,7 +8788,10 @@ mod tests {
         validate_and_prepare_mcp_args("olem_explore", &mut q_rf).expect("read_files/file lift ok");
         let exp: ExploreRequest = serde_json::from_value(Value::Object(q_rf)).unwrap();
         assert_eq!(exp.queries.len(), 1);
-        assert_eq!(exp.read_files, vec!["src/a.rs:1-20", "src/b.rs", "src/c.rs"]);
+        assert_eq!(
+            exp.read_files,
+            vec!["src/a.rs:1-20", "src/b.rs", "src/c.rs"]
+        );
         assert_eq!(exp.read_slices.len(), 1);
         assert_eq!(exp.read_slices[0].path, "src/d.rs");
         assert_eq!((exp.read_slices[0].start_line, exp.read_slices[0].end_line), (Some(5), Some(15)));
@@ -8900,7 +9005,10 @@ mod tests {
             "max_output_tokens": 500
         }));
         validate_and_prepare_mcp_args("olem_code_mode", &mut cm_null).unwrap();
-        assert_eq!(cm_null.get("max_output_bytes").and_then(Value::as_u64), Some(2_000));
+        assert_eq!(
+            cm_null.get("max_output_bytes").and_then(Value::as_u64),
+            Some(2_000)
+        );
 
         let mut cm_chars = call_args(json!({ "code": "return 1;", "max_output_chars": 4096 }));
         validate_and_prepare_mcp_args("olem_code_mode", &mut cm_chars).unwrap();
@@ -8941,8 +9049,7 @@ mod tests {
                 { "file": "src/lib.rs", "start": 1, "end": 20 }
             ]
         }));
-        validate_and_prepare_mcp_args("olem_explore", &mut exp_args)
-            .expect("explore aliases ok");
+        validate_and_prepare_mcp_args("olem_explore", &mut exp_args).expect("explore aliases ok");
         let exp: ExploreRequest = serde_json::from_value(Value::Object(exp_args)).unwrap();
         assert_eq!(exp.max_inline_bytes, Some(6_000));
         assert!(exp.economic_budget, "alias budget must keep economic_budget enabled");

@@ -1033,6 +1033,7 @@ fn source_slice(
 type CacheCandidate = (usize, usize, String);
 
 struct SliceOptions {
+    context: olem_proto::ReadContext,
     peek: bool,
     include_micro_defs: bool,
     inline_cap: usize,
@@ -1051,6 +1052,7 @@ impl SliceOptions {
             .map(|o| o.path.clone())
             .collect();
         Self {
+            context: req.read_context,
             peek: req.internal_peek,
             include_micro_defs: req.economic_budget,
             inline_cap,
@@ -2424,7 +2426,10 @@ impl OlemEngine {
         documents.check_cancelled()?;
 
         let now = now_secs();
-        let shard = self.session_shard_get_or_create(session_key, now, true);
+        let mut shard = match options.context {
+            olem_proto::ReadContext::Unbound => Arc::new(SessionShard::new(now)),
+            _ => self.session_shard_get_or_create(session_key, now, true),
+        };
         let requested: HashSet<_> = staged
             .iter()
             .filter_map(|item| match item {
@@ -2438,6 +2443,18 @@ impl OlemEngine {
             .collect();
         let (observed_clear_epoch, working_entries, last_hits) = {
             let mut sess = shard.state.lock();
+            // Compare epochs and snapshot the read ranges under the same lock.
+            // A late request and its eventual acknowledgement must stay isolated.
+            if let olem_proto::ReadContext::Bound(epoch) = options.context {
+                if epoch > sess.context_epoch {
+                    sess.clear_reads(None);
+                    sess.context_epoch = epoch;
+                } else if epoch < sess.context_epoch {
+                    drop(sess);
+                    shard = Arc::new(SessionShard::new(now));
+                    sess = shard.state.lock();
+                }
+            }
             sess.expire_reads(now);
             sess.worktree_root.get_or_insert_with(|| canon_root.clone());
             let min_valid_call = (sess.call_seq + 1).saturating_sub(DEDUP_SLIDING_WINDOW_CALLS);
