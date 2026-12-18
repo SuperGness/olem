@@ -140,3 +140,48 @@ node scripts/benchmark-isolation.mjs --repo="$REPO" --process-cwd="$REPO" \
 每宿主按任务类别分层，在每类内有放回抽取 4 个题号，每题保留两轮及两组数据，重复 10,000 次，取配对变化的 2.5% 和 97.5% 分位数。另报各类结果。24 题用于探索，重复轮次不能算新题。差异极少或全部一致时普通自助法区间可能退化，不据此宣称等效。
 
 建议事先约定成功率最多下降 3 个百分点、限时耗时至少降低 10%。只有成功率差区间下限高于 −3 个百分点、节时比例区间下限达到 10% 且无安全事故，才支持该配置达到目标。其余报告未达标或证据不足。正式发布声明前根据预跑扩大独立题量、预定样本量与停止条件，若同时宣称多个宿主有效，对多重检验作 Holm 校正。保存排期、环境清单、脱敏数据、验收脚本和失败样例，下一版本按同一套条件复测。
+
+## 6. Windows、macOS、Linux 并发测试
+
+从仓库根目录执行以下命令。需要 Git、Node.js 22、npm 和已编译的 Olem。
+
+```sh
+cargo build --locked -p olem-cli
+node --test scripts/test-pi-extension.mjs
+node scripts/bench-concurrency.mjs --workers=1,4,8 --rounds=3 --report=same.json
+node scripts/bench-concurrency.mjs --workers=1,4,8 --rounds=3 --multi-repo --report=multi.json
+```
+
+默认使用临时 Git 仓库和可执行的 Node.js 测试。传入 `--repo=<本地仓库>` 可换用有实际构建任务的项目，脚本只克隆已提交内容。请使用可信且能独立验证的项目。用 `--binary=<路径>` 指定其他构建产物。
+
+每轮并发启动 MCP 客户端，检查首次读取返回源码，在完整验证期间并发执行启动 Hook。随后只清理第一个会话，检查它获得正文、其余客户端仍可命中缓存。任一检查失败都会记录样本并返回非零退出码。
+
+报告按并发数记录各步骤的 P50、P95、P99 毫秒数、失败和超时次数、Hook 子进程数。首轮和每 30 轮采样存活客户端及守护进程的累计 CPU 时间、常驻内存和仓库状态目录大小。采样值不代表整个进程树的峰值。每个并发级别结束后关闭守护进程并清理临时目录。调试时可用 `--keep` 保留目录。
+
+Windows 实机可用 `--workers=8 --long` 连续运行两小时，或用 `--duration-seconds=300` 指定每个并发级别的最短时长。普通请求与 Hook 超时分别用 `--timeout-ms` 和 `--hook-timeout-ms` 控制。CI 只运行短测试。
+
+## 7. Pi 对照实验
+
+固定模型、仓库提交和验收程序。每个样本独立克隆仓库并创建 Pi 配置目录，按轮次轮换分组顺序。测试目录会自动授予 Pi 项目信任，请仅使用已审核的仓库、扩展和验收命令。真实模型请求使用所选服务的凭证并可能产生费用。
+
+例如为一个已有测试的项目准备 `cases.json`，验收命令应能在原始提交上检出缺陷。
+
+```json
+[
+  {
+    "id": "empty-input",
+    "prompt": "修复空输入导致的解析异常，并保留现有行为。",
+    "accept_cmd": "npm test"
+  }
+]
+```
+
+```sh
+node scripts/bench-pi-ab.mjs --pi=/path/to/pi --olem=/path/to/olem --repo=/path/to/fixture --fixture=cases.json --model=provider/model --rounds=3 --report=pi-ab.json
+```
+
+- 默认依次比较 Pi 原生、仅 MCP、增加生命周期 Hook、增加推荐规则、开启命令改写。可用 `--groups=native,mcp,lifecycle,rules,rewrite` 选择子集，用 `--rules=strict` 评估强规则。
+- 使用 `--custom-extension=/path/to/extension.ts` 增加 `native-compression` 和 `compression` 两组，分别与 `native` 和 `rewrite` 配对。长任务可设 `"require_compaction": true`，未实际完成压缩的样本不能通过。
+- `--models=/path/to/models.json` 指定独立模型配置。用 `--accept-cmd` 设置统一验收命令，或在样本中用 `expected` 检查输出。优先采用独立测试和差异检查。
+- 真实运行校验首轮可用工具、工作流和地图，记录验收结果、调用名称、压缩次数、耗时和模型用量。每条最终助手消息只计一次用量。缺少用量单独标注。默认任一失败会返回非零，`--allow-failures` 保留失败并允许后续统计。
+- `--fixture-cmd=runner.cjs` 仅检查脚本。该程序从标准输入读取一行任务 JSON，返回含 `text` 和可选 `usage` 的 JSON。离线样本不得用于估算模型收益。
