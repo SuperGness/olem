@@ -10,7 +10,7 @@ set -eu
 REPO="${OLEM_REPO:-SuperGness/olem}"
 VERSION="${OLEM_VERSION:-latest}"
 INSTALL_DIR="${OLEM_INSTALL_DIR:-$HOME/.local/bin}"
-MODE="${OLEM_MODE:-full}"
+MODE="${OLEM_MODE:-}"
 NO_SETUP="${OLEM_NO_SETUP:-0}"
 YES="${OLEM_YES:-0}"
 HOSTS_ARG="${OLEM_HOSTS:-${OLEM_HOST:-}}"
@@ -32,7 +32,7 @@ Options:
   --version <vX.Y.Z|latest>   Release version to install (default: latest)
   --repo <owner/repo>         GitHub repository (default: SuperGness/olem)
   --install-dir <dir>         Target directory for `olem` binary (default: ~/.local/bin)
-  --mode <lite|full|ultra>    Mode passed to `olem setup` (default: full)
+  --mode <lite|full|ultra>    Mode passed to `olem setup` (default: saved mode or full)
   --host, --hosts <list>      Comma-separated hosts to configure without prompting
                               (agy,claude,codex,dsh,pi, all, or none)
   -y, --yes                   Non-interactive mode: auto-configure detected hosts
@@ -566,7 +566,7 @@ render_tui_frame() {
   fi
 
   printf '\r\033[2K%s◆%s  %sOlem Installer%s %s(mode=%s)%s\r\n' \
-    "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_DIM" "$MODE" "$C_RESET" >/dev/tty
+    "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_DIM" "${MODE:-saved or full}" "$C_RESET" >/dev/tty
   printf '\r\033[2K%s│%s  Select AI coding tools to configure globally:\r\n' \
     "$C_CYAN" "$C_RESET" >/dev/tty
   printf '\r\033[2K%s│%s  %s↑/↓ move · Space toggle · a all · d detected · Enter install · q cancel%s\r\n' \
@@ -715,7 +715,7 @@ prompt_hosts_tui() {
 }
 
 prompt_hosts_numbered() {
-  printf 'Olem Installer (mode=%s)\n' "$MODE" >/dev/tty
+  printf 'Olem Installer (mode=%s)\n' "${MODE:-saved or full}" >/dev/tty
   while :; do
     printf '\nSelect AI coding tools to configure globally:\n' >/dev/tty
     for i in 1 2 3 4 5; do
@@ -978,8 +978,12 @@ log "Installed ${INSTALLED_VER} -> ${DEST_BIN}"
 
 if [ "$NO_SETUP" != "1" ]; then
   if [ -n "$SELECTED_HOSTS" ]; then
-    log "Configuring selected host(s): ${SELECTED_HOSTS} (mode=${MODE})..."
-    OLEM_INSTALL_DIR="$INSTALL_DIR" "$DEST_BIN" setup --mode "$MODE" --binary "$DEST_BIN" --host "$SELECTED_HOSTS"
+    log "Configuring selected host(s): ${SELECTED_HOSTS} (mode=${MODE:-saved or full})..."
+    set -- setup --binary "$DEST_BIN" --host "$SELECTED_HOSTS"
+    if [ -n "$MODE" ]; then
+      set -- "$@" --mode "$MODE"
+    fi
+    OLEM_INSTALL_DIR="$INSTALL_DIR" "$DEST_BIN" "$@"
   else
     log "Skipped host configuration. Run 'olem setup' anytime to interactively select AI coding tools."
   fi

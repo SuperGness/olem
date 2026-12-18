@@ -14,7 +14,7 @@ param(
     } else {
         Join-Path $HOME '.local\bin'
     }),
-    [string]$Mode = $(if ($env:OLEM_MODE) { $env:OLEM_MODE } else { 'full' }),
+    [string]$Mode = $env:OLEM_MODE,
     [string]$Hosts = $(if ($env:OLEM_HOSTS) { $env:OLEM_HOSTS } elseif ($env:OLEM_HOST) { $env:OLEM_HOST } else { '' }),
     [switch]$Yes,
     [switch]$NoSetup,
@@ -24,6 +24,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$DisplayMode = if ($Mode) { $Mode } else { 'saved or full' }
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {
@@ -41,7 +42,7 @@ Parameters:
   -Version <vX.Y.Z|latest>   Release version to install (default: latest)
   -Repo <owner/repo>         GitHub repository (default: SuperGness/olem)
   -InstallDir <dir>          Target directory for olem.exe
-  -Mode <lite|full|ultra>    Mode passed to ``olem setup`` (default: full)
+  -Mode <lite|full|ultra>    Mode passed to ``olem setup`` (default: saved mode or full)
   -Hosts <list>              Comma-separated hosts without prompting
                              (agy,claude,codex,dsh,pi, all, or none)
   -Yes                       Non-interactive mode: auto-configure detected hosts
@@ -626,7 +627,7 @@ if (-not $IsNoSetup) {
     } else {
         $detectedItems = Get-OlemDetectedHosts
         if ((-not $IsYes) -and (Test-OlemInteractiveConsole)) {
-            $picked = Show-OlemHostSelector -HostItems $detectedItems -ActiveMode $Mode
+            $picked = Show-OlemHostSelector -HostItems $detectedItems -ActiveMode $DisplayMode
             if ($null -eq $picked) {
                 exit 0
             }
@@ -739,9 +740,11 @@ try {
 
     if (-not $IsNoSetup) {
         if ($SelectedHosts) {
-            Write-OlemLog "Configuring selected host(s): $SelectedHosts (mode=$Mode)..."
+            Write-OlemLog "Configuring selected host(s): $SelectedHosts (mode=$DisplayMode)..."
             $env:OLEM_INSTALL_DIR = $InstallDir
-            & $DestBin setup --mode $Mode --binary $DestBin --host $SelectedHosts
+            $SetupArgs = @('setup', '--binary', $DestBin, '--host', $SelectedHosts)
+            if ($Mode) { $SetupArgs += @('--mode', $Mode) }
+            & $DestBin @SetupArgs
             if ($LASTEXITCODE -ne 0) {
                 throw "Host configuration failed (`"olem setup`" exited with code $LASTEXITCODE)"
             }
