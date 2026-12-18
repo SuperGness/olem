@@ -14,11 +14,11 @@ olem-firewall.workspace = true
 olem-graph.workspace = true
 olem-proto.workspace = true
 olem-store.workspace = true
-oxc.workspace = true
 rquickjs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tree-sitter.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

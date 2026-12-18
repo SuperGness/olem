@@ -480,7 +480,7 @@ args = ["mcp"]
         <div class="block" id="arch">
           <div class="block-head" data-reveal>
             <h3>代码结构</h3>
-            <p>九个 crate，静态链接 SQLite（WAL + FTS5）、QuickJS、Oxc 和 10 种 Tree-sitter 语法，最终编译成一个 <code>olem</code> 可执行文件。</p>
+            <p>九个 crate，静态链接 SQLite（WAL + FTS5）、QuickJS 和 10 种 Tree-sitter 语法，最终编译成一个 <code>olem</code> 可执行文件。</p>
           </div>
           <div class="crate-grid">
             <div class="crate" data-reveal><code>olem-proto</code><span>MCP / IPC 数据模型、编码识别、Git 工作树发现</span></div>
@@ -489,7 +489,7 @@ args = ["mcp"]
             <div class="crate" data-reveal><code>olem-firewall</code><span>敏感路径拦截、凭据脱敏、日志折叠、溢出摘要</span></div>
             <div class="crate" data-reveal><code>olem-edit</code><span>符号与块替换、语法检查、fsync 事务日志与恢复</span></div>
             <div class="crate" data-reveal><code>olem-verify</code><span>写时复制快照、Seatbelt / Landlock 写保护、变异测试</span></div>
-            <div class="crate" data-reveal><code>olem-sandbox</code><span>Oxc 转译、独立 QuickJS Worker、内存配额与超时</span></div>
+            <div class="crate" data-reveal><code>olem-sandbox</code><span>TS 类型擦除转译、独立 QuickJS Worker、内存配额与超时</span></div>
             <div class="crate" data-reveal><code>olem-host</code><span>多工作树守护进程、MCP 服务、四个宿主的安装器</span></div>
             <div class="crate" data-reveal><code>olem-cli</code><span>守护进程、MCP、Hook 与命令行入口，<code>olem gain</code> 统计面板</span></div>
           </div>

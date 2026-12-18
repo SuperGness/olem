@@ -1383,7 +1383,7 @@ fn execute_worker_envelope_at(
             "interrupted before transpilation",
         );
     }
-    // Oxc uses infallible allocations: bound its source BEFORE invoking it rather than
+    // The tree-sitter transpiler uses infallible allocations: bound its source BEFORE invoking it rather than
     // arming a null-returning global allocator around it. The parent's absolute kill
     // deadline and OS RSS sampling also cover this native, non-interruptible phase.
     let transpiled = transpile_typescript(&req.code);

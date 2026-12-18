@@ -5553,15 +5553,12 @@ fn is_legacy_olem_tmp_name(name: &str) -> bool {
 }
 
 fn is_git_tracked_legacy_tmp(canon_root: &Path, rel_norm: &str) -> bool {
-    olem_proto::discover_gix_repo_isolated(canon_root)
-        .and_then(|repo| {
-            let tree = repo.head_commit().ok()?.tree().ok()?;
-            tree.lookup_entry_by_path(rel_norm)
-                .ok()
-                .flatten()
-                .map(|_| ())
-        })
-        .is_some()
+    olem_proto::git_readonly(
+        canon_root,
+        &["cat-file", "-e", &format!("HEAD:./{rel_norm}")],
+        None,
+    )
+    .is_some()
 }
 
 fn build_verify_snapshot_walker(canon_root: &Path) -> WalkBuilder {

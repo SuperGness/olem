@@ -11,7 +11,6 @@ doctest = false
 anyhow.workspace = true
 ast-grep-core.workspace = true
 blake3.workspace = true
-gix.workspace = true
 grep-matcher.workspace = true
 grep-regex.workspace = true
 grep-searcher.workspace = true

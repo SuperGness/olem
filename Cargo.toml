@@ -27,14 +27,12 @@ ast-grep-core = "0.51"
 blake3 = "1.8"
 clap = { version = "4.5", features = ["derive"] }
 encoding_rs = "0.8"
-gix = { version = "0.91", default-features = false, features = ["revision", "sha1", "index"] }
 grep-matcher = "0.1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
 libc = "0.2"
 memchr = "2.7"
-oxc = { version = "0.152", default-features = false, features = ["transformer", "semantic", "codegen"] }
 rayon = "1.10"
 regex = "1.11"
 regex-syntax = "0.8"
@@ -135,60 +133,6 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.clap_builder]
-opt-level = "z"
-
-[profile.release.package.oxc_parser]
-opt-level = "z"
-
-[profile.release.package.oxc_transformer]
-opt-level = "z"
-
-[profile.release.package.oxc_transformer_plugins]
-opt-level = "z"
-
-[profile.release.package.oxc_codegen]
-opt-level = "z"
-
-[profile.release.package.oxc_semantic]
-opt-level = "z"
-
-[profile.release.package.oxc_ast]
-opt-level = "z"
-
-[profile.release.package.oxc_traverse]
-opt-level = "z"
-
-[profile.release.package.oxc_ecmascript]
-opt-level = "z"
-
-[profile.release.package.oxc_regular_expression]
-opt-level = "z"
-
-[profile.release.package.oxc_ast_visit]
-opt-level = "z"
-
-[profile.release.package.gix]
-opt-level = "z"
-
-[profile.release.package.gix-config]
-opt-level = "z"
-
-[profile.release.package.gix-odb]
-opt-level = "z"
-
-[profile.release.package.gix-pack]
-opt-level = "z"
-
-[profile.release.package.gix-ref]
-opt-level = "z"
-
-[profile.release.package.gix-index]
-opt-level = "z"
-
-[profile.release.package.gix-object]
-opt-level = "z"
-
-[profile.release.package.textwrap]
 opt-level = "z"
 
 [profile.release.package.toml_edit]

@@ -108,7 +108,7 @@
 | `olem_impact` | `full` / `ultra` | 变更波及面分析 | 输出二跳调用图（标注 `exact` 与 `inferred`）、Trait / Interface 实现候选、受影响测试集、Git 历史共变文件及变更片段、函数内逆向切片 |
 | `olem_apply` | 全部模式 | 语法门禁与事务编辑 | 内存合并 → Tree-sitter 语法门禁 → `Prepared` 日志 + `fsync` + 原子 `rename`；强制校验行范围与版本锁 `rev`；支持内联触发 `verify` |
 | `olem_verify` | 全部模式 | 快照隔离测试验证 | 基于 APFS `clonefile` / Linux `reflink` 快照与 Seatbelt / Landlock 写围栏运行测试；失败时附加 `≤ 1.5 KB` DAP 栈帧快照；`ultra` 模式追加变异测试（cargo 项目合并为一次插桩编译） |
-| `olem_code_mode` | `full` / `ultra` | TypeScript 只读编排 | Oxc 转译后在独立 QuickJS Worker 进程中调用只读 `olem.*` SDK，单次往返完成多步复杂查询（`64 MB` JS 堆上限、`500 ms` 协作式中断） |
+| `olem_code_mode` | `full` / `ultra` | TypeScript 只读编排 | 基于 Tree-sitter 擦除类型后在独立 QuickJS Worker 进程中调用只读 `olem.*` SDK，单次往返完成多步复杂查询（`64 MB` JS 堆上限、`500 ms` 协作式中断） |
 
 ### 上下文防火墙 (`olem-firewall`)
 
@@ -123,7 +123,7 @@
 
 ![Olem 系统分层架构](assets/olem-architecture.svg)
 
-Cargo 工作区由 **9 个职责正交的 Crate** 组成，静态链接 SQLite（WAL + FTS5）、QuickJS、Oxc 转译器及 12 种主流语言 Tree-sitter 语法库（Rust、TypeScript/TSX、JavaScript、Python、Go、Java、PHP、C、C++、Bash、GDScript），最终编译为单一无外部依赖的 `olem` 二进制文件。
+Cargo 工作区由 **9 个职责正交的 Crate** 组成，静态链接 SQLite（WAL + FTS5）、QuickJS 及 12 种主流语言 Tree-sitter 语法库（Rust、TypeScript/TSX、JavaScript、Python、Go、Java、PHP、C、C++、Bash、GDScript），最终编译为单一无外部依赖的 `olem` 二进制文件。
 
 | Crate | 分层职责 | 核心技术实现 |
 | :--- | :--- | :--- |
@@ -133,7 +133,7 @@ Cargo 工作区由 **9 个职责正交的 Crate** 组成，静态链接 SQLite�
 | `olem-firewall` | 上下文防火墙 | 敏感路径策略拦截、多模式凭据脱敏、构建与测试日志折叠、大输出 FTS5 溢出摘要、U 型注意力排序 |
 | `olem-edit` | 原子事务编辑 | 符号级 / 行范围 / 容错块替换、落盘前 Tree-sitter 语法门禁、`fsync` 预写事务日志与崩溃三态恢复 |
 | `olem-verify` | 快照隔离验证 | CoW 快照生命周期管理、Seatbelt / Landlock 写围栏、受影响测试筛选、DAP 栈帧采集、变异测试 |
-| `olem-sandbox` | TS 编排沙箱 | Oxc 高速 TS 转译、独立进程 QuickJS 运行时、双层内存配额（`64 MB` / `128 MB`）与两级超时回收 |
+| `olem-sandbox` | TS 编排沙箱 | 基于 Tree-sitter 的 TS 类型擦除转译、独立进程 QuickJS 运行时、双层内存配额（`64 MB` / `128 MB`）与两级超时回收 |
 | `olem-host` | 守护进程与宿主适配 | 多工作树共享守护进程、跨仓库动态路由 MCP 服务、四宿主事务化安装器与冲突扫描 |
 | `olem-cli` | 统一命令行入口 | Daemon / MCP / Hook / CLI 直调调度、交互式 `setup` 向导、`doctor` 健康诊断与 `gain` 双层遥测面板 |
 

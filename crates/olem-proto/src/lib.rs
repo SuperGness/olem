@@ -30,9 +30,8 @@ pub use flight_log::{
 pub use git::{
     DaemonDiscoveryRecord, LeaderLock, ProcessIdentity, RepoIdentity, TxLock,
     capture_process_identity, collect_git_tracked_rel_paths, current_parent_pid,
-    discover_gix_repo, discover_gix_repo_isolated,
     discover_repo, discover_repo_fast, gc_stale_non_git_workspaces,
-    gc_stale_non_git_workspaces_in, has_ntfs_ads_str, has_windows_reserved_device_name,
+    gc_stale_non_git_workspaces_in, git_readonly, has_ntfs_ads_str, has_windows_reserved_device_name,
     is_drive_relative_path, is_pid_alive, is_same_process_alive, is_user_home_dir,
     is_user_home_dir_with_home, non_git_workspaces_root, normalize_canon_path, olem_cache_root,
     parse_file_uri_or_path, parse_file_uri_str_for_platform, paths_eq_platform,

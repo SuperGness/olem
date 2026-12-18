@@ -1621,51 +1621,132 @@ fn strip_workspace_plugin_dir(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Opens a Git repository in strictly isolated mode (`gix::open::Options::isolated()`),
-/// ignoring `$HOME` / `$XDG_CONFIG_HOME` / system gitconfig & gitattributes files so
-/// OS-sandboxed processes (Seatbelt / Landlock default-denying `$HOME`) never hit `EPERM`.
-pub fn discover_gix_repo_isolated(start: &Path) -> Option<gix::Repository> {
-    if let Ok((repo_path, _trust)) = gix::discover::upwards(start) {
-        let (git_dir, _worktree_dir) = repo_path.into_repository_and_work_tree_directories();
-        if let Ok(repo) = gix::open_opts(git_dir, gix::open::Options::isolated()) {
-            return Some(repo);
+/// Runs a read-only `git` plumbing command in `workdir` and returns its stdout on success.
+/// Mirrors an isolated repository open: user/system gitconfig is ignored (OS sandboxes such as
+/// Seatbelt / Landlock that deny `$HOME` never hit `EPERM`), pathspecs are literal, no optional
+/// index locks are taken, and no console window is allocated on Windows.
+pub fn git_readonly(workdir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Option<Vec<u8>> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("git");
+    cmd.current_dir(workdir)
+        .args(["-c", "safe.directory=*"])
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::proc_exec::configure_no_window_std(&mut cmd, false);
+    let mut child = cmd.spawn().ok()?;
+    let pipe = child.stdin.take();
+    let out = std::thread::scope(|scope| {
+        if let (Some(input), Some(mut pipe)) = (stdin, pipe) {
+            scope.spawn(move || pipe.write_all(input));
         }
-    }
-    for anc in start.ancestors() {
-        let dot_git = anc.join(".git");
-        if dot_git.is_dir()
-            && let Ok(repo) = gix::open_opts(&dot_git, gix::open::Options::isolated())
-        {
-            return Some(repo);
-        }
-    }
-    None
+        child.wait_with_output()
+    })
+    .ok()?;
+    out.status.success().then_some(out.stdout)
 }
 
-/// Opens a Git repository starting at `start`, falling back to `discover_gix_repo_isolated`
-/// when OS sandboxes (macOS Seatbelt / Linux Landlock) deny reading `$HOME` git files (`EPERM`).
-pub fn discover_gix_repo(start: &Path) -> Option<gix::Repository> {
-    gix::discover(start)
-        .ok()
-        .or_else(|| discover_gix_repo_isolated(start))
-}
-
-/// Discovers Git repository identity using zero-`gix` `.git` directory/file resolution,
+/// Discovers Git repository identity using zero-dependency `.git` directory/file resolution,
 /// correctly resolving `common_dir` for both main repos and linked Git worktrees.
 pub fn discover_repo(start: &Path) -> RepoIdentity {
     discover_repo_fast(start)
 }
 
+fn read_offset_varint(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut c = *buf.first()?;
+    let mut val = usize::from(c & 0x7f);
+    let mut i = 0;
+    while c & 0x80 != 0 {
+        i += 1;
+        if i > 8 {
+            return None;
+        }
+        c = *buf.get(i)?;
+        val = ((val + 1) << 7) | usize::from(c & 0x7f);
+    }
+    Some((val, i + 1))
+}
+
+/// Parses entry paths of a `.git/index` file (`DIRC` v2-v4). Returns `None` for layouts that
+/// need the shared index (split index `link` extension) or for corrupt data.
+fn parse_git_index_paths(data: &[u8], hash_len: usize) -> Option<Vec<Vec<u8>>> {
+    let be32 =
+        |at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize);
+    if data.get(..4)? != b"DIRC" {
+        return None;
+    }
+    let version = be32(4)?;
+    if !(2..=4).contains(&version) {
+        return None;
+    }
+    let count = be32(8)?;
+    let mut paths: Vec<Vec<u8>> = Vec::with_capacity(count.min(1 << 20));
+    let mut pos = 12;
+    for _ in 0..count {
+        let flags_at = pos + 40 + hash_len;
+        let flags = u16::from_be_bytes(data.get(flags_at..flags_at + 2)?.try_into().ok()?);
+        let mut p = flags_at + 2;
+        if version >= 3 && flags & 0x4000 != 0 {
+            p += 2;
+        }
+        let mut path = Vec::new();
+        if version == 4 {
+            let (strip, n) = read_offset_varint(data.get(p..)?)?;
+            let prev = paths.last().map_or(&[][..], |v| v.as_slice());
+            path.extend_from_slice(&prev[..prev.len().checked_sub(strip)?]);
+            p += n;
+        }
+        let end = p + data.get(p..)?.iter().position(|&b| b == 0)?;
+        path.extend_from_slice(&data[p..end]);
+        pos = if version == 4 {
+            end + 1
+        } else {
+            pos + ((end - pos + 8) & !7)
+        };
+        paths.push(path);
+    }
+    while data.len().saturating_sub(pos) > hash_len {
+        if data.get(pos..pos + 4)? == b"link" {
+            return None;
+        }
+        pos += 8 + be32(pos + 4)?;
+    }
+    Some(paths)
+}
+
+fn read_repo_index_paths(repo: &RepoIdentity) -> Vec<Vec<u8>> {
+    let sha256 = fs::read_to_string(repo.common_dir.join("config"))
+        .is_ok_and(|c| c.to_ascii_lowercase().contains("objectformat = sha256"));
+    fs::read(repo.git_dir.join("index"))
+        .ok()
+        .and_then(|data| parse_git_index_paths(&data, if sha256 { 32 } else { 20 }))
+        .or_else(|| {
+            let out = git_readonly(&repo.worktree_root, &["ls-files", "-z"], None)?;
+            Some(
+                out.split(|&b| b == 0)
+                    .filter(|p| !p.is_empty())
+                    .map(<[u8]>::to_vec)
+                    .collect(),
+            )
+        })
+        .unwrap_or_default()
+}
+
 fn collect_repo_index_rel_paths(
-    repo: &gix::Repository,
+    repo: &RepoIdentity,
     sub_root: &Path,
     mount_prefix: Option<&str>,
     out: &mut Vec<String>,
 ) {
-    let Some(workdir) = repo.workdir() else {
-        return;
-    };
-    let canon_workdir = normalize_canon_path(workdir);
+    let canon_workdir = normalize_canon_path(&repo.worktree_root);
     let sub_prefix: Option<String> = if paths_eq_platform(sub_root, &canon_workdir) {
         None
     } else if let Some(sub) = strip_prefix_platform(sub_root, &canon_workdir) {
@@ -1678,12 +1759,8 @@ fn collect_repo_index_rel_paths(
         return;
     };
 
-    let Ok(index) = repo.open_index() else {
-        return;
-    };
-    for entry in index.entries() {
-        let p_bytes: &[u8] = entry.path(&index).as_ref();
-        let Ok(raw_rel) = std::str::from_utf8(p_bytes) else {
+    for p_bytes in read_repo_index_paths(repo) {
+        let Ok(raw_rel) = std::str::from_utf8(&p_bytes) else {
             continue;
         };
         let stripped = match sub_prefix.as_deref() {
@@ -1718,25 +1795,23 @@ fn collect_repo_index_rel_paths(
 /// containers with nested Git subrepos). Excludes VCS metadata and `.olem-data` segments.
 pub fn collect_git_tracked_rel_paths(canon_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(repo) = discover_gix_repo_isolated(canon_root)
-        && repo
-            .workdir()
-            .is_some_and(|wd| strip_prefix_platform(canon_root, &normalize_canon_path(wd)).is_some())
-    {
+    let repo = discover_repo_fast(canon_root);
+    if repo.is_git_repo {
         collect_repo_index_rel_paths(&repo, canon_root, None, &mut out);
         return out;
     }
     let topo = crate::subrepo::discover_container_topology(canon_root);
     for sub in &topo.subrepos {
-        if sub.vcs == crate::workspace_filter::VcsKind::Git
-            && let Some(sub_repo) = discover_gix_repo_isolated(&sub.abs_root)
-        {
-            collect_repo_index_rel_paths(
-                &sub_repo,
-                &normalize_canon_path(&sub.abs_root),
-                Some(&sub.rel_prefix),
-                &mut out,
-            );
+        if sub.vcs == crate::workspace_filter::VcsKind::Git {
+            let sub_repo = discover_repo_fast(&sub.abs_root);
+            if sub_repo.is_git_repo {
+                collect_repo_index_rel_paths(
+                    &sub_repo,
+                    &normalize_canon_path(&sub.abs_root),
+                    Some(&sub.rel_prefix),
+                    &mut out,
+                );
+            }
         }
     }
     out
@@ -1745,6 +1820,40 @@ pub fn collect_git_tracked_rel_paths(canon_root: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_parser_matches_git_ls_files_for_all_index_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = normalize_canon_path(dir.path());
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        for rel in ["a.rs", "src/deep/b.rs", "src/deep/c.rs", "src/e f.txt", "z/\u{4e2d}.md"] {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, rel).unwrap();
+        }
+        git(&["add", "-A"]);
+        git(&["update-index", "--skip-worktree", "a.rs"]);
+        let repo = discover_repo_fast(&root);
+        let want = git_readonly(&root, &["ls-files", "-z"], None).unwrap();
+        let want: Vec<&[u8]> = want.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
+        assert_eq!(want.len(), 5);
+        for version in ["2", "3", "4"] {
+            git(&["update-index", "--index-version", version]);
+            let data = fs::read(repo.git_dir.join("index")).unwrap();
+            let got = parse_git_index_paths(&data, 20).unwrap();
+            assert_eq!(got, want, "index v{version}");
+        }
+        assert_eq!(collect_git_tracked_rel_paths(&root.join("src")), ["deep/b.rs", "deep/c.rs", "e f.txt"]);
+    }
 
     #[test]
     fn strip_windows_verbatim_prefix_handles_drive_and_unc_paths() {

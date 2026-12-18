@@ -37,7 +37,7 @@ exceptions = [
 multiple-versions = "allow"
 wildcards = "deny"
 deny = [
-    { crate = "uluru", reason = "MPL-2.0 is prohibited by Olem license policy; use gix minimal features without uluru." },
+    { crate = "uluru", reason = "MPL-2.0 is prohibited by Olem license policy." },
 ]
 
 [advisories]
