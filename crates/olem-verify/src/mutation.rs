@@ -683,6 +683,7 @@ fn classify_mutant_startup_infra_error(exit_code: i32, combined: &str) -> Option
         || (combined.contains("ENOENT") && combined.contains("package.json"))
         || combined.contains("go: go.mod file not found")
         || combined.contains("there is no POM in this directory")
+        || combined.contains("Could not open input file:")
         || combined.contains("sandbox-exec:")
         || combined.contains("command not found")
         || combined.contains("is not recognized as an internal or external command");
@@ -1067,6 +1068,8 @@ fn try_binary_mutant(node: Node<'_>, rel_path: &str, source: &str) -> Option<Can
         ">" => (">=", "rel_gt_to_ge", CandidateCategory::RelationalBoundary),
         "==" => ("!=", "eq_to_ne", CandidateCategory::RelationalBoundary),
         "!=" => ("==", "ne_to_eq", CandidateCategory::RelationalBoundary),
+        "===" => ("!==", "strict_eq_to_ne", CandidateCategory::RelationalBoundary),
+        "!==" => ("===", "strict_ne_to_eq", CandidateCategory::RelationalBoundary),
         "+" => ("-", "arith_add_to_sub", CandidateCategory::ArithOrBool),
         "-" => ("+", "arith_sub_to_add", CandidateCategory::ArithOrBool),
         "*" => ("/", "arith_mul_to_div", CandidateCategory::ArithOrBool),
@@ -1422,5 +1425,45 @@ mod tests {
         );
         assert_eq!(missing_bin.infra_errors, missing_bin.total_mutants);
         assert_eq!(missing_bin.effective_kill_rate, None);
+    }
+
+    #[test]
+    fn generates_syntax_valid_php_mutants_including_strict_equality_and_loop_step() {
+        let source = r#"<?php
+function countMatching(array $xs, int $target): int {
+    $hits = 0;
+    $i = 0;
+    while ($i < count($xs)) {
+        if ($xs[$i] === $target) {
+            $hits += 1;
+        }
+        $i += 1;
+    }
+    return $hits;
+}
+"#;
+        let tree = parse_tree(GrammarId::Php, source).expect("parse PHP");
+        let mut cands = Vec::new();
+        collect_ast_candidates(tree.root_node(), "src/calc.php", GrammarId::Php, source, &mut cands);
+        assert!(
+            cands.iter().any(|c| c.operator == "strict_eq_to_ne" && c.replacement == "!=="),
+            "expected === -> !== mutant, got: {cands:?}"
+        );
+        assert!(
+            cands.iter().any(|c| c.operator == "loop_step_zero"),
+            "expected loop step mutant, got: {cands:?}"
+        );
+        for c in &cands {
+            let mut mutated = String::with_capacity(source.len() + 4);
+            mutated.push_str(&source[..c.start_byte]);
+            mutated.push_str(&c.replacement);
+            mutated.push_str(&source[c.end_byte..]);
+            let reparsed = parse_tree(GrammarId::Php, &mutated).unwrap();
+            assert!(
+                !reparsed.root_node().has_error(),
+                "PHP mutant {} produced syntax error:\n{mutated}",
+                c.operator
+            );
+        }
     }
 }

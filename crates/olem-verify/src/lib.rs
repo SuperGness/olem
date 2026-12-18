@@ -370,7 +370,14 @@ async fn run_verify_with_hook_inner(
         .map_err(|_| anyhow::anyhow!("snapshot semaphore closed"))?;
     let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
 
-    let (frozen, post_stamps, dependencies_changed, _snapshot_total_ms, post_dep_ms, post_scan_ms) = {
+    let (
+        frozen,
+        post_stamps,
+        (dependencies_changed, php_vendor_changed),
+        _snapshot_total_ms,
+        post_dep_ms,
+        post_scan_ms,
+    ) = {
         let (r, rp, k) = (canon_root.clone(), repo.clone(), expected_keys.clone());
         olem_proto::spawn_blocking_with_disk_io(move || -> Result<_> {
             let snap_t0 = Instant::now();
@@ -379,6 +386,8 @@ async fn run_verify_with_hook_inner(
             let snapshot_total_ms = snap_t0.elapsed().as_millis() as u64;
             let dep_t0 = Instant::now();
             let dependencies_changed = pre_deps != inspect_node_dependencies(&r, None)?;
+            let php_vendor_changed =
+                php_vendor_mirror_stamps(&r, &snap.file_hashes) != snap.php_vendor_stamps;
             let post_dep_ms = dep_t0.elapsed().as_millis() as u64;
             let post_t0 = Instant::now();
             let fast_clean = !snap.has_out_of_walk_files
@@ -395,7 +404,7 @@ async fn run_verify_with_hook_inner(
             Ok((
                 snap,
                 post,
-                dependencies_changed,
+                (dependencies_changed, php_vendor_changed),
                 snapshot_total_ms,
                 post_dep_ms,
                 post_scan_ms,
@@ -446,6 +455,15 @@ async fn run_verify_with_hook_inner(
                 frozen.input_snapshot_id
             ),
             "aborted because node_modules dependencies mutated during snapshot freeze window",
+        ));
+    }
+    if taint_msg.is_none() && php_vendor_changed {
+        taint_msg = Some((
+            format!(
+                "[Verify Aborted: tainted_by_concurrent_edit] Concurrent external edit modified Composer 'vendor' dependencies during verification snapshot '{}' freeze window. Re-run olem_verify to verify current workspace.",
+                frozen.input_snapshot_id
+            ),
+            "aborted because Composer vendor dependencies mutated during snapshot freeze window",
         ));
     }
     if let Some((msg, rationale)) = taint_msg {
@@ -1041,6 +1059,7 @@ struct FrozenSnapshot {
     /// under pruned dirs). The native watcher does not observe those dirs, so its "window clean"
     /// fast path cannot vouch for them and a full stamp re-scan is required.
     has_out_of_walk_files: bool,
+    php_vendor_stamps: BTreeMap<String, String>,
 }
 
 fn resolve_verify_plan(
@@ -1070,6 +1089,13 @@ fn has_supported_verify_manifest(dir: &Path) -> bool {
         || dir.join("build.gradle").is_file()
         || dir.join("build.gradle.kts").is_file()
         || dir.join("CMakeLists.txt").is_file()
+        || dir.join("phpunit.xml").is_file()
+        || dir.join("phpunit.xml.dist").is_file()
+        || (dir.join("composer.json").is_file()
+            && (dir.join("tests").is_dir()
+                || dir.join("vendor/bin/phpunit").is_file()
+                || dir.join("vendor/bin/pest").is_file()
+                || composer_has_test_script(dir)))
 }
 
 fn enclosing_manifest_subdir(work_root: &Path, rel_file: &str) -> Option<String> {
@@ -1182,6 +1208,7 @@ fn toolchain_language_family(tc: &str) -> &'static str {
         "go" => "go",
         "maven" | "gradle" => "java",
         "ctest" | "make" => "cpp",
+        "phpunit" | "pest" | "composer" | "php" => "php",
         _ => "other",
     }
 }
@@ -1223,6 +1250,19 @@ fn classify_changed_file_families(changed_files: &[String]) -> (BTreeSet<&'stati
             | (_, Some("java" | "kt" | "kts" | "groovy")) => Some("java"),
             ("CMakeLists.txt" | "CTestTestfile.cmake", _)
             | (_, Some("c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx")) => Some("cpp"),
+            (
+                "composer.json"
+                | "composer.lock"
+                | "phpunit.xml"
+                | "phpunit.xml.dist"
+                | "pest.php"
+                | "phpstan.neon"
+                | "phpstan.neon.dist"
+                | "psalm.xml"
+                | "psalm.xml.dist",
+                _,
+            )
+            | (_, Some("php" | "phtml")) => Some("php"),
             _ => None,
         };
         if let Some(f) = fam {
@@ -1369,6 +1409,20 @@ fn detect_unexecuted_subprojects(work_root: &Path, rel_files: &[String]) -> Vec<
                     ));
                 }
             }
+            "composer.json" => {
+                let sub_path = work_root.join(dir);
+                let has_script = composer_has_test_script(&sub_path);
+                let has_phpunit_cfg = sub_path.join("phpunit.xml").is_file()
+                    || sub_path.join("phpunit.xml.dist").is_file();
+                let has_tests = rel_files.iter().any(|p| {
+                    p.starts_with(&dir_prefix) && is_php_test_rel_path(&p[dir_prefix.len()..])
+                });
+                if has_script || has_phpunit_cfg || has_tests {
+                    unexecuted.push(format!(
+                        "subproject '{dir}/composer.json' test suite was not executed by root runner"
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -1394,6 +1448,7 @@ fn resolve_verify_plan_direct(
     let mut discovered: Vec<(&'static str, VerifySubPlan)> = Vec::new();
     let mut bare_node_fallback: Option<VerifySubPlan> = None;
     let mut bare_pyproject_fallback: Option<VerifySubPlan> = None;
+    let mut bare_composer_fallback: Option<VerifySubPlan> = None;
 
     if work_root.join("Cargo.toml").is_file() {
         discovered.push((
@@ -1463,12 +1518,29 @@ fn resolve_verify_plan_direct(
     if let Some(ctest_plan) = plan_ctest_verify(work_root) {
         discovered.push(("cpp", ctest_plan.into_subplan()));
     }
+    let has_composer = work_root.join("composer.json").is_file();
+    let has_phpunit_cfg =
+        work_root.join("phpunit.xml").is_file() || work_root.join("phpunit.xml.dist").is_file();
+    if has_composer || has_phpunit_cfg {
+        let has_php_tests = rel_files.iter().any(|p| is_php_test_rel_path(p));
+        let has_composer_script = has_composer && composer_has_test_script(work_root);
+        let has_vendor_runner = php_local_runner(work_root, orig_root, "pest").is_some()
+            || php_local_runner(work_root, orig_root, "phpunit").is_some();
+        let sub = plan_php_verify(orig_root, work_root, request, &rel_files).into_subplan();
+        if has_phpunit_cfg || has_composer_script || has_vendor_runner || has_php_tests {
+            discovered.push(("php", sub));
+        } else {
+            bare_composer_fallback = Some(sub);
+        }
+    }
 
     if discovered.is_empty() {
         if let Some(node_fb) = bare_node_fallback {
             discovered.push(("node", node_fb));
         } else if let Some(py_fb) = bare_pyproject_fallback {
             discovered.push(("python", py_fb));
+        } else if let Some(php_fb) = bare_composer_fallback {
+            discovered.push(("php", php_fb));
         } else if let Some(mk_plan) = plan_makefile_verify(work_root) {
             discovered.push(("cpp", mk_plan.into_subplan()));
         }
@@ -3803,6 +3875,12 @@ fn infer_toolchains_in_command(cmd: &str) -> Vec<&'static str> {
         (&["mvn", "mvnw"], "maven"),
         (&["gradle"], "gradle"),
         (&["ctest"], "ctest"),
+        (&["pest"], "pest"),
+        (&["phpunit"], "phpunit"),
+        (
+            &["composer test", "composer run test", "composer run-script test"],
+            "composer",
+        ),
         (
             &[
                 "vitest",
@@ -3902,8 +3980,240 @@ fn parse_executed_test_count(toolchain: &str, raw_output: &str) -> Option<usize>
         "maven" => parse_maven_test_count(raw_output),
         "gradle" => parse_gradle_test_count(raw_output),
         "ctest" => parse_ctest_test_count(raw_output),
+        "phpunit" | "pest" | "composer" => parse_php_test_count(raw_output),
         _ => None,
     }
+}
+
+fn is_php_test_rel_path(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    if !base.to_ascii_lowercase().ends_with(".php") {
+        return false;
+    }
+    let stem = &base[..base.len() - 4];
+    stem.ends_with("Test")
+        || stem.ends_with("Tests")
+        || stem.ends_with("_test")
+        || rel.starts_with("tests/")
+        || rel.contains("/tests/")
+}
+
+fn composer_json_value(dir: &Path) -> Option<Value> {
+    fs::read_to_string(dir.join("composer.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+}
+
+fn composer_has_test_script(dir: &Path) -> bool {
+    composer_json_value(dir)
+        .and_then(|v| v.get("scripts")?.get("test").cloned())
+        .is_some_and(|t| match t {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Array(arr) => arr
+                .iter()
+                .any(|item| item.as_str().is_some_and(|s| !s.trim().is_empty())),
+            _ => false,
+        })
+}
+
+fn composer_mentions_pest(dir: &Path) -> bool {
+    composer_json_value(dir).is_some_and(|v| {
+        ["require-dev", "require"].iter().any(|sec| {
+            v.get(*sec)
+                .and_then(Value::as_object)
+                .is_some_and(|obj| obj.contains_key("pestphp/pest"))
+        })
+    })
+}
+
+fn php_local_runner(work_root: &Path, orig_root: &Path, name: &str) -> Option<String> {
+    #[cfg(windows)]
+    let candidates = [
+        format!("vendor/bin/{name}.bat"),
+        format!("vendor/bin/{name}.exe"),
+        format!("vendor/bin/{name}"),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [format!("vendor/bin/{name}")];
+
+    for rel in &candidates {
+        if work_root.join(rel).is_file() {
+            return Some(if cfg!(windows) {
+                rel.replace('/', "\\")
+            } else {
+                format!("./{rel}")
+            });
+        }
+    }
+    for rel in &candidates {
+        if orig_root.join(rel).is_file() {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+fn collect_php_affected_tests(changed_files: &[String], rel_files: &[String]) -> Vec<String> {
+    let mut wanted_stems = BTreeSet::new();
+    let mut direct_tests = BTreeSet::new();
+    for raw in changed_files {
+        let norm = raw.replace('\\', "/");
+        if !norm.to_ascii_lowercase().ends_with(".php") {
+            continue;
+        }
+        if is_php_test_rel_path(&norm) && rel_files.iter().any(|p| p == &norm) {
+            direct_tests.insert(norm.clone());
+            continue;
+        }
+        let base = norm.rsplit('/').next().unwrap_or(&norm);
+        let stem = &base[..base.len() - 4];
+        if !stem.is_empty() {
+            wanted_stems.insert(format!("{stem}Test").to_ascii_lowercase());
+            wanted_stems.insert(format!("{stem}Tests").to_ascii_lowercase());
+        }
+    }
+    if !wanted_stems.is_empty() {
+        for rel in rel_files {
+            if !rel.to_ascii_lowercase().ends_with(".php") {
+                continue;
+            }
+            let base = rel.rsplit('/').next().unwrap_or(rel);
+            let stem = &base[..base.len() - 4];
+            if wanted_stems.contains(&stem.to_ascii_lowercase()) {
+                direct_tests.insert(rel.clone());
+            }
+        }
+    }
+    direct_tests.into_iter().collect()
+}
+
+fn plan_php_verify(
+    orig_root: &Path,
+    work_root: &Path,
+    request: &VerifyRequest,
+    rel_files: &[String],
+) -> VerifyPlan {
+    let pest_bin = php_local_runner(work_root, orig_root, "pest");
+    let phpunit_bin = php_local_runner(work_root, orig_root, "phpunit");
+    let has_phpunit_cfg =
+        work_root.join("phpunit.xml").is_file() || work_root.join("phpunit.xml.dist").is_file();
+    let has_composer_script = composer_has_test_script(work_root);
+
+    let (toolchain, runner_cmd, rationale_prefix) = if let Some(bin) = pest_bin {
+        ("pest", bin, "detected Pest PHP test runner")
+    } else if composer_mentions_pest(work_root) {
+        ("pest", "pest".into(), "detected Pest in composer.json")
+    } else if let Some(bin) = phpunit_bin {
+        ("phpunit", bin, "detected PHPUnit test runner")
+    } else if has_phpunit_cfg {
+        ("phpunit", "phpunit".into(), "detected phpunit.xml configuration")
+    } else if has_composer_script {
+        let mut plan = VerifyPlan::simple(
+            "composer",
+            vec!["composer test".into()],
+            "detected composer.json scripts.test; running composer test",
+        );
+        if request.scope == VerifyScope::Affected {
+            plan.uncovered_scope.push(
+                "composer toolchain ran full `composer test` (no isolated test mapping)".into(),
+            );
+        }
+        return plan;
+    } else {
+        let mut plan = VerifyPlan::simple(
+            "phpunit",
+            vec!["phpunit".into()],
+            "detected PHP Composer project; running phpunit",
+        );
+        if request.scope == VerifyScope::Affected {
+            plan.uncovered_scope.push(
+                "phpunit ran full suite (no matching affected *Test.php files detected)".into(),
+            );
+        }
+        return plan;
+    };
+
+    if request.scope == VerifyScope::Affected && !request.changed_files.is_empty() {
+        let targets = collect_php_affected_tests(&request.changed_files, rel_files);
+        if !targets.is_empty() {
+            let args: Vec<String> = targets.iter().map(|t| dap::quote_shell_arg(t)).collect();
+            let mut plan = VerifyPlan::with_fallback(
+                toolchain,
+                vec![format!("{runner_cmd} {}", args.join(" "))],
+                vec![runner_cmd],
+                format!(
+                    "{rationale_prefix}; running {} affected test file(s)",
+                    targets.len()
+                ),
+            );
+            plan.uncovered_scope.push(format!(
+                "other {toolchain} test files outside affected selection were not verified (run scope=\"full\" for complete coverage)"
+            ));
+            return plan;
+        }
+    }
+
+    VerifyPlan::simple(
+        toolchain,
+        vec![runner_cmd.clone()],
+        format!("{rationale_prefix}; running `{runner_cmd}`"),
+    )
+}
+
+fn parse_php_test_count(raw_output: &str) -> Option<usize> {
+    let mut saw_zero_only = false;
+    for raw_line in raw_output.lines().rev() {
+        let cleaned = strip_ansi_escapes(raw_line);
+        let t = cleaned.trim();
+        if t.contains("No tests executed!") || t.contains("No tests found") {
+            return Some(0);
+        }
+        // PHPUnit OK summary: `OK (12 tests, 24 assertions)` or `OK (1 test, 2 assertions)`
+        if let Some(rest) = t.strip_prefix("OK (")
+            && let Some(first) = rest.split_whitespace().next()
+            && let Ok(n) = first.parse::<usize>()
+        {
+            return Some(n);
+        }
+        // PHPUnit failure/warning summary: `Tests: 12, Assertions: 24, Failures: 1.`
+        // Pest summary: `Tests:    2 failed, 10 passed (24 assertions)`
+        if let Some(rest) = t.strip_prefix("Tests:") {
+            let trimmed = rest.trim();
+            if let Some(first) = trimmed
+                .split([',', ' '])
+                .next()
+                .filter(|s| !s.is_empty())
+                && let Ok(n) = first.parse::<usize>()
+            {
+                // Distinguish PHPUnit (`Tests: 12, Assertions: ...`) from Pest (`Tests: 12 passed`)
+                let after_num = trimmed[first.len()..].trim_start();
+                if after_num.starts_with(',') || after_num.is_empty() {
+                    return Some(n);
+                }
+            }
+            let toks: Vec<&str> = trimmed
+                .split(|c: char| c.is_whitespace() || c == ',' || c == '(' || c == ')')
+                .filter(|s| !s.is_empty())
+                .collect();
+            let (mut total, mut saw) = (0usize, false);
+            for w in toks.windows(2) {
+                if matches!(w[1], "passed" | "failed" | "risky" | "warnings" | "errors")
+                    && let Ok(n) = w[0].parse::<usize>()
+                {
+                    total += n;
+                    saw = true;
+                } else if matches!(w[1], "skipped" | "pending" | "todo")
+                    && w[0].parse::<usize>().is_ok()
+                {
+                    saw_zero_only = true;
+                }
+            }
+            if saw {
+                return Some(total);
+            }
+        }
+    }
+    saw_zero_only.then_some(0)
 }
 
 fn parse_maven_test_count(raw_output: &str) -> Option<usize> {
@@ -5186,8 +5496,16 @@ fn compute_manifest_snapshot_id(
     dir_modes: &BTreeMap<String, u32>,
     symlink_targets: &BTreeMap<String, String>,
     dependencies: &NodeDependencies,
+    php_vendor_stamps: &BTreeMap<String, String>,
 ) -> String {
     let mut h = blake3::Hasher::new();
+    for (vendor_rel, stamp) in php_vendor_stamps {
+        h.update(b"php-vendor\0");
+        h.update(vendor_rel.as_bytes());
+        h.update(&[0]);
+        h.update(stamp.as_bytes());
+        h.update(&[0]);
+    }
     match dependencies {
         NodeDependencies::Absent => {}
         NodeDependencies::Local { stamp, .. } => {
@@ -5525,12 +5843,14 @@ pub fn compute_input_snapshot_id(
         }
     }
     let dependencies = inspect_node_dependencies(&canon_root, None)?;
+    let php_stamps = php_vendor_mirror_stamps(&canon_root, &file_hashes);
     Ok(compute_manifest_snapshot_id(
         &file_hashes,
         &file_modes,
         &dir_modes,
         &symlink_targets,
         &dependencies,
+        &php_stamps,
     ))
 }
 
@@ -5697,6 +6017,8 @@ struct PersistentSnapshotManifest {
     nm_roots: Vec<String>,
     #[serde(default)]
     snap_dep_stamps: BTreeMap<String, SnapDepRootManifest>,
+    #[serde(default)]
+    php_vendor_stamps: BTreeMap<String, String>,
 }
 
 fn metadata_mtime_tuple(meta: &fs::Metadata) -> Option<(i64, u32, u64)> {
@@ -6244,6 +6566,254 @@ struct DepSyncOutcome {
     fresh_cloned_roots: Vec<(PathBuf, String)>,
     max_fresh_wait_ns: u64,
     manifest_changed: bool,
+}
+
+const PHP_VENDOR_DIR: &str = "vendor";
+const MAX_PHP_VENDOR_COPY_ENTRIES: usize = 250_000;
+const MAX_PHP_VENDOR_ROOT_DEPTH: usize = 4;
+
+/// Deterministic fingerprint of a `vendor/` tree: every entry's relative path, kind, length,
+/// mtime and symlink target. Direct edits to dependency sources (which leave Composer metadata
+/// untouched) therefore invalidate both the snapshot mirror and the verify input identity.
+fn php_vendor_tree_fingerprint(vendor: &Path, h: &mut blake3::Hasher) {
+    let mut stack = vec![(vendor.to_path_buf(), String::new())];
+    let mut seen = 0usize;
+    while let Some((dir, rel_prefix)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            seen += 1;
+            if seen > MAX_PHP_VENDOR_COPY_ENTRIES {
+                h.update(b"\0overflow");
+                return;
+            }
+            let path = entry.path();
+            let rel = format!("{rel_prefix}/{}", entry.file_name().to_string_lossy());
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                h.update(b"d");
+                h.update(rel.as_bytes());
+                h.update(&[0]);
+                stack.push((path, rel));
+            } else if ft.is_symlink() {
+                h.update(b"l");
+                h.update(rel.as_bytes());
+                h.update(&[0]);
+                if let Ok(t) = fs::read_link(&path) {
+                    h.update(t.as_os_str().as_encoded_bytes());
+                }
+                h.update(&[0]);
+            } else if ft.is_file() && !is_sensitive_path(&path) {
+                h.update(b"f");
+                h.update(rel.as_bytes());
+                h.update(&[0]);
+                if let Some((secs, nanos, len)) = metadata_mtime_tuple(&meta) {
+                    h.update(&secs.to_le_bytes());
+                    h.update(&nanos.to_le_bytes());
+                    h.update(&len.to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+fn php_vendor_stamp_for(project: &Path) -> String {
+    let mut h = blake3::Hasher::new();
+    for rel in ["composer.json", "composer.lock"] {
+        if let Ok(bytes) = fs::read(project.join(rel)) {
+            h.update(rel.as_bytes());
+            h.update(&bytes);
+        }
+    }
+    php_vendor_tree_fingerprint(&project.join(PHP_VENDOR_DIR), &mut h);
+    h.finalize().to_hex().to_string()
+}
+
+/// Composer `vendor/` dirs (root and nested subprojects, keyed by workspace-relative vendor path)
+/// that must be mirrored into the snapshot because the regular snapshot walk excluded them (e.g.
+/// gitignored), each with a dependency-set stamp (manifest/lock bytes + full `vendor/` tree
+/// fingerprint). Candidate projects come from the already-walked `composer.json` paths.
+fn php_vendor_mirror_stamps(
+    root: &Path,
+    walked_files: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut project_dirs: BTreeSet<&str> = BTreeSet::from([""]);
+    for rel in walked_files.keys() {
+        if let Some(dir) = rel.strip_suffix("/composer.json")
+            && dir.split('/').count() <= MAX_PHP_VENDOR_ROOT_DEPTH
+            && !dir.split('/').any(|seg| seg == PHP_VENDOR_DIR)
+        {
+            project_dirs.insert(dir);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for dir in project_dirs {
+        let vendor_rel = if dir.is_empty() {
+            PHP_VENDOR_DIR.to_string()
+        } else {
+            format!("{dir}/{PHP_VENDOR_DIR}")
+        };
+        let project = root.join(dir);
+        if walked_files.contains_key(&format!("{vendor_rel}/autoload.php"))
+            || !project.join("composer.json").is_file()
+            || !project.join(PHP_VENDOR_DIR).join("autoload.php").is_file()
+        {
+            continue;
+        }
+        out.insert(vendor_rel, php_vendor_stamp_for(&project));
+    }
+    out
+}
+
+fn files_look_identical(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    b.file_type().is_file()
+        && a.len() == b.len()
+        && matches!((a.modified(), b.modified()), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Snapshot-side target for a `vendor/` symlink: relative links resolving inside the worktree
+/// are kept verbatim (they resolve within the mirrored layout), absolute links into the worktree
+/// are re-rooted onto the snapshot, and links escaping the worktree or hitting sensitive paths
+/// yield `None` (dropped), so tests can never reach live worktree or out-of-snapshot sources.
+fn php_vendor_link_target(ws_root: &Path, snapshot: &Path, from: &Path) -> Option<PathBuf> {
+    let target = fs::read_link(from).ok()?;
+    let resolved = if target.is_absolute() {
+        lexical_normalize_path(&target)
+    } else {
+        lexical_normalize_path(&from.parent()?.join(&target))
+    };
+    let rel = olem_proto::strip_prefix_platform(&resolved, ws_root).or_else(|| {
+        let canon = olem_proto::try_normalize_canon_path(&resolved).ok()?;
+        olem_proto::strip_prefix_platform(&canon, ws_root)
+    })?;
+    if is_sensitive_path(&resolved) {
+        return None;
+    }
+    Some(if target.is_absolute() {
+        snapshot.join(rel)
+    } else {
+        target
+    })
+}
+
+fn create_php_vendor_link(target: &Path, from: &Path, to: &Path) {
+    #[cfg(unix)]
+    let _ = (from, std::os::unix::fs::symlink(target, to));
+    #[cfg(windows)]
+    let _ = if from.is_dir() {
+        std::os::windows::fs::symlink_dir(target, to)
+    } else {
+        std::os::windows::fs::symlink_file(target, to)
+    };
+}
+
+/// Incrementally mirrors `src` into `dst`: unchanged files (same length + mtime; every copy path
+/// preserves mtime) are kept, changed/new ones are cloned or copied, and entries that vanished
+/// from `src` are removed, so a `composer update` touching a few packages only re-copies those.
+fn sync_php_vendor_tree(ws_root: &Path, snapshot: &Path, src: &Path, dst: &Path) -> Result<()> {
+    if fs::symlink_metadata(dst).is_ok_and(|m| !m.file_type().is_dir()) {
+        remove_path_any(dst);
+    }
+    fs::create_dir_all(dst)?;
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+    let mut seen = 0usize;
+    while let Some((cur_src, cur_dst)) = stack.pop() {
+        let mut live: HashSet<std::ffi::OsString> = HashSet::new();
+        for entry in fs::read_dir(&cur_src)? {
+            let entry = entry?;
+            seen += 1;
+            anyhow::ensure!(
+                seen <= MAX_PHP_VENDOR_COPY_ENTRIES,
+                "vendor/ mirror exceeded {MAX_PHP_VENDOR_COPY_ENTRIES} entries"
+            );
+            let ft = entry.file_type()?;
+            let name = entry.file_name();
+            let (from, to) = (entry.path(), cur_dst.join(&name));
+            let existing = fs::symlink_metadata(&to).ok();
+            if ft.is_dir() {
+                live.insert(name);
+                if existing.as_ref().is_some_and(|m| !m.file_type().is_dir()) {
+                    remove_path_any(&to);
+                }
+                fs::create_dir_all(&to)?;
+                stack.push((from, to));
+            } else if ft.is_symlink() {
+                let Some(want) = php_vendor_link_target(ws_root, snapshot, &from) else {
+                    continue;
+                };
+                live.insert(name);
+                let same_link = existing
+                    .as_ref()
+                    .is_some_and(|m| m.file_type().is_symlink())
+                    && fs::read_link(&to).ok().as_deref() == Some(want.as_path());
+                if !same_link {
+                    if existing.is_some() {
+                        remove_path_any(&to);
+                    }
+                    create_php_vendor_link(&want, &from, &to);
+                }
+            } else if ft.is_file() && !is_sensitive_path(&from) {
+                live.insert(name);
+                let src_meta = entry.metadata()?;
+                if !existing
+                    .as_ref()
+                    .is_some_and(|dm| files_look_identical(&src_meta, dm))
+                {
+                    clone_or_copy_with_meta(&from, &to, Some(&src_meta), true)
+                        .with_context(|| format!("copying {}", from.display()))?;
+                }
+            }
+        }
+        for entry in fs::read_dir(&cur_dst)?.flatten() {
+            if !live.contains(&entry.file_name()) {
+                let p = entry.path();
+                make_tree_writable_for_remove(&p);
+                remove_path_any(&p);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Mirrors a worktree Composer `vendor/` into the snapshot as real files. A symlink is not
+/// enough: PHP resolves `__DIR__` through symlinks, so Composer's autoloader
+/// (`$baseDir = dirname($vendorDir)`) would load the ORIGINAL worktree sources instead of the
+/// frozen snapshot. Returns `true` when `<snapshot>/<vendor_rel>` holds a mirror matching `stamp`.
+fn sync_php_vendor_mirror(
+    ws_root: &Path,
+    snapshot: &Path,
+    vendor_rel: &str,
+    stamp: &str,
+    prev_stamp: Option<&str>,
+) -> bool {
+    let dst = snapshot.join(vendor_rel);
+    if prev_stamp == Some(stamp) && dst.join("autoload.php").is_file() {
+        return true;
+    }
+    let src = ws_root.join(vendor_rel);
+    let dst_is_dir = fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_dir());
+    if !dst_is_dir {
+        remove_path_any(&dst);
+        if let Some(parent) = dst.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        // A whole-tree `clonefile` is the fast path for a first mirror, but it copies symlinks
+        // verbatim (including absolute links into the live worktree) and sensitive files; the
+        // incremental pass below then only re-checks metadata and fixes those entries.
+        let _ = try_clone_dir_cow(&src, &dst);
+    }
+    if sync_php_vendor_tree(ws_root, snapshot, &src, &dst).is_ok() {
+        return true;
+    }
+    make_tree_writable_for_remove(&dst);
+    remove_path_any(&dst);
+    false
 }
 
 fn try_clone_dir_cow(src_dir: &Path, dst_dir: &Path) -> bool {
@@ -7631,17 +8201,38 @@ fn create_frozen_snapshot_for_repo(
     }
 
     let has_out_of_walk_files = file_hashes.len() > walked_file_count;
+    let php_vendor_stamps = php_vendor_mirror_stamps(&canon_root, &file_hashes);
+    let mirrored_php_vendor_stamps: BTreeMap<String, String> = php_vendor_stamps
+        .iter()
+        .filter(|(vendor_rel, stamp)| {
+            sync_php_vendor_mirror(
+                &canon_root,
+                &snap_root,
+                vendor_rel,
+                stamp,
+                prev_manifest
+                    .php_vendor_stamps
+                    .get(vendor_rel.as_str())
+                    .map(String::as_str),
+            )
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
     if is_persistent {
-        let active_nm_roots: &[PathBuf] = match dependencies {
-            NodeDependencies::Absent => &[],
-            NodeDependencies::Local { roots, .. } | NodeDependencies::Shared { roots, .. } => roots,
+        let mut protected_dep_roots: Vec<PathBuf> = match dependencies {
+            NodeDependencies::Absent => Vec::new(),
+            NodeDependencies::Local { roots, .. } | NodeDependencies::Shared { roots, .. } => {
+                roots.clone()
+            }
         };
+        protected_dep_roots.extend(mirrored_php_vendor_stamps.keys().map(PathBuf::from));
         prune_stale_snapshot_entries(
             &snap_root,
             &file_hashes,
             &dir_modes,
             &symlink_targets,
-            active_nm_roots,
+            &protected_dep_roots,
         );
     }
     let (mut restricted_dirs, mut restricted_rel_dirs) = (Vec::new(), Vec::new());
@@ -7747,6 +8338,7 @@ fn create_frozen_snapshot_for_repo(
         let manifest_dirty = !had_prev_manifest
             || any_manifest_entry_changed
             || dep_outcome.manifest_changed
+            || mirrored_php_vendor_stamps != prev_manifest.php_vendor_stamps
             || next_manifest_files.len() != prev_manifest.files.len()
             || restricted_rel_dirs != prev_manifest.restricted_dirs;
         if manifest_dirty
@@ -7756,6 +8348,7 @@ fn create_frozen_snapshot_for_repo(
                 restricted_dirs: restricted_rel_dirs,
                 nm_roots: dep_outcome.active_nm_roots,
                 snap_dep_stamps: dep_outcome.snap_dep_stamps,
+                php_vendor_stamps: mirrored_php_vendor_stamps,
             })
         {
             let _ = write_bytes_atomic(&mpath, &bytes);
@@ -7787,6 +8380,7 @@ fn create_frozen_snapshot_for_repo(
             &dir_modes,
             &symlink_targets,
             dependencies,
+            &php_vendor_stamps,
         ),
         shared_dependencies,
         file_hashes,
@@ -7801,6 +8395,7 @@ fn create_frozen_snapshot_for_repo(
         dep_sync_ms,
         hash_ms: total_hash_ns / 1_000_000,
         has_out_of_walk_files,
+        php_vendor_stamps,
     })
 }
 
@@ -10672,6 +11267,218 @@ mod tests {
     }
 
     #[test]
+    fn php_composer_repo_plans_via_main_entry_and_mirrors_gitignored_vendor_into_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::create_dir_all(root.join("vendor/composer")).unwrap();
+        fs::create_dir_all(root.join("vendor/bin")).unwrap();
+        fs::write(root.join(".gitignore"), "/vendor/\n").unwrap();
+        fs::write(
+            root.join("composer.json"),
+            r#"{"autoload":{"psr-4":{"App\\":"src/"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("phpunit.xml.dist"),
+            "<phpunit bootstrap=\"vendor/autoload.php\"/>",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/Calc.php"),
+            "<?php\nnamespace App;\nclass Calc {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/CalcTest.php"),
+            "<?php\nclass CalcTest {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("vendor/autoload.php"),
+            "<?php\nreturn require __DIR__ . '/composer/autoload_real.php';\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("vendor/composer/autoload_real.php"),
+            "<?php\n$baseDir = dirname(dirname(__DIR__));\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("vendor/composer/installed.json"),
+            "{\"packages\":[]}",
+        )
+        .unwrap();
+        fs::write(
+            root.join("vendor/bin/phpunit"),
+            "#!/usr/bin/env php\n<?php\n",
+        )
+        .unwrap();
+
+        // 1. Pure Composer repo (no Cargo/npm/... manifest) must resolve through the main planner.
+        let plan = resolve_verify_plan(root, root, &VerifyRequest::default())
+            .expect("pure PHP repo must produce a verify plan");
+        assert_eq!(plan.toolchain, "phpunit");
+
+        // 2. Gitignored vendor/ is mirrored into the snapshot as REAL files (not symlinks), so
+        //    Composer's `dirname(__DIR__)`-based autoloader resolves to the snapshot sources.
+        let snap = create_frozen_snapshot_for_repo(
+            root,
+            &discover_repo(root),
+            &[],
+            false,
+            &NodeDependencies::Absent,
+            &[],
+        )
+        .unwrap();
+        let snap_root = snap.temp_dir.path();
+        assert!(!snap.file_hashes.contains_key("vendor/autoload.php"));
+        let mirrored = snap_root.join("vendor/composer/autoload_real.php");
+        assert!(
+            mirrored.is_file(),
+            "vendor/ must be mirrored into the snapshot"
+        );
+        assert!(
+            !fs::symlink_metadata(snap_root.join("vendor"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(&mirrored).unwrap(),
+            "<?php\n$baseDir = dirname(dirname(__DIR__));\n"
+        );
+        let snap_plan = resolve_verify_plan(root, snap_root, &VerifyRequest::default()).unwrap();
+        assert!(
+            snap_plan.commands[0].contains("vendor/bin/phpunit")
+                || snap_plan.commands[0].contains("vendor\\bin\\phpunit"),
+            "snapshot plan must use the mirrored local runner: {:?}",
+            snap_plan.commands
+        );
+
+        // 3. Input snapshot id matches the frozen id and tracks dependency-set changes.
+        let id_before = compute_input_snapshot_id(root, &[]).unwrap();
+        assert_eq!(snap.input_snapshot_id, id_before);
+        fs::write(
+            root.join("vendor/composer/installed.json"),
+            "{\"packages\":[{\"name\":\"acme/lib\"}]}",
+        )
+        .unwrap();
+        assert_ne!(compute_input_snapshot_id(root, &[]).unwrap(), id_before);
+    }
+
+    #[test]
+    fn nested_composer_subproject_vendor_is_mirrored_and_keyed_in_snapshot_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let api = root.join("services/api");
+        fs::create_dir_all(api.join("src")).unwrap();
+        fs::create_dir_all(api.join("tests")).unwrap();
+        fs::create_dir_all(api.join("vendor/composer")).unwrap();
+        fs::write(root.join(".gitignore"), "vendor/\n").unwrap();
+        fs::write(api.join("composer.json"), "{}").unwrap();
+        fs::write(api.join("phpunit.xml"), "<phpunit/>").unwrap();
+        fs::write(api.join("src/Api.php"), "<?php class Api {}\n").unwrap();
+        fs::write(api.join("tests/ApiTest.php"), "<?php class ApiTest {}\n").unwrap();
+        fs::write(api.join("vendor/autoload.php"), "<?php\n").unwrap();
+        fs::write(api.join("vendor/composer/installed.json"), "{}").unwrap();
+
+        let snap = create_frozen_snapshot_for_repo(
+            root,
+            &discover_repo(root),
+            &[],
+            false,
+            &NodeDependencies::Absent,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            snap.temp_dir
+                .path()
+                .join("services/api/vendor/autoload.php")
+                .is_file(),
+            "nested subproject vendor/ must be mirrored"
+        );
+        let stamps = php_vendor_mirror_stamps(root, &snap.file_hashes);
+        assert_eq!(
+            stamps.keys().collect::<Vec<_>>(),
+            vec!["services/api/vendor"]
+        );
+        assert_eq!(
+            snap.input_snapshot_id,
+            compute_input_snapshot_id(root, &[]).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn php_vendor_mirror_reroots_worktree_links_and_tracks_direct_dependency_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = root.as_path();
+        fs::create_dir_all(root.join("packages/local/src")).unwrap();
+        fs::create_dir_all(root.join("vendor/composer")).unwrap();
+        fs::create_dir_all(root.join("vendor/acme")).unwrap();
+        fs::write(root.join(".gitignore"), "/vendor/\n").unwrap();
+        fs::write(root.join("composer.json"), "{}").unwrap();
+        fs::write(
+            root.join("packages/local/src/Lib.php"),
+            "<?php class Lib {}\n",
+        )
+        .unwrap();
+        fs::write(root.join("vendor/autoload.php"), "<?php\n").unwrap();
+        fs::write(root.join("vendor/acme/dep.php"), "<?php // v1\n").unwrap();
+        fs::write(outside.path().join("secret.php"), "<?php\n").unwrap();
+        // Composer path repository installed as an ABSOLUTE link into the live worktree.
+        std::os::unix::fs::symlink(root.join("packages/local"), root.join("vendor/acme/local"))
+            .unwrap();
+        std::os::unix::fs::symlink("../../packages/local", root.join("vendor/acme/rel")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("vendor/acme/outside")).unwrap();
+
+        let take = || {
+            create_frozen_snapshot_for_repo(
+                root,
+                &discover_repo(root),
+                &[],
+                false,
+                &NodeDependencies::Absent,
+                &[],
+            )
+            .unwrap()
+        };
+        let snap = take();
+        let sr = snap.temp_dir.path();
+        assert_eq!(
+            fs::read_link(sr.join("vendor/acme/local")).unwrap(),
+            sr.join("packages/local"),
+            "absolute worktree link must be re-rooted onto the snapshot"
+        );
+        assert_eq!(
+            fs::read_link(sr.join("vendor/acme/rel")).unwrap(),
+            PathBuf::from("../../packages/local")
+        );
+        assert!(
+            fs::symlink_metadata(sr.join("vendor/acme/outside")).is_err(),
+            "links escaping the worktree must be dropped"
+        );
+        assert!(sr.join("vendor/acme/local/src/Lib.php").is_file());
+
+        // Editing a dependency source directly (Composer metadata untouched) must invalidate.
+        let id_before = snap.input_snapshot_id.clone();
+        drop(snap);
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(root.join("vendor/acme/dep.php"), "<?php // v2\n").unwrap();
+        assert_ne!(compute_input_snapshot_id(root, &[]).unwrap(), id_before);
+        let snap2 = take();
+        assert_eq!(
+            fs::read_to_string(snap2.temp_dir.path().join("vendor/acme/dep.php")).unwrap(),
+            "<?php // v2\n"
+        );
+    }
+
+    #[test]
     fn snapshot_flags_git_tracked_files_under_pruned_dirs_as_out_of_walk() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -10716,5 +11523,246 @@ mod tests {
         let snap = take();
         assert!(snap.file_hashes.contains_key("build/fixture.php"));
         assert!(snap.has_out_of_walk_files);
+    }
+
+    #[test]
+    fn tooling_only_composer_root_still_drills_into_nested_subprojects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("svc/src")).unwrap();
+        fs::write(
+            root.join("composer.json"),
+            r#"{"require-dev":{"friendsofphp/php-cs-fixer":"*"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("svc/Cargo.toml"),
+            "[package]\nname = \"svc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("svc/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        assert!(!has_supported_verify_manifest(root));
+        let plan = resolve_verify_plan(root, root, &VerifyRequest::default())
+            .expect("nested cargo subproject plan");
+        assert_eq!(plan.toolchain, "cargo");
+    }
+
+    #[test]
+    fn persistent_snapshot_reuses_php_vendor_mirror_until_dependency_set_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("vendor/composer")).unwrap();
+        fs::write(root.join(".gitignore"), "/vendor/\n").unwrap();
+        fs::write(root.join("composer.json"), "{}").unwrap();
+        fs::write(root.join("src/A.php"), "<?php class A {}\n").unwrap();
+        fs::write(root.join("vendor/autoload.php"), "<?php\n").unwrap();
+        fs::write(root.join("vendor/composer/installed.json"), "{}").unwrap();
+        fs::create_dir_all(root.join("vendor/acme")).unwrap();
+        fs::write(root.join("vendor/acme/keep.php"), "<?php // keep\n").unwrap();
+        fs::write(root.join("vendor/acme/changed.php"), "<?php // v1\n").unwrap();
+        fs::write(root.join("vendor/acme/gone.php"), "<?php // gone\n").unwrap();
+        let repo = discover_repo(root);
+        let snapshot = || {
+            create_frozen_snapshot_for_repo(root, &repo, &[], true, &NodeDependencies::Absent, &[])
+                .unwrap()
+        };
+
+        let first = snapshot();
+        let work = first.temp_dir.path().to_path_buf();
+        let slot_root = work.parent().unwrap().to_path_buf();
+        // Guard the cleanup below: only ever delete a real persistent slot directory.
+        assert!(
+            work.ends_with("worktree"),
+            "expected persistent slot: {work:?}"
+        );
+        assert!(
+            slot_root
+                .parent()
+                .is_some_and(|p| p.ends_with("snapshots") && p.starts_with(olem_cache_root())),
+            "unexpected slot location: {slot_root:?}"
+        );
+        assert!(work.join("vendor/autoload.php").is_file());
+        // A marker dropped into the mirror survives while the dependency stamp is unchanged.
+        fs::write(work.join("vendor/.reuse-marker"), "1").unwrap();
+        drop(first);
+
+        let second = snapshot();
+        assert!(
+            second
+                .temp_dir
+                .path()
+                .join("vendor/.reuse-marker")
+                .is_file()
+        );
+        drop(second);
+
+        // `composer update` rewrites installer metadata -> the mirror is synced incrementally:
+        // unchanged package files are kept as-is, changed/new ones copied, vanished ones removed.
+        #[cfg(unix)]
+        let ino = |p: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(p).unwrap().ino()
+        };
+        #[cfg(unix)]
+        let kept_ino_before = ino(&work.join("vendor/acme/keep.php"));
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(
+            root.join("vendor/acme/changed.php"),
+            "<?php // v2, longer\n",
+        )
+        .unwrap();
+        fs::remove_file(root.join("vendor/acme/gone.php")).unwrap();
+        fs::write(root.join("vendor/acme/new.php"), "<?php // new\n").unwrap();
+        fs::write(
+            root.join("vendor/composer/installed.json"),
+            "{\"packages\":[1]}",
+        )
+        .unwrap();
+        let third = snapshot();
+        let tw = third.temp_dir.path();
+        assert!(tw.join("vendor/autoload.php").is_file());
+        assert!(!tw.join("vendor/.reuse-marker").exists());
+        assert!(!tw.join("vendor/acme/gone.php").exists());
+        assert_eq!(
+            fs::read_to_string(tw.join("vendor/acme/changed.php")).unwrap(),
+            "<?php // v2, longer\n"
+        );
+        assert!(tw.join("vendor/acme/new.php").is_file());
+        #[cfg(unix)]
+        assert_eq!(
+            ino(&tw.join("vendor/acme/keep.php")),
+            kept_ino_before,
+            "unchanged vendor files must not be re-copied"
+        );
+        drop(third);
+
+        // Removing vendor/ from the worktree prunes the stale mirror from the persistent slot.
+        fs::remove_dir_all(root.join("vendor")).unwrap();
+        let fourth = snapshot();
+        assert!(!fourth.temp_dir.path().join("vendor").exists());
+        drop(fourth);
+
+        make_tree_writable_for_remove(&slot_root);
+        let _ = fs::remove_dir_all(&slot_root);
+    }
+
+    #[test]
+    fn php_verify_planner_and_test_count_parser_cover_phpunit_pest_and_composer() {
+        // 1. PHPUnit project with affected test mapping
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("composer.json"), r#"{"name":"demo/app"}"#).unwrap();
+        fs::write(root.join("phpunit.xml.dist"), "<phpunit/>").unwrap();
+        fs::write(root.join("src/OrderService.php"), "<?php class OrderService {}").unwrap();
+        fs::write(
+            root.join("tests/OrderServiceTest.php"),
+            "<?php class OrderServiceTest {}",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/BillingTest.php"),
+            "<?php class BillingTest {}",
+        )
+        .unwrap();
+
+        let req = VerifyRequest {
+            scope: VerifyScope::Affected,
+            changed_files: vec!["src/OrderService.php".into()],
+            ..Default::default()
+        };
+        let plan = resolve_verify_plan_direct(root, root, &req, false, None)
+            .expect("expected PHP verify plan");
+        assert_eq!(plan.toolchain, "phpunit");
+        assert_eq!(plan.commands.len(), 1);
+        assert!(
+            plan.commands[0].contains("tests/OrderServiceTest.php"),
+            "expected targeted OrderServiceTest.php, got {:?}",
+            plan.commands
+        );
+        assert_eq!(plan.fallback_commands, vec!["phpunit".to_string()]);
+
+        // 2. Pest project detected via vendor/bin/pest
+        let pest_tmp = tempfile::tempdir().unwrap();
+        let pest_root = pest_tmp.path();
+        fs::create_dir_all(pest_root.join("vendor/bin")).unwrap();
+        fs::write(pest_root.join("composer.json"), r#"{"require-dev":{"pestphp/pest":"^3.0"}}"#)
+            .unwrap();
+        #[cfg(windows)]
+        fs::write(pest_root.join("vendor/bin/pest.bat"), "@echo off").unwrap();
+        #[cfg(not(windows))]
+        fs::write(pest_root.join("vendor/bin/pest"), "#!/bin/sh\n").unwrap();
+        let pest_plan = resolve_verify_plan_direct(
+            pest_root,
+            pest_root,
+            &VerifyRequest::default(),
+            false,
+            None,
+        )
+        .expect("expected Pest verify plan");
+        assert_eq!(pest_plan.toolchain, "pest");
+        assert!(
+            pest_plan.commands[0].contains("pest"),
+            "expected pest command, got {:?}",
+            pest_plan.commands
+        );
+
+        // 3. Composer scripts.test fallback when no phpunit.xml or vendor runner
+        let comp_tmp = tempfile::tempdir().unwrap();
+        let comp_root = comp_tmp.path();
+        fs::write(
+            comp_root.join("composer.json"),
+            r#"{"scripts":{"test":"php run-tests.php"}}"#,
+        )
+        .unwrap();
+        let comp_plan = resolve_verify_plan_direct(
+            comp_root,
+            comp_root,
+            &VerifyRequest::default(),
+            false,
+            None,
+        )
+        .expect("expected composer test plan");
+        assert_eq!(comp_plan.toolchain, "composer");
+        assert_eq!(comp_plan.commands, vec!["composer test".to_string()]);
+
+        // 4. Test count parsing across PHPUnit & Pest output formats
+        assert_eq!(
+            parse_executed_test_count("phpunit", "OK (12 tests, 24 assertions)\n"),
+            Some(12)
+        );
+        assert_eq!(
+            parse_executed_test_count(
+                "phpunit",
+                "FAILURES!\nTests: 8, Assertions: 16, Failures: 1.\n"
+            ),
+            Some(8)
+        );
+        assert_eq!(
+            parse_executed_test_count("phpunit", "No tests executed!\n"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_executed_test_count("pest", "  Tests:    2 failed, 10 passed (24 assertions)\n"),
+            Some(12)
+        );
+        assert_eq!(
+            parse_executed_test_count("pest", "  Tests:    3 skipped\n"),
+            Some(0)
+        );
+        assert_eq!(
+            infer_toolchain_from_commands(&["./vendor/bin/phpunit tests/FooTest.php".into()]),
+            Some("phpunit")
+        );
+        assert_eq!(
+            infer_toolchain_from_commands(&["./vendor/bin/pest".into()]),
+            Some("pest")
+        );
+        assert_eq!(
+            infer_toolchain_from_commands(&["composer test".into()]),
+            Some("composer")
+        );
     }
 }
