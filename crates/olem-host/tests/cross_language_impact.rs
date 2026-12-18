@@ -213,3 +213,100 @@ async fn gdscript_host_engine_impact_and_explore_work_end_to_end() {
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn php_host_engine_impact_and_explore_work_end_to_end() {
+    use olem_proto::{ExploreQuery, ExploreRequest};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::create_dir_all(root.join("src/Repository")).unwrap();
+    fs::create_dir_all(root.join("src/Service")).unwrap();
+    fs::create_dir_all(root.join("src/Controller")).unwrap();
+
+    fs::write(
+        root.join("composer.json"),
+        r#"{"name":"demo/shop","autoload":{"psr-4":{"App\\":"src/"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/Repository/OrderRepository.php"),
+        "<?php\nnamespace App\\Repository;\n\nclass OrderRepository {\n    public function save(int $orderId): bool {\n        return $orderId > 0;\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/Service/OrderService.php"),
+        "<?php\nnamespace App\\Service;\n\nuse App\\Repository\\OrderRepository;\n\nclass OrderService {\n    public function __construct(private readonly OrderRepository $repo) {}\n\n    public function place(int $orderId): bool {\n        return $this->repo->save($orderId);\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/Controller/OrderController.php"),
+        "<?php\nnamespace App\\Controller;\n\nuse App\\Service\\OrderService;\n\nclass OrderController {\n    public function __construct(private readonly OrderService $service) {}\n\n    public function store(int $orderId): bool {\n        return $this->service->place($orderId);\n    }\n}\n",
+    )
+    .unwrap();
+
+    let db = root.join("php_impact.sqlite");
+    let engine = OlemEngine::open_with_db(&root, &db).unwrap();
+
+    // 1. `engine.impact` traces `OrderRepository::save` <- `OrderService::place` <- `OrderController::store` (2-hop!)
+    let impact = engine
+        .impact(ImpactRequest {
+            symbols: vec!["OrderRepository::save".into()],
+            paths: vec!["src/Repository/OrderRepository.php".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        impact.inferred_edges.iter().any(|e| {
+            e.from_file == "src/Service/OrderService.php"
+                && e.to_file == "src/Repository/OrderRepository.php"
+        }),
+        "expected 1-hop OrderService -> OrderRepository call edge, got {:?}",
+        impact.inferred_edges
+    );
+    assert!(
+        impact.inferred_edges.iter().any(|e| {
+            e.from_file == "src/Controller/OrderController.php"
+                && e.to_file == "src/Service/OrderService.php"
+        }),
+        "expected 2-hop OrderController -> OrderService call edge, got {:?}",
+        impact.inferred_edges
+    );
+
+    // 2. `engine.explore` supports PHP AST queries and `#Class::method` reads on `.php` files
+    let explore = engine
+        .explore(ExploreRequest {
+            queries: vec![ExploreQuery::Ast {
+                pattern: "$this->service->place($ID)".into(),
+                lang: Some("php".into()),
+                path: None,
+                glob: None,
+                max_results: Some(10),
+            }],
+            read_files: vec!["src/Service/OrderService.php#OrderService::place".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        explore.results.iter().any(|item| matches!(
+            item,
+            olem_proto::ExploreResultItem::Matches { matches, .. }
+                if matches.iter().any(|m| m.path == "src/Controller/OrderController.php")
+        )),
+        "expected PHP AST match in OrderController.php, got {:?}",
+        explore.results
+    );
+    assert!(
+        explore.results.iter().any(|item| matches!(
+            item,
+            olem_proto::ExploreResultItem::Slices { slices }
+                if slices.iter().any(|s| s.path == "src/Service/OrderService.php" && s.content.contains("public function place"))
+        )),
+        "expected PHP symbol slice for OrderService::place, got {:?}",
+        explore.results
+    );
+
+    engine.shutdown().await;
+}

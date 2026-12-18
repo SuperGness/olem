@@ -123,7 +123,7 @@
 
 ![Olem 系统分层架构](assets/olem-architecture.svg)
 
-Cargo 工作区由 **9 个职责正交的 Crate** 组成，静态链接 SQLite（WAL + FTS5）、QuickJS、Oxc 转译器及 10 种主流语言 Tree-sitter 语法库（Rust、TypeScript、JavaScript、Python、Go、Java、C、C++、Bash 等），最终编译为单一无外部依赖的 `olem` 二进制文件。
+Cargo 工作区由 **9 个职责正交的 Crate** 组成，静态链接 SQLite（WAL + FTS5）、QuickJS、Oxc 转译器及 12 种主流语言 Tree-sitter 语法库（Rust、TypeScript/TSX、JavaScript、Python、Go、Java、PHP、C、C++、Bash、GDScript），最终编译为单一无外部依赖的 `olem` 二进制文件。
 
 | Crate | 分层职责 | 核心技术实现 |
 | :--- | :--- | :--- |

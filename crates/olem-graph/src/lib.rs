@@ -13,6 +13,7 @@ pub mod semantic_cpp;
 pub mod semantic_gdscript;
 pub mod semantic_go;
 pub mod semantic_java;
+pub mod semantic_php;
 pub mod semantic_python;
 pub mod semantic_rust;
 pub mod semantic_ts;
@@ -49,6 +50,7 @@ pub use semantic_cpp::{compute_cpp_stamps, index_cpp_worktree};
 pub use semantic_gdscript::{compute_gdscript_stamps, index_gdscript_worktree};
 pub use semantic_go::{compute_go_stamps, index_go_worktree};
 pub use semantic_java::{compute_java_stamps, index_java_worktree};
+pub use semantic_php::{compute_php_stamps, index_php_worktree};
 pub use semantic_python::{compute_python_stamps, index_python_worktree};
 pub use semantic_rust::{
     compute_rust_stamps, diff_exported_signatures, diff_exported_signatures_refs,

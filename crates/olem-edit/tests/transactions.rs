@@ -249,3 +249,82 @@ fn gdscript_ast_gate_blocks_broken_syntax_and_supports_symbol_edits() {
     assert!(updated.starts_with("@tool\nclass_name Player\nextends Node2D\n"));
     assert!(updated.contains("delta * 2.0"));
 }
+
+#[test]
+fn php_ast_gate_blocks_broken_syntax_and_supports_symbol_and_import_edits() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("OrderController.php");
+    let initial = "<?php\n\ndeclare(strict_types=1);\n\nnamespace App\\Http;\n\nclass OrderController\n{\n    #[Route('/orders')]\n    public function store(int $id): int\n    {\n        return $id;\n    }\n}\n";
+    fs::write(&file, initial).unwrap();
+
+    // 1. Broken PHP syntax must be rejected by the Tree-sitter AST gate without touching disk.
+    let bad_req = ApplyRequest {
+        edits: vec![FileEdit::ReplaceSymbolBody {
+            path: "OrderController.php".into(),
+            symbol: "OrderController::store".into(),
+            replacement: "    public function store(int $id: int { return ($id; }".into(),
+            rev: None,
+        }],
+        ..Default::default()
+    };
+    let bad_resp = apply_edits(dir.path(), &bad_req).unwrap();
+    assert_ne!(bad_resp.edit_status, EditStatus::Committed, "{bad_resp:?}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), initial);
+
+    // 2. Inserting imports via `symbol="imports"` places `use` AFTER `<?php`, `declare`, and `namespace`.
+    let imp_req = ApplyRequest {
+        edits: vec![FileEdit::ReplaceSymbolBody {
+            path: "OrderController.php".into(),
+            symbol: "imports".into(),
+            replacement: "use App\\Models\\Order;".into(),
+            rev: None,
+        }],
+        ..Default::default()
+    };
+    let imp_resp = apply_edits(dir.path(), &imp_req).unwrap();
+    assert_eq!(imp_resp.edit_status, EditStatus::Committed, "{imp_resp:?}");
+    let with_import = fs::read_to_string(&file).unwrap();
+    assert!(
+        with_import.starts_with(
+            "<?php\n\ndeclare(strict_types=1);\n\nnamespace App\\Http;\n\nuse App\\Models\\Order;\n"
+        ),
+        "import must be placed after <?php, declare, and namespace:\n{with_import}"
+    );
+
+    // 3. Valid PHP method replacement succeeds and preserves header + use statements.
+    let good_req = ApplyRequest {
+        edits: vec![FileEdit::ReplaceSymbolBody {
+            path: "OrderController.php".into(),
+            symbol: "OrderController::store".into(),
+            replacement: "    #[Route('/orders')]\n    public function store(int $id): int\n    {\n        return $id * 2;\n    }".into(),
+            rev: None,
+        }],
+        ..Default::default()
+    };
+    let good_resp = apply_edits(dir.path(), &good_req).unwrap();
+    assert_eq!(good_resp.edit_status, EditStatus::Committed, "{good_resp:?}");
+    let updated = fs::read_to_string(&file).unwrap();
+    assert!(updated.contains("use App\\Models\\Order;"));
+    assert!(updated.contains("return $id * 2;"));
+
+    // 4. Mixed HTML+PHP `.phtml` templates with prose parens in HTML text must not trip delimiter check.
+    let tpl = dir.path().join("view.phtml");
+    fs::write(&tpl, "<div>Note (draft: <?= $name ?></div>\n").unwrap();
+    let tpl_req = ApplyRequest {
+        edits: vec![FileEdit::ReplaceBlocks {
+            path: "view.phtml".into(),
+            blocks: vec![olem_proto::TextBlock {
+                target: "<?= $name ?>".into(),
+                replacement: "<?= htmlspecialchars($name) ?>".into(),
+                start_line: None,
+                end_line: None,
+                replace_all: false,
+            }],
+            rev: None,
+        }],
+        ..Default::default()
+    };
+    let tpl_resp = apply_edits(dir.path(), &tpl_req).unwrap();
+    assert_eq!(tpl_resp.edit_status, EditStatus::Committed, "{tpl_resp:?}");
+    assert!(fs::read_to_string(&tpl).unwrap().contains("htmlspecialchars($name)"));
+}

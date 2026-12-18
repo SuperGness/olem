@@ -16,7 +16,8 @@ use olem_graph::{
     analyze_impact_shared_with_csr, build_l0_map, build_warpgrep_prompt,
     compute_all_semantic_stamps, compute_worktree_l0_stamp, execute_explore_indexed_cancellable,
     extract_outline, index_cpp_worktree, index_external_scip_worktree, index_gdscript_worktree,
-    index_go_worktree, index_java_worktree, index_python_worktree, index_rust_worktree,
+    index_go_worktree, index_java_worktree, index_php_worktree, index_python_worktree,
+    index_rust_worktree,
     index_typescript_worktree, invalidate_walk_cache_for_root, parse_warpgrep_kept_indices,
     prune_matches_by_indices,
 };

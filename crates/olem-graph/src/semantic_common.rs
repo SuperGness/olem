@@ -449,6 +449,7 @@ pub struct AllSemanticStamps {
     pub python: (String, String),
     pub cpp: (String, String),
     pub gdscript: (String, String),
+    pub php: (String, String),
     pub scip: (String, String),
 }
 
@@ -508,6 +509,8 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
         const CPP_CFG: u16 = 1 << 7;
         const GD_SRC: u16 = 1 << 8;
         const GD_CFG: u16 = 1 << 9;
+        const PHP_SRC: u16 = 1 << 10;
+        const PHP_CFG: u16 = 1 << 11;
 
         let io_bucket = olem_proto::current_disk_io_bucket();
         let tagged: Vec<(String, [u8; 32], u16)> = walked
@@ -568,6 +571,12 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
                 if crate::semantic_gdscript::is_gdscript_config(r) {
                     mask |= GD_CFG;
                 }
+                if crate::semantic_php::is_php_source(r) {
+                    mask |= PHP_SRC;
+                }
+                if crate::semantic_php::is_php_config(r) {
+                    mask |= PHP_CFG;
+                }
                 if mask == 0 {
                     return None;
                 }
@@ -580,6 +589,7 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
         let (mut py_c, mut py_s) = (Vec::new(), Vec::new());
         let (mut cp_c, mut cp_s) = (Vec::new(), Vec::new());
         let (mut gd_c, mut gd_s) = (Vec::new(), Vec::new());
+        let (mut ph_c, mut ph_s) = (Vec::new(), Vec::new());
         for (rel, h, mask) in &tagged {
             let r = rel.as_str();
             if mask & GO_CFG != 0 {
@@ -612,6 +622,12 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
             if mask & GD_SRC != 0 {
                 gd_s.push((r, h));
             }
+            if mask & PHP_CFG != 0 {
+                ph_c.push((r, h));
+            }
+            if mask & PHP_SRC != 0 {
+                ph_s.push((r, h));
+            }
         }
 
         let go = finalize_lang_pair(crate::semantic_go::GO_SEMANTIC_ANALYZER_VERSION, go_c, go_s);
@@ -635,6 +651,11 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
             gd_c,
             gd_s,
         );
+        let php = finalize_lang_pair(
+            crate::semantic_php::PHP_SEMANTIC_ANALYZER_VERSION,
+            ph_c,
+            ph_s,
+        );
         let scip = crate::scip_wire::compute_scip_stamps(&canon_root);
         AllSemanticStamps {
             rust: (rs_cfg, rs_tree),
@@ -644,6 +665,7 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
             python,
             cpp,
             gdscript,
+            php,
             scip,
         }
     })

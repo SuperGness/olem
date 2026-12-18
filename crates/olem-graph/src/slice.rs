@@ -198,6 +198,7 @@ fn is_function_kind(kind: &str) -> bool {
             | "generator_function_declaration"
             | "method_definition"
             | "arrow_function"
+            | "anonymous_function"
             | "function_expression"
             | "function_definition"
             | "method_declaration"
@@ -266,6 +267,7 @@ fn extract_function_name(node: Node<'_>, src: &[u8]) -> Option<String> {
                     "class_declaration"
                     | "class"
                     | "interface_declaration"
+                    | "trait_declaration"
                     | "enum_declaration"
                     | "record_declaration"
                     | "class_definition"
@@ -365,10 +367,30 @@ fn extract_pattern_bindings_and_defaults(
                 bindings.push(name.to_string());
             }
         }
+        "variable_name" => {
+            let name = node_text(node, src).trim().trim_start_matches('$');
+            if !name.is_empty() && name != "_" && !is_keyword_or_primitive(name) {
+                bindings.push(name.to_string());
+            }
+        }
         "name" if node.named_child_count() == 0 => {
             let name = node_text(node, src).trim();
             if !name.is_empty() && name != "_" && !is_keyword_or_primitive(name) {
                 bindings.push(name.to_string());
+            }
+        }
+        "simple_parameter" | "property_promotion_parameter" | "variadic_parameter" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                extract_pattern_bindings_and_defaults(name, src, bindings, default_reads);
+            }
+            if let Some(val) = node.child_by_field_name("default_value") {
+                collect_expr_reads(val, src, default_reads);
+            }
+        }
+        "list_literal" | "by_ref" => {
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                extract_pattern_bindings_and_defaults(ch, src, bindings, default_reads);
             }
         }
         "mut_pattern" | "ref_pattern" | "rest_pattern" | "captured_pattern" => {
@@ -531,6 +553,12 @@ fn extract_pattern_bindings_and_defaults(
         | "boolean_type"
         | "generic_type"
         | "type_annotation"
+        | "named_type"
+        | "optional_type"
+        | "union_type"
+        | "intersection_type"
+        | "disjunctive_normal_form_type"
+        | "type_list"
         | "type" => {}
         _ => {
             let mut c = node.walk();
@@ -555,12 +583,19 @@ fn collect_expr_reads(node: Node<'_>, src: &[u8], reads: &mut Vec<String>) {
         | "integral_type"
         | "floating_point_type"
         | "boolean_type"
+        | "named_type"
+        | "optional_type"
+        | "union_type"
+        | "intersection_type"
+        | "disjunctive_normal_form_type"
+        | "type_list"
         | "property_identifier"
         | "field_identifier"
         | "string"
         | "string_literal"
         | "interpreted_string_literal"
         | "raw_string_literal"
+        | "nowdoc"
         | "template_string"
         | "number"
         | "integer_literal"
@@ -581,6 +616,13 @@ fn collect_expr_reads(node: Node<'_>, src: &[u8], reads: &mut Vec<String>) {
             }
             return;
         }
+        "variable_name" => {
+            let name = node_text(node, src).trim().trim_start_matches('$');
+            if !name.is_empty() && name != "_" && !is_keyword_or_primitive(name) {
+                reads.push(name.to_string());
+            }
+            return;
+        }
         "identifier" => {
             let name = node_text(node, src).trim();
             if !name.is_empty() && name != "_" && !is_keyword_or_primitive(name) {
@@ -590,10 +632,12 @@ fn collect_expr_reads(node: Node<'_>, src: &[u8], reads: &mut Vec<String>) {
         }
         "field_expression"
         | "member_expression"
+        | "member_access_expression"
+        | "nullsafe_member_access_expression"
         | "selector_expression"
         | "attribute"
         | "field_access" => {
-            // Only the base object is a variable read (`order.items` / `p->items` reads `order` / `p`, not `items`).
+            // Only the base object is a variable read (`order.items` / `$p->items` reads `order` / `p`, not `items`).
             if let Some(obj) = node
                 .child_by_field_name("value")
                 .or_else(|| node.child_by_field_name("object"))
@@ -603,13 +647,25 @@ fn collect_expr_reads(node: Node<'_>, src: &[u8], reads: &mut Vec<String>) {
             {
                 collect_expr_reads(obj, src, reads);
             }
+            // PHP dynamic property access `$obj->$prop` also reads `$prop`
+            if matches!(
+                node.kind(),
+                "member_access_expression" | "nullsafe_member_access_expression"
+            ) && let Some(prop) = node.child_by_field_name("name")
+                && matches!(prop.kind(), "variable_name" | "dynamic_variable_name")
+            {
+                collect_expr_reads(prop, src, reads);
+            }
             return;
         }
-        "call_expression" | "call" => {
+        "call_expression" | "call" | "function_call_expression" => {
             if let Some(func) = node.child_by_field_name("function") {
                 // Collect receiver for method calls (`a.foo(...)`) AND callee reads for local
-                // closures (`f(v)`), dispatch tables (`fns[idx](v)`), or dynamic expressions.
-                if func.kind() != "scoped_identifier" {
+                // closures (`f(v)` / `$fn($v)`), dispatch tables (`fns[idx](v)`), or dynamic expressions.
+                if !matches!(
+                    func.kind(),
+                    "scoped_identifier" | "qualified_name" | "relative_name" | "name"
+                ) {
                     collect_expr_reads(func, src, reads);
                 }
             }
@@ -618,10 +674,25 @@ fn collect_expr_reads(node: Node<'_>, src: &[u8], reads: &mut Vec<String>) {
             }
             return;
         }
-        "method_invocation" => {
-            // Java `obj.method(a, b)`
+        "method_invocation" | "member_call_expression" | "nullsafe_member_call_expression" => {
+            // Java `obj.method(a, b)` / PHP `$obj->method($a, $b)` / `$obj?->method($a)`
             if let Some(obj) = node.child_by_field_name("object") {
                 collect_expr_reads(obj, src, reads);
+            }
+            if let Some(args) = node.child_by_field_name("arguments") {
+                collect_expr_reads(args, src, reads);
+            }
+            return;
+        }
+        "scoped_call_expression" => {
+            // PHP `Foo::bar($x)` or `$cls::bar($x)`
+            if let Some(scope) = node.child_by_field_name("scope")
+                && !matches!(
+                    scope.kind(),
+                    "name" | "qualified_name" | "relative_name" | "relative_scope"
+                )
+            {
+                collect_expr_reads(scope, src, reads);
             }
             if let Some(args) = node.child_by_field_name("arguments") {
                 collect_expr_reads(args, src, reads);
@@ -692,6 +763,14 @@ fn collect_token_tree_idents(node: Node<'_>, src: &[u8], reads: &mut Vec<String>
 /// Extracts root variable name from an LHS assignment target (`x`, `*r`, `a.b`, `arr[i]`).
 fn extract_lhs_root_var(node: Node<'_>, src: &[u8]) -> (Option<String>, bool) {
     match node.kind() {
+        "variable_name" => {
+            let name = node_text(node, src).trim().trim_start_matches('$');
+            if !name.is_empty() && !is_keyword_or_primitive(name) {
+                (Some(name.to_string()), false)
+            } else {
+                (None, false)
+            }
+        }
         "identifier" => {
             let name = node_text(node, src).trim();
             if !name.is_empty() && !is_keyword_or_primitive(name) {
@@ -717,6 +796,8 @@ fn extract_lhs_root_var(node: Node<'_>, src: &[u8]) -> (Option<String>, bool) {
         }
         "field_expression"
         | "member_expression"
+        | "member_access_expression"
+        | "nullsafe_member_access_expression"
         | "selector_expression"
         | "attribute"
         | "field_access" => {
@@ -782,7 +863,9 @@ fn subtree_contains_early_exit(node: Node<'_>, src: &[u8]) -> bool {
         "return_expression"
         | "return_statement"
         | "throw_statement"
+        | "throw_expression"
         | "raise_statement"
+        | "exit_statement"
         | "try_expression"
         | "break_expression"
         | "break_statement"
@@ -1110,6 +1193,7 @@ impl<'a> Builder<'a> {
             | "match_body"
             | "statement_block"
             | "compound_statement"
+            | "colon_block"
             | "constructor_body"
             | "statement_list" => self.walk_block(node, control_parents, loop_ancestors, try_owner),
             "if_expression" | "if_statement" => {
@@ -1117,8 +1201,10 @@ impl<'a> Builder<'a> {
             }
             "while_expression"
             | "while_statement"
+            | "do_statement"
             | "for_expression"
             | "for_statement"
+            | "foreach_statement"
             | "for_in_statement"
             | "enhanced_for_statement"
             | "for_range_loop"
@@ -1282,7 +1368,7 @@ impl<'a> Builder<'a> {
         let mut handled_alts = HashSet::new();
         let mut nc = node.walk();
         for ch in node.named_children(&mut nc) {
-            if ch.kind() == "elif_clause" {
+            if matches!(ch.kind(), "elif_clause" | "else_if_clause") {
                 handled_alts.insert(ch.id());
                 let ids = self.walk_if(ch, &nested_ctrl, loop_ancestors, try_owner);
                 collect_exits(ids, &self.stmts, &mut exit_children);
@@ -1341,6 +1427,7 @@ impl<'a> Builder<'a> {
             "value",
             "right",
             "initializer",
+            "initialize",
             "increment",
             "update",
         ] {
@@ -1351,6 +1438,32 @@ impl<'a> Builder<'a> {
         for field in ["pattern", "left", "name", "declarator"] {
             if let Some(p) = node.child_by_field_name(field) {
                 extract_pattern_bindings_and_defaults(p, self.src, &mut defs_names, &mut reads);
+            }
+        }
+        if node.kind() == "foreach_statement" {
+            let body_id = body.map(|b| b.id());
+            let mut fc = node.walk();
+            let mut saw_iterable = false;
+            for ch in node.named_children(&mut fc) {
+                if Some(ch.id()) == body_id {
+                    continue;
+                }
+                if !saw_iterable {
+                    collect_expr_reads(ch, self.src, &mut reads);
+                    saw_iterable = true;
+                } else if ch.kind() == "pair" {
+                    let mut pc = ch.walk();
+                    for sub in ch.named_children(&mut pc) {
+                        extract_pattern_bindings_and_defaults(
+                            sub,
+                            self.src,
+                            &mut defs_names,
+                            &mut reads,
+                        );
+                    }
+                } else {
+                    extract_pattern_bindings_and_defaults(ch, self.src, &mut defs_names, &mut reads);
+                }
             }
         }
         let mut lc = node.walk();
@@ -1418,7 +1531,10 @@ impl<'a> Builder<'a> {
     ) -> Vec<usize> {
         let start_line = node.start_position().row + 1;
         let mut reads = Vec::new();
-        if let Some(v) = node.child_by_field_name("value") {
+        if let Some(v) = node
+            .child_by_field_name("value")
+            .or_else(|| node.child_by_field_name("condition"))
+        {
             collect_expr_reads(v, self.src, &mut reads);
         }
         let uses = self.resolve_names(reads);
@@ -1545,7 +1661,10 @@ impl<'a> Builder<'a> {
             let catch_line = handler.start_position().row + 1;
             self.tracker.push_scope();
             let (mut param_defs, mut param_reads) = (Vec::new(), Vec::new());
-            if let Some(param) = handler.child_by_field_name("parameter") {
+            if let Some(param) = handler
+                .child_by_field_name("parameter")
+                .or_else(|| handler.child_by_field_name("name"))
+            {
                 extract_pattern_bindings_and_defaults(
                     param,
                     self.src,
@@ -1948,7 +2067,7 @@ impl<'a> Builder<'a> {
         );
         rec.uncertainties = uncertainties;
         rec.is_early_exit = subtree_contains_early_exit(inner, self.src);
-        rec.is_throw = inner.kind() == "throw_statement";
+        rec.is_throw = matches!(inner.kind(), "throw_statement" | "throw_expression");
         rec.is_try_call = saw_try_call;
         self.alloc_stmt(rec)
     }
@@ -2074,7 +2193,12 @@ pub fn backward_slice(
         }
         collected_uncertainties.extend(st.uncertainties.clone());
 
-        if let Some(req_var) = target_var {
+        if let Some(req_var_raw) = target_var {
+            let req_var = if grammar == GrammarId::Php {
+                req_var_raw.strip_prefix('$').unwrap_or(req_var_raw)
+            } else {
+                req_var_raw
+            };
             criterion_vars.push(req_var.to_string());
             // Match exact epoch used or defined at the target statement, or latest prior def
             let matched_keys: Vec<VarKey> = st
@@ -2313,5 +2437,45 @@ mod tests {
             );
         }
         assert!(!cl_kept.contains(&2), "dead line 2 should be excluded");
+    }
+
+    #[test]
+    fn test_backward_slice_php_variables_foreach_and_throw() {
+        let php_src = r#"<?php
+class Invoice {
+    public function computeTotal(array $items, float $taxRate): float {
+        $unused = 'ignore me';
+        if (empty($items)) {
+            throw new \InvalidArgumentException('empty');
+        }
+        $subtotal = 0.0;
+        foreach ($items as $idx => $item) {
+            $subtotal += $item?->price ?? 0.0;
+        }
+        $total = $subtotal * (1.0 + $taxRate);
+        return $total;
+    }
+}
+"#;
+        // Both `$total` and `total` must resolve identically.
+        let sl = backward_slice("Invoice.php", GrammarId::Php, php_src, 13, Some("$total"))
+            .unwrap();
+        assert_eq!(sl.enclosing_symbol.as_deref(), Some("Invoice.computeTotal"));
+        let kept: HashSet<usize> = sl.lines.iter().map(|l| l.line).collect();
+        for req in [3, 5, 6, 8, 9, 10, 12, 13] {
+            assert!(
+                kept.contains(&req),
+                "PHP slice dropped critical line {req}: {:?}",
+                sl.lines
+            );
+        }
+        assert!(!kept.contains(&4), "dead line 4 should be excluded: {:?}", sl.lines);
+
+        let sl_bare =
+            backward_slice("Invoice.php", GrammarId::Php, php_src, 13, Some("total")).unwrap();
+        assert_eq!(
+            sl_bare.lines.iter().map(|l| l.line).collect::<Vec<_>>(),
+            sl.lines.iter().map(|l| l.line).collect::<Vec<_>>()
+        );
     }
 }

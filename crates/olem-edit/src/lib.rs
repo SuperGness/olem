@@ -2269,7 +2269,65 @@ fn compute_post_edit_locations(file: &mut StagedFile) -> (Vec<String>, Vec<Strin
     (vec![range], syms)
 }
 
+/// Advances past the remainder of the current line and any following blank lines.
+fn skip_to_next_content_line(text: &str, mut pos: usize) -> usize {
+    let bytes = text.as_bytes();
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r') {
+        pos += 1;
+    }
+    if bytes.get(pos) == Some(&b'\n') {
+        pos += 1;
+        while let Some(nl) = text[pos..].find('\n') {
+            if !text[pos..pos + nl].trim().is_empty() {
+                break;
+            }
+            pos += nl + 1;
+        }
+    }
+    pos
+}
+
+/// PHP import anchor from the syntax tree: after the opening tag, file-level comments,
+/// `declare(...)` and a `namespace X;` statement, or just inside the first braced
+/// `namespace X { ... }` body, so a first `use` never lands outside PHP or before the namespace.
+fn php_import_insert_offset(text: &str) -> Option<usize> {
+    let tree = olem_graph::parse_tree(GrammarId::Php, text)?;
+    let root = tree.root_node();
+    let (mut pos, mut seen_tag) = (None, false);
+    let mut c = root.walk();
+    for ch in root.children(&mut c) {
+        match ch.kind() {
+            "php_tag" => {
+                seen_tag = true;
+                pos = Some(ch.end_byte());
+            }
+            "text" if !seen_tag => {}
+            "comment" | "declare_statement" if seen_tag => pos = Some(ch.end_byte()),
+            "namespace_definition" if seen_tag => {
+                if let Some(body) = ch.child_by_field_name("body") {
+                    let open = body.start_byte() + 1;
+                    let line_end = text[open..].find('\n').map_or(text.len(), |i| open + i + 1);
+                    return Some(if text[open..line_end].trim().is_empty() {
+                        line_end
+                    } else {
+                        open
+                    });
+                }
+                pos = Some(ch.end_byte());
+                break;
+            }
+            _ => break,
+        }
+    }
+    pos.map(|p| skip_to_next_content_line(text, p))
+}
+
 fn find_import_insert_offset(grammar: GrammarId, text: &str) -> usize {
+    if grammar == GrammarId::Php
+        && let Some(pos) = php_import_insert_offset(text)
+    {
+        return pos;
+    }
     let mut pos = 0usize;
     for seg in text.split_inclusive('\n') {
         let t = seg.trim();
@@ -2283,7 +2341,12 @@ fn find_import_insert_offset(grammar: GrammarId, text: &str) -> usize {
                     || t == "tool"
                     || t.starts_with("@icon(")
                     || t.starts_with("class_name ")
-                    || t.starts_with("extends ")));
+                    || t.starts_with("extends ")))
+            || (grammar == GrammarId::Php
+                && (t == "<?php"
+                    || t == "<?"
+                    || t.starts_with("declare(")
+                    || (t.starts_with("namespace ") && t.ends_with(';'))));
         if keep {
             pos += seg.len();
         } else {
@@ -2991,7 +3054,14 @@ fn delimiter_imbalance(grammar: GrammarId, tree: &Tree, text: &str) -> [usize; 3
     let mut bal = [0i64; 3];
     walk_preorder(tree.root_node(), |node, _| {
         let kind = node.kind();
-        if kind.contains("comment") || kind.contains("string") || kind == "char_literal" {
+        if kind.contains("comment")
+            || kind.contains("string")
+            || matches!(
+                kind,
+                "char_literal" | "heredoc" | "nowdoc" | "heredoc_body" | "nowdoc_body"
+            )
+            || (grammar == GrammarId::Php && kind == "text")
+        {
             return false;
         }
         if node.child_count() > 0 {
@@ -5189,6 +5259,59 @@ fn bottom_test() {
                 "expected edit to succeed for {rel}: {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn php_first_import_is_anchored_by_syntax_tree() {
+        let insert = |src: &str| {
+            let pos = find_import_insert_offset(GrammarId::Php, src);
+            let mut payload = String::new();
+            if pos > 0 && !src[..pos].ends_with('\n') {
+                payload.push('\n');
+            }
+            payload.push_str("use App\\Models\\Order;\n");
+            if pos < src.len() && !src[pos..].starts_with('\n') {
+                payload.push('\n');
+            }
+            let out = format!("{}{payload}{}", &src[..pos], &src[pos..]);
+            assert!(
+                !olem_graph::parse_tree(GrammarId::Php, &out)
+                    .unwrap()
+                    .root_node()
+                    .has_error(),
+                "import insertion produced invalid PHP:\n{out}"
+            );
+            out
+        };
+
+        // `<?php namespace App;` on one line: `use` must stay inside PHP and after the namespace.
+        let same_line = insert("<?php namespace App;\nclass A {}\n");
+        assert!(
+            same_line.starts_with("<?php namespace App;\nuse App\\Models\\Order;\n"),
+            "{same_line}"
+        );
+
+        // Braced namespace: `use` goes inside the namespace body, never before `namespace`.
+        let braced = insert("<?php\nnamespace App {\n    class A {}\n}\n");
+        let ns_at = braced.find("namespace App {").unwrap();
+        let use_at = braced.find("use App\\Models\\Order;").unwrap();
+        assert!(use_at > ns_at, "{braced}");
+
+        // Docblock + declare + namespace across lines keeps the previous layout.
+        let multi = insert(
+            "<?php\n\n/** File doc */\n\ndeclare(strict_types=1);\n\nnamespace App\\Http;\n\nclass C {}\n",
+        );
+        assert!(
+            multi.contains("namespace App\\Http;\n\nuse App\\Models\\Order;\n\nclass C {}"),
+            "{multi}"
+        );
+
+        // Leading inline HTML before the opening tag.
+        let html = insert("<html>\n<?php\nnamespace App;\n$x = 1;\n");
+        assert!(
+            html.contains("namespace App;\nuse App\\Models\\Order;\n"),
+            "{html}"
+        );
     }
 
     #[test]

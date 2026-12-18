@@ -354,6 +354,19 @@ pub fn find_import_block_span_with_tree(
                     || (kind == "const_statement"
                         && (text.contains("preload(") || text.contains("load(")))
             }
+            GrammarId::Php => {
+                kind == "namespace_use_declaration"
+                    || (kind == "expression_statement"
+                        && child.named_child(0).is_some_and(|inner| {
+                            matches!(
+                                inner.kind(),
+                                "require_expression"
+                                    | "require_once_expression"
+                                    | "include_expression"
+                                    | "include_once_expression"
+                            )
+                        }))
+            }
             GrammarId::Bash
             | GrammarId::Vue
             | GrammarId::Svelte
@@ -361,7 +374,6 @@ pub fn find_import_block_span_with_tree(
             | GrammarId::Kotlin
             | GrammarId::Swift
             | GrammarId::Ruby
-            | GrammarId::Php
             | GrammarId::Markdown
             | GrammarId::Json
             | GrammarId::Yaml
@@ -402,9 +414,39 @@ pub fn find_import_block_span_with_tree(
                 | "inner_attribute_item"
                 | "package_clause"
                 | "package_declaration"
-        );
+        ) || (grammar == GrammarId::Php
+            && (matches!(kind, "php_tag" | "declare_statement")
+                || (kind == "namespace_definition" && child.child_by_field_name("body").is_none())
+                || (kind == "text" && source[child.byte_range()].trim().is_empty())));
         if is_trivially_skippable {
             continue;
+        }
+
+        // Braced PHP namespace (`namespace App { use Foo\Bar; ... }`): scan its leading use block
+        // if no top-level imports have been seen yet.
+        if grammar == GrammarId::Php
+            && first.is_none()
+            && kind == "namespace_definition"
+            && let Some(ns_body) = child.child_by_field_name("body")
+        {
+            let mut nsc = ns_body.walk();
+            for ns_child in ns_body.named_children(&mut nsc) {
+                let nkind = ns_child.kind();
+                if nkind == "namespace_use_declaration" {
+                    let s = (ns_child.start_byte(), ns_child.start_position().row + 1);
+                    if first.is_none() {
+                        first = Some(s);
+                    }
+                    last = Some((ns_child.end_byte(), ns_child.end_position().row + 1));
+                } else if matches!(nkind, "comment" | "line_comment" | "block_comment") {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            if first.is_some() {
+                break;
+            }
         }
 
         if first.is_some() {
@@ -532,11 +574,9 @@ pub fn collect_symbol_spans(grammar: GrammarId, source: &str) -> Vec<SymbolSpan>
     }
     match grammar {
         GrammarId::Vue | GrammarId::Svelte => collect_sfc_spans(source),
-        GrammarId::CSharp
-        | GrammarId::Kotlin
-        | GrammarId::Swift
-        | GrammarId::Ruby
-        | GrammarId::Php => collect_generic_code_spans(source),
+        GrammarId::CSharp | GrammarId::Kotlin | GrammarId::Swift | GrammarId::Ruby => {
+            collect_generic_code_spans(source)
+        }
         GrammarId::Markdown => collect_markdown_spans(source),
         GrammarId::Json => collect_json_spans(source),
         GrammarId::Toml => collect_toml_spans(source),
@@ -547,7 +587,7 @@ pub fn collect_symbol_spans(grammar: GrammarId, source: &str) -> Vec<SymbolSpan>
 }
 
 /// Pure-Rust structural symbol extractor for dynamically-loaded languages (`C#`, `Kotlin`, `Swift`,
-/// `Ruby`, `PHP`) when no external Tree-sitter shared library is installed.
+/// `Ruby`) when no external Tree-sitter shared library is installed.
 fn collect_generic_code_spans(source: &str) -> Vec<SymbolSpan> {
     let lines: Vec<&str> = source.lines().collect();
     if lines.is_empty() {
@@ -1071,13 +1111,16 @@ fn collect_sql_spans(source: &str) -> Vec<SymbolSpan> {
 fn first_line_signature(source: &str, node: Node<'_>) -> String {
     let decl_start = node
         .named_child(0)
-        .filter(|c| c.kind() == "annotations")
+        .filter(|c| matches!(c.kind(), "annotations" | "attribute_list"))
         .and_then(|ann| {
             let after = source.get(ann.end_byte()..node.end_byte())?;
-            after.starts_with(['\r', '\n']).then(|| {
-                let trimmed = after.trim_start_matches(['\r', '\n']);
-                node.end_byte() - trimmed.len()
-            })
+            after
+                .trim_start_matches([' ', '\t'])
+                .starts_with(['\r', '\n'])
+                .then(|| {
+                    let trimmed = after.trim_start_matches([' ', '\t', '\r', '\n']);
+                    node.end_byte() - trimmed.len()
+                })
         })
         .unwrap_or_else(|| node.start_byte());
     let slice = &source[decl_start..node.end_byte()];
@@ -1368,13 +1411,99 @@ fn classify_symbol(
             }
             _ => None,
         },
+        GrammarId::Php => match kind {
+            "class_declaration" => {
+                let name = child_by_field_text(node, "name", source)?;
+                Some((name.clone(), "class".into(), Some(name)))
+            }
+            "interface_declaration" => {
+                let name = child_by_field_text(node, "name", source)?;
+                Some((name.clone(), "interface".into(), Some(name)))
+            }
+            "trait_declaration" => {
+                let name = child_by_field_text(node, "name", source)?;
+                Some((name.clone(), "trait".into(), Some(name)))
+            }
+            "enum_declaration" => {
+                let name = child_by_field_text(node, "name", source)?;
+                Some((name.clone(), "enum".into(), Some(name)))
+            }
+            "function_definition" => {
+                let name = child_by_field_text(node, "name", source)?;
+                Some((name, "function".into(), None))
+            }
+            "method_declaration" => {
+                let name = child_by_field_text(node, "name", source)?;
+                Some((name, "method".into(), None))
+            }
+            "enum_case" => {
+                let name = child_by_field_text(node, "name", source)?;
+                Some((name, "case".into(), None))
+            }
+            "const_declaration" => {
+                let mut c = node.walk();
+                let mut elems = node
+                    .named_children(&mut c)
+                    .filter(|ch| ch.kind() == "const_element");
+                let first = elems.next()?;
+                if elems.next().is_some() {
+                    return None;
+                }
+                let mut ec = first.walk();
+                let name_node = first.named_children(&mut ec).find(|ch| ch.kind() == "name")?;
+                let name = node_text(name_node, source).trim();
+                (!name.is_empty()).then(|| (name.to_string(), "const".into(), None))
+            }
+            "const_element" => {
+                let parent = node.parent().filter(|p| p.kind() == "const_declaration")?;
+                let mut c = parent.walk();
+                let count = parent
+                    .named_children(&mut c)
+                    .filter(|ch| ch.kind() == "const_element")
+                    .count();
+                if count <= 1 {
+                    return None;
+                }
+                let mut ec = node.walk();
+                let name_node = node.named_children(&mut ec).find(|ch| ch.kind() == "name")?;
+                let name = node_text(name_node, source).trim();
+                (!name.is_empty()).then(|| (name.to_string(), "const".into(), None))
+            }
+            "property_declaration" => {
+                let mut c = node.walk();
+                let mut elems = node
+                    .named_children(&mut c)
+                    .filter(|ch| ch.kind() == "property_element");
+                let first = elems.next()?;
+                if elems.next().is_some() {
+                    return None;
+                }
+                let var = first.child_by_field_name("name")?;
+                let name = node_text(var, source).trim().trim_start_matches('$');
+                (!name.is_empty()).then(|| (name.to_string(), "property".into(), None))
+            }
+            "property_element" => {
+                let parent = node.parent().filter(|p| p.kind() == "property_declaration")?;
+                let mut c = parent.walk();
+                let count = parent
+                    .named_children(&mut c)
+                    .filter(|ch| ch.kind() == "property_element")
+                    .count();
+                if count <= 1 {
+                    return None;
+                }
+                let var = node.child_by_field_name("name")?;
+                let name = node_text(var, source).trim().trim_start_matches('$');
+                (!name.is_empty()).then(|| (name.to_string(), "property".into(), None))
+            }
+            _ => None,
+        },
         GrammarId::Vue
         | GrammarId::Svelte
         | GrammarId::CSharp
         | GrammarId::Kotlin
         | GrammarId::Swift
         | GrammarId::Ruby
-        | GrammarId::Php
         | GrammarId::Markdown
         | GrammarId::Json
         | GrammarId::Yaml
@@ -1584,5 +1713,100 @@ class Stats:
         let imp = find_import_block_span(GrammarId::Gdscript, gd_src).expect("gdscript header span");
         assert_eq!(imp.start_line, 1);
         assert_eq!(imp.end_line, 5);
+    }
+
+    #[test]
+    fn php_outline_extracts_types_methods_enums_attributes_and_imports() {
+        let php_src = r#"<?php
+
+declare(strict_types=1);
+
+namespace App\Http;
+
+use App\Models\User;
+use App\Services\{AuthService, BillingService as Billing};
+use function App\Helpers\format_money;
+
+interface Payable
+{
+    public function charge(int $cents): bool;
+}
+
+trait Auditable
+{
+    public function audit(): void {}
+}
+
+enum OrderStatus: string
+{
+    case Pending = 'pending';
+    case Paid = 'paid';
+}
+
+class OrderController implements Payable
+{
+    use Auditable;
+
+    public const VERSION = 1;
+    private int $retries = 3;
+
+    #[Route('/orders')]
+    public function charge(int $cents): bool
+    {
+        return $cents > 0;
+    }
+}
+
+function boot_http(): void {}
+"#;
+        let out = extract_outline("OrderController.php", GrammarId::Php, php_src);
+        assert_eq!(out.grammar, GrammarId::Php);
+        let names: Vec<(&str, &str)> = out
+            .symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind.as_str()))
+            .collect();
+        assert!(names.contains(&("Payable", "interface")), "{names:?}");
+        assert!(names.contains(&("Payable::charge", "method")), "{names:?}");
+        assert!(names.contains(&("Auditable", "trait")), "{names:?}");
+        assert!(names.contains(&("Auditable::audit", "method")), "{names:?}");
+        assert!(names.contains(&("OrderStatus", "enum")), "{names:?}");
+        assert!(names.contains(&("OrderStatus::Pending", "case")), "{names:?}");
+        assert!(names.contains(&("OrderStatus::Paid", "case")), "{names:?}");
+        assert!(names.contains(&("OrderController", "class")), "{names:?}");
+        assert!(
+            names.contains(&("OrderController::VERSION", "const")),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("OrderController::retries", "property")),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("OrderController::charge", "method")),
+            "{names:?}"
+        );
+        assert!(names.contains(&("boot_http", "function")), "{names:?}");
+
+        let charge = out
+            .symbols
+            .iter()
+            .find(|s| s.name == "OrderController::charge")
+            .unwrap();
+        assert!(
+            charge.signature.starts_with("public function charge("),
+            "multiline #[Route] attribute must not hide method signature, got: {}",
+            charge.signature
+        );
+
+        let imp = find_import_block_span(GrammarId::Php, php_src).expect("php import block");
+        assert_eq!(imp.start_line, 7);
+        assert_eq!(imp.end_line, 9);
+
+        let braced = "<?php\nnamespace App {\n    use Foo\\Bar;\n    use Foo\\Baz;\n    class X {}\n}\n";
+        let braced_imp =
+            find_import_block_span(GrammarId::Php, braced).expect("braced namespace import block");
+        assert_eq!(braced_imp.start_line, 3);
+        assert_eq!(braced_imp.end_line, 4);
     }
 }

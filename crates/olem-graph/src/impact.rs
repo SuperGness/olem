@@ -772,6 +772,7 @@ fn is_code_grammar_for_lexical_audit(g: GrammarId) -> bool {
             | GrammarId::C
             | GrammarId::Cpp
             | GrammarId::Gdscript
+            | GrammarId::Php
             | GrammarId::Vue
             | GrammarId::Svelte
     )

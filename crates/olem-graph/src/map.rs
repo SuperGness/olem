@@ -1297,6 +1297,8 @@ fn detect_toolchain(root: &Path) -> String {
         "python"
     } else if root.join("go.mod").exists() {
         "go"
+    } else if root.join("composer.json").exists() {
+        "php"
     } else {
         "generic"
     }

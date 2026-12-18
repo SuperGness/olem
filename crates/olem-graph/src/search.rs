@@ -897,7 +897,7 @@ fn run_single_plain_literal_with_lines(
         cur_line += 1;
     }
 }
-const AST_GRAMMAR_COUNT: usize = 11;
+const AST_GRAMMAR_COUNT: usize = 12;
 
 const ALL_AST_GRAMMARS: [GrammarId; AST_GRAMMAR_COUNT] = [
     GrammarId::Rust,
@@ -911,6 +911,7 @@ const ALL_AST_GRAMMARS: [GrammarId; AST_GRAMMAR_COUNT] = [
     GrammarId::Cpp,
     GrammarId::Bash,
     GrammarId::Gdscript,
+    GrammarId::Php,
 ];
 
 fn grammar_slot(g: GrammarId) -> Option<usize> {
@@ -926,6 +927,7 @@ fn grammar_slot(g: GrammarId) -> Option<usize> {
         GrammarId::Cpp => Some(8),
         GrammarId::Bash => Some(9),
         GrammarId::Gdscript => Some(10),
+        GrammarId::Php => Some(11),
         _ => None,
     }
 }
