@@ -381,9 +381,10 @@ async fn run_verify_with_hook_inner(
             let dependencies_changed = pre_deps != inspect_node_dependencies(&r, None)?;
             let post_dep_ms = dep_t0.elapsed().as_millis() as u64;
             let post_t0 = Instant::now();
-            let fast_clean = watch_seq_before
-                .and_then(|seq| olem_graph::verify_watch_window_clean(&r, seq))
-                .unwrap_or(false);
+            let fast_clean = !snap.has_out_of_walk_files
+                && watch_seq_before
+                    .and_then(|seq| olem_graph::verify_watch_window_clean(&r, seq))
+                    .unwrap_or(false);
             let post = if fast_clean {
                 VERIFY_FSWATCH_FASTPATH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 None
@@ -1036,6 +1037,10 @@ struct FrozenSnapshot {
     reg_sync_ms: u64,
     dep_sync_ms: u64,
     hash_ms: u64,
+    /// Files captured outside the regular snapshot walk (git-tracked or explicitly expected paths
+    /// under pruned dirs). The native watcher does not observe those dirs, so its "window clean"
+    /// fast path cannot vouch for them and a full stamp re-scan is required.
+    has_out_of_walk_files: bool,
 }
 
 fn resolve_verify_plan(
@@ -7555,6 +7560,7 @@ fn create_frozen_snapshot_for_repo(
     let shared_dependencies = dep_outcome.shared_dependencies_or_none();
     let tail_reg_t0 = Instant::now();
     let git_tracked_supplemental = non_dep_git_tracked_paths(&canon_root);
+    let walked_file_count = file_hashes.len();
     for norm in explicit_expected_paths
         .iter()
         .chain(git_tracked_supplemental.iter())
@@ -7624,6 +7630,7 @@ fn create_frozen_snapshot_for_repo(
         }
     }
 
+    let has_out_of_walk_files = file_hashes.len() > walked_file_count;
     if is_persistent {
         let active_nm_roots: &[PathBuf] = match dependencies {
             NodeDependencies::Absent => &[],
@@ -7793,6 +7800,7 @@ fn create_frozen_snapshot_for_repo(
         reg_sync_ms,
         dep_sync_ms,
         hash_ms: total_hash_ns / 1_000_000,
+        has_out_of_walk_files,
     })
 }
 
@@ -10661,5 +10669,52 @@ mod tests {
             "git-tracked fixture must survive ignore rules in verify snapshot while untracked.log is excluded:\n{}",
             resp.output
         );
+    }
+
+    #[test]
+    fn snapshot_flags_git_tracked_files_under_pruned_dirs_as_out_of_walk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(root.join("CMakeLists.txt"), "project(demo)\n").unwrap();
+        fs::write(root.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+        let take = || {
+            create_frozen_snapshot_for_repo(
+                root,
+                &discover_repo(root),
+                &[],
+                false,
+                &NodeDependencies::Absent,
+                &[],
+            )
+            .unwrap()
+        };
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["add", "--", "."]);
+        assert!(!take().has_out_of_walk_files);
+
+        // `build/` becomes a fingerprinted CMake dir (pruned from the walk) that still holds a
+        // git-tracked fixture: the snapshot supplements it, so the watcher fast path is unsafe.
+        fs::write(root.join("build/fixture.php"), "<?php\n").unwrap();
+        git(&["add", "--", "build/fixture.php"]);
+        fs::write(
+            root.join("build/CMakeCache.txt"),
+            "CMAKE_BUILD_TYPE:STRING=Debug\n",
+        )
+        .unwrap();
+        let snap = take();
+        assert!(snap.file_hashes.contains_key("build/fixture.php"));
+        assert!(snap.has_out_of_walk_files);
     }
 }

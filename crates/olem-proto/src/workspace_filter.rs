@@ -47,7 +47,15 @@ pub fn is_olem_internal_dir_name(name: &str) -> bool {
 pub fn is_agent_host_dir_name(name: &str) -> bool {
     matches!(
         name,
-        ".codex" | ".claude" | ".dsh" | ".agents" | ".cursor" | ".windsurf" | ".continue" | ".cline"
+        ".codex"
+            | ".claude"
+            | ".dsh"
+            | ".pi"
+            | ".agents"
+            | ".cursor"
+            | ".windsurf"
+            | ".continue"
+            | ".cline"
     )
 }
 
@@ -273,25 +281,300 @@ fn is_high_confidence_underscore_build_dir(dir: &Path) -> bool {
         || dir.join("doctrees").is_dir()
 }
 
-/// Returns `true` if `dir` (with basename `name`) matches a verified generated/cache/venv/build
-/// artifact fingerprint (or contains `CACHEDIR.TAG`).
+fn is_js_ts_project_dir(p: &Path) -> bool {
+    p.join("package.json").is_file()
+        || p.join("tsconfig.json").is_file()
+        || p.join("vite.config.ts").is_file()
+        || p.join("vite.config.js").is_file()
+        || p.join("vite.config.mts").is_file()
+        || p.join("vite.config.mjs").is_file()
+}
+
+fn has_any_project_manifest(p: &Path) -> bool {
+    is_js_ts_project_dir(p)
+        || p.join("Cargo.toml").is_file()
+        || p.join("CMakeLists.txt").is_file()
+        || p.join("Makefile").is_file()
+        || p.join("GNUmakefile").is_file()
+        || p.join("meson.build").is_file()
+        || p.join("build.zig").is_file()
+        || p.join("Package.swift").is_file()
+        || p.join("binding.gyp").is_file()
+        || p.join("go.mod").is_file()
+        || p.join("pom.xml").is_file()
+        || p.join("build.gradle").is_file()
+        || p.join("build.gradle.kts").is_file()
+        || p.join("pyproject.toml").is_file()
+        || p.join("setup.py").is_file()
+        || p.join("setup.cfg").is_file()
+        || p.join("pubspec.yaml").is_file()
+        || p.join("composer.json").is_file()
+        || p.join("Trunk.toml").is_file()
+}
+
+fn dir_has_js_ts_build_output_layout(dir: &Path) -> bool {
+    // A lone `index.js` / `assets/` / `server/` is just as typical for a tracked build-script
+    // dir, so only unambiguous bundler/tsc layouts count here; everything else needs compiled
+    // artifacts (maps, declarations, build info) from the peek below.
+    let output_format_dirs = ["esm", "cjs", "umd", "types"]
+        .iter()
+        .filter(|d| dir.join(d).is_dir())
+        .count();
+    if dir.join("index.html").is_file()
+        || dir.join("static").is_dir()
+        || dir.join("chunks").is_dir()
+        || dir.join("index.d.ts").is_file()
+        || (dir.join("server").is_dir() && dir.join("client").is_dir())
+        || output_format_dirs >= 2
+    {
+        return true;
+    }
+    // Bounded O(1) peek (<=32 direct entries) to recognize tsc/bundler outputs such as
+    // `build/app.d.ts`, `build/app.js.map`, or `build/pkgNNN/index.{ts,js,d.ts}`, while
+    // leaving Electron packaging dirs (`build/entitlements.mac.plist`) and custom build
+    // scripts (`build/webpack.config.js`, `build/scripts/`) untouched.
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut has_compiled_artifact = false;
+    let (mut compiled_entry_subdirs, mut plain_entry_subdirs) = (0usize, 0usize);
+    for entry in rd.flatten().take(32) {
+        let fname_os = entry.file_name();
+        let fname = fname_os.to_string_lossy();
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        if !is_dir {
+            if fname.starts_with("entitlements")
+                || ends_with_ignore_ascii_case(&fname, ".plist")
+                || ends_with_ignore_ascii_case(&fname, ".icns")
+                || ends_with_ignore_ascii_case(&fname, ".ico")
+                || ends_with_ignore_ascii_case(&fname, ".nsh")
+            {
+                return false;
+            }
+            if ends_with_ignore_ascii_case(&fname, ".d.ts")
+                || ends_with_ignore_ascii_case(&fname, ".d.mts")
+                || ends_with_ignore_ascii_case(&fname, ".d.cts")
+                || ends_with_ignore_ascii_case(&fname, ".js.map")
+                || ends_with_ignore_ascii_case(&fname, ".mjs.map")
+                || ends_with_ignore_ascii_case(&fname, ".cjs.map")
+                || ends_with_ignore_ascii_case(&fname, ".css.map")
+                || ends_with_ignore_ascii_case(&fname, ".tsbuildinfo")
+                || ends_with_ignore_ascii_case(&fname, ".min.js")
+                || ends_with_ignore_ascii_case(&fname, ".min.css")
+                || ends_with_ignore_ascii_case(&fname, ".bundle.js")
+            {
+                has_compiled_artifact = true;
+            }
+        } else if !matches!(
+            fname.as_ref(),
+            "scripts"
+                | "config"
+                | "configs"
+                | "docker"
+                | "ci"
+                | "tools"
+                | "icons"
+                | "resources"
+                | "dmg"
+                | "nsis"
+        ) {
+            let sub = entry.path();
+            if sub.join("index.d.ts").is_file()
+                || sub.join("index.js.map").is_file()
+                || sub.join("index.mjs.map").is_file()
+            {
+                compiled_entry_subdirs += 1;
+            } else if [
+                "index.js",
+                "index.mjs",
+                "index.cjs",
+                "index.ts",
+                "index.tsx",
+            ]
+            .iter()
+            .any(|f| sub.join(f).is_file())
+            {
+                plain_entry_subdirs += 1;
+            }
+        }
+    }
+    // Plain `index.*` entry subdirs only count in bulk (generated per-package outputs), so a
+    // handful of hand-written `build/<tool>/index.js` scripts stays editable.
+    has_compiled_artifact || compiled_entry_subdirs >= 2 || plain_entry_subdirs >= 8
+}
+
+fn is_high_confidence_unreal_dir(dir: &Path) -> bool {
+    dir.parent()
+        .is_some_and(|p| p.join("Config").join("DefaultEngine.ini").is_file())
+}
+
+fn is_high_confidence_build_dir(dir: &Path) -> bool {
+    dir.join("CMakeCache.txt").is_file()
+        || dir.join("CMakeFiles").is_dir()
+        || dir.join("build.ninja").is_file()
+        || dir.join("compile_commands.json").is_file()
+        || dir.join("meson-private").is_dir()
+        || dir.join("classes").is_dir()
+        || dir.join("libs").is_dir()
+        || dir.join("generated").is_dir()
+        || dir.join("intermediates").is_dir()
+        || dir.join("outputs").is_dir()
+        || dir.join("tmp").is_dir()
+        || dir.join("asset-manifest.json").is_file()
+        || ((dir.join("debug").is_dir()
+            || dir.join("release").is_dir()
+            || dir.join("Debug").is_dir()
+            || dir.join("Release").is_dir())
+            && !dir.join("mod.rs").is_file()
+            && !dir.join("__init__.py").is_file()
+            && dir
+                .parent()
+                .is_some_and(|p| has_any_project_manifest(p) || has_any_vcs_marker(p)))
+        || dir.parent().is_some_and(|p| {
+            p.join("build.gradle").is_file()
+                || p.join("build.gradle.kts").is_file()
+                || p.join("pubspec.yaml").is_file()
+        })
+        || (dir.parent().is_some_and(is_js_ts_project_dir) && dir_has_js_ts_build_output_layout(dir))
+        || (dir
+            .parent()
+            .is_some_and(|p| p.join("pyproject.toml").is_file() || p.join("setup.py").is_file())
+            && (dir.join("lib").is_dir()
+                || dir.join("bdist").is_dir()
+                || dir.join("temp").is_dir()))
+}
+
+/// Bounded (<=32 direct entries) peek for release/bundle artifacts (archives, installers,
+/// compiled web bundles, goreleaser `artifacts.json`/`metadata.json`), so `dist/` dirs holding
+/// only tracked packaging scripts (`dist/debian/`, `dist/install.sh`) are not misclassified.
+fn dir_has_dist_artifacts(dir: &Path) -> bool {
+    const ARTIFACT_SUFFIXES: &[&str] = &[
+        ".tar.gz",
+        ".tgz",
+        ".tar.xz",
+        ".tar.zst",
+        ".zip",
+        ".whl",
+        ".deb",
+        ".rpm",
+        ".apk",
+        ".dmg",
+        ".pkg",
+        ".msi",
+        ".exe",
+        ".appimage",
+        ".jar",
+        ".war",
+        ".wasm",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".css",
+        ".map",
+        ".html",
+        ".sha256",
+        ".sha256sum",
+    ];
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().take(32).any(|entry| {
+        let fname_os = entry.file_name();
+        let fname = fname_os.to_string_lossy();
+        matches!(
+            fname.as_ref(),
+            "artifacts.json" | "metadata.json" | "checksums.txt" | "SHA256SUMS"
+        ) || (entry.file_type().is_ok_and(|ft| ft.is_file())
+            && ARTIFACT_SUFFIXES
+                .iter()
+                .any(|sfx| ends_with_ignore_ascii_case(&fname, sfx)))
+    })
+}
+
+fn is_high_confidence_dist_dir(dir: &Path) -> bool {
+    if dir.join("index.html").is_file() || dir.join("asset-manifest.json").is_file() {
+        return true;
+    }
+    let Some(p) = dir.parent() else {
+        return false;
+    };
+    // Ecosystems where `dist/` is the canonical build/packaging output.
+    if is_js_ts_project_dir(p)
+        || p.join("pyproject.toml").is_file()
+        || p.join("setup.py").is_file()
+        || p.join("setup.cfg").is_file()
+        || p.join("Trunk.toml").is_file()
+    {
+        return true;
+    }
+    // Elsewhere `dist/` is a common output (goreleaser, CPack, ...) but also a common home for
+    // tracked packaging scripts, so additionally require artifact evidence inside it.
+    (p.join("Cargo.toml").is_file()
+        || p.join("go.mod").is_file()
+        || p.join("CMakeLists.txt").is_file()
+        || p.join("pom.xml").is_file()
+        || p.join("build.gradle").is_file()
+        || p.join("build.gradle.kts").is_file()
+        || p.join("composer.json").is_file()
+        || p.join("pubspec.yaml").is_file())
+        && dir_has_dist_artifacts(dir)
+}
+
+fn is_high_confidence_out_dir(dir: &Path) -> bool {
+    dir.join("production").is_dir()
+        || dir.join("build.ninja").is_file()
+        || dir.join("args.gn").is_file()
+        || ((dir.join("Debug").is_dir()
+            || dir.join("Release").is_dir()
+            || dir.join("Default").is_dir())
+            && dir
+                .parent()
+                .is_some_and(|p| has_any_project_manifest(p) || has_any_vcs_marker(p)))
+        || dir.parent().is_some_and(|p| {
+            is_js_ts_project_dir(p)
+                || p.join("pom.xml").is_file()
+                || p.join("build.gradle").is_file()
+                || p.join("build.gradle.kts").is_file()
+                || p.join("foundry.toml").is_file()
+                || p.join("next.config.js").is_file()
+                || p.join("next.config.mjs").is_file()
+                || p.join("next.config.ts").is_file()
+        })
+}
+
+fn is_high_confidence_obj_dir(dir: &Path) -> bool {
+    dir.join("Debug").is_dir()
+        || dir.join("Release").is_dir()
+        || dir.join("debug").is_dir()
+        || dir.join("release").is_dir()
+        || dir.join("project.assets.json").is_file()
+}
+
+fn is_high_confidence_dotnet_bin_dir(dir: &Path) -> bool {
+    (dir.join("Debug").is_dir() || dir.join("Release").is_dir())
+        && dir.parent().is_some_and(|p| p.join("obj").is_dir())
+}
+
+fn is_high_confidence_coverage_dir(dir: &Path) -> bool {
+    dir.join("lcov.info").is_file()
+        || dir.join("coverage-final.json").is_file()
+        || dir.join("index.html").is_file()
+        || dir.join("clover.xml").is_file()
+        || dir.join("cobertura-coverage.xml").is_file()
+        || dir.join("lcov-report").is_dir()
+}
+
+/// Returns `true` if `dir` (with basename `name`) matches a high-confidence generated/cache/venv/
+/// build artifact fingerprint (or contains `CACHEDIR.TAG`).
 ///
-/// Legitimate tracked source directories (such as `src/target/`, `src/bin/`, `build/scripts/`,
-/// `env/config.rs`, or `Lib/venv/__init__.py`) are never pruned.
-pub fn is_fingerprint_noise_dir(dir: &Path, name: &str, has_gitignore_coverage: bool) -> bool {
+/// High-confidence fingerprints ALWAYS apply regardless of whether `.gitignore` contains unrelated
+/// rules, and are shared by both walk pruning and `olem_apply` edit protection.
+pub fn is_high_confidence_fingerprint_noise_dir(dir: &Path, name: &str) -> bool {
     if has_cachedir_tag(dir) {
         return true;
     }
     match name {
-        "venv" | "virtualenv" => {
-            has_python_venv_markers(dir)
-                || (!has_gitignore_coverage
-                    && !dir.join("__init__.py").is_file()
-                    && (dir.join("lib").is_dir()
-                        || dir.join("bin").is_dir()
-                        || dir.join("Scripts").is_dir()))
-        }
-        "env" | ".env" => has_python_venv_markers(dir),
+        "venv" | "virtualenv" | "env" | ".env" => has_python_venv_markers(dir),
         "target" => is_cargo_maven_or_sbt_target_dir(dir),
         "Pods" => {
             dir.join("Manifest.lock").is_file()
@@ -300,87 +583,49 @@ pub fn is_fingerprint_noise_dir(dir: &Path, name: &str, has_gitignore_coverage: 
         "Library" | "Temp" => dir
             .parent()
             .is_some_and(|p| p.join("ProjectSettings").is_dir()),
-        "Binaries" | "Intermediate" | "Saved" => {
-            !has_gitignore_coverage
-                && dir.parent().is_some_and(|p| {
-                    p.join("Config").join("DefaultEngine.ini").is_file()
-                        || (p.join("Source").is_dir() && p.join("Content").is_dir())
-                })
+        "Binaries" | "Intermediate" | "Saved" => is_high_confidence_unreal_dir(dir),
+        "build" => is_high_confidence_build_dir(dir),
+        "_build" => is_high_confidence_underscore_build_dir(dir),
+        "dist" => is_high_confidence_dist_dir(dir),
+        "out" => is_high_confidence_out_dir(dir),
+        "obj" => is_high_confidence_obj_dir(dir),
+        "bin" => is_high_confidence_dotnet_bin_dir(dir),
+        "coverage" => is_high_confidence_coverage_dir(dir),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `dir` (with basename `name`) matches a verified generated/cache/venv/build
+/// artifact fingerprint (or contains `CACHEDIR.TAG`).
+///
+/// High-confidence fingerprints always apply regardless of `has_gitignore_coverage`; only weak
+/// fallback heuristics (such as `venv/` without `pyvenv.cfg` or `_build/dev` without `mix.exs`)
+/// are gated on `!has_gitignore_coverage`.
+///
+/// Legitimate tracked source directories (such as `src/target/`, `src/bin/`, `build/scripts/`,
+/// `electron_app/build/`, `env/config.rs`, or `Lib/venv/__init__.py`) are never pruned.
+pub fn is_fingerprint_noise_dir(dir: &Path, name: &str, has_gitignore_coverage: bool) -> bool {
+    if is_high_confidence_fingerprint_noise_dir(dir, name) {
+        return true;
+    }
+    if has_gitignore_coverage {
+        return false;
+    }
+    match name {
+        "venv" | "virtualenv" => {
+            !dir.join("__init__.py").is_file()
+                && (dir.join("lib").is_dir()
+                    || dir.join("bin").is_dir()
+                    || dir.join("Scripts").is_dir())
         }
-        "build" => {
-            !has_gitignore_coverage
-                && (dir.join("CMakeCache.txt").is_file()
-                    || dir.join("CMakeFiles").is_dir()
-                    || dir.join("build.ninja").is_file()
-                    || dir.join("compile_commands.json").is_file()
-                    || dir.join("meson-private").is_dir()
-                    || dir.join("classes").is_dir()
-                    || dir.join("libs").is_dir()
-                    || dir.join("generated").is_dir()
-                    || dir.join("intermediates").is_dir()
-                    || dir.join("outputs").is_dir()
-                    || dir.join("tmp").is_dir()
-                    || dir.join("asset-manifest.json").is_file()
-                    || dir.parent().is_some_and(|p| {
-                        p.join("build.gradle").is_file() || p.join("build.gradle.kts").is_file()
-                    })
-                    || (dir.parent().is_some_and(|p| p.join("package.json").is_file())
-                        && (dir.join("index.html").is_file()
-                            || dir.join("static").is_dir()
-                            || dir.join("assets").is_dir()
-                            || dir.join("server").is_dir()))
-                    || (dir.parent().is_some_and(|p| {
-                        p.join("pyproject.toml").is_file() || p.join("setup.py").is_file()
-                    }) && dir.join("lib").is_dir()))
-        }
+        "Binaries" | "Intermediate" | "Saved" => dir
+            .parent()
+            .is_some_and(|p| p.join("Source").is_dir() && p.join("Content").is_dir()),
         "_build" => {
-            is_high_confidence_underscore_build_dir(dir)
-                || (!has_gitignore_coverage
-                    && (dir.join("default").is_dir()
-                        || dir.join("dev").is_dir()
-                        || dir.join("prod").is_dir()
-                        || dir.join("html").is_dir()))
-        }
-        "dist" => {
-            !has_gitignore_coverage
-                && dir.parent().is_some_and(|p| {
-                    p.join("package.json").is_file()
-                        || p.join("pyproject.toml").is_file()
-                        || p.join("setup.py").is_file()
-                        || p.join("tsconfig.json").is_file()
-                        || p.join("vite.config.ts").is_file()
-                        || p.join("vite.config.js").is_file()
-                })
-        }
-        "out" => {
-            !has_gitignore_coverage
-                && (dir.join("production").is_dir()
-                    || dir.parent().is_some_and(|p| {
-                        p.join("package.json").is_file()
-                            || p.join("pom.xml").is_file()
-                            || p.join("build.gradle").is_file()
-                            || p.join("build.gradle.kts").is_file()
-                            || p.join("tsconfig.json").is_file()
-                    }))
-        }
-        "obj" => {
-            !has_gitignore_coverage
-                && (dir.join("Debug").is_dir()
-                    || dir.join("Release").is_dir()
-                    || dir.join("project.assets.json").is_file())
-        }
-        "bin" => {
-            !has_gitignore_coverage
-                && (dir.join("Debug").is_dir() || dir.join("Release").is_dir())
-                && dir.parent().is_some_and(|p| p.join("obj").is_dir())
-        }
-        "coverage" => {
-            !has_gitignore_coverage
-                && (dir.join("lcov.info").is_file()
-                    || dir.join("coverage-final.json").is_file()
-                    || dir.join("index.html").is_file()
-                    || dir.join("clover.xml").is_file()
-                    || dir.join("cobertura-coverage.xml").is_file())
+            dir.join("default").is_dir()
+                || dir.join("dev").is_dir()
+                || dir.join("prod").is_dir()
+                || dir.join("html").is_dir()
         }
         _ => false,
     }
@@ -915,22 +1160,14 @@ pub fn protected_edit_ancestor_dir(
             || is_unambiguous_non_editable_dir_name(name.as_ref())
             || extra_ignore.is_some_and(|cfg| cfg.matches_dir(canon_root, &cur, name.as_ref()))
             || has_cachedir_tag(&cur)
-            || match name.as_ref() {
-                ".idea" => !matches!(
+            || if name.as_ref() == ".idea" {
+                !matches!(
                     comps.get(idx + 1).and_then(|s| s.to_str()),
                     Some("runConfigurations" | "codeStyles" | "inspectionProfiles" | "scopes")
-                ),
-                "_build" => is_high_confidence_underscore_build_dir(&cur),
-                "target" => is_cargo_maven_or_sbt_target_dir(&cur),
-                "venv" | "virtualenv" | "env" | ".env" => has_python_venv_markers(&cur),
-                "Pods" => {
-                    cur.join("Manifest.lock").is_file()
-                        || cur.parent().is_some_and(|p| p.join("Podfile").is_file())
-                }
-                "Library" | "Temp" => cur
-                    .parent()
-                    .is_some_and(|p| p.join("ProjectSettings").is_dir()),
-                _ => false,
+                )
+            } else {
+                is_fingerprint_candidate_dir_name(name.as_ref())
+                    && is_high_confidence_fingerprint_noise_dir(&cur, name.as_ref())
             };
 
         if blocked {
@@ -1114,15 +1351,14 @@ mod tests {
         fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
         assert!(is_fingerprint_noise_dir(&venv, "venv", true));
 
-        // Real CMake build dir without gitignore IS pruned
+        // Real CMake build dir IS pruned both with and without gitignore coverage
         fs::write(
             build_scripts.join("CMakeCache.txt"),
             "CMAKE_BUILD_TYPE:STRING=Debug\n",
         )
         .unwrap();
         assert!(is_fingerprint_noise_dir(&build_scripts, "build", false));
-        // Under gitignore coverage, rely on .gitignore unless CACHEDIR.TAG is present
-        assert!(!is_fingerprint_noise_dir(&build_scripts, "build", true));
+        assert!(is_fingerprint_noise_dir(&build_scripts, "build", true));
 
         // Unity Library dir (sibling ProjectSettings/) IS pruned
         fs::create_dir_all(root.join("ProjectSettings")).unwrap();
@@ -1399,5 +1635,177 @@ url = "http://127.0.0.1:8000"
             false,
             None,
         ));
+    }
+
+    #[test]
+    fn issue4_high_confidence_build_dist_out_obj_bin_coverage_pruned_and_edit_protected_under_gitignore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        // 1. Cargo repo with active `.gitignore` (`node_modules/`), `build/debug/`, `dist/app.js`
+        let cargo_repo = root.join("cargo_repo");
+        fs::create_dir_all(cargo_repo.join("src/build/debug")).unwrap();
+        fs::create_dir_all(cargo_repo.join("src/dist")).unwrap();
+        fs::create_dir_all(cargo_repo.join("build/debug")).unwrap();
+        fs::create_dir_all(cargo_repo.join("dist")).unwrap();
+        fs::write(cargo_repo.join("Cargo.toml"), "[package]\nname=\"bd\"\n").unwrap();
+        fs::write(cargo_repo.join(".gitignore"), "node_modules/\n").unwrap();
+        fs::write(cargo_repo.join("build/debug/gen.rs"), "pub fn junk() {}\n").unwrap();
+        fs::write(cargo_repo.join("dist/app.js"), "junk\n").unwrap();
+        fs::write(cargo_repo.join("src/build/debug/mod.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(cargo_repo.join("src/dist/mod.rs"), "pub fn ok() {}\n").unwrap();
+
+        assert!(is_fingerprint_noise_dir(&cargo_repo.join("build"), "build", true));
+        assert!(is_fingerprint_noise_dir(&cargo_repo.join("dist"), "dist", true));
+        assert!(!is_fingerprint_noise_dir(&cargo_repo.join("src/build"), "build", true));
+        assert!(!is_fingerprint_noise_dir(&cargo_repo.join("src/dist"), "dist", true));
+        assert_eq!(
+            protected_edit_ancestor_dir(&cargo_repo, &cargo_repo.join("build/debug/gen.rs"), None)
+                .as_deref(),
+            Some("build")
+        );
+        assert_eq!(
+            protected_edit_ancestor_dir(&cargo_repo, &cargo_repo.join("dist/app.js"), None)
+                .as_deref(),
+            Some("dist")
+        );
+        assert!(
+            protected_edit_ancestor_dir(
+                &cargo_repo,
+                &cargo_repo.join("src/build/debug/mod.rs"),
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            protected_edit_ancestor_dir(&cargo_repo, &cargo_repo.join("src/dist/mod.rs"), None)
+                .is_none()
+        );
+
+        // 1b. Tracked packaging scripts under `dist/` (no artifacts) stay editable in non-JS repos
+        let pkg_repo = root.join("pkg_repo");
+        fs::create_dir_all(pkg_repo.join("dist/debian")).unwrap();
+        fs::write(pkg_repo.join("go.mod"), "module example.com/pkg\n").unwrap();
+        fs::write(pkg_repo.join("dist/install.sh"), "#!/bin/sh\n").unwrap();
+        fs::write(pkg_repo.join("dist/debian/control"), "Package: pkg\n").unwrap();
+        assert!(!is_fingerprint_noise_dir(&pkg_repo.join("dist"), "dist", true));
+        assert!(
+            protected_edit_ancestor_dir(&pkg_repo, &pkg_repo.join("dist/install.sh"), None)
+                .is_none()
+        );
+        fs::write(pkg_repo.join("dist/artifacts.json"), "[]\n").unwrap();
+        assert!(is_fingerprint_noise_dir(&pkg_repo.join("dist"), "dist", true));
+
+        // 2. JS/TS bundler `build/pkgNNN/index.ts`, `out/`, `obj/Debug/`, `bin/Debug/`, `coverage/`
+        let ts_repo = root.join("ts_repo");
+        fs::create_dir_all(ts_repo.join("build/pkg000")).unwrap();
+        fs::create_dir_all(ts_repo.join("build/pkg001")).unwrap();
+        fs::create_dir_all(ts_repo.join("out")).unwrap();
+        fs::create_dir_all(ts_repo.join("obj/Debug")).unwrap();
+        fs::create_dir_all(ts_repo.join("bin/Debug")).unwrap();
+        fs::create_dir_all(ts_repo.join("coverage")).unwrap();
+        fs::write(ts_repo.join("package.json"), "{}\n").unwrap();
+        fs::write(ts_repo.join(".gitignore"), "node_modules/\n").unwrap();
+        fs::write(ts_repo.join("build/pkg000/index.ts"), "export const a = 1;\n").unwrap();
+        fs::write(ts_repo.join("build/pkg001/index.ts"), "export const b = 2;\n").unwrap();
+        fs::write(ts_repo.join("build/pkg000/index.d.ts"), "export {};\n").unwrap();
+        fs::write(ts_repo.join("build/pkg001/index.d.ts"), "export {};\n").unwrap();
+        fs::write(ts_repo.join("out/x.js"), "export {};\n").unwrap();
+        fs::write(ts_repo.join("obj/Debug/x.cs"), "// gen\n").unwrap();
+        fs::write(ts_repo.join("bin/Debug/app.dll"), "bin\n").unwrap();
+        fs::write(ts_repo.join("coverage/index.html"), "<html/>\n").unwrap();
+
+        for (dir_name, sample_rel) in [
+            ("build", "build/pkg000/index.ts"),
+            ("out", "out/x.js"),
+            ("obj", "obj/Debug/x.cs"),
+            ("bin", "bin/Debug/app.dll"),
+            ("coverage", "coverage/index.html"),
+        ] {
+            assert!(
+                is_fingerprint_noise_dir(&ts_repo.join(dir_name), dir_name, true),
+                "expected {dir_name} to be pruned under active .gitignore"
+            );
+            assert_eq!(
+                protected_edit_ancestor_dir(&ts_repo, &ts_repo.join(sample_rel), None).as_deref(),
+                Some(dir_name),
+                "expected {sample_rel} to be edit-protected"
+            );
+        }
+
+        // 3. Legitimate JS build script / Electron packaging dirs remain unpruned & editable
+        let vue_repo = root.join("vue_repo");
+        fs::create_dir_all(vue_repo.join("build")).unwrap();
+        fs::write(vue_repo.join("package.json"), "{}\n").unwrap();
+        fs::write(vue_repo.join("build/webpack.config.js"), "module.exports = {};\n").unwrap();
+        assert!(!is_fingerprint_noise_dir(&vue_repo.join("build"), "build", true));
+        assert!(
+            protected_edit_ancestor_dir(
+                &vue_repo,
+                &vue_repo.join("build/webpack.config.js"),
+                None
+            )
+            .is_none()
+        );
+
+        // `build/index.js` as a tracked build-script entry (plus helper subdirs) stays editable.
+        let script_repo = root.join("script_repo");
+        fs::create_dir_all(script_repo.join("build/webpack")).unwrap();
+        fs::create_dir_all(script_repo.join("build/rollup")).unwrap();
+        fs::create_dir_all(script_repo.join("build/assets")).unwrap();
+        fs::write(script_repo.join("package.json"), "{}\n").unwrap();
+        fs::write(script_repo.join("build/index.js"), "require('./webpack');\n").unwrap();
+        fs::write(script_repo.join("build/webpack/index.js"), "module.exports = {};\n").unwrap();
+        fs::write(script_repo.join("build/rollup/index.js"), "module.exports = {};\n").unwrap();
+        assert!(!is_fingerprint_noise_dir(&script_repo.join("build"), "build", true));
+        assert!(
+            protected_edit_ancestor_dir(&script_repo, &script_repo.join("build/index.js"), None)
+                .is_none()
+        );
+
+        let electron_repo = root.join("electron_repo");
+        fs::create_dir_all(electron_repo.join("build")).unwrap();
+        fs::write(electron_repo.join("package.json"), "{}\n").unwrap();
+        fs::write(electron_repo.join("build/entitlements.mac.plist"), "<plist/>\n").unwrap();
+        assert!(!is_fingerprint_noise_dir(&electron_repo.join("build"), "build", true));
+        assert!(
+            protected_edit_ancestor_dir(
+                &electron_repo,
+                &electron_repo.join("build/entitlements.mac.plist"),
+                None
+            )
+            .is_none()
+        );
+
+        // 4. Unreal `Config/DefaultEngine.ini` is high-confidence even under gitignore;
+        //    weak fallbacks (`venv/lib` without pyvenv.cfg, `_build/dev` without mix.exs) remain gated.
+        let unreal_repo = root.join("unreal_repo");
+        fs::create_dir_all(unreal_repo.join("Config")).unwrap();
+        fs::create_dir_all(unreal_repo.join("Binaries/Win64")).unwrap();
+        fs::write(unreal_repo.join("Config/DefaultEngine.ini"), "[Core]\n").unwrap();
+        assert!(is_fingerprint_noise_dir(
+            &unreal_repo.join("Binaries"),
+            "Binaries",
+            true
+        ));
+        assert_eq!(
+            protected_edit_ancestor_dir(
+                &unreal_repo,
+                &unreal_repo.join("Binaries/Win64/game.exe"),
+                None
+            )
+            .as_deref(),
+            Some("Binaries")
+        );
+
+        let weak_venv = root.join("weak_ws/venv");
+        fs::create_dir_all(weak_venv.join("lib")).unwrap();
+        assert!(is_fingerprint_noise_dir(&weak_venv, "venv", false));
+        assert!(!is_fingerprint_noise_dir(&weak_venv, "venv", true));
+
+        let weak_ubuild = root.join("weak_ws/_build");
+        fs::create_dir_all(weak_ubuild.join("dev")).unwrap();
+        assert!(is_fingerprint_noise_dir(&weak_ubuild, "_build", false));
+        assert!(!is_fingerprint_noise_dir(&weak_ubuild, "_build", true));
     }
 }

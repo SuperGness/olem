@@ -69,7 +69,8 @@ pub use sync_id::{Lock, RwLock, TempDirGuard, next_unique_id};
 pub use workspace_filter::{
     VCS_METADATA_DIRS, VcsKind, WorkspaceIgnoreConfig, detect_vcs_kind, has_any_vcs_marker,
     has_cachedir_tag, is_agent_host_dir_name, is_editor_config_dir_name,
-    is_fingerprint_candidate_dir_name, is_fingerprint_noise_dir, is_junk_file_name,
+    is_fingerprint_candidate_dir_name, is_fingerprint_noise_dir,
+    is_high_confidence_fingerprint_noise_dir, is_junk_file_name,
     is_olem_internal_dir_name, is_os_or_editor_transient_file_name, is_unambiguous_noise_dir_name,
     is_unambiguous_non_editable_dir_name, is_vcs_metadata_dir_name, load_workspace_ignore_config,
     load_workspace_ignore_config_from_paths, path_explicitly_enters, protected_edit_ancestor_dir,

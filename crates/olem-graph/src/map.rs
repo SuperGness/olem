@@ -232,6 +232,35 @@ pub fn is_aux_or_archive_rel(rel: &str) -> bool {
     })
 }
 
+/// Returns `true` if `rel` is under an auxiliary/archive dir OR a non-`src` build/output dir
+/// (`build/`, `_build/`, `dist/`, `out/`, `obj/`, `coverage/`), so even non-fingerprinted build
+/// helper dirs never crowd out real source symbols from the L0 byte budget.
+fn is_l0_aux_or_build_rel(rel: &str) -> bool {
+    if is_aux_or_archive_rel(rel) {
+        return true;
+    }
+    let norm = rel.replace('\\', "/");
+    norm.rsplit_once('/').is_some_and(|(dirs, _)| {
+        let mut inside_src = false;
+        for seg in dirs.split('/') {
+            let lower = seg.to_ascii_lowercase();
+            if lower == "src" {
+                inside_src = true;
+                continue;
+            }
+            if !inside_src
+                && matches!(
+                    lower.as_str(),
+                    "build" | "_build" | "dist" | "out" | "obj" | "coverage"
+                )
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 fn is_module_entry_filename(file_name: &str) -> bool {
     matches!(
         file_name,
@@ -594,7 +623,7 @@ fn path_role_score(rel: &str) -> i32 {
         score += 10;
     }
     score += (5 - (rel.matches('/').count() as i32).min(5)).max(0);
-    if is_aux_or_archive_rel(rel) {
+    if is_l0_aux_or_build_rel(rel) {
         score -= 40;
     }
     score
@@ -858,7 +887,7 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
         format!(" ({budget_ms}ms-partial)"),
     );
     let has_primary = scored_files.iter().any(|(_, rel, _, g)| {
-        !is_test_or_meta_rel(rel) && g.is_primary_code() && !is_aux_or_archive_rel(rel)
+        !is_test_or_meta_rel(rel) && g.is_primary_code() && !is_l0_aux_or_build_rel(rel)
     });
 
     let (mut body_lines, mut tail_files, mut outlined_dirs, mut nested_leaf_counts) =
@@ -949,7 +978,7 @@ pub fn build_l0_map_fast(root: &Path, max_bytes: usize, budget_ms: u64) -> L0Rep
         idx += 1;
         if !is_test_or_meta_rel(&rel)
             && grammar.is_primary_code()
-            && !(has_primary && is_aux_or_archive_rel(&rel))
+            && !(has_primary && is_l0_aux_or_build_rel(&rel))
         {
             let past_floor = scanned >= MIN_COLD_L0_OUTLINES
                 || attempts >= MAX_COLD_L0_OUTLINE_ATTEMPTS
@@ -1120,7 +1149,7 @@ fn collect_files_fast(
                 }
                 let mut rel_dir = rel_slash_string(&walk_root, entry.path());
                 rel_dir.push('/');
-                if is_aux_or_archive_rel(&rel_dir) {
+                if is_l0_aux_or_build_rel(&rel_dir) {
                     saw_aux_c.store(true, std::sync::atomic::Ordering::Relaxed);
                     return false;
                 }
@@ -1155,7 +1184,7 @@ fn collect_files_fast(
                     if !aux_pass {
                         redacted_out.push(rel);
                     }
-                } else if aux_pass == (is_aux_or_archive_rel(&rel) || in_unmanaged.is_some()) {
+                } else if aux_pass == (is_l0_aux_or_build_rel(&rel) || in_unmanaged.is_some()) {
                     out.push(path);
                 }
             }
@@ -1704,5 +1733,153 @@ mod tests {
                 map.rendered
             );
         }
+    }
+
+    #[test]
+    fn l0_map_issue4_regression_prunes_build_dist_out_obj_coverage_with_active_gitignore() {
+        // Case A (Issue #4 repro 2): Cargo repo with `.gitignore` = `node_modules/`
+        let tmp_a = tempfile::tempdir().unwrap();
+        let root_a = tmp_a.path();
+        fs::create_dir_all(root_a.join("src")).unwrap();
+        fs::create_dir_all(root_a.join("build/debug")).unwrap();
+        fs::create_dir_all(root_a.join("dist")).unwrap();
+        fs::write(root_a.join("Cargo.toml"), "[package]\nname=\"bd\"\n").unwrap();
+        fs::write(root_a.join(".gitignore"), "node_modules/\n").unwrap();
+        fs::write(root_a.join("src/lib.rs"), "pub fn real_fn() {}\n").unwrap();
+        fs::write(root_a.join("build/debug/gen.rs"), "pub fn junk_fn() {}\n").unwrap();
+        fs::write(root_a.join("dist/app.js"), "console.log('junk');\n").unwrap();
+
+        let map_a = build_l0_map_fast(root_a, 1050, 200);
+        assert_eq!(map_a.total_files, 3, "unexpected L0:\n{}", map_a.rendered);
+        assert!(
+            map_a.rendered.contains("src/lib.rs") && map_a.rendered.contains("real_fn"),
+            "L0 must include src/lib.rs:\n{}",
+            map_a.rendered
+        );
+        for forbidden in ["build/", "dist/", "junk_fn"] {
+            assert!(
+                !map_a.rendered.contains(forbidden),
+                "L0 must exclude '{forbidden}':\n{}",
+                map_a.rendered
+            );
+        }
+
+        // Case B (Issue #4 repro 3.1 + 3.2): Vite/Node & CMake with active `.gitignore`
+        let tmp_b = tempfile::tempdir().unwrap();
+        let root_b = tmp_b.path();
+        fs::create_dir_all(root_b.join("src")).unwrap();
+        fs::create_dir_all(root_b.join("dist/assets")).unwrap();
+        fs::create_dir_all(root_b.join("build")).unwrap();
+        fs::create_dir_all(root_b.join("out")).unwrap();
+        fs::create_dir_all(root_b.join("obj/Debug")).unwrap();
+        fs::create_dir_all(root_b.join("bin/Debug")).unwrap();
+        fs::create_dir_all(root_b.join("coverage")).unwrap();
+        fs::write(root_b.join("package.json"), "{\"name\":\"vite-app\"}\n").unwrap();
+        fs::write(root_b.join("vite.config.ts"), "export default {};\n").unwrap();
+        fs::write(root_b.join(".gitignore"), "node_modules/\n").unwrap();
+        fs::write(root_b.join("src/index.js"), "export function appMain() { return 1; }\n").unwrap();
+        fs::write(root_b.join("dist/index.html"), "<html/>\n").unwrap();
+        fs::write(root_b.join("dist/assets/app.js"), "export function distJunk() {}\n").unwrap();
+        fs::write(root_b.join("build/index.html"), "<html/>\n").unwrap();
+        fs::write(root_b.join("build/static.js"), "export function buildJunk() {}\n").unwrap();
+        fs::write(root_b.join("out/x.js"), "export function outJunk() {}\n").unwrap();
+        fs::write(root_b.join("obj/Debug/x.cs"), "class ObjJunk {}\n").unwrap();
+        fs::write(root_b.join("bin/Debug/x.dll"), "bin\n").unwrap();
+        fs::write(root_b.join("coverage/index.html"), "<html/>\n").unwrap();
+
+        let map_b = build_l0_map_fast(root_b, 1050, 200);
+        assert_eq!(map_b.total_files, 4, "unexpected Vite L0:\n{}", map_b.rendered);
+        assert!(map_b.rendered.contains("src/index.js"));
+        for forbidden in ["dist/", "build/", "out/", "obj/", "bin/", "coverage/"] {
+            assert!(
+                !map_b.rendered.contains(forbidden),
+                "Vite L0 must exclude '{forbidden}':\n{}",
+                map_b.rendered
+            );
+        }
+
+        let tmp_cmake = tempfile::tempdir().unwrap();
+        let root_cmake = tmp_cmake.path();
+        fs::create_dir_all(root_cmake.join("src")).unwrap();
+        fs::create_dir_all(root_cmake.join("build")).unwrap();
+        fs::write(root_cmake.join("CMakeLists.txt"), "project(demo)\n").unwrap();
+        fs::write(root_cmake.join(".gitignore"), "*.log\n").unwrap();
+        fs::write(root_cmake.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+        fs::write(root_cmake.join("build/CMakeCache.txt"), "CMAKE_BUILD_TYPE:STRING=Debug\n")
+            .unwrap();
+        fs::write(root_cmake.join("build/gen.c"), "int gen_junk(void) { return 1; }\n").unwrap();
+
+        let map_cmake = build_l0_map_fast(root_cmake, 1050, 200);
+        assert_eq!(
+            map_cmake.total_files, 3,
+            "unexpected CMake L0:\n{}",
+            map_cmake.rendered
+        );
+        assert!(!map_cmake.rendered.contains("build/"));
+
+        // Case C (Issue #4 repro 3.3): 120 `build/pkgNNN/index.ts` must NOT crowd out `src/util*.ts`
+        let tmp_c = tempfile::tempdir().unwrap();
+        let root_c = tmp_c.path();
+        fs::create_dir_all(root_c.join("src")).unwrap();
+        for i in 1..=30 {
+            fs::write(
+                root_c.join(format!("src/util{i}.ts")),
+                format!("export function srcfn{i}() {{ return {i}; }}\n"),
+            )
+            .unwrap();
+        }
+        for i in 0..120 {
+            let pkg = root_c.join(format!("build/pkg{i:03}"));
+            fs::create_dir_all(&pkg).unwrap();
+            fs::write(
+                pkg.join("index.ts"),
+                format!("export function genfn{i}() {{ return {i}; }}\n"),
+            )
+            .unwrap();
+        }
+        fs::write(root_c.join("package.json"), "{\"name\":\"sqz\",\"version\":\"1.0.0\"}\n")
+            .unwrap();
+        fs::write(root_c.join(".gitignore"), "node_modules/\n").unwrap();
+
+        let map_c = build_l0_map_fast(root_c, 1050, 200);
+        assert_eq!(map_c.total_files, 32, "unexpected TS L0:\n{}", map_c.rendered);
+        assert!(
+            map_c.rendered.contains("src/util") && map_c.rendered.contains("srcfn"),
+            "real src/util*.ts symbols must appear in L0:\n{}",
+            map_c.rendered
+        );
+        assert!(
+            !map_c.rendered.contains("build/pkg") && !map_c.rendered.contains("genfn"),
+            "build/pkgNNN artifacts must be pruned from L0:\n{}",
+            map_c.rendered
+        );
+
+        // Case D (L0 defense-in-depth): even a non-fingerprinted `build/` dir in a generic repo
+        // without manifests must never crowd out `src/` symbols from L0.
+        let tmp_d = tempfile::tempdir().unwrap();
+        let root_d = tmp_d.path();
+        fs::create_dir_all(root_d.join("src")).unwrap();
+        for i in 1..=10 {
+            fs::write(
+                root_d.join(format!("src/mod{i}.ts")),
+                format!("export function realMod{i}() {{ return {i}; }}\n"),
+            )
+            .unwrap();
+        }
+        for i in 0..40 {
+            let sub = root_d.join(format!("build/custom{i:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(
+                sub.join("index.ts"),
+                format!("export function helper{i}() {{ return {i}; }}\n"),
+            )
+            .unwrap();
+        }
+        let map_d = build_l0_map_fast(root_d, 1050, 200);
+        assert!(
+            map_d.rendered.contains("src/mod") && map_d.rendered.contains("realMod"),
+            "src/ symbols must outrank non-fingerprinted build/ in L0:\n{}",
+            map_d.rendered
+        );
     }
 }

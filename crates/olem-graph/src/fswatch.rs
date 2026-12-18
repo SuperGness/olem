@@ -1,4 +1,4 @@
-use olem_proto::Lock as Mutex;
+use olem_proto::{Lock as Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -158,7 +158,11 @@ impl DirFilter {
             }
             return WatchVerdict::Accept;
         }
-        if is_ignore_file && is_git_info_exclude_path(canon_root, abs_path) {
+        if is_ignore_file
+            && (is_git_info_exclude_path(canon_root, abs_path)
+                || is_olem_config_path(canon_root, abs_path)
+                || abs_path.file_name().is_some_and(|n| n == "CACHEDIR.TAG"))
+        {
             return WatchVerdict::Accept;
         }
         if self
@@ -190,6 +194,11 @@ struct WatchSharedState {
     last_access_ms: AtomicU64,
     ring: Mutex<WatchRing>,
     dir_filter: Mutex<DirFilter>,
+    ignore_cfg: RwLock<olem_proto::WorkspaceIgnoreConfig>,
+    has_root_gi: AtomicBool,
+    /// Short-lived `ancestor dir -> pruned?` verdicts so event bursts (checkouts, builds) under
+    /// the same directories skip repeated `CACHEDIR.TAG` / fingerprint `stat` probes.
+    ancestor_verdicts: Mutex<HashMap<PathBuf, (bool, u64)>>,
     accepted: AtomicU64,
     dropped: AtomicU64,
 }
@@ -200,15 +209,65 @@ struct WatchSharedState {
 )]
 impl WatchSharedState {
     fn new(canon_root: PathBuf, healthy: bool) -> Self {
+        let ignore_cfg = olem_proto::load_workspace_ignore_config(&canon_root);
+        let has_root_gi = olem_proto::root_has_gitignore_coverage(&canon_root);
         Self {
             canon_root,
             healthy: AtomicBool::new(healthy),
             last_access_ms: AtomicU64::new(now_monotonic_ms()),
             ring: Mutex::new(WatchRing::new()),
             dir_filter: Mutex::new(DirFilter::default()),
+            ignore_cfg: RwLock::new(ignore_cfg),
+            has_root_gi: AtomicBool::new(has_root_gi),
+            ancestor_verdicts: Mutex::new(HashMap::new()),
             accepted: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
         }
+    }
+
+    fn refresh_ignore_config(&self) {
+        *self.ignore_cfg.write() = olem_proto::load_workspace_ignore_config(&self.canon_root);
+        self.has_root_gi.store(
+            olem_proto::root_has_gitignore_coverage(&self.canon_root),
+            Ordering::Relaxed,
+        );
+        self.ancestor_verdicts.lock().clear();
+    }
+
+    fn ancestor_is_pruned_cached(&self, dir: &Path, name: &str, has_root_gi: bool) -> bool {
+        const TTL_MS: u64 = 3_000;
+        const MAX_ENTRIES: usize = 4_096;
+        let now = now_monotonic_ms();
+        if let Some(&(pruned, at)) = self.ancestor_verdicts.lock().get(dir)
+            && now.saturating_sub(at) < TTL_MS
+        {
+            return pruned;
+        }
+        let pruned = is_pruned_watch_ancestor_dir(&self.canon_root, dir, name, has_root_gi);
+        let mut cache = self.ancestor_verdicts.lock();
+        if cache.len() >= MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(dir.to_path_buf(), (pruned, now));
+        pruned
+    }
+
+    fn classify_path(&self, abs_path: &Path) -> (bool, bool) {
+        let (ignore, is_ign) = {
+            let cfg = self.ignore_cfg.read();
+            let has_root_gi = self.has_root_gi.load(Ordering::Relaxed);
+            should_ignore_watched_path_with_config(
+                &self.canon_root,
+                abs_path,
+                has_root_gi,
+                Some(&cfg),
+                &mut |dir, name| self.ancestor_is_pruned_cached(dir, name, has_root_gi),
+            )
+        };
+        if !ignore && is_ign {
+            self.refresh_ignore_config();
+        }
+        (ignore, is_ign)
     }
 
     fn filter_event(
@@ -230,6 +289,7 @@ impl WatchSharedState {
     }
 
     fn set_known_dirs(&self, dirs: &[(PathBuf, FileStamp)]) {
+        self.refresh_ignore_config();
         self.dir_filter
             .lock()
             .set_known(dirs.iter().map(|(p, _)| p.as_path()));
@@ -258,18 +318,79 @@ fn is_git_info_exclude_path(canon_root: &Path, abs_path: &Path) -> bool {
     not(any(target_os = "macos", target_os = "linux", windows)),
     allow(dead_code)
 )]
-fn should_ignore_watched_path(canon_root: &Path, abs_path: &Path) -> (bool, bool) {
+fn is_olem_config_path(canon_root: &Path, abs_path: &Path) -> bool {
+    let Ok(rel) = abs_path.strip_prefix(canon_root) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    matches!(
+        (comps.next(), comps.next(), comps.next()),
+        (
+            Some(std::path::Component::Normal(a)),
+            Some(std::path::Component::Normal(b)),
+            None
+        ) if a == ".olem" && b == "config.toml"
+    )
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+fn is_pruned_watch_ancestor_dir(
+    canon_root: &Path,
+    dir: &Path,
+    name: &str,
+    has_root_gi: bool,
+) -> bool {
+    if olem_proto::has_cachedir_tag(dir) {
+        return true;
+    }
+    olem_proto::is_fingerprint_candidate_dir_name(name) && {
+        let has_gi = has_root_gi
+            || dir
+                .parent()
+                .is_some_and(|p| olem_proto::subtree_has_gitignore_coverage(p, canon_root));
+        olem_proto::is_fingerprint_noise_dir(dir, name, has_gi)
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+fn should_ignore_watched_path_with_config(
+    canon_root: &Path,
+    abs_path: &Path,
+    has_root_gi: bool,
+    extra_ignore: Option<&olem_proto::WorkspaceIgnoreConfig>,
+    ancestor_is_pruned: &mut dyn FnMut(&Path, &str) -> bool,
+) -> (bool, bool) {
     let Ok(rel) = abs_path.strip_prefix(canon_root) else {
         return (true, false);
     };
     let comps: Vec<_> = rel
         .components()
-        .map(|c| c.as_os_str().to_string_lossy())
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s),
+            _ => None,
+        })
         .collect();
-    for (idx, comp) in comps.iter().enumerate() {
-        let s = comp.as_ref();
+    let comp_strs: Vec<_> = comps.iter().map(|c| c.to_string_lossy()).collect();
+    if comp_strs.len() == 2 && comp_strs[0] == ".olem" && comp_strs[1] == "config.toml" {
+        return (false, true);
+    }
+    let fname = abs_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let is_cachedir_tag_event = fname == "CACHEDIR.TAG";
+
+    let mut cur = canon_root.to_path_buf();
+    for (idx, (os_comp, comp_str)) in comps.iter().zip(comp_strs.iter()).enumerate() {
+        let s = comp_str.as_ref();
+        cur.push(os_comp);
+        let is_leaf = idx + 1 == comps.len();
+
         if s == ".git" {
-            let tail = &comps[idx + 1..];
+            let tail = &comp_strs[idx + 1..];
             if tail.len() == 2 && tail[0] == "info" && tail[1] == "exclude" {
                 return (false, true);
             }
@@ -283,11 +404,34 @@ fn should_ignore_watched_path(canon_root: &Path, abs_path: &Path) -> (bool, bool
         {
             return (true, false);
         }
+        if let Some(cfg) = extra_ignore
+            && (!is_leaf || cur.is_dir())
+            && cfg.matches_dir(canon_root, &cur, s)
+        {
+            return (true, false);
+        }
+        // Keep `<dir>/CACHEDIR.TAG` creation/deletion events as ignore-file invalidations so
+        // tagging/untagging a directory invalidates walk caches immediately, while still pruning
+        // all regular events inside a `CACHEDIR.TAG` or fingerprinted build/cache directory.
+        let is_tagged_dir_self_event = is_cachedir_tag_event && idx + 2 == comps.len();
+        if !is_tagged_dir_self_event && !is_leaf {
+            if ancestor_is_pruned(&cur, s) {
+                return (true, false);
+            }
+        } else if is_leaf
+            && !is_cachedir_tag_event
+            && olem_proto::is_fingerprint_candidate_dir_name(s)
+            && cur.is_dir()
+        {
+            let has_gi = has_root_gi
+                || cur
+                    .parent()
+                    .is_some_and(|p| olem_proto::subtree_has_gitignore_coverage(p, canon_root));
+            if olem_proto::is_fingerprint_noise_dir(&cur, s, has_gi) {
+                return (true, false);
+            }
+        }
     }
-    if comps.len() == 2 && comps[0] == ".olem" && comps[1] == "config.toml" {
-        return (false, true);
-    }
-    let fname = abs_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if fname.starts_with(".olem-tmp-")
         || fname.starts_with(".olem-rb-")
         || (fname.starts_with(".olem-atomic-stage-") && fname.ends_with(".tmp"))
@@ -297,6 +441,18 @@ fn should_ignore_watched_path(canon_root: &Path, abs_path: &Path) -> (bool, bool
     }
     let is_ignore = matches!(fname, ".gitignore" | ".ignore" | "exclude" | "CACHEDIR.TAG");
     (false, is_ignore)
+}
+
+#[cfg(test)]
+fn should_ignore_watched_path(canon_root: &Path, abs_path: &Path) -> (bool, bool) {
+    let has_root_gi = olem_proto::root_has_gitignore_coverage(canon_root);
+    should_ignore_watched_path_with_config(
+        canon_root,
+        abs_path,
+        has_root_gi,
+        None,
+        &mut |dir, name| is_pruned_watch_ancestor_dir(canon_root, dir, name, has_root_gi),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -433,7 +589,7 @@ mod platform {
             };
             let trimmed = raw_str.trim_end_matches('/');
             let ev_path = PathBuf::from(trimmed);
-            let (ignore, is_ign_file) = should_ignore_watched_path(&state.canon_root, &ev_path);
+            let (ignore, is_ign_file) = state.classify_path(&ev_path);
             if ignore {
                 continue;
             }
@@ -731,7 +887,7 @@ mod platform {
                             break;
                         }
                         if let Some(dir_p) = guard.wd_to_dir.get(&ev.wd).cloned() {
-                            let full_p = if name_len > 0 && off + step <= n {
+                            let (full_p, named_child) = if name_len > 0 && off + step <= n {
                                 let name_slice = &buf
                                     [off + std::mem::size_of::<libc::inotify_event>()..off + step];
                                 let nul_pos = name_slice
@@ -743,42 +899,39 @@ mod platform {
                                         &name_slice[..=nul_pos.min(name_slice.len() - 1)],
                                     )
                                 {
-                                    let p =
-                                        dir_p.join(std::ffi::OsStr::from_bytes(c_name.to_bytes()));
-                                    if (ev.mask
-                                        & (libc::IN_ISDIR | libc::IN_CREATE | libc::IN_MOVED_TO))
-                                        == (libc::IN_ISDIR | libc::IN_CREATE)
-                                        || (ev.mask & (libc::IN_ISDIR | libc::IN_MOVED_TO))
-                                            == (libc::IN_ISDIR | libc::IN_MOVED_TO)
-                                    {
-                                        if let Ok(cp) = CString::new(p.as_os_str().as_bytes()) {
-                                            let mask = libc::IN_CREATE
-                                                | libc::IN_DELETE
-                                                | libc::IN_MOVED_FROM
-                                                | libc::IN_MOVED_TO
-                                                | libc::IN_MODIFY
-                                                | libc::IN_CLOSE_WRITE
-                                                | libc::IN_ATTRIB;
-                                            let wd = unsafe {
-                                                libc::inotify_add_watch(guard.fd, cp.as_ptr(), mask)
-                                            };
-                                            if wd >= 0 {
-                                                guard.wd_to_dir.insert(wd, p.clone());
-                                                guard.dir_to_wd.insert(p.clone(), wd);
-                                            }
-                                        }
-                                    }
-                                    p
+                                    (
+                                        dir_p.join(std::ffi::OsStr::from_bytes(c_name.to_bytes())),
+                                        true,
+                                    )
                                 } else {
-                                    dir_p
+                                    (dir_p, false)
                                 }
                             } else {
-                                dir_p
+                                (dir_p, false)
                             };
-                            let (ignore, is_ign) =
-                                should_ignore_watched_path(&self.shared.canon_root, &full_p);
+                            let (ignore, is_ign) = self.shared.classify_path(&full_p);
                             let is_dir_create = (ev.mask & libc::IN_ISDIR) != 0
                                 && (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0;
+                            if !ignore
+                                && named_child
+                                && is_dir_create
+                                && let Ok(cp) = CString::new(full_p.as_os_str().as_bytes())
+                            {
+                                let mask = libc::IN_CREATE
+                                    | libc::IN_DELETE
+                                    | libc::IN_MOVED_FROM
+                                    | libc::IN_MOVED_TO
+                                    | libc::IN_MODIFY
+                                    | libc::IN_CLOSE_WRITE
+                                    | libc::IN_ATTRIB;
+                                let wd = unsafe {
+                                    libc::inotify_add_watch(guard.fd, cp.as_ptr(), mask)
+                                };
+                                if wd >= 0 {
+                                    guard.wd_to_dir.insert(wd, full_p.clone());
+                                    guard.dir_to_wd.insert(full_p.clone(), wd);
+                                }
+                            }
                             let verdict = if ignore {
                                 WatchVerdict::Drop
                             } else {
@@ -1070,7 +1223,7 @@ mod platform {
                             Some(known) => known.join(leaf),
                             None => root.join(&rel),
                         };
-                        let (ignore, is_ign) = should_ignore_watched_path(root, &abs);
+                        let (ignore, is_ign) = self.shared.classify_path(&abs);
                         if ignore {
                             continue;
                         }
@@ -1481,5 +1634,109 @@ mod tests {
             ),
             WatchVerdict::Drop
         );
+    }
+
+    #[test]
+    fn watcher_filter_prunes_fingerprints_cachedir_tag_and_extra_dirs_while_keeping_tag_invalidation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src/target")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::create_dir_all(root.join("build/debug")).unwrap();
+        std::fs::create_dir_all(root.join("build/scripts")).unwrap();
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::create_dir_all(root.join("obj/Debug")).unwrap();
+        std::fs::create_dir_all(root.join("coverage")).unwrap();
+        std::fs::create_dir_all(root.join("my_cache/sub")).unwrap();
+        std::fs::create_dir_all(root.join("generated")).unwrap();
+        std::fs::create_dir_all(root.join(".olem")).unwrap();
+
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(
+            root.join("my_cache/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("coverage/index.html"), "<html/>\n").unwrap();
+        std::fs::write(root.join("dist/app.js"), "console.log(1);\n").unwrap();
+        std::fs::write(
+            root.join(".olem/config.toml"),
+            "[ignore]\nextra_dirs = [\"generated\"]\n",
+        )
+        .unwrap();
+
+        let state = WatchSharedState::new(root.to_path_buf(), true);
+
+        // High-confidence build/cache dirs, CACHEDIR.TAG subtrees, and extra_dirs are ignored
+        // even before `known_dirs` is populated (e.g. watcher started with `dirs = None`).
+        for ignored in [
+            "target/debug/out.o",
+            "build/debug/gen.rs",
+            "dist/app.js",
+            "obj/Debug/x.cs",
+            "coverage/index.html",
+            "my_cache/sub/blob.o",
+            "generated/code.rs",
+        ] {
+            assert_eq!(
+                state.classify_path(&root.join(ignored)),
+                (true, false),
+                "expected watcher to ignore {ignored}"
+            );
+        }
+
+        // Adding/removing `CACHEDIR.TAG` and editing `.olem/config.toml` propagate as ignore-file
+        // invalidations, and `DirFilter::judge` accepts them even if their parent isn't in `known_dirs`.
+        assert_eq!(
+            state.classify_path(&root.join("my_cache/CACHEDIR.TAG")),
+            (false, true)
+        );
+        assert_eq!(
+            state.classify_path(&root.join(".olem/config.toml")),
+            (false, true)
+        );
+
+        let mut filter = DirFilter::default();
+        let known = [root.to_path_buf(), root.join("src")];
+        filter.set_known(known.iter().map(PathBuf::as_path));
+        assert_eq!(
+            filter.judge(root, &root.join("my_cache/CACHEDIR.TAG"), false, true),
+            WatchVerdict::Accept
+        );
+        assert_eq!(
+            filter.judge(root, &root.join(".olem/config.toml"), false, true),
+            WatchVerdict::Accept
+        );
+
+        // Cached "not pruned" ancestor verdicts are invalidated as soon as a `CACHEDIR.TAG`
+        // creation event arrives, so later events under the newly tagged dir are dropped.
+        std::fs::create_dir_all(root.join("late_cache/sub")).unwrap();
+        assert_eq!(
+            state.classify_path(&root.join("late_cache/sub/blob.o")),
+            (false, false)
+        );
+        std::fs::write(
+            root.join("late_cache/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        assert_eq!(
+            state.classify_path(&root.join("late_cache/CACHEDIR.TAG")),
+            (false, true)
+        );
+        assert_eq!(
+            state.classify_path(&root.join("late_cache/sub/blob.o")),
+            (true, false)
+        );
+
+        // Legitimate source paths are not ignored.
+        for kept in ["src/lib.rs", "src/target/mod.rs"] {
+            assert_eq!(
+                state.classify_path(&root.join(kept)),
+                (false, false),
+                "expected watcher to keep {kept}"
+            );
+        }
     }
 }

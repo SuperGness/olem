@@ -5190,4 +5190,59 @@ fn bottom_test() {
             );
         }
     }
+
+    #[test]
+    fn apply_edits_refuses_fingerprinted_build_dist_out_obj_coverage_dirs() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        fs::write(root.join("package.json"), "{\"name\":\"demo\"}\n").unwrap();
+        fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+        fs::create_dir_all(root.join("build/debug")).unwrap();
+        fs::create_dir_all(root.join("dist")).unwrap();
+        fs::create_dir_all(root.join("out")).unwrap();
+        fs::create_dir_all(root.join("obj/Debug")).unwrap();
+        fs::create_dir_all(root.join("bin/Debug")).unwrap();
+        fs::create_dir_all(root.join("coverage")).unwrap();
+        fs::write(root.join("coverage/index.html"), "<html/>\n").unwrap();
+
+        for (rel, body) in [
+            ("build/debug/gen.rs", "pub fn junk() {}\n"),
+            ("dist/app.js", "export const x = 1;\n"),
+            ("out/x.js", "export const y = 2;\n"),
+            ("obj/Debug/x.cs", "class X {}\n"),
+            ("bin/Debug/app.txt", "bin\n"),
+            ("coverage/lcov.info", "TN:\n"),
+        ] {
+            let p = root.join(rel);
+            fs::write(&p, body).unwrap();
+            let res = run_edits(
+                root,
+                vec![FileEdit::ReplaceBlocks {
+                    path: rel.into(),
+                    blocks: vec![TextBlock {
+                        target: body.into(),
+                        replacement: "new\n".into(),
+                        start_line: None,
+                        end_line: None,
+                        replace_all: false,
+                    }],
+                    rev: None,
+                }],
+            );
+            assert_eq!(
+                res.edit_status,
+                EditStatus::AbortedConflict,
+                "expected refusal for {rel}: {res:?}"
+            );
+            assert!(
+                res.failed_files[0]
+                    .error
+                    .contains("ignored/non-source directory"),
+                "unexpected error for {rel}: {:?}",
+                res.failed_files
+            );
+            assert_eq!(fs::read_to_string(&p).unwrap(), body);
+        }
+    }
 }
