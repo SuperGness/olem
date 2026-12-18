@@ -26,6 +26,7 @@ pub struct GainOptions {
     pub codex_dir: Option<PathBuf>,
     pub agy_dir: Option<PathBuf>,
     pub dsh_dir: Option<PathBuf>,
+    pub pi_dir: Option<PathBuf>,
     pub json: bool,
 }
 
@@ -296,6 +297,16 @@ pub async fn compute_gain_report(
         .or_else(|| env_dir("DSH_HOME").filter(|p| p.exists()))
         .or_else(|| home.as_ref().map(|h| h.join(".dsh")).filter(|p| p.exists()));
 
+    let pi_dir = opts
+        .pi_dir
+        .clone()
+        .or_else(|| env_dir("PI_CODING_AGENT_DIR").filter(|p| p.exists()))
+        .or_else(|| {
+            home.as_ref()
+                .map(|h| h.join(".pi").join("agent"))
+                .filter(|p| p.exists())
+        });
+
     let mut measured = Vec::new();
     let mut missing = Vec::new();
 
@@ -321,6 +332,16 @@ pub async fn compute_gain_report(
 
     if let Some(dir) = dsh_dir {
         let (m, miss) = parse_dsh_logs_cached(&dir, store).await;
+        if m.entries_measured > 0 || m.files_scanned > 0 {
+            measured.push(m);
+        }
+        if miss.files_without_usage > 0 || miss.entries_missing_cache_fields > 0 {
+            missing.push(miss);
+        }
+    }
+
+    if let Some(dir) = pi_dir {
+        let (m, miss) = parse_pi_logs(&dir, store).await;
         if m.entries_measured > 0 || m.files_scanned > 0 {
             measured.push(m);
         }
@@ -501,6 +522,29 @@ impl JsonlUsage {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return Ok(());
         };
+        if host == "pi" {
+            if v.get("type").and_then(Value::as_str) != Some("message")
+                || v.pointer("/message/role").and_then(Value::as_str) != Some("assistant")
+            {
+                return Ok(());
+            }
+            let Some(u) = v.pointer("/message/usage") else {
+                self.missing += 1;
+                return Ok(());
+            };
+            if u.get("cacheRead").is_none() && u.get("cacheWrite").is_none() {
+                self.missing += 1;
+                return Ok(());
+            }
+            let number = |key: &str| u.get(key).and_then(Value::as_u64).unwrap_or(0);
+            // Pi normalizes `usage.input` to non-cached input tokens (totalTokens = input + output + cacheRead + cacheWrite).
+            self.input += number("input");
+            self.cache_read += number("cacheRead");
+            self.cache_create += number("cacheWrite");
+            self.output += number("output");
+            self.entries += 1;
+            return Ok(());
+        }
         let usage = if host == "claude" {
             v.pointer("/message/usage").or_else(|| v.get("usage"))
         } else {
@@ -809,6 +853,68 @@ async fn parse_codex_logs(
             files_without_usage,
             entries_missing_cache_fields: entries_missing,
             reason: "Codex JSONL entries without cached_input_tokens/cached_tokens".to_string(),
+        },
+    )
+}
+
+async fn parse_pi_logs(
+    dir: &Path,
+    store: Option<&StoreHandle>,
+) -> (MeasuredHostUsage, MissingUsageReport) {
+    let sessions_root = dir.join("sessions");
+    let scan_root = if sessions_root.is_dir() {
+        sessions_root.as_path()
+    } else {
+        dir
+    };
+    let files = collect_files_matching(scan_root, 5, &|p| {
+        p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+    });
+    let mut input_tokens = 0u64;
+    let mut cache_read_tokens = 0u64;
+    let mut cache_creation_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut entries_measured = 0usize;
+    let mut entries_missing = 0usize;
+    let mut files_without_usage = 0usize;
+    let mut sample_files = Vec::new();
+
+    for path in &files {
+        let Ok(totals) = cached_jsonl_usage(path, "pi", store).await else {
+            continue;
+        };
+        entries_missing += totals.missing;
+        entries_measured += totals.entries;
+        input_tokens += totals.input;
+        cache_read_tokens += totals.cache_read;
+        cache_creation_tokens += totals.cache_create;
+        output_tokens += totals.output;
+        if totals.entries > 0 {
+            if sample_files.len() < 10 {
+                sample_files.push(path.to_string_lossy().to_string());
+            }
+        } else {
+            files_without_usage += 1;
+        }
+    }
+
+    (
+        build_measured_host_usage(
+            "pi",
+            files.len(),
+            entries_measured,
+            input_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            output_tokens,
+            sample_files,
+        ),
+        MissingUsageReport {
+            host: "pi".to_string(),
+            provenance: MetricProvenance::Missing,
+            files_without_usage,
+            entries_missing_cache_fields: entries_missing,
+            reason: "Pi JSONL assistant entries without usage.cacheRead/cacheWrite".to_string(),
         },
     )
 }
@@ -2069,6 +2175,7 @@ mod tests {
             codex_dir: Some(codex_dir),
             agy_dir: None,
             dsh_dir: Some(dsh_dir),
+            pi_dir: None,
             json: true,
         };
         let report = compute_gain_report(&root, &opts, Some(&store))
@@ -2291,6 +2398,7 @@ mod tests {
             codex_dir: None,
             agy_dir: Some(agy_dir.clone()),
             dsh_dir: None,
+            pi_dir: None,
             json: true,
         };
 
@@ -2430,6 +2538,7 @@ mod tests {
             codex_dir: Some(root.clone()),
             agy_dir: Some(root.clone()),
             dsh_dir: Some(root.clone()),
+            pi_dir: Some(root.clone()),
             json: true,
         };
         let report = compute_gain_report(&root, &opts, Some(&store))
@@ -2550,7 +2659,8 @@ mod tests {
             claude_dir: Some(empty_dir.clone()),
             codex_dir: Some(empty_dir.clone()),
             agy_dir: Some(agy_dir.clone()),
-            dsh_dir: Some(empty_dir),
+            dsh_dir: Some(empty_dir.clone()),
+            pi_dir: Some(empty_dir),
             json: true,
         };
 
@@ -2711,6 +2821,90 @@ mod tests {
             (444, 666)
         );
         drop(conn);
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn parse_pi_logs_handles_tree_jsonl_camel_case_usage_and_watermarks() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let store = StoreHandle::open(root.join("olem.db")).unwrap();
+
+        let pi_dir = dir.path().join("pi-agent");
+        let sess_dir = pi_dir.join("sessions").join("--Users-dev-repo--");
+        fs::create_dir_all(&sess_dir).unwrap();
+        let session_file = sess_dir.join("2026-12-17T09-00-00Z_abc123.jsonl");
+
+        // Tree JSONL with header, model_change, user, assistant (with usage), toolResult,
+        // compaction, a branched assistant (same parentId as /tree), and an assistant missing cache fields.
+        let initial_lines = [
+            r#"{"type":"session","version":3,"id":"abc123","timestamp":"2026-12-17T09:00:00Z","cwd":"/Users/dev/repo"}"#,
+            r#"{"type":"model_change","id":"m1","parentId":null,"provider":"anthropic","model":"claude-sonnet"}"#,
+            r#"{"type":"message","id":"u1","parentId":"m1","message":{"role":"user","content":"Inspect lib.rs"}}"#,
+            r#"{"type":"message","id":"a1","parentId":"u1","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input":459,"output":53,"cacheRead":1728,"cacheWrite":120,"totalTokens":2360}}}"#,
+            r#"{"type":"message","id":"t1","parentId":"a1","message":{"role":"toolResult","content":"done"}}"#,
+            r#"{"type":"compaction","id":"c1","parentId":"t1","summary":"condensed"}"#,
+            r#"{"type":"message","id":"a2","parentId":"u1","message":{"role":"assistant","content":[{"type":"text","text":"branch"}],"usage":{"input":200,"output":40,"cacheRead":1000,"cacheWrite":0,"totalTokens":1240}}}"#,
+            r#"{"type":"message","id":"a3","parentId":"a2","message":{"role":"assistant","content":[{"type":"text","text":"no cache"}],"usage":{"input":100,"output":20}}}"#,
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(&session_file, &initial_lines).unwrap();
+
+        let empty_dir = dir.path().join("empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let opts = GainOptions {
+            root: root.clone(),
+            claude_dir: Some(empty_dir.clone()),
+            codex_dir: Some(empty_dir.clone()),
+            agy_dir: Some(empty_dir.clone()),
+            dsh_dir: Some(empty_dir),
+            pi_dir: Some(pi_dir.clone()),
+            json: true,
+        };
+
+        let r1 = compute_gain_report(&root, &opts, Some(&store))
+            .await
+            .unwrap();
+        let pi1 = r1
+            .measured
+            .iter()
+            .find(|m| m.host == "pi")
+            .expect("expected measured pi usage");
+        assert_eq!(pi1.files_scanned, 1);
+        assert_eq!(pi1.entries_measured, 2);
+        // Must NOT double-subtract cacheRead from Pi's already-normalized input field
+        assert_eq!(pi1.input_tokens, 659);
+        assert_eq!(pi1.cache_read_tokens, 2728);
+        assert_eq!(pi1.cache_creation_tokens, 120);
+        assert_eq!(pi1.output_tokens, 93);
+
+        let miss1 = r1
+            .missing
+            .iter()
+            .find(|m| m.host == "pi")
+            .expect("expected missing cache field count for a3 only");
+        assert_eq!(miss1.entries_missing_cache_fields, 1);
+        assert_eq!(miss1.files_without_usage, 0);
+
+        // Append another assistant turn and confirm incremental watermark picks up only the delta
+        let appended = format!(
+            "{initial_lines}{}\n",
+            r#"{"type":"message","id":"a4","parentId":"a3","message":{"role":"assistant","content":[{"type":"text","text":"more"}],"usage":{"input":100,"output":10,"cacheRead":500,"cacheWrite":50,"totalTokens":660}}}"#
+        );
+        fs::write(&session_file, appended).unwrap();
+
+        let r2 = compute_gain_report(&root, &opts, Some(&store))
+            .await
+            .unwrap();
+        let pi2 = r2.measured.iter().find(|m| m.host == "pi").unwrap();
+        assert_eq!(pi2.entries_measured, 3);
+        assert_eq!(pi2.input_tokens, 759);
+        assert_eq!(pi2.cache_read_tokens, 3228);
+        assert_eq!(pi2.cache_creation_tokens, 170);
+        assert_eq!(pi2.output_tokens, 103);
+
         store.shutdown().await;
     }
 }

@@ -17,6 +17,8 @@ pub const AGY_TOTAL_INLINE_CAP_BYTES: usize = 9_500;
 pub const CLAUDE_TOTAL_INLINE_CAP_BYTES: usize = 46_000;
 /// Codex CLI middle-truncates tool outputs above ~10,000 tokens (~35-38 KB of code).
 pub const CODEX_TOTAL_INLINE_CAP_BYTES: usize = 30_000;
+/// Pi coding agent truncates tool outputs at 50 KB or 2,000 lines (whichever hits first).
+pub const PI_TOTAL_INLINE_CAP_BYTES: usize = 46_000;
 /// Fallback total budget for hosts that do not truncate tool output.
 pub const DEFAULT_TOTAL_INLINE_CAP_BYTES: usize = 56 * 1024;
 pub const DEFAULT_SLICE_INLINE_CAP_BYTES: usize = 48 * 1024;
@@ -47,6 +49,7 @@ pub enum HostKind {
     Codex,
     Agy,
     Dsh,
+    Pi,
     #[default]
     Auto,
 }
@@ -58,6 +61,7 @@ impl HostKind {
             Self::Codex => "codex",
             Self::Agy => "agy",
             Self::Dsh => "dsh",
+            Self::Pi => "pi",
             Self::Auto => "auto",
         }
     }
@@ -68,6 +72,7 @@ impl HostKind {
             Self::Agy => Some(AGY_TOTAL_INLINE_CAP_BYTES),
             Self::Codex => Some(CODEX_TOTAL_INLINE_CAP_BYTES),
             Self::Claude => Some(CLAUDE_TOTAL_INLINE_CAP_BYTES),
+            Self::Pi => Some(PI_TOTAL_INLINE_CAP_BYTES),
             Self::Auto => None,
         }
     }

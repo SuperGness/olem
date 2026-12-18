@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -304,13 +304,11 @@ fn repo_primarily_non_builtin_lang(ws: &Path) -> bool {
         match ext.as_deref() {
             Some(
                 "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cc" | "cpp"
-                | "h" | "hpp",
+                | "h" | "hpp" | "gd" | "php" | "phtml",
             ) => {
                 builtin += 1;
             }
-            Some(
-                "cs" | "kt" | "kts" | "swift" | "rb" | "php" | "ex" | "exs" | "scala" | "dart",
-            ) => {
+            Some("cs" | "kt" | "kts" | "swift" | "rb" | "ex" | "exs" | "scala" | "dart") => {
                 non_builtin += 1;
             }
             _ => {}
@@ -365,19 +363,91 @@ fn scan_json_mcp_servers(
         if entry.get("disabled").and_then(Value::as_bool) == Some(true) {
             continue;
         }
-        let cmd_text = extract_json_cmd_text(entry);
-        if let Some(fp) = match_fingerprint(key, &cmd_text) {
-            out.push(DetectedConflict {
-                host,
-                scope,
-                plugin_id: fp.plugin_id,
-                server_key: Some(key.clone()),
-                severity: fp.severity,
-                config_path: path.to_path_buf(),
-                kind: "mcp_server",
-                estimated_turn1_tokens: fp.estimated_tokens,
-                summary: format_summary(fp, non_builtin_repo),
-            });
+        push_json_server_conflict(key, entry, path, host, scope, non_builtin_repo, out);
+    }
+}
+
+fn push_json_server_conflict(
+    key: &str,
+    entry: &Value,
+    path: &Path,
+    host: &'static str,
+    scope: &'static str,
+    non_builtin_repo: bool,
+    out: &mut Vec<DetectedConflict>,
+) {
+    let cmd_text = extract_json_cmd_text(entry);
+    if let Some(fp) = match_fingerprint(key, &cmd_text) {
+        out.push(DetectedConflict {
+            host,
+            scope,
+            plugin_id: fp.plugin_id,
+            server_key: Some(key.to_string()),
+            severity: fp.severity,
+            config_path: path.to_path_buf(),
+            kind: "mcp_server",
+            estimated_turn1_tokens: fp.estimated_tokens,
+            summary: format_summary(fp, non_builtin_repo),
+        });
+    }
+}
+
+fn read_mcp_servers(path: &Path) -> Map<String, Value> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("mcpServers")?.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// Pi merges `~/.pi/agent/mcp.json` with the project `.pi/mcp.json`: a project entry with a
+/// `command`/`url`/`type` replaces the same-named user entry, while an entry without them only
+/// overrides `enabled`/`exposure` (e.g. `{"enabled": false}` masks a user server for this
+/// project). Only servers that are effectively active are reported, each against the file that
+/// actually defines them, so disabling a conflict can never re-enable a masked server.
+fn scan_pi_mcp_servers(
+    global_path: &Path,
+    ws_path: &Path,
+    non_builtin_repo: bool,
+    out: &mut Vec<DetectedConflict>,
+) {
+    let is_definition = |e: &Value| {
+        ["command", "url", "type"]
+            .iter()
+            .any(|k| e.get(*k).is_some())
+    };
+    let is_enabled = |e: &Value| e.get("enabled").and_then(Value::as_bool) != Some(false);
+    let global = read_mcp_servers(global_path);
+    let project = read_mcp_servers(ws_path);
+    for (key, entry) in &global {
+        let effective_enabled = match project.get(key) {
+            Some(p) if is_definition(p) => continue,
+            Some(p) if p.get("enabled").is_some() => is_enabled(p),
+            _ => is_enabled(entry),
+        };
+        if effective_enabled {
+            push_json_server_conflict(
+                key,
+                entry,
+                global_path,
+                "pi",
+                "global",
+                non_builtin_repo,
+                out,
+            );
+        }
+    }
+    for (key, entry) in &project {
+        if is_definition(entry) && is_enabled(entry) {
+            push_json_server_conflict(
+                key,
+                entry,
+                ws_path,
+                "pi",
+                "workspace",
+                non_builtin_repo,
+                out,
+            );
         }
     }
 }
@@ -758,6 +828,35 @@ pub fn scan_host_conflicts(gp: &GlobalHostPaths, ws: &Path) -> Vec<DetectedConfl
         &gp.dsh_dir.join("AGENTS.md"),
         "dsh",
         "global",
+        non_builtin_repo,
+        &mut found,
+    );
+
+    // 5. Pi Coding Agent
+    scan_pi_mcp_servers(
+        &gp.pi_agent_dir.join("mcp.json"),
+        &ws.join(".pi").join("mcp.json"),
+        non_builtin_repo,
+        &mut found,
+    );
+    scan_managed_rule_file(
+        &gp.pi_agent_dir.join("AGENTS.md"),
+        "pi",
+        "global",
+        non_builtin_repo,
+        &mut found,
+    );
+    scan_managed_rule_file(
+        &gp.pi_agent_dir.join("APPEND_SYSTEM.md"),
+        "pi",
+        "global",
+        non_builtin_repo,
+        &mut found,
+    );
+    scan_managed_rule_file(
+        &ws.join(".pi").join("APPEND_SYSTEM.md"),
+        "pi",
+        "workspace",
         non_builtin_repo,
         &mut found,
     );
@@ -1165,5 +1264,98 @@ mod tests {
         let gemini_after = fs::read_to_string(home.join(".gemini").join("GEMINI.md")).unwrap();
         assert!(gemini_after.contains("User rule"));
         assert!(!gemini_after.contains("CODEGRAPH_START"));
+    }
+
+    #[test]
+    fn scans_and_disables_pi_mcp_conflicts() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let gp = GlobalHostPaths::under_home(&home);
+        fs::create_dir_all(&gp.pi_agent_dir).unwrap();
+        let pi_mcp = gp.pi_agent_dir.join("mcp.json");
+        fs::write(
+            &pi_mcp,
+            r#"{
+  "mcpServers": {
+    "olem": { "command": "olem", "args": ["mcp", "--global", "--host", "pi"], "exposure": "direct" },
+    "serena": { "command": "uvx", "args": ["serena-mcp-server"] },
+    "github": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"] }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let conflicts = scan_host_conflicts(&gp, &ws);
+        assert!(
+            conflicts.iter().any(|c| {
+                c.host == "pi"
+                    && c.plugin_id == "serena"
+                    && c.severity == ConflictSeverity::HardConflict
+            }),
+            "expected serena hard conflict for pi: {conflicts:?}"
+        );
+        assert!(
+            conflicts
+                .iter()
+                .all(|c| c.plugin_id != "olem" && c.plugin_id != "github")
+        );
+
+        let actions = disable_hard_conflicts(&conflicts, false).unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].host, "pi");
+        assert_eq!(actions[0].plugin_id, "serena");
+
+        let after: Value = serde_json::from_str(&fs::read_to_string(&pi_mcp).unwrap()).unwrap();
+        let servers = after["mcpServers"].as_object().unwrap();
+        assert!(servers.contains_key("olem"));
+        assert!(servers.contains_key("github"));
+        assert!(!servers.contains_key("serena"));
+    }
+
+    #[test]
+    fn pi_scan_respects_project_overrides_and_disabled_entries() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join(".pi")).unwrap();
+        let gp = GlobalHostPaths::under_home(&home);
+        fs::create_dir_all(&gp.pi_agent_dir).unwrap();
+        fs::write(
+            gp.pi_agent_dir.join("mcp.json"),
+            r#"{"mcpServers":{
+                "serena": { "command": "uvx", "args": ["serena-mcp-server"] },
+                "codegraph": { "command": "codegraph", "args": ["mcp"], "enabled": false }
+            }}"#,
+        )
+        .unwrap();
+        // Project masks the user-level serena; an override-only entry must never be reported.
+        fs::write(
+            ws.join(".pi/mcp.json"),
+            r#"{"mcpServers":{ "serena": { "enabled": false } }}"#,
+        )
+        .unwrap();
+        let conflicts = scan_host_conflicts(&gp, &ws);
+        assert!(
+            conflicts.iter().all(|c| c.host != "pi"),
+            "masked/disabled Pi servers must not be reported: {conflicts:?}"
+        );
+
+        // A project override re-enabling a disabled user server reports the USER definition.
+        fs::write(
+            ws.join(".pi/mcp.json"),
+            r#"{"mcpServers":{ "serena": { "enabled": false }, "codegraph": { "enabled": true } }}"#,
+        )
+        .unwrap();
+        let conflicts = scan_host_conflicts(&gp, &ws);
+        let pi: Vec<_> = conflicts.iter().filter(|c| c.host == "pi").collect();
+        assert_eq!(pi.len(), 1, "{pi:?}");
+        assert_eq!(pi[0].server_key.as_deref(), Some("codegraph"));
+        assert_eq!(pi[0].scope, "global");
+        assert_eq!(pi[0].config_path, gp.pi_agent_dir.join("mcp.json"));
     }
 }

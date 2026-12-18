@@ -43,7 +43,7 @@ Parameters:
   -InstallDir <dir>          Target directory for olem.exe
   -Mode <lite|full|ultra>    Mode passed to ``olem setup`` (default: full)
   -Hosts <list>              Comma-separated hosts without prompting
-                             (agy,claude,codex,dsh, all, or none)
+                             (agy,claude,codex,dsh,pi, all, or none)
   -Yes                       Non-interactive mode: auto-configure detected hosts
   -NoSetup                   Only install olem.exe; skip host configuration
   -FromArchive <path>        Install from a local .zip archive (offline / CI)
@@ -226,6 +226,32 @@ function Get-OlemDetectedHosts {
         Checked           = $dshDetected
     }
 
+    # 5. Pi Coding Agent
+    $piDir = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $HOME '.pi\agent' }
+    $piSignals = @()
+    if (Test-Path -LiteralPath $piDir) { $piSignals += (Format-OlemHomePath $piDir) }
+    if (Get-Command pi -ErrorAction SilentlyContinue) { $piSignals += 'pi' }
+    $piConfigured = $false
+    $piVer = $null
+    $piMcp = Join-Path $piDir 'mcp.json'
+    if (Test-Path -LiteralPath $piMcp) {
+        $pmRaw = Get-Content -LiteralPath $piMcp -Raw -ErrorAction SilentlyContinue
+        if ($pmRaw -and $pmRaw.Contains('"mcpServers"') -and $pmRaw.Contains('"olem"')) {
+            $piConfigured = $true
+            $piVer = Get-OlemManagedVersion (Join-Path $piDir 'AGENTS.md')
+        }
+    }
+    $piDetected = ($piSignals.Count -gt 0) -or $piConfigured
+    $items += [pscustomobject]@{
+        Id                = 'pi'
+        Name              = 'Pi Coding Agent'
+        Detected          = $piDetected
+        Configured        = $piConfigured
+        ConfiguredVersion = $piVer
+        Signals           = $piSignals
+        Checked           = $piDetected
+    }
+
     return $items
 }
 
@@ -233,7 +259,7 @@ function Resolve-OlemExplicitHosts([string]$RawHosts) {
     $lower = ($RawHosts -replace '\s+', '').ToLowerInvariant()
     if (-not $lower) { return '' }
     if ($lower -eq 'none') { return 'NONE' }
-    if ($lower -eq 'all') { return 'agy,claude,codex,dsh' }
+    if ($lower -eq 'all') { return 'agy,claude,codex,dsh,pi' }
 
     $resolved = [System.Collections.Generic.List[string]]::new()
     foreach ($tok in ($lower -split ',')) {
@@ -246,7 +272,8 @@ function Resolve-OlemExplicitHosts([string]$RawHosts) {
             'codex'       { 'codex' }
             'dsh'         { 'dsh' }
             'deepseek'    { 'dsh' }
-            default       { throw "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, all, none." }
+            'pi'          { 'pi' }
+            default       { throw "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, pi, all, none." }
         }
         if (-not $resolved.Contains($mapped)) {
             $resolved.Add($mapped)
@@ -424,6 +451,8 @@ function Show-OlemHostSelector([object[]]$HostItems, [string]$ActiveMode) {
                 ([ConsoleKey]::NumPad3) { $cursor = 2; $HostItems[2].Checked = -not $HostItems[2].Checked }
                 ([ConsoleKey]::D4) { $cursor = 3; $HostItems[3].Checked = -not $HostItems[3].Checked }
                 ([ConsoleKey]::NumPad4) { $cursor = 3; $HostItems[3].Checked = -not $HostItems[3].Checked }
+                ([ConsoleKey]::D5) { $cursor = 4; $HostItems[4].Checked = -not $HostItems[4].Checked }
+                ([ConsoleKey]::NumPad5) { $cursor = 4; $HostItems[4].Checked = -not $HostItems[4].Checked }
                 ([ConsoleKey]::Enter) {
                     $outcome = 'confirm'
                     break

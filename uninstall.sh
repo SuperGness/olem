@@ -29,7 +29,7 @@ host settings.
 Options:
   --install-dir <dir>         Directory containing `olem` binary (default: ~/.local/bin)
   --host, --hosts <list>      Comma-separated hosts to clean without prompting
-                              (agy,claude,codex,dsh, all, or none)
+                              (agy,claude,codex,dsh,pi, all, or none)
   --keep-binary               Keep the `olem` executable; only clean host configs
   --purge                     Also remove verification cache and ~/.config/olem
   --dry-run                   Preview what would be removed without modifying files
@@ -206,14 +206,15 @@ dir_size_human() {
   fi
 }
 
-# Uninstallable items (indices 1..6) — pure POSIX without arrays
-# 1=agy, 2=claude, 3=codex, 4=dsh, 5=binary, 6=cache
+# Uninstallable items (indices 1..7) — pure POSIX without arrays
+# 1=agy, 2=claude, 3=codex, 4=dsh, 5=pi, 6=binary, 7=cache
 PRES_1=0; VER_1=""; INFO_1=""; CHK_1=0; DEF_1=0
 PRES_2=0; VER_2=""; INFO_2=""; CHK_2=0; DEF_2=0
 PRES_3=0; VER_3=""; INFO_3=""; CHK_3=0; DEF_3=0
 PRES_4=0; VER_4=""; INFO_4=""; CHK_4=0; DEF_4=0
 PRES_5=0; VER_5=""; INFO_5=""; CHK_5=0; DEF_5=0
 PRES_6=0; VER_6=""; INFO_6=""; CHK_6=0; DEF_6=0
+PRES_7=0; VER_7=""; INFO_7=""; CHK_7=0; DEF_7=0
 
 OLEM_BIN=""
 BIN_KIND="none" # standalone | homebrew | npm | cargo | none
@@ -227,8 +228,9 @@ item_id() {
     2) printf 'claude' ;;
     3) printf 'codex' ;;
     4) printf 'dsh' ;;
-    5) printf 'binary' ;;
-    6) printf 'cache' ;;
+    5) printf 'pi' ;;
+    6) printf 'binary' ;;
+    7) printf 'cache' ;;
   esac
 }
 
@@ -238,8 +240,9 @@ item_name() {
     2) printf 'Claude Code' ;;
     3) printf 'Codex CLI' ;;
     4) printf 'DeepSeek Harness (dsh)' ;;
-    5) printf 'Olem Binary' ;;
-    6) printf 'Cache & Global Config' ;;
+    5) printf 'Pi Coding Agent' ;;
+    6) printf 'Olem Binary' ;;
+    7) printf 'Cache & Global Config' ;;
   esac
 }
 
@@ -251,6 +254,7 @@ get_pres() {
     4) printf '%s' "$PRES_4" ;;
     5) printf '%s' "$PRES_5" ;;
     6) printf '%s' "$PRES_6" ;;
+    7) printf '%s' "$PRES_7" ;;
   esac
 }
 
@@ -262,6 +266,7 @@ get_def() {
     4) printf '%s' "$DEF_4" ;;
     5) printf '%s' "$DEF_5" ;;
     6) printf '%s' "$DEF_6" ;;
+    7) printf '%s' "$DEF_7" ;;
   esac
 }
 
@@ -273,6 +278,7 @@ get_ver() {
     4) printf '%s' "$VER_4" ;;
     5) printf '%s' "$VER_5" ;;
     6) printf '%s' "$VER_6" ;;
+    7) printf '%s' "$VER_7" ;;
   esac
 }
 
@@ -284,6 +290,7 @@ get_info() {
     4) printf '%s' "$INFO_4" ;;
     5) printf '%s' "$INFO_5" ;;
     6) printf '%s' "$INFO_6" ;;
+    7) printf '%s' "$INFO_7" ;;
   esac
 }
 
@@ -295,6 +302,7 @@ get_chk() {
     4) printf '%s' "$CHK_4" ;;
     5) printf '%s' "$CHK_5" ;;
     6) printf '%s' "$CHK_6" ;;
+    7) printf '%s' "$CHK_7" ;;
   esac
 }
 
@@ -306,6 +314,7 @@ set_chk() {
     4) CHK_4="$2" ;;
     5) CHK_5="$2" ;;
     6) CHK_6="$2" ;;
+    7) CHK_7="$2" ;;
   esac
 }
 
@@ -319,11 +328,11 @@ toggle_chk() {
 }
 
 count_checked() {
-  printf '%d' $((CHK_1 + CHK_2 + CHK_3 + CHK_4 + CHK_5 + CHK_6))
+  printf '%d' $((CHK_1 + CHK_2 + CHK_3 + CHK_4 + CHK_5 + CHK_6 + CHK_7))
 }
 
 count_present() {
-  printf '%d' $((PRES_1 + PRES_2 + PRES_3 + PRES_4 + PRES_5 + PRES_6))
+  printf '%d' $((PRES_1 + PRES_2 + PRES_3 + PRES_4 + PRES_5 + PRES_6 + PRES_7))
 }
 
 detect_installed_components() {
@@ -400,15 +409,34 @@ detect_installed_components() {
     INFO_4="$(format_home_path "$dsh_dir")"
   fi
 
-  # 5. Olem binary
+  # 5. Pi Coding Agent
+  pi_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+  pi_hit=0
+  if [ -f "$pi_dir/mcp.json" ] && grep -q '"mcpServers"' "$pi_dir/mcp.json" 2>/dev/null && grep -q '"olem"' "$pi_dir/mcp.json" 2>/dev/null; then
+    pi_hit=1
+  fi
+  if [ -f "$pi_dir/AGENTS.md" ] && grep -q '<!-- OLEM_MANAGED_START -->' "$pi_dir/AGENTS.md" 2>/dev/null; then
+    pi_hit=1
+  fi
+  if [ -f "$pi_dir/extensions/olem.ts" ] && grep -q 'OLEM_MANAGED_EXTENSION' "$pi_dir/extensions/olem.ts" 2>/dev/null; then
+    pi_hit=1
+  fi
+  if [ "$pi_hit" = "1" ]; then
+    PRES_5=1
+    DEF_5=1
+    VER_5="$(extract_managed_version "$pi_dir/AGENTS.md")"
+    INFO_5="$(format_home_path "$pi_dir")"
+  fi
+
+  # 6. Olem binary
   if [ -x "${INSTALL_DIR}/olem" ] || [ -f "${INSTALL_DIR}/olem" ]; then
     BIN_PATH="${INSTALL_DIR}/olem"
     OLEM_BIN="$BIN_PATH"
     BIN_KIND="standalone"
-    PRES_5=1
-    [ "$KEEP_BINARY" != "1" ] && DEF_5=1
-    VER_5="$("$BIN_PATH" --version 2>/dev/null | awk '{print $NF}' || true)"
-    INFO_5="$(format_home_path "$BIN_PATH")"
+    PRES_6=1
+    [ "$KEEP_BINARY" != "1" ] && DEF_6=1
+    VER_6="$("$BIN_PATH" --version 2>/dev/null | awk '{print $NF}' || true)"
+    INFO_6="$(format_home_path "$BIN_PATH")"
   elif found_bin="$(command -v olem 2>/dev/null || true)" && [ -n "$found_bin" ]; then
     BIN_PATH="$found_bin"
     OLEM_BIN="$found_bin"
@@ -419,37 +447,37 @@ detect_installed_components() {
     case "${found_bin}:${resolved_link}" in
       *Cellar*|*homebrew*)
         BIN_KIND="homebrew"
-        PRES_5=1
-        DEF_5=0
-        INFO_5="Homebrew (brew uninstall olem)"
+        PRES_6=1
+        DEF_6=0
+        INFO_6="Homebrew (brew uninstall olem)"
         ;;
       *node_modules*|*@olemer*)
         BIN_KIND="npm"
-        PRES_5=1
-        DEF_5=0
-        INFO_5="npm (npm uninstall -g @olemer/cli)"
+        PRES_6=1
+        DEF_6=0
+        INFO_6="npm (npm uninstall -g @olemer/cli)"
         ;;
       */.cargo/bin/*)
         BIN_KIND="cargo"
-        PRES_5=1
-        [ "$KEEP_BINARY" != "1" ] && DEF_5=1
-        INFO_5="$(format_home_path "$found_bin")"
+        PRES_6=1
+        [ "$KEEP_BINARY" != "1" ] && DEF_6=1
+        INFO_6="$(format_home_path "$found_bin")"
         ;;
       *)
         BIN_KIND="standalone"
-        PRES_5=1
-        [ "$KEEP_BINARY" != "1" ] && DEF_5=1
-        INFO_5="$(format_home_path "$found_bin")"
+        PRES_6=1
+        [ "$KEEP_BINARY" != "1" ] && DEF_6=1
+        INFO_6="$(format_home_path "$found_bin")"
         ;;
     esac
-    VER_5="$("$found_bin" --version 2>/dev/null | awk '{print $NF}' || true)"
+    VER_6="$("$found_bin" --version 2>/dev/null | awk '{print $NF}' || true)"
   fi
 
-  # 6. Cache & global config
+  # 7. Cache & global config
   CACHE_DIR="$(resolve_cache_dir)"
   cache_parts=""
   if [ -d "$CACHE_DIR" ]; then
-    PRES_6=1
+    PRES_7=1
     sz="$(dir_size_human "$CACHE_DIR")"
     if [ -n "$sz" ]; then
       cache_parts="cache ${sz}"
@@ -458,16 +486,16 @@ detect_installed_components() {
     fi
   fi
   if [ -d "$CONFIG_DIR" ]; then
-    PRES_6=1
+    PRES_7=1
     if [ -z "$cache_parts" ]; then
       cache_parts="~/.config/olem"
     else
       cache_parts="${cache_parts}, ~/.config/olem"
     fi
   fi
-  if [ "$PRES_6" = "1" ]; then
-    INFO_6="$cache_parts"
-    [ "$PURGE" = "1" ] && DEF_6=1
+  if [ "$PRES_7" = "1" ]; then
+    INFO_7="$cache_parts"
+    [ "$PURGE" = "1" ] && DEF_7=1
   fi
 
   CHK_1="$DEF_1"
@@ -476,15 +504,16 @@ detect_installed_components() {
   CHK_4="$DEF_4"
   CHK_5="$DEF_5"
   CHK_6="$DEF_6"
+  CHK_7="$DEF_7"
 }
 
 apply_explicit_hosts() {
   raw="$1"
   lower="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -d ' \t')"
-  CHK_1=0; CHK_2=0; CHK_3=0; CHK_4=0
+  CHK_1=0; CHK_2=0; CHK_3=0; CHK_4=0; CHK_5=0
   case "$lower" in
     none) return 0 ;;
-    all) CHK_1=1; CHK_2=1; CHK_3=1; CHK_4=1; return 0 ;;
+    all) CHK_1=1; CHK_2=1; CHK_3=1; CHK_4=1; CHK_5=1; return 0 ;;
   esac
   old_ifs="$IFS"
   IFS=','
@@ -494,10 +523,11 @@ apply_explicit_hosts() {
       claude|claude-code) CHK_2=1 ;;
       codex) CHK_3=1 ;;
       dsh|deepseek) CHK_4=1 ;;
+      pi) CHK_5=1 ;;
       "") continue ;;
       *)
         IFS="$old_ifs"
-        err "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, all, none."
+        err "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, pi, all, none."
         ;;
     esac
   done
@@ -506,7 +536,7 @@ apply_explicit_hosts() {
 
 build_selected_names() {
   out=""
-  for i in 1 2 3 4 5 6; do
+  for i in 1 2 3 4 5 6 7; do
     if [ "$(get_chk "$i")" = "1" ]; then
       name="$(item_name "$i")"
       if [ -z "$out" ]; then
@@ -524,7 +554,7 @@ format_item_meta() {
   pres="$(get_pres "$i")"
   ver="$(get_ver "$i")"
   info="$(get_info "$i")"
-  if [ "$i" -le 4 ]; then
+  if [ "$i" -le 5 ]; then
     if [ "$pres" = "1" ]; then
       if [ -n "$ver" ]; then
         printf '%sconfigured v%s%s %s(%s)%s' "$C_CYAN" "$ver" "$C_RESET" "$C_DIM" "$info" "$C_RESET"
@@ -534,7 +564,7 @@ format_item_meta() {
     else
       printf '%snot configured%s' "$C_DIM" "$C_RESET"
     fi
-  elif [ "$i" = "5" ]; then
+  elif [ "$i" = "6" ]; then
     if [ "$pres" = "1" ]; then
       if [ -n "$ver" ]; then
         printf '%sinstalled v%s%s %s(%s)%s' "$C_CYAN" "$ver" "$C_RESET" "$C_DIM" "$info" "$C_RESET"
@@ -570,7 +600,7 @@ render_tui_frame() {
     "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >/dev/tty
   printf '\r\033[2K%s│%s\r\n' "$C_CYAN" "$C_RESET" >/dev/tty
 
-  for i in 1 2 3 4 5 6; do
+  for i in 1 2 3 4 5 6 7; do
     name="$(item_name "$i")"
     chk="$(get_chk "$i")"
     meta="$(format_item_meta "$i")"
@@ -611,7 +641,7 @@ read_byte_hex() {
 
 prompt_uninstall_tui() {
   cursor=1
-  for i in 1 2 3 4 5 6; do
+  for i in 1 2 3 4 5 6 7; do
     if [ "$(get_chk "$i")" = "1" ]; then
       cursor="$i"
       break
@@ -627,7 +657,7 @@ prompt_uninstall_tui() {
   action=""
   while :; do
     render_tui_frame "$cursor" "$rendered"
-    rendered=12
+    rendered=13
 
     b1="$(read_byte_hex)"
     case "$b1" in
@@ -644,22 +674,22 @@ prompt_uninstall_tui() {
         ;;
       6b|4b)
         cursor=$((cursor - 1))
-        [ "$cursor" -lt 1 ] && cursor=6
+        [ "$cursor" -lt 1 ] && cursor=7
         ;;
       6a|4a)
         cursor=$((cursor + 1))
-        [ "$cursor" -gt 6 ] && cursor=1
+        [ "$cursor" -gt 7 ] && cursor=1
         ;;
       61|41)
-        if [ "$(count_checked)" -eq 6 ]; then
-          CHK_1=0; CHK_2=0; CHK_3=0; CHK_4=0; CHK_5=0; CHK_6=0
+        if [ "$(count_checked)" -eq 7 ]; then
+          CHK_1=0; CHK_2=0; CHK_3=0; CHK_4=0; CHK_5=0; CHK_6=0; CHK_7=0
         else
-          CHK_1=1; CHK_2=1; CHK_3=1; CHK_4=1; CHK_5=1; CHK_6=1
+          CHK_1=1; CHK_2=1; CHK_3=1; CHK_4=1; CHK_5=1; CHK_6=1; CHK_7=1
         fi
         ;;
       64|44)
         CHK_1="$DEF_1"; CHK_2="$DEF_2"; CHK_3="$DEF_3"
-        CHK_4="$DEF_4"; CHK_5="$DEF_5"; CHK_6="$DEF_6"
+        CHK_4="$DEF_4"; CHK_5="$DEF_5"; CHK_6="$DEF_6"; CHK_7="$DEF_7"
         ;;
       31) cursor=1; toggle_chk 1 ;;
       32) cursor=2; toggle_chk 2 ;;
@@ -667,6 +697,7 @@ prompt_uninstall_tui() {
       34) cursor=4; toggle_chk 4 ;;
       35) cursor=5; toggle_chk 5 ;;
       36) cursor=6; toggle_chk 6 ;;
+      37) cursor=7; toggle_chk 7 ;;
       1b)
         stty -icanon -echo -isig min 0 time 1 </dev/tty 2>/dev/null || true
         b2="$(read_byte_hex)"
@@ -679,11 +710,11 @@ prompt_uninstall_tui() {
           case "$b3" in
             41)
               cursor=$((cursor - 1))
-              [ "$cursor" -lt 1 ] && cursor=6
+              [ "$cursor" -lt 1 ] && cursor=7
               ;;
             42)
               cursor=$((cursor + 1))
-              [ "$cursor" -gt 6 ] && cursor=1
+              [ "$cursor" -gt 7 ] && cursor=1
               ;;
           esac
         fi
@@ -717,7 +748,7 @@ prompt_uninstall_numbered() {
   printf 'Olem Uninstaller (preserves user host configs)\n' >/dev/tty
   while :; do
     printf '\nSelect components to uninstall:\n' >/dev/tty
-    for i in 1 2 3 4 5 6; do
+    for i in 1 2 3 4 5 6 7; do
       mark=" "
       [ "$(get_chk "$i")" = "1" ] && mark="x"
       name="$(item_name "$i")"
@@ -730,7 +761,7 @@ prompt_uninstall_numbered() {
       fi
       printf '  %d) [%s] %-24s (%s)\n' "$i" "$mark" "$name" "$status" >/dev/tty
     done
-    printf "Toggle numbers (e.g. 1,5), 'a' all, 'd' installed, Enter confirm, 'q' cancel: " >/dev/tty
+    printf "Toggle numbers (e.g. 1,6), 'a' all, 'd' installed, Enter confirm, 'q' cancel: " >/dev/tty
     if ! IFS= read -r line </dev/tty; then
       printf '\nUninstall cancelled — no files were modified.\n'
       exit 0
@@ -746,16 +777,16 @@ prompt_uninstall_numbered() {
         exit 0
         ;;
       a|all)
-        if [ "$(count_checked)" -eq 6 ]; then
-          CHK_1=0; CHK_2=0; CHK_3=0; CHK_4=0; CHK_5=0; CHK_6=0
+        if [ "$(count_checked)" -eq 7 ]; then
+          CHK_1=0; CHK_2=0; CHK_3=0; CHK_4=0; CHK_5=0; CHK_6=0; CHK_7=0
         else
-          CHK_1=1; CHK_2=1; CHK_3=1; CHK_4=1; CHK_5=1; CHK_6=1
+          CHK_1=1; CHK_2=1; CHK_3=1; CHK_4=1; CHK_5=1; CHK_6=1; CHK_7=1
         fi
         continue
         ;;
       d|installed|detected)
         CHK_1="$DEF_1"; CHK_2="$DEF_2"; CHK_3="$DEF_3"
-        CHK_4="$DEF_4"; CHK_5="$DEF_5"; CHK_6="$DEF_6"
+        CHK_4="$DEF_4"; CHK_5="$DEF_5"; CHK_6="$DEF_6"; CHK_7="$DEF_7"
         continue
         ;;
     esac
@@ -767,8 +798,9 @@ prompt_uninstall_numbered() {
         2|claude|claude-code) toggle_chk 2 ;;
         3|codex) toggle_chk 3 ;;
         4|dsh|deepseek) toggle_chk 4 ;;
-        5|binary|bin) toggle_chk 5 ;;
-        6|cache|config) toggle_chk 6 ;;
+        5|pi) toggle_chk 5 ;;
+        6|binary|bin) toggle_chk 6 ;;
+        7|cache|config) toggle_chk 7 ;;
       esac
     done
   done
@@ -883,6 +915,33 @@ fallback_clean_codex_toml() {
   log "Removed [mcp_servers.olem] from $cfg"
 }
 
+fallback_clean_pi_mcp_json() {
+  pi_mcp="$1"
+  [ -f "$pi_mcp" ] || return 0
+  grep -q '"olem"' "$pi_mcp" 2>/dev/null || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$pi_mcp" "$DRY_RUN" <<'PY'
+import json, shutil, sys
+path, dry = sys.argv[1], sys.argv[2] == "1"
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+servers = data.get("mcpServers")
+if isinstance(servers, dict) and "olem" in servers:
+    if dry:
+        print(f"[olem-uninstall] [dry-run] Would remove mcpServers.olem from {path}")
+    else:
+        shutil.copy2(path, path + ".olem.bak")
+        del servers["olem"]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        print(f"[olem-uninstall] Removed mcpServers.olem from {path}")
+PY
+  else
+    log "Note: 'olem' binary and 'python3' not found; remove mcpServers.olem from ${pi_mcp} manually if present."
+  fi
+}
+
 uninstall_host() {
   id="$1"
   if [ -n "$OLEM_BIN" ] && [ -x "$OLEM_BIN" ]; then
@@ -945,6 +1004,21 @@ uninstall_host() {
       strip_managed_block_file "$dsh_dir/AGENTS.md" \
         "<!-- OLEM_MANAGED_START -->" "<!-- OLEM_MANAGED_END -->"
       ;;
+    pi)
+      pi_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+      fallback_clean_pi_mcp_json "$pi_dir/mcp.json"
+      strip_managed_block_file "$pi_dir/AGENTS.md" \
+        "<!-- OLEM_MANAGED_START -->" "<!-- OLEM_MANAGED_END -->"
+      pi_ext="$pi_dir/extensions/olem.ts"
+      if [ -f "$pi_ext" ] && grep -q 'OLEM_MANAGED_EXTENSION' "$pi_ext" 2>/dev/null; then
+        if [ "$DRY_RUN" = "1" ]; then
+          log "[dry-run] Would remove $pi_ext"
+        else
+          rm -f "$pi_ext"
+          log "Removed $pi_ext"
+        fi
+      fi
+      ;;
   esac
 }
 
@@ -956,8 +1030,8 @@ if [ -n "$HOSTS_ARG" ]; then
   apply_explicit_hosts "$HOSTS_ARG"
   # With explicit --host (and without --yes), only clean the requested hosts unless --purge was passed
   if [ "$YES" != "1" ]; then
-    CHK_5=0
-    [ "$PURGE" != "1" ] && CHK_6=0
+    CHK_6=0
+    [ "$PURGE" != "1" ] && CHK_7=0
   fi
 elif [ "$YES" != "1" ] && can_prompt_tty; then
   if can_use_raw_tui; then
@@ -974,7 +1048,7 @@ else
 fi
 
 # Step 3: Clean selected host integrations FIRST (while `olem` binary is still available)
-for i in 1 2 3 4; do
+for i in 1 2 3 4 5; do
   if [ "$(get_chk "$i")" = "1" ]; then
     hid="$(item_id "$i")"
     log "Cleaning host integration: $(item_name "$i") (${hid})..."
@@ -983,7 +1057,7 @@ for i in 1 2 3 4; do
 done
 
 # Step 4: Remove `olem` binary if selected
-if [ "$CHK_5" = "1" ]; then
+if [ "$CHK_6" = "1" ]; then
   case "$BIN_KIND" in
     standalone|cargo)
       if [ -n "$BIN_PATH" ] && [ -e "$BIN_PATH" ]; then
@@ -1010,7 +1084,7 @@ if [ "$CHK_5" = "1" ]; then
 fi
 
 # Step 5: Remove cache & global config if selected
-if [ "$CHK_6" = "1" ]; then
+if [ "$CHK_7" = "1" ]; then
   if [ -n "$CACHE_DIR" ] && [ -d "$CACHE_DIR" ]; then
     if [ "$DRY_RUN" = "1" ]; then
       log "[dry-run] Would remove cache directory: $CACHE_DIR"

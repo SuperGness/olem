@@ -137,6 +137,19 @@ fn json_has_olem_mcp(path: &Path) -> bool {
         .is_some()
 }
 
+fn pi_mcp_exposure(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| {
+            v.get("mcpServers")?
+                .get("olem")?
+                .get("exposure")?
+                .as_str()
+                .map(str::to_string)
+        })
+}
+
 fn toml_has_olem_mcp(path: &Path) -> bool {
     olem_host::codex_config_has_olem(path)
 }
@@ -370,6 +383,83 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
         });
     }
 
+    // 5. Pi Coding Agent
+    {
+        let global_mcp = gp.pi_agent_dir.join("mcp.json");
+        let ws_mcp = ws.join(".pi").join("mcp.json");
+        let global_cfg = json_has_olem_mcp(&global_mcp);
+        let ws_cfg = json_has_olem_mcp(&ws_mcp);
+        let rver = read_rules_version(&[
+            ws.join(".pi").join("APPEND_SYSTEM.md"),
+            gp.pi_agent_dir.join("AGENTS.md"),
+        ]);
+        let up_to_date = rver.as_deref().is_none_or(|v| v == cur_ver);
+        let mut advisories = Vec::new();
+        if !up_to_date {
+            advisories.push(format!(
+                "Managed Pi rules version ({}) differs from binary v{}; run `olem setup --host pi` to refresh.",
+                rver.as_deref().unwrap_or("legacy"),
+                cur_ver
+            ));
+        }
+        if global_cfg && pi_mcp_exposure(&global_mcp).as_deref() != Some("direct") {
+            advisories.push(format!(
+                "Pi '{}' mcpServers.olem is not set to exposure=\"direct\" (Pi 1.0 defaults to codemode sandbox); run `olem setup --host pi` so Olem tools are exposed directly.",
+                global_mcp.display()
+            ));
+        }
+        if ws_cfg && pi_mcp_exposure(&ws_mcp).as_deref() != Some("direct") {
+            advisories.push(format!(
+                "Pi '{}' mcpServers.olem is not set to exposure=\"direct\"; re-run `olem install --host pi`.",
+                ws_mcp.display()
+            ));
+        }
+        if global_cfg
+            && !gp
+                .pi_agent_dir
+                .join("extensions")
+                .join(olem_host::PI_EXTENSION_FILENAME)
+                .is_file()
+        {
+            advisories.push(
+                "Pi global Olem hook extension (~/.pi/agent/extensions/olem.ts) is missing; run `olem setup --host pi` to restore SessionStart/compact/branch hooks."
+                    .to_string(),
+            );
+        }
+        if ws_cfg {
+            advisories.push(
+                "Pi workspace config (.pi/mcp.json & .pi/extensions/olem.ts) requires Project Trust in Pi (approve the directory or run `pi -a`)."
+                    .to_string(),
+            );
+        }
+        let is_detected = detected_set.contains(&"pi") || global_cfg || ws_cfg;
+        if is_detected {
+            let has_root_claude = read_rules_version(&[ws.join("CLAUDE.md")]).is_some();
+            let has_root_agents = read_rules_version(&[ws.join("AGENTS.md")]).is_some();
+            if has_root_claude && has_root_agents {
+                advisories.push(
+                    "Workspace has Olem managed blocks in both CLAUDE.md and AGENTS.md; Pi loads and concatenates both files, which may duplicate or mix host-specific tool syntax."
+                        .to_string(),
+                );
+            }
+        }
+        let conflicts = if is_detected {
+            collect_host_conflicts("pi", &mut advisories)
+        } else {
+            Vec::new()
+        };
+        hosts.push(HostHealth {
+            host: "pi".to_string(),
+            detected: is_detected,
+            global_configured: global_cfg,
+            workspace_configured: ws_cfg,
+            rules_version: rver,
+            rules_up_to_date: up_to_date,
+            conflicts,
+            advisories,
+        });
+    }
+
     let hard_conflict_tokens: usize = hosts
         .iter()
         .flat_map(|h| h.conflicts.iter())
@@ -536,4 +626,87 @@ pub fn render_doctor_terminal(r: &DoctorReport) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use olem_host::{InstallOptions, install_claude, install_codex, install_pi_global};
+    use olem_proto::OlemMode;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn doctor_reports_pi_health_exposure_and_dual_rules_advisories() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        let gp = GlobalHostPaths::under_home(&home);
+        fs::create_dir_all(&gp.bin_install_dir).unwrap();
+        let bin = gp.bin_install_dir.join(if cfg!(windows) {
+            "olem.exe"
+        } else {
+            "olem"
+        });
+        fs::write(&bin, b"fake").unwrap();
+
+        // 1. Clean global Pi install -> no exposure/extension advisories
+        install_pi_global(&gp, &bin, OlemMode::Full, false).unwrap();
+        let rep1 = run_doctor(&ws, Some(gp.clone())).await.unwrap();
+        let pi1 = rep1.hosts.iter().find(|h| h.host == "pi").unwrap();
+        assert!(pi1.detected);
+        assert!(pi1.global_configured);
+        assert!(pi1.rules_up_to_date);
+        assert!(
+            pi1.advisories.is_empty(),
+            "clean global Pi install should have no advisories: {:?}",
+            pi1.advisories
+        );
+
+        // 2. Drop exposure="direct" & remove extension + add both CLAUDE.md and AGENTS.md Olem blocks
+        fs::write(
+            gp.pi_agent_dir.join("mcp.json"),
+            r#"{"mcpServers":{"olem":{"command":"olem","args":["mcp","--global","--host","pi"]}}}"#,
+        )
+        .unwrap();
+        fs::remove_file(
+            gp.pi_agent_dir
+                .join("extensions")
+                .join(olem_host::PI_EXTENSION_FILENAME),
+        )
+        .unwrap();
+        let ws_opts = InstallOptions {
+            target_dir: ws.clone(),
+            olem_binary: bin.clone(),
+            repo_root: ws.clone(),
+            mode: OlemMode::Full,
+            dry_run: false,
+        };
+        install_claude(&ws_opts).unwrap();
+        install_codex(&ws_opts).unwrap();
+
+        let rep2 = run_doctor(&ws, Some(gp)).await.unwrap();
+        let pi2 = rep2.hosts.iter().find(|h| h.host == "pi").unwrap();
+        assert!(
+            pi2.advisories
+                .iter()
+                .any(|a| a.contains("exposure=\"direct\"")),
+            "expected exposure advisory: {:?}",
+            pi2.advisories
+        );
+        assert!(
+            pi2.advisories.iter().any(|a| a.contains("olem.ts")),
+            "expected missing extension advisory: {:?}",
+            pi2.advisories
+        );
+        assert!(
+            pi2.advisories
+                .iter()
+                .any(|a| a.contains("CLAUDE.md") && a.contains("AGENTS.md")),
+            "expected dual-rules concatenation advisory: {:?}",
+            pi2.advisories
+        );
+    }
 }

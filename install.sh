@@ -34,7 +34,7 @@ Options:
   --install-dir <dir>         Target directory for `olem` binary (default: ~/.local/bin)
   --mode <lite|full|ultra>    Mode passed to `olem setup` (default: full)
   --host, --hosts <list>      Comma-separated hosts to configure without prompting
-                              (agy,claude,codex,dsh, all, or none)
+                              (agy,claude,codex,dsh,pi, all, or none)
   -y, --yes                   Non-interactive mode: auto-configure detected hosts
   --no-setup                  Only install the binary; skip host configuration
   --from-archive <path>       Install from a local .tar.gz archive (offline / CI)
@@ -229,11 +229,12 @@ append_signal() {
   fi
 }
 
-# Host table (indices 1..4) — pure POSIX without arrays
+# Host table (indices 1..5) — pure POSIX without arrays
 DET_1=0; CFG_1=0; VER_1=""; SIG_1=""; CHK_1=0
 DET_2=0; CFG_2=0; VER_2=""; SIG_2=""; CHK_2=0
 DET_3=0; CFG_3=0; VER_3=""; SIG_3=""; CHK_3=0
 DET_4=0; CFG_4=0; VER_4=""; SIG_4=""; CHK_4=0
+DET_5=0; CFG_5=0; VER_5=""; SIG_5=""; CHK_5=0
 
 host_id() {
   case "$1" in
@@ -241,6 +242,7 @@ host_id() {
     2) printf 'claude' ;;
     3) printf 'codex' ;;
     4) printf 'dsh' ;;
+    5) printf 'pi' ;;
   esac
 }
 
@@ -250,6 +252,7 @@ host_name() {
     2) printf 'Claude Code' ;;
     3) printf 'Codex CLI' ;;
     4) printf 'DeepSeek Harness (dsh)' ;;
+    5) printf 'Pi Coding Agent' ;;
   esac
 }
 
@@ -259,6 +262,7 @@ get_det() {
     2) printf '%s' "$DET_2" ;;
     3) printf '%s' "$DET_3" ;;
     4) printf '%s' "$DET_4" ;;
+    5) printf '%s' "$DET_5" ;;
   esac
 }
 
@@ -268,6 +272,7 @@ get_cfg() {
     2) printf '%s' "$CFG_2" ;;
     3) printf '%s' "$CFG_3" ;;
     4) printf '%s' "$CFG_4" ;;
+    5) printf '%s' "$CFG_5" ;;
   esac
 }
 
@@ -277,6 +282,7 @@ get_ver() {
     2) printf '%s' "$VER_2" ;;
     3) printf '%s' "$VER_3" ;;
     4) printf '%s' "$VER_4" ;;
+    5) printf '%s' "$VER_5" ;;
   esac
 }
 
@@ -286,6 +292,7 @@ get_sig() {
     2) printf '%s' "$SIG_2" ;;
     3) printf '%s' "$SIG_3" ;;
     4) printf '%s' "$SIG_4" ;;
+    5) printf '%s' "$SIG_5" ;;
   esac
 }
 
@@ -295,6 +302,7 @@ get_chk() {
     2) printf '%s' "$CHK_2" ;;
     3) printf '%s' "$CHK_3" ;;
     4) printf '%s' "$CHK_4" ;;
+    5) printf '%s' "$CHK_5" ;;
   esac
 }
 
@@ -304,6 +312,7 @@ set_chk() {
     2) CHK_2="$2" ;;
     3) CHK_3="$2" ;;
     4) CHK_4="$2" ;;
+    5) CHK_5="$2" ;;
   esac
 }
 
@@ -317,11 +326,11 @@ toggle_chk() {
 }
 
 count_checked() {
-  printf '%d' $((CHK_1 + CHK_2 + CHK_3 + CHK_4))
+  printf '%d' $((CHK_1 + CHK_2 + CHK_3 + CHK_4 + CHK_5))
 }
 
 count_detected() {
-  printf '%d' $((DET_1 + DET_2 + DET_3 + DET_4))
+  printf '%d' $((DET_1 + DET_2 + DET_3 + DET_4 + DET_5))
 }
 
 detect_dev_tools() {
@@ -418,15 +427,35 @@ detect_dev_tools() {
     DET_4=1
   fi
 
+  # 5. Pi Coding Agent
+  pi_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+  SIG_5=""
+  if [ -e "$pi_dir" ]; then
+    SIG_5="$(append_signal "$SIG_5" "$(format_home_path "$pi_dir")")"
+  fi
+  if command -v pi >/dev/null 2>&1; then
+    SIG_5="$(append_signal "$SIG_5" "pi")"
+  fi
+  if [ -f "$pi_dir/mcp.json" ] \
+    && grep -q '"mcpServers"' "$pi_dir/mcp.json" 2>/dev/null \
+    && grep -q '"olem"' "$pi_dir/mcp.json" 2>/dev/null; then
+    CFG_5=1
+    VER_5="$(extract_managed_version "$pi_dir/AGENTS.md")"
+  fi
+  if [ -n "$SIG_5" ] || [ "$CFG_5" = "1" ]; then
+    DET_5=1
+  fi
+
   CHK_1="$DET_1"
   CHK_2="$DET_2"
   CHK_3="$DET_3"
   CHK_4="$DET_4"
+  CHK_5="$DET_5"
 }
 
 build_selected_csv() {
   out=""
-  for i in 1 2 3 4; do
+  for i in 1 2 3 4 5; do
     if [ "$(get_chk "$i")" = "1" ]; then
       id="$(host_id "$i")"
       if [ -z "$out" ]; then
@@ -441,7 +470,7 @@ build_selected_csv() {
 
 build_selected_names() {
   out=""
-  for i in 1 2 3 4; do
+  for i in 1 2 3 4 5; do
     if [ "$(get_chk "$i")" = "1" ]; then
       name="$(host_name "$i")"
       if [ -z "$out" ]; then
@@ -467,7 +496,7 @@ normalize_explicit_hosts() {
       return 0
       ;;
     all)
-      printf 'agy,claude,codex,dsh'
+      printf 'agy,claude,codex,dsh,pi'
       return 0
       ;;
   esac
@@ -481,10 +510,11 @@ normalize_explicit_hosts() {
       claude|claude-code) tok="claude" ;;
       codex) tok="codex" ;;
       dsh|deepseek) tok="dsh" ;;
+      pi) tok="pi" ;;
       "") continue ;;
       *)
         IFS="$old_ifs"
-        err "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, all, none."
+        err "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, pi, all, none."
         ;;
     esac
     case ",${out}," in
@@ -543,7 +573,7 @@ render_tui_frame() {
     "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >/dev/tty
   printf '\r\033[2K%s│%s\r\n' "$C_CYAN" "$C_RESET" >/dev/tty
 
-  for i in 1 2 3 4; do
+  for i in 1 2 3 4 5; do
     name="$(host_name "$i")"
     chk="$(get_chk "$i")"
     meta="$(format_host_meta "$i")"
@@ -584,7 +614,7 @@ read_byte_hex() {
 
 prompt_hosts_tui() {
   cursor=1
-  for i in 1 2 3 4; do
+  for i in 1 2 3 4 5; do
     if [ "$(get_det "$i")" = "1" ]; then
       cursor="$i"
       break
@@ -600,7 +630,7 @@ prompt_hosts_tui() {
   action=""
   while :; do
     render_tui_frame "$cursor" "$rendered"
-    rendered=10
+    rendered=11
 
     b1="$(read_byte_hex)"
     case "$b1" in
@@ -617,26 +647,27 @@ prompt_hosts_tui() {
         ;;
       6b|4b)
         cursor=$((cursor - 1))
-        [ "$cursor" -lt 1 ] && cursor=4
+        [ "$cursor" -lt 1 ] && cursor=5
         ;;
       6a|4a)
         cursor=$((cursor + 1))
-        [ "$cursor" -gt 4 ] && cursor=1
+        [ "$cursor" -gt 5 ] && cursor=1
         ;;
       61|41)
-        if [ "$(count_checked)" -eq 4 ]; then
-          CHK_1=0; CHK_2=0; CHK_3=0; CHK_4=0
+        if [ "$(count_checked)" -eq 5 ]; then
+          CHK_1=0; CHK_2=0; CHK_3=0; CHK_4=0; CHK_5=0
         else
-          CHK_1=1; CHK_2=1; CHK_3=1; CHK_4=1
+          CHK_1=1; CHK_2=1; CHK_3=1; CHK_4=1; CHK_5=1
         fi
         ;;
       64|44)
-        CHK_1="$DET_1"; CHK_2="$DET_2"; CHK_3="$DET_3"; CHK_4="$DET_4"
+        CHK_1="$DET_1"; CHK_2="$DET_2"; CHK_3="$DET_3"; CHK_4="$DET_4"; CHK_5="$DET_5"
         ;;
       31) cursor=1; toggle_chk 1 ;;
       32) cursor=2; toggle_chk 2 ;;
       33) cursor=3; toggle_chk 3 ;;
       34) cursor=4; toggle_chk 4 ;;
+      35) cursor=5; toggle_chk 5 ;;
       1b)
         stty -icanon -echo -isig min 0 time 1 </dev/tty 2>/dev/null || true
         b2="$(read_byte_hex)"
@@ -649,11 +680,11 @@ prompt_hosts_tui() {
           case "$b3" in
             41)
               cursor=$((cursor - 1))
-              [ "$cursor" -lt 1 ] && cursor=4
+              [ "$cursor" -lt 1 ] && cursor=5
               ;;
             42)
               cursor=$((cursor + 1))
-              [ "$cursor" -gt 4 ] && cursor=1
+              [ "$cursor" -gt 5 ] && cursor=1
               ;;
           esac
         fi
@@ -687,7 +718,7 @@ prompt_hosts_numbered() {
   printf 'Olem Installer (mode=%s)\n' "$MODE" >/dev/tty
   while :; do
     printf '\nSelect AI coding tools to configure globally:\n' >/dev/tty
-    for i in 1 2 3 4; do
+    for i in 1 2 3 4 5; do
       mark=" "
       [ "$(get_chk "$i")" = "1" ] && mark="x"
       name="$(host_name "$i")"
@@ -729,15 +760,15 @@ prompt_hosts_numbered() {
         exit 0
         ;;
       a|all)
-        if [ "$(count_checked)" -eq 4 ]; then
-          CHK_1=0; CHK_2=0; CHK_3=0; CHK_4=0
+        if [ "$(count_checked)" -eq 5 ]; then
+          CHK_1=0; CHK_2=0; CHK_3=0; CHK_4=0; CHK_5=0
         else
-          CHK_1=1; CHK_2=1; CHK_3=1; CHK_4=1
+          CHK_1=1; CHK_2=1; CHK_3=1; CHK_4=1; CHK_5=1
         fi
         continue
         ;;
       d|detected)
-        CHK_1="$DET_1"; CHK_2="$DET_2"; CHK_3="$DET_3"; CHK_4="$DET_4"
+        CHK_1="$DET_1"; CHK_2="$DET_2"; CHK_3="$DET_3"; CHK_4="$DET_4"; CHK_5="$DET_5"
         continue
         ;;
     esac
@@ -749,6 +780,7 @@ prompt_hosts_numbered() {
         2|claude|claude-code) toggle_chk 2 ;;
         3|codex) toggle_chk 3 ;;
         4|dsh|deepseek) toggle_chk 4 ;;
+        5|pi) toggle_chk 5 ;;
       esac
     done
   done

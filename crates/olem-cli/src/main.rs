@@ -11,11 +11,11 @@ use olem_host::{
     detect_host_statuses, detect_workspace_host_statuses, disable_hard_conflicts,
     ensure_permanent_global_binary, find_olem_in_path, install_agy, install_agy_global,
     install_claude, install_claude_global, install_codex, install_codex_global, install_dsh,
-    install_dsh_global, install_dsh_with_profile, is_ephemeral_exec_path,
-    run_stdio_mcp_global_with_options, run_stdio_mcp_with_options, scan_host_conflicts,
-    uninstall_agy, uninstall_agy_global, uninstall_claude, uninstall_claude_global,
-    uninstall_codex, uninstall_codex_global, uninstall_dsh, uninstall_dsh_global,
-    uninstall_dsh_profile,
+    install_dsh_global, install_dsh_with_profile, install_pi, install_pi_global,
+    is_ephemeral_exec_path, run_stdio_mcp_global_with_options, run_stdio_mcp_with_options,
+    scan_host_conflicts, uninstall_agy, uninstall_agy_global, uninstall_claude,
+    uninstall_claude_global, uninstall_codex, uninstall_codex_global, uninstall_dsh,
+    uninstall_dsh_global, uninstall_dsh_profile, uninstall_pi, uninstall_pi_global,
 };
 use olem_proto::{
     ApplyRequest, DaemonRequest, DaemonResponse, DecodedFile, ExploreQuery, ExploreRequest,
@@ -44,6 +44,7 @@ enum CliHost {
     Codex,
     Agy,
     Dsh,
+    Pi,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -53,6 +54,7 @@ enum CliMcpHost {
     Codex,
     Agy,
     Dsh,
+    Pi,
 }
 
 impl From<CliMcpHost> for HostKind {
@@ -63,6 +65,7 @@ impl From<CliMcpHost> for HostKind {
             CliMcpHost::Codex => HostKind::Codex,
             CliMcpHost::Agy => HostKind::Agy,
             CliMcpHost::Dsh => HostKind::Dsh,
+            CliMcpHost::Pi => HostKind::Pi,
         }
     }
 }
@@ -214,10 +217,10 @@ enum Commands {
     },
     /// Global onboarding: detects installed AI coding tools and lets you interactively select which hosts to configure.
     Setup {
-        /// Specific hosts to configure globally (comma-separated: agy,claude,codex,dsh). Skips interactive prompt.
+        /// Specific hosts to configure globally (comma-separated: agy,claude,codex,dsh,pi). Skips interactive prompt.
         #[arg(long, value_enum, value_delimiter = ',')]
         host: Vec<CliHost>,
-        /// Configure all supported hosts (agy,claude,codex,dsh) without prompting.
+        /// Configure all supported hosts (agy,claude,codex,dsh,pi) without prompting.
         #[arg(long, default_value_t = false)]
         all: bool,
         /// Non-interactive mode: auto-configure all detected hosts without prompting.
@@ -273,7 +276,7 @@ enum Commands {
     },
     /// Uninstall Olem managed entries from hosts (interactive selector when `--host` is omitted) while preserving user customizations.
     Uninstall {
-        /// Specific host(s) to uninstall (comma-separated: agy,claude,codex,dsh). Opens interactive selector when omitted in a terminal.
+        /// Specific host(s) to uninstall (comma-separated: agy,claude,codex,dsh,pi). Opens interactive selector when omitted in a terminal.
         #[arg(long, value_enum, value_delimiter = ',')]
         host: Vec<CliHost>,
         /// Uninstall from all supported hosts without prompting.
@@ -357,6 +360,8 @@ enum Commands {
         agy_dir: Option<PathBuf>,
         #[arg(long)]
         dsh_dir: Option<PathBuf>,
+        #[arg(long)]
+        pi_dir: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -531,6 +536,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                 "claude" => Some(CliHost::Claude),
                 "codex" => Some(CliHost::Codex),
                 "dsh" => Some(CliHost::Dsh),
+                "pi" => Some(CliHost::Pi),
                 _ => None,
             };
 
@@ -543,7 +549,13 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                 }
                 dedup
             } else if all {
-                vec![CliHost::Agy, CliHost::Claude, CliHost::Codex, CliHost::Dsh]
+                vec![
+                    CliHost::Agy,
+                    CliHost::Claude,
+                    CliHost::Codex,
+                    CliHost::Dsh,
+                    CliHost::Pi,
+                ]
             } else if !yes && !as_json && setup_ui::is_interactive_setup_terminal() {
                 match setup_ui::prompt_host_selection(
                     &host_statuses,
@@ -606,15 +618,15 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                                 "detected_hosts": [],
                                 "reports": [],
                                 "skipped": true,
-                                "message": "No supported AI coding hosts detected. Pass --host agy,claude,codex,dsh or --all to configure explicitly.",
+                                "message": "No supported AI coding hosts detected. Pass --host agy,claude,codex,dsh,pi or --all to configure explicitly.",
                             }))?
                         );
                     } else {
                         println!(
-                            "No supported AI coding tools were detected on this machine (checked: agy, claude, codex, dsh)."
+                            "No supported AI coding tools were detected on this machine (checked: agy, claude, codex, dsh, pi)."
                         );
                         println!(
-                            "Run `olem setup` in an interactive terminal to select tools, or pass `--host agy,claude,codex,dsh` / `--all`."
+                            "Run `olem setup` in an interactive terminal to select tools, or pass `--host agy,claude,codex,dsh,pi` / `--all`."
                         );
                     }
                     return Ok(None);
@@ -630,6 +642,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                     CliHost::Claude => "claude",
                     CliHost::Codex => "codex",
                     CliHost::Dsh => "dsh",
+                    CliHost::Pi => "pi",
                 });
                 let rep = match h {
                     CliHost::Agy => install_agy_global(&gpaths, &bin, olem_mode, dry_run)?,
@@ -642,6 +655,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                         dsh_profile.as_deref(),
                         dry_run,
                     )?,
+                    CliHost::Pi => install_pi_global(&gpaths, &bin, olem_mode, dry_run)?,
                 };
                 reports.push(rep);
             }
@@ -783,6 +797,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                         dsh_profile.as_deref(),
                         dry_run,
                     )?,
+                    CliHost::Pi => install_pi_global(&gpaths, &bin, olem_mode, dry_run)?,
                 };
                 for warn in &report.warnings {
                     eprintln!("[olem install warning] {warn}");
@@ -811,6 +826,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                         )?,
                         None => install_dsh(&opts)?,
                     },
+                    CliHost::Pi => install_pi(&opts)?,
                 };
                 if !dry_run {
                     let repo_id = discover_repo_fast(&repo_for_warm);
@@ -843,6 +859,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                 "claude" => Some(CliHost::Claude),
                 "codex" => Some(CliHost::Codex),
                 "dsh" => Some(CliHost::Dsh),
+                "pi" => Some(CliHost::Pi),
                 _ => None,
             };
 
@@ -868,7 +885,13 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                 }
                 dedup
             } else if all {
-                vec![CliHost::Agy, CliHost::Claude, CliHost::Codex, CliHost::Dsh]
+                vec![
+                    CliHost::Agy,
+                    CliHost::Claude,
+                    CliHost::Codex,
+                    CliHost::Dsh,
+                    CliHost::Pi,
+                ]
             } else if !yes && !as_json && setup_ui::is_interactive_setup_terminal() {
                 match setup_ui::prompt_uninstall_selection(
                     &host_statuses,
@@ -923,6 +946,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                         CliHost::Dsh => {
                             uninstall_dsh_global(gpaths, dsh_profile.as_deref(), dry_run)?
                         }
+                        CliHost::Pi => uninstall_pi_global(gpaths, dry_run)?,
                     };
                     reports.push(rep);
                 }
@@ -944,6 +968,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                             }
                             rep
                         }
+                        CliHost::Pi => uninstall_pi(resolved_target, dry_run)?,
                     };
                     reports.push(rep);
                 }
@@ -2296,6 +2321,7 @@ async fn async_main(command: Commands) -> Result<()> {
             codex_dir,
             agy_dir,
             dsh_dir,
+            pi_dir,
             json,
         } => {
             let opts = gain::GainOptions {
@@ -2304,6 +2330,7 @@ async fn async_main(command: Commands) -> Result<()> {
                 codex_dir,
                 agy_dir,
                 dsh_dir,
+                pi_dir,
                 json,
             };
             let report = gain::run_gain(&opts).await?;
@@ -2609,6 +2636,7 @@ fn resolve_effective_hook_host(host: &str, payload: Option<&Value>) -> &'static 
         "agy" | "antigravity" => "agy",
         "claude" => "claude",
         "codex" => "codex",
+        "pi" => "pi",
         _ => {
             if payload.is_some_and(|p| {
                 p.get("workspacePaths").is_some()
@@ -2688,7 +2716,9 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
     // Handle PreToolUse: intercept noisy standalone Bash test/check invocations (< 2 ms)
     if event.eq_ignore_ascii_case("pre-tool-use") || event.eq_ignore_ascii_case("PreToolUse") {
         if let Some(ref p) = payload
-            && p.get("tool_name").and_then(Value::as_str) == Some("Bash")
+            && p.get("tool_name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case("bash"))
             && let Some(tool_input) = p.get("tool_input").and_then(Value::as_object)
             && let Ok(exe) = std::env::current_exe()
             && let Some(out) = rewrite_bash_for_olem(&exe, &target_root, tool_input)
@@ -2779,6 +2809,15 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
                 }
             }
         }
+        println!("{{}}");
+        return Ok(());
+    }
+
+    // Handle ClearReads (e.g. Pi /tree branch switch or /fork): clear SessionReadMap
+    // without arming post-compact continuity digest (< 2 ms).
+    if event.eq_ignore_ascii_case("clear-reads") || event.eq_ignore_ascii_case("ClearReads") {
+        let repo = discover_repo_fast(&target_root);
+        notify_daemon_clear_reads(&repo, payload.as_ref());
         println!("{{}}");
         return Ok(());
     }

@@ -34,7 +34,7 @@ host settings.
 Parameters:
   -InstallDir <dir>          Directory containing olem.exe
   -Hosts <list>              Comma-separated hosts to clean without prompting
-                             (agy,claude,codex,dsh, all, or none)
+                             (agy,claude,codex,dsh,pi, all, or none)
   -KeepBinary                Keep olem.exe; only clean host integrations
   -Purge                     Also remove verification cache and ~/.config/olem
   -DryRun                    Preview actions without modifying or deleting files
@@ -235,7 +235,36 @@ function Get-OlemUninstallItems {
         Checked        = $dshHit
     }
 
-    # 5. Olem Binary
+    # 5. Pi Coding Agent
+    $piDir = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $HOME '.pi\agent' }
+    $piHit = $false
+    $piMcp = Join-Path $piDir 'mcp.json'
+    if (Test-Path -LiteralPath $piMcp) {
+        $pm = Get-Content -LiteralPath $piMcp -Raw -ErrorAction SilentlyContinue
+        if ($pm -and $pm.Contains('"mcpServers"') -and $pm.Contains('"olem"')) { $piHit = $true }
+    }
+    $piAgents = Join-Path $piDir 'AGENTS.md'
+    if (-not $piHit -and (Test-Path -LiteralPath $piAgents)) {
+        $pa = Get-Content -LiteralPath $piAgents -Raw -ErrorAction SilentlyContinue
+        if ($pa -and $pa.Contains('<!-- OLEM_MANAGED_START -->')) { $piHit = $true }
+    }
+    $piExt = Join-Path $piDir 'extensions\olem.ts'
+    if (-not $piHit -and (Test-Path -LiteralPath $piExt)) {
+        $pe = Get-Content -LiteralPath $piExt -Raw -ErrorAction SilentlyContinue
+        if ($pe -and $pe.Contains('OLEM_MANAGED_EXTENSION')) { $piHit = $true }
+    }
+    $piVer = if ($piHit) { Get-OlemManagedVersion $piAgents } else { $null }
+    $items += [pscustomobject]@{
+        Id             = 'pi'
+        Name           = 'Pi Coding Agent'
+        Present        = $piHit
+        Version        = $piVer
+        Info           = if ($piHit) { Format-OlemHomePath $piDir } else { '' }
+        DefaultChecked = $piHit
+        Checked        = $piHit
+    }
+
+    # 6. Olem Binary
     $candidateExe = Join-Path $InstallDir 'olem.exe'
     $binPresent = $false
     $binVer = $null
@@ -284,7 +313,7 @@ function Get-OlemUninstallItems {
         Checked        = $binDefault
     }
 
-    # 6. Cache & Global Config
+    # 7. Cache & Global Config
     $cacheParts = @()
     if (Test-Path -LiteralPath $script:CacheDir) {
         $sz = Format-OlemDirSize $script:CacheDir
@@ -310,10 +339,10 @@ function Get-OlemUninstallItems {
 
 function Apply-OlemExplicitHosts([object[]]$Items, [string]$RawHosts) {
     $lower = ($RawHosts -replace '\s+', '').ToLowerInvariant()
-    for ($i = 0; $i -lt 4; $i++) { $Items[$i].Checked = $false }
+    for ($i = 0; $i -lt 5; $i++) { $Items[$i].Checked = $false }
     if ($lower -eq 'none') { return }
     if ($lower -eq 'all') {
-        for ($i = 0; $i -lt 4; $i++) { $Items[$i].Checked = $true }
+        for ($i = 0; $i -lt 5; $i++) { $Items[$i].Checked = $true }
         return
     }
     foreach ($tok in ($lower -split ',')) {
@@ -326,7 +355,8 @@ function Apply-OlemExplicitHosts([object[]]$Items, [string]$RawHosts) {
             'codex'       { $Items[2].Checked = $true }
             'dsh'         { $Items[3].Checked = $true }
             'deepseek'    { $Items[3].Checked = $true }
-            default       { throw "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, all, none." }
+            'pi'          { $Items[4].Checked = $true }
+            default       { throw "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, pi, all, none." }
         }
     }
 }
@@ -403,9 +433,9 @@ function Show-OlemUninstallSelector([object[]]$Items) {
 
                 $metaLen = 0
                 if ($it.Present) {
-                    $statusWord = if ($i -lt 4) {
+                    $statusWord = if ($i -lt 5) {
                         if ($it.Version) { "configured v$($it.Version)" } else { 'configured' }
-                    } elseif ($i -eq 4) {
+                    } elseif ($i -eq 5) {
                         if ($it.Version) { "installed v$($it.Version)" } else { 'installed' }
                     } else {
                         'found'
@@ -418,7 +448,7 @@ function Show-OlemUninstallSelector([object[]]$Items) {
                         $metaLen += $inf.Length
                     }
                 } else {
-                    $emptyWord = if ($i -lt 4) { 'not configured' } elseif ($i -eq 4) { 'not installed' } else { 'not found' }
+                    $emptyWord = if ($i -lt 5) { 'not configured' } elseif ($i -eq 5) { 'not installed' } else { 'not found' }
                     Write-OlemPart $emptyWord 'DarkGray'
                     $metaLen += $emptyWord.Length
                 }
@@ -484,6 +514,8 @@ function Show-OlemUninstallSelector([object[]]$Items) {
                 ([ConsoleKey]::NumPad5) { $cursor = 4; $Items[4].Checked = -not $Items[4].Checked }
                 ([ConsoleKey]::D6)      { $cursor = 5; $Items[5].Checked = -not $Items[5].Checked }
                 ([ConsoleKey]::NumPad6) { $cursor = 5; $Items[5].Checked = -not $Items[5].Checked }
+                ([ConsoleKey]::D7)      { $cursor = 6; $Items[6].Checked = -not $Items[6].Checked }
+                ([ConsoleKey]::NumPad7) { $cursor = 6; $Items[6].Checked = -not $Items[6].Checked }
                 ([ConsoleKey]::Enter)   { $outcome = 'confirm' }
             }
             if ($key.Key -eq [ConsoleKey]::Enter) { break }
@@ -615,6 +647,36 @@ function Invoke-OlemHostUninstall([string]$HostId) {
             }
             Remove-OlemManagedBlock (Join-Path $dshDir 'AGENTS.md') '<!-- OLEM_MANAGED_START -->' '<!-- OLEM_MANAGED_END -->'
         }
+        'pi' {
+            $piDir = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $HOME '.pi\agent' }
+            $piMcp = Join-Path $piDir 'mcp.json'
+            if (Test-Path -LiteralPath $piMcp) {
+                try {
+                    $obj = Get-Content -LiteralPath $piMcp -Raw | ConvertFrom-Json
+                    if ($obj.mcpServers -and ($obj.mcpServers.PSObject.Properties.Name -contains 'olem')) {
+                        if ($IsDryRun) {
+                            Write-OlemLog "[dry-run] Would remove mcpServers.olem from $piMcp"
+                        } else {
+                            Copy-Item -LiteralPath $piMcp -Destination "$piMcp.olem.bak" -Force -ErrorAction SilentlyContinue
+                            $obj.mcpServers.PSObject.Properties.Remove('olem')
+                            Write-OlemUtf8NoBom -Path $piMcp -Content (($obj | ConvertTo-Json -Depth 16) + "`n")
+                            Write-OlemLog "Removed mcpServers.olem from $piMcp"
+                        }
+                    }
+                } catch {
+                    Write-OlemLog "Could not parse $piMcp automatically; remove mcpServers.olem manually if present."
+                }
+            }
+            Remove-OlemManagedBlock (Join-Path $piDir 'AGENTS.md') '<!-- OLEM_MANAGED_START -->' '<!-- OLEM_MANAGED_END -->'
+            $piExt = Join-Path $piDir 'extensions\olem.ts'
+            if (Test-Path -LiteralPath $piExt) {
+                $pe = Get-Content -LiteralPath $piExt -Raw -ErrorAction SilentlyContinue
+                if ($pe -and $pe.Contains('OLEM_MANAGED_EXTENSION')) {
+                    if ($IsDryRun) { Write-OlemLog "[dry-run] Would remove $piExt" }
+                    else { Remove-Item -LiteralPath $piExt -Force; Write-OlemLog "Removed $piExt" }
+                }
+            }
+        }
     }
 }
 
@@ -726,8 +788,8 @@ $allItems = Get-OlemUninstallItems
 if ($Hosts) {
     Apply-OlemExplicitHosts -Items $allItems -RawHosts $Hosts
     if (-not $IsYes) {
-        $allItems[4].Checked = $false
-        if (-not $IsPurge) { $allItems[5].Checked = $false }
+        $allItems[5].Checked = $false
+        if (-not $IsPurge) { $allItems[6].Checked = $false }
     }
 } elseif ((-not $IsYes) -and (Test-OlemInteractiveConsole)) {
     $proceed = Show-OlemUninstallSelector -Items $allItems
@@ -743,7 +805,7 @@ if ($Hosts) {
 }
 
 # Step 3: Clean selected host integrations FIRST (while olem.exe is still available)
-for ($i = 0; $i -lt 4; $i++) {
+for ($i = 0; $i -lt 5; $i++) {
     if ($allItems[$i].Checked) {
         Write-OlemLog "Cleaning host integration: $($allItems[$i].Name) ($($allItems[$i].Id))..."
         Invoke-OlemHostUninstall -HostId $allItems[$i].Id
@@ -751,7 +813,7 @@ for ($i = 0; $i -lt 4; $i++) {
 }
 
 # Step 4: Remove olem.exe binary & clean User PATH if selected
-if ($allItems[4].Checked) {
+if ($allItems[5].Checked) {
     switch ($script:BinKind) {
         'standalone' {
             if ($script:BinPath -and (Test-Path -LiteralPath $script:BinPath)) {
@@ -794,7 +856,7 @@ if ($allItems[4].Checked) {
 }
 
 # Step 5: Remove cache & global config if selected
-if ($allItems[5].Checked) {
+if ($allItems[6].Checked) {
     if ($script:CacheDir -and (Test-Path -LiteralPath $script:CacheDir)) {
         if ($IsDryRun) { Write-OlemLog "[dry-run] Would remove cache directory: $($script:CacheDir)" }
         else { Remove-Item -LiteralPath $script:CacheDir -Recurse -Force; Write-OlemLog "Removed cache directory: $($script:CacheDir)" }

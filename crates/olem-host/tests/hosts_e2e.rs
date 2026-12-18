@@ -1,5 +1,5 @@
 use olem_host::{
-    InstallOptions, install_agy, install_claude, install_codex, install_dsh,
+    InstallOptions, install_agy, install_claude, install_codex, install_dsh, install_pi,
     tool_definitions_for_mode,
 };
 use olem_proto::OlemMode;
@@ -443,6 +443,36 @@ async fn all_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
         "expected --host dsh in args: {d_args:?}"
     );
     verify_host_mcp_five_tools("dsh", &d_bin, &d_args, &dsh_repo).await;
+
+    // 5. Pi Coding Agent installed config -> spawn & test all 5 tools
+    let pi_repo = dir.path().join("ws-pi");
+    create_demo_repo(&pi_repo);
+    install_pi(&InstallOptions {
+        target_dir: pi_repo.clone(),
+        olem_binary: olem_bin.clone(),
+        repo_root: pi_repo.clone(),
+        mode: OlemMode::Full,
+        dry_run: false,
+    })
+    .unwrap();
+    let pi_mcp: Value =
+        serde_json::from_str(&fs::read_to_string(pi_repo.join(".pi/mcp.json")).unwrap()).unwrap();
+    assert_eq!(
+        pi_mcp["mcpServers"]["olem"]["exposure"].as_str(),
+        Some("direct")
+    );
+    let p_bin = pi_mcp["mcpServers"]["olem"]["command"].as_str().unwrap();
+    let p_args: Vec<String> = pi_mcp["mcpServers"]["olem"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        p_args.iter().any(|a| a == "pi"),
+        "expected --host pi in args: {p_args:?}"
+    );
+    verify_host_mcp_five_tools("pi", p_bin, &p_args, &pi_repo).await;
 }
 
 #[test]
@@ -532,4 +562,106 @@ fn antigravity_pre_invocation_compact_flow_and_codex_exec_slice_cli() {
         serde_json::from_slice(&slice_out.stdout).expect("valid ProgramSlice JSON");
     assert_eq!(slice_val["enclosing_symbol"], "calc");
     assert!(slice_val["lines"].as_array().unwrap().len() >= 4);
+}
+
+#[test]
+fn pi_hooks_handle_session_start_lowercase_bash_rewrite_clear_reads_and_compact() {
+    let olem_bin = resolve_olem_bin();
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("pi-hook-repo");
+    create_demo_repo(&root);
+
+    let repo_id = olem_proto::discover_repo(&root);
+    fs::create_dir_all(repo_id.olem_data_dir()).unwrap();
+    fs::write(
+        repo_id.continuity_path(),
+        "apply committed src/dto.rs\nverify passed affected\n",
+    )
+    .unwrap();
+
+    let run_pi_hook = |event: &str, stdin_json: &str| -> String {
+        let mut child = Command::new(&olem_bin)
+            .args(["hook", event, "--host", "pi"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let stdin = child.stdin.as_mut().unwrap();
+            stdin.write_all(stdin_json.as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "hook {event} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+
+    // 1. SessionStart emits hookSpecificOutput.additionalContext with L0 map
+    let start_out = run_pi_hook(
+        "session-start",
+        &json!({ "cwd": root.to_string_lossy(), "session_id": "pi-sess-1" }).to_string(),
+    );
+    let start_val: Value = serde_json::from_str(&start_out).unwrap();
+    let l0 = start_val["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("expected SessionStart additionalContext for Pi");
+    assert!(l0.contains("[olem L0 map]"));
+
+    // 2. PreToolUse with Pi's lowercase `tool_name: "bash"` rewrites `cargo test`
+    let rewrite_out = run_pi_hook(
+        "pre-tool-use",
+        &json!({
+            "cwd": root.to_string_lossy(),
+            "tool_name": "bash",
+            "tool_input": { "command": "cargo test --lib" }
+        })
+        .to_string(),
+    );
+    let rewrite_val: Value = serde_json::from_str(&rewrite_out).unwrap();
+    let updated_cmd = rewrite_val["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .expect("expected rewritten bash command for Pi");
+    assert!(updated_cmd.contains("exec --root"));
+    assert!(updated_cmd.ends_with("-- cargo test --lib"));
+
+    // 3. ClearReads (Pi /tree branch switch) must NOT arm compact_flag
+    let clear_out = run_pi_hook(
+        "clear-reads",
+        &json!({ "cwd": root.to_string_lossy(), "session_id": "pi-sess-1" }).to_string(),
+    );
+    assert_eq!(clear_out, "{}");
+    assert!(
+        !repo_id.compact_flag_path().exists(),
+        "clear-reads must not arm post-compact continuity flag"
+    );
+
+    // 4. PreCompact + compact SessionStart injects continuity digest
+    let pc_out = run_pi_hook(
+        "pre-compact",
+        &json!({ "cwd": root.to_string_lossy(), "session_id": "pi-sess-1" }).to_string(),
+    );
+    assert_eq!(pc_out, "{}");
+    assert!(repo_id.compact_flag_path().exists());
+
+    let compact_start = run_pi_hook(
+        "session-start",
+        &json!({
+            "cwd": root.to_string_lossy(),
+            "session_id": "pi-sess-1",
+            "source": "compact"
+        })
+        .to_string(),
+    );
+    let compact_val: Value = serde_json::from_str(&compact_start).unwrap();
+    let ctx = compact_val["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("expected post-compact additionalContext for Pi");
+    assert!(ctx.contains("[olem continuity digest]"));
+    assert!(ctx.contains("apply committed src/dto.rs"));
+    assert!(!repo_id.compact_flag_path().exists());
 }

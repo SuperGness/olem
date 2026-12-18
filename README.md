@@ -147,6 +147,7 @@ Cargo 工作区由 **9 个职责正交的 Crate** 组成，静态链接 SQLite�
 | **Codex CLI** | `.codex/config.toml`、`.codex/hooks.json`、`AGENTS.md`（全局另含 `skills/olem/SKILL.md`） | 注册 MCP 服务与 `SessionStart` / `PreCompact` 生命周期 Hook；同时提供 `olem exec`（日志蒸馏）与 `olem exec-slice`（报错行逆向切片）作为命令行补充入口 |
 | **Google Antigravity** | `plugins/olem/` 原生插件包（`plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md`） | 按工具频次声明 Eager / Lazy 加载策略；`SessionStart` 与 `PreInvocation` Hook 自动识别 `/compact` 重置读去重账本并注入连续性进度摘要；检测到二进制热更新时空闲进程平滑退出 |
 | **DeepSeek Harness** | `.dsh/olem.patch.yml`、`.dsh/skills/olem/SKILL.md`、`AGENTS.md`（可选 `--dsh-profile`） | 通过 MCP `initialize.instructions` 原生注入 `L0` 项目地图；写入用户 Profile 时完整保留原有 YAML 注释与 `!!js` 自定义标签 |
+| **Pi Coding Agent** | `.pi/mcp.json`、`.pi/APPEND_SYSTEM.md`、`.pi/extensions/olem.ts`（全局为 `~/.pi/agent/` 下的 `mcp.json`、`AGENTS.md`、`extensions/olem.ts`） | MCP 条目设置 `exposure: "direct"` 直接暴露工具；受管扩展在会话启动与压缩后注入 `L0` 地图和连续性摘要，`/tree`、`/fork` 等分支切换时清空读去重账本，并改写 `bash` 中的测试命令；仓库级配置需在 Pi 中授予 Project Trust 后生效 |
 
 所有安装与卸载流程均采用**幂等事务化设计**：仅增删改 Olem 受管区块与条目，修改前自动创建 `.olem.bak` 备份，任一步骤异常时按逆序原子回滚，并支持 `--dry-run` 预演全部文件变更。
 

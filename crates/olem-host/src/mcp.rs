@@ -5729,7 +5729,7 @@ impl OlemMcpServer {
                         || text.contains("=== Slice ")
                         || text.contains("=== Outline "));
                 if can_attach_l0
-                    && matches!(self.host, HostKind::Codex)
+                    && matches!(self.host, HostKind::Codex | HostKind::Pi)
                     && matches!(name, "olem_explore" | "olem_verify")
                     && {
                         let key = olem_proto::normalize_canon_path(&l0_root);
@@ -5764,6 +5764,8 @@ fn detect_host_session_id() -> Option<String> {
     [
         "CLAUDE_SESSION_ID",
         "ANTIGRAVITY_CONVERSATION_ID",
+        "PI_SESSION_ID",
+        "PI_SESSION_FILE",
         "OLEM_SESSION_ID",
     ]
     .into_iter()
