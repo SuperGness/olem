@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Olem · 少读一半代码，照样改对</title>
-  <meta name="description" content="Olem 是用 Rust 编写的单文件程序，以 MCP 服务接入 Claude Code、Codex CLI、Antigravity 与 DeepSeek Harness，提供批量检索、调用链分析、带语法检查的多文件编辑和隔离测试。">
+  <meta name="description" content="Olem 是用 Rust 编写的单文件程序，以 MCP 服务接入 Claude Code、Codex CLI、Antigravity、DeepSeek Harness 与 Pi Coding Agent，提供批量检索、调用链分析、带语法检查的多文件编辑和隔离测试。">
   <meta property="og:title" content="Olem · AI 编程工具的本地代码引擎">
   <meta property="og:description" content="4 个宿主、9 个场景、360 次运行的 A/B 实测：288 个指标格中 172 格显著更好、0 格更差，包括不利结果。">
   <meta name="theme-color" content="#06090e">
@@ -78,7 +78,7 @@
       <div class="wrap hero-inner">
         <p class="tag"><i></i><span data-scramble>LOCAL CODE ENGINE FOR AI AGENTS</span><em id="hero-meta">开源 · Rust</em></p>
         <h1 class="hero-title" aria-label="少读一半代码，照样改对。"><span class="ln" aria-hidden="true"><span class="ch" style="--c:0">少</span><span class="ch" style="--c:1">读</span><span class="ch" style="--c:2">一</span><span class="ch" style="--c:3">半</span><span class="ch" style="--c:4">代</span><span class="ch" style="--c:5">码</span><span class="ch" style="--c:6">，</span></span><span class="ln" aria-hidden="true"><span class="ch" style="--c:7">照</span><span class="ch" style="--c:8">样</span><mark><span class="ch" style="--c:9">改</span><span class="ch" style="--c:10">对</span></mark><span class="ch" style="--c:11">。</span></span></h1>
-        <p class="lede">Olem 是一个 Rust 写的单文件程序，以 MCP 服务接入 Claude Code、Codex CLI、Antigravity 和 DeepSeek Harness。批量检索、调用链分析、带语法检查的多文件编辑、隔离测试，都在本地完成。</p>
+        <p class="lede">Olem 是一个 Rust 写的单文件程序，以 MCP 服务接入 Claude Code、Codex CLI、Antigravity、DeepSeek Harness 和 Pi Coding Agent。批量检索、调用链分析、带语法检查的多文件编辑、隔离测试，都在本地完成。</p>
         <div class="hero-cta">
           <button class="cmd-btn" type="button" data-magnetic data-copy="npx -y @olemer/cli setup" aria-label="复制安装命令">
             <span class="prompt">$</span><code>npx -y @olemer/cli setup</code>
@@ -475,6 +475,17 @@ args = ["mcp"]
 <b>    instructions: L0 map</b></pre>
             <p class="host-stat" data-stat></p>
           </article>
+          <article class="host" data-reveal data-host="pi">
+            <h3>Pi Coding Agent</h3>
+            <p class="host-files"><code>.pi/mcp.json</code> · <code>.pi/APPEND_SYSTEM.md</code> · 扩展</p>
+            <p>直接暴露 Olem MCP 工具；Pi 扩展在会话启动、压缩和分支切换时维护项目地图与会话状态，也可改写测试命令。仓库级配置需在 Pi 中授予 Project Trust。</p>
+            <pre class="host-file">"olem": {
+  "command": "olem",
+  "args": ["mcp"],
+  <b>"exposure": "direct"</b>
+}</pre>
+            <p class="host-stat"><span>已支持安装与卸载 · 暂未纳入 A/B 实测</span></p>
+          </article>
         </div>
 
         <div class="block" id="arch">
@@ -490,7 +501,7 @@ args = ["mcp"]
             <div class="crate" data-reveal><code>olem-edit</code><span>符号与块替换、语法检查、fsync 事务日志与恢复</span></div>
             <div class="crate" data-reveal><code>olem-verify</code><span>写时复制快照、Seatbelt / Landlock 写保护、变异测试</span></div>
             <div class="crate" data-reveal><code>olem-sandbox</code><span>TS 类型擦除转译、独立 QuickJS Worker、内存配额与超时</span></div>
-            <div class="crate" data-reveal><code>olem-host</code><span>多工作树守护进程、MCP 服务、四个宿主的安装器</span></div>
+            <div class="crate" data-reveal><code>olem-host</code><span>多工作树守护进程、MCP 服务、五个宿主的安装器</span></div>
             <div class="crate" data-reveal><code>olem-cli</code><span>守护进程、MCP、Hook 与命令行入口，<code>olem gain</code> 统计面板</span></div>
           </div>
         </div>

@@ -10,7 +10,7 @@
 
 [![Version](https://img.shields.io/badge/Version-v0.1.6-3CCF7F)](Cargo.toml)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024_Edition_(1.96%2B)-F74C00?logo=rust)](Cargo.toml)
-[![Hosts](https://img.shields.io/badge/Hosts-Claude_Code_%7C_Codex_%7C_Antigravity_%7C_DSH-3B82F6)](crates/olem-host/src/installer.rs)
+[![Hosts](https://img.shields.io/badge/Hosts-Claude_Code_%7C_Codex_CLI_%7C_Antigravity_%7C_DSH_%7C_Pi-3B82F6)](crates/olem-host/src/installer.rs)
 [![Benchmark](https://img.shields.io/badge/A%2FB-360_runs_%C2%B7_172%2F288_better_%C2%B7_0_worse-10B981)](#ab-实测结果)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-64748B)](LICENSE)
 
@@ -24,7 +24,7 @@
 
 在原生 AI 编程工作流中，智能体通常依赖碎片化的命令行搜索、逐文件重复读取、无语法保护的文本块替换，以及直接在源码目录裸调 Shell 执行测试。这种交互模式不仅使上下文窗口被重复代码与构建日志迅速耗尽，还容易因遗漏跨文件隐式耦合、写入语法损坏的补丁或污染本地工作树而引发多轮返工。
 
-**Olem** 基于 Rust 2024 构建，编译为**单个零运行时依赖的原生可执行文件**（约 `21.5 MB`）。它通过极简的 stdio MCP 协议（全量 5 工具 Schema 仅 `2,482 B`）、宿主生命周期 Hook 与仓库级 SQLite WAL 守护进程，无缝接入 **Claude Code**、**Codex CLI**、**Google Antigravity** 与 **DeepSeek Harness (`dsh`)**，在本地完成「检索 → 析因 → 编辑 → 验证」的确定性工程闭环。
+**Olem** 基于 Rust 2024 构建，编译为**单个零运行时依赖的原生可执行文件**（约 `21.5 MB`）。它通过极简的 stdio MCP 协议（全量 5 工具 Schema 仅 `2,482 B`）、宿主生命周期 Hook 与仓库级 SQLite WAL 守护进程，无缝接入 **Claude Code**、**Codex CLI**、**Google Antigravity**、**DeepSeek Harness (`dsh`)** 与 **Pi Coding Agent**，在本地完成「检索 → 析因 → 编辑 → 验证」的确定性工程闭环。
 
 | 核心环节 | 工程机制 | 确定性收益 |
 | :--- | :--- | :--- |
@@ -134,7 +134,7 @@ Cargo 工作区由 **9 个职责正交的 Crate** 组成，静态链接 SQLite�
 | `olem-edit` | 原子事务编辑 | 符号级 / 行范围 / 容错块替换、落盘前 Tree-sitter 语法门禁、`fsync` 预写事务日志与崩溃三态恢复 |
 | `olem-verify` | 快照隔离验证 | CoW 快照生命周期管理、Seatbelt / Landlock 写围栏、受影响测试筛选、DAP 栈帧采集、变异测试 |
 | `olem-sandbox` | TS 编排沙箱 | 基于 Tree-sitter 的 TS 类型擦除转译、独立进程 QuickJS 运行时、双层内存配额（`64 MB` / `128 MB`）与两级超时回收 |
-| `olem-host` | 守护进程与宿主适配 | 多工作树共享守护进程、跨仓库动态路由 MCP 服务、四宿主事务化安装器与冲突扫描 |
+| `olem-host` | 守护进程与宿主适配 | 多工作树共享守护进程、跨仓库动态路由 MCP 服务、五宿主事务化安装器与冲突扫描 |
 | `olem-cli` | 统一命令行入口 | Daemon / MCP / Hook / CLI 直调调度、交互式 `setup` 向导、`doctor` 健康诊断与 `gain` 双层遥测面板 |
 
 ---
@@ -185,7 +185,7 @@ irm https://raw.githubusercontent.com/SuperGness/olem/main/install.ps1 | iex
 
 ```bash
 olem doctor                                   # 全面自检 PATH、MCP Schema 预算、宿主配置与守护进程健康度
-olem setup --host agy,claude --mode full      # 为指定宿主配置用户级全局接入（启用 --global 动态路由）
+olem setup --host pi,claude --mode full      # 为指定宿主配置用户级全局接入（启用 --global 动态路由）
 olem install --host claude --target-dir .     # 仅接入当前仓库（适合写入版本库供团队共享），支持 --dry-run
 olem uninstall --host claude                  # 从指定宿主无损移除 Olem 条目，完整保留用户原有配置
 olem update                                   # 校验 SHA-256 自升级二进制，并同步刷新已接入宿主的受管规则

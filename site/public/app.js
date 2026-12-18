@@ -360,7 +360,7 @@ const SECTION_CMDS = [
   ["#features", "五个 MCP 工具", "explore · impact · apply · verify · code_mode", "tools mcp gongju"],
   ["#safety", "凭据与确定性检查", "S5 假凭据 · 安全审计 · 边界隔离", "safety firewall anquan"],
   ["#determinism", "确定性检查", "M1–M8 与扩展可靠性", "determinism micro queding"],
-  ["#hosts", "支持的宿主", "Claude Code · Codex · Antigravity · DSH", "hosts suzhu"],
+  ["#hosts", "支持的宿主", "Claude Code · Codex CLI · Antigravity · DSH · Pi", "hosts suzhu"],
   ["#arch", "代码结构", "九个 crate", "arch crate jiegou"],
   ["#install", "安装", "npm · curl · PowerShell · Homebrew · Cargo", "install anzhuang"],
   ["#method", "测试方法", "被测对象与测试矩阵", "method fangfa"],
@@ -1387,11 +1387,12 @@ function initTerm() {
   let mode = "", gen = 0, seen = false;
   const lines = () => [
     ["hi", `Olem Setup (v${setupVersion}, mode=${mode || "full"})`],
-    ["", "◇  Selected tools: Claude Code, Codex CLI, Google Antigravity, DeepSeek Harness"],
+    ["", "◇  Selected tools: Claude Code, Codex CLI, Google Antigravity, DeepSeek Harness, Pi"],
     ["ok", "  [OK] Claude Code"],
     ["ok", "  [OK] Codex CLI"],
     ["ok", "  [OK] Google Antigravity"],
     ["ok", "  [OK] DeepSeek Harness"],
+    ["ok", "  [OK] Pi Coding Agent"],
     ["", "运行 olem doctor 检查安装结果"],
   ];
   const cmdText = () => "$ olem setup" + (mode && ` --mode ${mode}`);
