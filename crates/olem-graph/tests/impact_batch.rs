@@ -41,6 +41,53 @@ fn lines(r: ImpactResponse) -> Vec<usize> {
 }
 
 #[test]
+fn short_alias_cannot_expand_a_qualified_query_into_another_namespace() {
+    use olem_proto::{CsrSemanticGraph, SegmentedSemanticGraph, impact_query::first_hop_callers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut snap = snapshot();
+    let edges = &mut Arc::make_mut(&mut snap).edges;
+    for (edge, symbol) in edges.iter_mut().zip([
+        "A::run",
+        "alpha::A::run",
+        "beta::A::run",
+        "A.run.",
+        "run",
+        "alpha.A.run",
+    ]) {
+        edge.to_symbol = symbol.into();
+        if !edge.to_file.is_empty() {
+            edge.to_file = "services.rs".into();
+        }
+    }
+    let query = ["alpha::A::run".into()];
+    let expected = [1, 2, 4, 6];
+    let result = analyze_impact_shared(
+        dir.path(),
+        std::slice::from_ref(&snap),
+        &[],
+        &query,
+        &[],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(lines(result), expected);
+
+    let graph = CsrSemanticGraph::from_snapshots([snap.as_ref()]);
+    assert_eq!(
+        first_hop_callers(&graph, &query, &[]),
+        expected.map(|line| ("client.rs".into(), format!("caller{}", line - 1)))
+    );
+    let (segmented, _) = SegmentedSemanticGraph::build_and_encode_snapshot(&snap);
+    let subset = segmented.query_impact_subgraph("wt", "rust", "", "", &query, &[], &[]);
+    assert_eq!(
+        subset.edges.iter().map(|e| e.from_line).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
 fn batch_scope_keeps_unresolved_calls_and_excludes_sibling_directories() {
     let dir = tempfile::tempdir().unwrap();
     let snap = [snapshot()];

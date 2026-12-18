@@ -1700,7 +1700,9 @@ impl SegmentedSemanticGraph {
                 };
                 if matches_target {
                     let symbol = arena.sym_str(ex.sym_id);
-                    seeds.insert(symbol);
+                    if !has_symbols {
+                        seeds.insert(symbol);
+                    }
                     traits.insert_trait_target(symbol);
                 } else if !seg_in_extra {
                     continue;
@@ -1710,25 +1712,6 @@ impl SegmentedSemanticGraph {
                     &seg.file_path,
                     ex,
                 ));
-            }
-        }
-
-        if has_symbols {
-            let mut matched_syms = Vec::new();
-            for tail in seeds.tails() {
-                for &key in self.rev_tail_edges(arena, tail) {
-                    let edge = self.edge_at(key);
-                    if in_file_scope(edge.to_file) {
-                        let sym = arena.sym_str(edge.to_sym);
-                        if seeds.matches(sym) {
-                            matched_syms.push(sym);
-                        }
-                    }
-                }
-            }
-            for sym in matched_syms {
-                seeds.insert(sym);
-                traits.insert_trait_target(sym);
             }
         }
 

@@ -1,5 +1,5 @@
 //! Shared matching rules for full graphs and persisted impact candidates.
-use crate::{CsrSemanticGraph, EdgeKind, norm_rel_path, symbol_tail_name};
+use crate::{CsrSemanticGraph, EdgeKind, norm_rel_path};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[inline]
@@ -20,66 +20,21 @@ pub fn normalized_targets(paths: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn split_sym_segments(s: &str) -> Vec<&str> {
-    s.trim()
-        .split('.')
-        .flat_map(|part| part.split("::"))
-        .filter(|seg| !seg.is_empty())
-        .collect()
+fn reversed_parts(symbol: &str) -> impl Iterator<Item = &str> {
+    symbol
+        .trim()
+        .rsplit('.')
+        .flat_map(|s| s.rsplit("::"))
+        .filter(|s| !s.is_empty())
 }
 
-fn symbol_matches(edge_sym: &str, query: &str) -> bool {
-    let e = edge_sym.trim();
-    let q = query.trim();
-    if e.is_empty() || q.is_empty() {
-        return false;
-    }
-    if e == q {
-        return true;
-    }
-    let e_tail = symbol_tail_name(e);
-    let q_tail = symbol_tail_name(q);
-    if !e_tail.is_empty() && !q_tail.is_empty() && e_tail != q_tail {
-        return false;
-    }
-    if !q.contains("::") && !q.contains('.') && !e_tail.is_empty() {
-        return e_tail == q;
-    }
-
-    let e_segs = split_sym_segments(e);
-    let q_segs = split_sym_segments(q);
-    if e_segs.is_empty() || q_segs.is_empty() {
-        return false;
-    }
-    if e_segs == q_segs {
-        return true;
-    }
-    if q_segs.len() == 1 {
-        // Unqualified query matches exact bare symbol or trailing method/member name
-        return e_segs.last() == Some(&q_segs[0]);
-    }
-    // Qualified query (e.g. `A::run` or `crate::a::A::run`):
-    // NEVER strip the qualifier to compare bare tails (so `A::run` never matches `B::run`!).
-    if e_segs.ends_with(&q_segs) {
-        return true;
-    }
-    // Allow fully-qualified query (`crate::a::A::run`) to match type-qualified edge (`A::run`),
-    // only when the edge itself carries a qualifier (`e_segs.len() >= 2`).
-    e_segs.len() >= 2 && q_segs.ends_with(&e_segs)
-}
-
-fn symbol_match_key(symbol: &str) -> &str {
-    let tail = symbol_tail_name(symbol);
-    if tail.is_empty() {
-        split_sym_segments(symbol).last().copied().unwrap_or("")
-    } else {
-        tail
-    }
-}
-
+/// A reverse trie borrows the query names. Looking up a method visits only its
+/// own qualifiers, even if thousands of unrelated types implement that method.
 #[derive(Default)]
 pub struct SymbolQueries<'a> {
-    by_tail: HashMap<&'a str, HashSet<&'a str>>,
+    by_tail: HashMap<&'a str, usize>,
+    qualifiers: HashMap<(usize, &'a str), usize>,
+    terminal: Vec<bool>,
 }
 
 impl<'a> SymbolQueries<'a> {
@@ -88,10 +43,20 @@ impl<'a> SymbolQueries<'a> {
     }
 
     pub fn insert(&mut self, symbol: &'a str) {
-        self.by_tail
-            .entry(symbol_match_key(symbol))
-            .or_default()
-            .insert(symbol);
+        let mut parts = reversed_parts(symbol);
+        let tail = parts.next().unwrap_or(symbol.trim());
+        let mut new_node = || {
+            self.terminal.push(false);
+            self.terminal.len() - 1
+        };
+        let mut node = *self.by_tail.entry(tail).or_insert_with(&mut new_node);
+        for part in parts {
+            node = *self
+                .qualifiers
+                .entry((node, part))
+                .or_insert_with(&mut new_node);
+        }
+        self.terminal[node] = true;
     }
 
     pub fn insert_trait_target(&mut self, symbol: &'a str) {
@@ -112,14 +77,24 @@ impl<'a> SymbolQueries<'a> {
     }
 
     pub fn matches(&self, symbol: &str) -> bool {
-        !symbol.trim().is_empty()
-            && self
-                .by_tail
-                .get(symbol_match_key(symbol))
-                .is_some_and(|queries| {
-                    queries.contains(symbol)
-                        || queries.iter().any(|query| symbol_matches(symbol, query))
-                })
+        let mut parts = reversed_parts(symbol);
+        let tail = parts.next().unwrap_or(symbol.trim());
+        let Some(&root) = self.by_tail.get(tail) else {
+            return false;
+        };
+        let mut node = root;
+        for part in parts {
+            if self.terminal[node] {
+                return true;
+            }
+            let Some(&child) = self.qualifiers.get(&(node, part)) else {
+                return false;
+            };
+            node = child;
+        }
+        // A shorter edge may omit the module, but never the type. A::run
+        // matches crate::A::run in either direction. A bare run is ambiguous.
+        node != root || (!tail.is_empty() && self.terminal[root])
     }
 }
 
@@ -144,93 +119,101 @@ pub fn matching_trait_edges(csr: &CsrSemanticGraph, queries: &SymbolQueries<'_>)
     matched
 }
 
-/// Discover 1-hop caller `(file, symbol)` pairs matching the exact scope and
-/// symbol rules of `olem-graph`'s impact analysis using O(1) CSR reverse indices.
+pub struct FirstHop<'a> {
+    pub files: BTreeSet<&'a str>,
+    pub symbols: BTreeSet<&'a str>,
+    pub edges: Vec<u32>,
+}
+
+/// Resolve the same first hop for local analysis and cross-language expansion.
+/// Keep the request immutable. A shorter matching name is evidence for one
+/// edge, not permission to search for that name in other namespaces.
+pub fn first_hop<'a>(
+    csr: &'a CsrSemanticGraph,
+    paths: &'a [String],
+    queries: &SymbolQueries<'_>,
+) -> FirstHop<'a> {
+    let scope: HashSet<_> = paths.iter().map(|p| p.trim_end_matches('/')).collect();
+    let in_scope = |file: &str| paths.is_empty() || path_in_scope(&scope, file);
+    let mut files: BTreeSet<_> = paths.iter().map(String::as_str).collect();
+    let mut symbols = BTreeSet::new();
+    let mut edges = Vec::new();
+    let paths_only = queries.is_empty() && !paths.is_empty();
+    let mut exports = SymbolQueries::default();
+    for exp in &csr.exports {
+        let file = csr.arena.file_str(exp.file);
+        let symbol = csr.arena.sym_str(exp.sym);
+        if in_scope(file) && (paths_only || queries.matches(symbol)) {
+            files.insert(file);
+            symbols.insert(symbol);
+            if paths_only {
+                exports.insert(symbol);
+            }
+        }
+    }
+
+    if paths_only {
+        files.extend(csr.arena.files_in_scope(&scope));
+        // Explicit files first, followed by directory descendants in path order.
+        for file in paths
+            .iter()
+            .map(|p| p.trim_end_matches('/'))
+            .chain(files.iter().copied().filter(|f| !scope.contains(f)))
+        {
+            edges.extend_from_slice(csr.rev_file_edges_by_name(file));
+        }
+    }
+    let by_name = if paths_only { &exports } else { queries };
+    let start = edges.len();
+    for tail in by_name.tails() {
+        for &id in csr.rev_tail_edges_by_name(tail) {
+            let edge = csr.edges[id as usize];
+            let file = csr.arena.file_str(edge.to_file);
+            let symbol = csr.arena.sym_str(edge.to_sym);
+            // File lookups already covered resolved edges in a path-only query.
+            if !file.is_empty() && (paths_only || !in_scope(file)) {
+                continue;
+            }
+            if by_name.matches(symbol) {
+                edges.push(id);
+                if !file.is_empty() {
+                    files.insert(file);
+                }
+                if in_scope(file) {
+                    symbols.insert(symbol);
+                }
+            }
+        }
+    }
+    edges[start..].sort_unstable();
+    FirstHop {
+        files,
+        symbols,
+        edges,
+    }
+}
+
 pub fn first_hop_callers(
     csr: &CsrSemanticGraph,
     symbols: &[String],
     paths: &[String],
 ) -> Vec<(String, String)> {
-    let target_paths = normalized_targets(paths);
-    let target_path_set: HashSet<&str> = target_paths
-        .iter()
-        .map(|p| p.trim_end_matches('/'))
-        .collect();
-    let in_scope = |file: &str| target_paths.is_empty() || path_in_scope(&target_path_set, file);
-    let target_symbols: Vec<&str> = symbols
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if target_paths.is_empty() && target_symbols.is_empty() {
-        return Vec::new();
+    let mut queries = SymbolQueries::default();
+    for symbol in symbols.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        queries.insert(symbol);
     }
-    let mut target_symbol_queries = SymbolQueries::default();
-    for &symbol in &target_symbols {
-        target_symbol_queries.insert(symbol);
-    }
-
-    let mut seed_files: HashSet<&str> = target_paths.iter().map(String::as_str).collect();
-    if target_symbols.is_empty() && !target_paths.is_empty() {
-        seed_files.extend(csr.arena.files_in_scope(&target_path_set));
-    }
-
-    let mut by_file: HashMap<&str, SymbolQueries<'_>> = HashMap::new();
-    let mut scoped_all = SymbolQueries::default();
-
-    for ex in &csr.exports {
-        let exp_file = csr.arena.file_str(ex.file);
-        let exp_sym = csr.arena.sym_str(ex.sym);
-        if in_scope(exp_file)
-            && ((!target_paths.is_empty() && target_symbols.is_empty())
-                || target_symbol_queries.matches(exp_sym))
-        {
-            seed_files.insert(exp_file);
-            by_file.entry(exp_file).or_default().insert(exp_sym);
-            scoped_all.insert(exp_sym);
-        }
-    }
-
-    for tail in target_symbol_queries.tails() {
-        for &eid in csr.rev_tail_edges_by_name(tail) {
-            let edge = csr.edges[eid as usize];
-            let sym = csr.arena.sym_str(edge.to_sym);
-            let file = csr.arena.file_str(edge.to_file);
-            if target_symbol_queries.matches(sym) && in_scope(file) && !file.is_empty() {
-                seed_files.insert(file);
-                by_file.entry(file).or_default().insert(sym);
-                scoped_all.insert(sym);
-            }
-        }
-    }
-
-    let mut edge_ids = HashSet::new();
-    if target_symbols.is_empty() {
-        for &tp in &seed_files {
-            edge_ids.extend(csr.rev_file_edges_by_name(tp).iter().copied());
-        }
-    }
-    for tail in target_symbol_queries.tails().chain(scoped_all.tails()) {
-        edge_ids.extend(csr.rev_tail_edges_by_name(tail).iter().copied());
-    }
-
     let mut callers = BTreeSet::new();
-    for eid in edge_ids {
-        let ce = csr.edges[eid as usize];
-        let to_f = csr.arena.file_str(ce.to_file);
-        let to_sym = csr.arena.sym_str(ce.to_sym);
-        let hits_path = target_symbols.is_empty() && seed_files.contains(to_f);
-        let hits_sym = (to_f.is_empty() && scoped_all.matches(to_sym))
-            || by_file.get(to_f).is_some_and(|q| q.matches(to_sym))
-            || ((to_f.is_empty() || in_scope(to_f)) && target_symbol_queries.matches(to_sym));
-        if hits_path || hits_sym {
-            callers.insert((
-                csr.arena.file_str(ce.from_file).to_owned(),
-                csr.arena.sym_str(ce.from_sym).to_owned(),
-            ));
-        }
+    for id in first_hop(csr, &normalized_targets(paths), &queries).edges {
+        let edge = csr.edges[id as usize];
+        callers.insert((
+            csr.arena.file_str(edge.from_file),
+            csr.arena.sym_str(edge.from_sym),
+        ));
     }
-    callers.into_iter().collect()
+    callers
+        .into_iter()
+        .map(|(f, s)| (f.to_owned(), s.to_owned()))
+        .collect()
 }
 
 /// Use the smaller reverse index per caller file. Both branches must enforce

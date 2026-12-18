@@ -1,6 +1,6 @@
 use anyhow::Result;
 use olem_proto::impact_query::{
-    SymbolQueries, matching_trait_edges, normalized_targets, path_in_scope, second_hop_edges,
+    SymbolQueries, first_hop, matching_trait_edges, normalized_targets, path_in_scope, second_hop_edges,
 };
 use olem_proto::{
     CsrSemanticGraph, DecodedFile, EdgeKind, EdgeSource, ExportedSymbolSig, GrammarId,
@@ -35,30 +35,6 @@ fn norm_path_cow(p: &str) -> Cow<'_, str> {
         Cow::Borrowed(p)
     } else {
         Cow::Owned(norm_rel_path(p))
-    }
-}
-
-#[derive(Default)]
-struct ScopedSymbolQueries<'a> {
-    by_file: HashMap<&'a str, SymbolQueries<'a>>,
-    unscoped: SymbolQueries<'a>,
-    scoped_all: SymbolQueries<'a>,
-}
-
-impl<'a> ScopedSymbolQueries<'a> {
-    fn insert(&mut self, file: Option<&'a str>, symbol: &'a str) {
-        if let Some(file) = file {
-            self.scoped_all.insert(symbol);
-            self.by_file.entry(file).or_default().insert(symbol);
-        } else {
-            self.unscoped.insert(symbol);
-        }
-    }
-
-    fn matches(&self, file: &str, symbol: &str) -> bool {
-        (file.is_empty() && self.scoped_all.matches(symbol))
-            || self.by_file.get(file).is_some_and(|q| q.matches(symbol))
-            || self.unscoped.matches(symbol)
     }
 }
 
@@ -441,97 +417,20 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         seen_synth: HashSet::new(),
     };
 
-    // Resolve seed files and file-scoped seed symbols from request + exports so same-name exports
-    // in unrelated files never cross-bleed. Explicit `target_paths` are NEVER stripped even if a
-    // private/unreferenced symbol has 0 exports and 0 incoming edges in that path!
-    let mut seed_files: BTreeSet<String> = target_paths.iter().cloned().collect();
-    let mut seed_symbols: BTreeSet<String> = target_symbols.iter().map(|s| s.to_string()).collect();
-    // Keep explicit paths and symbols independent. Only resolved aliases need per-file scope.
-    let mut scoped_seeds = BTreeSet::new();
-    if target_symbols.is_empty() && !target_paths.is_empty() {
-        seed_files.extend(
-            csr.arena
-                .files_in_scope(&target_path_set)
-                .into_iter()
-                .map(str::to_owned),
-        );
-    }
-
-    for exp in &all_exports {
-        let exp_file = norm_path_cow(&exp.file);
-        if in_scope(&exp_file)
-            && ((!target_paths.is_empty() && target_symbols.is_empty())
-                || target_symbol_queries.matches(&exp.symbol))
-        {
-            seed_files.insert(exp_file.as_ref().to_string());
-            seed_symbols.insert(exp.symbol.clone());
-            scoped_seeds.insert((Some(exp_file.into_owned()), exp.symbol.clone()));
-        }
-    }
-    for tail in target_symbol_queries.tails() {
-        for &edge_id in csr.rev_tail_edges_by_name(tail) {
-            let edge = csr.edges[edge_id as usize];
-            let symbol = csr.arena.sym_str(edge.to_sym);
-            let file = csr.arena.file_str(edge.to_file);
-            if !target_symbol_queries.matches(symbol) || !in_scope(file) {
-                continue;
-            }
-            let scope = (!file.is_empty()).then(|| {
-                seed_files.insert(file.to_owned());
-                file.to_owned()
-            });
-            seed_symbols.insert(symbol.to_owned());
-            scoped_seeds.insert((scope, symbol.to_owned()));
-        }
-    }
-
-    let mut seed_queries = ScopedSymbolQueries::default();
-    for (file, symbol) in &scoped_seeds {
-        seed_queries.insert(file.as_deref(), symbol);
-    }
-
-    // 1-hop static callers & trait/interface implementors via O(1) CSR slices
-    let mut hop1_symbols: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut hop1_files: BTreeSet<String> = BTreeSet::new();
+    let first = first_hop(csr, &target_paths, &target_symbol_queries);
+    let seed_files: BTreeSet<_> = first.files.into_iter().map(str::to_owned).collect();
+    let seed_symbols: BTreeSet<_> = first.symbols.into_iter()
+        .chain(target_symbols.iter().copied())
+        .map(str::to_owned)
+        .collect();
+    let mut hop1_symbols = BTreeSet::new();
+    let mut hop1_files = BTreeSet::new();
     let mut trait_queries = SymbolQueries::default();
 
-    let mut hop1_seen = BitSet::new(csr.edges.len());
-    let mut hop1_candidates: Vec<u32> = Vec::new();
-    if target_symbols.is_empty() {
-        for tp in target_paths.iter().chain(seed_files.iter()) {
-            for &eid in csr.rev_file_edges_by_name(tp) {
-                if hop1_seen.insert(eid as usize) {
-                    hop1_candidates.push(eid);
-                }
-            }
-        }
-    }
-    let tail_candidates_start = hop1_candidates.len();
-    for tail in target_symbol_queries
-        .tails()
-        .chain(seed_queries.scoped_all.tails())
-        .chain(seed_queries.unscoped.tails())
-    {
-        for &eid in csr.rev_tail_edges_by_name(tail) {
-            if hop1_seen.insert(eid as usize) {
-                hop1_candidates.push(eid);
-            }
-        }
-    }
-    hop1_candidates[tail_candidates_start..].sort_unstable();
-
-    for eid in hop1_candidates {
+    for eid in first.edges {
         let idx = eid as usize;
         let ce = csr.edges[idx];
-        let to_f = csr.arena.file_str(ce.to_file);
         let to_sym = csr.arena.sym_str(ce.to_sym);
-        let hits_path = target_symbols.is_empty() && seed_files.contains(to_f);
-        let hits_sym = seed_queries.matches(to_f, to_sym)
-            || ((to_f.is_empty() || in_scope(to_f)) && target_symbol_queries.matches(to_sym));
-        if !hits_path && !hits_sym {
-            continue;
-        }
-
         let from_f = csr.arena.file_str(ce.from_file);
         let from_sym = csr.arena.sym_str(ce.from_sym);
         if ce.kind() == EdgeKind::ImplementsTrait {
