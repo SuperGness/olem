@@ -1489,7 +1489,7 @@ function initGraph() {
     const v = (k) => s.getPropertyValue(k).trim();
     C = { node: v("--ink-4"), acc: v("--acc"), label: v("--ink-3") };
     const hex = C.acc.replace("#", "");
-    C.rgb = hex.length === 6 ? [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(",") : "60,207,127";
+    C.rgb = hex.length === 6 ? [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(",") : "92,200,255";
     MONO = v("--mono") || "monospace";
   };
   const place = () => {
