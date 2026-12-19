@@ -897,6 +897,9 @@ pub struct VerifyRequest {
     /// Optional opt-in to allow external network access inside the verification sandbox (default: false).
     #[serde(skip_serializing_if = "is_false")]
     pub allow_network: bool,
+    /// Opt in to repository-defined checks from `olem.verify.json` in the frozen snapshot.
+    #[serde(skip_serializing_if = "is_false")]
+    pub rules: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1097,6 +1100,31 @@ pub struct VerifyPhaseTimings {
     pub peak_rss_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyRuleStatus {
+    Passed,
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyRuleResult {
+    pub name: String,
+    pub kind: String,
+    pub status: VerifyRuleStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Commands after template expansion that were actually launched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executed_commands: Vec<String>,
+    /// Test paths resolved in the rule's working directory from the frozen snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyResponse {
     pub passed: bool,
@@ -1119,6 +1147,8 @@ pub struct VerifyResponse {
     pub uncovered_scope: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shell_checks: Vec<ShellCheckResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_results: Vec<VerifyRuleResult>,
     pub raw_bytes: usize,
     pub folded_bytes: usize,
     pub output: String,
@@ -1857,5 +1887,18 @@ mod file_edit_inference_tests {
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn verify_rules_opt_in_defaults_false_and_is_omitted_from_wire() {
+        let legacy: VerifyRequest = serde_json::from_str(r#"{"scope":"full"}"#).unwrap();
+        assert!(!legacy.rules);
+        let encoded = serde_json::to_value(legacy).unwrap();
+        assert!(encoded.get("rules").is_none());
+
+        let enabled: VerifyRequest =
+            serde_json::from_str(r#"{"scope":"full","rules":true}"#).unwrap();
+        assert!(enabled.rules);
+        assert_eq!(serde_json::to_value(enabled).unwrap()["rules"], true);
     }
 }

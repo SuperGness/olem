@@ -16,12 +16,18 @@ const RUNNER_PATH: &str = if cfg!(windows) {
     r#""$OLEM_UNITTEST_DIR/unittest_runner.py""#
 };
 
-fn venv_program(root: &Path, env: &BTreeMap<String, String>, name: &str) -> Option<PathBuf> {
-    let exe = if cfg!(windows) {
-        format!("Scripts/{name}.exe")
-    } else {
-        format!("bin/{name}")
-    };
+const BIN: &str = if cfg!(windows) { "Scripts" } else { "bin" };
+
+fn executable(bin: &Path, name: &str) -> PathBuf {
+    bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+// All entry points use the same search order: project, workspace, caller.
+fn venv_bins(
+    project: &Path,
+    workspace: &Path,
+    env: &BTreeMap<String, String>,
+) -> impl Iterator<Item = PathBuf> + use<> {
     let active = env.get("VIRTUAL_ENV").map(PathBuf::from).or_else(|| {
         if env.contains_key("PATH") {
             None
@@ -29,22 +35,55 @@ fn venv_program(root: &Path, env: &BTreeMap<String, String>, name: &str) -> Opti
             std::env::var_os("VIRTUAL_ENV").map(PathBuf::from)
         }
     });
-    [root.join(".venv"), root.join("venv")]
+    let local = |dir: &Path| [dir.join(".venv"), dir.join("venv")];
+    local(project)
         .into_iter()
-        .chain(active)
-        .map(|dir| dir.join(&exe))
-        .find(|path| path.is_file())
+        .chain(
+            (workspace != project)
+                .then(|| local(workspace))
+                .into_iter()
+                .flatten(),
+        )
+        .chain(active.filter(|path| path.is_absolute()))
+        .map(|dir| dir.join(BIN))
+}
+
+fn venv_bin(project: &Path, workspace: &Path, request: &VerifyRequest) -> Option<PathBuf> {
+    venv_bins(project, workspace, &request.client_env)
+        .find(|bin| executable(bin, "python").is_file() || executable(bin, "pytest").is_file())
+}
+
+fn program(bin: &Path, name: &str) -> String {
+    let exe = executable(bin, name);
+    if name == "pytest" && !exe.is_file() {
+        // Never mix the project's interpreter with another environment's pytest.
+        return format!("{} -m pytest", program(bin, "python"));
+    }
+    let exe = if name == "python3" && !exe.is_file() {
+        executable(bin, "python")
+    } else {
+        exe
+    };
+    quote_shell_arg(&exe.to_string_lossy())
 }
 
 fn python_command(root: &Path, request: &VerifyRequest) -> String {
-    venv_program(root, &request.client_env, "python")
-        .map(|path| quote_shell_arg(&path.to_string_lossy()))
-        .unwrap_or_else(|| PYTHON.to_owned())
+    venv_bin(
+        root,
+        request.worktree_root.as_deref().unwrap_or(root),
+        request,
+    )
+    .map(|bin| program(&bin, "python"))
+    .unwrap_or_else(|| PYTHON.to_owned())
 }
 
 fn pytest_command(root: &Path, request: &VerifyRequest) -> String {
-    if let Some(exe) = venv_program(root, &request.client_env, "pytest") {
-        return quote_shell_arg(&exe.to_string_lossy());
+    if let Some(bin) = venv_bin(
+        root,
+        request.worktree_root.as_deref().unwrap_or(root),
+        request,
+    ) {
+        return program(&bin, "pytest");
     }
     let path = request
         .client_env
@@ -63,8 +102,230 @@ fn pytest_command(root: &Path, request: &VerifyRequest) -> String {
     } else {
         // A module-only installation still works. A missing pytest must
         // surface as a command failure, never a successful partial unittest run.
-        format!("{} -m pytest", python_command(root, request))
+        format!("{PYTHON} -m pytest")
     }
+}
+
+// Only resolve literal executable names. Paths in arguments, script bodies and
+// comments are relative to the snapshot and must stay byte-for-byte unchanged.
+fn unquote(word: &str, windows: bool) -> &str {
+    let quote = if !windows && word.starts_with('\'') {
+        '\''
+    } else {
+        '"'
+    };
+    word.strip_prefix(quote)
+        .and_then(|s| s.strip_suffix(quote))
+        .unwrap_or(word)
+}
+
+// Olem and Python's shlex.quote use different literal escapes for an
+// apostrophe inside a single-quoted path. Do not evaluate shell expansions.
+fn literal_path(word: &str) -> Cow<'_, Path> {
+    let path = unquote(word, cfg!(windows));
+    if cfg!(unix) && word.starts_with('\'') && path.contains('\'') {
+        return Cow::Owned(path.replace(r#"'\''"#, "'").replace(r#"'"'"'"#, "'").into());
+    }
+    Cow::Borrowed(Path::new(path))
+}
+
+const PROGRAMS: [&str; 3] = ["python", "python3", "pytest"];
+
+fn python_name(word: &str, windows: bool) -> Option<(&'static str, Option<&'static str>)> {
+    let word = unquote(word, windows);
+    let normalized;
+    let word = if windows {
+        normalized = word.replace('\\', "/").to_ascii_lowercase();
+        normalized.strip_suffix(".exe").unwrap_or(&normalized)
+    } else {
+        word
+    };
+    let (name, dir) = match word.rsplit_once('/') {
+        None => (word, None),
+        Some((path, name)) => {
+            let path = path.strip_prefix("./").unwrap_or(path);
+            let dir = match (windows, path) {
+                (false, ".venv/bin") | (true, ".venv/scripts") => ".venv",
+                (false, "venv/bin") | (true, "venv/scripts") => "venv",
+                _ => return None,
+            };
+            (name, Some(dir))
+        }
+    };
+    Some((PROGRAMS.into_iter().find(|&exe| name == exe)?, dir))
+}
+
+#[cfg(any(windows, test))]
+fn cmd_programs(command: &str) -> Vec<std::ops::Range<usize>> {
+    // cmd.exe uses double quotes and caret escapes, not Bash quoting.
+    let mut ranges = Vec::new();
+    let mut start = None;
+    let mut quoted = false;
+    let mut next = true;
+    let mut chars = command.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        if !quoted && matches!(ch, '&' | '|' | '(' | ')' | '<' | '>' | ' ' | '\t') {
+            if let Some(from) = start.take() {
+                ranges.push(from..i);
+            }
+            if matches!(ch, '&' | '|' | '(') {
+                next = true;
+            }
+            continue;
+        }
+        if next {
+            start = Some(i);
+            next = false;
+        }
+        if ch == '"' {
+            quoted = !quoted;
+        } else if ch == '^' && !quoted {
+            chars.next();
+        }
+    }
+    if let Some(from) = start {
+        ranges.push(from..command.len());
+    }
+    ranges
+}
+
+#[cfg(windows)]
+use cmd_programs as shell_programs;
+
+#[cfg(not(windows))]
+fn shell_programs(command: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    if let Some(tree) = parse_tree(GrammarId::Bash, command) {
+        olem_graph::outline::walk_preorder(tree.root_node(), |node, _| {
+            if node.kind() == "command"
+                && let Some(name) = node.child_by_field_name("name")
+            {
+                let mut cursor = node.walk();
+                let override_env = node.named_children(&mut cursor).any(|part| {
+                    part.kind() == "variable_assignment"
+                        && part.child_by_field_name("name").is_some_and(|key| {
+                            matches!(&command[key.byte_range()], "PATH" | "VIRTUAL_ENV")
+                        })
+                });
+                if !override_env {
+                    ranges.push(name.byte_range());
+                }
+                return false;
+            }
+            !matches!(node.kind(), "function_definition" | "heredoc_body")
+        });
+    }
+    ranges
+}
+
+// Limit how many summaries can be credited. A name in a path, argument or
+// printed test output does not imply a second invocation. For custom wrappers
+// keep the existing single-summary behavior.
+pub(super) fn test_invocations(command: &str, runner: &str) -> usize {
+    let mut count = 0;
+    for range in shell_programs(command) {
+        let path = literal_path(&command[range.clone()]);
+        let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if runner == "pytest" && name.eq_ignore_ascii_case("pytest") {
+            count += 1;
+        } else if name.eq_ignore_ascii_case("python") || name.eq_ignore_ascii_case("python3") {
+            let mut args = command[range.end..].split_whitespace();
+            for arg in args.by_ref() {
+                if arg == "-m" {
+                    count += usize::from(args.next() == Some(runner));
+                    break;
+                }
+                if !arg.starts_with('-') || matches!(arg, "-c" | "--" | "-") {
+                    break;
+                }
+            }
+        }
+    }
+    count.max(1)
+}
+
+// Follow literal "cd dir && ..." chains inside the workspace. A computed
+// directory or an unsuccessful cd cannot safely select an interpreter.
+fn visit_programs(
+    root: &Path,
+    command: &str,
+    mut visit: impl FnMut(&Path, std::ops::Range<usize>),
+) {
+    let names = shell_programs(command);
+    let mut cwd = root.to_path_buf();
+    for (i, range) in names.iter().enumerate() {
+        let word = &command[range.clone()];
+        if word != "cd" && !(cfg!(windows) && word.eq_ignore_ascii_case("cd")) {
+            visit(&cwd, range.clone());
+            continue;
+        }
+        let Some(next) = names.get(i + 1) else { break };
+        let Some(arg) = command[range.end..next.start].trim_end().strip_suffix("&&") else {
+            break;
+        };
+        let arg = arg.trim();
+        let arg = if cfg!(windows) {
+            arg.split_once(char::is_whitespace)
+                .filter(|(flag, _)| flag.eq_ignore_ascii_case("/d"))
+                .map_or(arg, |(_, dir)| dir)
+        } else {
+            arg.strip_prefix("-- ").unwrap_or(arg)
+        };
+        let path = literal_path(arg.trim());
+        if path.is_absolute() {
+            break;
+        }
+        let Ok(next) = olem_proto::try_normalize_canon_path(&cwd.join(path)) else {
+            break;
+        };
+        if !next.starts_with(root) {
+            break;
+        }
+        cwd = next;
+    }
+}
+
+// A caller can name another project's interpreter without changing directory.
+// Resolve the bin directory, never the executable symlink to the base Python.
+fn workspace_program(root: &Path, cwd: &Path, word: &str) -> Option<(PathBuf, &'static str)> {
+    let path = literal_path(word);
+    let (name, _) = python_name(path.file_name()?.to_str()?, cfg!(windows))?;
+    let dir = path.parent()?;
+    if !olem_proto::paths_eq_platform(Path::new(dir.file_name()?), Path::new(BIN)) {
+        return None;
+    }
+    let bin = olem_proto::try_normalize_canon_path(&cwd.join(dir)).ok()?;
+    (bin.starts_with(root)
+        && bin.parent()?.join("pyvenv.cfg").is_file()
+        && executable(&bin, name).is_file())
+    .then_some((bin, name))
+}
+
+pub(super) fn explicit_commands(root: &Path, request: &VerifyRequest) -> Vec<String> {
+    let mut commands = request.commands.clone();
+    for cmd in &mut commands {
+        let mut edits = Vec::new();
+        visit_programs(root, cmd, |cwd, range| {
+            let word = &cmd[range.clone()];
+            let selected = match python_name(word, cfg!(windows)) {
+                Some((name, None)) => venv_bin(cwd, root, request).map(|bin| (bin, name)),
+                Some((name, Some(dir))) => {
+                    let bin = cwd.join(dir).join(BIN);
+                    executable(&bin, name).is_file().then_some((bin, name))
+                }
+                None => workspace_program(root, cwd, word),
+            };
+            if let Some((bin, name)) = selected {
+                edits.push((range, program(&bin, name)));
+            }
+        });
+        for (range, resolved) in edits.into_iter().rev() {
+            cmd.replace_range(range, &resolved);
+        }
+    }
+    commands
 }
 
 #[derive(Default)]
@@ -386,15 +647,13 @@ pub(super) fn prepare(
 ) -> Result<Option<TempDirGuard>> {
     let mut runner = None;
     for sub in &plan.subplans {
-        if !matches!(sub.toolchain.as_str(), "unittest" | "pytest") {
+        if !matches!(
+            sub.toolchain.as_str(),
+            "unittest" | "pytest" | "custom-shell"
+        ) {
             continue;
         }
-        let root = sub.work_subdir.as_ref().map(|dir| orig_root.join(dir));
-        allow_environment(
-            sandbox,
-            root.as_deref().unwrap_or(orig_root),
-            &sub.toolchain,
-        );
+        allow_environment(sandbox, &sub.exec_dir(orig_root), orig_root, &sub.commands);
         if sub.toolchain != "unittest" {
             continue;
         }
@@ -420,20 +679,181 @@ pub(super) fn prepare(
     Ok(runner)
 }
 
-// Virtual environments are dependencies, excluded from the source snapshot.
-// Only grant read access to the selected environment, never the source tree.
-pub(super) fn allow_environment(spec: &mut SandboxSpec, root: &Path, toolchain: &str) {
-    let program = |name| venv_program(root, &spec.client_env, name);
-    let exe = match toolchain {
-        "pytest" => program("pytest").or_else(|| program("python")),
-        "unittest" => program("python"),
-        _ => return,
-    };
-    let Some(dir) = exe.as_deref().and_then(Path::parent).and_then(Path::parent) else {
-        return;
-    };
-    if !dir.join("pyvenv.cfg").is_file() {
-        return;
+// Virtual environments stay out of the source snapshot. Only grant read access
+// to environments selected by an actual verification command.
+pub(super) fn allow_environment(
+    spec: &mut SandboxSpec,
+    root: &Path,
+    workspace: &Path,
+    commands: &[String],
+) {
+    for cmd in commands {
+        visit_programs(root, cmd, |cwd, range| {
+            let word = &cmd[range];
+            let bin = venv_bins(cwd, workspace, &spec.client_env)
+                .find(|bin| is_program(word, bin))
+                .or_else(|| workspace_program(workspace, cwd, word).map(|(bin, _)| bin));
+            if let Some(bin) = bin
+                && !spec.python_bins.contains(&bin)
+                && bin.parent().unwrap().join("pyvenv.cfg").is_file()
+            {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                spec.allow_read_directory(bin.parent().unwrap());
+                spec.python_bins.push(bin);
+            }
+        });
     }
-    spec.allow_read_directory(dir);
+}
+
+fn is_program(word: &str, bin: &Path) -> bool {
+    let path = literal_path(word);
+    PROGRAMS.iter().any(|name| {
+        let exe = executable(bin, name);
+        olem_proto::paths_eq_platform(&path, &exe)
+            || (cfg!(windows) && word == quote_shell_arg(&exe.to_string_lossy()))
+    })
+}
+
+// Scope activation to the executable, so a later command in the same shell
+// does not inherit the previous project's PATH.
+#[cfg(not(windows))]
+pub(super) fn activate<'a>(spec: &SandboxSpec, command: &'a str) -> Cow<'a, str> {
+    let mut out = Cow::Borrowed(command);
+    if !spec.python_bins.is_empty() {
+        for range in shell_programs(command).into_iter().rev() {
+            let Some(bin) = spec
+                .python_bins
+                .iter()
+                .find(|bin| is_program(&command[range.clone()], bin))
+            else {
+                continue;
+            };
+            let venv = quote_shell_arg(&bin.parent().unwrap().to_string_lossy());
+            let bin = quote_shell_arg(&bin.to_string_lossy());
+            out.to_mut().insert_str(
+                range.start,
+                &format!(r#"VIRTUAL_ENV={venv} PATH={bin}:"$PATH" "#),
+            );
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+pub(super) fn activate<'a>(
+    spec: &SandboxSpec,
+    command: &'a str,
+    proc: &mut tokio::process::Command,
+) -> Result<Cow<'a, str>> {
+    let mut out = Cow::Borrowed(command);
+    if spec.python_bins.is_empty() {
+        return Ok(out);
+    }
+    let programs = cmd_programs(command);
+    let selected = |word: &str| spec.python_bins.iter().find(|bin| is_program(word, bin));
+    // cmd.exe has no per-command environment assignments. Keep shell operators
+    // in the original shell and forward the program's argv without a second
+    // shell parse. Only the child inherits the selected environment.
+    let [single] = programs.as_slice() else {
+        const LAUNCH: &str = concat!(
+            r#" -I -S -c "import os,subprocess,sys; "#,
+            "d=os.path.dirname(sys.argv[1]); os.environ['VIRTUAL_ENV']=os.path.dirname(d); ",
+            "os.environ['PATH']=d+os.pathsep+os.environ.get('PATH',''); ",
+            r#"sys.exit(subprocess.call(sys.argv[1:]))" "#,
+        );
+        for range in programs.into_iter().rev() {
+            if let Some(bin) = selected(&command[range.clone()]) {
+                let python = program(bin, "python");
+                out.to_mut()
+                    .insert_str(range.start, &format!("{python}{LAUNCH}"));
+            }
+        }
+        return Ok(out);
+    };
+    let Some(bin) = selected(&command[single.clone()]) else {
+        return Ok(out);
+    };
+    let path = spec
+        .client_env
+        .get("PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let dirs = std::env::split_paths(&path).filter(|dir| dir != bin);
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(dirs))
+        .with_context(|| format!("preparing Python PATH for {}", bin.display()))?;
+    proc.env("VIRTUAL_ENV", bin.parent().unwrap())
+        .env("PATH", path);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmd_paths_are_recognized_only_in_program_position() {
+        let cmd = r#"echo ".venv\Scripts\python.exe && pytest" && ".\.venv\Scripts\pytest.exe" -q || VENV/Scripts/Python.EXE -m unittest & python.exe -V"#;
+        let programs: Vec<_> = cmd_programs(cmd)
+            .into_iter()
+            .filter_map(|range| python_name(&cmd[range], true))
+            .collect();
+        assert_eq!(
+            programs,
+            [
+                ("pytest", Some(".venv")),
+                ("python", Some("venv")),
+                ("python", None)
+            ]
+        );
+        assert_eq!(python_name(r#""C:\My Tools\python.exe""#, true), None);
+        assert_eq!(python_name(r".\.venv\Scripts\..\custom.exe", true), None);
+        assert_eq!(python_name("pytest.exe", true), Some(("pytest", None)));
+        assert_eq!(python_name("python.exe", false), None);
+        assert_eq!(python_name("./python", false), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_shell_programs_are_resolved_and_environment_overrides_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project's tests");
+        let bin = root.join(".venv/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(root.join(".venv/pyvenv.cfg"), "").unwrap();
+        fs::write(bin.join("python"), "").unwrap();
+        let unchanged = [
+            r#"echo ".venv/bin/python" 'pytest' # python"#,
+            "cat <<EOF\npython\nEOF",
+            "PATH=/usr/bin python -V",
+            "VIRTUAL_ENV=/other python -V",
+            "/usr/bin/python -V",
+            "venv/bin/python -V",
+            "./python -V",
+            "other --command 'python -m pytest'",
+        ];
+        let req = VerifyRequest {
+            commands: unchanged
+                .iter()
+                .copied()
+                .chain([
+                    r#"printf 'pytest' && python -c "print('.venv/bin/python')""#,
+                    "DEBUG=1 '.venv/bin/python' -V",
+                ])
+                .map(str::to_owned)
+                .collect(),
+            ..Default::default()
+        };
+        let resolved = explicit_commands(&root, &req);
+        assert_eq!(resolved[..unchanged.len()], unchanged);
+        let exe = quote_shell_arg(&bin.join("python").to_string_lossy());
+        assert!(is_program(&exe, &bin));
+        let shlex = exe.replace(r#"'\''"#, r#"'"'"'"#);
+        assert!(is_program(&shlex, &bin));
+        assert_eq!(
+            resolved[unchanged.len()],
+            format!(r#"printf 'pytest' && {exe} -c "print('.venv/bin/python')""#)
+        );
+        assert_eq!(resolved.last().unwrap(), &format!("DEBUG=1 {exe} -V"));
+    }
 }

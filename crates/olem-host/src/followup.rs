@@ -1157,6 +1157,7 @@ mod tests {
             selection_rationale: "full".into(),
             uncovered_scope: vec![],
             shell_checks: vec![],
+            rule_results: vec![],
             raw_bytes: output.len(),
             folded_bytes: output.len(),
             output,

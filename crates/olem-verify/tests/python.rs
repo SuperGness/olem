@@ -338,3 +338,325 @@ echo '1 passed in 0.01s'
     );
     assert_eq!(result.verified_scope, VerifiedCoverage::FullSuite);
 }
+
+fn create_venvs(root: &Path, paths: &[&str]) {
+    let python = if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python3"
+    };
+    let status = std::process::Command::new(python)
+        .args(["-m", "venv", "--without-pip"])
+        .args(paths)
+        .current_dir(root)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn default_and_relative_python_share_a_real_venv_outside_the_snapshot() {
+    let dir = project(&[(
+        "test_account_identity.py",
+        r#"import os, shutil, sys, unittest
+from pathlib import Path
+
+class Account(unittest.TestCase):
+    def test_interpreter(self):
+        self.assertNotEqual(sys.prefix, sys.base_prefix)
+        self.assertTrue(os.path.samefile(sys.prefix, os.environ["VIRTUAL_ENV"]))
+        self.assertTrue(Path(shutil.which("python")).parent.samefile(Path(sys.executable).parent))
+        self.assertFalse(Path(".venv").exists())
+"#,
+    )]);
+    create_venvs(dir.path(), &[".venv"]);
+    let relative = if cfg!(windows) {
+        r".venv\Scripts\python.exe"
+    } else {
+        ".venv/bin/python"
+    };
+    for commands in [
+        vec![],
+        vec![format!("{relative} -m unittest test_account_identity.py")],
+    ] {
+        let req = VerifyRequest {
+            commands,
+            ..Default::default()
+        };
+        let result = run_verify(dir.path(), &req, None).await.unwrap();
+        assert!(
+            result.passed && result.snapshot_isolated,
+            "{}",
+            result.output
+        );
+        assert_eq!(result.executed_test_count, Some(1));
+    }
+}
+
+#[tokio::test]
+async fn one_shell_switches_real_venvs_for_python_and_its_children() {
+    let probe = r#"import os, shutil, subprocess, sys
+from pathlib import Path
+expected = sys.argv[1]
+prefix = Path(sys.prefix)
+found = shutil.which("python")
+child = subprocess.check_output([found, "-c", "import sys; print(sys.prefix)"], text=True).strip()
+print(f"expected={expected} prefix={prefix} env={os.getenv('VIRTUAL_ENV')} python={found} child={child}")
+assert (prefix / "label").read_text() == expected
+assert prefix.samefile(os.environ["VIRTUAL_ENV"])
+assert prefix.samefile(child)
+assert not Path(".venv").exists()
+"#;
+    let dir = project(&[("probe.py", probe), ("sub project/probe.py", probe)]);
+    create_venvs(dir.path(), &[".venv", "sub project/.venv"]);
+    fs::write(dir.path().join(".venv/label"), "root").unwrap();
+    fs::write(dir.path().join("sub project/.venv/label"), "sub").unwrap();
+    let relative = if cfg!(windows) {
+        r"sub project\.venv\Scripts\python.exe"
+    } else {
+        "sub project/.venv/bin/python"
+    };
+    let absolute = dir.path().join(relative);
+    let cd = if cfg!(windows) { "CD /D" } else { "cd" };
+    for command in [
+        format!(
+            r#"python probe.py root && {cd} "sub project" && python probe.py sub && cd .. && python probe.py root"#
+        ),
+        format!(r#"python probe.py root && "{relative}" probe.py sub && python probe.py root"#),
+        format!(
+            r#""{}" probe.py sub && python probe.py root"#,
+            absolute.display()
+        ),
+    ] {
+        let req = VerifyRequest {
+            commands: vec![command],
+            ..Default::default()
+        };
+        let result = run_verify(dir.path(), &req, None).await.unwrap();
+        assert!(
+            result.passed && result.snapshot_isolated,
+            "{}",
+            result.output
+        );
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_python_chain_preserves_arguments_exit_status_and_caller_environment() {
+    let dir = project(&[(
+        "fail.py",
+        "import sys\nassert sys.argv[1:] == ['one & two', '']\nsys.exit(37)\n",
+    )]);
+    create_venvs(dir.path(), &[".venv"]);
+    for (command, expected) in [
+        (r#"python.exe fail.py "one & two" "" && exit /b 91"#, 37),
+        (
+            r#"python -V && if not "%VIRTUAL_ENV%"=="caller" exit /b 92"#,
+            0,
+        ),
+        (r#"python fail.py "one & two" "" || python -V"#, 0),
+    ] {
+        let req = VerifyRequest {
+            commands: vec![command.to_owned()],
+            client_env: [("VIRTUAL_ENV".into(), "caller".into())].into(),
+            ..Default::default()
+        };
+        let result = run_verify(dir.path(), &req, None).await.unwrap();
+        assert_eq!(result.exit_code, expected, "{command}: {}", result.output);
+        assert_eq!(result.passed, expected == 0, "{}", result.output);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_commands_use_project_python_inside_the_snapshot() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = project(&[
+        (".venv/pyvenv.cfg", "home = /usr/bin\n"),
+        (
+            ".venv/bin/python",
+            r#"#!/bin/sh
+[ "$VIRTUAL_ENV/bin/python" = "$0" ] || exit 23
+[ "$(command -v python)" = "$0" ] || exit 24
+[ ! -e .venv ] && [ -f account_identity.py ] || exit 25
+[ "$*" = "-m pytest -q test_account_identity.py" ] || exit 26
+echo '2 passed in 0.01s'
+"#,
+        ),
+        ("account_identity.py", "class AccountIdentity: pass"),
+        ("test_account_identity.py", "def test_identity(): pass"),
+        ("other/bin/pytest", "#!/bin/sh\nexit 42\n"),
+        ("other/pyvenv.cfg", "home = /usr/bin\n"),
+    ]);
+    for exe in [".venv/bin/python", "other/bin/pytest"] {
+        fs::set_permissions(dir.path().join(exe), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let req = VerifyRequest {
+        client_env: [
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            (
+                "VIRTUAL_ENV".into(),
+                dir.path().join("other").display().to_string(),
+            ),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    for executables in [
+        &[][..],
+        &[
+            "python3 -m pytest",
+            "python -m pytest",
+            "pytest",
+            "'.venv/bin/python' -m pytest",
+            "./.venv/bin/python -m pytest",
+        ][..],
+    ] {
+        let mut req = req.clone();
+        req.commands = executables
+            .iter()
+            .map(|exe| format!("{exe} -q test_account_identity.py"))
+            .collect();
+        if req.commands.is_empty() {
+            req.changed_files = vec!["account_identity.py".to_owned()];
+            req.scope = VerifyScope::Affected;
+        }
+        let result = run_verify(dir.path(), &req, None).await.unwrap();
+        assert!(result.passed, "{}", result.output);
+        assert_eq!(
+            result.executed_test_count,
+            Some(2 * executables.len().max(1))
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn chained_commands_activate_the_environment_of_each_python_program() {
+    use std::os::unix::fs::PermissionsExt;
+    let check = r#"#!/bin/sh
+[ "$VIRTUAL_ENV/bin/python" = "$0" ] || exit 23
+[ "$(command -v python)" = "$0" ] || exit 24
+[ "$(cat label)" = "$1" ] && [ "$(cat "$VIRTUAL_ENV/name")" = "$1" ] || exit 25
+[ ! -e .venv ] || exit 26
+"#;
+    let dir = project(&[
+        ("label", "ROOT"),
+        (".venv/name", "ROOT"),
+        (".venv/pyvenv.cfg", ""),
+        (".venv/bin/python", check),
+        ("sub project/label", "SUB"),
+        ("sub project/.venv/name", "SUB"),
+        ("sub project/.venv/pyvenv.cfg", ""),
+        ("sub project/.venv/bin/python", check),
+        (".venv/bin/unrelated_tool", "#!/bin/sh\nexit 91\n"),
+    ]);
+    for name in [
+        ".venv/bin/python",
+        "sub project/.venv/bin/python",
+        ".venv/bin/unrelated_tool",
+    ] {
+        fs::set_permissions(dir.path().join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for command in [
+        "python ROOT && echo done",
+        "cd 'sub project' && python SUB",
+        "cd 'sub project' && .venv/bin/python SUB",
+        "python ROOT && cd 'sub project' && python SUB",
+        "python ROOT && ! command -v unrelated_tool",
+    ] {
+        let req = VerifyRequest {
+            commands: vec![command.to_owned()],
+            client_env: [
+                ("VIRTUAL_ENV".into(), "/other".into()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let result = run_verify(dir.path(), &req, None).await.unwrap();
+        assert!(result.passed, "{command}: {}", result.output);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subproject_prefers_its_own_environment_then_the_workspace_then_the_client() {
+    use std::os::unix::fs::PermissionsExt;
+    let runner = r#"#!/bin/sh
+[ "$VIRTUAL_ENV/bin/pytest" = "$0" ] || exit 23
+[ "$(cat label)" = "$(cat "$VIRTUAL_ENV/label")" ] || exit 24
+echo '1 passed in 0.01s'
+"#;
+    let dir = project(&[
+        ("api/pytest.ini", "[pytest]"),
+        ("api/test_identity.py", "def test_identity(): pass"),
+    ]);
+    let root = dir.path();
+    let client = tempdir().unwrap();
+    let request = VerifyRequest {
+        client_env: [("VIRTUAL_ENV".into(), client.path().display().to_string())].into(),
+        ..Default::default()
+    };
+    for (label, env) in [
+        ("client", client.path().to_owned()),
+        ("workspace", root.join(".venv")),
+        ("api", root.join("api/.venv")),
+    ] {
+        fs::create_dir_all(env.join("bin")).unwrap();
+        fs::write(env.join("pyvenv.cfg"), "").unwrap();
+        fs::write(root.join("api/label"), label).unwrap();
+        fs::write(env.join("label"), label).unwrap();
+        fs::write(env.join("bin/pytest"), runner).unwrap();
+        fs::set_permissions(env.join("bin/pytest"), fs::Permissions::from_mode(0o755)).unwrap();
+        for commands in [vec![], vec!["cd api && pytest -q".to_owned()]] {
+            let req = VerifyRequest {
+                commands,
+                ..request.clone()
+            };
+            let result = run_verify(root, &req, None).await.unwrap();
+            assert!(result.passed, "{label}: {}", result.output);
+            assert_eq!(result.executed_test_count, Some(1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn repeated_runner_totals_do_not_hide_an_empty_project() {
+    let dir = project(&[
+        ("test_first.py", GOOD),
+        ("sub/test_second.py", GOOD),
+        (
+            "sub/test_inactive.py",
+            "import unittest\nclass Inactive(unittest.TestCase):\n    @unittest.skip('disabled')\n    def test_idle(self): pass\n",
+        ),
+    ]);
+    create_venvs(dir.path(), &[".venv", "sub/.venv"]);
+    for (command, tests, uncovered) in [
+        (
+            "python -m unittest test_first.py && cd sub && python -m unittest test_second.py",
+            2,
+            false,
+        ),
+        (
+            "cd sub && python -m unittest test_inactive.py && cd .. && python -m unittest test_first.py",
+            1,
+            true,
+        ),
+        (
+            "python -m unittest test_first.py && cd sub && python -m unittest test_inactive.py",
+            1,
+            true,
+        ),
+    ] {
+        let req = VerifyRequest {
+            commands: vec![command.to_owned()],
+            ..Default::default()
+        };
+        let report = run_verify(dir.path(), &req, None).await.unwrap();
+        assert_eq!(report.executed_test_count, Some(tests), "{}", report.output);
+        assert_eq!(report.zero_tests_executed, uncovered, "{}", report.output);
+        assert_eq!(report.passed, !uncovered, "{}", report.output);
+    }
+}

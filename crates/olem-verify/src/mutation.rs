@@ -319,7 +319,7 @@ pub(crate) async fn run_mutation_testing_inner(
         cow_backend,
     );
     spec.client_env = client_env.clone();
-    crate::python::allow_environment(&mut spec, canon_root, toolchain);
+    crate::python::allow_environment(&mut spec, canon_root, canon_root, executed_targets);
     apply_mutant_cargo_thread_caps(&mut spec.client_env);
 
     let trials = MutantTrials {

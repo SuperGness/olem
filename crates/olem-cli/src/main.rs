@@ -310,6 +310,9 @@ enum Commands {
         changed: Vec<String>,
         #[arg(long)]
         cmd: Vec<String>,
+        /// Also run trusted project rules from the frozen snapshot's olem.verify.json.
+        #[arg(long)]
+        rules: bool,
         #[arg(long, default_value_t = false)]
         allow_network: bool,
     },
@@ -1685,6 +1688,7 @@ async fn async_main(command: Commands) -> Result<()> {
             scope,
             changed,
             cmd,
+            rules,
             allow_network,
         } => {
             let repo = discover_repo(&root);
@@ -1693,6 +1697,7 @@ async fn async_main(command: Commands) -> Result<()> {
                 scope,
                 changed_files: changed,
                 commands: cmd,
+                rules,
                 expected_post_apply_hashes: Default::default(),
                 client_env: olem_proto::capture_client_toolchain_env(),
                 allow_network,

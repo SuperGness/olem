@@ -866,6 +866,7 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                     "changed_files",
                     "commands",
                     "mutate",
+                    "rules",
                     "worktree_root",
                     "allow_network",
                 ],
@@ -1037,6 +1038,7 @@ pub fn tool_definitions_with_options(
                     "scope": scope,
                     "changed_files": strings,
                     "commands": strings,
+                    "rules": boolean,
                     "mutate": boolean
                 }
             }),
@@ -1261,6 +1263,30 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
         }
     }
 
+    if (!v.passed || v.duration_ms >= 5_000)
+        && let Some(t) = &v.phase_timings
+    {
+        lines.push(format!(
+            "timing_ms queue={} scan={} snapshot={} dependency_check={} dependency_sync={} command={} logs={}",
+            t.queue_wait_ms, t.pre_scan_ms.saturating_add(t.post_scan_ms), t.snapshot_sync_ms,
+            t.dep_check_ms, t.dep_sync_ms, t.command_ms, t.log_process_ms
+        ));
+    }
+    for rule in &v.rule_results {
+        let status = match rule.status {
+            olem_proto::VerifyRuleStatus::Passed => "passed",
+            olem_proto::VerifyRuleStatus::Failed => "failed",
+            olem_proto::VerifyRuleStatus::Skipped => "skipped",
+        };
+        let mut line = format!("rule {} ({}) {status}", rule.name, rule.kind);
+        if !rule.tests.is_empty() {
+            line.push_str(&format!(" tests={}", rule.tests.len()));
+        }
+        if let Some(reason) = &rule.reason {
+            line.push_str(&format!(" — {reason}"));
+        }
+        lines.push(line);
+    }
     for sc in v.shell_checks.iter().filter(|sc| !sc.valid) {
         let err = sc.error.as_deref().unwrap_or("invalid shell syntax");
         lines.push(format!("shell_check invalid `{}`: {err}", sc.command));
@@ -5712,6 +5738,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issue5_rules_are_opt_in_and_report_unmatched_paths() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(root.join("src/a.ts"), "export const a=1;");
+        write_file(
+            root.join("olem.verify.json"),
+            r#"{"rules":[
+            {"name":"client","kind":"unit","paths":["src/**"],"commands":["echo rule-ok"]},
+            {"name":"server","kind":"integration","paths":["api/**"],"commands":["exit 4"]}
+        ]}"#,
+        );
+        let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
+        let mut args = json!({"commands":["echo baseline"],"changed_files":["src/a.ts"]});
+        let plain = srv.expect_ok("olem_verify", args.clone()).await;
+        assert!(!plain.contains("rule-ok"), "{plain}");
+        args["rules"] = json!(true);
+        let text = srv.expect_ok("olem_verify", args).await;
+        assert!(
+            text.contains("rule client (unit) passed")
+                && text.contains("rule server (integration) skipped")
+                && text.contains("echo baseline")
+                && text.contains("rule-ok"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
     async fn step1_fail_fast_validation_and_is_error_semantics() {
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -6906,6 +6959,12 @@ mod tests {
                 }),
             )
             .await;
+        assert!(
+            zero_txt.contains("timing_ms queue=")
+                && zero_txt.contains("dependency_sync=")
+                && zero_txt.contains("command="),
+            "{zero_txt}"
+        );
         assert!(
             zero_txt.contains("[E_ZERO_TESTS_MATCHED]") && zero_txt.contains("tests=0"),
             "{zero_txt}"

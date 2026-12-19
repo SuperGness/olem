@@ -1,6 +1,7 @@
 pub mod dap;
 pub mod mutation;
 mod python;
+mod rules;
 #[cfg(test)]
 #[path = "../../test-support/git.rs"]
 mod test_git;
@@ -22,7 +23,7 @@ use olem_proto::seatbelt::{
 };
 use olem_proto::{
     DecodedFile, GrammarId, ShellCheckResult, VerifyPhaseTimings, VerifyRequest, VerifyResponse,
-    VerifyScope, discover_repo,
+    VerifyRuleResult, VerifyRuleStatus, VerifyScope, discover_repo,
 };
 use olem_proto::{TempDirGuard, write_json_atomic};
 use olem_store::StoreHandle;
@@ -200,24 +201,26 @@ impl VerifyRun<'_> {
             self.clean_ns += clean_start.elapsed().as_nanos() as u64;
             if explicit {
                 let output = &self.output[body];
-                let runners = infer_toolchains_in_command(&cmd);
-                let count = runners
-                    .iter()
-                    .filter_map(|tc| parse_executed_test_count(tc, output))
-                    .reduce(usize::saturating_add);
-                if let Some(n) = count {
-                    tests = Some(tests.unwrap_or(0).saturating_add(n));
-                    if n == 0 {
-                        empty_command.get_or_insert(i);
+                let mut empty_python = false;
+                for runner in infer_toolchains_in_command(&cmd) {
+                    let mut record = |n: usize| {
+                        tests = Some(tests.unwrap_or(0).saturating_add(n));
+                        if n == 0 {
+                            empty_command.get_or_insert((i, runner));
+                            empty_python |= matches!(runner, "pytest" | "unittest");
+                        }
+                    };
+                    if matches!(runner, "pytest" | "unittest") {
+                        let clean = olem_proto::encoding::strip_ansi_sequences(output);
+                        let limit = python::test_invocations(&cmd, runner);
+                        python_test_counts(runner, &clean)
+                            .take(limit)
+                            .for_each(record);
+                    } else if let Some(n) = parse_executed_test_count(runner, output) {
+                        record(n);
                     }
                 }
-                if exit != 0
-                    && !(exit == 5
-                        && count == Some(0)
-                        && runners
-                            .iter()
-                            .any(|tc| matches!(*tc, "pytest" | "unittest")))
-                {
+                if exit != 0 && !(exit == 5 && empty_python) {
                     empty_command = None;
                 }
             }
@@ -227,12 +230,12 @@ impl VerifyRun<'_> {
             }
         }
         let empty = if explicit {
-            if let Some(i) = empty_command {
-                sub.uncovered_scope
-                    .push(format!("commands[{i}] executed 0 tests"));
+            if let Some((i, runner)) = empty_command {
+                let reason = format!("{runner} in commands[{i}] executed 0 tests");
                 self.output.push_str(&format!(
-                    "\n[olem_verify] commands[{i}] executed 0 tests. Check its filters and skipped cases.\n"
+                    "\n[olem_verify] {reason}. Check its filters and skipped cases.\n"
                 ));
+                sub.uncovered_scope.push(reason);
             } else {
                 sub.uncovered_scope.push(
                     "only explicit commands were executed; automatic workspace test suite was not run".into(),
@@ -247,6 +250,180 @@ impl VerifyRun<'_> {
         };
         Ok(SuiteResult { exit, tests, empty })
     }
+}
+
+struct RuleExecutionSummary {
+    results: Vec<VerifyRuleResult>,
+    uncovered_scope: Vec<String>,
+    passed: bool,
+    first_failure_exit: Option<i32>,
+}
+
+async fn execute_configured_rules(
+    run: &mut VerifyRun<'_>,
+    files: &FileHashes,
+    configured: &[rules::ConfiguredRule],
+    request: &VerifyRequest,
+    baseline_passed: bool,
+    shell_checks: &mut Vec<ShellCheckResult>,
+) -> Result<RuleExecutionSummary> {
+    let snapshot = run.snapshot;
+    let full = request.scope == VerifyScope::Full;
+    let mut results = Vec::with_capacity(configured.len());
+    let mut uncovered_scope = Vec::new();
+    let mut any_executed = false;
+    let mut blocking_skip = false;
+    let mut first_failure_exit = None;
+
+    'rules: for rule in configured {
+        let definition = &rule.definition;
+        let path_matches = full || rule.path_matches(snapshot, &request.changed_files);
+        let tests = if path_matches {
+            rule.matched_tests(snapshot, files.keys().map(String::as_str))
+        } else {
+            Vec::new()
+        };
+        let skip_reason = if !path_matches {
+            Some("no changed file matched this rule's paths".to_string())
+        } else if rule.has_test_mapping() && tests.is_empty() {
+            blocking_skip = true;
+            Some("rule paths matched, but no configured test path exists in the snapshot".into())
+        } else if !baseline_passed {
+            Some("skipped because the primary verification plan failed".into())
+        } else if let Some(key) = definition.requires_env.iter().find(|key| {
+            let name = key.as_str();
+            (name == "SSH_AUTH_SOCK" && run.sandbox.network_isolated)
+                || (!run.sandbox.client_env.contains_key(name) && std::env::var_os(name).is_none())
+        }) {
+            blocking_skip = true;
+            Some(format!("missing required environment variable {key}"))
+        } else if Instant::now() >= run.deadline {
+            blocking_skip = true;
+            Some("skipped because the verification deadline expired".into())
+        } else {
+            None
+        };
+
+        if let Some(reason) = skip_reason {
+            uncovered_scope.push(format!("rule {:?}: {reason}", definition.name));
+            results.push(VerifyRuleResult {
+                name: definition.name.clone(),
+                kind: definition.kind.clone(),
+                status: VerifyRuleStatus::Skipped,
+                reason: Some(reason.clone()),
+                executed_commands: Vec::new(),
+                tests,
+                exit_code: None,
+            });
+            run.output.push_str(&format!(
+                "\n[olem_verify rule skipped] {} ({}) — {reason}\n",
+                definition.name, definition.kind
+            ));
+            continue;
+        }
+
+        let tests_arg = tests
+            .iter()
+            .map(|test| {
+                if test.starts_with('-') {
+                    quote_shell_arg(&format!("./{test}"))
+                } else {
+                    quote_shell_arg(test)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut commands = Vec::with_capacity(definition.commands.len());
+        for command in &definition.commands {
+            let expanded = command.replace("{tests}", &tests_arg);
+            let check = check_shell_syntax(&expanded);
+            shell_checks.push(check.clone());
+            if !check.valid {
+                let reason = check
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "invalid shell command".into());
+                uncovered_scope.push(format!("rule {:?}: {reason}", definition.name));
+                results.push(VerifyRuleResult {
+                    name: definition.name.clone(),
+                    kind: definition.kind.clone(),
+                    status: VerifyRuleStatus::Failed,
+                    reason: Some(reason.clone()),
+                    executed_commands: Vec::new(),
+                    tests,
+                    exit_code: Some(2),
+                });
+                run.output.push_str(&format!(
+                    "\n[olem_verify rule failed] {} ({}) — invalid command syntax\n",
+                    definition.name, definition.kind
+                ));
+                first_failure_exit.get_or_insert(2);
+                continue 'rules;
+            }
+            commands.push(expanded);
+        }
+
+        let first = run.commands.len();
+        let mut sub = VerifySubPlan::simple(
+            "custom-shell",
+            commands,
+            format!("configured verification rule {}", definition.name),
+        );
+        sub.work_subdir = Some(
+            rule.cwd
+                .strip_prefix(snapshot)
+                .context("validated rule working directory escaped the frozen snapshot")?
+                .to_owned(),
+        );
+        any_executed = true;
+        let outcome = run.execute(&mut sub, None).await?;
+        let executed_commands = run.commands[first..].to_vec();
+        let status = if outcome.exit == 0 && !outcome.empty {
+            VerifyRuleStatus::Passed
+        } else {
+            first_failure_exit.get_or_insert(if outcome.exit == 0 { 68 } else { outcome.exit });
+            VerifyRuleStatus::Failed
+        };
+        let reason = match status {
+            VerifyRuleStatus::Passed => None,
+            VerifyRuleStatus::Failed if outcome.empty => {
+                Some("command reported zero test cases".into())
+            }
+            VerifyRuleStatus::Failed => Some(format!("command exited with code {}", outcome.exit)),
+            VerifyRuleStatus::Skipped => unreachable!(),
+        };
+        if let Some(reason) = &reason {
+            uncovered_scope.push(format!("rule {:?}: {reason}", definition.name));
+        }
+        results.push(VerifyRuleResult {
+            name: definition.name.clone(),
+            kind: definition.kind.clone(),
+            status,
+            reason,
+            executed_commands,
+            tests,
+            exit_code: Some(outcome.exit),
+        });
+    }
+
+    let passed = any_executed
+        && !blocking_skip
+        && first_failure_exit.is_none()
+        && results
+            .iter()
+            .all(|result| result.status != VerifyRuleStatus::Failed);
+    if !any_executed {
+        let reason = "no configured verification rule executed".to_string();
+        uncovered_scope.push(reason.clone());
+        run.output
+            .push_str(&format!("\n[olem_verify rules uncovered] {reason}\n"));
+    }
+    Ok(RuleExecutionSummary {
+        results,
+        uncovered_scope,
+        passed,
+        first_failure_exit,
+    })
 }
 
 pub async fn run_verify_with_hook(
@@ -316,6 +493,7 @@ async fn run_verify_with_hook_inner(
             selection_rationale: rationale.into(),
             uncovered_scope: vec![uncovered.into()],
             shell_checks,
+            rule_results: vec![],
             raw_bytes,
             folded_bytes: raw_bytes,
             output,
@@ -405,6 +583,7 @@ async fn run_verify_with_hook_inner(
         .map_err(|_| anyhow::anyhow!("snapshot semaphore closed"))?;
     let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
 
+    let node_roots = pre_deps.roots().to_vec();
     let (frozen, drift, dependencies_changed, php_vendor_changed) = {
         let (r, rp, keys) = (canon_root.clone(), repo.clone(), expected_keys.clone());
         olem_proto::spawn_blocking_with_disk_io(move || -> Result<_> {
@@ -508,6 +687,28 @@ async fn run_verify_with_hook_inner(
         ));
     }
 
+    // The opt-in rules file is read only after the source tree has been frozen.
+    // This keeps its contents subject to the same snapshot boundary as commands.
+    let configured_rules = if request.rules {
+        Some(rules::load(&snap_path)?)
+    } else {
+        None
+    };
+    if let Some(configured) = &configured_rules {
+        for (rule_index, rule) in configured.iter().enumerate() {
+            for (command_index, command) in rule.definition.commands.iter().enumerate() {
+                let check = check_shell_syntax(command);
+                anyhow::ensure!(
+                    check.valid,
+                    "olem.verify.json.rules[{rule_index}].commands[{command_index}] is invalid: {}",
+                    check
+                        .error
+                        .unwrap_or_else(|| "invalid shell command".into())
+                );
+            }
+        }
+    }
+
     let target_cache = prepare_verify_target_cache_dir(&repo)?;
     let canon_target_dir = olem_proto::normalize_canon_path(target_cache.path());
     let effective_allow_network = request.allow_network || resolve_user_verify_allow_network();
@@ -536,6 +737,18 @@ async fn run_verify_with_hook_inner(
         })
         .await
         .context("verify planner panicked")??
+    };
+    let plan_opt = match plan_opt {
+        Some(plan) => Some(plan),
+        None if request.rules => VerifyPlan::from_subplans(
+            vec![VerifySubPlan::simple(
+                "custom-shell",
+                Vec::new(),
+                "no automatic verification plan; executing configured rules",
+            )],
+            vec!["no automatic verification plan was available".into()],
+        ),
+        None => None,
     };
     let Some(mut plan) = plan_opt else {
         return Ok(VerifyResponse {
@@ -628,17 +841,43 @@ async fn run_verify_with_hook_inner(
         }
         all_counted &= outcome.tests.is_some_and(|n| n > 0);
     }
-    let baseline_exec_ms = baseline_exec_started.elapsed().as_millis() as u64;
-    let actual_executed_targets = run.commands;
+    let baseline_had_commands = !run.commands.is_empty();
     // A real failure takes precedence. Keep empty targets in uncovered_scope.
     let zero_tests_executed = empty_suite && failure.is_none();
-    let all_passed = commands_succeeded && !empty_suite;
-    let final_exit = match failure {
+    let baseline_passed = commands_succeeded && !empty_suite;
+    let mut all_passed = baseline_passed;
+    let mut final_exit = match failure {
         Some((_, exit)) => exit,
         None if explicit_cmds && !commands_succeeded => 5,
         None if empty_suite => 68,
         None => 0,
     };
+    let rule_summary = if let Some(configured) = &configured_rules {
+        Some(
+            execute_configured_rules(
+                &mut run,
+                &frozen.file_hashes,
+                configured,
+                request,
+                baseline_passed,
+                &mut shell_checks,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let baseline_exec_ms = baseline_exec_started.elapsed().as_millis() as u64;
+    if let Some(summary) = &rule_summary
+        && !summary.passed
+    {
+        all_passed = false;
+        commands_succeeded = false;
+        if baseline_passed {
+            final_exit = summary.first_failure_exit.unwrap_or(68);
+        }
+    }
+    let actual_executed_targets = run.commands.clone();
     let diagnostic_snapshot = if let Some((index, exit)) = failure
         && exit != 124
     {
@@ -658,7 +897,7 @@ async fn run_verify_with_hook_inner(
         None
     };
 
-    let mutation_report = if all_passed {
+    let mutation_report = if all_passed && baseline_had_commands {
         let (toolchain, targets, subdir) = select_mutation_subplan(
             &plan,
             &actual_executed_targets,
@@ -703,6 +942,14 @@ async fn run_verify_with_hook_inner(
         None
     };
 
+    if !all_passed
+        && frozen.shared_dependencies.is_none()
+        && let Some(link) = missing_node_link(&canon_root, &snap_path, &node_roots, &run.output)
+    {
+        run.output.push_str(&format!(
+            "\n[olem_verify] stage=dependency_link path={link:?} points outside the workspace and was excluded from the snapshot. Install the dependency locally or verify from a workspace containing both packages.\n"
+        ));
+    }
     drop(frozen.temp_dir);
     drop(_verify_permit);
 
@@ -736,7 +983,13 @@ async fn run_verify_with_hook_inner(
         peak_rss_bytes: olem_proto::current_peak_rss_bytes(),
         ..frozen.timings
     };
-    let uncovered_scope = plan.uncovered_scope();
+    let mut uncovered_scope = plan.uncovered_scope();
+    let rule_results = if let Some(summary) = rule_summary {
+        uncovered_scope.extend(summary.uncovered_scope);
+        summary.results
+    } else {
+        Vec::new()
+    };
     let verified_scope = if !all_passed {
         olem_proto::VerifiedCoverage::Uncovered
     } else if explicit_cmds {
@@ -802,6 +1055,7 @@ async fn run_verify_with_hook_inner(
         zero_tests_executed,
         uncovered_scope,
         shell_checks,
+        rule_results,
         raw_bytes: processed.raw_bytes,
         folded_bytes: processed.folded_bytes,
         output: format!("{banner}{}", processed.text),
@@ -1101,6 +1355,22 @@ fn is_js_ts_test_rel_path(rel: &str) -> bool {
         || rel.contains("/__tests__/")
 }
 
+fn is_example_dir(seg: &str) -> bool {
+    matches!(
+        seg,
+        "fixtures"
+            | "fixture"
+            | "testdata"
+            | "examples"
+            | "example"
+            | "vendor"
+            | "third_party"
+            | "tests"
+            | "test"
+            | "benches"
+    )
+}
+
 fn detect_unexecuted_subprojects(work_root: &Path, rel_files: &[Cow<'_, str>]) -> Vec<String> {
     let root_node_has_workspaces = fs::read_to_string(work_root.join("package.json"))
         .ok()
@@ -1127,22 +1397,7 @@ fn detect_unexecuted_subprojects(work_root: &Path, rel_files: &[Cow<'_, str>]) -
         ) {
             continue;
         }
-        if dir.split('/').enumerate().any(|(i, seg)| {
-            i >= 3
-                || matches!(
-                    seg,
-                    "fixtures"
-                        | "fixture"
-                        | "testdata"
-                        | "examples"
-                        | "example"
-                        | "vendor"
-                        | "third_party"
-                        | "tests"
-                        | "test"
-                        | "benches"
-                )
-        }) {
+        if dir.split('/').any(is_example_dir) {
             continue;
         }
         // Both the snapshot index and the filesystem walk give us sorted paths.
@@ -1220,7 +1475,7 @@ fn resolve_verify_plan_direct(
     if !request.commands.is_empty() {
         let explicit = VerifySubPlan::simple(
             "custom-shell",
-            request.commands.clone(),
+            python::explicit_commands(orig_root, request),
             "explicit commands supplied by caller",
         );
         return Ok(VerifyPlan::from_subplans(vec![explicit], Vec::new()));
@@ -1319,6 +1574,7 @@ fn resolve_verify_plan_with_hashes(
 
     let plan_for = |sub: &str| -> Result<Option<VerifyPlan>> {
         let mut sub_req = request.clone();
+        sub_req.worktree_root = Some(orig_root.to_owned());
         sub_req.changed_files = subproject_files(&request.changed_files, sub);
         let prefix = format!("{sub}/");
         let mut plan = resolve_verify_plan_direct(
@@ -1347,13 +1603,36 @@ fn resolve_verify_plan_with_hashes(
             }
         }
     }
+    let rel_files;
     let nested: Vec<_> = if counts.is_empty() {
-        olem_proto::try_discover_nested_manifest_roots(work_root)?
+        rel_files = collect_verify_rel_files(work_root, files)?;
+        let mut projects: BTreeSet<_> = olem_proto::try_discover_nested_manifest_roots(work_root)?
             .into_iter()
             .filter(|(rel, _)| has_supported_verify_manifest(&work_root.join(rel)))
             .map(|(rel, _)| rel)
+            .collect();
+        // Container discovery only lists top-level projects. Look through
+        // source directories for runnable packages, never fixtures or packages
+        // already owned by a parent project.
+        for rel in &rel_files {
+            if let Some(dir) = rel.strip_suffix("/package.json")
+                && !dir.split('/').any(is_example_dir)
+                && !projects.contains(dir)
+                && node_package_has_test_script(&work_root.join(dir))
+            {
+                projects.insert(dir.to_owned());
+            }
+        }
+        projects
+            .iter()
+            .filter(|dir| {
+                !dir.match_indices('/')
+                    .any(|(i, _)| projects.contains(&dir[..i]))
+            })
+            .cloned()
             .collect()
     } else {
+        rel_files = Vec::new();
         let mut projects: Vec<_> = counts.keys().cloned().collect();
         projects.sort_by_key(|name| std::cmp::Reverse(counts[name]));
         projects
@@ -1398,8 +1677,11 @@ fn resolve_verify_plan_with_hashes(
                 .match_indices('/')
                 .any(|(end, _)| projects.contains(&path[..end]))
         };
-        let mut loose = collect_verify_rel_files(work_root, files)?;
-        loose.retain(|path| outside(path));
+        let loose: Vec<_> = rel_files
+            .iter()
+            .filter(|path| outside(path))
+            .map(|path| Cow::Borrowed(path.as_ref()))
+            .collect();
         let mut loose_req = request.clone();
         loose_req.changed_files.retain(|path| outside(path));
         subplans.extend(python::plan(
@@ -1414,7 +1696,6 @@ fn resolve_verify_plan_with_hashes(
     {
         vec![step]
     } else {
-        let rel_files = collect_verify_rel_files(work_root, files)?;
         python::plan(orig_root, work_root, request, &rel_files, false)?
     };
     Ok(VerifyPlan::from_subplans(steps, Vec::new()))
@@ -1794,8 +2075,10 @@ pub(crate) struct SandboxSpec {
     network_isolated: bool,
     label: String,
     pub(crate) client_env: BTreeMap<String, String>,
+    python_bins: Vec<PathBuf>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl SandboxSpec {
     fn allow_read_directory(&mut self, path: &Path) {
         let canon = olem_proto::normalize_canon_path(path);
@@ -2277,7 +2560,7 @@ pub(crate) fn build_sandbox_spec_with_network(
             write_fenced: true,
             network_isolated: !allow_network,
             label: format!("{cow_backend}+seatbelt"),
-            client_env: BTreeMap::new(),
+            ..Default::default()
         };
     }
 
@@ -2324,14 +2607,19 @@ fn format_windows_cmd_raw_arg(shell_cmd: &str) -> String {
     format!("\"{shell_cmd}\"")
 }
 
-fn build_sandboxed_command(spec: &SandboxSpec, shell_cmd: &str) -> Result<tokio::process::Command> {
+fn build_sandboxed_command(
+    spec: &SandboxSpec,
+    shell_cmd: &str,
+    target_dir: &Path,
+) -> Result<tokio::process::Command> {
     #[cfg(windows)]
     {
-        let _ = spec;
-        // cmd.exe /s /c strips the outer quotes and needs the inner quotes unchanged.
         let mut cmd = tokio::process::Command::new("cmd.exe");
+        apply_spec_env(&mut cmd, spec, target_dir);
+        let command = python::activate(spec, shell_cmd, &mut cmd)?;
+        // cmd.exe /s /c strips the outer quotes and needs the inner quotes unchanged.
         cmd.args(["/d", "/s", "/c"])
-            .raw_arg(format_windows_cmd_raw_arg(shell_cmd));
+            .raw_arg(format_windows_cmd_raw_arg(&command));
         olem_proto::configure_no_window_tokio(&mut cmd, true);
         Ok(cmd)
     }
@@ -2342,11 +2630,16 @@ fn build_sandboxed_command(spec: &SandboxSpec, shell_cmd: &str) -> Result<tokio:
         } else {
             "sh"
         };
-        build_sandboxed_argv_command(
+        let mut cmd = build_sandboxed_argv_command(
             spec,
             OsStr::new(shell),
-            &["-c".into(), wrap_unix_shell_pipefail(shell_cmd)],
-        )
+            &[
+                "-c".into(),
+                wrap_unix_shell_pipefail(&python::activate(spec, shell_cmd)),
+            ],
+        )?;
+        apply_spec_env(&mut cmd, spec, target_dir);
+        Ok(cmd)
     }
 }
 
@@ -2574,7 +2867,6 @@ pub(crate) async fn execute_command_unqueued(
     );
     execute_process_without_queue(
         spec,
-        build_sandboxed_command(spec, cmd_str)?,
         cmd_str,
         snap_path,
         canon_target_dir,
@@ -2585,7 +2877,6 @@ pub(crate) async fn execute_command_unqueued(
 
 async fn execute_process_without_queue(
     spec: &SandboxSpec,
-    mut proc_cmd: tokio::process::Command,
     label: &str,
     snap_path: &Path,
     canon_target_dir: &Path,
@@ -2606,8 +2897,7 @@ async fn execute_process_without_queue(
     if tokio::time::Instant::now() >= deadline {
         return Ok(timeout_result(Vec::new(), Vec::new()));
     }
-    apply_spec_env(&mut proc_cmd, spec, canon_target_dir);
-    let mut child = proc_cmd
+    let mut child = build_sandboxed_command(spec, label, canon_target_dir)?
         .current_dir(snap_path)
         .env("CARGO_TARGET_DIR", canon_target_dir)
         .env("CARGO_TERM_COLOR", "never")
@@ -2909,16 +3199,6 @@ fn parse_node_test_count(raw_output: &str) -> Option<usize> {
     }
 }
 
-fn parse_pytest_test_count(raw_output: &str) -> Option<usize> {
-    raw_output.lines().rev().find_map(|line| {
-        if line.contains("no tests ran") || line.contains("collected 0 items") {
-            Some(0)
-        } else {
-            test_result_counts(line, "pytest")
-        }
-    })
-}
-
 fn summary_number(line: &str, label: &str) -> Option<usize> {
     line.split_once(label)?
         .1
@@ -2929,22 +3209,30 @@ fn summary_number(line: &str, label: &str) -> Option<usize> {
         .ok()
 }
 
-fn parse_unittest_test_count(raw_output: &str) -> Option<usize> {
+// A command can run the same framework in several projects. Read summaries
+// backwards so skipped counts belong to the immediately preceding unittest run.
+fn python_test_counts<'a>(runner: &'a str, output: &'a str) -> impl Iterator<Item = usize> + 'a {
     let mut skipped = 0;
-    for t in raw_output.lines().rev().map(str::trim) {
-        if t.starts_with("OK (") || t.starts_with("FAILED (") {
-            skipped = summary_number(t, "skipped=").unwrap_or(0);
-        } else if let Some(rest) = t.strip_prefix("Ran ") {
-            let mut toks = rest.split_whitespace();
-            if let (Some(num), Some(unit)) = (toks.next(), toks.next())
-                && matches!(unit, "test" | "tests")
-                && let Ok(n) = num.parse::<usize>()
-            {
-                return Some(n.saturating_sub(skipped));
+    let mut empty_pytest = false;
+    output.lines().rev().map(str::trim).filter_map(move |line| {
+        if runner == "pytest" {
+            if line.contains("no tests ran") {
+                empty_pytest = true;
+                return Some(0);
             }
+            if line.contains("collected 0 items") {
+                return (!std::mem::take(&mut empty_pytest)).then_some(0);
+            }
+            return test_result_counts(line, "pytest");
         }
-    }
-    None
+        if line.starts_with("OK (") || line.starts_with("FAILED (") {
+            skipped = summary_number(line, "skipped=").unwrap_or(0);
+        }
+        let mut words = line.strip_prefix("Ran ")?.split_whitespace();
+        let n = words.next()?.parse::<usize>().ok()?;
+        matches!(words.next()?, "test" | "tests")
+            .then(|| n.saturating_sub(std::mem::take(&mut skipped)))
+    })
 }
 
 fn infer_toolchains_in_command(cmd: &str) -> Vec<&'static str> {
@@ -3018,8 +3306,7 @@ fn parse_executed_test_count(toolchain: &str, raw_output: &str) -> Option<usize>
             })
             .reduce(usize::saturating_add),
         "node" => parse_node_test_count(raw_output),
-        "pytest" => parse_pytest_test_count(raw_output),
-        "unittest" => parse_unittest_test_count(raw_output),
+        "pytest" | "unittest" => python_test_counts(toolchain, raw_output).next(),
         "go" => parse_go_test_count(raw_output),
         "maven" => parse_maven_test_count(raw_output),
         "gradle" => parse_gradle_test_count(raw_output),
@@ -3512,6 +3799,7 @@ fn build_cargo_metadata_sandbox_and_cmd(
         request.client_env.get("HOME").map(String::as_str),
     );
     spec.client_env = request.client_env.clone();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if same_root {
         spec.allow_read_directory(orig_root);
     }
@@ -4730,33 +5018,102 @@ impl NodeDependencies {
     }
 }
 
+// Absolute workspace links cannot be copied verbatim into a reusable mirror.
+// Use the same relative destination in the input stamp, baseline and snapshot.
+fn node_link_target(workspace: &Path, rel: &Path, target: PathBuf) -> PathBuf {
+    if !target.is_absolute() {
+        return target;
+    }
+    let Some(local) =
+        olem_proto::strip_prefix_platform(&lexical_normalize_path(&target), workspace).or_else(
+            || {
+                let actual = olem_proto::try_normalize_canon_path(&workspace.join(rel)).ok()?;
+                olem_proto::strip_prefix_platform(&actual, workspace)
+            },
+        )
+    else {
+        return target;
+    };
+    let mut rebased = PathBuf::new();
+    for _ in rel.parent().unwrap().components() {
+        rebased.push("..");
+    }
+    rebased.join(local)
+}
+
+// Only inspect a missing package named by the runner. Never print the
+// external destination or use a relative/absolute file request as a package.
+fn missing_node_link(
+    workspace: &Path,
+    snapshot: &Path,
+    roots: &[PathBuf],
+    output: &str,
+) -> Option<String> {
+    let name = output
+        .lines()
+        .filter(|s| !s.starts_with("$ "))
+        .find_map(|line| {
+            let (_, tail) = line
+                .split_once("Cannot find module '")
+                .or_else(|| line.split_once("Cannot find package '"))?;
+            Some(tail.split_once('\'')?.0)
+        })?;
+    if name.starts_with(['/', '.', '\\']) || name.contains([':', '\\']) {
+        return None;
+    }
+    let mut parts = name.split('/');
+    let first = parts.next()?;
+    let package = if first.starts_with('@') {
+        let second = parts.next()?;
+        if second.starts_with('.') || second.is_empty() {
+            return None;
+        }
+        Path::new(first).join(second)
+    } else {
+        PathBuf::from(first)
+    };
+    roots.iter().find_map(|root| {
+        let rel = root.join(&package);
+        let src = workspace.join(&rel);
+        (fs::symlink_metadata(&src).is_ok_and(|m| m.is_symlink())
+            && fs::symlink_metadata(snapshot.join(&rel))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && olem_proto::try_normalize_canon_path(&src)
+                .is_ok_and(|real| !real.starts_with(workspace)))
+        .then(|| slash_path(&rel))
+    })
+}
+
 fn discover_node_module_roots(root: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     let has_root_gi = olem_proto::root_has_gitignore_coverage(root);
     let extra_ignore = olem_proto::load_workspace_ignore_config(root);
-    let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
-    while let Some((dir, depth)) = queue.pop_front() {
-        let nm = dir.join("node_modules");
-        if nm
-            .try_exists()
-            .with_context(|| format!("stage=snapshot_dependencies path={nm:?}"))?
-            && let Ok(rel) = nm.strip_prefix(root)
-        {
-            found.push(rel.to_path_buf());
-        }
-        if depth >= 4 {
-            continue;
-        }
+    let mut queue = vec![root.to_path_buf()];
+    while let Some(dir) = queue.pop() {
         for entry in
             fs::read_dir(&dir).with_context(|| format!("stage=dependency_search path={dir:?}"))?
         {
             let entry = entry.with_context(|| format!("stage=dependency_search path={dir:?}"))?;
-            if !entry.file_type()?.is_dir() {
+            let ty = entry.file_type()?;
+            if !ty.is_dir() && !ty.is_symlink() {
                 continue;
             }
             let name = entry.file_name();
-            let name_s = name.to_string_lossy();
             let entry_path = entry.path();
+            if name == "node_modules" {
+                if ty.is_dir()
+                    || entry_path.try_exists().with_context(|| {
+                        format!("stage=snapshot_dependencies path={entry_path:?}")
+                    })?
+                {
+                    found.push(entry_path.strip_prefix(root)?.to_owned());
+                }
+                continue;
+            }
+            if !ty.is_dir() {
+                continue;
+            }
+            let name_s = name.to_string_lossy();
             if name_s.starts_with('.')
                 || olem_proto::should_prune_walk_dir_with_config(
                     root,
@@ -4769,7 +5126,7 @@ fn discover_node_module_roots(root: &Path) -> Result<Vec<PathBuf>> {
             {
                 continue;
             }
-            queue.push_back((entry_path, depth + 1));
+            queue.push(entry_path);
         }
     }
     found.sort_unstable();
@@ -4915,7 +5272,10 @@ impl<'a> DependencyScan<'a> {
             hasher.update(&id.len.to_le_bytes());
             hasher.update(&id.mode.to_le_bytes());
             let kind = if ty.is_symlink() {
-                let target = fs::read_link(&path)?;
+                let mut target = fs::read_link(&path)?;
+                if matches!(self.source, DepSource::Node { .. }) {
+                    target = node_link_target(self.root, rel, target);
+                }
                 hasher
                     .update(target.as_os_str().as_encoded_bytes())
                     .update(&[0]);
@@ -5157,7 +5517,10 @@ fn php_vendor_mirror_stamps<'a>(
 fn sync_dependency_link(workspace: &Path, mirror: &Path, rel: &Path, composer: bool) -> Result<()> {
     let src = workspace.join(rel);
     let dst = mirror.join(rel);
-    let target = fs::read_link(&src)?;
+    let mut target = fs::read_link(&src)?;
+    if !composer {
+        target = node_link_target(workspace, rel, target);
+    }
     let resolved = lexical_normalize_path(
         &src.parent()
             .context("missing dependency parent")?
@@ -5183,7 +5546,7 @@ fn sync_dependency_link(workspace: &Path, mirror: &Path, rel: &Path, composer: b
         } else if composer {
             Some(mirror.join(path))
         } else {
-            cfg!(windows).then_some(target)
+            None
         }
     });
     if desired.is_some() && fs::read_link(&dst).ok() == desired {
@@ -5199,7 +5562,7 @@ fn sync_dependency_link(workspace: &Path, mirror: &Path, rel: &Path, composer: b
             let dir = if target.is_absolute() {
                 target
             } else {
-                actual.unwrap_or(resolved)
+                lexical_normalize_path(&dst.parent().unwrap().join(target))
             };
             create_windows_dir_link_or_copy(&dir, &dst, true)?;
         }
@@ -5427,7 +5790,15 @@ fn copy_dependency_root(
 ) -> Result<Option<usize>> {
     let mut reused = 0;
     prepare_snapshot_parents(destination, &root.rel)?;
-    prepare_snapshot_dir(&destination.join(&root.rel))?;
+    let dir = destination.join(&root.rel);
+    let src = source.join(&root.rel);
+    // Seed a clean tree in one CoW operation where supported. A workspace
+    // clone still needs the same link checks and exclusions as a file copy.
+    let cloned = previous.is_none()
+        && source == workspace
+        && fs::symlink_metadata(&src)?.is_dir()
+        && try_clone_dir_cow(&src, &dir);
+    prepare_snapshot_dir(&dir)?;
     for entry in &root.entries {
         if deadline.is_some_and(|end| Instant::now() >= end) {
             return Ok(None);
@@ -5445,6 +5816,14 @@ fn copy_dependency_root(
             DepEntryKind::Dir => {
                 prepare_snapshot_dir(&dst)?;
             }
+            DepEntryKind::File(_) if cloned => {
+                anyhow::ensure!(
+                    fs::symlink_metadata(&dst)
+                        .with_context(|| format!("stage=dependency_clone path={dst:?}"))?
+                        .is_file(),
+                    "stage=dependency_clone expected a file at {dst:?}"
+                );
+            }
             DepEntryKind::File(_) => {
                 let src = source.join(&entry.rel);
                 clone_or_copy_with_meta(&src, &dst, None, previous.is_some())
@@ -5455,6 +5834,14 @@ fn copy_dependency_root(
                     .with_context(|| format!("stage=dependency_link dst={dst:?}"))?;
             }
         }
+    }
+    if cloned {
+        let live: HashSet<_> = root
+            .entries
+            .iter()
+            .map(|entry| slash_path(entry.rel.strip_prefix(&root.rel).unwrap()))
+            .collect();
+        prune_snapshot_tree(&dir, |_| false, |rel, _| live.contains(rel))?;
     }
     Ok(Some(reused))
 }
@@ -5827,6 +6214,8 @@ fn set_file_modified_preserving_readonly(
     #[cfg(windows)]
     if permissions.readonly() {
         let mut writable = permissions.clone();
+        // This block only clears the Windows read-only attribute.
+        #[allow(clippy::permissions_set_readonly_false)]
         writable.set_readonly(false);
         fs::set_permissions(dst, writable)?;
     }
@@ -6797,7 +7186,6 @@ mod tests {
         };
         execute_process_without_queue(
             &spec,
-            build_sandboxed_command(&spec, command).unwrap(),
             command,
             root,
             root,
@@ -8420,6 +8808,126 @@ mod tests {
             fs::read_to_string(second.temp_dir.path().join("ignored/fixtures/data")).unwrap(),
             "fixture"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_external_package_reports_the_skipped_workspace_link() {
+        let project = tempdir().unwrap();
+        let other = tempdir().unwrap();
+        let modules = project.path().join("node_modules");
+        fs::create_dir(&modules).unwrap();
+        std::os::unix::fs::symlink(other.path(), modules.join("qrcode")).unwrap();
+        fs::write(other.path().join("index.js"), "module.exports = true").unwrap();
+        let req = VerifyRequest {
+            commands: vec![r#"test -e node_modules/qrcode || { echo "Error: Cannot find module 'qrcode'" >&2; exit 1; }"#.to_owned()],
+            ..Default::default()
+        };
+        let report = run_verify(project.path(), &req, None).await.unwrap();
+        assert!(!report.passed);
+        assert!(
+            report.output.contains("stage=dependency_link")
+                && report.output.contains("node_modules/qrcode"),
+            "{}",
+            report.output
+        );
+        assert!(!report.output.contains(other.path().to_str().unwrap()));
+    }
+
+    #[test]
+    fn dependencies_below_four_levels_are_in_the_isolated_snapshot() {
+        let ws = tempdir().unwrap();
+        let root = fs::canonicalize(ws.path()).unwrap();
+        let project = "apps/team/console/platform/web";
+        let package = "node_modules/qrcode/index.js";
+        let dir = root.join(project);
+        write_project_files(
+            &dir,
+            &[
+                ("package.json", r#"{"scripts":{"test":"node --test"}}"#),
+                ("qr.test.js", "require('qrcode');"),
+                (package, "module.exports = 'local';"),
+            ],
+        );
+        let mut files = Vec::new();
+        let scanned = inspect_node_dependencies(&root, Some(&mut files)).unwrap();
+        let copy = create_frozen_snapshot_for_repo(
+            &root,
+            &discover_repo(&root),
+            &[],
+            true,
+            &scanned,
+            &files,
+        )
+        .unwrap();
+        let snap = copy.temp_dir.path();
+        assert_eq!(copy.timings.dep_scanned_files, 1);
+        assert!(copy.shared_dependencies.is_none());
+        let target = snap.join(project).join(package);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "module.exports = 'local';"
+        );
+        fs::write(target, "modified by a test").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join(package)).unwrap(),
+            "module.exports = 'local';"
+        );
+        let req = VerifyRequest {
+            scope: VerifyScope::Full,
+            ..Default::default()
+        };
+        let plan = resolve_verify_plan(&root, snap, &req).expect("nested test script");
+        assert_eq!(plan.work_subdir.as_deref(), Some(Path::new(project)));
+        assert_eq!(plan.commands().collect::<Vec<_>>(), ["npm test"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_workspace_package_links_are_rebased_without_importing_external_files() {
+        let ws = tempdir().unwrap();
+        let root = fs::canonicalize(ws.path()).unwrap();
+        let outside = tempdir().unwrap();
+        let module = root.join("packages/qrcode");
+        let nm = root.join("node_modules");
+        fs::create_dir_all(&module).unwrap();
+        fs::create_dir(&nm).unwrap();
+        fs::write(module.join("index.js"), "local").unwrap();
+        fs::write(outside.path().join("index.js"), "external").unwrap();
+        std::os::unix::fs::symlink(&module, nm.join("qrcode")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), nm.join("external")).unwrap();
+        std::os::unix::fs::symlink("../packages/qrcode", nm.join("relative")).unwrap();
+        for _ in 0..2 {
+            let mut files = Vec::new();
+            let scanned = inspect_node_dependencies(&root, Some(&mut files)).unwrap();
+            let copy = create_frozen_snapshot_for_repo(
+                &root,
+                &discover_repo(&root),
+                &[],
+                true,
+                &scanned,
+                &files,
+            )
+            .unwrap();
+            let snap = copy.temp_dir.path();
+            for name in ["qrcode", "relative"] {
+                let path = snap.join("node_modules").join(name);
+                assert_eq!(
+                    fs::canonicalize(path).unwrap(),
+                    fs::canonicalize(snap.join("packages/qrcode")).unwrap()
+                );
+            }
+            assert!(fs::symlink_metadata(snap.join("node_modules/external")).is_err());
+            fs::write(
+                snap.join("node_modules/qrcode/index.js"),
+                "modified by a test",
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read_to_string(module.join("index.js")).unwrap(),
+                "local"
+            );
+        }
     }
 
     #[test]
@@ -10254,6 +10762,180 @@ mod tests {
         assert_eq!(
             infer_toolchain_from_commands(&["composer test".into()]),
             Some("composer")
+        );
+    }
+
+    #[tokio::test]
+    async fn rules_disabled_does_not_read_or_run_repository_rules() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("olem.verify.json"), "not valid json").unwrap();
+        let response = run_verify(
+            dir.path(),
+            &VerifyRequest {
+                commands: vec!["echo original-command".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(response.passed, "{}", response.output);
+        assert!(response.rule_results.is_empty());
+        assert!(
+            response
+                .executed_targets
+                .iter()
+                .any(|cmd| cmd == "echo original-command")
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_rules_run_for_matching_subprojects_in_the_frozen_snapshot() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_project_files(
+            root,
+            &[
+                ("apps/api/src/value.txt", "api"),
+                ("apps/api/tests/api.test", "api test fixture"),
+                ("apps/web/src/value.txt", "web"),
+                ("apps/web/tests/web.test", "web test fixture"),
+                (
+                    "olem.verify.json",
+                    r#"{"rules":[
+                        {"name":"api-unit","kind":"unit","paths":["apps/api/src/**"],"cwd":"apps/api","commands":["test -f {tests} && test \"$(cat src/value.txt)\" = api"],"tests":["tests/api.test"]},
+                        {"name":"web-unit","kind":"unit","paths":["apps/web/src/**"],"cwd":"apps/web","commands":["test -f {tests} && test \"$(cat src/value.txt)\" = web"],"tests":["tests/web.test"]}
+                    ]}"#,
+                ),
+            ],
+        );
+        let response = run_verify(
+            root,
+            &VerifyRequest {
+                scope: VerifyScope::Affected,
+                changed_files: vec![
+                    "apps/api/src/value.txt".into(),
+                    "apps/web/src/value.txt".into(),
+                ],
+                commands: vec!["echo original-command".into()],
+                rules: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(response.passed, "{}", response.output);
+        assert_eq!(response.rule_results.len(), 2);
+        for result in &response.rule_results {
+            assert_eq!(result.status, VerifyRuleStatus::Passed, "{result:?}");
+            assert_eq!(result.tests.len(), 1);
+            assert_eq!(result.executed_commands.len(), 1);
+            assert!(result.executed_commands[0].contains(&result.tests[0]));
+        }
+        assert!(
+            response
+                .executed_targets
+                .iter()
+                .any(|cmd| cmd == "echo original-command")
+        );
+        assert!(
+            response
+                .executed_targets
+                .iter()
+                .any(|cmd| cmd.contains("tests/api.test"))
+        );
+        assert!(
+            response
+                .executed_targets
+                .iter()
+                .any(|cmd| cmd.contains("tests/web.test"))
+        );
+    }
+
+    #[tokio::test]
+    async fn issue5_rules_use_snapshot_and_report_missing_env_and_command_failure() {
+        let dir = tempdir().unwrap();
+        write_project_files(
+            dir.path(),
+            &[
+                ("input.txt", "original"),
+                (
+                    "olem.verify.json",
+                    r#"{"rules":[
+            {"name":"write","kind":"lint","commands":["echo changed > input.txt"]},
+            {"name":"needs-env","kind":"integration","requires_env":["OLEM_ISSUE5_MISSING_TEST_ENV_1"],"commands":["echo never"]},
+            {"name":"failure","kind":"unit","commands":["exit 7","echo never"]}
+        ]}"#,
+                ),
+            ],
+        );
+        let response = run_verify(
+            dir.path(),
+            &VerifyRequest {
+                rules: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("input.txt")).unwrap(),
+            "original"
+        );
+        assert!(!response.passed);
+        assert_eq!(response.rule_results[0].status, VerifyRuleStatus::Passed);
+        assert_eq!(response.rule_results[1].status, VerifyRuleStatus::Skipped);
+        assert!(
+            response.rule_results[1]
+                .reason
+                .as_ref()
+                .unwrap()
+                .contains("OLEM_ISSUE5_MISSING_TEST_ENV_1")
+        );
+        assert_eq!(response.rule_results[2].status, VerifyRuleStatus::Failed);
+        assert_eq!(response.rule_results[2].exit_code, Some(7));
+        assert_eq!(response.rule_results[2].executed_commands, ["exit 7"]);
+    }
+
+    #[tokio::test]
+    async fn no_matching_rule_is_reported_as_uncovered_failure() {
+        let dir = tempdir().unwrap();
+        write_project_files(
+            dir.path(),
+            &[(
+                "olem.verify.json",
+                r#"{"rules":[{"name":"unit","kind":"unit","paths":["src/**"],"commands":["true"]}]}"#,
+            )],
+        );
+        let response = run_verify(
+            dir.path(),
+            &VerifyRequest {
+                scope: VerifyScope::Affected,
+                changed_files: vec!["docs/readme.md".into()],
+                commands: vec!["echo original-command".into()],
+                rules: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!response.passed);
+        assert_eq!(response.rule_results[0].status, VerifyRuleStatus::Skipped);
+        assert!(
+            response.rule_results[0]
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("no changed file"))
+        );
+        assert!(
+            response
+                .uncovered_scope
+                .iter()
+                .any(|scope| scope.contains("no configured verification rule executed"))
         );
     }
 }

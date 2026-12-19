@@ -158,6 +158,26 @@ return olem.changes({ since: "previous_revision" })
 
 会话仅保留最近一次成功返回版本标识且未截断的结果。索引刷新不会替换它。跨工作区、会话重启或版本被替换后返回 `expired`，更改查询范围返回 `scope_mismatch`。单个版本最多包含 512 条记录和 64 KiB 数据，超限时请按文件或目录拆分查询。
 
+### 项目验证规则
+
+确认项目命令可信后，在 `olem_verify` 中传入 `rules: true`，或运行 `olem verify --rules --changed apps/api/src/orders.py`。默认不读取规则。下面的 `olem.verify.json` 放在工作区根目录。
+
+```json
+{
+  "rules": [{
+    "name": "orders",
+    "kind": "unit",
+    "paths": ["apps/api/src/**/*.py"],
+    "cwd": "apps/api",
+    "requires_env": ["PATH"],
+    "tests": ["tests/test_orders*.py"],
+    "commands": ["python -m pytest -q {tests}"]
+  }]
+}
+```
+
+`paths` 相对工作区根目录，`tests` 相对规则的 `cwd`。命令中单独写一次 `{tests}`，由工具对每个路径做 shell 转义。完整验证会选择所有规则。规则在主验证计划成功后运行，没有自动计划时可以单独运行。规则继承快照、网络策略和超时限制，不能切换到宿主工作区。`rule_results` 记录每项的状态、命令、测试和跳过原因。没有规则执行、缺少所需环境变量或匹配不到指定测试时，不会报告验证通过。验证失败不会回滚已经写入的编辑。
+
 ### 跨进程关联
 
 ```ts

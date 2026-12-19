@@ -287,6 +287,7 @@ fn node_report(snapshot: &str, scope: VerifyScope, passed: bool) -> olem_proto::
         selection_rationale: String::new(),
         uncovered_scope: vec![],
         shell_checks: vec![],
+        rule_results: vec![],
         raw_bytes: 0,
         folded_bytes: 0,
         output: String::new(),
