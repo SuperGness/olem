@@ -1,63 +1,142 @@
-use crate::redact::{redact_line_in_context, redact_secrets_keep_lines_cow};
-use olem_proto::{DecodedFile, GrammarId};
+use crate::redact::{is_pem_continuation_line, redact_secrets_keep_lines_cow};
+use olem_proto::{DecodedFile, ExploreResultItem, GrammarId};
 use std::collections::HashMap;
 use std::path::Path;
 
-const WHOLE_FILE_MAX_BYTES: usize = 512 * 1024;
-const WINDOW_CONTEXT_LINES: usize = 64;
-const PRIVATE_KEY_SCAN_MAX_LINES: usize = 200;
-
-struct LineView {
-    text: String,
-    ranges: Vec<std::ops::Range<usize>>,
+// Keep only changed lines. A large file can have one secret far from its key.
+#[derive(Default)]
+struct FileRedactions {
+    replacements: HashMap<usize, String>,
+    private_key_lines: Vec<usize>,
 }
 
-impl LineView {
-    fn new(text: String) -> Self {
-        let ranges = text
-            .lines()
-            .map(|line| {
-                let start = line.as_ptr() as usize - text.as_ptr() as usize;
-                start..start + line.len()
-            })
-            .collect();
-        Self { text, ranges }
+impl FileRedactions {
+    fn new(text: &str) -> Self {
+        let (safe, count) = redact_secrets_keep_lines_cow(text);
+        let mut file = Self::default();
+        if count == 0 && !text.contains("PRIVATE KEY-----") {
+            return file;
+        }
+        let mut inside_until = 0;
+        for (i, (raw, safe)) in text.split('\n').zip(safe.split('\n')).enumerate() {
+            let line = i + 1;
+            if raw != safe {
+                file.replacements
+                    .insert(line, safe.trim_end_matches('\r').to_owned());
+            }
+            if line <= inside_until {
+                file.private_key_lines.push(line);
+            }
+            if raw.contains("-----END") {
+                inside_until = 0;
+            } else if raw.contains("-----BEGIN") && raw.contains("PRIVATE KEY-----") {
+                inside_until = line + 200;
+            }
+        }
+        file
     }
-
-    fn line(&self, index: usize) -> &str {
-        &self.text[self.ranges[index].clone()]
-    }
-}
-
-enum WholeFileRedaction {
-    Clean,
-    Redacted(LineView),
-    WindowFallback,
-}
-
-struct CachedFile {
-    raw: LineView,
-    whole_file_redacted: WholeFileRedaction,
 }
 
 /// Per-request cache that redacts search-match lines in the context of their file, so values
 /// belonging to multi-line secrets are caught without re-scanning the file for every match.
 #[derive(Default)]
 pub struct ContextRedactor {
-    files: HashMap<String, Option<CachedFile>>,
+    files: HashMap<String, FileRedactions>,
 }
 
 fn context_cache_key(rel_path: &str) -> String {
-    let norm = rel_path.replace('\\', "/");
-    let trimmed = norm.trim_start_matches("./");
     if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
+        rel_path
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_ascii_lowercase()
     } else {
-        trimmed.to_string()
+        rel_path.trim_start_matches("./").to_owned()
     }
 }
 
+fn needs_context(path: &str, text: &str) -> bool {
+    // A clipped search hit can start in the middle of a credential assignment.
+    text.starts_with('…')
+        || (text.starts_with(|c: char| c.is_whitespace() || c == '-')
+            && matches!(
+                GrammarId::from_path(Path::new(path)),
+                GrammarId::PlainText | GrammarId::Yaml
+            ))
+        || text
+            .trim_start()
+            .as_bytes()
+            .get(..16)
+            .is_some_and(|prefix| {
+                prefix
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._~+/=-".contains(b))
+            })
+}
+
+fn is_base64_key_body_text(text: &str) -> bool {
+    let t = text.trim();
+    t.len() >= 40
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
 impl ContextRedactor {
+    /// Redact search output and use the owning document to recognize partial private keys.
+    pub fn redact_search_item(
+        &mut self,
+        root: &Path,
+        item: &mut ExploreResultItem,
+        mut prepare: impl FnMut(&mut Self, &str) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        match item {
+            ExploreResultItem::Matches { matches, .. } => {
+                for m in matches {
+                    let (text, changed) = crate::redact_secrets_cow(&m.text);
+                    if let std::borrow::Cow::Owned(safe) = text {
+                        m.text = safe;
+                    }
+                    if changed == 0 && needs_context(&m.path, &m.text) {
+                        prepare(self, &m.path)?;
+                        let file = self.file(root, &m.path).map_err(|err| {
+                            anyhow::anyhow!("stage=redact_search path={}: {err}", m.path)
+                        })?;
+                        if let Some(safe) = file.replacements.get(&m.line) {
+                            m.text = if m.text.starts_with('…') {
+                                crate::REDACTED_MARKER.to_owned()
+                            } else {
+                                safe.clone()
+                            };
+                        } else if is_base64_key_body_text(&m.text)
+                            && file.private_key_lines.binary_search(&m.line).is_ok()
+                        {
+                            m.text = crate::REDACTED_MARKER.to_owned();
+                        }
+                    }
+                }
+            }
+            ExploreResultItem::Outlines { outlines } => {
+                for symbol in outlines.iter_mut().flat_map(|o| &mut o.symbols) {
+                    if let std::borrow::Cow::Owned(safe) =
+                        crate::redact_secrets_cow(&symbol.signature).0
+                    {
+                        symbol.signature = safe;
+                    }
+                }
+            }
+            ExploreResultItem::Git { output: text, .. }
+            | ExploreResultItem::Error { message: text, .. }
+            | ExploreResultItem::Spilled { summary: text, .. }
+            | ExploreResultItem::Note { text } => {
+                if let std::borrow::Cow::Owned(safe) = crate::redact_secrets_cow(text).0 {
+                    *text = safe;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -65,33 +144,9 @@ impl ContextRedactor {
     /// Pre-seeds an already-decoded in-memory document so subsequent `redact_match` and
     /// `inside_private_key_block` calls never re-read the file from disk.
     pub fn seed_in_memory(&mut self, rel_path: &str, text: &str) {
-        let key = context_cache_key(rel_path);
-        if self.files.contains_key(&key) {
-            return;
-        }
-        let raw = LineView::new(text.to_string());
-        let whole_file_redacted = if text.len() <= WHOLE_FILE_MAX_BYTES {
-            let (redacted, count) = redact_secrets_keep_lines_cow(&raw.text);
-            if count == 0 {
-                WholeFileRedaction::Clean
-            } else {
-                let view = LineView::new(redacted.into_owned());
-                if view.ranges.len() == raw.ranges.len() {
-                    WholeFileRedaction::Redacted(view)
-                } else {
-                    WholeFileRedaction::WindowFallback
-                }
-            }
-        } else {
-            WholeFileRedaction::WindowFallback
-        };
-        self.files.insert(
-            key,
-            Some(CachedFile {
-                raw,
-                whole_file_redacted,
-            }),
-        );
+        self.files
+            .entry(context_cache_key(rel_path))
+            .or_insert_with(|| FileRedactions::new(text));
     }
 
     /// Formats and redacts 1-based inclusive line range `start_line..=end_line` directly from
@@ -105,113 +160,47 @@ impl ContextRedactor {
     ) -> String {
         use std::fmt::Write as _;
         const REDACTION_CONTEXT_LINES: usize = 128;
-        if start_line == 0 || start_line > end_line || line_offsets.is_empty() {
+        let end_line = end_line.min(line_offsets.len());
+        if start_line == 0 || start_line > end_line {
             return String::new();
         }
-        let line_at = |idx: usize| -> Option<&str> {
-            let start = *line_offsets.get(idx)?;
-            let end = line_offsets.get(idx + 1).copied().unwrap_or(text.len());
-            Some(text[start..end].trim_end_matches(['\r', '\n']))
-        };
-        let win_start = start_line
-            .saturating_sub(1)
-            .saturating_sub(REDACTION_CONTEXT_LINES);
-        let win_end = end_line
-            .saturating_add(REDACTION_CONTEXT_LINES)
-            .min(line_offsets.len());
-        let first_idx = win_start.min(win_end);
-        let expected_lines = win_end.saturating_sub(first_idx);
-        let win_byte_start = line_offsets.get(first_idx).copied().unwrap_or(text.len());
-        let win_byte_end = line_offsets.get(win_end).copied().unwrap_or(text.len());
-        let raw_slice = &text[win_byte_start..win_byte_end];
-        let window_slice = raw_slice
-            .strip_suffix("\r\n")
-            .or_else(|| raw_slice.strip_suffix('\n'))
-            .or_else(|| raw_slice.strip_suffix('\r'))
-            .unwrap_or(raw_slice);
-
-        let (safe_window, redaction_count) = redact_secrets_keep_lines_cow(window_slice);
-        let cap_end = line_offsets
-            .get(end_line.min(line_offsets.len()))
-            .copied()
-            .unwrap_or(text.len());
-        let cap_start = line_offsets
-            .get(start_line.saturating_sub(1))
-            .copied()
-            .unwrap_or(cap_end);
-        let mut numbered = String::with_capacity(
-            cap_end.saturating_sub(cap_start)
-                + end_line.saturating_sub(start_line).saturating_add(1) * 8,
-        );
-        if redaction_count == 0 {
-            for lineno in start_line..=end_line {
-                let Some(raw_line) = line_at(lineno - 1) else {
-                    break;
-                };
-                let _ = writeln!(numbered, "{lineno}|{raw_line}");
-            }
-            if numbered.ends_with('\n') {
-                numbered.pop();
-            }
-            return numbered;
+        let first = start_line - 1;
+        // A YAML value, PEM body or wrapped bearer token can span more than one window.
+        let window_start = (0..first)
+            .rev()
+            .find(|&i| {
+                let line = text[line_offsets[i]..line_offsets[i + 1]].trim_end();
+                !line.starts_with(|c: char| c.is_whitespace() || c == '-' || c == '+')
+                    && !is_pem_continuation_line(line)
+            })
+            .unwrap_or(0)
+            .min(first.saturating_sub(REDACTION_CONTEXT_LINES));
+        let after = |index| line_offsets.get(index).copied().unwrap_or(text.len());
+        let window_end = after(end_line.saturating_add(REDACTION_CONTEXT_LINES));
+        let raw = &text[line_offsets[window_start]..window_end];
+        let (safe, _) = redact_secrets_keep_lines_cow(raw.strip_suffix('\n').unwrap_or(raw));
+        let mut numbered =
+            String::with_capacity(after(end_line) - line_offsets[first] + (end_line - first) * 8);
+        let visible = safe.split('\n').skip(first - window_start);
+        for (lineno, line) in (start_line..=end_line).zip(visible) {
+            let _ = writeln!(numbered, "{lineno}|{}", line.trim_end_matches('\r'));
         }
-
-        let safe_lines: Vec<&str> = safe_window
-            .split('\n')
-            .map(|l| l.strip_suffix('\r').unwrap_or(l))
-            .collect();
-        let aligned = safe_lines.len() == expected_lines;
-        for lineno in start_line..=end_line {
-            let Some(raw_line) = line_at(lineno - 1) else {
-                break;
-            };
-            if aligned {
-                let safe_line = safe_lines[lineno - 1 - first_idx];
-                let _ = writeln!(numbered, "{lineno}|{safe_line}");
-            } else {
-                let safe_line = crate::redact::redact_secrets(raw_line).0;
-                let _ = writeln!(numbered, "{lineno}|{safe_line}");
-            }
-        }
-        if numbered.ends_with('\n') {
-            numbered.pop();
-        }
+        numbered.pop();
         numbered
     }
 
-    fn file(&mut self, root: &Path, rel_path: &str) -> Option<&mut CachedFile> {
-        let key = context_cache_key(rel_path);
-        self.files
-            .entry(key)
-            .or_insert_with(|| {
-                let bytes = std::fs::read(root.join(rel_path)).ok()?;
-                let text = DecodedFile::decode_text(&bytes);
-                let raw = LineView::new(text);
-                let whole_file_redacted = if bytes.len() <= WHOLE_FILE_MAX_BYTES {
-                    let (redacted, count) = redact_secrets_keep_lines_cow(&raw.text);
-                    if count == 0 {
-                        WholeFileRedaction::Clean
-                    } else {
-                        let view = LineView::new(redacted.into_owned());
-                        if view.text.matches('\n').count() == raw.text.matches('\n').count() {
-                            WholeFileRedaction::Redacted(view)
-                        } else {
-                            WholeFileRedaction::WindowFallback
-                        }
-                    }
-                } else {
-                    WholeFileRedaction::WindowFallback
-                };
-                Some(CachedFile {
-                    raw,
-                    whole_file_redacted,
-                })
-            })
-            .as_mut()
+    fn file(&mut self, root: &Path, rel_path: &str) -> std::io::Result<&FileRedactions> {
+        let entry = self.files.entry(context_cache_key(rel_path));
+        Ok(match entry {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let bytes = olem_proto::read_regular_file(&root.join(rel_path))?;
+                e.insert(FileRedactions::new(&DecodedFile::decode_text(&bytes)))
+            }
+        })
     }
 
-    /// Returns replacement text for a match line that the per-line pass left unchanged but whose
-    /// file context marks it as part of a secret. Cheap gates run before the file is touched.
+    /// Return the safe replacement when a stand-alone match hides its credential context.
     pub fn redact_match(
         &mut self,
         root: &Path,
@@ -219,62 +208,102 @@ impl ContextRedactor {
         line_no: usize,
         text: &str,
     ) -> Option<String> {
-        if !text.starts_with(|c: char| c.is_whitespace() || c == '-')
-            || GrammarId::from_path(Path::new(rel_path)) != GrammarId::PlainText
-        {
+        if !needs_context(rel_path, text) {
             return None;
         }
-        let file = self.file(root, rel_path)?;
-        if line_no == 0 || line_no > file.raw.ranges.len() {
-            return None;
-        }
-        match &file.whole_file_redacted {
-            WholeFileRedaction::Clean => return None,
-            WholeFileRedaction::Redacted(redacted) => {
-                // A redaction that blanks an unterminated final line leaves one line fewer.
-                let safe = redacted
-                    .ranges
-                    .get(line_no - 1)
-                    .map_or("", |r| &redacted.text[r.clone()]);
-                return (safe != file.raw.line(line_no - 1)).then(|| safe.to_string());
+        match self.file(root, rel_path) {
+            Ok(file) => file.replacements.get(&line_no).cloned(),
+            Err(err) => {
+                olem_proto::log_daemon_event(
+                    "warn",
+                    "redact_match",
+                    &format!("path={rel_path}: {err}"),
+                );
+                Some(crate::REDACTED_MARKER.to_owned())
             }
-            WholeFileRedaction::WindowFallback => {}
         }
-        let start = line_no.saturating_sub(WINDOW_CONTEXT_LINES + 1);
-        let lines: Vec<&str> = (start..line_no).map(|i| file.raw.line(i)).collect();
-        redact_line_in_context(&lines, lines.len(), WINDOW_CONTEXT_LINES)
     }
 
-    /// True when `line_no` sits inside a `-----BEGIN … PRIVATE KEY-----` block (scanning up to
-    /// 200 lines upward before any `-----END`).
+    /// Whether a private key header is within the preceding 200 lines, with no end marker.
     pub fn inside_private_key_block(
         &mut self,
         root: &Path,
         rel_path: &str,
         line_no: usize,
     ) -> bool {
-        let Some(file) = self.file(root, rel_path) else {
-            return false;
-        };
-        if line_no == 0 || line_no > file.raw.ranges.len() {
-            return false;
-        }
-        for i in (0..line_no - 1).rev().take(PRIVATE_KEY_SCAN_MAX_LINES) {
-            let l = file.raw.line(i);
-            if l.contains("-----END") {
-                return false;
-            }
-            if l.contains("-----BEGIN") && l.contains("PRIVATE KEY-----") {
-                return true;
-            }
-        }
-        false
+        self.file(root, rel_path)
+            .is_ok_and(|f| f.private_key_lines.binary_search(&line_no).is_ok())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn search_and_slices_hide_values_far_from_their_yaml_key() {
+        let path = "service.yaml";
+        let value = "  demo-password";
+        let text = format!(
+            "{}secret: |\n{}{value}\nport: 8000\n",
+            "# filler\n".repeat(60000),
+            "  payload\n".repeat(150)
+        );
+        let offsets = text
+            .lines()
+            .map(|line| line.as_ptr() as usize - text.as_ptr() as usize)
+            .collect::<Vec<_>>();
+        let target = offsets.len() - 1;
+        let mut context = ContextRedactor::new();
+        context.seed_in_memory(path, &text);
+        let hit = context.redact_match(Path::new("."), path, target, value);
+        let slice =
+            ContextRedactor::redact_lines_in_memory(path, &text, &offsets, target, target + 1);
+        assert!(hit.is_some_and(|s| !s.contains("demo-password")));
+        assert!(!slice.contains("demo-password"), "{slice}");
+        assert!(slice.ends_with("port: 8000"), "{slice}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn literal_backslashes_do_not_mix_redaction_contexts() {
+        let mut context = ContextRedactor::new();
+        context.seed_in_memory(
+            "a/release.yml",
+            "description: |\n  example-public-description\n",
+        );
+        context.seed_in_memory(
+            r"a\release.yml",
+            "password: |\n  example-private-description\n",
+        );
+        let hit = context.redact_match(
+            Path::new("."),
+            r"a\release.yml",
+            2,
+            "  example-private-description",
+        );
+        assert!(hit.is_some_and(|s| !s.contains("private")));
+    }
+
+    #[test]
+    fn wrapped_bearer_keeps_the_lines_of_other_matches_aligned() {
+        let text = "Bearer\nexampleValue1234567890\nfn after() {}";
+        let lines = text
+            .lines()
+            .map(|line| line.as_ptr() as usize - text.as_ptr() as usize)
+            .collect::<Vec<_>>();
+        let safe = ContextRedactor::redact_lines_in_memory("notes.txt", text, &lines, 2, 3);
+        assert!(!safe.contains("exampleValue"), "{safe}");
+        assert!(safe.contains("3|fn after() {}"), "{safe}");
+        let mut redactor = ContextRedactor::new();
+        redactor.seed_in_memory("notes.txt", text);
+        assert_eq!(
+            redactor
+                .redact_match(Path::new("."), "notes.txt", 2, "exampleValue1234567890")
+                .as_deref(),
+            Some(crate::REDACTED_MARKER)
+        );
+    }
+
     #[test]
     fn in_memory_context_redaction_catches_pem_without_disk_read() {
         let mut r = ContextRedactor::new();

@@ -408,10 +408,11 @@ fn is_variable_reference(val: &str) -> bool {
             .strip_prefix('{')
             .and_then(|n| n.strip_suffix('}'))
             .unwrap_or(name);
-        if name.len() > 4 && name[..4].eq_ignore_ascii_case("env:") {
-            return is_identifier(&name[4..]);
-        }
-        return is_identifier(name);
+        let identifier = match name.split_once(':') {
+            Some((scope, key)) if scope.eq_ignore_ascii_case("env") => key,
+            _ => name,
+        };
+        return is_identifier(identifier);
     }
     val.len() > 2
         && val.starts_with('%')
@@ -517,12 +518,178 @@ fn replace_regex_lazy<'a>(
 }
 
 fn marker_with_lines(matched: &str, keep_lines: bool) -> String {
+    let mut marker = REDACTED_MARKER.to_owned();
     if keep_lines {
-        let n = matched.bytes().filter(|&b| b == b'\n').count();
-        format!("{REDACTED_MARKER}{}", "\n".repeat(n))
-    } else {
-        REDACTED_MARKER.to_string()
+        for line in matched.split('\n').skip(1) {
+            marker.push('\n');
+            if !line.trim().is_empty() {
+                marker.push_str(REDACTED_MARKER);
+            }
+        }
     }
+    marker
+}
+
+/// Tracks multi-line secret redaction state across evicted middle lines of an exec stream so
+/// secrets split across the head/tail truncation boundary are still redacted without leaking
+/// synthetic context lines (`Bearer`, `password: |`, `@@ -1 +1 @@`, PEM headers) into output.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LogTailContext {
+    diff_mode: bool,
+    in_pem: bool,
+    yaml_block: YamlBlock,
+    trailing_bearer: bool,
+    hidden_fragment: bool,
+}
+
+impl LogTailContext {
+    fn is_empty(&self) -> bool {
+        !self.diff_mode && !self.in_pem && self.yaml_block.key.is_none() && !self.trailing_bearer
+    }
+
+    /// One discarded line or line fragment from a bounded process stream.
+    pub fn observe_evicted_bytes(&mut self, bytes: &[u8]) {
+        let raw = String::from_utf8_lossy(bytes);
+        if bytes.ends_with(b"\n") {
+            if !std::mem::take(&mut self.hidden_fragment) {
+                self.observe_evicted_line(&raw);
+            }
+        } else if !self.hidden_fragment {
+            // A long value may be split across several pipe reads. Its suffix
+            // has no key of its own, so keep the decision until the next LF.
+            self.hidden_fragment = is_credential_prompt(&raw)
+                || redact_tail_with_context(self, &raw).contains(REDACTED_MARKER);
+        }
+    }
+
+    pub fn observe_evicted_line(&mut self, raw_line: &str) {
+        let line = super::normalize_ansi_and_cr(raw_line);
+        let full_body = line.trim_end_matches(['\r', '\n']);
+        self.diff_mode |= is_diff_header(full_body);
+
+        // Track PEM private key blocks.
+        if full_body.contains("-----BEGIN") && full_body.contains("PRIVATE KEY-----") {
+            self.in_pem = !full_body.contains("-----END");
+            self.yaml_block = YamlBlock::default();
+            self.trailing_bearer = false;
+            return;
+        }
+        if self.in_pem {
+            let trimmed = full_body.trim();
+            if trimmed.contains("-----END") || !is_pem_continuation_line(trimmed) {
+                self.in_pem = false;
+            }
+        }
+
+        // Track trailing `Bearer` header whose token may appear on the next non-blank line.
+        let trimmed_end = full_body.trim_end_matches([' ', '\t']);
+        if trimmed_end.is_empty() {
+            // Preserve `trailing_bearer` across blank lines because `Bearer\s+` matches newlines.
+        } else {
+            self.trailing_bearer = ends_with_bearer_word(trimmed_end);
+        }
+
+        let (_, body) = split_diff_prefix(self.diff_mode, full_body);
+        self.yaml_block.payload(body);
+    }
+}
+
+pub(super) fn is_pem_continuation_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with("Proc-Type:") || trimmed.starts_with("DEK-Info:") {
+        return true;
+    }
+    trimmed.len() >= 2
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+pub(super) fn is_credential_prompt(text: &str) -> bool {
+    let end = text.trim_end();
+    let Some(label) = end.trim_end_matches(['"', '\'']).strip_suffix([':', '=']) else {
+        if ends_with_bearer_word(end) {
+            return true;
+        }
+        let Some(last) = end.split_whitespace().next_back() else {
+            return false;
+        };
+        return (last.starts_with("--") && patterns().secret_word.is_match(last))
+            || (["basic", "digest", "token"]
+                .iter()
+                .any(|s| last.eq_ignore_ascii_case(s))
+                && patterns().auth_prefilter.is_match(end));
+    };
+    let key = label
+        .trim_end()
+        .trim_end_matches(['"', '\''])
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.'))
+        .next()
+        .unwrap();
+    patterns().secret_word.is_match(key) && !is_non_secret_key_name(key)
+}
+
+fn ends_with_bearer_word(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 6 {
+        return false;
+    }
+    let start = bytes.len() - 6;
+    if !bytes[start..].eq_ignore_ascii_case(b"bearer") {
+        return false;
+    }
+    start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
+}
+
+/// Seed the redactor with the state at the head of the retained tail.
+/// Line-preserving redaction lets us discard the prefix without inspecting replacement text.
+pub fn redact_tail_with_context(ctx: &LogTailContext, tail: &str) -> String {
+    let clean = super::normalize_ansi_and_cr(tail);
+    let mut tail = clean.as_ref();
+    let mut output = String::new();
+    if ctx.hidden_fragment && !tail.is_empty() {
+        output.push_str(REDACTED_MARKER);
+        let Some((_, rest)) = tail.split_once('\n') else {
+            return output;
+        };
+        output.push('\n');
+        tail = rest;
+    }
+    if ctx.is_empty() || tail.is_empty() {
+        output.push_str(&redact_secrets_cow(tail).0);
+        return output;
+    }
+    let mut body = String::new();
+    if ctx.diff_mode {
+        body.push_str("@@ -1 +1 @@\n");
+    }
+    if ctx.in_pem {
+        body.push_str("-----BEGIN PRIVATE KEY-----\n");
+    } else if let Some((indent, indicator)) = ctx.yaml_block.key {
+        body.extend(std::iter::repeat_n(
+            ' ',
+            indent + usize::from(ctx.diff_mode),
+        ));
+        body.push_str(if indicator {
+            "password: |\n"
+        } else {
+            "password:\n"
+        });
+    }
+    if ctx.trailing_bearer {
+        body.push_str("Bearer\n");
+    }
+    let prefix_lines = body.lines().count();
+    body.push_str(tail);
+    let (safe, _) = redact_secrets_keep_lines_cow(&body);
+    output.extend(safe.split_inclusive('\n').skip(prefix_lines));
+    output
+}
+
+fn is_diff_header(line: &str) -> bool {
+    line.starts_with("@@ -") && line[4..].contains(" +") && line.contains(" @@")
 }
 
 fn split_diff_prefix(diff_mode: bool, s: &str) -> (&str, &str) {
@@ -533,7 +700,7 @@ fn split_diff_prefix(diff_mode: bool, s: &str) -> (&str, &str) {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct YamlBlock {
     key: Option<(usize, bool)>,
 }
@@ -579,9 +746,7 @@ impl YamlBlock {
 }
 
 fn redact_yaml_blocks<'a>(input: Cow<'a, str>, count: &mut usize) -> Cow<'a, str> {
-    let diff_mode = input
-        .lines()
-        .any(|l| l.starts_with("@@ -") && l[4..].contains(" +") && l.contains(" @@"));
+    let diff_mode = input.lines().any(is_diff_header);
     let mut block = YamlBlock::default();
     let mut out: Option<String> = None;
     let mut offset = 0;
@@ -618,14 +783,12 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
     let mut cur: Cow<str> = Cow::Borrowed(input);
 
     if cur.contains("-----BEGIN") {
-        cur = replace_regex(&pats.pem_block, cur, |c| {
-            count += 1;
-            marker_with_lines(&c[0], keep_lines)
-        });
-        cur = replace_regex(&pats.pem_truncated, cur, |c| {
-            count += 1;
-            marker_with_lines(&c[0], keep_lines)
-        });
+        for rx in [&pats.pem_block, &pats.pem_truncated] {
+            cur = replace_regex(rx, cur, |caps| {
+                count += 1;
+                marker_with_lines(&caps[0], keep_lines)
+            });
+        }
     }
     if cur.contains("://") {
         cur = replace_regex_lazy(&pats.url_credentials, cur, |caps| {
@@ -639,9 +802,9 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
     }
     if pats.direct_token_prefilter.is_match(&cur) {
         for rx in &pats.direct_tokens {
-            cur = replace_regex(rx, cur, |_| {
+            cur = replace_regex(rx, cur, |caps| {
                 count += 1;
-                REDACTED_MARKER.to_string()
+                marker_with_lines(&caps[0], keep_lines)
             });
         }
     }
@@ -838,6 +1001,13 @@ pub fn redact_line_in_context<S: AsRef<str>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dollar_values_with_multibyte_text_are_handled_without_slicing_a_character() {
+        let (safe, count) = redact_secrets("password=$中文变量");
+        assert!(count > 0 && !safe.contains("中文变量"), "{safe}");
+        assert_eq!(redact_secrets("password=$env:NAME").1, 0);
+    }
+
     #[test]
     fn redacts_tokens_pem_and_multiline_yaml_secrets() {
         let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----\n";
