@@ -133,17 +133,17 @@ async fn main() -> anyhow::Result<()> {
         });
         for k in 0..6 {
             let target = (i + k + 1) % 500;
-            edges.push(SemanticEdge {
-                from_file: file.clone(),
-                from_symbol: sym.clone(),
-                from_line: (i % 5) * 10 + 2 + k,
-                to_file: format!("src/mod_{}.rs", target / 5),
-                to_symbol: format!("func_{target}"),
-                to_line: 1,
-                kind: EdgeKind::Calls,
-                source: EdgeSource::SyntaxInferred,
-                detail: String::new(),
-            });
+            edges.push(SemanticEdge::new(
+                (file.clone(), sym.clone(), (i % 5) * 10 + 2 + k),
+                (
+                    format!("src/mod_{}.rs", target / 5),
+                    format!("func_{target}"),
+                    1,
+                ),
+                EdgeKind::Calls,
+                EdgeSource::SyntaxInferred,
+                "",
+            ));
         }
     }
     store
@@ -192,17 +192,13 @@ async fn main() -> anyhow::Result<()> {
                 tree_stamp: next_stamp.clone(),
                 dirty_files: vec!["src/mod_0.rs".into()],
                 removed_files: vec![],
-                edges: vec![SemanticEdge {
-                    from_file: "src/mod_0.rs".into(),
-                    from_symbol: "func_0".into(),
-                    from_line: 3,
-                    to_file: "src/mod_1.rs".into(),
-                    to_symbol: "func_5".into(),
-                    to_line: 1,
-                    kind: EdgeKind::Calls,
-                    source: EdgeSource::SyntaxInferred,
-                    detail: String::new(),
-                }],
+                edges: vec![SemanticEdge::new(
+                    ("src/mod_0.rs", "func_0", 3),
+                    ("src/mod_1.rs", "func_5", 1),
+                    EdgeKind::Calls,
+                    EdgeSource::SyntaxInferred,
+                    "",
+                )],
                 exports: vec![ExportedSymbolSig {
                     file: "src/mod_0.rs".into(),
                     symbol: "func_0".into(),

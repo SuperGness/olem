@@ -1,19 +1,23 @@
 use anyhow::{Context, Result};
+use olem_proto::encoding::truncate_chars;
 use olem_proto::{
-    CsrSemanticGraph, EncodedSegment, ExportedSymbolSig, HistoricalFixHint, SegmentedGraphBuilder,
-    SegmentedSemanticGraph, SemanticDeltaUpdate, SemanticIndexSnapshot, SpillChunkView, SpillPage,
-    norm_rel_path,
+    CsrSemanticGraph, EncodedSegment, ExportedSymbolSig, HistoricalFixHint, SegmentedDeltaPlan,
+    SegmentedGraphBuilder, SegmentedSemanticGraph, SemanticDeltaUpdate, SemanticIndexSnapshot,
+    SpillChunkView, SpillPage, norm_rel_path,
 };
 #[cfg(test)]
 use olem_proto::{EdgeKind, SemanticEdge};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, PrepFlags, Statement, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, PrepFlags, Statement, Transaction,
+    TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -47,19 +51,21 @@ type KvMutateFn = Box<
 >;
 type CoalescedOp = Box<dyn FnOnce(&CachedConn) -> Result<()> + Send + 'static>;
 type CoalescedDone = Box<dyn FnOnce(Result<()>) + Send + 'static>;
-
-struct SendStmt(Statement<'static>);
-
-// SAFETY: `SendStmt` is exclusively owned inside `CachedConn` alongside the heap-pinned
-// `Box<Connection>` from which it was prepared (`SQLITE_OPEN_NO_MUTEX` multi-thread mode).
-// `CachedConn` is `Send` and `!Sync`, so a connection and its cached prepared statements
-// move between threads only as an exclusive unit and are never accessed concurrently.
-unsafe impl Send for SendStmt {}
+type BatchWrite = (
+    CoalescedOp,
+    Option<CoalescedDone>,
+    Option<OwnedSemaphorePermit>,
+);
 
 struct CachedConn {
-    cache: RefCell<VecDeque<(Box<str>, SendStmt)>>,
+    // Fields drop in declaration order. Finalize every statement before closing SQLite.
+    cache: RefCell<VecDeque<(Box<str>, Statement<'static>)>>,
     conn: Box<Connection>,
 }
+
+// SAFETY: the connection and its statements move together, under exclusive ownership.
+// CachedConn is not Sync, and the boxed connection has a stable address across moves.
+unsafe impl Send for CachedConn {}
 
 impl CachedConn {
     fn new(conn: Connection) -> Self {
@@ -69,28 +75,20 @@ impl CachedConn {
         }
     }
 
-    fn prepare_cached<'a>(&'a self, sql: &str) -> rusqlite::Result<CachedStmt<'a>> {
-        let key = sql.trim();
-        let hit_pos = self.cache.borrow().iter().rposition(|(k, _)| &**k == key);
-        if let Some(pos) = hit_pos
-            && let Some((saved_key, SendStmt(static_stmt))) = self.cache.borrow_mut().remove(pos)
-        {
-            // SAFETY: `static_stmt` was prepared from `&*self.conn` and `'a` is bounded by `&'a self`.
-            let stmt: Statement<'a> =
-                unsafe { std::mem::transmute::<Statement<'static>, Statement<'a>>(static_stmt) };
-            return Ok(CachedStmt {
-                owner: self,
-                key: Some(saved_key),
-                stmt: Some(stmt),
-            });
-        }
-        let stmt = self
-            .conn
-            .prepare_with_flags(key, PrepFlags::SQLITE_PREPARE_PERSISTENT)?;
+    fn prepare_cached(&self, sql: &str) -> rusqlite::Result<CachedStmt<'_>> {
+        let sql = sql.trim();
+        let mut cache = self.cache.borrow_mut();
+        let entry = match cache.iter().rposition(|(key, _)| &**key == sql) {
+            Some(i) => cache.remove(i).unwrap(),
+            None => (
+                sql.into(),
+                self.conn
+                    .prepare_with_flags(sql, PrepFlags::SQLITE_PREPARE_PERSISTENT)?,
+            ),
+        };
         Ok(CachedStmt {
             owner: self,
-            key: Some(key.into()),
-            stmt: Some(stmt),
+            entry: Some(entry),
         })
     }
 }
@@ -103,85 +101,36 @@ impl Deref for CachedConn {
     }
 }
 
-impl DerefMut for CachedConn {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Connection {
-        &mut self.conn
-    }
-}
-
-impl Drop for CachedConn {
-    fn drop(&mut self) {
-        // Finalize every cached `sqlite3_stmt` BEFORE `self.conn` closes `sqlite3*`.
-        self.cache.get_mut().clear();
-    }
-}
-
 struct CachedStmt<'a> {
     owner: &'a CachedConn,
-    key: Option<Box<str>>,
-    stmt: Option<Statement<'a>>,
+    entry: Option<(Box<str>, Statement<'a>)>,
 }
 
 impl<'a> Deref for CachedStmt<'a> {
     type Target = Statement<'a>;
-    #[inline]
-    fn deref(&self) -> &Statement<'a> {
-        self.stmt.as_ref().expect("CachedStmt active")
+    fn deref(&self) -> &Self::Target {
+        &self.entry.as_ref().unwrap().1
     }
 }
 
-impl<'a> DerefMut for CachedStmt<'a> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Statement<'a> {
-        self.stmt.as_mut().expect("CachedStmt active")
+impl DerefMut for CachedStmt<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entry.as_mut().unwrap().1
     }
 }
 
 impl<'a> Drop for CachedStmt<'a> {
     fn drop(&mut self) {
-        if let (Some(key), Some(mut stmt)) = (self.key.take(), self.stmt.take()) {
-            stmt.clear_bindings();
-            // SAFETY: `stmt` was prepared from `&*self.owner.conn`, which lives at a fixed heap
-            // address inside `Box<Connection>` and outlives `self.owner.cache` (`CachedConn::drop`
-            // clears `cache` before dropping `conn`).
-            let static_stmt: Statement<'static> =
-                unsafe { std::mem::transmute::<Statement<'a>, Statement<'static>>(stmt) };
-            let mut cache = self.owner.cache.borrow_mut();
-            if cache.len() >= STMT_CACHE_CAPACITY {
-                cache.pop_front();
-            }
-            cache.push_back((key, SendStmt(static_stmt)));
+        let (key, mut stmt) = self.entry.take().unwrap();
+        stmt.clear_bindings();
+        let mut cache = self.owner.cache.borrow_mut();
+        if cache.len() >= STMT_CACHE_CAPACITY {
+            cache.pop_front();
         }
-    }
-}
-
-struct ImmediateTxGuard<'a> {
-    db: &'a CachedConn,
-    committed: bool,
-}
-
-impl<'a> ImmediateTxGuard<'a> {
-    fn begin(db: &'a CachedConn) -> rusqlite::Result<Self> {
-        db.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        Ok(Self {
-            db,
-            committed: false,
-        })
-    }
-
-    fn commit(mut self) -> rusqlite::Result<()> {
-        self.db.conn.execute_batch("COMMIT;")?;
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl Drop for ImmediateTxGuard<'_> {
-    fn drop(&mut self) {
-        if !self.committed && !self.db.conn.is_autocommit() {
-            let _ = self.db.conn.execute_batch("ROLLBACK;");
-        }
+        // SAFETY: only this connection's statements enter its private cache. Their
+        // borrow is shortened to that of the owner when checked out again.
+        let stmt = unsafe { std::mem::transmute::<Statement<'a>, Statement<'static>>(stmt) };
+        cache.push_back((key, stmt));
     }
 }
 
@@ -210,7 +159,7 @@ enum KvMutateStep {
 }
 
 enum WriteJobKind {
-    Exclusive(Box<dyn FnOnce(&mut CachedConn) -> bool + Send + 'static>),
+    Exclusive(Box<dyn FnOnce(&mut CachedConn) + Send + 'static>),
     Coalesced {
         op: CoalescedOp,
         done: Option<CoalescedDone>,
@@ -219,7 +168,7 @@ enum WriteJobKind {
 }
 
 struct WriteJob {
-    _permit: Option<OwnedSemaphorePermit>,
+    permit: Option<OwnedSemaphorePermit>,
     enqueued_at: Instant,
     kind: WriteJobKind,
 }
@@ -273,52 +222,29 @@ struct StoreMetrics {
 }
 
 impl StoreMetrics {
-    fn snapshot(&self) -> StorePerformanceSnapshot {
+    fn snapshot(&self, read: impl Fn(&AtomicU64) -> u64) -> StorePerformanceSnapshot {
         StorePerformanceSnapshot {
-            writer_jobs: self.writer_jobs.load(Ordering::Relaxed),
-            writer_queue_wait_us: self.writer_queue_wait_us.load(Ordering::Relaxed),
-            writer_exec_us: self.writer_exec_us.load(Ordering::Relaxed),
-            sqlite_busy_retries: self.sqlite_busy_retries.load(Ordering::Relaxed),
-            sqlite_busy_wait_us: self.sqlite_busy_wait_us.load(Ordering::Relaxed),
-            reader_queries: self.reader_queries.load(Ordering::Relaxed),
-            reader_pool_wait_us: self.reader_pool_wait_us.load(Ordering::Relaxed),
-            spill_queries: self.spill_queries.load(Ordering::Relaxed),
-            spill_query_us: self.spill_query_us.load(Ordering::Relaxed),
-            csr_cache_hits: self.csr_cache_hits.load(Ordering::Relaxed),
-            csr_cache_misses: self.csr_cache_misses.load(Ordering::Relaxed),
-            csr_legacy_fallbacks: self.csr_legacy_fallbacks.load(Ordering::Relaxed),
-            csr_lazy_migrations: self.csr_lazy_migrations.load(Ordering::Relaxed),
-            csr_segments_rewritten: self.csr_segments_rewritten.load(Ordering::Relaxed),
-            csr_segments_deleted: self.csr_segments_deleted.load(Ordering::Relaxed),
-            csr_segments_reused: self.csr_segments_reused.load(Ordering::Relaxed),
-            csr_bytes_written: self.csr_bytes_written.load(Ordering::Relaxed),
-            csr_encode_us: self.csr_encode_us.load(Ordering::Relaxed),
-            csr_decode_us: self.csr_decode_us.load(Ordering::Relaxed),
-            telemetry_dropped: self.telemetry_dropped.load(Ordering::Relaxed),
+            writer_jobs: read(&self.writer_jobs),
+            writer_queue_wait_us: read(&self.writer_queue_wait_us),
+            writer_exec_us: read(&self.writer_exec_us),
+            sqlite_busy_retries: read(&self.sqlite_busy_retries),
+            sqlite_busy_wait_us: read(&self.sqlite_busy_wait_us),
+            reader_queries: read(&self.reader_queries),
+            reader_pool_wait_us: read(&self.reader_pool_wait_us),
+            spill_queries: read(&self.spill_queries),
+            spill_query_us: read(&self.spill_query_us),
+            csr_cache_hits: read(&self.csr_cache_hits),
+            csr_cache_misses: read(&self.csr_cache_misses),
+            csr_legacy_fallbacks: read(&self.csr_legacy_fallbacks),
+            csr_lazy_migrations: read(&self.csr_lazy_migrations),
+            csr_segments_rewritten: read(&self.csr_segments_rewritten),
+            csr_segments_deleted: read(&self.csr_segments_deleted),
+            csr_segments_reused: read(&self.csr_segments_reused),
+            csr_bytes_written: read(&self.csr_bytes_written),
+            csr_encode_us: read(&self.csr_encode_us),
+            csr_decode_us: read(&self.csr_decode_us),
+            telemetry_dropped: read(&self.telemetry_dropped),
         }
-    }
-
-    fn reset(&self) {
-        self.writer_jobs.store(0, Ordering::Relaxed);
-        self.writer_queue_wait_us.store(0, Ordering::Relaxed);
-        self.writer_exec_us.store(0, Ordering::Relaxed);
-        self.sqlite_busy_retries.store(0, Ordering::Relaxed);
-        self.sqlite_busy_wait_us.store(0, Ordering::Relaxed);
-        self.reader_queries.store(0, Ordering::Relaxed);
-        self.reader_pool_wait_us.store(0, Ordering::Relaxed);
-        self.spill_queries.store(0, Ordering::Relaxed);
-        self.spill_query_us.store(0, Ordering::Relaxed);
-        self.csr_cache_hits.store(0, Ordering::Relaxed);
-        self.csr_cache_misses.store(0, Ordering::Relaxed);
-        self.csr_legacy_fallbacks.store(0, Ordering::Relaxed);
-        self.csr_lazy_migrations.store(0, Ordering::Relaxed);
-        self.csr_segments_rewritten.store(0, Ordering::Relaxed);
-        self.csr_segments_deleted.store(0, Ordering::Relaxed);
-        self.csr_segments_reused.store(0, Ordering::Relaxed);
-        self.csr_bytes_written.store(0, Ordering::Relaxed);
-        self.csr_encode_us.store(0, Ordering::Relaxed);
-        self.csr_decode_us.store(0, Ordering::Relaxed);
-        self.telemetry_dropped.store(0, Ordering::Relaxed);
     }
 
     fn record_csr_write(&self, delta: CsrWriteMetricDelta, encode_us: u64) {
@@ -387,7 +313,7 @@ pub struct StoreRetentionStats {
     pub ast_blobs_evicted: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayFileEntry {
     pub rel_path: String,
     pub blake3_hash: String,
@@ -414,6 +340,37 @@ pub struct AstCacheMaintenanceStats {
     pub total_rows: usize,
     pub total_bytes: usize,
     pub evicted_rows: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ToolTelemetryTotals {
+    pub events: usize,
+    pub saved_read_bytes: u64,
+    pub raw_bytes: u64,
+    pub folded_bytes: u64,
+    pub saved_log_bytes: u64,
+    pub redaction_count: u64,
+}
+
+impl ToolTelemetryTotals {
+    pub fn add(&mut self, other: &Self) -> Result<()> {
+        fn sum(a: u64, b: u64) -> Result<u64> {
+            a.checked_add(b)
+                .context("telemetry_events counter overflow")
+        }
+        *self = Self {
+            events: self
+                .events
+                .checked_add(other.events)
+                .context("telemetry_events count overflow")?,
+            saved_read_bytes: sum(self.saved_read_bytes, other.saved_read_bytes)?,
+            raw_bytes: sum(self.raw_bytes, other.raw_bytes)?,
+            folded_bytes: sum(self.folded_bytes, other.folded_bytes)?,
+            saved_log_bytes: sum(self.saved_log_bytes, other.saved_log_bytes)?,
+            redaction_count: sum(self.redaction_count, other.redaction_count)?,
+        };
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -454,17 +411,88 @@ impl DbTarget {
     }
 }
 
-struct CachedCsrEntry {
-    worktree_id: String,
-    lang: String,
+#[derive(Clone, PartialEq, Eq)]
+struct SemanticHeader {
     config_hash: String,
     tree_stamp: String,
-    csr: Arc<SegmentedSemanticGraph>,
+    edge_count: usize,
+    export_count: usize,
+    // Only the old monolithic format has no segment count and sequence number.
+    segments: Option<(usize, i64)>,
+}
+
+impl SemanticHeader {
+    fn matches(&self, config: &str, stamp: &str) -> bool {
+        self.config_hash == config && self.tree_stamp == stamp
+    }
+}
+
+#[derive(Clone)]
+struct StoredGraph {
+    worktree_id: String,
+    lang: String,
+    header: SemanticHeader,
+    graph: Arc<SegmentedSemanticGraph>,
+}
+
+impl StoredGraph {
+    fn new(
+        worktree_id: String,
+        lang: String,
+        config_hash: String,
+        tree_stamp: String,
+        graph: SegmentedSemanticGraph,
+    ) -> Self {
+        Self {
+            worktree_id,
+            lang,
+            header: SemanticHeader {
+                config_hash,
+                tree_stamp,
+                edge_count: graph.edge_count(),
+                export_count: graph.export_count(),
+                segments: Some((graph.segment_count(), graph.next_db_seq())),
+            },
+            graph: Arc::new(graph),
+        }
+    }
+}
+
+struct PendingDelta {
+    base: SemanticHeader,
+    next: StoredGraph,
+    plan: SegmentedDeltaPlan,
+    previous: Vec<ExportedSymbolSig>,
+    encode_us: u64,
+}
+
+impl PendingDelta {
+    fn build(base: StoredGraph, delta: &SemanticDeltaUpdate) -> Self {
+        let start = Instant::now();
+        let (previous, graph, plan) = base
+            .graph
+            .apply_delta(delta, base.header.segments.is_none());
+        let next = StoredGraph::new(
+            base.worktree_id,
+            base.lang,
+            base.header.config_hash.clone(),
+            delta.tree_stamp.clone(),
+            graph,
+        );
+        Self {
+            base: base.header,
+            next,
+            plan,
+            previous,
+            encode_us: start.elapsed().as_micros() as u64,
+        }
+    }
 }
 
 #[derive(Default)]
 struct CsrLruCache {
-    entries: std::sync::Mutex<Vec<CachedCsrEntry>>,
+    entries: olem_proto::Lock<Vec<StoredGraph>>,
+    tainted: olem_proto::Lock<HashSet<(String, String)>>,
 }
 
 impl CsrLruCache {
@@ -472,65 +500,42 @@ impl CsrLruCache {
         &self,
         worktree_id: &str,
         lang: &str,
-        config_hash: &str,
-        tree_stamp: &str,
+        header: &SemanticHeader,
     ) -> Option<Arc<SegmentedSemanticGraph>> {
-        let mut guard = self.entries.lock().ok()?;
-        let pos = guard.iter().position(|e| {
-            e.worktree_id == worktree_id
-                && e.lang == lang
-                && e.config_hash == config_hash
-                && e.tree_stamp == tree_stamp
-        })?;
-        let entry = guard.remove(pos);
-        let csr = Arc::clone(&entry.csr);
-        guard.push(entry);
-        Some(csr)
+        let mut entries = self.entries.lock();
+        let pos = entries
+            .iter()
+            .position(|e| e.worktree_id == worktree_id && e.lang == lang && &e.header == header)?;
+        let entry = entries.remove(pos);
+        let graph = Arc::clone(&entry.graph);
+        entries.push(entry);
+        Some(graph)
     }
 
-    fn put(
-        &self,
-        worktree_id: String,
-        lang: String,
-        config_hash: String,
-        tree_stamp: String,
-        csr: Arc<SegmentedSemanticGraph>,
-    ) {
-        let Ok(mut guard) = self.entries.lock() else {
-            return;
-        };
-        guard.retain(|e| !(e.worktree_id == worktree_id && e.lang == lang));
-        if guard.len() >= CSR_CACHE_CAP {
-            guard.remove(0);
+    fn put(&self, entry: StoredGraph) {
+        let mut entries = self.entries.lock();
+        entries.retain(|e| e.worktree_id != entry.worktree_id || e.lang != entry.lang);
+        if entries.len() >= CSR_CACHE_CAP {
+            entries.remove(0);
         }
-        guard.push(CachedCsrEntry {
-            worktree_id,
-            lang,
-            config_hash,
-            tree_stamp,
-            csr,
-        });
+        entries.push(entry);
     }
 
     fn clear(&self) {
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.clear();
-        }
+        self.entries.lock().clear();
+        self.tainted.lock().clear();
     }
 }
 
 struct CachedAstMaint {
     checked_at_ms: i64,
     max_rows: usize,
-    max_bytes: u64,
     stats: AstCacheMaintenanceStats,
 }
 
 struct ReaderPool {
     target: DbTarget,
-    slots: [std::sync::Mutex<Option<CachedConn>>; READ_POOL_SIZE],
-    next_idx: AtomicUsize,
-    closed: AtomicBool,
+    slots: olem_proto::Lock<VecDeque<Option<CachedConn>>>,
     permits: Arc<Semaphore>,
 }
 
@@ -538,154 +543,180 @@ impl ReaderPool {
     fn new(target: DbTarget) -> Self {
         Self {
             target,
-            slots: std::array::from_fn(|_| std::sync::Mutex::new(None)),
-            next_idx: AtomicUsize::new(0),
-            closed: AtomicBool::new(false),
+            slots: olem_proto::Lock::new(VecDeque::from([const { None }; READ_POOL_SIZE])),
             permits: Arc::new(Semaphore::new(READ_POOL_SIZE)),
         }
     }
 
     fn open_conn(&self) -> Result<CachedConn> {
         match &self.target {
-            DbTarget::File(path) => open_readonly_connection(path),
+            DbTarget::File(path) => open_readonly_connection(path, OpenFlags::empty()),
             DbTarget::SharedMemory(uri) => {
-                let conn = Connection::open_with_flags(
-                    uri,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | OpenFlags::SQLITE_OPEN_URI
-                        | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )
-                .with_context(|| format!("failed to open shared-memory reader {uri}"))?;
-                conn.execute_batch(
-                    "PRAGMA query_only = ON; PRAGMA busy_timeout = 2000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8192;",
-                )?;
-                Ok(CachedConn::new(conn))
+                open_readonly_connection(Path::new(uri), OpenFlags::SQLITE_OPEN_URI)
             }
         }
     }
 
-    fn close_all(&self) {
-        self.closed.store(true, Ordering::Release);
-        for slot in &self.slots {
-            if let Ok(mut g) = slot.lock() {
-                let _ = g.take();
-            }
+    async fn close_all(&self) {
+        // Queue behind admitted reads. No new leases can start once all permits are held.
+        if let Ok(_all) = self.permits.acquire_many(READ_POOL_SIZE as u32).await {
+            self.permits.close();
+            self.slots.lock().clear();
         }
     }
 }
 
-fn begin_immediate_with_retry<'a>(
-    conn: &'a CachedConn,
+fn retry_busy<T>(
     metrics: Option<&StoreMetrics>,
-) -> Result<ImmediateTxGuard<'a>> {
-    let (deadline, mut backoff_ms) = (
-        Instant::now() + Duration::from_millis(IMMEDIATE_TX_MAX_WAIT_MS),
-        5u64,
-    );
+    mut attempt: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let deadline = Instant::now() + Duration::from_millis(IMMEDIATE_TX_MAX_WAIT_MS);
+    let mut backoff_ms = 5u64;
     loop {
-        match ImmediateTxGuard::begin(conn) {
-            Ok(tx) => return Ok(tx),
-            Err(e) if is_rusqlite_busy(&e) && Instant::now() < deadline => {
-                let sleep_t0 = Instant::now();
+        match attempt() {
+            Err(err) if is_anyhow_sqlite_busy(&err) && Instant::now() < deadline => {
+                let started = Instant::now();
                 thread::sleep(Duration::from_millis(backoff_ms));
                 if let Some(m) = metrics {
                     m.sqlite_busy_retries.fetch_add(1, Ordering::Relaxed);
                     m.sqlite_busy_wait_us
-                        .fetch_add(sleep_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
                 }
                 backoff_ms = (backoff_ms * 2).min(160);
             }
-            Err(e) => return Err(e.into()),
+            result => return result,
         }
     }
 }
 
-#[cfg(test)]
-fn run_coalesced_batch(
-    conn: &mut CachedConn,
-    batch: Vec<(
-        CoalescedOp,
-        Option<CoalescedDone>,
-        Option<OwnedSemaphorePermit>,
-    )>,
-) {
-    run_coalesced_batch_with_metrics(conn, batch, None);
-}
-
-fn run_coalesced_batch_with_metrics(
-    conn: &mut CachedConn,
-    batch: Vec<(
-        CoalescedOp,
-        Option<CoalescedDone>,
-        Option<OwnedSemaphorePermit>,
-    )>,
-    metrics: Option<&StoreMetrics>,
-) {
-    let tx = match begin_immediate_with_retry(conn, metrics) {
+fn run_coalesced_batch(conn: &mut CachedConn, batch: Vec<BatchWrite>, metrics: &StoreMetrics) {
+    // Only best-effort telemetry omits the reply channel.
+    let mut logged = false;
+    let mut finish = |done: Option<CoalescedDone>, result: Result<()>| {
+        if let Some(reply) = done {
+            reply(result);
+        } else if let Err(error) = result {
+            metrics.telemetry_dropped.fetch_add(1, Ordering::Relaxed);
+            if !logged {
+                olem_proto::log_daemon_event(
+                    "warn",
+                    "store_telemetry_write_failed",
+                    &format!("{error:#}"),
+                );
+                logged = true;
+            }
+        }
+    };
+    // Jobs are FnOnce. Only opening the transaction may be retried.
+    let mut tx = match retry_busy(Some(metrics), || {
+        Ok(Transaction::new_unchecked(
+            conn,
+            TransactionBehavior::Immediate,
+        )?)
+    }) {
         Ok(tx) => tx,
         Err(err) => {
             let msg = err.to_string();
             for (_, done, permit) in batch {
                 drop(permit);
-                if let Some(cb) = done {
-                    cb(Err(anyhow::anyhow!("{msg}")));
-                }
+                finish(done, Err(anyhow::anyhow!("{msg}")));
             }
             return;
         }
     };
 
     let use_savepoints = batch.len() > 1;
-    let mut outcomes: Vec<(
-        Option<CoalescedDone>,
-        Result<()>,
-        Option<OwnedSemaphorePermit>,
-    )> = Vec::with_capacity(batch.len());
+    let mut outcomes = Vec::with_capacity(batch.len());
     let mut any_ok = false;
 
     for (op, done, permit) in batch {
-        let res = if use_savepoints {
-            match tx.db.conn.execute_batch("SAVEPOINT olem_job;") {
-                Ok(()) => match op(tx.db) {
-                    Ok(()) => tx
-                        .db
-                        .conn
-                        .execute_batch("RELEASE SAVEPOINT olem_job;")
-                        .map_err(anyhow::Error::from),
-                    Err(e) => {
-                        let _ = tx.db.conn.execute_batch(
-                            "ROLLBACK TO SAVEPOINT olem_job; RELEASE SAVEPOINT olem_job;",
-                        );
-                        Err(e)
-                    }
-                },
-                Err(e) => Err(e.into()),
-            }
+        let res = if tx.is_autocommit() {
+            // After a full rollback, a SAVEPOINT would silently open another transaction.
+            Err(anyhow::anyhow!(
+                "SQLite rolled back the batch before this write"
+            ))
+        } else if use_savepoints {
+            (|| {
+                let savepoint = tx.savepoint()?;
+                op(conn)?;
+                savepoint.commit()?;
+                Ok(())
+            })()
         } else {
-            op(tx.db)
+            op(conn)
         };
-        if res.is_ok() {
-            any_ok = true;
-        }
+        any_ok |= res.is_ok();
         outcomes.push((done, res, permit));
     }
 
-    let commit_err: Option<String> = if any_ok {
-        tx.commit().err().map(|e| e.to_string())
+    let commit_error = if any_ok {
+        tx.commit().err()
     } else {
         drop(tx);
         None
     };
-
-    for (done, res, permit) in outcomes {
+    for (done, result, permit) in outcomes {
         drop(permit);
-        if let Some(cb) = done {
-            match (res, &commit_err) {
-                (Err(e), _) => cb(Err(e)),
-                (Ok(()), Some(ce)) => cb(Err(anyhow::anyhow!("SQLite commit failed: {ce}"))),
-                (Ok(()), None) => cb(Ok(())),
+        let result = match (result, &commit_error) {
+            (Ok(()), Some(error)) => Err(anyhow::anyhow!("SQLite commit failed: {error}")),
+            (other, _) => other,
+        };
+        finish(done, result);
+    }
+}
+
+fn run_writer(mut conn: CachedConn, mut rx: mpsc::Receiver<WriteJob>, metrics: &StoreMetrics) {
+    let mut pending = None;
+    let mut shutdown = Vec::new();
+    let waited = |since: Instant| {
+        metrics
+            .writer_queue_wait_us
+            .fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    };
+    let start = |jobs| {
+        metrics.writer_jobs.fetch_add(jobs, Ordering::Relaxed);
+        Instant::now()
+    };
+    while let Some(job) = pending.take().or_else(|| rx.blocking_recv()) {
+        waited(job.enqueued_at);
+        let started = match job.kind {
+            WriteJobKind::Shutdown(ack) => {
+                // Refuse new submissions but finish every write the queue already accepted.
+                rx.close();
+                shutdown.push(ack);
+                continue;
             }
-        }
+            WriteJobKind::Exclusive(run) => {
+                let t = start(1);
+                run(&mut conn);
+                t
+            }
+            WriteJobKind::Coalesced { op, done } => {
+                let mut batch = vec![(op, done, job.permit)];
+                while batch.len() < MAX_COALESCED_BATCH {
+                    let Ok(next) = rx.try_recv() else { break };
+                    let WriteJobKind::Coalesced { op, done } = next.kind else {
+                        pending = Some(next);
+                        break;
+                    };
+                    waited(next.enqueued_at);
+                    batch.push((op, done, next.permit));
+                }
+                let t = start(batch.len() as u64);
+                run_coalesced_batch(&mut conn, batch, metrics);
+                t
+            }
+        };
+        metrics
+            .writer_exec_us
+            .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    if let Err(error) = conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);") {
+        olem_proto::log_daemon_event("warn", "store_checkpoint_failed", &error.to_string());
+    }
+    drop(conn);
+    for ack in shutdown {
+        let _ = ack.send(());
     }
 }
 
@@ -697,9 +728,7 @@ pub struct StoreHandle {
     write_byte_budget: Arc<Semaphore>,
     write_byte_capacity: usize,
     csr_cache: Arc<CsrLruCache>,
-    tainted_semantic: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
-    ast_maint_cache: Arc<std::sync::Mutex<Option<CachedAstMaint>>>,
-    ast_stats_dirty: Arc<AtomicBool>,
+    ast_maint_cache: Arc<olem_proto::Lock<Option<CachedAstMaint>>>,
     metrics: Arc<StoreMetrics>,
 }
 
@@ -729,99 +758,20 @@ impl StoreHandle {
             DbTarget::File(db_path.clone())
         };
         let mut conn = open_and_init_connection(&target)?;
-        if let Some((legacy_path, mark_complete)) = legacy_op_db
-            && let Err(err) = db_import_legacy_op_kv(&mut conn, legacy_path, mark_complete)
-        {
-            olem_proto::log_daemon_event(
-                "warn",
-                "legacy_db_op_migration_failed",
-                &format!("path={} error={err:#}", legacy_path.display()),
-            );
+        if let Some((legacy_path, mark_complete)) = legacy_op_db {
+            db_import_legacy_op_kv(&mut conn, legacy_path, mark_complete).with_context(|| {
+                format!(
+                    "failed to import legacy receipts from {}",
+                    legacy_path.display()
+                )
+            })?;
         }
         let metrics = Arc::new(StoreMetrics::default());
         let writer_metrics = Arc::clone(&metrics);
-        let (tx, mut rx) = mpsc::channel::<WriteJob>(256);
+        let (tx, rx) = mpsc::channel(256);
         thread::Builder::new()
             .name("olem-store-writer".into())
-            .spawn(move || {
-                let mut pending: Option<WriteJob> = None;
-                let mut shutdown_ack: Option<oneshot::Sender<()>> = None;
-                loop {
-                    let Some(job) = pending.take().or_else(|| rx.blocking_recv()) else {
-                        break;
-                    };
-                    let now = Instant::now();
-                    writer_metrics.writer_queue_wait_us.fetch_add(
-                        now.saturating_duration_since(job.enqueued_at).as_micros() as u64,
-                        Ordering::Relaxed,
-                    );
-                    match job.kind {
-                        WriteJobKind::Exclusive(run) => {
-                            writer_metrics.writer_jobs.fetch_add(1, Ordering::Relaxed);
-                            let exec_t0 = Instant::now();
-                            let keep = run(&mut conn);
-                            writer_metrics
-                                .writer_exec_us
-                                .fetch_add(exec_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-                            drop(job._permit);
-                            if !keep {
-                                break;
-                            }
-                        }
-                        WriteJobKind::Shutdown(ack) => {
-                            drop(job._permit);
-                            shutdown_ack = Some(ack);
-                            break;
-                        }
-                        WriteJobKind::Coalesced { op, done } => {
-                            let mut batch = Vec::with_capacity(16);
-                            batch.push((op, done, job._permit));
-                            while batch.len() < MAX_COALESCED_BATCH {
-                                match rx.try_recv() {
-                                    Ok(next) => match next.kind {
-                                        WriteJobKind::Coalesced { op, done } => {
-                                            writer_metrics.writer_queue_wait_us.fetch_add(
-                                                Instant::now()
-                                                    .saturating_duration_since(next.enqueued_at)
-                                                    .as_micros()
-                                                    as u64,
-                                                Ordering::Relaxed,
-                                            );
-                                            batch.push((op, done, next._permit));
-                                        }
-                                        exclusive_kind => {
-                                            pending = Some(WriteJob {
-                                                _permit: next._permit,
-                                                enqueued_at: next.enqueued_at,
-                                                kind: exclusive_kind,
-                                            });
-                                            break;
-                                        }
-                                    },
-                                    Err(_) => break,
-                                }
-                            }
-                            writer_metrics
-                                .writer_jobs
-                                .fetch_add(batch.len() as u64, Ordering::Relaxed);
-                            let exec_t0 = Instant::now();
-                            run_coalesced_batch_with_metrics(
-                                &mut conn,
-                                batch,
-                                Some(&writer_metrics),
-                            );
-                            writer_metrics
-                                .writer_exec_us
-                                .fetch_add(exec_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-                        }
-                    }
-                }
-                let _ = conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);");
-                drop(conn);
-                if let Some(ack) = shutdown_ack {
-                    let _ = ack.send(());
-                }
-            })
+            .spawn(move || run_writer(conn, rx, &writer_metrics))
             .context("failed to spawn olem-store writer thread")?;
         Ok(Self {
             tx,
@@ -830,23 +780,9 @@ impl StoreHandle {
             write_byte_budget: Arc::new(Semaphore::new(WRITER_QUEUE_MAX_BYTES)),
             write_byte_capacity: WRITER_QUEUE_MAX_BYTES,
             csr_cache: Arc::new(CsrLruCache::default()),
-            tainted_semantic: Arc::new(std::sync::Mutex::new(HashSet::new())),
-            ast_maint_cache: Arc::new(std::sync::Mutex::new(None)),
-            ast_stats_dirty: Arc::new(AtomicBool::new(false)),
+            ast_maint_cache: Arc::new(olem_proto::Lock::new(None)),
             metrics,
         })
-    }
-
-    fn is_semantic_tainted(&self, worktree_id: &str, lang: &str) -> bool {
-        self.tainted_semantic
-            .lock()
-            .is_ok_and(|g| g.contains(&(worktree_id.to_string(), lang.to_string())))
-    }
-
-    fn clear_semantic_tainted(&self, worktree_id: &str, lang: &str) {
-        if let Ok(mut g) = self.tainted_semantic.lock() {
-            g.remove(&(worktree_id.to_string(), lang.to_string()));
-        }
     }
 
     pub fn db_path(&self) -> &Path {
@@ -854,75 +790,68 @@ impl StoreHandle {
     }
 
     pub fn performance_snapshot(&self) -> StorePerformanceSnapshot {
-        self.metrics.snapshot()
+        self.metrics
+            .snapshot(|counter| counter.load(Ordering::Relaxed))
     }
 
     pub fn reset_performance_snapshot(&self) {
-        self.metrics.reset();
+        self.metrics
+            .snapshot(|counter| counter.swap(0, Ordering::Relaxed));
     }
 
-    async fn acquire_write_permit(&self, est_bytes: usize) -> Result<Option<OwnedSemaphorePermit>> {
-        let permits = est_bytes.min(self.write_byte_capacity) as u32;
-        if permits == 0 {
-            return Ok(None);
-        }
-        Ok(Some(
-            Arc::clone(&self.write_byte_budget)
-                .acquire_many_owned(permits)
-                .await
-                .map_err(|_| anyhow::anyhow!("olem-store write budget closed"))?,
-        ))
-    }
-
-    async fn submit_write<
-        T: Send + 'static,
-        F: FnOnce(&mut CachedConn) -> Result<T> + Send + 'static,
-    >(
+    async fn submit<T>(
         &self,
         est_bytes: usize,
-        f: F,
+        job: impl FnOnce(oneshot::Sender<Result<T>>) -> WriteJobKind,
     ) -> Result<T> {
-        let permit = self.acquire_write_permit(est_bytes).await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let permits = est_bytes.min(self.write_byte_capacity) as u32;
+        let permit = if permits == 0 {
+            None
+        } else {
+            Some(
+                Arc::clone(&self.write_byte_budget)
+                    .acquire_many_owned(permits)
+                    .await
+                    .context("olem-store write budget closed")?,
+            )
+        };
+        let (reply, result) = oneshot::channel();
         self.tx
             .send(WriteJob {
-                _permit: permit,
+                permit,
                 enqueued_at: Instant::now(),
-                kind: WriteJobKind::Exclusive(Box::new(move |conn| {
-                    let _ = reply_tx.send(f(conn));
-                    true
-                })),
+                kind: job(reply),
             })
             .await
             .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
-        reply_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
+        result.await.context("olem-store writer dropped reply")?
     }
 
-    async fn submit_coalesced<F: FnOnce(&CachedConn) -> Result<()> + Send + 'static>(
+    async fn submit_write<T: Send + 'static>(
         &self,
         est_bytes: usize,
-        f: F,
+        f: impl FnOnce(&mut CachedConn) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.submit(est_bytes, |reply| {
+            WriteJobKind::Exclusive(Box::new(move |conn| {
+                let _ = reply.send(f(conn));
+            }))
+        })
+        .await
+    }
+
+    async fn submit_coalesced(
+        &self,
+        est_bytes: usize,
+        f: impl FnOnce(&CachedConn) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        let permit = self.acquire_write_permit(est_bytes).await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(WriteJob {
-                _permit: permit,
-                enqueued_at: Instant::now(),
-                kind: WriteJobKind::Coalesced {
-                    op: Box::new(f),
-                    done: Some(Box::new(move |res| {
-                        let _ = reply_tx.send(res);
-                    })),
-                },
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer actor stopped"))?;
-        reply_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("olem-store writer dropped reply"))?
+        self.submit(est_bytes, |reply| WriteJobKind::Coalesced {
+            op: Box::new(f),
+            done: Some(Box::new(move |result| {
+                let _ = reply.send(result);
+            })),
+        })
+        .await
     }
 
     async fn with_reader<
@@ -933,7 +862,7 @@ impl StoreHandle {
         f: F,
     ) -> Result<T> {
         let wait_t0 = Instant::now();
-        let _permit = Arc::clone(&self.readers.permits)
+        let permit = Arc::clone(&self.readers.permits)
             .acquire_owned()
             .await
             .map_err(|_| anyhow::anyhow!("olem-store reader pool closed"))?;
@@ -943,27 +872,19 @@ impl StoreHandle {
         self.metrics.reader_queries.fetch_add(1, Ordering::Relaxed);
         let readers = Arc::clone(&self.readers);
         tokio::task::spawn_blocking(move || {
-            anyhow::ensure!(
-                !readers.closed.load(Ordering::Acquire),
-                "olem-store reader pool shut down"
-            );
-            let start = readers.next_idx.fetch_add(1, Ordering::Relaxed) % READ_POOL_SIZE;
-            for step in 0..READ_POOL_SIZE {
-                if let Ok(mut guard) = readers.slots[(start + step) % READ_POOL_SIZE].try_lock() {
-                    if guard.is_none() {
-                        *guard = Some(readers.open_conn()?);
-                    }
-                    let res = f(guard.as_mut().expect("reader slot initialized"));
-                    if let Err(ref err) = res
-                        && err.downcast_ref::<rusqlite::Error>().is_some()
-                    {
-                        *guard = None;
-                    }
-                    return res;
-                }
-            }
-            let mut conn = readers.open_conn()?;
-            f(&mut conn)
+            // Cancelling the awaiting future cannot stop a running SQLite call.
+            let _permit = permit;
+            let slot = readers.slots.lock().pop_front().flatten();
+            let mut conn = match slot {
+                Some(conn) => conn,
+                None => readers.open_conn()?,
+            };
+            let result = f(&mut conn);
+            readers
+                .slots
+                .lock()
+                .push_back(reusable_reader(&result).then_some(conn));
+            result
         })
         .await
         .map_err(|e| anyhow::anyhow!("olem-store reader task failed: {e}"))?
@@ -986,21 +907,11 @@ impl StoreHandle {
         policy: RetentionPolicy,
         vacuum: bool,
     ) -> Result<StoreRetentionStats> {
-        let csr_cache = Arc::clone(&self.csr_cache);
-        let tainted = Arc::clone(&self.tainted_semantic);
-        let ast_cache = Arc::clone(&self.ast_maint_cache);
-        let ast_dirty = Arc::clone(&self.ast_stats_dirty);
         let res = self
             .submit_write(0, move |conn| db_maintain_retention(conn, &policy, vacuum))
             .await?;
-        csr_cache.clear();
-        if let Ok(mut g) = tainted.lock() {
-            g.clear();
-        }
-        if let Ok(mut g) = ast_cache.lock() {
-            *g = None;
-        }
-        ast_dirty.store(false, Ordering::Release);
+        self.csr_cache.clear();
+        *self.ast_maint_cache.lock() = None;
         Ok(res)
     }
 
@@ -1132,16 +1043,25 @@ impl StoreHandle {
             .iter()
             .map(|(h, g, p)| h.len() + g.len() + p.len())
             .sum();
-        let res = self
-            .submit_tx(est, move |tx| db_ast_put_batch(tx, &items))
-            .await;
-        if res.is_ok() {
-            self.ast_stats_dirty.store(true, Ordering::Release);
-            if let Ok(mut g) = self.ast_maint_cache.lock() {
-                *g = None;
-            }
-        }
-        res
+        self.write_ast(est, move |tx| db_ast_put_batch(tx, &items))
+            .await
+    }
+
+    // Both blob writes and overlay changes can change which rows may be evicted.
+    async fn write_ast(
+        &self,
+        estimate: usize,
+        mut write: impl FnMut(&CachedConn) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let cache = Arc::clone(&self.ast_maint_cache);
+        self.submit_tx(estimate, move |tx| {
+            write(tx)?;
+            tx.prepare_cached("DELETE FROM kv_store WHERE key = ?1")?
+                .execute([AST_MAINTENANCE_KEY])?;
+            *cache.lock() = None;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn ast_maintain(
@@ -1149,12 +1069,9 @@ impl StoreHandle {
         max_unreferenced_rows: usize,
     ) -> Result<AstCacheMaintenanceStats> {
         let now = now_unix_ms();
-        if !self.ast_stats_dirty.load(Ordering::Acquire)
-            && let Ok(guard) = self.ast_maint_cache.lock()
-            && let Some(ref cached) = *guard
+        if let Some(cached) = self.ast_maint_cache.lock().as_ref()
             && cached.max_rows == max_unreferenced_rows
-            && cached.max_bytes == DEFAULT_MAX_UNREFERENCED_AST_BYTES
-            && now > cached.checked_at_ms.saturating_sub(1)
+            && now >= cached.checked_at_ms
             && now.saturating_sub(cached.checked_at_ms) < MAINTENANCE_INTERVAL_MS
         {
             return Ok(AstCacheMaintenanceStats {
@@ -1163,29 +1080,23 @@ impl StoreHandle {
             });
         }
 
-        let dirty_flag = Arc::clone(&self.ast_stats_dirty);
-        let mem_cache = Arc::clone(&self.ast_maint_cache);
-        self.submit_write(0, move |c| {
-            let was_dirty = dirty_flag.swap(false, Ordering::AcqRel);
-            let st = db_ast_maintain_with_state(
-                c,
-                max_unreferenced_rows,
-                DEFAULT_MAX_UNREFERENCED_AST_BYTES,
-                false,
-                was_dirty,
-            )?;
-            if let Ok(mut g) = mem_cache.lock() {
-                *g = Some(CachedAstMaint {
-                    checked_at_ms: now_unix_ms(),
-                    max_rows: max_unreferenced_rows,
-                    max_bytes: DEFAULT_MAX_UNREFERENCED_AST_BYTES,
-                    stats: AstCacheMaintenanceStats {
-                        evicted_rows: 0,
-                        ..st.clone()
-                    },
-                });
-            }
-            Ok(st)
+        let cache = Arc::clone(&self.ast_maint_cache);
+        let metrics = Arc::clone(&self.metrics);
+        self.submit_write(0, move |conn| {
+            let stats = with_immediate_tx_metrics(conn, Some(&metrics), |tx| {
+                db_ast_maintain(
+                    tx,
+                    max_unreferenced_rows,
+                    DEFAULT_MAX_UNREFERENCED_AST_BYTES,
+                    false,
+                )
+            })?;
+            *cache.lock() = Some(CachedAstMaint {
+                checked_at_ms: now_unix_ms(),
+                max_rows: max_unreferenced_rows,
+                stats: stats.clone(),
+            });
+            Ok(stats)
         })
         .await
     }
@@ -1203,7 +1114,7 @@ impl StoreHandle {
                 .iter()
                 .map(|e| e.rel_path.len() + e.blake3_hash.len() + e.grammar_id.len() + 32)
                 .sum::<usize>();
-        self.submit_tx(est, move |tx| {
+        self.write_ast(est, move |tx| {
             db_overlay_save(tx, &w, base_commit.as_deref(), &entries)
         })
         .await
@@ -1224,13 +1135,8 @@ impl StoreHandle {
     ) -> Result<SpillMetadata> {
         let (source, content) = (source.into(), redacted_content.into());
         let (hash, len) = (blake3_hex(content.as_bytes()), content.len());
-        self.spill_put_prechunked(
-            source,
-            hash,
-            len,
-            chunk_text(&content, SPILL_CHUNK_TARGET_BYTES).into(),
-        )
-        .await
+        self.spill_put_prechunked(source, hash, len, chunk_spill_text(&content).into())
+            .await
     }
 
     pub async fn spill_put_prechunked(
@@ -1241,7 +1147,12 @@ impl StoreHandle {
         chunks: Arc<[String]>,
     ) -> Result<SpillMetadata> {
         let (source, content_hash) = (source.into(), content_hash.into());
-        let est = source.len() + content_hash.len() + total_bytes;
+        let size: usize = chunks.iter().map(String::len).sum();
+        anyhow::ensure!(
+            total_bytes == size,
+            "spill total_bytes={total_bytes}, but the chunks contain {size} bytes"
+        );
+        let est = source.len() + content_hash.len() + size;
         self.submit_tx(est, move |tx| {
             db_spill_put_prechunked(tx, &source, &content_hash, total_bytes, &chunks)
         })
@@ -1275,294 +1186,191 @@ impl StoreHandle {
         &self,
         snapshot: Arc<SemanticIndexSnapshot>,
     ) -> Result<()> {
-        let snap = Arc::clone(&snapshot);
-        let (graph_arc, encoded_segments, legacy_blob, encode_us) =
-            tokio::task::spawn_blocking(move || {
-                let t0 = Instant::now();
-                let (graph, encoded) =
-                    SegmentedSemanticGraph::build_and_encode_snapshot(snap.as_ref());
-                // Keep a small legacy blob for existing recovery tooling and older
-                // readers. Large indexes stay segmented so this compatibility copy
-                // does not duplicate their storage or startup cost.
-                let legacy_blob = (graph.edge_count() + graph.export_count() <= 4_096)
-                    .then(|| CsrSemanticGraph::from_snapshots([snap.as_ref()]).encode());
-                let encode_us = t0.elapsed().as_micros() as u64;
-                (Arc::new(graph), encoded, legacy_blob, encode_us)
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("CSR segment encode task failed: {e}"))?;
+        let (entry, encoded, legacy_blob, encode_us) = tokio::task::spawn_blocking(move || {
+            let start = Instant::now();
+            let (graph, encoded) = SegmentedSemanticGraph::build_and_encode_snapshot(&snapshot);
+            // Older recovery tools still read the compact shadow for small indexes.
+            let legacy_blob = (graph.edge_count() + graph.export_count() <= 4_096)
+                .then(|| CsrSemanticGraph::from_snapshots([snapshot.as_ref()]).encode());
+            let entry = StoredGraph::new(
+                snapshot.worktree_id.clone(),
+                snapshot.lang.clone(),
+                snapshot.config_hash.clone(),
+                snapshot.tree_stamp.clone(),
+                graph,
+            );
+            (
+                entry,
+                encoded,
+                legacy_blob,
+                start.elapsed().as_micros() as u64,
+            )
+        })
+        .await
+        .context("CSR segment encode task failed")?;
 
-        let (w, l, cfg, ts) = (
-            snapshot.worktree_id.clone(),
-            snapshot.lang.clone(),
-            snapshot.config_hash.clone(),
-            snapshot.tree_stamp.clone(),
-        );
-        let (w_cache, l_cache, cfg_cache, ts_cache) =
-            (w.clone(), l.clone(), cfg.clone(), ts.clone());
-        let edge_count = graph_arc.edge_count();
-        let export_count = graph_arc.export_count();
-        let segment_count = graph_arc.segment_count();
-        let next_seq = graph_arc.next_db_seq();
-        let est_bytes: usize = encoded_segments
+        let est = encoded
             .iter()
             .map(|(_, seg)| seg.blob.len() + 64)
             .sum::<usize>()
             + 256;
-        let metrics_for_tx = Arc::clone(&self.metrics);
-        let force_overwrite = self.is_semantic_tainted(&w, &l);
-
-        let res = self
-            .submit_write(est_bytes, move |conn| {
-                let write_metrics = with_immediate_tx_metrics(conn, Some(&metrics_for_tx), |tx| {
+        let key = (entry.worktree_id.clone(), entry.lang.clone());
+        let force_overwrite = self.csr_cache.tainted.lock().contains(&key);
+        let metrics = Arc::clone(&self.metrics);
+        let (entry, written) = self
+            .submit_write(est, move |conn| {
+                let written = with_immediate_tx_metrics(conn, Some(&metrics), |tx| {
                     db_semantic_save_segments(
                         tx,
-                        &w,
-                        &l,
-                        &cfg,
-                        &ts,
-                        edge_count,
-                        export_count,
-                        segment_count,
-                        next_seq,
-                        &encoded_segments,
+                        &entry,
+                        &encoded,
                         legacy_blob.as_deref(),
                         force_overwrite,
                     )
                 })?;
-                if write_metrics.bytes_written > 4 * 1024 * 1024 {
-                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                if written.bytes_written > 4 * 1024 * 1024
+                    && let Err(error) = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+                {
+                    olem_proto::log_daemon_event(
+                        "warn",
+                        "store_checkpoint_failed",
+                        &error.to_string(),
+                    );
                 }
-                Ok(write_metrics)
+                Ok((entry, written))
             })
-            .await;
-
-        match res {
-            Ok(write_metrics) => {
-                self.clear_semantic_tainted(&w_cache, &l_cache);
-                self.metrics.record_csr_write(write_metrics, encode_us);
-                self.csr_cache
-                    .put(w_cache, l_cache, cfg_cache, ts_cache, graph_arc);
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
+            .await?;
+        self.csr_cache.tainted.lock().remove(&key);
+        self.metrics.record_csr_write(written, encode_us);
+        self.csr_cache.put(entry);
+        Ok(())
     }
 
-    /// Applies an incremental file delta against the persisted semantic graph.
-    /// On success, returns `Ok(Some(prior_touched_exports))` containing the prior exports of
-    /// `delta.dirty_files ∪ delta.removed_files`, or `Ok(None)` if the CAS stamp check lost.
+    /// The manifest and segments must come from the same SQLite snapshot, even when
+    /// another process commits a replacement with an identical number of edges.
+    async fn read_semantic<T: Send + 'static>(
+        &self,
+        worktree_id: String,
+        lang: String,
+        expected: Option<(String, String)>,
+        read: impl FnOnce(StoredGraph) -> T + Send + 'static,
+    ) -> Result<Option<T>> {
+        let cache = Arc::clone(&self.csr_cache);
+        let metrics = Arc::clone(&self.metrics);
+        self.with_reader(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let Some(header) = db_semantic_header_row(conn, &worktree_id, &lang)? else {
+                return Ok(None);
+            };
+            if expected.is_some_and(|(cfg, stamp)| !header.matches(&cfg, &stamp)) {
+                return Ok(None);
+            }
+            let entry = if let Some(graph) = cache.get(&worktree_id, &lang, &header) {
+                metrics.csr_cache_hits.fetch_add(1, Ordering::Relaxed);
+                StoredGraph {
+                    worktree_id,
+                    lang,
+                    header,
+                    graph,
+                }
+            } else {
+                let entry = cache.load(conn, &metrics, worktree_id, lang, header)?;
+                cache.put(entry.clone());
+                entry
+            };
+            tx.commit()?;
+            Ok(Some(read(entry)))
+        })
+        .await
+    }
+
+    /// Returns prior exports of dirty and removed files, or None when a concurrent
+    /// writer has already replaced the expected revision.
     pub async fn apply_semantic_delta(
         &self,
         delta: SemanticDeltaUpdate,
     ) -> Result<Option<Vec<ExportedSymbolSig>>> {
-        // 1. Verify live stamps and load base graph outside the writer lock.
-        let csr_cache = Arc::clone(&self.csr_cache);
-        let tainted_rd = Arc::clone(&self.tainted_semantic);
-        let metrics_rd = Arc::clone(&self.metrics);
-        let (w_rd, l_rd, exp_cfg, exp_prev) = (
-            delta.worktree_id.clone(),
-            delta.lang.clone(),
-            delta.config_hash.clone(),
-            delta.prev_tree_stamp.clone(),
-        );
-        let base_opt: Option<(SemanticHeaderRow, Arc<SegmentedSemanticGraph>)> = self
-            .with_reader(move |conn| {
-                let Some(header) = db_semantic_header_row(conn, &w_rd, &l_rd)? else {
-                    return Ok(None);
-                };
-                if header.stamps() != (exp_cfg.as_str(), exp_prev.as_str()) {
-                    return Ok(None);
-                }
-                let Some((loaded_header, graph)) = db_load_or_get_semantic_graph(
-                    conn,
-                    Some(&csr_cache),
-                    Some(&tainted_rd),
-                    Some(&metrics_rd),
-                    &w_rd,
-                    &l_rd,
-                )?
-                else {
-                    return Ok(None);
-                };
-                if loaded_header.stamps() != (exp_cfg.as_str(), exp_prev.as_str()) {
-                    return Ok(None);
-                }
-                Ok(Some((loaded_header, graph)))
-            })
-            .await?;
-
-        let Some((base_header, prev_graph)) = base_opt else {
+        let Some(base) = self
+            .read_semantic(
+                delta.worktree_id.clone(),
+                delta.lang.clone(),
+                Some((delta.config_hash.clone(), delta.prev_tree_stamp.clone())),
+                std::convert::identity,
+            )
+            .await?
+        else {
             return Ok(None);
         };
-
-        // 2. Apply incremental segment update and encode only dirty segments on the blocking pool.
-        let is_legacy = matches!(base_header, SemanticHeaderRow::Legacy { .. });
-        let delta_arc = Arc::new(delta);
-        let delta_for_build = Arc::clone(&delta_arc);
-        let (prev_exports, next_graph, plan, encode_us) = tokio::task::spawn_blocking(move || {
-            let t0 = Instant::now();
-            let (prev_exports, next_graph, plan) =
-                prev_graph.apply_delta(&delta_for_build, is_legacy);
-            let encode_us = t0.elapsed().as_micros() as u64;
-            (prev_exports, Arc::new(next_graph), plan, encode_us)
+        let (delta, mut pending) = tokio::task::spawn_blocking(move || {
+            let pending = PendingDelta::build(base, &delta);
+            (delta, pending)
         })
         .await
-        .map_err(|e| anyhow::anyhow!("CSR delta encode task failed: {e}"))?;
-
-        // 3. Commit via CAS on manifest (or atomic lazy migration from legacy snapshot).
-        let plan_bytes: usize = plan.upserts.iter().map(|(_, s)| s.blob.len()).sum();
-        let est = plan_bytes + plan.deletes.len() * 64 + 256;
-        let delta_for_tx = Arc::clone(&delta_arc);
-        let next_graph_for_tx = Arc::clone(&next_graph);
-        let tainted_for_tx = Arc::clone(&self.tainted_semantic);
-        let metrics_for_tx = Arc::clone(&self.metrics);
-        let cache_worktree_id = delta_arc.worktree_id.clone();
-        let cache_lang = delta_arc.lang.clone();
-        let cache_config_hash = delta_arc.config_hash.clone();
-        let cache_tree_stamp = delta_arc.tree_stamp.clone();
-
+        .context("CSR delta encode task failed")?;
+        let plan = &pending.plan;
+        let est = plan
+            .upserts
+            .iter()
+            .map(|(_, seg)| seg.blob.len())
+            .sum::<usize>()
+            + plan.deletes.len() * 64
+            + 256;
+        let cache = Arc::clone(&self.csr_cache);
+        let metrics = Arc::clone(&self.metrics);
         let committed = self
-            .submit_tx(est, move |tx| match &base_header {
-                SemanticHeaderRow::Segmented {
-                    next_seq: expected_next_seq,
-                    ..
-                } => {
-                    let now = now_unix_ms();
-                    let updated = tx
-                        .prepare_cached(
-                            "UPDATE semantic_csr_manifests
-                             SET config_hash = ?3, tree_stamp = ?4, edge_count = ?5, export_count = ?6,
-                                 segment_count = ?7, next_seq = ?8, updated_at = ?9
-                             WHERE worktree_id = ?1 AND lang = ?2 AND config_hash = ?10 AND tree_stamp = ?11 AND next_seq = ?12",
-                        )?
-                        .execute(params![
-                            &delta_for_tx.worktree_id,
-                            &delta_for_tx.lang,
-                            &delta_for_tx.config_hash,
-                            &delta_for_tx.tree_stamp,
-                            next_graph_for_tx.edge_count() as i64,
-                            next_graph_for_tx.export_count() as i64,
-                            next_graph_for_tx.segment_count() as i64,
-                            plan.next_db_seq,
-                            now,
-                            &delta_for_tx.config_hash,
-                            &delta_for_tx.prev_tree_stamp,
-                            *expected_next_seq,
-                        ])?;
-                    if updated == 1 {
-                        db_semantic_apply_segment_plan(
+            .submit_write(est, move |conn| {
+                let written = with_immediate_tx_metrics(conn, Some(&metrics), |tx| {
+                    // BEGIN IMMEDIATE excludes competing writers until commit. Compare
+                    // the base stamp before changing either the manifest or its segments.
+                    let Some(current) =
+                        db_semantic_header_row(tx, &delta.worktree_id, &delta.lang)?
+                    else {
+                        return Ok(None);
+                    };
+                    if !current.matches(&delta.config_hash, &delta.prev_tree_stamp) {
+                        return Ok(None);
+                    }
+                    if current != pending.base {
+                        // Same revision, different physical layout after a concurrent migration.
+                        let base = cache.load(
                             tx,
-                            &delta_for_tx.worktree_id,
-                            &delta_for_tx.lang,
-                            &plan.deletes,
-                            &plan.upserts,
-                            now,
+                            &metrics,
+                            delta.worktree_id.clone(),
+                            delta.lang.clone(),
+                            current,
                         )?;
-                        let write_metrics = CsrWriteMetricDelta {
-                            written: plan.upserts.len() as u64,
-                            deleted: plan.deletes.len() as u64,
-                            reused: plan.reused_segments as u64,
-                            bytes_written: plan_bytes as u64,
-                            migrated: 0,
-                        };
-                        return Ok(Some((
-                            prev_exports.clone(),
-                            Arc::clone(&next_graph_for_tx),
-                            write_metrics,
-                            0u64,
-                        )));
+                        pending = PendingDelta::build(base, &delta);
                     }
-                    db_semantic_apply_delta_in_tx(
-                        tx,
-                        Some(&tainted_for_tx),
-                        Some(&metrics_for_tx),
-                        &delta_for_tx,
-                    )
-                }
-                SemanticHeaderRow::Legacy { .. } => {
-                    let manifest_exists = tx
-                        .prepare_cached(
-                            "SELECT 1 FROM semantic_csr_manifests WHERE worktree_id = ?1 AND lang = ?2",
-                        )?
-                        .query_row(params![&delta_for_tx.worktree_id, &delta_for_tx.lang], |_| {
-                            Ok(())
-                        })
-                        .optional()?
-                        .is_some();
-                    if !manifest_exists {
-                        let deleted_legacy = tx
-                            .prepare_cached(
-                                "DELETE FROM semantic_csr_snapshots
-                                 WHERE worktree_id = ?1 AND lang = ?2 AND config_hash = ?3 AND tree_stamp = ?4",
-                            )?
-                            .execute(params![
-                                &delta_for_tx.worktree_id,
-                                &delta_for_tx.lang,
-                                &delta_for_tx.config_hash,
-                                &delta_for_tx.prev_tree_stamp,
-                            ])?;
-                        if deleted_legacy == 1 {
-                            let now = now_unix_ms();
-                            db_semantic_upsert_manifest(
-                                tx,
-                                &delta_for_tx.worktree_id,
-                                &delta_for_tx.lang,
-                                &delta_for_tx.config_hash,
-                                &delta_for_tx.tree_stamp,
-                                next_graph_for_tx.edge_count(),
-                                next_graph_for_tx.export_count(),
-                                next_graph_for_tx.segment_count(),
-                                plan.next_db_seq,
-                                now,
-                            )?;
-                            db_semantic_apply_segment_plan(
-                                tx,
-                                &delta_for_tx.worktree_id,
-                                &delta_for_tx.lang,
-                                &[],
-                                &plan.upserts,
-                                now,
-                            )?;
-                            let write_metrics = CsrWriteMetricDelta {
-                                written: plan.upserts.len() as u64,
-                                deleted: 0,
-                                reused: 0,
-                                bytes_written: plan_bytes as u64,
-                                migrated: 1,
-                            };
-                            return Ok(Some((
-                                prev_exports.clone(),
-                                Arc::clone(&next_graph_for_tx),
-                                write_metrics,
-                                0u64,
-                            )));
-                        }
+                    let migrated = pending.base.segments.is_none();
+                    if migrated {
+                        db_remove_legacy_snapshot(tx, &pending.next)?;
                     }
-                    db_semantic_apply_delta_in_tx(
+                    let now = now_unix_ms();
+                    db_semantic_upsert_manifest(tx, &pending.next, now)?;
+                    let plan = &pending.plan;
+                    let mut written = db_semantic_apply_segment_plan(
                         tx,
-                        Some(&tainted_for_tx),
-                        Some(&metrics_for_tx),
-                        &delta_for_tx,
-                    )
-                }
+                        &pending.next,
+                        plan.deletes.iter(),
+                        plan.upserts.iter(),
+                        now,
+                    )?;
+                    written.migrated = u64::from(migrated);
+                    if !migrated {
+                        written.reused = plan.reused_segments as u64;
+                    }
+                    Ok(Some(written))
+                })?;
+                Ok(written
+                    .map(|written| (pending.next, pending.previous, written, pending.encode_us)))
             })
             .await?;
-
-        if let Some((prev_exports, committed_graph, write_metrics, extra_encode_us)) = committed {
-            self.metrics
-                .record_csr_write(write_metrics, encode_us.saturating_add(extra_encode_us));
-            self.csr_cache.put(
-                cache_worktree_id,
-                cache_lang,
-                cache_config_hash,
-                cache_tree_stamp,
-                committed_graph,
-            );
-            Ok(Some(prev_exports))
-        } else {
-            Ok(None)
-        }
+        let Some((entry, exports, written, encode_us)) = committed else {
+            return Ok(None);
+        };
+        self.metrics.record_csr_write(written, encode_us);
+        self.csr_cache.put(entry);
+        Ok(Some(exports))
     }
 
     pub async fn semantic_snapshot_header(
@@ -1571,8 +1379,16 @@ impl StoreHandle {
         lang: impl Into<String>,
     ) -> Result<Option<(String, String, usize)>> {
         let (w, l) = (worktree_id.into(), lang.into());
-        self.with_reader(move |c| db_semantic_header(c, &w, &l))
-            .await
+        self.with_reader(move |conn| {
+            Ok(db_semantic_header_row(conn, &w, &l)?.map(|h| {
+                (
+                    h.config_hash,
+                    h.tree_stamp,
+                    h.edge_count.saturating_add(h.export_count),
+                )
+            }))
+        })
+        .await
     }
 
     pub async fn query_semantic_impact_subgraph(
@@ -1583,32 +1399,16 @@ impl StoreHandle {
         paths: Vec<String>,
         extra_export_files: Vec<String>,
     ) -> Result<Option<SemanticIndexSnapshot>> {
-        let (w, l) = (worktree_id.into(), lang.into());
-        let csr_cache = Arc::clone(&self.csr_cache);
-        let tainted = Arc::clone(&self.tainted_semantic);
-        let metrics = Arc::clone(&self.metrics);
-        self.with_reader(move |c| {
-            let Some((header, graph)) = db_load_or_get_semantic_graph(
-                c,
-                Some(&csr_cache),
-                Some(&tainted),
-                Some(&metrics),
-                &w,
-                &l,
-            )?
-            else {
-                return Ok(None);
-            };
-            let (cfg, ts) = header.stamps();
-            Ok(Some(graph.query_impact_subgraph(
-                &w,
-                &l,
-                cfg,
-                ts,
+        self.read_semantic(worktree_id.into(), lang.into(), None, move |entry| {
+            entry.graph.query_impact_subgraph(
+                &entry.worktree_id,
+                &entry.lang,
+                &entry.header.config_hash,
+                &entry.header.tree_stamp,
                 &symbols,
                 &paths,
                 &extra_export_files,
-            )))
+            )
         })
         .await
     }
@@ -1619,29 +1419,21 @@ impl StoreHandle {
         lang: impl Into<String>,
         callers: Vec<(String, String)>,
     ) -> Result<Option<SemanticIndexSnapshot>> {
-        let (w, l) = (worktree_id.into(), lang.into());
-        let csr_cache = Arc::clone(&self.csr_cache);
-        let tainted = Arc::clone(&self.tainted_semantic);
-        let metrics = Arc::clone(&self.metrics);
-        self.with_reader(move |c| {
-            if callers.is_empty() {
-                return Ok(None);
-            }
-            let Some((header, graph)) = db_load_or_get_semantic_graph(
-                c,
-                Some(&csr_cache),
-                Some(&tainted),
-                Some(&metrics),
-                &w,
-                &l,
-            )?
-            else {
-                return Ok(None);
-            };
-            let (cfg, ts) = header.stamps();
-            Ok(graph.query_second_hop_batch(&w, &l, cfg, ts, &callers))
-        })
-        .await
+        if callers.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .read_semantic(worktree_id.into(), lang.into(), None, move |entry| {
+                entry.graph.query_second_hop_batch(
+                    &entry.worktree_id,
+                    &entry.lang,
+                    &entry.header.config_hash,
+                    &entry.header.tree_stamp,
+                    &callers,
+                )
+            })
+            .await?
+            .flatten())
     }
 
     pub async fn load_semantic_index(
@@ -1651,27 +1443,19 @@ impl StoreHandle {
         config_hash: impl Into<String>,
         tree_stamp: impl Into<String>,
     ) -> Result<Option<SemanticIndexSnapshot>> {
-        let (w, l, c, t) = (
+        self.read_semantic(
             worktree_id.into(),
             lang.into(),
-            config_hash.into(),
-            tree_stamp.into(),
-        );
-        let csr_cache = Arc::clone(&self.csr_cache);
-        let tainted = Arc::clone(&self.tainted_semantic);
-        let metrics = Arc::clone(&self.metrics);
-        self.with_reader(move |conn| {
-            db_semantic_load(
-                conn,
-                Some(&csr_cache),
-                Some(&tainted),
-                Some(&metrics),
-                &w,
-                &l,
-                &c,
-                &t,
-            )
-        })
+            Some((config_hash.into(), tree_stamp.into())),
+            |entry| {
+                entry.graph.to_snapshot(
+                    entry.worktree_id,
+                    entry.lang,
+                    entry.header.config_hash,
+                    entry.header.tree_stamp,
+                )
+            },
+        )
         .await
     }
 
@@ -1680,21 +1464,12 @@ impl StoreHandle {
         worktree_id: impl Into<String>,
         lang: impl Into<String>,
     ) -> Result<Vec<ExportedSymbolSig>> {
-        let (w, l) = (worktree_id.into(), lang.into());
-        let csr_cache = Arc::clone(&self.csr_cache);
-        let tainted = Arc::clone(&self.tainted_semantic);
-        let metrics = Arc::clone(&self.metrics);
-        self.with_reader(move |c| {
-            db_semantic_load_latest_exports(
-                c,
-                Some(&csr_cache),
-                Some(&tainted),
-                Some(&metrics),
-                &w,
-                &l,
-            )
-        })
-        .await
+        Ok(self
+            .read_semantic(worktree_id.into(), lang.into(), None, |entry| {
+                entry.graph.all_exports()
+            })
+            .await?
+            .unwrap_or_default())
     }
 
     pub async fn record_pending_failure(
@@ -1784,37 +1559,26 @@ impl StoreHandle {
     ) {
         let (w, t, d) = (worktree_id.into(), tool.into(), detail.into());
         let est = (w.len() + t.len() + d.len() + 48).min(self.write_byte_capacity);
-        let permit = (est > 0)
-            .then(|| {
-                Arc::clone(&self.write_byte_budget)
-                    .try_acquire_many_owned(est as u32)
-                    .ok()
-            })
-            .flatten();
-        if est > 0 && permit.is_none() {
-            self.metrics
-                .telemetry_dropped
-                .fetch_add(1, Ordering::Relaxed);
+        if let Ok(permit) = Arc::clone(&self.write_byte_budget).try_acquire_many_owned(est as u32)
+            && self
+                .tx
+                .try_send(WriteJob {
+                    permit: Some(permit),
+                    enqueued_at: Instant::now(),
+                    kind: WriteJobKind::Coalesced {
+                        op: Box::new(move |c| {
+                            db_telemetry_record(c, &w, &t, saved, raw, folded, redactions, &d)
+                        }),
+                        done: None,
+                    },
+                })
+                .is_ok()
+        {
             return;
         }
-        if self
-            .tx
-            .try_send(WriteJob {
-                _permit: permit,
-                enqueued_at: Instant::now(),
-                kind: WriteJobKind::Coalesced {
-                    op: Box::new(move |c| {
-                        db_telemetry_record(c, &w, &t, saved, raw, folded, redactions, &d)
-                    }),
-                    done: None,
-                },
-            })
-            .is_err()
-        {
-            self.metrics
-                .telemetry_dropped
-                .fetch_add(1, Ordering::Relaxed);
-        }
+        self.metrics
+            .telemetry_dropped
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub async fn load_telemetry_events(
@@ -1822,8 +1586,40 @@ impl StoreHandle {
         worktree_id: Option<String>,
         limit: usize,
     ) -> Result<Vec<TelemetryEvent>> {
-        self.with_reader(move |c| db_telemetry_load(c, worktree_id.as_deref(), limit))
-            .await
+        self.with_reader(move |c| {
+            let mut events = Vec::new();
+            read_telemetry(c, worktree_id, limit, |event| {
+                events.push(event);
+                Ok(())
+            })?;
+            Ok(events)
+        })
+        .await
+    }
+
+    pub async fn load_telemetry_totals(
+        &self,
+        worktree_id: Option<String>,
+        limit: usize,
+    ) -> Result<BTreeMap<String, ToolTelemetryTotals>> {
+        self.with_reader(move |c| {
+            let mut totals = BTreeMap::<String, ToolTelemetryTotals>::new();
+            read_telemetry(c, worktree_id, limit, |event| {
+                totals
+                    .entry(event.tool)
+                    .or_default()
+                    .add(&ToolTelemetryTotals {
+                        events: 1,
+                        saved_read_bytes: event.saved_read_bytes,
+                        raw_bytes: event.raw_bytes,
+                        folded_bytes: event.folded_bytes,
+                        saved_log_bytes: event.raw_bytes.saturating_sub(event.folded_bytes),
+                        redaction_count: event.redaction_count,
+                    })
+            })?;
+            Ok(totals)
+        })
+        .await
     }
 
     pub async fn save_log_watermark(&self, watermark: LogWatermark) -> Result<()> {
@@ -1842,17 +1638,13 @@ impl StoreHandle {
     }
 
     pub async fn shutdown(&self) {
-        let readers = Arc::clone(&self.readers);
-        let _ = tokio::task::spawn_blocking(move || readers.close_all()).await;
+        self.readers.close_all().await;
         self.csr_cache.clear();
-        if let Ok(mut g) = self.tainted_semantic.lock() {
-            g.clear();
-        }
         let (tx, rx) = oneshot::channel::<()>();
         if self
             .tx
             .send(WriteJob {
-                _permit: None,
+                permit: None,
                 enqueued_at: Instant::now(),
                 kind: WriteJobKind::Shutdown(tx),
             })
@@ -1881,10 +1673,10 @@ fn ro_file_identity(path: &Path) -> Option<RoFileIdentity> {
     })
 }
 
-fn open_readonly_connection(db_path: &Path) -> Result<CachedConn> {
+fn open_readonly_connection(db_path: &Path, flags: OpenFlags) -> Result<CachedConn> {
     let conn = Connection::open_with_flags(
         db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        flags | OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .with_context(|| format!("failed to open read-only SQLite {}", db_path.display()))?;
     conn.execute_batch(
@@ -1899,6 +1691,10 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
+fn reusable_reader<T>(result: &Result<T>) -> bool {
+    !matches!(result, Err(error) if error.is::<rusqlite::Error>())
+}
+
 pub fn query_spill_readonly(
     db_path: &Path,
     spill_id: &str,
@@ -1906,58 +1702,33 @@ pub fn query_spill_readonly(
     offset: usize,
     limit: usize,
 ) -> Result<SpillPage> {
-    // On Windows SQLite opens files without FILE_SHARE_DELETE, so retaining thread-local
-    // read-only handles would block file removal/recreation; only cache handles on Unix.
+    let query_page = |conn: &CachedConn| db_spill_query(conn, spill_id, query, offset, limit);
+    // Retaining a read handle would prevent Windows from replacing the database.
     #[cfg(unix)]
     if let Some(fid) = ro_file_identity(db_path) {
-        let tls_out = RO_SPILL_CONN_CACHE.with(|cell| {
-            let Ok(mut cache) = cell.try_borrow_mut() else {
-                return None;
-            };
-            if let Some(pos) = cache
-                .iter()
-                .position(|(p, saved_id, _)| p == db_path && *saved_id == fid)
-            {
-                let entry = cache.remove(pos);
-                let res = db_spill_query(&entry.2, spill_id, query, offset, limit);
-                if res
-                    .as_ref()
-                    .err()
-                    .is_none_or(|e| e.downcast_ref::<rusqlite::Error>().is_none())
-                {
-                    cache.push(entry);
+        return RO_SPILL_CONN_CACHE.with_borrow_mut(|cache| {
+            let conn = match cache.iter().position(|(path, _, _)| path == db_path) {
+                Some(i) => {
+                    let (_, previous, conn) = cache.remove(i);
+                    if previous == fid {
+                        conn
+                    } else {
+                        open_readonly_connection(db_path, OpenFlags::empty())?
+                    }
                 }
-                return Some(res);
-            }
-            let conn = match open_readonly_connection(db_path) {
-                Ok(c) => c,
-                Err(e) => return Some(Err(e)),
+                None => open_readonly_connection(db_path, OpenFlags::empty())?,
             };
-            let res = db_spill_query(&conn, spill_id, query, offset, limit);
-            if res
-                .as_ref()
-                .err()
-                .is_none_or(|e| e.downcast_ref::<rusqlite::Error>().is_none())
-            {
-                cache.retain(|(p, _, _)| p != db_path);
+            let result = query_page(&conn);
+            if reusable_reader(&result) {
                 if cache.len() >= RO_SPILL_CONN_CACHE_CAP {
                     cache.remove(0);
                 }
-                cache.push((db_path.to_path_buf(), fid, conn));
+                cache.push((db_path.to_owned(), fid, conn));
             }
-            Some(res)
+            result
         });
-        if let Some(res) = tls_out {
-            return res;
-        }
     }
-    db_spill_query(
-        &open_readonly_connection(db_path)?,
-        spill_id,
-        query,
-        offset,
-        limit,
-    )
+    query_page(&open_readonly_connection(db_path, OpenFlags::empty())?)
 }
 
 fn now_unix_ms() -> i64 {
@@ -1995,38 +1766,12 @@ fn with_immediate_tx_metrics<T>(
     metrics: Option<&StoreMetrics>,
     mut f: impl FnMut(&CachedConn) -> Result<T>,
 ) -> Result<T> {
-    let (deadline, mut backoff_ms) = (
-        Instant::now() + Duration::from_millis(IMMEDIATE_TX_MAX_WAIT_MS),
-        5u64,
-    );
-    loop {
-        let retry = match ImmediateTxGuard::begin(conn) {
-            Ok(tx) => match f(tx.db) {
-                Ok(val) => match tx.commit() {
-                    Ok(()) => return Ok(val),
-                    Err(e) if is_rusqlite_busy(&e) && Instant::now() < deadline => true,
-                    Err(e) => return Err(e.into()),
-                },
-                Err(err) if is_anyhow_sqlite_busy(&err) && Instant::now() < deadline => {
-                    drop(tx);
-                    true
-                }
-                Err(err) => return Err(err),
-            },
-            Err(e) if is_rusqlite_busy(&e) && Instant::now() < deadline => true,
-            Err(e) => return Err(e.into()),
-        };
-        if retry {
-            let sleep_t0 = Instant::now();
-            thread::sleep(Duration::from_millis(backoff_ms));
-            if let Some(m) = metrics {
-                m.sqlite_busy_retries.fetch_add(1, Ordering::Relaxed);
-                m.sqlite_busy_wait_us
-                    .fetch_add(sleep_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-            }
-            backoff_ms = (backoff_ms * 2).min(160);
-        }
-    }
+    retry_busy(metrics, || {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let value = f(conn)?;
+        tx.commit()?;
+        Ok(value)
+    })
 }
 
 fn open_and_init_connection(target: &DbTarget) -> Result<CachedConn> {
@@ -2051,13 +1796,38 @@ fn open_and_init_connection(target: &DbTarget) -> Result<CachedConn> {
          CREATE INDEX IF NOT EXISTS idx_ast_blobs_updated_at ON ast_blobs(updated_at DESC);
          CREATE TABLE IF NOT EXISTS branch_snapshots (worktree_id TEXT PRIMARY KEY, base_commit TEXT, snapshot_json TEXT NOT NULL, updated_at INTEGER NOT NULL, worktree_root TEXT);
          CREATE TABLE IF NOT EXISTS spills (spill_id TEXT PRIMARY KEY, source TEXT NOT NULL, total_bytes INTEGER NOT NULL, total_chunks INTEGER NOT NULL, created_at INTEGER NOT NULL, content_hash TEXT);
-         CREATE INDEX IF NOT EXISTS idx_spills_content_hash ON spills(content_hash);
          CREATE INDEX IF NOT EXISTS idx_spills_created_at ON spills(created_at DESC);
          CREATE TABLE IF NOT EXISTS spill_chunks (spill_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, content TEXT NOT NULL, PRIMARY KEY (spill_id, chunk_index), FOREIGN KEY (spill_id) REFERENCES spills(spill_id) ON DELETE CASCADE);
          CREATE TABLE IF NOT EXISTS semantic_csr_snapshots (worktree_id TEXT NOT NULL, lang TEXT NOT NULL, config_hash TEXT NOT NULL, tree_stamp TEXT NOT NULL, edge_count INTEGER NOT NULL DEFAULT 0, export_count INTEGER NOT NULL DEFAULT 0, csr_blob BLOB NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (worktree_id, lang));
-         CREATE TABLE IF NOT EXISTS semantic_csr_manifests (worktree_id TEXT NOT NULL, lang TEXT NOT NULL, config_hash TEXT NOT NULL, tree_stamp TEXT NOT NULL, edge_count INTEGER NOT NULL DEFAULT 0, export_count INTEGER NOT NULL DEFAULT 0, segment_count INTEGER NOT NULL DEFAULT 0, next_seq INTEGER NOT NULL DEFAULT 0, storage_mode TEXT NOT NULL DEFAULT 'segmented', migration_state TEXT NOT NULL DEFAULT 'ready', updated_at INTEGER NOT NULL, PRIMARY KEY (worktree_id, lang));
-         CREATE TABLE IF NOT EXISTS semantic_csr_segments (worktree_id TEXT NOT NULL, lang TEXT NOT NULL, file_path TEXT NOT NULL, segment_seq INTEGER NOT NULL, segment_hash TEXT NOT NULL, edge_count INTEGER NOT NULL DEFAULT 0, export_count INTEGER NOT NULL DEFAULT 0, segment_blob BLOB NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (worktree_id, lang, file_path), FOREIGN KEY (worktree_id, lang) REFERENCES semantic_csr_manifests(worktree_id, lang) ON DELETE CASCADE);
-         CREATE INDEX IF NOT EXISTS idx_semantic_csr_segments_seq ON semantic_csr_segments(worktree_id, lang, segment_seq ASC);
+         CREATE TABLE IF NOT EXISTS semantic_csr_manifests (
+             worktree_id TEXT NOT NULL,
+             lang TEXT NOT NULL,
+             config_hash TEXT NOT NULL,
+             tree_stamp TEXT NOT NULL,
+             edge_count INTEGER NOT NULL DEFAULT 0,
+             export_count INTEGER NOT NULL DEFAULT 0,
+             segment_count INTEGER NOT NULL DEFAULT 0,
+             next_seq INTEGER NOT NULL DEFAULT 0,
+             storage_mode TEXT NOT NULL DEFAULT 'segmented',
+             migration_state TEXT NOT NULL DEFAULT 'ready',
+             updated_at INTEGER NOT NULL,
+             PRIMARY KEY (worktree_id, lang)
+         );
+         CREATE TABLE IF NOT EXISTS semantic_csr_segments (
+             worktree_id TEXT NOT NULL,
+             lang TEXT NOT NULL,
+             file_path TEXT NOT NULL,
+             segment_seq INTEGER NOT NULL,
+             segment_hash TEXT NOT NULL,
+             edge_count INTEGER NOT NULL DEFAULT 0,
+             export_count INTEGER NOT NULL DEFAULT 0,
+             segment_blob BLOB NOT NULL,
+             updated_at INTEGER NOT NULL,
+             PRIMARY KEY (worktree_id, lang, file_path),
+             FOREIGN KEY (worktree_id, lang) REFERENCES semantic_csr_manifests(worktree_id, lang) ON DELETE CASCADE
+         );
+         CREATE INDEX IF NOT EXISTS idx_semantic_csr_segments_seq
+             ON semantic_csr_segments(worktree_id, lang, segment_seq ASC);
          CREATE TABLE IF NOT EXISTS pending_test_failures (worktree_id TEXT NOT NULL, symbol TEXT NOT NULL, file_path TEXT NOT NULL, error_sig TEXT NOT NULL, failed_at INTEGER NOT NULL, PRIMARY KEY (worktree_id, symbol));
          CREATE TABLE IF NOT EXISTS historical_fix_clues (id INTEGER PRIMARY KEY AUTOINCREMENT, worktree_id TEXT NOT NULL, symbol TEXT NOT NULL, file_path TEXT NOT NULL, error_sig TEXT NOT NULL, hint TEXT NOT NULL, match_basis TEXT NOT NULL, created_at INTEGER NOT NULL);
          CREATE INDEX IF NOT EXISTS idx_fix_clues_sym ON historical_fix_clues(symbol, file_path, created_at DESC);
@@ -2067,19 +1837,28 @@ fn open_and_init_connection(target: &DbTarget) -> Result<CachedConn> {
          CREATE INDEX IF NOT EXISTS idx_telemetry_events_wt_ts_id ON telemetry_events(worktree_id, ts_ms DESC, id DESC);
          CREATE INDEX IF NOT EXISTS idx_telemetry_events_ts_id ON telemetry_events(ts_ms DESC, id DESC);
          CREATE TABLE IF NOT EXISTS log_watermarks (source_path TEXT PRIMARY KEY, byte_offset INTEGER NOT NULL, file_size INTEGER NOT NULL, mtime_ms INTEGER NOT NULL, state_json TEXT NOT NULL, updated_at INTEGER NOT NULL);";
+    let mut initialize = || -> Result<()> {
+        conn.execute_batch(init_sql)?;
+        migrate_schema_if_needed(&mut conn)?;
+        // Pre-v5 spills did not always have content_hash.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_spills_content_hash ON spills(content_hash);",
+        )?;
+        Ok(())
+    };
     let (deadline, mut backoff_ms) = (
         Instant::now() + Duration::from_millis(OPEN_INIT_MAX_WAIT_MS),
         20u64,
     );
     loop {
-        match conn.execute_batch(init_sql) {
+        match initialize() {
             Ok(()) => break,
-            Err(e) if is_rusqlite_busy(&e) && Instant::now() < deadline => {
+            Err(e) if is_anyhow_sqlite_busy(&e) && Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(backoff_ms));
                 backoff_ms = (backoff_ms * 2).min(200);
             }
-            Err(e) if is_rusqlite_busy(&e) => {
-                return Err(anyhow::Error::from(e)).with_context(|| {
+            Err(e) if is_anyhow_sqlite_busy(&e) => {
+                return Err(e).with_context(|| {
                     format!(
                         "failed to initialize Olem SQLite WAL schema at {}: another olem process holds the database lock (run `olem status --diagnose`)",
                         target.display_name()
@@ -2087,52 +1866,41 @@ fn open_and_init_connection(target: &DbTarget) -> Result<CachedConn> {
                 });
             }
             Err(e) => {
-                return Err(anyhow::Error::from(e))
-                    .context("failed to initialize Olem SQLite WAL schema");
+                return Err(e).context("failed to initialize Olem SQLite WAL schema");
             }
         }
     }
-    migrate_schema_if_needed(&mut conn)?;
     conn.busy_timeout(Duration::from_millis(WRITER_STEP_BUSY_TIMEOUT_MS))
         .context("failed to set writer step busy_timeout")?;
     let mut cached = CachedConn::new(conn);
-    if maintenance_value(&cached, RETENTION_MAINTENANCE_KEY)?.is_none() {
-        let _ = db_maintain_retention(&mut cached, &RetentionPolicy::default(), false);
+    if maintenance_value(&cached, RETENTION_MAINTENANCE_KEY)?.is_none()
+        && let Err(err) = db_maintain_retention(&mut cached, &RetentionPolicy::default(), false)
+    {
+        olem_proto::log_daemon_event(
+            "warn",
+            "store_retention_failed",
+            &format!("db={} error={err:#}", target.display_name()),
+        );
     }
     Ok(cached)
 }
 
-fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    Ok(stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .filter_map(Result::ok)
-        .any(|c| c == column))
-}
-
-fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
-            params![table],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
-}
-
 fn migrate_schema_if_needed(conn: &mut Connection) -> Result<()> {
+    let has_hash = |db: &Connection| -> rusqlite::Result<bool> {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('spills') WHERE name = 'content_hash')",
+            [],
+            |row| row.get(0),
+        )
+    };
     let current_ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if current_ver >= CURRENT_SCHEMA_VERSION
-        && table_has_column(conn, "spills", "content_hash")?
-        && table_exists(conn, "semantic_csr_manifests")?
-        && table_exists(conn, "semantic_csr_segments")?
-    {
+    if current_ver >= CURRENT_SCHEMA_VERSION && has_hash(conn)? {
         return Ok(());
     }
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Another process may have migrated between the fast check and BEGIN IMMEDIATE.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let user_ver: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !table_has_column(&tx, "spills", "content_hash")? {
+    if !has_hash(&tx)? {
         tx.execute_batch("ALTER TABLE spills ADD COLUMN content_hash TEXT;")?;
     }
     if user_ver < 5 {
@@ -2148,42 +1916,7 @@ fn migrate_schema_if_needed(conn: &mut Connection) -> Result<()> {
         )
         .context("failed to migrate SQLite schema to v5 CSR + trigram FTS")?;
     }
-    if user_ver < CURRENT_SCHEMA_VERSION
-        || !table_exists(&tx, "semantic_csr_manifests")?
-        || !table_exists(&tx, "semantic_csr_segments")?
-    {
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS semantic_csr_manifests (
-                 worktree_id TEXT NOT NULL,
-                 lang TEXT NOT NULL,
-                 config_hash TEXT NOT NULL,
-                 tree_stamp TEXT NOT NULL,
-                 edge_count INTEGER NOT NULL DEFAULT 0,
-                 export_count INTEGER NOT NULL DEFAULT 0,
-                 segment_count INTEGER NOT NULL DEFAULT 0,
-                 next_seq INTEGER NOT NULL DEFAULT 0,
-                 storage_mode TEXT NOT NULL DEFAULT 'segmented',
-                 migration_state TEXT NOT NULL DEFAULT 'ready',
-                 updated_at INTEGER NOT NULL,
-                 PRIMARY KEY (worktree_id, lang)
-             );
-             CREATE TABLE IF NOT EXISTS semantic_csr_segments (
-                 worktree_id TEXT NOT NULL,
-                 lang TEXT NOT NULL,
-                 file_path TEXT NOT NULL,
-                 segment_seq INTEGER NOT NULL,
-                 segment_hash TEXT NOT NULL,
-                 edge_count INTEGER NOT NULL DEFAULT 0,
-                 export_count INTEGER NOT NULL DEFAULT 0,
-                 segment_blob BLOB NOT NULL,
-                 updated_at INTEGER NOT NULL,
-                 PRIMARY KEY (worktree_id, lang, file_path),
-                 FOREIGN KEY (worktree_id, lang) REFERENCES semantic_csr_manifests(worktree_id, lang) ON DELETE CASCADE
-             );
-             CREATE INDEX IF NOT EXISTS idx_semantic_csr_segments_seq
-                 ON semantic_csr_segments(worktree_id, lang, segment_seq ASC);",
-        )
-        .context("failed to migrate SQLite schema to v6 segmented CSR")?;
+    if user_ver < CURRENT_SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
     }
     tx.commit()?;
@@ -2209,56 +1942,33 @@ fn db_maintain_retention(
     vacuum: bool,
 ) -> Result<StoreRetentionStats> {
     let now = now_unix_ms();
-    let mut stats = StoreRetentionStats {
-        schema_version: conn.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-        ..Default::default()
-    };
+    let vanished = vanished_worktrees(conn, now)?;
     let (spill_cut, tel_cut, op_cut) = (
         now.saturating_sub(policy.max_spill_age_ms),
         now.saturating_sub(policy.max_telemetry_age_ms),
         now.saturating_sub(policy.max_op_receipt_age_ms),
     );
-    with_immediate_tx(conn, |tx| {
-        stats.spills_deleted += tx.execute(
-            "DELETE FROM spills WHERE created_at < ?1",
-            params![spill_cut],
+    let stats = with_immediate_tx(conn, |tx| {
+        let mut stats = StoreRetentionStats {
+            schema_version: tx.query_row("PRAGMA user_version", [], |row| row.get(0))?,
+            ..Default::default()
+        };
+        // Apply age, count and byte limits to the same newest-first prefix.
+        stats.spills_deleted = tx.execute(
+            "DELETE FROM spills WHERE created_at < ?1 OR rowid IN (
+                 SELECT id FROM (
+                     SELECT rowid AS id, ROW_NUMBER() OVER recent AS position,
+                            SUM(total_bytes) OVER recent AS used
+                     FROM spills WHERE created_at >= ?1
+                     WINDOW recent AS (ORDER BY created_at DESC, rowid ASC ROWS UNBOUNDED PRECEDING)
+                 ) WHERE position > ?2 OR used > ?3
+             )",
+            params![
+                spill_cut,
+                policy.max_spills.min(i64::MAX as usize) as i64,
+                policy.max_spill_total_bytes.min(i64::MAX as u64) as i64
+            ],
         )?;
-        stats.spills_deleted += tx.execute(
-            "DELETE FROM spills WHERE spill_id NOT IN (SELECT spill_id FROM spills ORDER BY created_at DESC LIMIT ?1)",
-            params![policy.max_spills as i64],
-        )?;
-        let total_spill_bytes = tx
-            .query_row(
-                "SELECT COALESCE(SUM(total_bytes), 0) FROM spills",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            .max(0) as u64;
-        if total_spill_bytes > policy.max_spill_total_bytes {
-            let mut excess = total_spill_bytes - policy.max_spill_total_bytes;
-            let mut victims: Vec<String> = Vec::new();
-            {
-                let mut q =
-                    tx.prepare("SELECT spill_id, total_bytes FROM spills ORDER BY created_at ASC")?;
-                for row in q.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
-                })? {
-                    let (sid, sz) = row?;
-                    victims.push(sid);
-                    if sz >= excess {
-                        break;
-                    }
-                    excess -= sz;
-                }
-            }
-            if !victims.is_empty() {
-                let mut del = tx.prepare_cached("DELETE FROM spills WHERE spill_id = ?1")?;
-                for sid in &victims {
-                    stats.spills_deleted += del.execute(params![sid])?;
-                }
-            }
-        }
         stats.telemetry_deleted += tx.execute(
             "DELETE FROM telemetry_events WHERE ts_ms < ?1",
             params![tel_cut],
@@ -2283,36 +1993,56 @@ fn db_maintain_retention(
             "DELETE FROM historical_fix_clues WHERE id NOT IN (SELECT id FROM historical_fix_clues ORDER BY created_at DESC, id DESC LIMIT ?1)",
             params![policy.max_fix_clues as i64],
         )?;
-        let _ = tx.execute(
+        tx.execute(
             "DELETE FROM pending_test_failures WHERE failed_at < ?1",
             params![spill_cut],
-        );
-        Ok(())
+        )?;
+        for (wt, updated_at) in &vanished {
+            // The filesystem probe ran before the write lock. Keep refreshed worktrees.
+            if tx.execute(
+                "DELETE FROM branch_snapshots WHERE worktree_id = ?1 AND updated_at = ?2",
+                params![wt, updated_at],
+            )? == 0
+            {
+                continue;
+            }
+            tx.execute(
+                "DELETE FROM semantic_csr_snapshots WHERE worktree_id = ?1",
+                [wt],
+            )?;
+            // Deleting the manifest also removes its segments through ON DELETE CASCADE.
+            tx.execute(
+                "DELETE FROM semantic_csr_manifests WHERE worktree_id = ?1",
+                [wt],
+            )?;
+            tx.execute(
+                "DELETE FROM kv_store WHERE key = ?1",
+                [format!("{WORKTREE_ROOT_KV_PREFIX}{wt}")],
+            )?;
+        }
+        stats.ast_blobs_evicted = db_ast_maintain(
+            tx,
+            policy.max_unreferenced_ast_rows,
+            policy.max_unreferenced_ast_bytes,
+            true,
+        )?
+        .evicted_rows;
+        db_kv_put(tx, RETENTION_MAINTENANCE_KEY, "1")?;
+        Ok(stats)
     })?;
-    let pruned = prune_vanished_worktrees(conn, now).unwrap_or(0);
-    if let Ok(ast) = db_ast_maintain_with_state(
-        conn,
-        policy.max_unreferenced_ast_rows,
-        policy.max_unreferenced_ast_bytes,
-        vacuum || pruned > 0,
-        true,
-    ) {
-        stats.ast_blobs_evicted = ast.evicted_rows;
-    }
-    let _ = with_immediate_tx(conn, |tx| db_kv_put(tx, RETENTION_MAINTENANCE_KEY, "1"));
-    let _ = conn.execute_batch(if vacuum {
+    conn.execute_batch(if vacuum {
         "PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE); VACUUM;"
     } else {
         "PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);"
-    });
+    })?;
     Ok(stats)
 }
 
+const KV_UPSERT: &str = "INSERT INTO kv_store(key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at";
+
 fn db_kv_put(conn: &CachedConn, key: &str, value: &str) -> Result<()> {
-    conn.prepare_cached(
-        "INSERT INTO kv_store(key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-    )?
-    .execute(params![key, value, now_unix_ms()])?;
+    conn.prepare_cached(KV_UPSERT)?
+        .execute(params![key, value, now_unix_ms()])?;
     Ok(())
 }
 
@@ -2321,24 +2051,18 @@ fn db_kv_mutate_immediate(
     key: &str,
     mutate: KvMutateFn,
 ) -> Result<KvMutateStep> {
-    let tx = match ImmediateTxGuard::begin(conn) {
+    let tx = match Transaction::new_unchecked(conn, TransactionBehavior::Immediate) {
         Ok(tx) => tx,
         Err(e) if is_rusqlite_busy(&e) => return Ok(KvMutateStep::Busy(mutate)),
         Err(e) => return Err(e.into()),
     };
-    let current = tx
-        .db
-        .prepare_cached("SELECT value FROM kv_store WHERE key = ?1")?
-        .query_row(params![key], |r| r.get(0))
-        .optional()?;
+    let current = db_kv_get(conn, key)?;
     let Some((new_value, extra_kv)) = mutate(current)? else {
         return Ok(KvMutateStep::Done(None));
     };
     let now = now_unix_ms();
     {
-        let mut stmt = tx.db.prepare_cached(
-            "INSERT INTO kv_store(key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-        )?;
+        let mut stmt = conn.prepare_cached(KV_UPSERT)?;
         stmt.execute(params![key, &new_value, now])?;
         for (ek, ev) in &extra_kv {
             stmt.execute(params![ek, ev, now])?;
@@ -2364,9 +2088,13 @@ fn db_import_legacy_op_kv(
         "meta:migrated_op_kv:{}",
         blake3_hex(legacy_db_path.to_string_lossy().as_bytes())
     );
-    if db_kv_get(dst_conn, &marker_key)?.as_deref() == Some("1") {
+    // v0.1.12 marked a failed schema probe as complete. Recheck that marker
+    // once, filling holes without overwriting records in the active database.
+    let marker = db_kv_get(dst_conn, &marker_key)?;
+    if marker.as_deref() == Some("2") {
         return Ok(0);
     }
+    let repair = marker.as_deref() == Some("1");
     let src_conn = Connection::open_with_flags(
         legacy_db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -2383,94 +2111,75 @@ fn db_import_legacy_op_kv(
             legacy_db_path.display()
         )
     })?;
-    let _ = src_conn.busy_timeout(Duration::from_millis(250));
-    let has_kv: bool = src_conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kv_store')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
-    let rows: Vec<(String, String, i64)> = if has_kv {
-        let mut stmt = src_conn.prepare(
-            "SELECT key, value, updated_at FROM kv_store WHERE key GLOB 'op:*' OR key GLOB 'op_fp:*' ORDER BY updated_at ASC, key ASC",
+    src_conn.busy_timeout(Duration::from_millis(250))?;
+    let has_kv: bool = src_conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kv_store')",
+        [],
+        |row| row.get(0),
+    )?;
+    let tx = Transaction::new_unchecked(dst_conn, TransactionBehavior::Immediate)?;
+    let mut count = 0;
+    if has_kv {
+        let mut source = src_conn.prepare(
+            "SELECT key, value, updated_at FROM kv_store WHERE key GLOB 'op:*' OR key GLOB 'op_fp:*'",
         )?;
-        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        mapped.collect::<rusqlite::Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
-    drop(src_conn);
-
-    let tx = ImmediateTxGuard::begin(dst_conn)?;
-    {
-        let mut upsert = tx.db.prepare_cached(
-            "INSERT INTO kv_store(key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at WHERE excluded.updated_at > kv_store.updated_at",
+        let mut rows = source.query([])?;
+        let mut upsert = dst_conn.prepare_cached(
+            "INSERT INTO kv_store(key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+             WHERE NOT ?4 AND excluded.updated_at > kv_store.updated_at",
         )?;
-        for (k, v, ts) in &rows {
-            upsert.execute(params![k, v, ts])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let value: String = row.get(1)?;
+            let time: i64 = row.get(2)?;
+            upsert.execute(params![key, value, time, repair])?;
+            count += 1;
         }
-        if mark_complete {
-            let now = now_unix_ms();
-            tx.db
-                .prepare_cached(
-                    "INSERT INTO kv_store(key, value, updated_at) VALUES (?1, '1', ?2) ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
-                )?
-                .execute(params![&marker_key, now])?;
-        }
+    }
+    if mark_complete {
+        db_kv_put(dst_conn, &marker_key, "2")?;
     }
     tx.commit()?;
-    Ok(rows.len())
+    Ok(count)
 }
 
-fn ast_batch_in_sql<'a>(
-    cols: &str,
-    chunk: &'a [(String, String)],
-) -> (String, Vec<&'a dyn rusqlite::ToSql>) {
-    let mut sql =
-        format!("SELECT {cols} FROM ast_blobs WHERE (blake3_hash, grammar_id) IN (VALUES ");
-    let mut values: Vec<&'a dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 2);
-    for (idx, (h, g)) in chunk.iter().enumerate() {
-        if idx > 0 {
-            sql.push(',');
+fn read_ast_rows(
+    conn: &CachedConn,
+    keys: &[(String, String)],
+    columns: &str,
+    mut visit: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
+) -> Result<()> {
+    const BATCH: usize = 128;
+    for chunk in keys.chunks(BATCH) {
+        let more = ",(?,?)".repeat(chunk.len() - 1);
+        let sql = format!(
+            "SELECT {columns} FROM ast_blobs WHERE (blake3_hash, grammar_id) IN (VALUES (?,?){more})"
+        );
+        let mut read = |stmt: &mut Statement<'_>| -> rusqlite::Result<()> {
+            let values = chunk.iter().flat_map(|(hash, grammar)| [hash, grammar]);
+            let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+            while let Some(row) = rows.next()? {
+                visit(row)?;
+            }
+            Ok(())
+        };
+        if chunk.len() == BATCH || chunk.len() <= 8 {
+            let mut stmt = conn.prepare_cached(&sql)?;
+            read(&mut stmt)?;
+        } else {
+            read(&mut conn.prepare(&sql)?)?;
         }
-        sql.push_str("(?,?)");
-        values.push(h);
-        values.push(g);
     }
-    sql.push(')');
-    (sql, values)
-}
-
-fn should_cache_batch_len(len: usize) -> bool {
-    len == 128 || len <= 8
+    Ok(())
 }
 
 fn db_ast_get_batch(conn: &CachedConn, keys: &[(String, String)]) -> Result<AstBlobMap> {
     let mut out = HashMap::with_capacity(keys.len());
-    for chunk in keys.chunks(128) {
-        let (sql, vals) = ast_batch_in_sql("blake3_hash, grammar_id, payload", chunk);
-        let map_row = |r: &rusqlite::Row<'_>| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-            ))
-        };
-        if should_cache_batch_len(chunk.len()) {
-            let mut stmt = conn.prepare_cached(&sql)?;
-            for r in stmt.query_map(rusqlite::params_from_iter(vals), map_row)? {
-                let (h, g, p) = r?;
-                out.insert((h, g), p);
-            }
-        } else {
-            let mut stmt = conn.prepare(&sql)?;
-            for r in stmt.query_map(rusqlite::params_from_iter(vals), map_row)? {
-                let (h, g, p) = r?;
-                out.insert((h, g), p);
-            }
-        }
-    }
+    read_ast_rows(conn, keys, "blake3_hash, grammar_id, payload", |row| {
+        out.insert((row.get(0)?, row.get(1)?), row.get(2)?);
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -2479,21 +2188,10 @@ fn db_ast_exists_batch(
     keys: &[(String, String)],
 ) -> Result<HashSet<(String, String)>> {
     let mut out = HashSet::with_capacity(keys.len());
-    for chunk in keys.chunks(128) {
-        let (sql, vals) = ast_batch_in_sql("blake3_hash, grammar_id", chunk);
-        let map_row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
-        if should_cache_batch_len(chunk.len()) {
-            let mut stmt = conn.prepare_cached(&sql)?;
-            for r in stmt.query_map(rusqlite::params_from_iter(vals), map_row)? {
-                out.insert(r?);
-            }
-        } else {
-            let mut stmt = conn.prepare(&sql)?;
-            for r in stmt.query_map(rusqlite::params_from_iter(vals), map_row)? {
-                out.insert(r?);
-            }
-        }
-    }
+    read_ast_rows(conn, keys, "blake3_hash, grammar_id", |row| {
+        out.insert((row.get(0)?, row.get(1)?));
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -2508,70 +2206,69 @@ fn db_ast_put_batch(conn: &CachedConn, items: &[(String, String, Vec<u8>)]) -> R
     Ok(())
 }
 
-fn db_ast_maintain_with_state(
-    conn: &mut CachedConn,
-    max_rows: usize,
-    max_bytes: u64,
-    force: bool,
-    stats_dirty: bool,
-) -> Result<AstCacheMaintenanceStats> {
-    with_immediate_tx(conn, |tx| {
-        if !force
-            && let Some(raw) = maintenance_value(tx, AST_MAINTENANCE_KEY)?
-            && let Ok((cr, cb, mut st)) =
-                serde_json::from_str::<(usize, u64, AstCacheMaintenanceStats)>(&raw)
-            && cr == max_rows
-            && cb == max_bytes
-        {
-            if !stats_dirty {
-                st.evicted_rows = 0;
-                return Ok(st);
-            }
-            let (rows, bytes): (i64, i64) = tx
-                .prepare_cached(
-                    "SELECT COUNT(*), COALESCE(SUM(LENGTH(payload)), 0) FROM ast_blobs",
-                )?
-                .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            let (rows_u, bytes_u) = (rows.max(0) as usize, bytes.max(0) as u64);
-            if rows_u <= max_rows && bytes_u <= max_bytes {
-                st.total_rows = rows_u;
-                st.total_bytes = bytes_u as usize;
-                st.evicted_rows = 0;
-                db_kv_put(
-                    tx,
-                    AST_MAINTENANCE_KEY,
-                    &serde_json::to_string(&(max_rows, max_bytes, &st))?,
-                )?;
-                return Ok(st);
-            }
-        }
-        let stats = db_ast_maintain_uncached(tx, max_rows, max_bytes)?;
-        db_kv_put(
-            tx,
-            AST_MAINTENANCE_KEY,
-            &serde_json::to_string(&(max_rows, max_bytes, &stats))?,
-        )?;
-        Ok(stats)
-    })
-}
-
-fn db_ast_maintain_uncached(
+fn db_ast_maintain(
     conn: &CachedConn,
     max_rows: usize,
     max_bytes: u64,
+    force: bool,
 ) -> Result<AstCacheMaintenanceStats> {
+    if !force
+        && let Some(raw) = maintenance_value(conn, AST_MAINTENANCE_KEY)?
+        && let Ok((rows, bytes, mut stats)) =
+            serde_json::from_str::<(usize, u64, AstCacheMaintenanceStats)>(&raw)
+        && rows == max_rows
+        && bytes == max_bytes
+    {
+        stats.evicted_rows = 0;
+        return Ok(stats);
+    }
+
+    let mut stats = conn
+        .prepare_cached("SELECT COUNT(*), COALESCE(SUM(LENGTH(payload)), 0) FROM ast_blobs")?
+        .query_row([], |row| {
+            Ok(AstCacheMaintenanceStats {
+                total_rows: row.get(0)?,
+                total_bytes: row.get(1)?,
+                evicted_rows: 0,
+            })
+        })?;
+    if stats.total_rows > max_rows || stats.total_bytes as u64 > max_bytes {
+        evict_unreferenced_ast(conn, max_rows, max_bytes, &mut stats)?;
+    }
+    db_kv_put(
+        conn,
+        AST_MAINTENANCE_KEY,
+        &serde_json::to_string(&(max_rows, max_bytes, &stats))?,
+    )?;
+    Ok(stats)
+}
+
+fn evict_unreferenced_ast(
+    conn: &CachedConn,
+    max_rows: usize,
+    max_bytes: u64,
+    stats: &mut AstCacheMaintenanceStats,
+) -> Result<()> {
     let mut live = HashSet::new();
     {
-        let mut stmt = conn.prepare_cached("SELECT snapshot_json FROM branch_snapshots")?;
-        for json in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
-            if let Ok(entries) = serde_json::from_str::<Vec<OverlayFileEntry>>(&json) {
-                live.extend(
-                    entries
-                        .into_iter()
-                        .filter(|e| !e.is_deleted && !e.blake3_hash.is_empty())
-                        .map(|e| (e.blake3_hash, e.grammar_id)),
-                );
-            }
+        let mut stmt =
+            conn.prepare_cached("SELECT worktree_id, snapshot_json FROM branch_snapshots")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let wt: String = row.get(0)?;
+            let json = row
+                .get_ref(1)?
+                .as_str()
+                .with_context(|| format!("invalid overlay for {wt}"))?;
+            let entries: Vec<OverlayFileEntry> = serde_json::from_str(json).with_context(|| {
+                format!("cannot determine live AST references for worktree {wt}")
+            })?;
+            live.extend(
+                entries
+                    .into_iter()
+                    .filter(|e| !e.is_deleted && !e.blake3_hash.is_empty())
+                    .map(|e| (e.blake3_hash, e.grammar_id)),
+            );
         }
     }
     let mut to_delete = Vec::new();
@@ -2585,7 +2282,7 @@ fn db_ast_maintain_uncached(
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get::<_, usize>(2)?,
             ))
         })? {
             let (h, g, b) = r?;
@@ -2593,81 +2290,47 @@ fn db_ast_maintain_uncached(
             if live.contains(&key) {
                 continue;
             }
-            if !over_cap && kept_rows < max_rows && kept_bytes.saturating_add(b) <= max_bytes {
+            let next_bytes = kept_bytes.saturating_add(b as u64);
+            if !over_cap && kept_rows < max_rows && next_bytes <= max_bytes {
                 kept_rows += 1;
-                kept_bytes = kept_bytes.saturating_add(b);
+                kept_bytes = next_bytes;
             } else {
                 over_cap = true;
-                to_delete.push(key);
+                to_delete.push((key, b));
             }
         }
     }
-    let mut evicted_rows = 0usize;
     if !to_delete.is_empty() {
         let mut del = conn
             .prepare_cached("DELETE FROM ast_blobs WHERE blake3_hash = ?1 AND grammar_id = ?2")?;
-        for (h, g) in &to_delete {
-            evicted_rows += del.execute(params![h, g])?;
+        for ((hash, grammar), bytes) in to_delete {
+            let deleted = del.execute(params![hash, grammar])?;
+            stats.evicted_rows += deleted;
+            stats.total_rows -= deleted;
+            stats.total_bytes -= deleted * bytes;
         }
     }
-    let (rows, bytes): (i64, i64) = conn
-        .prepare_cached("SELECT COUNT(*), COALESCE(SUM(LENGTH(payload)), 0) FROM ast_blobs")?
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(AstCacheMaintenanceStats {
-        total_rows: rows.max(0) as usize,
-        total_bytes: bytes.max(0) as usize,
-        evicted_rows,
-    })
+    Ok(())
 }
 
-fn prune_vanished_worktrees(conn: &mut CachedConn, now_ms: i64) -> Result<usize> {
+fn vanished_worktrees(conn: &CachedConn, now_ms: i64) -> Result<Vec<(String, i64)>> {
     let cutoff = now_ms.saturating_sub(VANISHED_WORKTREE_GRACE_MS);
     let mut vanished = Vec::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT b.worktree_id, COALESCE(NULLIF(b.worktree_root, ''), kv.value) FROM branch_snapshots AS b LEFT JOIN kv_store AS kv ON kv.key = ?1 || b.worktree_id WHERE b.updated_at < ?2",
-        )?;
-        for r in stmt.query_map(params![WORKTREE_ROOT_KV_PREFIX, cutoff], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-        })? {
-            let (wt, root_opt) = r?;
-            if root_opt.as_deref().is_some_and(|s| {
-                let p = Path::new(s.trim());
-                !s.trim().is_empty() && p.is_absolute() && matches!(p.try_exists(), Ok(false))
-            }) {
-                vanished.push(wt);
+    let mut stmt = conn.prepare(
+        "SELECT b.worktree_id, b.updated_at, COALESCE(NULLIF(b.worktree_root, ''), kv.value)
+         FROM branch_snapshots AS b LEFT JOIN kv_store AS kv ON kv.key = ?1 || b.worktree_id
+         WHERE b.updated_at < ?2",
+    )?;
+    let mut rows = stmt.query(params![WORKTREE_ROOT_KV_PREFIX, cutoff])?;
+    while let Some(row) = rows.next()? {
+        if let Some(root) = row.get::<_, Option<String>>(2)? {
+            let path = Path::new(root.trim());
+            if path.is_absolute() && matches!(path.try_exists(), Ok(false)) {
+                vanished.push((row.get(0)?, row.get(1)?));
             }
         }
     }
-    if vanished.is_empty() {
-        return Ok(0);
-    }
-    with_immediate_tx(conn, |tx| {
-        for wt in &vanished {
-            tx.execute(
-                "DELETE FROM branch_snapshots WHERE worktree_id = ?1",
-                params![wt],
-            )?;
-            tx.execute(
-                "DELETE FROM semantic_csr_snapshots WHERE worktree_id = ?1",
-                params![wt],
-            )?;
-            tx.execute(
-                "DELETE FROM semantic_csr_segments WHERE worktree_id = ?1",
-                params![wt],
-            )?;
-            tx.execute(
-                "DELETE FROM semantic_csr_manifests WHERE worktree_id = ?1",
-                params![wt],
-            )?;
-            tx.execute(
-                "DELETE FROM kv_store WHERE key = ?1",
-                params![format!("{WORKTREE_ROOT_KV_PREFIX}{wt}")],
-            )?;
-        }
-        Ok(())
-    })?;
-    Ok(vanished.len())
+    Ok(vanished)
 }
 
 fn db_overlay_save(
@@ -2722,93 +2385,74 @@ fn is_diagnostic_boundary(line: &str) -> bool {
         || t.contains("panicked at")
 }
 
-fn chunk_text(text: &str, target_bytes: usize) -> Vec<String> {
-    if text.is_empty() {
-        return vec![String::new()];
-    }
-    let (half, soft) = ((target_bytes / 2).max(1), (target_bytes * 3 / 4).max(1));
-    let (mut chunks, mut cur) = (Vec::new(), String::new());
+pub fn chunk_spill_text(text: &str) -> Vec<String> {
+    let target = SPILL_CHUNK_TARGET_BYTES;
+    let mut chunks = Vec::new();
+    let (mut start, mut end) = (0, 0);
     for line in text.split_inclusive('\n') {
-        if !cur.is_empty()
-            && ((cur.len() >= half && is_diagnostic_boundary(line))
-                || (cur.len() >= soft && line.trim().is_empty())
-                || cur.len() + line.len() > target_bytes)
+        let len = end - start;
+        if len != 0
+            && (len + line.len() > target
+                || (len >= target / 2 && is_diagnostic_boundary(line))
+                || (len >= target * 3 / 4 && line.trim().is_empty()))
         {
-            chunks.push(std::mem::take(&mut cur));
+            chunks.push(text[start..end].to_owned());
+            start = end;
         }
-        if line.len() > target_bytes * 2 {
-            let mut start = 0;
-            while start < line.len() {
-                let mut end = (start + target_bytes).min(line.len());
-                while end < line.len() && !line.is_char_boundary(end) {
-                    end -= 1;
-                }
-                if end == start {
-                    end = line.len();
-                }
-                chunks.push(line[start..end].into());
-                start = end;
+        end += line.len();
+        if line.len() > target * 2 {
+            while start < end {
+                let split = text.floor_char_boundary((start + target).min(end));
+                chunks.push(text[start..split].to_owned());
+                start = split;
             }
-        } else {
-            cur.push_str(line);
         }
     }
-    if !cur.is_empty() {
-        chunks.push(cur);
+    if start < end || chunks.is_empty() {
+        chunks.push(text[start..].to_owned());
     }
     chunks
-}
-
-pub fn chunk_spill_text(content: &str) -> Vec<String> {
-    chunk_text(content, SPILL_CHUNK_TARGET_BYTES)
 }
 
 /// BM25 (k1 = 1.2, b = 0.75) over substring term frequencies.
 pub fn score_spill_chunks(chunks: &[&str], query: &str) -> Vec<(usize, f64)> {
     const K1: f64 = 1.2;
     const B: f64 = 0.75;
-    let mut terms = Vec::new();
-    for t in query
+    let query = query.to_ascii_lowercase();
+    let mut seen = HashSet::new();
+    let mut terms = query
         .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .map(str::to_ascii_lowercase)
-    {
-        if t.len() >= 2 && !terms.contains(&t) {
-            terms.push(t);
-        }
-    }
-    if terms.is_empty() || chunks.is_empty() {
+        .filter(|s| s.len() >= 2 && seen.insert(*s))
+        .peekable();
+    if chunks.is_empty() || terms.peek().is_none() {
         return Vec::new();
     }
-    let lowered: Vec<String> = chunks.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let lowered: Vec<_> = chunks.iter().map(|c| c.to_ascii_lowercase()).collect();
     let n = chunks.len() as f64;
     let avg_len = (lowered.iter().map(String::len).sum::<usize>() as f64 / n).max(1.0);
     let mut scores = vec![0.0f64; chunks.len()];
-    for term in &terms {
-        let tfs: Vec<usize> = lowered
-            .iter()
-            .map(|c| c.matches(term.as_str()).count())
-            .collect();
-        let df = tfs.iter().filter(|&&tf| tf > 0).count() as f64;
-        if df == 0.0 {
-            continue;
+    let mut matches = Vec::new();
+    for term in terms {
+        matches.clear();
+        for (i, chunk) in lowered.iter().enumerate() {
+            let count = chunk.matches(term).count();
+            if count > 0 {
+                matches.push((i, count as f64));
+            }
         }
+        let df = matches.len() as f64;
         let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
-        for (i, &tf) in tfs.iter().enumerate().filter(|(_, tf)| **tf > 0) {
-            let tf = tf as f64;
+        for &(i, tf) in &matches {
             scores[i] += idf * (tf * (K1 + 1.0))
                 / (tf + K1 * (1.0 - B + B * lowered[i].len() as f64 / avg_len));
         }
     }
-    let mut ranked: Vec<(usize, f64)> = scores
+    let mut ranked: Vec<_> = scores
         .into_iter()
         .enumerate()
         .filter(|(_, s)| *s > 0.0)
         .collect();
-    ranked.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked
 }
 
@@ -2827,8 +2471,8 @@ fn db_spill_put_prechunked(
         .query_row(params![content_hash, source], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
+                r.get(1)?,
+                r.get(2)?,
             ))
         })
         .optional()?
@@ -2837,8 +2481,8 @@ fn db_spill_put_prechunked(
             .execute(params![now, &spill_id])?;
         return Ok(SpillMetadata {
             spill_id,
-            total_bytes: tb as usize,
-            total_chunks: tc as usize,
+            total_bytes: tb,
+            total_chunks: tc,
         });
     }
     let (spill_id, total_chunks) = (olem_proto::next_unique_id("spill"), chunks.len());
@@ -2848,8 +2492,8 @@ fn db_spill_put_prechunked(
     .execute(params![
         &spill_id,
         source,
-        total_bytes as i64,
-        total_chunks as i64,
+        total_bytes,
+        total_chunks,
         now,
         content_hash
     ])?;
@@ -2857,7 +2501,7 @@ fn db_spill_put_prechunked(
         "INSERT INTO spill_chunks(spill_id, chunk_index, content) VALUES (?1, ?2, ?3)",
     )?;
     for (idx, chunk) in chunks.iter().enumerate() {
-        stmt.execute(params![&spill_id, idx as i64, chunk])?;
+        stmt.execute(params![&spill_id, idx, chunk])?;
     }
     Ok(SpillMetadata {
         spill_id,
@@ -2883,212 +2527,102 @@ fn db_spill_query(
     offset: usize,
     limit: usize,
 ) -> Result<SpillPage> {
+    let snapshot = conn.unchecked_transaction()?;
+    let total_chunks: usize = conn
+        .prepare_cached("SELECT total_chunks FROM spills WHERE spill_id = ?1")?
+        .query_row([spill_id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("unknown spill_id: {spill_id}"))?;
+    let read =
+        |sql: &str, values: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<Vec<SpillChunkView>> {
+            conn.prepare_cached(sql)?
+                .query_map(values, |row| {
+                    Ok(SpillChunkView {
+                        chunk_index: row.get(0)?,
+                        score: row.get(1)?,
+                        content: row.get(2)?,
+                    })
+                })?
+                .collect()
+        };
     let limit = limit.clamp(1, 50);
-    let total_chunks =
-        conn.prepare_cached("SELECT total_chunks FROM spills WHERE spill_id = ?1")?
-            .query_row(params![spill_id], |r| r.get::<_, i64>(0))
-            .optional()?
-            .ok_or_else(|| anyhow::anyhow!("unknown spill_id: {spill_id}"))? as usize;
-    let page = |chunks| SpillPage {
+    let query = query.unwrap_or_default().trim();
+    let chunks = if offset >= total_chunks {
+        Vec::new()
+    } else if query.is_empty() {
+        read(
+            "SELECT chunk_index, 1.0, content FROM spill_chunks WHERE spill_id = ?1 ORDER BY chunk_index LIMIT ?2 OFFSET ?3",
+            params![spill_id, limit, offset],
+        )?
+    } else if let Some(terms) = build_trigram_fts_query(query) {
+        let (lo, hi): (i64, i64) = conn
+            .prepare_cached("SELECT MIN(rowid), MAX(rowid) FROM spill_chunks WHERE spill_id = ?1")?
+            .query_row([spill_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        read(
+            "SELECT sc.chunk_index, MAX(0.01, -bm25(spill_fts_trigram)), sc.content
+             FROM spill_fts_trigram JOIN spill_chunks sc ON sc.rowid = spill_fts_trigram.rowid
+             WHERE sc.spill_id = ?1 AND spill_fts_trigram MATCH ?2 AND spill_fts_trigram.rowid BETWEEN ?3 AND ?4
+             ORDER BY bm25(spill_fts_trigram), sc.chunk_index LIMIT ?5 OFFSET ?6",
+            params![spill_id, terms, lo, hi, limit, offset],
+        ).with_context(|| format!("stage=spill_fts spill_id={spill_id}"))?
+    } else {
+        read(
+            "SELECT chunk_index, 1.0 / (61.0 + chunk_index), content FROM spill_chunks
+             WHERE spill_id = ?1 AND INSTR(LOWER(content), ?2) > 0 ORDER BY chunk_index LIMIT ?3 OFFSET ?4",
+            params![spill_id, query.to_ascii_lowercase(), limit, offset],
+        )?
+    };
+    snapshot.commit()?;
+    Ok(SpillPage {
         spill_id: spill_id.into(),
         total_chunks,
         offset,
         chunks,
-    };
-    let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) else {
-        let mut stmt = conn.prepare_cached(
-            "SELECT chunk_index, content FROM spill_chunks WHERE spill_id = ?1 ORDER BY chunk_index ASC LIMIT ?2 OFFSET ?3",
-        )?;
-        let chunks = stmt
-            .query_map(params![spill_id, limit as i64, offset as i64], |r| {
-                Ok(SpillChunkView {
-                    chunk_index: r.get::<_, i64>(0)? as usize,
-                    score: 1.0,
-                    content: r.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        return Ok(page(chunks));
-    };
-    if let Some(trigram_q) = build_trigram_fts_query(q) {
-        let bounds = conn
-            .prepare_cached("SELECT MIN(rowid), MAX(rowid) FROM spill_chunks WHERE spill_id = ?1")?
-            .query_row(params![spill_id], |r| {
-                Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
-            })
-            .ok()
-            .and_then(|(lo, hi)| lo.zip(hi));
-        if let Some((lo, hi)) = bounds {
-            let mut chunks = Vec::new();
-            if let Ok(mut stmt) = conn.prepare_cached(
-                "SELECT sc.chunk_index, -bm25(spill_fts_trigram), sc.content
-                 FROM spill_fts_trigram JOIN spill_chunks sc ON sc.rowid = spill_fts_trigram.rowid
-                 WHERE sc.spill_id = ?1 AND spill_fts_trigram MATCH ?2 AND spill_fts_trigram.rowid BETWEEN ?3 AND ?4
-                 ORDER BY bm25(spill_fts_trigram), sc.chunk_index ASC LIMIT ?5 OFFSET ?6",
-            ) && let Ok(rows) = stmt.query_map(
-                params![spill_id, &trigram_q, lo, hi, limit as i64, offset as i64],
-                |r| {
-                    Ok(SpillChunkView {
-                        chunk_index: r.get::<_, i64>(0)? as usize,
-                        score: r.get::<_, f64>(1)?.max(0.01),
-                        content: r.get(2)?,
-                    })
-                },
-            ) {
-                chunks.extend(rows.flatten());
-            }
-            return Ok(page(chunks));
-        }
-        return Ok(page(Vec::new()));
-    }
-    let mut stmt = conn.prepare_cached(
-        "SELECT chunk_index, content FROM spill_chunks WHERE spill_id = ?1 AND INSTR(LOWER(content), ?2) > 0 ORDER BY chunk_index ASC LIMIT ?3 OFFSET ?4",
-    )?;
-    let chunks = stmt
-        .query_map(
-            params![
-                spill_id,
-                q.to_ascii_lowercase(),
-                limit as i64,
-                offset as i64
-            ],
-            |r| {
-                let idx = r.get::<_, i64>(0)? as usize;
-                Ok(SpillChunkView {
-                    chunk_index: idx,
-                    score: 1.0 / (60.0 + (idx + 1) as f64),
-                    content: r.get(1)?,
-                })
-            },
-        )?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(page(chunks))
-}
-
-#[derive(Debug, Clone)]
-enum SemanticHeaderRow {
-    Segmented {
-        config_hash: String,
-        tree_stamp: String,
-        edge_count: usize,
-        export_count: usize,
-        segment_count: usize,
-        next_seq: i64,
-    },
-    Legacy {
-        config_hash: String,
-        tree_stamp: String,
-        edge_count: usize,
-        export_count: usize,
-    },
-}
-
-impl SemanticHeaderRow {
-    fn stamps(&self) -> (&str, &str) {
-        match self {
-            Self::Segmented {
-                config_hash,
-                tree_stamp,
-                ..
-            }
-            | Self::Legacy {
-                config_hash,
-                tree_stamp,
-                ..
-            } => (config_hash.as_str(), tree_stamp.as_str()),
-        }
-    }
-
-    fn total_items(&self) -> usize {
-        match self {
-            Self::Segmented {
-                edge_count,
-                export_count,
-                ..
-            }
-            | Self::Legacy {
-                edge_count,
-                export_count,
-                ..
-            } => edge_count.saturating_add(*export_count),
-        }
-    }
+    })
 }
 
 fn db_semantic_header_row(
     conn: &CachedConn,
     worktree_id: &str,
     lang: &str,
-) -> Result<Option<SemanticHeaderRow>> {
-    if let Some(row) = conn
-        .prepare_cached(
-            "SELECT config_hash, tree_stamp, edge_count, export_count, segment_count, next_seq
-             FROM semantic_csr_manifests WHERE worktree_id = ?1 AND lang = ?2",
-        )?
-        .query_row(params![worktree_id, lang], |r| {
-            Ok(SemanticHeaderRow::Segmented {
-                config_hash: r.get(0)?,
-                tree_stamp: r.get(1)?,
-                edge_count: r.get::<_, i64>(2)?.max(0) as usize,
-                export_count: r.get::<_, i64>(3)?.max(0) as usize,
-                segment_count: r.get::<_, i64>(4)?.max(0) as usize,
-                next_seq: r.get::<_, i64>(5)?.max(0),
-            })
-        })
-        .optional()?
-    {
-        return Ok(Some(row));
-    }
-    Ok(conn
-        .prepare_cached(
-            "SELECT config_hash, tree_stamp, edge_count, export_count
-             FROM semantic_csr_snapshots WHERE worktree_id = ?1 AND lang = ?2",
-        )?
-        .query_row(params![worktree_id, lang], |r| {
-            Ok(SemanticHeaderRow::Legacy {
-                config_hash: r.get(0)?,
-                tree_stamp: r.get(1)?,
-                edge_count: r.get::<_, i64>(2)?.max(0) as usize,
-                export_count: r.get::<_, i64>(3)?.max(0) as usize,
+) -> Result<Option<SemanticHeader>> {
+    // A legacy shadow can coexist with a segmented index. Prefer the manifest,
+    // and select both alternatives in the same SQLite snapshot.
+    let mut stmt = conn.prepare_cached(
+        "SELECT config_hash, tree_stamp, edge_count, export_count, segment_count, next_seq
+         FROM semantic_csr_manifests WHERE worktree_id = ?1 AND lang = ?2
+         UNION ALL
+         SELECT config_hash, tree_stamp, edge_count, export_count, NULL, NULL
+         FROM semantic_csr_snapshots WHERE worktree_id = ?1 AND lang = ?2
+           AND NOT EXISTS (SELECT 1 FROM semantic_csr_manifests WHERE worktree_id = ?1 AND lang = ?2)",
+    )?;
+    Ok(stmt
+        .query_row(params![worktree_id, lang], |row| {
+            let segments = row
+                .get::<_, Option<usize>>(4)?
+                .zip(row.get::<_, Option<u64>>(5)?)
+                .map(|(count, next)| (count, next as i64));
+            Ok(SemanticHeader {
+                config_hash: row.get(0)?,
+                tree_stamp: row.get(1)?,
+                edge_count: row.get(2)?,
+                export_count: row.get(3)?,
+                segments,
             })
         })
         .optional()?)
 }
 
-fn db_semantic_header(
-    conn: &CachedConn,
-    worktree_id: &str,
-    lang: &str,
-) -> Result<Option<(String, String, usize)>> {
-    Ok(db_semantic_header_row(conn, worktree_id, lang)?.map(|h| {
-        let total = h.total_items();
-        let (cfg, ts) = match h {
-            SemanticHeaderRow::Segmented {
-                config_hash,
-                tree_stamp,
-                ..
-            }
-            | SemanticHeaderRow::Legacy {
-                config_hash,
-                tree_stamp,
-                ..
-            } => (config_hash, tree_stamp),
-        };
-        (cfg, ts, total)
-    }))
+fn db_remove_legacy_snapshot(conn: &CachedConn, entry: &StoredGraph) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("DELETE FROM semantic_csr_snapshots WHERE worktree_id = ?1 AND lang = ?2")?
+        .execute(params![entry.worktree_id, entry.lang])?
+        > 0)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn db_semantic_upsert_manifest(
     conn: &CachedConn,
-    worktree_id: &str,
-    lang: &str,
-    config_hash: &str,
-    tree_stamp: &str,
-    edge_count: usize,
-    export_count: usize,
-    segment_count: usize,
-    next_seq: i64,
+    entry: &StoredGraph,
     updated_at: i64,
 ) -> Result<()> {
     conn.prepare_cached(
@@ -3108,28 +2642,33 @@ fn db_semantic_upsert_manifest(
              updated_at = excluded.updated_at",
     )?
     .execute(params![
-        worktree_id,
-        lang,
-        config_hash,
-        tree_stamp,
-        edge_count as i64,
-        export_count as i64,
-        segment_count as i64,
-        next_seq,
+        entry.worktree_id,
+        entry.lang,
+        entry.header.config_hash,
+        entry.header.tree_stamp,
+        entry.header.edge_count,
+        entry.header.export_count,
+        entry.graph.segment_count(),
+        entry.graph.next_db_seq(),
         updated_at,
     ])?;
     Ok(())
 }
 
-fn db_semantic_apply_segment_plan(
+fn db_semantic_apply_segment_plan<'a>(
     conn: &CachedConn,
-    worktree_id: &str,
-    lang: &str,
-    deletes: &[String],
-    upserts: &[(i64, EncodedSegment)],
+    entry: &StoredGraph,
+    deletes: impl ExactSizeIterator<Item = &'a String>,
+    upserts: impl ExactSizeIterator<Item = &'a (i64, EncodedSegment)>,
     updated_at: i64,
-) -> Result<()> {
-    if !deletes.is_empty() {
+) -> Result<CsrWriteMetricDelta> {
+    let (worktree_id, lang) = (&entry.worktree_id, &entry.lang);
+    let mut metrics = CsrWriteMetricDelta {
+        written: upserts.len() as u64,
+        deleted: deletes.len() as u64,
+        ..Default::default()
+    };
+    if metrics.deleted > 0 {
         let mut del = conn.prepare_cached(
             "DELETE FROM semantic_csr_segments WHERE worktree_id = ?1 AND lang = ?2 AND file_path = ?3",
         )?;
@@ -3137,7 +2676,7 @@ fn db_semantic_apply_segment_plan(
             del.execute(params![worktree_id, lang, path])?;
         }
     }
-    if !upserts.is_empty() {
+    if metrics.written > 0 {
         let mut ins = conn.prepare_cached(
             "INSERT INTO semantic_csr_segments(
                  worktree_id, lang, file_path, segment_seq, segment_hash,
@@ -3152,42 +2691,33 @@ fn db_semantic_apply_segment_plan(
                  updated_at = excluded.updated_at",
         )?;
         for (db_seq, seg) in upserts {
+            metrics.bytes_written += seg.blob.len() as u64;
             ins.execute(params![
                 worktree_id,
                 lang,
                 &seg.file_path,
                 *db_seq,
                 &seg.segment_hash,
-                seg.edge_count as i64,
-                seg.export_count as i64,
+                seg.edge_count,
+                seg.export_count,
                 &seg.blob,
                 updated_at,
             ])?;
         }
     }
-    Ok(())
+    Ok(metrics)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn db_semantic_save_segments(
     conn: &CachedConn,
-    worktree_id: &str,
-    lang: &str,
-    config_hash: &str,
-    tree_stamp: &str,
-    edge_count: usize,
-    export_count: usize,
-    segment_count: usize,
-    next_seq: i64,
+    entry: &StoredGraph,
     encoded_segments: &[(i64, EncodedSegment)],
     legacy_blob: Option<&[u8]>,
     force_overwrite: bool,
 ) -> Result<CsrWriteMetricDelta> {
     let now = now_unix_ms();
-    let migrated = conn
-        .prepare_cached("DELETE FROM semantic_csr_snapshots WHERE worktree_id = ?1 AND lang = ?2")?
-        .execute(params![worktree_id, lang])?
-        > 0;
+    let (worktree_id, lang) = (&entry.worktree_id, &entry.lang);
+    let migrated = db_remove_legacy_snapshot(conn, entry)?;
 
     let mut existing: HashMap<String, (i64, String, usize)> = HashMap::new();
     {
@@ -3200,7 +2730,7 @@ fn db_semantic_save_segments(
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?.max(0) as usize,
+                r.get::<_, usize>(3)?,
             ))
         })?;
         for row in rows {
@@ -3210,18 +2740,7 @@ fn db_semantic_save_segments(
     }
 
     // Upsert parent manifest FIRST (ON CONFLICT DO UPDATE, never INSERT OR REPLACE) so FK holds.
-    db_semantic_upsert_manifest(
-        conn,
-        worktree_id,
-        lang,
-        config_hash,
-        tree_stamp,
-        edge_count,
-        export_count,
-        segment_count,
-        next_seq,
-        now,
-    )?;
+    db_semantic_upsert_manifest(conn, entry, now)?;
     if let Some(blob) = legacy_blob {
         if std::env::var_os("OLEM_DEBUG_CSR_BLOB").is_some() {
             eprintln!(
@@ -3244,36 +2763,29 @@ fn db_semantic_save_segments(
         .execute(params![
             worktree_id,
             lang,
-            config_hash,
-            tree_stamp,
-            edge_count as i64,
-            export_count as i64,
+            entry.header.config_hash,
+            entry.header.tree_stamp,
+            entry.header.edge_count,
+            entry.header.export_count,
             blob,
             now,
         ])?;
     }
 
-    let mut written = 0u64;
-    let mut reused = 0u64;
-    let mut bytes_written = 0u64;
-    let mut seq_updates: Vec<(&str, i64)> = Vec::new();
-    let mut to_upsert: Vec<(i64, &EncodedSegment)> = Vec::new();
-
-    for (db_seq, seg) in encoded_segments {
+    let mut seq_updates = Vec::new();
+    let mut to_upsert = Vec::new();
+    for pair @ (db_seq, seg) in encoded_segments {
         if let Some((old_seq, old_hash, old_len)) = existing.remove(&seg.file_path)
             && !force_overwrite
             && old_hash == seg.segment_hash
             && old_len == seg.blob.len()
         {
-            reused += 1;
             if old_seq != *db_seq {
                 seq_updates.push((seg.file_path.as_str(), *db_seq));
             }
             continue;
         }
-        written += 1;
-        bytes_written += seg.blob.len() as u64;
-        to_upsert.push((*db_seq, seg));
+        to_upsert.push(pair);
     }
 
     if !seq_updates.is_empty() {
@@ -3287,349 +2799,121 @@ fn db_semantic_save_segments(
         }
     }
 
-    if !to_upsert.is_empty() {
-        let mut ins = conn.prepare_cached(
-            "INSERT INTO semantic_csr_segments(
-                 worktree_id, lang, file_path, segment_seq, segment_hash,
-                 edge_count, export_count, segment_blob, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(worktree_id, lang, file_path) DO UPDATE SET
-                 segment_seq = excluded.segment_seq,
-                 segment_hash = excluded.segment_hash,
-                 edge_count = excluded.edge_count,
-                 export_count = excluded.export_count,
-                 segment_blob = excluded.segment_blob,
-                 updated_at = excluded.updated_at",
-        )?;
-        for (db_seq, seg) in to_upsert {
-            ins.execute(params![
-                worktree_id,
-                lang,
-                &seg.file_path,
-                db_seq,
-                &seg.segment_hash,
-                seg.edge_count as i64,
-                seg.export_count as i64,
-                &seg.blob,
-                now,
-            ])?;
-        }
-    }
-
-    let deleted = existing.len() as u64;
-    if !existing.is_empty() {
-        let mut del = conn.prepare_cached(
-            "DELETE FROM semantic_csr_segments WHERE worktree_id = ?1 AND lang = ?2 AND file_path = ?3",
-        )?;
-        for stale_path in existing.keys() {
-            del.execute(params![worktree_id, lang, stale_path])?;
-        }
-    }
-
-    Ok(CsrWriteMetricDelta {
-        written,
-        deleted,
-        reused,
-        bytes_written,
-        migrated: u64::from(migrated),
-    })
+    let mut metrics =
+        db_semantic_apply_segment_plan(conn, entry, existing.keys(), to_upsert.into_iter(), now)?;
+    metrics.reused = encoded_segments.len() as u64 - metrics.written;
+    metrics.migrated = u64::from(migrated);
+    Ok(metrics)
 }
 
-type TaintedSemanticSet = std::sync::Mutex<HashSet<(String, String)>>;
+impl CsrLruCache {
+    fn load(
+        &self,
+        conn: &CachedConn,
+        metrics: &StoreMetrics,
+        worktree_id: String,
+        lang: String,
+        header: SemanticHeader,
+    ) -> Result<StoredGraph> {
+        metrics.csr_cache_misses.fetch_add(1, Ordering::Relaxed);
+        let start = Instant::now();
+        let graph = db_decode_semantic_graph(conn, metrics, &worktree_id, &lang, &header)
+            .inspect_err(|_| {
+                self.tainted
+                    .lock()
+                    .insert((worktree_id.clone(), lang.clone()));
+            })?;
+        metrics
+            .csr_decode_us
+            .fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+        Ok(StoredGraph {
+            worktree_id,
+            lang,
+            header,
+            graph: Arc::new(graph),
+        })
+    }
+}
 
-fn db_load_or_get_semantic_graph(
+fn db_decode_semantic_graph(
     conn: &CachedConn,
-    csr_cache: Option<&CsrLruCache>,
-    tainted: Option<&TaintedSemanticSet>,
-    metrics: Option<&StoreMetrics>,
+    metrics: &StoreMetrics,
     worktree_id: &str,
     lang: &str,
-) -> Result<Option<(SemanticHeaderRow, Arc<SegmentedSemanticGraph>)>> {
-    let Some(header) = db_semantic_header_row(conn, worktree_id, lang)? else {
-        return Ok(None);
-    };
-    let (cfg, ts) = header.stamps();
-    if let Some(cache) = csr_cache
-        && let Some(hit) = cache.get(worktree_id, lang, cfg, ts)
-    {
-        if let Some(m) = metrics {
-            m.csr_cache_hits.fetch_add(1, Ordering::Relaxed);
-        }
-        return Ok(Some((header, hit)));
-    }
-    if let Some(m) = metrics {
-        m.csr_cache_misses.fetch_add(1, Ordering::Relaxed);
-    }
-
-    let decode_t0 = Instant::now();
-    let load_res: Result<Option<Arc<SegmentedSemanticGraph>>> = (|| match &header {
-        SemanticHeaderRow::Segmented {
-            edge_count,
-            export_count,
-            segment_count,
-            next_seq,
-            ..
-        } => {
-            // Small legacy shadows are retained for older recovery tooling.
-            // Validate them when present so corruption still follows the
-            // existing self-healing rebuild path.
-            if let Some(blob) = conn
-                .prepare_cached(
-                    "SELECT csr_blob FROM semantic_csr_snapshots
-                     WHERE worktree_id = ?1 AND lang = ?2",
-                )?
-                .query_row(params![worktree_id, lang], |r| r.get::<_, Vec<u8>>(0))
-                .optional()?
-            {
-                CsrSemanticGraph::decode(&blob).with_context(|| {
-                    format!("legacy semantic CSR shadow is unreadable for {worktree_id}/{lang}")
-                })?;
-            }
-            let mut builder = SegmentedGraphBuilder::with_expected_counts(
-                *segment_count,
-                *edge_count,
-                *export_count,
-                *next_seq,
-            );
-            let mut row_count = 0usize;
-            let mut sum_edges = 0usize;
-            let mut sum_exports = 0usize;
-            {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT file_path, segment_seq, segment_hash, edge_count, export_count, segment_blob
-                     FROM semantic_csr_segments
-                     WHERE worktree_id = ?1 AND lang = ?2
-                     ORDER BY segment_seq ASC",
-                )?;
-                let mut cursor = stmt.query(params![worktree_id, lang])?;
-                while let Some(row) = cursor.next()? {
-                    let fp = match row.get_ref(0)? {
-                        rusqlite::types::ValueRef::Text(b) => std::str::from_utf8(b)
-                            .context("invalid UTF-8 file_path in semantic_csr_segments")?,
-                        _ => anyhow::bail!("expected TEXT file_path in semantic_csr_segments"),
-                    };
-                    let seq = row.get::<_, i64>(1)?;
-                    let hash = match row.get_ref(2)? {
-                        rusqlite::types::ValueRef::Text(b) => std::str::from_utf8(b)
-                            .context("invalid UTF-8 segment_hash in semantic_csr_segments")?,
-                        _ => anyhow::bail!("expected TEXT segment_hash in semantic_csr_segments"),
-                    };
-                    let ec = row.get::<_, i64>(3)?;
-                    let exc = row.get::<_, i64>(4)?;
-                    let blob = match row.get_ref(5)? {
-                        rusqlite::types::ValueRef::Blob(b) => b,
-                        _ => anyhow::bail!("expected BLOB segment_blob in semantic_csr_segments"),
-                    };
-                    anyhow::ensure!(ec >= 0 && exc >= 0, "negative segment counts for {fp}");
-                    row_count += 1;
-                    sum_edges = sum_edges.saturating_add(ec as usize);
-                    sum_exports = sum_exports.saturating_add(exc as usize);
-                    builder.push_segment(fp, seq, hash, blob)?;
-                }
-            }
-            anyhow::ensure!(
-                row_count == *segment_count
-                    && sum_edges == *edge_count
-                    && sum_exports == *export_count,
-                "segmented CSR manifest count mismatch for {worktree_id}/{lang}: manifest=({segment_count},{edge_count},{export_count}) actual=({row_count},{sum_edges},{sum_exports})"
-            );
-            let decoded = Arc::new(builder.finish());
-            anyhow::ensure!(
-                decoded.segment_count() == *segment_count
-                    && decoded.edge_count() == *edge_count
-                    && decoded.export_count() == *export_count,
-                "segmented CSR decoded count mismatch for {worktree_id}/{lang}"
-            );
-            Ok(Some(decoded))
-        }
-        SemanticHeaderRow::Legacy {
-            config_hash,
-            tree_stamp,
-            ..
-        } => {
-            if let Some(m) = metrics {
-                m.csr_legacy_fallbacks.fetch_add(1, Ordering::Relaxed);
-            }
-            let Some(blob): Option<Vec<u8>> = conn
-                .prepare_cached(
-                    "SELECT csr_blob FROM semantic_csr_snapshots
-                     WHERE worktree_id = ?1 AND lang = ?2 AND config_hash = ?3 AND tree_stamp = ?4",
-                )?
-                .query_row(params![worktree_id, lang, config_hash, tree_stamp], |r| {
-                    r.get(0)
-                })
-                .optional()?
-            else {
-                return Ok(None);
-            };
-            let legacy = CsrSemanticGraph::decode(&blob)?;
-            Ok(Some(Arc::new(SegmentedSemanticGraph::from_legacy_csr(
-                &legacy,
-            ))))
-        }
-    })();
-
-    let graph = match load_res {
-        Ok(Some(graph)) => graph,
-        Ok(None) => return Ok(None),
-        Err(err) => {
-            if let Some(t) = tainted
-                && let Ok(mut g) = t.lock()
-            {
-                g.insert((worktree_id.to_string(), lang.to_string()));
-            }
-            return Err(err);
-        }
-    };
-
-    if let Some(m) = metrics {
-        m.csr_decode_us
-            .fetch_add(decode_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-    }
-    if let Some(cache) = csr_cache {
-        cache.put(
-            worktree_id.into(),
-            lang.into(),
-            cfg.into(),
-            ts.into(),
-            Arc::clone(&graph),
-        );
-    }
-    Ok(Some((header, graph)))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn db_semantic_load(
-    conn: &CachedConn,
-    csr_cache: Option<&CsrLruCache>,
-    tainted: Option<&TaintedSemanticSet>,
-    metrics: Option<&StoreMetrics>,
-    worktree_id: &str,
-    lang: &str,
-    config_hash: &str,
-    tree_stamp: &str,
-) -> Result<Option<SemanticIndexSnapshot>> {
-    let Some(header) = db_semantic_header_row(conn, worktree_id, lang)? else {
-        return Ok(None);
-    };
-    if header.stamps() != (config_hash, tree_stamp) {
-        return Ok(None);
-    }
-    let Some((loaded_header, graph)) =
-        db_load_or_get_semantic_graph(conn, csr_cache, tainted, metrics, worktree_id, lang)?
-    else {
-        return Ok(None);
-    };
-    if loaded_header.stamps() != (config_hash, tree_stamp) {
-        return Ok(None);
-    }
-    Ok(Some(graph.to_snapshot(
-        worktree_id.into(),
-        lang.into(),
-        config_hash.into(),
-        tree_stamp.into(),
-    )))
-}
-
-fn db_semantic_load_latest_exports(
-    conn: &CachedConn,
-    csr_cache: Option<&CsrLruCache>,
-    tainted: Option<&TaintedSemanticSet>,
-    metrics: Option<&StoreMetrics>,
-    worktree_id: &str,
-    lang: &str,
-) -> Result<Vec<ExportedSymbolSig>> {
-    let Some((_, graph)) =
-        db_load_or_get_semantic_graph(conn, csr_cache, tainted, metrics, worktree_id, lang)?
-    else {
-        return Ok(Vec::new());
-    };
-    Ok(graph.all_exports())
-}
-
-#[allow(clippy::type_complexity)]
-fn db_semantic_apply_delta_in_tx(
-    conn: &CachedConn,
-    tainted: Option<&TaintedSemanticSet>,
-    metrics: Option<&StoreMetrics>,
-    delta: &SemanticDeltaUpdate,
-) -> Result<
-    Option<(
-        Vec<ExportedSymbolSig>,
-        Arc<SegmentedSemanticGraph>,
-        CsrWriteMetricDelta,
-        u64,
-    )>,
-> {
-    let Some((header, prev_graph)) = db_load_or_get_semantic_graph(
-        conn,
-        None,
-        tainted,
-        metrics,
-        &delta.worktree_id,
-        &delta.lang,
-    )?
-    else {
-        return Ok(None);
-    };
-    if header.stamps() != (delta.config_hash.as_str(), delta.prev_tree_stamp.as_str()) {
-        return Ok(None);
-    }
-    let is_legacy = matches!(header, SemanticHeaderRow::Legacy { .. });
-    let encode_t0 = Instant::now();
-    let (prev_exports, next_graph, plan) = prev_graph.apply_delta(delta, is_legacy);
-    let encode_us = encode_t0.elapsed().as_micros() as u64;
-    let now = now_unix_ms();
-
-    if is_legacy {
-        conn.prepare_cached(
-            "DELETE FROM semantic_csr_snapshots WHERE worktree_id = ?1 AND lang = ?2",
+    header: &SemanticHeader,
+) -> Result<SegmentedSemanticGraph> {
+    // Older readers rely on a monolithic shadow for small segmented indexes.
+    // If present, validate it as well so damaged data enters the rebuild path.
+    let shadow = conn
+        .prepare_cached(
+            "SELECT csr_blob FROM semantic_csr_snapshots WHERE worktree_id = ?1 AND lang = ?2",
         )?
-        .execute(params![&delta.worktree_id, &delta.lang])?;
-    }
-    db_semantic_upsert_manifest(
-        conn,
-        &delta.worktree_id,
-        &delta.lang,
-        &delta.config_hash,
-        &delta.tree_stamp,
-        next_graph.edge_count(),
-        next_graph.export_count(),
-        next_graph.segment_count(),
-        plan.next_db_seq,
-        now,
-    )?;
-    db_semantic_apply_segment_plan(
-        conn,
-        &delta.worktree_id,
-        &delta.lang,
-        &plan.deletes,
-        &plan.upserts,
-        now,
-    )?;
-    let bytes_written: u64 = plan.upserts.iter().map(|(_, s)| s.blob.len() as u64).sum();
-    let write_metrics = CsrWriteMetricDelta {
-        written: plan.upserts.len() as u64,
-        deleted: plan.deletes.len() as u64,
-        reused: plan.reused_segments as u64,
-        bytes_written,
-        migrated: u64::from(is_legacy),
+        .query_row(params![worktree_id, lang], |row| row.get::<_, Vec<u8>>(0))
+        .optional()?
+        .map(|blob| CsrSemanticGraph::decode(&blob))
+        .transpose()
+        .with_context(|| {
+            format!("legacy semantic CSR shadow is unreadable for {worktree_id}/{lang}")
+        })?;
+    let Some((segment_count, next_seq)) = header.segments else {
+        metrics.csr_legacy_fallbacks.fetch_add(1, Ordering::Relaxed);
+        return Ok(SegmentedSemanticGraph::from_legacy_csr(
+            &shadow.context("missing legacy semantic CSR blob")?,
+        ));
     };
-    Ok(Some((
-        prev_exports,
-        Arc::new(next_graph),
-        write_metrics,
-        encode_us,
-    )))
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.into();
+    drop(shadow);
+    let (edge_count, export_count) = (header.edge_count, header.export_count);
+    let mut builder = SegmentedGraphBuilder::with_expected_counts(
+        segment_count,
+        edge_count,
+        export_count,
+        next_seq,
+    );
+    let mut row_count = 0usize;
+    let mut sum_edges = 0usize;
+    let mut sum_exports = 0usize;
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT file_path, segment_seq, segment_hash, edge_count, export_count, segment_blob
+             FROM semantic_csr_segments
+             WHERE worktree_id = ?1 AND lang = ?2
+             ORDER BY segment_seq ASC",
+        )?;
+        let mut cursor = stmt.query(params![worktree_id, lang])?;
+        while let Some(row) = cursor.next()? {
+            let fp = row
+                .get_ref(0)?
+                .as_str()
+                .context("invalid file_path in semantic_csr_segments")?;
+            let seq = row.get::<_, i64>(1)?;
+            let hash = row
+                .get_ref(2)?
+                .as_str()
+                .context("invalid segment_hash in semantic_csr_segments")?;
+            let ec = row.get::<_, usize>(3)?;
+            let exc = row.get::<_, usize>(4)?;
+            let blob = row
+                .get_ref(5)?
+                .as_blob()
+                .context("invalid segment_blob in semantic_csr_segments")?;
+            row_count += 1;
+            sum_edges = sum_edges.saturating_add(ec);
+            sum_exports = sum_exports.saturating_add(exc);
+            builder.push_segment(fp, seq, hash, blob)?;
+        }
     }
-    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    anyhow::ensure!(
+        row_count == segment_count && sum_edges == edge_count && sum_exports == export_count,
+        "segmented CSR manifest count mismatch for {worktree_id}/{lang}: manifest=({segment_count},{edge_count},{export_count}) actual=({row_count},{sum_edges},{sum_exports})"
+    );
+    let decoded = builder.finish();
+    anyhow::ensure!(
+        decoded.segment_count() == segment_count
+            && decoded.edge_count() == edge_count
+            && decoded.export_count() == export_count,
+        "segmented CSR decoded count mismatch for {worktree_id}/{lang}"
+    );
+    Ok(decoded)
 }
 
 fn db_pending_failure_record(
@@ -3696,12 +2980,13 @@ fn db_pending_failure_resolve(
             "INSERT INTO historical_fix_clues(worktree_id, symbol, file_path, error_sig, hint, match_basis, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
         for (symbol, file_path, error_sig) in pending {
-            let short_err = truncate_chars(&error_sig, 45);
+            let short_err = truncate_chars(&error_sig, 45, "…");
             let hint = truncate_chars(
                 &format!(
                     "{symbol} failed ({short_err}); fixed by updating {files_str} & passing {tests_str}"
                 ),
                 120,
+                "…",
             );
             let match_basis = format!(
                 "worktree={}, symbol={symbol}, error_sig={short_err}",
@@ -3808,7 +3093,7 @@ fn db_fix_clues_query(
             HistoricalFixHint {
                 symbol: sym,
                 error_sig: err_sig,
-                hint: truncate_chars(&hint, 120),
+                hint: truncate_chars(&hint, 120, "…"),
                 match_basis: basis,
             },
         ));
@@ -3844,49 +3129,55 @@ fn db_telemetry_record(
         now_unix_ms(),
         wt,
         tool,
-        saved as i64,
-        raw as i64,
-        folded as i64,
-        redactions as i64,
+        saved,
+        raw,
+        folded,
+        redactions,
         detail
     ])?;
     Ok(())
 }
 
-fn db_telemetry_load(
+fn read_telemetry(
     conn: &CachedConn,
-    worktree_id: Option<&str>,
+    worktree_id: Option<String>,
     limit: usize,
-) -> Result<Vec<TelemetryEvent>> {
-    let lim = if limit == 0 { 10_000 } else { limit as i64 };
-    let map_row = |r: &rusqlite::Row<'_>| {
-        Ok(TelemetryEvent {
-            id: r.get(0)?,
-            ts_ms: r.get(1)?,
-            worktree_id: r.get(2)?,
-            tool: r.get(3)?,
-            saved_read_bytes: r.get::<_, i64>(4)?.max(0) as u64,
-            raw_bytes: r.get::<_, i64>(5)?.max(0) as u64,
-            folded_bytes: r.get::<_, i64>(6)?.max(0) as u64,
-            redaction_count: r.get::<_, i64>(7)?.max(0) as u64,
-            detail: r.get(8)?,
-        })
-    };
-    if let Some(wt) = worktree_id {
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, ts_ms, worktree_id, tool, saved_read_bytes, raw_bytes, folded_bytes, redaction_count, detail FROM telemetry_events WHERE worktree_id = ?1 ORDER BY ts_ms DESC, id DESC LIMIT ?2",
-        )?;
-        Ok(stmt
-            .query_map(params![wt, lim], map_row)?
-            .collect::<rusqlite::Result<_>>()?)
+    mut visit: impl FnMut(TelemetryEvent) -> Result<()>,
+) -> Result<()> {
+    let limit = if limit == 0 {
+        10_000
     } else {
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, ts_ms, worktree_id, tool, saved_read_bytes, raw_bytes, folded_bytes, redaction_count, detail FROM telemetry_events ORDER BY ts_ms DESC, id DESC LIMIT ?1",
-        )?;
-        Ok(stmt
-            .query_map(params![lim], map_row)?
-            .collect::<rusqlite::Result<_>>()?)
+        limit.min(i64::MAX as usize)
+    };
+    // Preserve index scans for both global and worktree-specific reports.
+    let filter = if worktree_id.is_some() {
+        "WHERE worktree_id = ?2"
+    } else {
+        ""
+    };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT id, ts_ms, worktree_id, tool, saved_read_bytes, raw_bytes, folded_bytes, redaction_count, detail
+         FROM telemetry_events {filter} ORDER BY ts_ms DESC, id DESC LIMIT ?1"
+    ))?;
+    let mut rows = match &worktree_id {
+        Some(id) => stmt.query(params![limit, id])?,
+        None => stmt.query([limit])?,
+    };
+    while let Some(row) = rows.next()? {
+        visit(TelemetryEvent {
+            id: row.get(0)?,
+            ts_ms: row.get(1)?,
+            worktree_id: row.get(2)?,
+            tool: row.get(3)?,
+            // Older versions reported negative byte counts as zero.
+            saved_read_bytes: row.get::<_, i64>(4)?.max(0) as u64,
+            raw_bytes: row.get::<_, i64>(5)?.max(0) as u64,
+            folded_bytes: row.get::<_, i64>(6)?.max(0) as u64,
+            redaction_count: row.get::<_, i64>(7)?.max(0) as u64,
+            detail: row.get(8)?,
+        })?;
     }
+    Ok(())
 }
 
 fn db_log_watermark_save(conn: &CachedConn, wm: &LogWatermark) -> Result<()> {
@@ -3900,8 +3191,8 @@ fn db_log_watermark_save(conn: &CachedConn, wm: &LogWatermark) -> Result<()> {
     )?
     .execute(params![
         wm.source_path,
-        wm.byte_offset as i64,
-        wm.file_size as i64,
+        wm.byte_offset,
+        wm.file_size,
         wm.mtime_ms,
         wm.state_json,
         updated_at
@@ -3917,8 +3208,8 @@ fn db_log_watermark_load(conn: &CachedConn, source_path: &str) -> Result<Option<
         .query_row(params![source_path], |r| {
             Ok(LogWatermark {
                 source_path: r.get(0)?,
-                byte_offset: r.get::<_, i64>(1)?.max(0) as u64,
-                file_size: r.get::<_, i64>(2)?.max(0) as u64,
+                byte_offset: r.get(1)?,
+                file_size: r.get(2)?,
                 mtime_ms: r.get(3)?,
                 state_json: r.get(4)?,
                 updated_at: r.get(5)?,
@@ -3982,6 +3273,38 @@ mod tests {
         store.shutdown().await;
     }
 
+    #[test]
+    fn legacy_spills_are_searchable_after_adding_content_hash() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("v4.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version=4;
+             CREATE TABLE spills (spill_id TEXT PRIMARY KEY, source TEXT NOT NULL,
+                total_bytes INTEGER NOT NULL, total_chunks INTEGER NOT NULL, created_at INTEGER NOT NULL);
+             CREATE TABLE spill_chunks (spill_id TEXT NOT NULL, chunk_index INTEGER NOT NULL,
+                content TEXT NOT NULL, PRIMARY KEY (spill_id, chunk_index));
+             INSERT INTO spill_chunks VALUES ('saved', 0, 'old log entry');",
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO spills VALUES ('saved', 'tool', 13, 1, ?1)",
+            [now_unix_ms()],
+        )
+        .unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            let db = open_and_init_connection(&DbTarget::File(path.clone())).unwrap();
+            let result = db_spill_query(&db, "saved", Some("entry"), 0, 5).unwrap();
+            assert_eq!(result.chunks[0].content, "old log entry");
+            let hash: Option<String> = db.query_row(
+                "SELECT content_hash FROM spills INDEXED BY idx_spills_content_hash WHERE spill_id = 'saved'",
+                [],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(hash, None);
+        }
+    }
+
     #[tokio::test]
     async fn concurrent_first_open_of_fresh_database_never_reports_busy() {
         for round in 0..5 {
@@ -4015,6 +3338,104 @@ mod tests {
                 h.shutdown().await;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn spill_index_failure_is_distinct_from_no_matches() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("spill.db");
+        let store = StoreHandle::open(&db).unwrap();
+        let id = store.spill_put("verify", "marker").await.unwrap().spill_id;
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TABLE spill_fts_trigram")
+            .unwrap();
+        let error = store
+            .spill_query(&id, Some("marker".into()), 0, 5)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("spill_fts_trigram"));
+        assert!(query_spill_readonly(&db, &id, Some("marker"), 0, 5).is_err());
+        assert_eq!(
+            store.spill_query(&id, None, 0, 1).await.unwrap().chunks[0].content,
+            "marker"
+        );
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn spill_offsets_past_the_end_never_repeat_the_first_page() {
+        let store = StoreHandle::open(":memory:").unwrap();
+        let id = store.spill_put("verify", "marker").await.unwrap().spill_id;
+        for q in [None, Some("ma".into()), Some("marker".into())] {
+            let page = store.spill_query(&id, q, usize::MAX, 1).await.unwrap();
+            assert!(page.chunks.is_empty(), "{page:?}");
+        }
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn telemetry_rejected_by_sqlite_counts_as_dropped_without_poisoning_the_batch() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("events.db");
+        let store = StoreHandle::open(&db).unwrap();
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_event BEFORE INSERT ON telemetry_events
+             WHEN new.tool = 'bad' BEGIN SELECT RAISE(FAIL, 'event rejected'); END;",
+            )
+            .unwrap();
+        store.record_telemetry_nowait("wt", "bad", 1, 2, 1, 0, "private text");
+        store
+            .record_telemetry("wt", "good", 1, 2, 1, 0, "ok")
+            .await
+            .unwrap();
+        assert_eq!(store.performance_snapshot().telemetry_dropped, 1);
+        let rows = store.load_telemetry_events(None, 0).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tool, "good");
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn counters_outside_sqlite_integer_range_cannot_turn_into_zeros() {
+        let store = StoreHandle::open(":memory:").unwrap();
+        let max = i64::MAX as u64;
+        store
+            .record_telemetry("wt", "valid", max, max, max, max, "")
+            .await
+            .unwrap();
+        assert!(
+            store
+                .record_telemetry("wt", "bad", max + 1, 0, 0, 0, "")
+                .await
+                .is_err()
+        );
+        let rows = store.load_telemetry_events(None, 0).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].saved_read_bytes, max);
+        let mut cursor = LogWatermark {
+            source_path: "events.log".into(),
+            byte_offset: max,
+            file_size: max,
+            mtime_ms: 1,
+            state_json: "{}".into(),
+            updated_at: 1,
+        };
+        store.save_log_watermark(cursor.clone()).await.unwrap();
+        cursor.file_size += 1;
+        assert!(store.save_log_watermark(cursor).await.is_err());
+        assert_eq!(
+            store
+                .load_log_watermark("events.log")
+                .await
+                .unwrap()
+                .unwrap()
+                .file_size,
+            max
+        );
+        store.shutdown().await;
     }
 
     #[tokio::test]
@@ -4056,16 +3477,14 @@ mod tests {
     #[tokio::test]
     async fn semantic_csr_blob_save_delta_and_subgraph() {
         let store = StoreHandle::open(":memory:").unwrap();
-        let edge = |ff: &str, fs: &str, fl, tf: &str, ts: &str, tl| SemanticEdge {
-            from_file: ff.into(),
-            from_symbol: fs.into(),
-            from_line: fl,
-            to_file: tf.into(),
-            to_symbol: ts.into(),
-            to_line: tl,
-            kind: EdgeKind::Calls,
-            source: EdgeSource::SyntaxInferred,
-            detail: "call".into(),
+        let edge = |ff: &str, fs: &str, fl, tf: &str, ts: &str, tl| {
+            SemanticEdge::new(
+                (ff, fs, fl),
+                (tf, ts, tl),
+                EdgeKind::Calls,
+                EdgeSource::SyntaxInferred,
+                "call",
+            )
         };
         store
             .save_semantic_index(SemanticIndexSnapshot {
@@ -4189,6 +3608,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changing_an_overlay_releases_previously_live_ast_blobs() {
+        let store = StoreHandle::open(":memory:").unwrap();
+        let entry = OverlayFileEntry {
+            rel_path: "src/lib.rs".into(),
+            blake3_hash: "live".into(),
+            grammar_id: "rust".into(),
+            is_deleted: false,
+        };
+        store
+            .ast_put_batch(vec![("live".into(), "rust".into(), vec![1])])
+            .await
+            .unwrap();
+        store
+            .save_worktree_overlay("wt", None, vec![entry])
+            .await
+            .unwrap();
+        assert_eq!(store.ast_maintain(0).await.unwrap().total_rows, 1);
+        store
+            .save_worktree_overlay("wt", None, vec![])
+            .await
+            .unwrap();
+        assert_eq!(store.ast_maintain(0).await.unwrap().evicted_rows, 1);
+        store.shutdown().await;
+    }
+
+    #[test]
+    fn unreadable_overlay_does_not_authorize_eviction_or_advance_maintenance() {
+        let dir = tempdir().unwrap();
+        let mut db =
+            open_and_init_connection(&DbTarget::File(dir.path().join("corrupt.db"))).unwrap();
+        db.execute_batch(
+            "DELETE FROM kv_store;
+             INSERT INTO ast_blobs VALUES ('live', 'rust', x'01', 1);
+             INSERT INTO branch_snapshots(worktree_id, snapshot_json, updated_at) VALUES ('wt', '[{', 1);",
+        ).unwrap();
+        let policy = RetentionPolicy {
+            max_unreferenced_ast_rows: 0,
+            ..Default::default()
+        };
+        let err = db_maintain_retention(&mut db, &policy, false).unwrap_err();
+        assert!(format!("{err:#}").contains("wt"));
+        assert_eq!(
+            db_ast_get_batch(&db, &[("live".into(), "rust".into())])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(db_kv_get(&db, RETENTION_MAINTENANCE_KEY).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_writes_accepted_while_an_earlier_job_is_running() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("closing.db");
+        let store = StoreHandle::open(&db).unwrap();
+        let writer = store.clone();
+        let (entered, started) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let running = tokio::spawn(async move {
+            writer
+                .submit_write(1, move |_| {
+                    entered.send(()).unwrap();
+                    blocked.recv()?;
+                    Ok(())
+                })
+                .await
+        });
+        started.await.unwrap();
+        let closing = store.clone();
+        let shutdown = tokio::spawn(async move { closing.shutdown().await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while store.tx.capacity() == store.tx.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        store.record_telemetry_nowait("wt", "final", 1, 2, 1, 0, "last write");
+        release.send(()).unwrap();
+        running.await.unwrap().unwrap();
+        shutdown.await.unwrap();
+        let reopened = StoreHandle::open(db).unwrap();
+        let rows = reopened.load_telemetry_events(None, 0).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tool, "final");
+        reopened.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_reader_keeps_its_slot_until_sqlite_finishes() {
+        let store = StoreHandle::open(":memory:").unwrap();
+        let db = store.clone();
+        let (entered, started) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            db.with_reader(move |_| {
+                entered.send(()).unwrap();
+                blocked.recv()?;
+                Ok(())
+            })
+            .await
+        });
+        started.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let free = store.readers.permits.available_permits();
+        release.send(()).unwrap();
+        store.shutdown().await;
+        assert_eq!(free, READ_POOL_SIZE - 1);
+    }
+
+    #[tokio::test]
     async fn reader_pool_survives_logical_errors_and_readonly_cache_detects_recreated_db() {
         let dir = tempdir().unwrap();
         let db = dir.path().join("olem.db");
@@ -4206,12 +3737,7 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("unknown spill_id"));
         }
-        let populated_slots = store
-            .readers
-            .slots
-            .iter()
-            .filter(|m| m.lock().unwrap().is_some())
-            .count();
+        let populated_slots = store.readers.slots.lock().iter().flatten().count();
         assert!(
             populated_slots >= 1,
             "reader pool slot must survive non-rusqlite logical errors"
@@ -4250,6 +3776,35 @@ mod tests {
     }
 
     #[test]
+    fn automatic_sqlite_rollback_cannot_commit_the_rest_of_a_batch() {
+        let dir = tempdir().unwrap();
+        let mut db =
+            open_and_init_connection(&DbTarget::File(dir.path().join("abort.db"))).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER abort_batch BEFORE INSERT ON kv_store WHEN new.key = 'stop'
+             BEGIN SELECT RAISE(ROLLBACK, 'transaction cancelled'); END;",
+        )
+        .unwrap();
+        let results = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let batch = ["first", "stop", "last"]
+            .into_iter()
+            .map(|key| {
+                let results = results.clone();
+                let op: CoalescedOp = Box::new(move |db| db_kv_put(db, key, "value"));
+                let done: CoalescedDone =
+                    Box::new(move |result| results.lock().unwrap().push(result.is_ok()));
+                (op, Some(done), None)
+            })
+            .collect();
+        run_coalesced_batch(&mut db, batch, &StoreMetrics::default());
+        assert_eq!(*results.lock().unwrap(), [false; 3]);
+        for key in ["first", "stop", "last"] {
+            assert_eq!(db_kv_get(&db, key).unwrap(), None, "{key}");
+        }
+        db_kv_put(&db, "after", "ok").unwrap();
+    }
+
+    #[test]
     fn coalesced_batch_isolates_failing_savepoint_and_query_plans_use_indexes() {
         let dir = tempdir().unwrap();
         let db = dir.path().join("plan.db");
@@ -4259,11 +3814,7 @@ mod tests {
         let r1 = Arc::clone(&results);
         let r2 = Arc::clone(&results);
         let r3 = Arc::clone(&results);
-        let batch: Vec<(
-            CoalescedOp,
-            Option<CoalescedDone>,
-            Option<OwnedSemaphorePermit>,
-        )> = vec![
+        let batch: Vec<BatchWrite> = vec![
             (
                 Box::new(|c| db_kv_put(c, "good_1", "v1")),
                 Some(Box::new(move |res| {
@@ -4289,7 +3840,7 @@ mod tests {
                 None,
             ),
         ];
-        run_coalesced_batch(&mut conn, batch);
+        run_coalesced_batch(&mut conn, batch, &StoreMetrics::default());
         let got = results.lock().unwrap().clone();
         assert_eq!(
             got,
@@ -4378,28 +3929,20 @@ mod tests {
             config_hash: "cfg".into(),
             tree_stamp: "t1".into(),
             edges: vec![
-                SemanticEdge {
-                    from_file: "src/a.rs".into(),
-                    from_symbol: "fa".into(),
-                    from_line: 1,
-                    to_file: "src/b.rs".into(),
-                    to_symbol: "fb".into(),
-                    to_line: 1,
-                    kind: EdgeKind::Calls,
-                    source: olem_proto::EdgeSource::SyntaxInferred,
-                    detail: String::new(),
-                },
-                SemanticEdge {
-                    from_file: "src/b.rs".into(),
-                    from_symbol: "fb".into(),
-                    from_line: 1,
-                    to_file: "src/c.rs".into(),
-                    to_symbol: "fc".into(),
-                    to_line: 1,
-                    kind: EdgeKind::Calls,
-                    source: olem_proto::EdgeSource::SyntaxInferred,
-                    detail: String::new(),
-                },
+                SemanticEdge::new(
+                    ("src/a.rs", "fa", 1),
+                    ("src/b.rs", "fb", 1),
+                    EdgeKind::Calls,
+                    olem_proto::EdgeSource::SyntaxInferred,
+                    "",
+                ),
+                SemanticEdge::new(
+                    ("src/b.rs", "fb", 1),
+                    ("src/c.rs", "fc", 1),
+                    EdgeKind::Calls,
+                    olem_proto::EdgeSource::SyntaxInferred,
+                    "",
+                ),
             ],
             exports: vec![ExportedSymbolSig {
                 file: "src/b.rs".into(),
@@ -4489,17 +4032,17 @@ mod tests {
                     sig_hash: format!("h_{id}"),
                     line: s + 1,
                 });
-                edges.push(SemanticEdge {
-                    from_file: file.clone(),
-                    from_symbol: sym,
-                    from_line: s + 1,
-                    to_file: next_file.clone(),
-                    to_symbol: format!("sym_{}", (id + 1) % total_syms),
-                    to_line: 1,
-                    kind: EdgeKind::Calls,
-                    source: olem_proto::EdgeSource::SyntaxInferred,
-                    detail: String::new(),
-                });
+                edges.push(SemanticEdge::new(
+                    (file.clone(), sym, s + 1),
+                    (
+                        next_file.clone(),
+                        format!("sym_{}", (id + 1) % total_syms),
+                        1,
+                    ),
+                    EdgeKind::Calls,
+                    olem_proto::EdgeSource::SyntaxInferred,
+                    "",
+                ));
             }
         }
         store
@@ -4524,16 +4067,14 @@ mod tests {
         store.reset_performance_snapshot();
         let dirty_file = "src/pkg_00/mod_0000.rs".to_string();
         let new_edges: Vec<SemanticEdge> = (0..syms_per_file)
-            .map(|s| SemanticEdge {
-                from_file: dirty_file.clone(),
-                from_symbol: format!("sym_{s}"),
-                from_line: s + 100,
-                to_file: "src/pkg_00/mod_0001.rs".into(),
-                to_symbol: format!("sym_{}", 50 + s),
-                to_line: 1,
-                kind: EdgeKind::Calls,
-                source: olem_proto::EdgeSource::SyntaxInferred,
-                detail: String::new(),
+            .map(|s| {
+                SemanticEdge::new(
+                    (dirty_file.clone(), format!("sym_{s}"), s + 100),
+                    ("src/pkg_00/mod_0001.rs", format!("sym_{}", 50 + s), 1),
+                    EdgeKind::Calls,
+                    olem_proto::EdgeSource::SyntaxInferred,
+                    "",
+                )
             })
             .collect();
         let new_exports: Vec<ExportedSymbolSig> = (0..syms_per_file)

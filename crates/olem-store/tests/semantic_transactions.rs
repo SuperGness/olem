@@ -1,3 +1,6 @@
+#[path = "../../test-support/semantic.rs"]
+mod test_semantic;
+
 use olem_proto::{
     CsrSemanticGraph, EdgeKind, EdgeSource, ExportedSymbolSig, SemanticDeltaUpdate, SemanticEdge,
     SemanticIndexSnapshot,
@@ -19,12 +22,8 @@ fn export(symbol: &str) -> ExportedSymbolSig {
 async fn seed(store: &StoreHandle) {
     store
         .save_semantic_index(SemanticIndexSnapshot {
-            worktree_id: "wt".into(),
-            lang: "rust".into(),
-            config_hash: "cfg".into(),
-            tree_stamp: "base".into(),
-            edges: vec![],
             exports: vec![export("original")],
+            ..test_semantic::rust_snapshot("base")
         })
         .await
         .unwrap();
@@ -32,15 +31,9 @@ async fn seed(store: &StoreHandle) {
 
 fn delta(stamp: &str) -> SemanticDeltaUpdate {
     SemanticDeltaUpdate {
-        worktree_id: "wt".into(),
-        lang: "rust".into(),
-        config_hash: "cfg".into(),
-        prev_tree_stamp: "base".into(),
-        tree_stamp: stamp.into(),
         dirty_files: vec!["src/lib.rs".into()],
-        removed_files: vec![],
-        edges: vec![],
         exports: vec![export(stamp)],
+        ..test_semantic::rust_delta("base", stamp)
     }
 }
 
@@ -50,6 +43,26 @@ async fn exports_at(store: &StoreHandle, stamp: &str) -> Option<Vec<ExportedSymb
         .await
         .unwrap()
         .map(|s| s.exports)
+}
+
+#[tokio::test]
+async fn negative_manifest_counts_do_not_validate_an_existing_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("manifest.sqlite");
+    let store = StoreHandle::open(&path).unwrap();
+    seed(&store).await;
+    Connection::open(path)
+        .unwrap()
+        .execute("UPDATE semantic_csr_manifests SET edge_count = -1", [])
+        .unwrap();
+    assert!(store.semantic_snapshot_header("wt", "rust").await.is_err());
+    assert!(
+        store
+            .load_semantic_index("wt", "rust", "cfg", "base")
+            .await
+            .is_err()
+    );
+    store.shutdown().await;
 }
 
 #[tokio::test]
@@ -146,12 +159,8 @@ async fn another_handles_full_save_invalidates_the_old_version() {
     replacement.push(export("other"));
     writer
         .save_semantic_index(SemanticIndexSnapshot {
-            worktree_id: "wt".into(),
-            lang: "rust".into(),
-            config_hash: "cfg".into(),
-            tree_stamp: "replaced".into(),
-            edges: vec![],
             exports: replacement.clone(),
+            ..test_semantic::rust_snapshot("replaced")
         })
         .await
         .unwrap();
@@ -166,28 +175,17 @@ async fn another_handles_full_save_invalidates_the_old_version() {
 }
 
 fn export_in(file: &str, symbol: &str) -> ExportedSymbolSig {
-    ExportedSymbolSig {
-        file: file.into(),
-        symbol: symbol.into(),
-        kind: "fn".into(),
-        signature: format!("pub fn {symbol}()"),
-        sig_hash: format!("h_{symbol}"),
-        line: 1,
-    }
+    test_semantic::mk_export(file, symbol, 1)
 }
 
 fn edge_between(from_file: &str, from_sym: &str, to_file: &str, to_sym: &str) -> SemanticEdge {
-    SemanticEdge {
-        from_file: from_file.into(),
-        from_symbol: from_sym.into(),
-        from_line: 2,
-        to_file: to_file.into(),
-        to_symbol: to_sym.into(),
-        to_line: 1,
-        kind: EdgeKind::Calls,
-        source: EdgeSource::SyntaxInferred,
-        detail: String::new(),
-    }
+    SemanticEdge::new(
+        (from_file, from_sym, 2),
+        (to_file, to_sym, 1),
+        EdgeKind::Calls,
+        EdgeSource::SyntaxInferred,
+        "",
+    )
 }
 
 #[tokio::test]
@@ -198,10 +196,6 @@ async fn segmented_deltas_preserve_untouched_bytes_and_delete_removed_or_emptied
 
     store
         .save_semantic_index(SemanticIndexSnapshot {
-            worktree_id: "wt".into(),
-            lang: "rust".into(),
-            config_hash: "cfg".into(),
-            tree_stamp: "t0".into(),
             edges: vec![
                 edge_between("src/a.rs", "fa", "src/c.rs", "fc"),
                 edge_between("src/b.rs", "fb", "src/c.rs", "fc"),
@@ -211,6 +205,7 @@ async fn segmented_deltas_preserve_untouched_bytes_and_delete_removed_or_emptied
                 export_in("src/b.rs", "fb"),
                 export_in("src/c.rs", "fc"),
             ],
+            ..test_semantic::rust_snapshot("t0")
         })
         .await
         .unwrap();
@@ -238,15 +233,10 @@ async fn segmented_deltas_preserve_untouched_bytes_and_delete_removed_or_emptied
     store.reset_performance_snapshot();
     let prev = store
         .apply_semantic_delta(SemanticDeltaUpdate {
-            worktree_id: "wt".into(),
-            lang: "rust".into(),
-            config_hash: "cfg".into(),
-            prev_tree_stamp: "t0".into(),
-            tree_stamp: "t1".into(),
             dirty_files: vec!["src/a.rs".into()],
-            removed_files: vec![],
             edges: vec![edge_between("src/a.rs", "fa_v2", "src/c.rs", "fc")],
             exports: vec![export_in("src/a.rs", "fa_v2")],
+            ..test_semantic::rust_delta("t0", "t1")
         })
         .await
         .unwrap()
@@ -260,15 +250,11 @@ async fn segmented_deltas_preserve_untouched_bytes_and_delete_removed_or_emptied
     store.reset_performance_snapshot();
     let prev2 = store
         .apply_semantic_delta(SemanticDeltaUpdate {
-            worktree_id: "wt".into(),
-            lang: "rust".into(),
-            config_hash: "cfg".into(),
-            prev_tree_stamp: "t1".into(),
-            tree_stamp: "t2".into(),
             dirty_files: vec!["src/a.rs".into(), "src/d.rs".into()],
             removed_files: vec!["src/b.rs".into()],
             edges: vec![edge_between("src/d.rs", "fd", "src/c.rs", "fc")],
             exports: vec![export_in("src/d.rs", "fd")],
+            ..test_semantic::rust_delta("t1", "t2")
         })
         .await
         .unwrap()
@@ -313,15 +299,12 @@ async fn legacy_monolithic_snapshot_reads_and_lazy_migrates_atomically_on_delta(
 
     // Seed a genuine v5 monolithic CSR row directly in semantic_csr_snapshots (no manifest).
     let legacy_snap = SemanticIndexSnapshot {
-        worktree_id: "wt".into(),
-        lang: "rust".into(),
-        config_hash: "cfg".into(),
-        tree_stamp: "legacy_t0".into(),
         edges: vec![edge_between("src/caller.rs", "run", "src/core.rs", "api")],
         exports: vec![
             export_in("src/caller.rs", "run"),
             export_in("src/core.rs", "api"),
         ],
+        ..test_semantic::rust_snapshot("legacy_t0")
     };
     let legacy_csr = CsrSemanticGraph::from_snapshots([&legacy_snap]);
     let legacy_blob = legacy_csr.encode();
@@ -355,20 +338,14 @@ async fn legacy_monolithic_snapshot_reads_and_lazy_migrates_atomically_on_delta(
     )
     .unwrap();
     let delta_req = SemanticDeltaUpdate {
-        worktree_id: "wt".into(),
-        lang: "rust".into(),
-        config_hash: "cfg".into(),
-        prev_tree_stamp: "legacy_t0".into(),
-        tree_stamp: "seg_t1".into(),
         dirty_files: vec!["src/caller.rs".into()],
-        removed_files: vec![],
         edges: vec![edge_between(
             "src/caller.rs",
             "run_v2",
             "src/core.rs",
             "api",
         )],
-        exports: vec![],
+        ..test_semantic::rust_delta("legacy_t0", "seg_t1")
     };
     assert!(store.apply_semantic_delta(delta_req.clone()).await.is_err());
     let legacy_count: i64 = conn
