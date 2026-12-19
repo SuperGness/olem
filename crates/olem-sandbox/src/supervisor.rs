@@ -1,4 +1,9 @@
 use anyhow::{Context, Result};
+#[cfg(target_os = "macos")]
+use olem_proto::seatbelt::{
+    append_ancestor_metadata_allows, append_home_rules, append_read_write_allows,
+    collect_macos_home_variants, escape_sbpl_string, path_raw_and_canon,
+};
 use olem_proto::{CodeModeRequest, CodeModeResponse, CodeModeStatus};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -287,83 +292,6 @@ fn resolve_olem_worker_bin() -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn escape_sbpl(p: &Path) -> String {
-    p.to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-}
-
-#[cfg(target_os = "macos")]
-fn collect_worker_home_variants() -> Vec<PathBuf> {
-    let mut raw: Vec<PathBuf> = Vec::new();
-    if let Ok(h) = std::env::var("HOME")
-        && !h.trim().is_empty()
-    {
-        raw.push(PathBuf::from(h));
-    }
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if !pw.is_null() && !(*pw).pw_dir.is_null() {
-            let cstr = std::ffi::CStr::from_ptr((*pw).pw_dir);
-            if let Ok(s) = cstr.to_str()
-                && !s.trim().is_empty()
-            {
-                raw.push(PathBuf::from(s));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    let mut push_u = |p: PathBuf| {
-        if p != Path::new("/") && !out.contains(&p) {
-            out.push(p);
-        }
-    };
-    for hp in raw {
-        push_u(hp.clone());
-        if let Ok(canon) = std::fs::canonicalize(&hp) {
-            push_u(canon.clone());
-            if let Ok(rel) = canon.strip_prefix("/") {
-                let df = Path::new("/System/Volumes/Data").join(rel);
-                if df.exists() {
-                    push_u(df);
-                }
-            }
-        }
-        if let Ok(rel) = hp.strip_prefix("/") {
-            let df = Path::new("/System/Volumes/Data").join(rel);
-            if df.exists() {
-                push_u(df);
-            }
-        }
-    }
-    out
-}
-
-#[cfg(target_os = "macos")]
-fn append_worker_ancestor_metadata(clauses: &mut String, target: &Path, home: &Path) {
-    for p in [
-        target.to_path_buf(),
-        std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()),
-    ] {
-        if !p.starts_with(home) {
-            continue;
-        }
-        let mut cur = Some(p.as_path());
-        while let Some(anc) = cur {
-            if !anc.starts_with(home) {
-                break;
-            }
-            let s = escape_sbpl(anc);
-            clauses.push_str(&format!("(allow file-read-metadata (literal \"{s}\")) "));
-            if anc == home {
-                break;
-            }
-            cur = anc.parent();
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
 fn build_worker_seatbelt_profile(
     worktree_root: &Path,
     daemon_socket: Option<&Path>,
@@ -376,259 +304,124 @@ fn build_worker_seatbelt_profile(
          (allow file-write* (literal \"/dev/null\") (literal \"/dev/dtracehelper\")) ",
     );
 
-    let homes = collect_worker_home_variants();
+    let repo_id = olem_proto::discover_repo(worktree_root);
+    let homes = collect_macos_home_variants(None);
     let cur_exe = std::env::current_exe().ok();
     for hp in &homes {
-        let hs = escape_sbpl(hp);
-        // Default-deny ALL `$HOME` reads and writes inside CodeMode worker!
-        clauses.push_str(&format!(
-            "(deny file-read* (subpath \"{hs}\")) \
-             (deny file-write* (subpath \"{hs}\")) \
-             (allow file-read-metadata (literal \"{hs}\")) "
-        ));
-        append_worker_ancestor_metadata(&mut clauses, worktree_root, hp);
-        if let Some(ref exe) = cur_exe {
-            append_worker_ancestor_metadata(&mut clauses, exe, hp);
-            if exe.starts_with(hp) {
-                let es = escape_sbpl(exe);
-                clauses.push_str(&format!("(allow file-read* (literal \"{es}\")) "));
-            }
-        }
+        append_home_rules(&mut clauses, hp, &[worktree_root], cur_exe.as_deref());
         if let Some(sock) = daemon_socket {
-            append_worker_ancestor_metadata(&mut clauses, sock, hp);
+            append_ancestor_metadata_allows(&mut clauses, sock, hp);
         }
     }
 
     if let Some(sock) = daemon_socket {
-        let s = escape_sbpl(sock);
-        clauses.push_str(&format!(
-            "(allow network-outbound (remote unix-socket (path-literal \"{s}\"))) "
-        ));
-        if let Ok(canon_sock) = std::fs::canonicalize(sock)
-            && canon_sock != sock
-        {
-            let cs = escape_sbpl(&canon_sock);
+        for path in path_raw_and_canon(sock) {
+            let s = escape_sbpl_string(&path);
             clauses.push_str(&format!(
-                "(allow network-outbound (remote unix-socket (path-literal \"{cs}\"))) "
+                "(allow network-outbound (remote unix-socket (path-literal \"{s}\"))) "
             ));
         }
     } else {
-        // Standalone SQLite WAL read-only queries map `<db>-shm` inside the db parent directory
-        let db_dir = db_path
+        // Standalone SQLite WAL queries need access to the shared memory file beside the db.
+        let dir = db_path
             .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .or_else(|| {
-                olem_proto::discover_repo(worktree_root)
-                    .db_path()
-                    .parent()
-                    .map(Path::to_path_buf)
-            });
-        if let Some(dir) = db_dir {
+            .map(Path::to_owned)
+            .or_else(|| repo_id.db_path().parent().map(Path::to_owned));
+        if let Some(dir) = dir {
             for hp in &homes {
-                append_worker_ancestor_metadata(&mut clauses, &dir, hp);
+                append_ancestor_metadata_allows(&mut clauses, &dir, hp);
             }
-            let ds = escape_sbpl(&dir);
-            clauses.push_str(&format!(
-                "(allow file-read* (subpath \"{ds}\")) (allow file-write* (subpath \"{ds}\")) "
-            ));
-            if let Ok(canon_dir) = std::fs::canonicalize(&dir)
-                && canon_dir != dir
-            {
-                let cds = escape_sbpl(&canon_dir);
-                clauses.push_str(&format!(
-                    "(allow file-read* (subpath \"{cds}\")) (allow file-write* (subpath \"{cds}\")) "
-                ));
-            }
+            append_read_write_allows(&mut clauses, &dir);
         }
     }
 
-    let repo_id = olem_proto::discover_repo(worktree_root);
     if repo_id.is_git_repo {
         for git_p in [&repo_id.git_dir, &repo_id.common_dir] {
             for hp in &homes {
-                append_worker_ancestor_metadata(&mut clauses, git_p, hp);
+                append_ancestor_metadata_allows(&mut clauses, git_p, hp);
             }
-            let gs = escape_sbpl(git_p);
+            let gs = escape_sbpl_string(git_p);
             clauses.push_str(&format!("(allow file-read* (subpath \"{gs}\")) "));
         }
     }
 
-    let wt_s = escape_sbpl(worktree_root);
-    clauses.push_str(&format!("(allow file-read* (subpath \"{wt_s}\"))"));
-    if let Ok(wt_canon) = std::fs::canonicalize(worktree_root)
-        && wt_canon != worktree_root
-    {
-        let wt_cs = escape_sbpl(&wt_canon);
-        clauses.push_str(&format!(" (allow file-read* (subpath \"{wt_cs}\"))"));
+    for path in path_raw_and_canon(worktree_root) {
+        let s = escape_sbpl_string(&path);
+        clauses.push_str(&format!("(allow file-read* (subpath \"{s}\")) "));
     }
     clauses
 }
 
 #[cfg(target_os = "linux")]
-const LINUX_LANDLOCK_ACCESS_FS_READ_EXEC: u64 = (1 << 0) | (1 << 2) | (1 << 3);
-#[cfg(target_os = "linux")]
-const LINUX_LANDLOCK_ACCESS_FS_WRITE_ALL: u64 = (1 << 1)
-    | (1 << 4)
-    | (1 << 5)
-    | (1 << 6)
-    | (1 << 7)
-    | (1 << 8)
-    | (1 << 9)
-    | (1 << 10)
-    | (1 << 11)
-    | (1 << 12);
-#[cfg(target_os = "linux")]
-const LINUX_LANDLOCK_HANDLED_FS_ALL: u64 =
-    LINUX_LANDLOCK_ACCESS_FS_READ_EXEC | LINUX_LANDLOCK_ACCESS_FS_WRITE_ALL;
+fn configure_linux_worker(
+    cmd: &mut Command,
+    root: &Path,
+    executable: &Path,
+    db_path: Option<&Path>,
+) -> Result<()> {
+    use olem_proto::landlock::{READ_EXEC, READ_WRITE, Ruleset, SYSTEM_DIRS, abi_version};
 
-#[cfg(target_os = "linux")]
-fn prepare_linux_landlock_rules(
-    worktree_root: &Path,
-    olem_bin: &Path,
-    standalone_db_dir: Option<&Path>,
-    git_dirs: &[PathBuf],
-) -> Vec<(std::ffi::CString, u64)> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let mut rules = Vec::with_capacity(24);
-    let mut push = |p: &Path, access: u64| {
-        if let Ok(cp) = CString::new(p.as_os_str().as_bytes()) {
-            rules.push((cp, access));
-        }
-    };
-    for sys in [
-        "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libexec", "/etc", "/opt", "/proc",
-        "/sys", "/run", "/var", "/tmp", "/nix",
-    ] {
-        let p = Path::new(sys);
-        if p.exists() {
-            push(p, LINUX_LANDLOCK_ACCESS_FS_READ_EXEC);
-        }
-    }
-    push(Path::new("/dev"), LINUX_LANDLOCK_HANDLED_FS_ALL);
-    push(worktree_root, LINUX_LANDLOCK_ACCESS_FS_READ_EXEC);
-    if let Some(bin_dir) = olem_bin.parent() {
-        push(bin_dir, LINUX_LANDLOCK_ACCESS_FS_READ_EXEC);
-    }
-    if let Some(db_dir) = standalone_db_dir {
-        push(db_dir, LINUX_LANDLOCK_HANDLED_FS_ALL);
-    }
-    for gd in git_dirs {
-        push(gd, LINUX_LANDLOCK_ACCESS_FS_READ_EXEC);
-    }
-    rules
-}
-
-/// Async-signal-safe post-`fork` Linux worker sandbox hook (zero heap allocations).
-#[cfg(target_os = "linux")]
-fn apply_linux_worker_sandbox(rules: &[(std::ffi::CString, u64)]) -> std::io::Result<()> {
+    // SAFETY: only rlimit syscalls run in the child. Keep stricter inherited limits.
     unsafe {
-        let cpu_lim = libc::rlimit {
-            rlim_cur: 5,
-            rlim_max: 5,
-        };
-        let _ = libc::setrlimit(libc::RLIMIT_CPU, &cpu_lim);
-        let core_lim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        let _ = libc::setrlimit(libc::RLIMIT_CORE, &core_lim);
-        let nofile_lim = libc::rlimit {
-            rlim_cur: 256,
-            rlim_max: 256,
-        };
-        let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &nofile_lim);
+        cmd.pre_exec(|| {
+            for (resource, cap) in [
+                (libc::RLIMIT_CPU, 5),
+                (libc::RLIMIT_CORE, 0),
+                (libc::RLIMIT_NOFILE, 256),
+            ] {
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(resource, &mut limit) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                limit.rlim_cur = limit.rlim_cur.min(cap);
+                limit.rlim_max = limit.rlim_max.min(cap);
+                if libc::setrlimit(resource, &limit) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
     }
-
-    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
-    let abi = unsafe {
-        libc::syscall(
-            libc::SYS_landlock_create_ruleset,
-            std::ptr::null::<libc::c_void>(),
-            0usize,
-            LANDLOCK_CREATE_RULESET_VERSION,
-        ) as i32
-    };
+    let abi = abi_version();
     if abi < 1 {
+        olem_proto::log_daemon_event(
+            "warn",
+            "worker_landlock_unavailable",
+            &std::io::Error::last_os_error().to_string(),
+        );
         return Ok(());
     }
-
-    #[repr(C)]
-    struct RulesetV1 {
-        handled_access_fs: u64,
+    let rules = Ruleset::new(abi, true)?;
+    for dir in SYSTEM_DIRS {
+        rules.allow(Path::new(dir), READ_EXEC)?;
     }
-    #[repr(C)]
-    struct RulesetV4 {
-        handled_access_fs: u64,
-        handled_access_net: u64,
+    rules.allow(Path::new("/dev"), READ_WRITE)?;
+    rules.allow(root, READ_EXEC)?;
+    if let Some(bin_dir) = executable.parent() {
+        rules.allow(bin_dir, READ_EXEC)?;
     }
-    #[repr(C)]
-    struct PathBeneath {
-        allowed_access: u64,
-        parent_fd: i32,
+    if let Some(db_dir) = db_path.and_then(Path::parent) {
+        rules.allow(db_dir, READ_WRITE)?;
     }
-
-    const HANDLED_NET_ALL: u64 = (1 << 0) | (1 << 1); // BIND_TCP | CONNECT_TCP
-
-    unsafe {
-        let ruleset_fd = if abi >= 4 {
-            let attr = RulesetV4 {
-                handled_access_fs: LINUX_LANDLOCK_HANDLED_FS_ALL,
-                handled_access_net: HANDLED_NET_ALL,
-            };
-            libc::syscall(
-                libc::SYS_landlock_create_ruleset,
-                &attr as *const RulesetV4,
-                std::mem::size_of::<RulesetV4>(),
-                0u32,
-            ) as i32
-        } else {
-            let attr = RulesetV1 {
-                handled_access_fs: LINUX_LANDLOCK_HANDLED_FS_ALL,
-            };
-            libc::syscall(
-                libc::SYS_landlock_create_ruleset,
-                &attr as *const RulesetV1,
-                std::mem::size_of::<RulesetV1>(),
-                0u32,
-            ) as i32
-        };
-        if ruleset_fd < 0 {
-            return Ok(());
-        }
-
-        for (cp, access) in rules {
-            let fd = libc::open(cp.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
-            if fd >= 0 {
-                let pb = PathBeneath {
-                    allowed_access: *access,
-                    parent_fd: fd,
-                };
-                let _ = libc::syscall(
-                    libc::SYS_landlock_add_rule,
-                    ruleset_fd,
-                    1u32,
-                    &pb as *const PathBeneath,
-                    0u32,
-                );
-                let _ = libc::close(fd);
-            }
-        }
-
-        let _ = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-        let _ = libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32);
-        let _ = libc::close(ruleset_fd);
+    let repo = olem_proto::discover_repo(root);
+    if repo.is_git_repo {
+        rules.allow(&repo.git_dir, READ_EXEC)?;
+        rules.allow(&repo.common_dir, READ_EXEC)?;
     }
+    rules.attach(cmd);
     Ok(())
 }
+
 #[cfg(target_os = "macos")]
 pub(crate) fn apply_macos_worker_seatbelt(
     worktree_root: &Path,
     daemon_socket: Option<&Path>,
     db_path: Option<&Path>,
-) {
-    use std::ffi::CString;
+) -> Result<()> {
+    use std::ffi::{CStr, CString};
 
     unsafe extern "C" {
         fn sandbox_init(
@@ -639,17 +432,25 @@ pub(crate) fn apply_macos_worker_seatbelt(
         fn sandbox_free_error(errorbuf: *mut libc::c_char);
     }
 
-    let profile = build_worker_seatbelt_profile(worktree_root, daemon_socket, db_path);
-    let Ok(c_profile) = CString::new(profile) else {
-        return;
-    };
+    let profile = CString::new(build_worker_seatbelt_profile(
+        worktree_root,
+        daemon_socket,
+        db_path,
+    ))?;
+    // SAFETY: sandbox_init borrows profile for this call and owns any returned
+    // diagnostic until we copy it and release it with sandbox_free_error.
     unsafe {
-        let mut errbuf: *mut libc::c_char = std::ptr::null_mut();
-        let rc = sandbox_init(c_profile.as_ptr(), 0, &mut errbuf);
-        if rc != 0 && !errbuf.is_null() {
+        let mut errbuf = std::ptr::null_mut();
+        if sandbox_init(profile.as_ptr(), 0, &mut errbuf) != 0 {
+            if errbuf.is_null() {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let message = CStr::from_ptr(errbuf).to_string_lossy().into_owned();
             sandbox_free_error(errbuf);
+            anyhow::bail!("sandbox_init: {message}");
         }
     }
+    Ok(())
 }
 
 /// Spawns a fresh worker/runtime after bounded, fail-fast admission. Absolute deadlines
@@ -695,16 +496,15 @@ pub async fn run_code_mode(
     let max_output = req.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
     let (coop_ms, kill_ms) = resolve_timeout_ms(&req);
 
+    // The worker inherits this directory and receives it in the envelope.
+    // Resolve a relative worktree only once, before the child changes directories.
+    let worktree_root = std::path::absolute(worktree_root).context("stage=worker_cwd")?;
     let olem_bin = resolve_olem_worker_bin()?;
     let deadlines = Deadlines::new(started, coop_ms, kill_ms);
 
-    #[cfg(target_os = "linux")]
-    let disable_os_sandbox =
-        std::env::var("OLEM_DISABLE_WORKER_SANDBOX").ok().as_deref() == Some("1");
-
     let mut cmd = Command::new(&olem_bin);
     cmd.arg("__code-mode-worker")
-        .current_dir(worktree_root)
+        .current_dir(&worktree_root)
         .env_remove("SSH_AUTH_SOCK")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -716,27 +516,14 @@ pub async fn run_code_mode(
     olem_proto::configure_no_window_tokio(&mut cmd, true);
 
     #[cfg(target_os = "linux")]
-    if !disable_os_sandbox {
-        let db_dir_for_sb = if daemon_socket.is_none() {
-            db_path.and_then(Path::parent).map(Path::to_path_buf)
-        } else {
-            None
-        };
-        let repo_id = olem_proto::discover_repo(worktree_root);
-        let git_dirs_for_sb = if repo_id.is_git_repo {
-            vec![repo_id.git_dir, repo_id.common_dir]
-        } else {
-            Vec::new()
-        };
-        let landlock_rules = prepare_linux_landlock_rules(
-            worktree_root,
+    if std::env::var("OLEM_DISABLE_WORKER_SANDBOX").as_deref() != Ok("1") {
+        configure_linux_worker(
+            &mut cmd,
+            &worktree_root,
             &olem_bin,
-            db_dir_for_sb.as_deref(),
-            &git_dirs_for_sb,
-        );
-        unsafe {
-            cmd.pre_exec(move || apply_linux_worker_sandbox(&landlock_rules));
-        }
+            db_path.filter(|_| daemon_socket.is_none()),
+        )
+        .context("stage=worker_sandbox backend=landlock")?;
     }
 
     if Instant::now() >= deadlines.coop {
@@ -754,7 +541,7 @@ pub async fn run_code_mode(
         .saturating_duration_since(Instant::now())
         .as_millis() as u64;
     let envelope = WorkerEnvelope {
-        worktree_root: worktree_root.to_path_buf(),
+        worktree_root,
         daemon_socket: daemon_socket.map(Path::to_path_buf),
         db_path: db_path.map(Path::to_path_buf),
         started_at_epoch_ms: Some(started_at_epoch_ms),

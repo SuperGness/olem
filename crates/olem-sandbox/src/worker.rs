@@ -1,18 +1,20 @@
 use anyhow::{Context as AnyhowContext, Result};
 use olem_graph::{
-    ImpactInput, analyze_impact, backward_slice, compute_cochanges,
-    execute_explore_indexed_cancellable, extract_outline, index_cpp_worktree,
+    ImpactInput, analyze_impact, backward_slice, compute_cochanges, index_cpp_worktree,
     index_external_scip_worktree, index_gdscript_worktree, index_go_worktree, index_java_worktree,
     index_php_worktree, index_python_worktree, index_rust_worktree, index_typescript_worktree,
-    is_sensitive_path,
+    is_sensitive_path, search::execute_explore_cancellable,
+};
+use olem_proto::query_args::{
+    QuerySource, ROOT_ALIASES, append_git_args, apply_outer_path, normalize_impact_args,
+    normalize_query, normalize_slice_aliases, prepare_queries, take_alias,
 };
 use olem_proto::{
     CodeModeRequest, CodeModeResponse, CodeModeStatus, DaemonRequest, DaemonResponse, DecodedFile,
-    ExploreQuery, ExploreRequest, GrammarId, ImpactRequest, Lock as Mutex, MAX_EXPLORE_OUTLINES,
-    MAX_EXPLORE_QUERIES, MAX_EXPLORE_SLICES, discover_repo, now_epoch_ms,
-    send_daemon_sync_cancellable,
+    ExploreQuery, ExploreRequest, GrammarId, ImpactRequest, Lock as Mutex, discover_repo,
+    now_epoch_ms, send_daemon_sync_cancellable,
 };
-use rquickjs::function::Opt;
+use rquickjs::function::{Func, Opt};
 use rquickjs::{Context as JsContext, Ctx, Error as JsError, Function, Object, Runtime, Value};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -76,80 +78,9 @@ pub(crate) fn validate_request(req: &CodeModeRequest) -> Result<()> {
     Ok(())
 }
 
-fn validate_explore_bounds(req: &ExploreRequest) -> Result<()> {
-    anyhow::ensure!(
-        req.queries.len() <= MAX_EXPLORE_QUERIES,
-        "too many queries ({}): max supported per request is {}",
-        req.queries.len(),
-        MAX_EXPLORE_QUERIES
-    );
-    let slice_count = req.read_slices.len().saturating_add(req.read_files.len());
-    anyhow::ensure!(
-        slice_count <= MAX_EXPLORE_SLICES,
-        "too many read_slices/read_files ({}): max supported per request is {}",
-        slice_count,
-        MAX_EXPLORE_SLICES
-    );
-    let mut outline_count = req.outline_paths.len();
-    for query in &req.queries {
-        if let ExploreQuery::Outline { paths } = query {
-            anyhow::ensure!(
-                !paths.is_empty(),
-                "outline query requires at least one path"
-            );
-            outline_count = outline_count.saturating_add(paths.len());
-        }
-    }
-    anyhow::ensure!(
-        outline_count <= MAX_EXPLORE_OUTLINES,
-        "too many outline paths ({}): max supported per request is {}",
-        outline_count,
-        MAX_EXPLORE_OUTLINES
-    );
-    for path in &req.outline_paths {
-        anyhow::ensure!(!path.trim().is_empty(), "outline path must be non-empty");
-    }
-    for paths in req.queries.iter().filter_map(|query| match query {
-        ExploreQuery::Outline { paths } => Some(paths),
-        _ => None,
-    }) {
-        for path in paths {
-            anyhow::ensure!(!path.trim().is_empty(), "outline path must be non-empty");
-        }
-    }
-    Ok(())
-}
-
-fn take_json_alias(
-    obj: &mut serde_json::Map<String, serde_json::Value>,
-    canonical: &str,
-    alias: &str,
-) {
-    let Some(v) = obj.get(alias) else { return };
-    match obj.get(canonical) {
-        None => {
-            let v = v.clone();
-            obj.remove(alias);
-            obj.insert(canonical.into(), v);
-        }
-        Some(c) if c == v => {
-            obj.remove(alias);
-        }
-        Some(_) => {}
-    }
-}
-
 fn strip_sandbox_non_query_keys(obj: &mut serde_json::Map<String, serde_json::Value>) {
-    for key in [
-        "cwd",
+    for key in ROOT_ALIASES.into_iter().chain([
         "worktree_root",
-        "root",
-        "workspace_root",
-        "repo_root",
-        "workdir",
-        "working_dir",
-        "working_directory",
-        "project_root",
         "max_output_tokens",
         "max_tokens",
         "max_output_bytes",
@@ -157,22 +88,20 @@ fn strip_sandbox_non_query_keys(obj: &mut serde_json::Map<String, serde_json::Va
         "max_chars",
         "max_output_chars",
         "max_inline_tokens",
-    ] {
+    ]) {
         obj.remove(key);
     }
 }
 
 fn normalize_sandbox_slice_obj(obj: &mut serde_json::Map<String, serde_json::Value>) {
     strip_sandbox_non_query_keys(obj);
-    take_json_alias(obj, "path", "file");
-    take_json_alias(obj, "start_line", "start");
-    take_json_alias(obj, "end_line", "end");
+    normalize_slice_aliases(obj);
 }
 
 const EXPLORE_USAGE_HINT: &str = "Usage: olem.explore(\"pat\" | {pattern, path?, kind?} | {queries?, read_files?, outline_paths?}); SDK: search, explore, read, outline, slice, astSearch, callers, cochange, querySpill";
 
-fn normalize_sandbox_explore_value(val: &mut serde_json::Value) {
-    use serde_json::{Map, Value, json};
+fn normalize_sandbox_explore_value(val: &mut serde_json::Value) -> Result<()> {
+    use serde_json::{Value, json};
 
     match val {
         Value::String(pat) => {
@@ -180,32 +109,26 @@ fn normalize_sandbox_explore_value(val: &mut serde_json::Value) {
                 let pat = std::mem::take(pat);
                 *val = json!({ "queries": [{ "kind": "lexical", "pattern": pat }] });
             }
-            return;
+            return Ok(());
         }
         Value::Array(items) => {
             if !items.is_empty()
-                && items
-                    .iter()
-                    .all(|item| item.is_object() || item.as_str().is_some_and(|s| !s.trim().is_empty()))
+                && items.iter().all(|item| {
+                    item.is_object() || item.as_str().is_some_and(|s| !s.trim().is_empty())
+                })
             {
-                let normalized: Vec<Value> = std::mem::take(items)
-                    .into_iter()
-                    .map(|item| match item {
-                        Value::String(pat) => json!({ "kind": "lexical", "pattern": pat }),
-                        other => other,
-                    })
-                    .collect();
-                *val = json!({ "queries": normalized });
+                let queries = val.take();
+                *val = Value::Object([("queries".to_owned(), queries)].into_iter().collect());
             } else {
-                return;
+                return Ok(());
             }
         }
         Value::Object(_) => {}
-        _ => return,
+        _ => return Ok(()),
     }
 
     let Some(args) = val.as_object_mut() else {
-        return;
+        return Ok(());
     };
     strip_sandbox_non_query_keys(args);
 
@@ -219,15 +142,7 @@ fn normalize_sandbox_explore_value(val: &mut serde_json::Value) {
     .iter()
     .any(|k| args.contains_key(*k));
     let has_single_query_key = [
-        "kind",
-        "pattern",
-        "query",
-        "args",
-        "cmd",
-        "command",
-        "spill_id",
-        "lang",
-        "language",
+        "kind", "pattern", "query", "args", "cmd", "command", "spill_id", "lang", "language",
         "glob",
     ]
     .iter()
@@ -247,301 +162,23 @@ fn normalize_sandbox_explore_value(val: &mut serde_json::Value) {
     }
 
     if !args.contains_key("path") && !has_single_query_key {
-        take_json_alias(args, "path", "file");
+        take_alias(args, "path", "file");
     }
 
-    if let Some(Value::String(top_path)) = args.get("path").cloned() {
-        let trimmed = top_path.trim();
-        if trimmed.is_empty() {
-            args.remove("path");
-        } else {
-            let mut applied = false;
-            if let Some(Value::Array(queries)) = args.get_mut("queries")
-                && !queries.is_empty()
-            {
-                let prefix_slash = format!("{}/", top_path.trim_end_matches('/'));
-                for q in queries.iter_mut() {
-                    let Some(qobj) = q.as_object_mut() else {
-                        continue;
-                    };
-                    let qkind = qobj
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("lexical");
-                    match qkind {
-                        "lexical" | "regex" | "ast" => {
-                            if !qobj.contains_key("path") && !qobj.contains_key("paths") {
-                                qobj.insert("path".into(), Value::String(top_path.clone()));
-                            }
-                            applied = true;
-                        }
-                        "files" => {
-                            let pat_scoped = qobj
-                                .get("pattern")
-                                .and_then(Value::as_str)
-                                .is_some_and(|p| p == top_path || p.starts_with(&prefix_slash));
-                            if !qobj.contains_key("path")
-                                && !qobj.contains_key("paths")
-                                && !pat_scoped
-                            {
-                                qobj.insert("path".into(), Value::String(top_path.clone()));
-                            }
-                            applied = true;
-                        }
-                        "outline" if !qobj.contains_key("paths") && !qobj.contains_key("path") => {
-                            qobj.insert("paths".into(), json!([top_path.clone()]));
-                            applied = true;
-                        }
-                        _ => {}
-                    }
-                }
-            } else {
-                let no_targets = ["read_files", "read_slices", "outline_paths"]
-                    .iter()
-                    .all(|k| {
-                        args.get(*k)
-                            .and_then(Value::as_array)
-                            .is_none_or(Vec::is_empty)
-                    });
-                if no_targets {
-                    args.insert("read_files".into(), json!([top_path]));
-                    applied = true;
-                }
-            }
-            if applied {
-                args.remove("path");
-            }
-        }
-    }
+    apply_outer_path(args);
 
-    if let Some(Value::String(ga)) = args.remove("git_args")
-        && !ga.trim().is_empty()
-        && let Value::Array(queries) = args
-            .entry("queries")
-            .or_insert_with(|| Value::Array(Vec::new()))
-    {
-        queries.push(json!({ "kind": "git", "args": ga }));
-    }
-
-    if let Some(Value::Array(queries)) = args.get_mut("queries") {
-        let mut lifted_files: Vec<Value> = Vec::new();
-        let mut lifted_slices: Vec<Value> = Vec::new();
-        let mut kept: Vec<Value> = Vec::with_capacity(queries.len());
-        for mut q in queries.drain(..) {
-            if let Value::String(pat) = q {
-                if !pat.trim().is_empty() {
-                    kept.push(json!({ "kind": "lexical", "pattern": pat }));
-                } else {
-                    kept.push(Value::String(pat));
-                }
-                continue;
-            }
-            let Some(obj) = q.as_object_mut() else {
-                kept.push(q);
-                continue;
-            };
+    append_git_args(args)?;
+    prepare_queries(args, QuerySource::Sdk, |_, q| {
+        if let Value::String(pat) = q
+            && !pat.trim().is_empty()
+        {
+            *q = json!({ "kind": "lexical", "pattern": std::mem::take(pat) });
+        } else if let Some(obj) = q.as_object_mut() {
             strip_sandbox_non_query_keys(obj);
-            if !obj.contains_key("kind") {
-                let has_pat = obj.get("pattern").is_some_and(Value::is_string)
-                    || obj.get("query").is_some_and(Value::is_string);
-                let has_lang = obj.contains_key("lang") || obj.contains_key("language");
-                let has_git_cmd = ["args", "cmd", "command"]
-                    .iter()
-                    .any(|k| obj.get(*k).is_some_and(Value::is_string));
-                if obj.contains_key("spill_id") {
-                    obj.insert("kind".into(), Value::String("spill".into()));
-                } else if has_pat && has_lang {
-                    obj.insert("kind".into(), Value::String("ast".into()));
-                } else if has_pat && !has_git_cmd {
-                    obj.insert("kind".into(), Value::String("lexical".into()));
-                } else if has_git_cmd && !has_pat {
-                    obj.insert("kind".into(), Value::String("git".into()));
-                } else if obj.contains_key("paths") && !has_pat {
-                    obj.insert("kind".into(), Value::String("outline".into()));
-                }
-            }
-            let kind = obj
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if matches!(
-                kind.as_str(),
-                "read_files" | "read_file" | "file" | "read" | "slice" | "read_slices"
-            ) {
-                take_json_alias(obj, "path", "file");
-                take_json_alias(obj, "start_line", "start");
-                take_json_alias(obj, "end_line", "end");
-                let fresh_flag = obj.get("fresh").and_then(Value::as_bool).unwrap_or(false);
-                let has_slice_opts = obj.contains_key("start_line")
-                    || obj.contains_key("end_line")
-                    || obj.contains_key("symbol");
-                let has_multi_paths = ["paths", "files", "read_files"]
-                    .iter()
-                    .any(|k| obj.get(*k).is_some_and(Value::is_array));
-                if has_slice_opts && !has_multi_paths {
-                    let mut sobj = Map::new();
-                    for k in ["path", "start_line", "end_line", "symbol", "fresh"] {
-                        if let Some(v) = obj.get(k) {
-                            sobj.insert(k.into(), v.clone());
-                        }
-                    }
-                    lifted_slices.push(Value::Object(sobj));
-                } else {
-                    let mut push_spec = |raw: &str| {
-                        let s = raw.trim();
-                        if s.is_empty() {
-                            return;
-                        }
-                        let spec = if fresh_flag && !s.contains("?fresh") && !s.contains("&fresh") {
-                            format!("{s}?fresh")
-                        } else {
-                            s.to_string()
-                        };
-                        lifted_files.push(Value::String(spec));
-                    };
-                    if let Some(p) = obj.get("path").and_then(Value::as_str) {
-                        push_spec(p);
-                    }
-                    for key in ["paths", "files", "read_files"] {
-                        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
-                            for item in arr {
-                                if let Some(p) = item.as_str() {
-                                    push_spec(p);
-                                }
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            match kind.as_str() {
-                "lexical" | "regex" | "ast" | "files" => {
-                    take_json_alias(obj, "pattern", "query");
-                    take_json_alias(obj, "pattern", "args");
-                    take_json_alias(obj, "max_results", "limit");
-                    take_json_alias(obj, "path", "file");
-                    take_json_alias(obj, "path", "dir");
-                    if kind == "ast" {
-                        take_json_alias(obj, "lang", "language");
-                    }
-                    if obj.contains_key("pattern") {
-                        obj.remove("args");
-                    }
-                    if kind == "files" && !obj.contains_key("pattern") {
-                        obj.insert("pattern".into(), Value::String("*".into()));
-                    }
-                    if !obj.contains_key("path") {
-                        let single = match obj.get("paths") {
-                            Some(Value::Array(a)) if a.len() == 1 => {
-                                a[0].as_str().map(str::to_string)
-                            }
-                            _ => None,
-                        };
-                        if let Some(p) = single {
-                            obj.remove("paths");
-                            obj.insert("path".into(), Value::String(p));
-                        }
-                    }
-                    if kind == "ast"
-                        && obj
-                            .get("pattern")
-                            .and_then(Value::as_str)
-                            .is_none_or(|s| s.trim().is_empty())
-                        && let Some(p) = obj
-                            .get("path")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    {
-                        obj.clear();
-                        obj.insert("kind".into(), Value::String("outline".into()));
-                        obj.insert("paths".into(), json!([p]));
-                    }
-                }
-                "git" => {
-                    take_json_alias(obj, "args", "query");
-                    take_json_alias(obj, "args", "pattern");
-                    take_json_alias(obj, "args", "cmd");
-                    take_json_alias(obj, "args", "command");
-                    obj.remove("max_results");
-                    obj.remove("limit");
-                }
-                "outline" => {
-                    if obj.get("paths").is_some_and(Value::is_null) {
-                        obj.remove("paths");
-                    }
-                    if let Some(Value::String(p)) = obj.get("paths").cloned() {
-                        obj.insert("paths".into(), json!([p]));
-                    }
-                    if obj.get("files").is_some_and(Value::is_array) {
-                        take_json_alias(obj, "paths", "files");
-                    }
-                    for key in ["path", "file"] {
-                        if obj.get(key).is_some_and(Value::is_string)
-                            && let Some(Value::String(p)) = obj.remove(key)
-                            && let Value::Array(a) = obj
-                                .entry("paths")
-                                .or_insert_with(|| Value::Array(Vec::new()))
-                            && !a.iter().any(|x| x.as_str() == Some(p.as_str()))
-                        {
-                            a.push(Value::String(p));
-                        }
-                    }
-                    obj.remove("max_results");
-                    obj.remove("limit");
-                }
-                "spill" => {
-                    take_json_alias(obj, "spill_id", "id");
-                    take_json_alias(obj, "query", "pattern");
-                    take_json_alias(obj, "limit", "max_results");
-                }
-                _ => {}
-            }
-            kept.push(q);
+            normalize_query(obj, QuerySource::Sdk);
         }
-        *queries = kept;
-        let queries_empty = queries.is_empty();
-        if !lifted_files.is_empty()
-            && let Value::Array(rf) = args
-                .entry("read_files")
-                .or_insert_with(|| Value::Array(Vec::new()))
-        {
-            rf.extend(lifted_files);
-        }
-        if !lifted_slices.is_empty()
-            && let Value::Array(rs) = args
-                .entry("read_slices")
-                .or_insert_with(|| Value::Array(Vec::new()))
-        {
-            rs.extend(lifted_slices);
-        }
-        if queries_empty {
-            args.remove("queries");
-        }
-    }
-
-    if let Some(Value::Bool(true)) = args.remove("fresh") {
-        if let Some(Value::Array(rf)) = args.get_mut("read_files") {
-            for item in rf.iter_mut() {
-                if let Value::String(s) = item
-                    && !s.contains("?fresh")
-                    && !s.contains("&fresh")
-                {
-                    s.push_str("?fresh");
-                }
-            }
-        }
-        if let Some(Value::Array(rs)) = args.get_mut("read_slices") {
-            for item in rs.iter_mut() {
-                if let Some(sobj) = item.as_object_mut() {
-                    sobj.entry("fresh").or_insert(Value::Bool(true));
-                }
-            }
-        }
-    }
-
+        Ok(())
+    })?;
     if let Some(Value::Array(slices)) = args.get_mut("read_slices") {
         for s in slices.iter_mut() {
             if let Some(sobj) = s.as_object_mut() {
@@ -549,43 +186,15 @@ fn normalize_sandbox_explore_value(val: &mut serde_json::Value) {
             }
         }
     }
+    Ok(())
 }
 
 fn normalize_sandbox_impact_value(val: &mut serde_json::Value) {
-    use serde_json::{Value, json};
-
     let Some(args) = val.as_object_mut() else {
         return;
     };
     strip_sandbox_non_query_keys(args);
-    for (canon, singular, array_aliases) in [
-        ("symbols", &["symbol", "sym"][..], &[][..]),
-        ("paths", &["path", "file"][..], &["files"][..]),
-    ] {
-        if args.get(canon).is_some_and(Value::is_null) {
-            args.remove(canon);
-        }
-        if let Some(Value::String(s)) = args.get(canon).cloned() {
-            args.insert(canon.into(), json!([s]));
-        }
-        for &alias in array_aliases {
-            if args.get(alias).is_some_and(Value::is_array) {
-                take_json_alias(args, canon, alias);
-            }
-        }
-        for &alias in singular {
-            if args.get(alias).is_some_and(Value::is_string)
-                && let Some(Value::String(s)) = args.remove(alias)
-                && let Value::Array(arr) = args
-                    .entry(canon)
-                    .or_insert_with(|| Value::Array(Vec::new()))
-                && !arr.iter().any(|x| x.as_str() == Some(s.as_str()))
-            {
-                arr.push(Value::String(s));
-            }
-        }
-    }
-    take_json_alias(args, "var", "variable");
+    normalize_impact_args(args, QuerySource::Sdk);
 }
 
 pub(crate) fn limit_response(resp: &mut CodeModeResponse, max_output: usize) {
@@ -600,17 +209,17 @@ pub(crate) fn failure_response(
     status: CodeModeStatus,
     message: &str,
 ) -> CodeModeResponse {
-    let (error, truncated) = truncate_utf8(message, MAX_ERROR_BYTES);
+    let end = message.floor_char_boundary(MAX_ERROR_BYTES);
     CodeModeResponse {
         status,
         output: String::new(),
-        truncated,
+        truncated: end < message.len(),
         js_heap_peak_bytes: 0,
         managed_heap_peak_bytes: 0,
         rss_bytes: 0,
         duration_ms: started.elapsed().as_millis() as u64,
         sdk_calls: 0,
-        error: Some(error),
+        error: Some(message[..end].to_owned()),
     }
 }
 
@@ -674,54 +283,118 @@ pub struct WorkerEnvelope {
     pub request: CodeModeRequest,
 }
 
-#[derive(Clone)]
 struct SdkBridge {
     worktree_root: PathBuf,
     daemon_socket: Option<PathBuf>,
     db_path: Option<PathBuf>,
     deadline: Instant,
     cancel_flag: Arc<AtomicBool>,
-    sdk_calls: Arc<AtomicUsize>,
-    retained_native: Arc<Mutex<Vec<Vec<u8>>>>,
+    sdk_calls: AtomicUsize,
+    retained_native: Mutex<Vec<Vec<u8>>>,
+    eval_armed: AtomicBool,
+    interrupted: AtomicBool,
     counters: Arc<JsQuotaCounters>,
 }
 
+fn read_local_slice(
+    root: &std::path::Path,
+    req: &olem_proto::SliceRequest,
+) -> Result<Option<olem_proto::FileSliceResult>> {
+    let rel = &req.path;
+    anyhow::ensure!(
+        !olem_proto::is_drive_relative_path(rel),
+        "drive-relative path"
+    );
+    let path = olem_proto::try_normalize_canon_path(&root.join(rel))?;
+    anyhow::ensure!(
+        olem_proto::strip_prefix_platform(&path, root).is_some(),
+        "path escapes worktree root"
+    );
+    if is_sensitive_path(&path) {
+        return Ok(None);
+    }
+    let bytes = olem_proto::read_regular_file(&path)?;
+    let text = DecodedFile::decode_text(&bytes);
+    let offsets = olem_graph::outline::build_bounded_line_offsets(&text, usize::MAX)?;
+    let total_lines = offsets.len();
+    let (start_line, end_line) = if let Some(symbol) = req.symbol.as_deref() {
+        let grammar = GrammarId::from_path(&path);
+        if matches!(symbol, "imports" | "__imports__") {
+            olem_graph::find_import_block_span(grammar, &text)
+                .map_or((1, total_lines.min(15)), |span| {
+                    (span.start_line, span.end_line.min(total_lines))
+                })
+        } else {
+            let span = olem_graph::find_symbol_spans(grammar, &text, symbol)
+                .into_iter()
+                .next()
+                .with_context(|| format!("symbol '{symbol}' not found"))?;
+            let (_, start) = olem_graph::outline::leading_attributed_start_byte_with_offsets(
+                &text,
+                &offsets,
+                span.start_byte,
+            );
+            (start, span.end_line.min(total_lines))
+        }
+    } else {
+        req.check_start_line(total_lines)?;
+        let start = req.start_line.unwrap_or(1);
+        let last = if req.full {
+            total_lines
+        } else {
+            start.saturating_add(399)
+        };
+        (start, req.end_line.unwrap_or(last).min(total_lines))
+    };
+    let content = olem_firewall::ContextRedactor::redact_lines_in_memory(
+        rel, &text, &offsets, start_line, end_line,
+    );
+    Ok(Some(olem_proto::FileSliceResult {
+        path: rel.clone(),
+        start_line,
+        end_line,
+        total_lines,
+        content,
+        ..Default::default()
+    }))
+}
+
 impl SdkBridge {
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline || self.cancel_flag.load(Ordering::Acquire)
+    }
+
     fn bump_call(&self) -> Result<()> {
-        self.remaining_timeout()?;
+        self.check_deadline()?;
         self.sdk_calls.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    fn remaining_timeout(&self) -> Result<Duration> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
+    fn check_deadline(&self) -> Result<()> {
         anyhow::ensure!(
-            !remaining.is_zero() && !self.cancel_flag.load(Ordering::Acquire),
+            !self.expired(),
             "code_mode interrupted at absolute deadline"
         );
-        Ok(remaining)
+        Ok(())
     }
 
     fn send_daemon(&self, req: &DaemonRequest) -> Result<DaemonResponse> {
         let Some(ref sock) = self.daemon_socket else {
             anyhow::bail!("no daemon socket configured");
         };
-        self.remaining_timeout()?;
+        self.check_deadline()?;
         send_daemon_sync_cancellable(sock, req, self.deadline, Some(&self.cancel_flag))
     }
 
     fn explore_json(&self, req_json: &str) -> Result<String> {
-        let mut val: serde_json::Value = serde_json::from_str(req_json).map_err(|e| {
+        let invalid = |e| {
             anyhow::anyhow!(
                 "olem.explore expects a valid ExploreRequest JSON/object: {e}. {EXPLORE_USAGE_HINT}"
             )
-        })?;
-        normalize_sandbox_explore_value(&mut val);
-        let req: ExploreRequest = serde_json::from_value(val).map_err(|e| {
-            anyhow::anyhow!(
-                "olem.explore expects a valid ExploreRequest JSON/object: {e}. {EXPLORE_USAGE_HINT}"
-            )
-        })?;
+        };
+        let mut val = serde_json::from_str(req_json).map_err(invalid)?;
+        normalize_sandbox_explore_value(&mut val)?;
+        let req: ExploreRequest = serde_json::from_value(val).map_err(invalid)?;
         anyhow::ensure!(
             !req.queries.is_empty()
                 || !req.outline_paths.is_empty()
@@ -735,7 +408,20 @@ impl SdkBridge {
     fn explore_req(&self, mut req: ExploreRequest) -> Result<String> {
         self.bump_call()?;
         req.worktree_root = Some(self.worktree_root.clone());
-        validate_explore_bounds(&req)?;
+        for query in &req.queries {
+            if let ExploreQuery::Outline { paths } = query {
+                anyhow::ensure!(
+                    !paths.is_empty(),
+                    "outline query requires at least one path"
+                );
+            }
+        }
+        anyhow::ensure!(
+            req.checked_outline_paths()?
+                .all(|path| !path.trim().is_empty()),
+            "outline path must be non-empty"
+        );
+        let mut slices = req.checked_slices()?;
         if self.daemon_socket.is_some() {
             match self.send_daemon(&DaemonRequest::Explore(req))? {
                 DaemonResponse::Explore(resp) => return Ok(serde_json::to_string(&resp)?),
@@ -743,188 +429,43 @@ impl SdkBridge {
                 other => anyhow::bail!("unexpected daemon response: {other:?}"),
             }
         }
-        // In-process read-only fallback when invoked standalone without a daemon
-        let indexed: Vec<(usize, ExploreQuery)> = req
-            .queries
-            .iter()
-            .cloned()
-            .enumerate()
-            .filter(|(_, q)| {
-                !matches!(q, ExploreQuery::Outline { .. } | ExploreQuery::Spill { .. })
-            })
-            .collect();
-        let mut resp = execute_explore_indexed_cancellable(
+        let mut resp = execute_explore_cancellable(
             &self.worktree_root,
-            &indexed,
+            &req,
             Some(&self.cancel_flag),
+            Some(self.deadline),
         )?;
-        // Also handle outlines locally if requested
-        let mut outline_paths = req.outline_paths.clone();
-        for q in &req.queries {
-            if let ExploreQuery::Outline { paths } = q {
-                outline_paths.extend(paths.iter().cloned());
-            }
-        }
-        if !outline_paths.is_empty() {
-            let canon_root = fs::canonicalize(&self.worktree_root)
-                .unwrap_or_else(|_| self.worktree_root.clone());
-            let mut outlines = Vec::new();
-            for rel in outline_paths {
-                self.remaining_timeout()?;
-                let abs = canon_root.join(&rel);
-                let Ok(canon_abs) = fs::canonicalize(&abs) else {
-                    continue;
-                };
-                if !canon_abs.starts_with(&canon_root) || is_sensitive_path(&canon_abs) {
-                    continue;
-                }
-                if let Ok(bytes) = fs::read(&canon_abs) {
-                    let text = DecodedFile::decode_text(&bytes);
-                    outlines.push(extract_outline(
-                        &rel,
-                        GrammarId::from_path(&canon_abs),
-                        &text,
-                    ));
-                }
-            }
-            resp.results
-                .push(olem_proto::ExploreResultItem::Outlines { outlines });
-        }
-        // Also handle read_files / read_slices locally when invoked standalone without a daemon
-        if !req.read_files.is_empty() || !req.read_slices.is_empty() {
-            let canon_root = olem_proto::normalize_canon_path(&self.worktree_root);
-            let mut specs: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
-            for raw_spec in &req.read_files {
-                let trimmed = raw_spec.trim();
-                let no_q = trimmed
-                    .rsplit_once('?')
-                    .filter(|(p, _)| !p.is_empty() && !p.ends_with(r"\\") && !p.ends_with("//"))
-                    .map_or(trimmed, |(p, _)| p)
-                    .trim();
-                let (path_part, range_part) = no_q
-                    .rsplit_once(':')
-                    .filter(|(_, r)| {
-                        !r.is_empty() && r.chars().all(|c| c.is_ascii_digit() || c == '-')
-                    })
-                    .map_or((no_q, None), |(p, r)| (p, Some(r)));
-                let (s_opt, e_opt) = if let Some(r) = range_part {
-                    if let Some((a, b)) = r.split_once('-') {
-                        (a.parse::<usize>().ok(), b.parse::<usize>().ok())
-                    } else {
-                        let ln = r.parse::<usize>().ok();
-                        (ln, ln)
+        if !slices.is_empty() {
+            // Standalone calls have always returned read_files before read_slices.
+            slices.rotate_right(req.read_files.len());
+            let root = olem_proto::normalize_canon_path(&self.worktree_root);
+            let mut results = Vec::with_capacity(slices.len());
+            for slice in slices {
+                self.check_deadline()?;
+                match read_local_slice(&root, &slice) {
+                    Ok(Some(result)) => results.push(result),
+                    Ok(None) => {
+                        if !resp.redacted_paths.contains(&slice.path) {
+                            resp.redacted_paths.push(slice.path);
+                        }
                     }
-                } else {
-                    (None, None)
-                };
-                specs.push((path_part.to_string(), s_opt, e_opt));
-            }
-            for sr in &req.read_slices {
-                specs.push((sr.path.clone(), sr.start_line, sr.end_line));
-            }
-            let mut slices = Vec::new();
-            for (rel, start_opt, end_opt) in specs {
-                self.remaining_timeout()?;
-                if olem_proto::is_drive_relative_path(&rel) {
-                    continue;
-                }
-                let abs = canon_root.join(&rel);
-                let Ok(canon_abs) = olem_proto::try_normalize_canon_path(&abs) else {
-                    continue;
-                };
-                if olem_proto::strip_prefix_platform(&canon_abs, &canon_root).is_none() {
-                    continue;
-                }
-                if is_sensitive_path(&canon_abs) {
-                    if !resp.redacted_paths.contains(&rel) {
-                        resp.redacted_paths.push(rel);
-                    }
-                    continue;
-                }
-                if let Ok(bytes) = fs::read(&canon_abs) {
-                    let text = DecodedFile::decode_text(&bytes);
-                    let all_lines: Vec<&str> = text.lines().collect();
-                    let total_lines = all_lines.len();
-                    let start_l = start_opt.unwrap_or(1).max(1).min(total_lines.max(1));
-                    let end_l = end_opt
-                        .unwrap_or(total_lines.min(start_l.saturating_add(399)))
-                        .max(start_l)
-                        .min(total_lines);
-                    let content = if total_lines == 0 {
-                        String::new()
-                    } else {
-                        all_lines[(start_l - 1)..end_l]
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, line)| format!("{}|{line}", start_l + idx))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    };
-                    slices.push(olem_proto::FileSliceResult {
-                        path: rel,
-                        start_line: start_l,
-                        end_line: end_l,
-                        total_lines,
-                        cache_hit: false,
-                        saved_bytes: 0,
-                        content,
-                        rev: None,
-                        scope: None,
-                    });
+                    Err(err) => results.push(olem_proto::FileSliceResult {
+                        content: format!("[Error] {}: {err:#}", slice.path),
+                        path: slice.path,
+                        ..Default::default()
+                    }),
                 }
             }
-            if !slices.is_empty() {
+            if !results.is_empty() {
                 resp.results
-                    .push(olem_proto::ExploreResultItem::Slices { slices });
+                    .push(olem_proto::ExploreResultItem::Slices { slices: results });
             }
         }
         let mut context_redactor = olem_firewall::ContextRedactor::new();
         for item in &mut resp.results {
-            match item {
-                olem_proto::ExploreResultItem::Matches { matches, .. } => {
-                    for m in matches {
-                        let (redacted, changed) = olem_firewall::redact_secrets(&m.text);
-                        m.text = redacted;
-                        if changed == 0
-                            && let Some(safe) = context_redactor.redact_match(
-                                &self.worktree_root,
-                                &m.path,
-                                m.line,
-                                &m.text,
-                            )
-                        {
-                            m.text = safe;
-                        }
-                    }
-                }
-                olem_proto::ExploreResultItem::Slices { slices } => {
-                    for s in slices {
-                        let (redacted, _) = olem_firewall::redact_secrets_keep_lines(&s.content);
-                        s.content = redacted;
-                    }
-                }
-                olem_proto::ExploreResultItem::Outlines { outlines } => {
-                    for o in outlines {
-                        for sym in &mut o.symbols {
-                            let (redacted, _) = olem_firewall::redact_secrets(&sym.signature);
-                            sym.signature = redacted;
-                        }
-                    }
-                }
-                olem_proto::ExploreResultItem::Git { output, .. } => {
-                    let (redacted, _) = olem_firewall::redact_secrets(output);
-                    *output = redacted;
-                }
-                olem_proto::ExploreResultItem::Error { message, .. } => {
-                    let (redacted, _) = olem_firewall::redact_secrets(message);
-                    *message = redacted;
-                }
-                olem_proto::ExploreResultItem::Spilled { summary, .. } => {
-                    let (redacted, _) = olem_firewall::redact_secrets(summary);
-                    *summary = redacted;
-                }
-                _ => {}
-            }
+            self.check_deadline()?;
+            context_redactor
+                .redact_search_item(&self.worktree_root, item, |_, _| self.check_deadline())?;
         }
         Ok(serde_json::to_string(&resp)?)
     }
@@ -964,11 +505,9 @@ impl SdkBridge {
             ..Default::default()
         };
         anyhow::ensure!(
-            !req.outline_paths.is_empty()
-                && req.outline_paths.iter().all(|p| !p.trim().is_empty()),
+            !req.outline_paths.is_empty() && req.outline_paths.iter().all(|p| !p.trim().is_empty()),
             "olem.outline expects at least one relative file path"
         );
-        validate_explore_bounds(&req)?;
         self.explore_req(req)
     }
 
@@ -1012,21 +551,18 @@ impl SdkBridge {
             index_php_worktree,
         ];
         for indexer in indexers {
-            self.remaining_timeout()?;
-            if let Ok(snap) = indexer(&self.worktree_root, &wt.worktree_id)
-                && (!snap.edges.is_empty() || !snap.exports.is_empty())
-            {
+            self.check_deadline()?;
+            let snap = indexer(&self.worktree_root, &wt.worktree_id)?;
+            if !snap.edges.is_empty() || !snap.exports.is_empty() {
                 snaps.push(snap);
             }
         }
-        self.remaining_timeout()?;
-        if let Ok(Some(scip)) = index_external_scip_worktree(&self.worktree_root, &wt.worktree_id)
-            && !scip.edges.is_empty()
-        {
+        self.check_deadline()?;
+        if let Some(scip) = index_external_scip_worktree(&self.worktree_root, &wt.worktree_id)? {
             snaps.push(scip);
         }
-        self.remaining_timeout()?;
-        let resp = analyze_impact(ImpactInput {
+        self.check_deadline()?;
+        let mut resp = analyze_impact(ImpactInput {
             worktree_root: &self.worktree_root,
             snapshots: &snaps,
             prev_exports: &[],
@@ -1035,7 +571,6 @@ impl SdkBridge {
             line: req.line,
             var: req.var.as_deref(),
         })?;
-        let mut resp = resp;
         if let Some(ref mut sl) = resp.slice {
             redact_slice_lines(sl);
         }
@@ -1055,7 +590,7 @@ impl SdkBridge {
         if is_sensitive_path(&canon_abs) {
             anyhow::bail!("path '{path}' is blocked by sensitivity policy");
         }
-        let bytes = fs::read(&canon_abs)?;
+        let bytes = olem_proto::read_regular_file(&canon_abs)?;
         let text = DecodedFile::decode_text(&bytes);
         let grammar = GrammarId::from_path(&canon_abs);
         let mut sl = backward_slice(path, grammar, &text, line, var.as_deref())?;
@@ -1126,7 +661,7 @@ impl SdkBridge {
         let limit = self.counters.managed_limit;
 
         for _ in 0..repeat_mb.max(1) {
-            self.remaining_timeout()?;
+            self.check_deadline()?;
             if !self.counters.try_reserve_native(chunk_bytes) {
                 anyhow::bail!(
                     "OLEM_MANAGED_QUOTA_EXCEEDED: combined JS + native managed heap exceeded {limit} bytes"
@@ -1182,29 +717,10 @@ fn throw_js_error<'js>(ctx: &Ctx<'js>, msg: impl std::fmt::Display) -> JsError {
     )
 }
 
-#[inline]
-fn utf8_cut_len(s: &str, max_bytes: usize) -> (usize, bool) {
-    if s.len() <= max_bytes {
-        return (s.len(), false);
-    }
-    let mut cut = max_bytes;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    (cut, true)
-}
-
 fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) -> bool {
-    let (cut, truncated) = utf8_cut_len(s, max_bytes);
-    if truncated {
-        s.truncate(cut);
-    }
+    let truncated = s.len() > max_bytes;
+    s.truncate(s.floor_char_boundary(max_bytes));
     truncated
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
-    let (cut, truncated) = utf8_cut_len(s, max_bytes);
-    (s[..cut].to_string(), truncated)
 }
 
 // A private, captured-intrinsics serializer: never materialize the full JSON result.
@@ -1318,7 +834,8 @@ fn serialize_bounded<'js>(
         move |chunk: rquickjs::String<'js>| -> rquickjs::Result<bool> {
             let raw = chunk.to_string_lossy()?;
             let mut out = target.borrow_mut();
-            let (cut, truncated) = utf8_cut_len(&raw, limit.saturating_sub(out.0.len()));
+            let cut = raw.floor_char_boundary(limit.saturating_sub(out.0.len()));
+            let truncated = cut != raw.len();
             out.0.push_str(&raw[..cut]);
             out.1 |= truncated;
             Ok(!truncated)
@@ -1400,177 +917,50 @@ fn execute_worker_envelope_at(
     };
 
     let counters = JsQuotaCounters::new(js_quota, managed_quota);
-    let eval_armed = Arc::new(AtomicBool::new(false));
-    let coop_triggered = Arc::new(AtomicBool::new(false));
-    let sdk_calls = Arc::new(AtomicUsize::new(0));
-    let retained_native = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
-
-    let (status, output, truncated, error) = {
-        let rt_res = Runtime::new_with_alloc(QuotaRustAllocator::new(Arc::clone(&counters)));
-        match rt_res {
-            Err(e) => (
-                CodeModeStatus::RuntimeError,
-                String::new(),
-                false,
-                Some(format!("failed to initialize QuickJS runtime: {e}")),
-            ),
-            Ok(rt) => {
-                rt.set_max_stack_size(512 * 1024);
-                let cancel_for_ih = Arc::clone(&cancel_flag);
-                let eval_armed_for_ih = Arc::clone(&eval_armed);
-                let coop_for_ih = Arc::clone(&coop_triggered);
-                rt.set_interrupt_handler(Some(Box::new(move || {
-                    if eval_armed_for_ih.load(Ordering::Acquire)
-                        && (Instant::now() >= coop_deadline
-                            || cancel_for_ih.load(Ordering::Acquire))
-                    {
-                        coop_for_ih.store(true, Ordering::Release);
-                        true
-                    } else {
-                        false
-                    }
-                })));
-
-                let ctx_res = JsContext::full(&rt);
-                match ctx_res {
-                    Err(e) => (
-                        CodeModeStatus::RuntimeError,
-                        String::new(),
-                        false,
-                        Some(format!("failed to initialize fresh JS context: {e}")),
-                    ),
-                    Ok(ctx) => {
-                        let bridge = SdkBridge {
-                            worktree_root: envelope.worktree_root.clone(),
-                            daemon_socket: envelope.daemon_socket.clone(),
-                            db_path: envelope.db_path.clone(),
-                            deadline: coop_deadline,
-                            cancel_flag: Arc::clone(&cancel_flag),
-                            sdk_calls: Arc::clone(&sdk_calls),
-                            retained_native: Arc::clone(&retained_native),
-                            counters: Arc::clone(&counters),
-                        };
-
-                        ctx.with(|ctx| {
-                            // Bind strictly read-only `globalThis.olem` SDK and bounded in-memory `console`/`log` before arming interrupt handler
-                            let drain_logs = match install_readonly_sdk(&ctx, &bridge, max_output_bytes) {
-                                Ok(drain) => drain,
-                                Err(e) => {
-                                    return (
-                                        CodeModeStatus::RuntimeError,
-                                        String::new(),
-                                        false,
-                                        Some(format!("failed to install olem SDK: {e}")),
-                                    );
-                                }
-                            };
-
-                            if Instant::now() >= coop_deadline
-                                || cancel_flag.load(Ordering::Acquire)
-                            {
-                                return (
-                                    CodeModeStatus::TimedOutCooperative,
-                                    String::new(),
-                                    false,
-                                    Some("interrupted before script eval".to_string()),
-                                );
-                            }
-
-                            // Capture intrinsics before user code can replace them. Keep the
-                            // interrupt armed through serialization AND exception message getters.
-                            eval_armed.store(true, Ordering::Release);
-                            let serializer = match ctx.eval::<Function<'_>, _>(BOUNDED_SERIALIZER) {
-                                Ok(serializer) => serializer,
-                                Err(_) => {
-                                    return (
-                                        CodeModeStatus::RuntimeError,
-                                        String::new(),
-                                        false,
-                                        Some("failed to initialize bounded serializer".to_string()),
-                                    );
-                                }
-                            };
-                            let result =
-                                ctx.eval::<Value<'_>, _>(js_code.as_str())
-                                    .and_then(|value| {
-                                        if value.is_promise() {
-                                            return Err(throw_js_error(
-                                                &ctx,
-                                                "olem_code_mode is synchronous: return values directly, without Promise.all or async functions",
-                                            ));
-                                        }
-                                        let effective = if value.is_undefined() {
-                                            drain_logs.call::<_, Value<'_>>(())?
-                                        } else {
-                                            value
-                                        };
-                                        serialize_bounded(
-                                            &ctx,
-                                            &serializer,
-                                            effective,
-                                            max_output_bytes,
-                                            false,
-                                        )
-                                    });
-                            match result {
-                                Ok((out, trunc)) => (CodeModeStatus::Ok, out, trunc, None),
-                                Err(err) => {
-                                    let caught = ctx.catch();
-                                    let (err_msg, truncated) = serialize_bounded(
-                                        &ctx,
-                                        &serializer,
-                                        caught,
-                                        MAX_ERROR_BYTES,
-                                        true,
-                                    )
-                                    .unwrap_or_else(|_| (err.to_string(), false));
-                                    // Clear any secondary exception (e.g. a throwing message getter).
-                                    let _ = ctx.catch();
-                                    let status = if counters.is_managed_tripped()
-                                        || err_msg.contains("OLEM_MANAGED_QUOTA_EXCEEDED")
-                                    {
-                                        CodeModeStatus::ManagedQuotaExceeded
-                                    } else if counters.is_js_tripped() {
-                                        CodeModeStatus::JsQuotaExceeded
-                                    } else if coop_triggered.load(Ordering::Acquire) || expired() {
-                                        CodeModeStatus::TimedOutCooperative
-                                    } else {
-                                        CodeModeStatus::RuntimeError
-                                    };
-                                    (status, String::new(), truncated, Some(err_msg))
-                                }
-                            }
-                        })
-                    }
-                }
-            }
-        }
+    let bridge = Arc::new(SdkBridge {
+        worktree_root: envelope.worktree_root,
+        daemon_socket: envelope.daemon_socket,
+        db_path: envelope.db_path,
+        deadline: coop_deadline,
+        cancel_flag,
+        counters,
+        sdk_calls: AtomicUsize::new(0),
+        retained_native: Mutex::new(Vec::new()),
+        eval_armed: AtomicBool::new(false),
+        interrupted: AtomicBool::new(false),
+    });
+    let (output, truncated, error) = match run_script(&bridge, &js_code, max_output_bytes) {
+        Ok((output, truncated)) => (output, truncated, None),
+        Err((error, truncated)) => (String::new(), truncated, Some(error)),
     };
-
-    // Sample peak metrics and OS RSS BEFORE releasing buffers so JSON serialization succeeds cleanly!
-    let js_heap_peak_bytes = counters.js_peak_bytes();
-    let managed_heap_peak_bytes = counters.managed_peak_bytes();
-    let rss_bytes = current_process_rss_bytes();
-
-    retained_native.lock().clear();
-
+    let status = if bridge.counters.is_managed_tripped() {
+        CodeModeStatus::ManagedQuotaExceeded
+    } else if bridge.counters.is_js_tripped() {
+        CodeModeStatus::JsQuotaExceeded
+    } else if let Some(message) = &error {
+        if message.contains("OLEM_MANAGED_QUOTA_EXCEEDED") {
+            CodeModeStatus::ManagedQuotaExceeded
+        } else {
+            CodeModeStatus::RuntimeError
+        }
+    } else {
+        CodeModeStatus::Ok
+    };
+    // Measure RSS before dropping the retained native allocations.
     let mut response = CodeModeResponse {
         status,
         output,
         truncated,
-        js_heap_peak_bytes,
-        managed_heap_peak_bytes,
-        rss_bytes,
+        js_heap_peak_bytes: bridge.counters.js_peak_bytes(),
+        managed_heap_peak_bytes: bridge.counters.managed_peak_bytes(),
+        rss_bytes: current_process_rss_bytes(),
         duration_ms: started.elapsed().as_millis() as u64,
-        sdk_calls: sdk_calls.load(Ordering::Relaxed),
+        sdk_calls: bridge.sdk_calls.load(Ordering::Relaxed),
         error,
     };
-    if counters.is_managed_tripped() {
-        response.status = CodeModeStatus::ManagedQuotaExceeded;
-    } else if counters.is_js_tripped() {
-        response.status = CodeModeStatus::JsQuotaExceeded;
-    }
-    if expired() || coop_triggered.load(Ordering::Acquire) {
+    let interrupted = bridge.expired() || bridge.interrupted.load(Ordering::Acquire);
+    drop(bridge);
+    if interrupted {
         response.status = CodeModeStatus::TimedOutCooperative;
         response.output.clear();
         let detail = response
@@ -1582,17 +972,153 @@ fn execute_worker_envelope_at(
                     && !e.contains("code_mode interrupted at absolute deadline")
             })
             .map(|e| format!("interrupted at code_mode absolute deadline ({e})"));
-        response.error = Some(detail.unwrap_or_else(|| {
-            "interrupted at code_mode absolute deadline".to_string()
-        }));
+        response.error = Some(
+            detail.unwrap_or_else(|| "interrupted at code_mode absolute deadline".to_string()),
+        );
     }
     limit_response(&mut response, max_output_bytes);
     response
 }
 
-fn install_readonly_sdk<'js>(
+/// Both output and exceptions are bounded. Keep the truncation flag for either.
+fn run_script(
+    bridge: &Arc<SdkBridge>,
+    code: &str,
+    limit: usize,
+) -> Result<(String, bool), (String, bool)> {
+    let rt = Runtime::new_with_alloc(QuotaRustAllocator::new(Arc::clone(&bridge.counters)))
+        .map_err(|e| (format!("failed to initialize QuickJS runtime: {e}"), false))?;
+    rt.set_max_stack_size(512 * 1024);
+    let watch = Arc::clone(bridge);
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        let interrupt = watch.eval_armed.load(Ordering::Acquire) && watch.expired();
+        if interrupt {
+            watch.interrupted.store(true, Ordering::Release);
+        }
+        interrupt
+    })));
+    let ctx = JsContext::full(&rt)
+        .map_err(|e| (format!("failed to initialize fresh JS context: {e}"), false))?;
+    ctx.with(|ctx| {
+        let drain_logs = install_readonly_sdk(&ctx, bridge, limit)
+            .map_err(|e| (format!("failed to install olem SDK: {e}"), false))?;
+        if bridge.expired() {
+            return Err(("interrupted before script eval".into(), false));
+        }
+        // Capture intrinsics before user code and keep the interrupt armed
+        // through serialization and exception message getters.
+        bridge.eval_armed.store(true, Ordering::Release);
+        let serializer = ctx.eval::<Function<'_>, _>(BOUNDED_SERIALIZER)
+            .map_err(|_| ("failed to initialize bounded serializer".to_owned(), false))?;
+        ctx.eval::<Value<'_>, _>(code).and_then(|value| {
+            if value.is_promise() {
+                return Err(throw_js_error(
+                    &ctx,
+                    "olem_code_mode is synchronous: return values directly, without Promise.all or async functions",
+                ));
+            }
+            let value = if value.is_undefined() { drain_logs.call(())? } else { value };
+            serialize_bounded(&ctx, &serializer, value, limit, false)
+        }).map_err(|err| {
+            let caught = ctx.catch();
+            let error = serialize_bounded(&ctx, &serializer, caught, MAX_ERROR_BYTES, true)
+                .unwrap_or_else(|_| (err.to_string(), false));
+            // Clear any secondary exception from a throwing message getter.
+            let _ = ctx.catch();
+            error
+        })
+    })
+}
+
+fn sdk_result<'js>(ctx: &Ctx<'js>, result: Result<String>) -> rquickjs::Result<Value<'js>> {
+    let json = result.map_err(|e| throw_js_error(ctx, e))?;
+    ctx.json_parse(json)
+}
+
+fn sdk_slice<'js>(
     ctx: &Ctx<'js>,
     bridge: &SdkBridge,
+    arg1: Value<'js>,
+    arg2: Opt<Value<'js>>,
+    arg3: Opt<Value<'js>>,
+) -> rquickjs::Result<Value<'js>> {
+    let val_as_usize = |v: &Value<'js>| -> Option<usize> {
+        if let Some(i) = v.as_int() {
+            usize::try_from(i).ok()
+        } else if let Some(f) = v.as_float() {
+            (f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= usize::MAX as f64)
+                .then_some(f as usize)
+        } else {
+            None
+        }
+    };
+    if arg1.is_object() {
+        let raw = value_to_json_string(ctx, arg1)?;
+        let mut val: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| throw_js_error(ctx, format!("invalid olem.slice object: {e}")))?;
+        if let Some(obj) = val.as_object_mut() {
+            normalize_sandbox_slice_obj(obj);
+        }
+        let sr: olem_proto::SliceRequest = serde_json::from_value(val)
+            .map_err(|e| throw_js_error(ctx, format!("invalid olem.slice object: {e}")))?;
+        let req = ExploreRequest {
+            read_slices: vec![sr],
+            ..Default::default()
+        };
+        return sdk_result(ctx, bridge.explore_req(req));
+    }
+    let Some(s1) = arg1.as_string() else {
+        return Err(throw_js_error(
+            ctx,
+            "olem.slice expects (path, startLine, endLine), (path, line, var?), ('path:start-end'), or ({path, start_line, end_line})",
+        ));
+    };
+    let path = s1.to_string()?;
+    let arg2_val = arg2.0.filter(|v| !v.is_undefined() && !v.is_null());
+    let arg3_val = arg3.0.filter(|v| !v.is_undefined() && !v.is_null());
+    let Some(v2) = arg2_val else {
+        let req = ExploreRequest {
+            read_files: vec![path],
+            ..Default::default()
+        };
+        return sdk_result(ctx, bridge.explore_req(req));
+    };
+    let Some(line_or_start) = val_as_usize(&v2) else {
+        return Err(throw_js_error(
+            ctx,
+            "olem.slice expects a line number as its second argument",
+        ));
+    };
+    if let Some(v3) = arg3_val {
+        if let Some(end_line) = val_as_usize(&v3) {
+            let req = ExploreRequest {
+                read_slices: vec![olem_proto::SliceRequest {
+                    path,
+                    start_line: Some(line_or_start),
+                    end_line: Some(end_line),
+                    symbol: None,
+                    fresh: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            return sdk_result(ctx, bridge.explore_req(req));
+        }
+        let Some(s3) = v3.as_string() else {
+            return Err(throw_js_error(
+                ctx,
+                "olem.slice third argument must be an end line number or variable name string",
+            ));
+        };
+        let var_name = s3.to_string()?;
+        return sdk_result(ctx, bridge.slice_json(&path, line_or_start, Some(var_name)));
+    }
+    sdk_result(ctx, bridge.slice_json(&path, line_or_start, None))
+}
+
+fn install_readonly_sdk<'js>(
+    ctx: &Ctx<'js>,
+    bridge: &Arc<SdkBridge>,
     max_output_bytes: usize,
 ) -> rquickjs::Result<Function<'js>> {
     let globals = ctx.globals();
@@ -1600,320 +1126,122 @@ fn install_readonly_sdk<'js>(
     let _ = globals.remove("eval");
 
     let olem = Object::new(ctx.clone())?;
-
-    {
-        let b = bridge.clone();
+    for name in ["explore", "search"] {
+        let b = Arc::clone(bridge);
         olem.set(
-            "explore",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, arg: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-                    let arg = arg.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-                    let raw = value_to_json_string(&ctx, arg)?;
-                    match b.explore_json(&raw) {
-                        Ok(resp) => ctx.json_parse(resp.as_str()),
-                        Err(e) => Err(throw_js_error(&ctx, e)),
-                    }
-                },
-            )?,
-        )?;
-    }
-    {
-        let b = bridge.clone();
-        olem.set(
-            "search",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, arg: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-                    let arg = arg.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-                    if let Some(s) = arg.as_string() {
-                        let pat = s.to_string()?;
-                        if pat.trim().is_empty() {
-                            return Err(throw_js_error(
-                                &ctx,
-                                format!(
-                                    "olem.search requires a non-empty pattern. {EXPLORE_USAGE_HINT}"
-                                ),
-                            ));
-                        }
-                        let req = ExploreRequest {
-                            queries: vec![ExploreQuery::Lexical {
-                                pattern: pat,
-                                path: None,
-                                glob: None,
-                                case_sensitive: None,
-                                word: None,
-                                output_mode: None,
-                                max_results: None,
-                            }],
-                            ..Default::default()
-                        };
-                        return match b.explore_req(req) {
-                            Ok(resp) => ctx.json_parse(resp.as_str()),
-                            Err(e) => Err(throw_js_error(&ctx, e)),
-                        };
-                    }
-                    let raw = value_to_json_string(&ctx, arg)?;
-                    match b.explore_json(&raw) {
-                        Ok(resp) => ctx.json_parse(resp.as_str()),
-                        Err(e) => Err(throw_js_error(&ctx, e)),
-                    }
-                },
-            )?,
-        )?;
-    }
-    {
-        let b = bridge.clone();
-        olem.set(
-            "astSearch",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      pattern: String,
-                      lang: Opt<String>,
-                      path: Opt<String>|
-                      -> rquickjs::Result<Value<'js>> {
-                    match b.ast_search_json(&pattern, lang.0, path.0) {
-                        Ok(resp) => ctx.json_parse(resp.as_str()),
-                        Err(e) => Err(throw_js_error(&ctx, e)),
-                    }
-                },
-            )?,
-        )?;
-    }
-    {
-        let b = bridge.clone();
-        olem.set(
-            "outline",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, paths: Value<'js>| -> rquickjs::Result<Value<'js>> {
-                    let raw = value_to_json_string(&ctx, paths)?;
-                    match b.outline_json(&raw) {
-                        Ok(resp) => ctx.json_parse(resp.as_str()),
-                        Err(e) => Err(throw_js_error(&ctx, e)),
-                    }
-                },
-            )?,
-        )?;
-    }
-    {
-        let b = bridge.clone();
-        olem.set(
-            "callers",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, arg: Value<'js>| -> rquickjs::Result<Value<'js>> {
-                    let raw = value_to_json_string(&ctx, arg)?;
-                    match b.callers_json(&raw) {
-                        Ok(resp) => ctx.json_parse(resp.as_str()),
-                        Err(e) => Err(throw_js_error(&ctx, e)),
-                    }
-                },
-            )?,
-        )?;
-    }
-    {
-        let b = bridge.clone();
-        olem.set(
-            "slice",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      arg1: Value<'js>,
-                      arg2: Opt<Value<'js>>,
-                      arg3: Opt<Value<'js>>|
-                      -> rquickjs::Result<Value<'js>> {
-                    let val_as_usize = |v: &Value<'js>| -> Option<usize> {
-                        if let Some(i) = v.as_int() {
-                            usize::try_from(i).ok()
-                        } else if let Some(f) = v.as_float() {
-                            (f.is_finite()
-                                && f >= 0.0
-                                && f.fract() == 0.0
-                                && f <= usize::MAX as f64)
-                                .then_some(f as usize)
-                        } else {
-                            None
-                        }
-                    };
-                    if arg1.is_object() {
-                        let raw = value_to_json_string(&ctx, arg1)?;
-                        let mut val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-                            throw_js_error(&ctx, format!("invalid olem.slice object: {e}"))
-                        })?;
-                        if let Some(obj) = val.as_object_mut() {
-                            normalize_sandbox_slice_obj(obj);
-                        }
-                        let sr: olem_proto::SliceRequest = serde_json::from_value(val)
-                            .map_err(|e| throw_js_error(&ctx, format!("invalid olem.slice object: {e}")))?;
-                        let req = ExploreRequest {
-                            read_slices: vec![sr],
-                            ..Default::default()
-                        };
-                        return match b.explore_req(req) {
-                            Ok(resp) => ctx.json_parse(resp.as_str()),
-                            Err(e) => Err(throw_js_error(&ctx, e)),
-                        };
-                    }
-                    let Some(s1) = arg1.as_string() else {
+            name,
+            Func::from(move |ctx: Ctx<'js>, arg: Opt<Value<'js>>| {
+                let arg = arg.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+                // Search treats any string as a literal, even if it looks like JSON.
+                let raw = if name == "search"
+                    && let Some(s) = arg.as_string()
+                {
+                    let pattern = s.to_string()?;
+                    if pattern.trim().is_empty() {
                         return Err(throw_js_error(
                             &ctx,
-                            "olem.slice expects (path, startLine, endLine), (path, line, var?), ('path:start-end'), or ({path, start_line, end_line})",
+                            format!(
+                                "olem.search requires a non-empty pattern. {EXPLORE_USAGE_HINT}"
+                            ),
                         ));
-                    };
-                    let path = s1.to_string()?;
-                    let arg2_val = arg2
-                        .0
-                        .filter(|v| !v.is_undefined() && !v.is_null());
-                    let arg3_val = arg3
-                        .0
-                        .filter(|v| !v.is_undefined() && !v.is_null());
-                    let Some(v2) = arg2_val else {
-                        let req = ExploreRequest {
-                            read_files: vec![path],
-                            ..Default::default()
-                        };
-                        return match b.explore_req(req) {
-                            Ok(resp) => ctx.json_parse(resp.as_str()),
-                            Err(e) => Err(throw_js_error(&ctx, e)),
-                        };
-                    };
-                    let Some(line_or_start) = val_as_usize(&v2) else {
-                        return Err(throw_js_error(
-                            &ctx,
-                            "olem.slice expects a line number as its second argument",
-                        ));
-                    };
-                    if let Some(v3) = arg3_val {
-                        if let Some(end_line) = val_as_usize(&v3) {
-                            let req = ExploreRequest {
-                                read_slices: vec![olem_proto::SliceRequest {
-                                    path,
-                                    start_line: Some(line_or_start),
-                                    end_line: Some(end_line),
-                                    symbol: None,
-                                    fresh: false,
-                                    ..Default::default()
-                                }],
-                                ..Default::default()
-                            };
-                            return match b.explore_req(req) {
-                                Ok(resp) => ctx.json_parse(resp.as_str()),
-                                Err(e) => Err(throw_js_error(&ctx, e)),
-                            };
-                        }
-                        let Some(s3) = v3.as_string() else {
-                            return Err(throw_js_error(
-                                &ctx,
-                                "olem.slice third argument must be an end line number or variable name string",
-                            ));
-                        };
-                        let var_name = s3.to_string()?;
-                        return match b.slice_json(&path, line_or_start, Some(var_name)) {
-                            Ok(resp) => ctx.json_parse(resp.as_str()),
-                            Err(e) => Err(throw_js_error(&ctx, e)),
-                        };
                     }
-                    match b.slice_json(&path, line_or_start, None) {
-                        Ok(resp) => ctx.json_parse(resp.as_str()),
-                        Err(e) => Err(throw_js_error(&ctx, e)),
-                    }
-                },
-            )?,
-        )?;
-    }
-    {
-        let b = bridge.clone();
-        olem.set(
-            "read",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, arg: Value<'js>| -> rquickjs::Result<Value<'js>> {
-                    let read_files: Vec<String> = if let Some(s) = arg.as_string() {
-                        vec![s.to_string()?]
-                    } else {
-                        let raw = value_to_json_string(&ctx, arg)?;
-                        serde_json::from_str(&raw).map_err(|e| {
-                            throw_js_error(&ctx, format!("olem.read expects a path string or array of paths: {e}"))
-                        })?
-                    };
-                    let req = ExploreRequest {
-                        read_files,
-                        ..Default::default()
-                    };
-                    match b.explore_req(req) {
-                        Ok(resp) => ctx.json_parse(resp.as_str()),
-                        Err(e) => Err(throw_js_error(&ctx, e)),
-                    }
-                },
-            )?,
-        )?;
-    }
-    {
-        let b = bridge.clone();
-        olem.set(
-            "cochange",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, arg: Value<'js>| -> rquickjs::Result<Value<'js>> {
-                    let raw = value_to_json_string(&ctx, arg)?;
-                    match b.cochange_json(&raw) {
-                        Ok(resp) => ctx.json_parse(resp.as_str()),
-                        Err(e) => Err(throw_js_error(&ctx, e)),
-                    }
-                },
-            )?,
-        )?;
-    }
-    {
-        let b = bridge.clone();
-        olem.set(
-            "querySpill",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      spill_id: String,
-                      query: Opt<String>,
-                      offset: Opt<usize>,
-                      limit: Opt<usize>|
-                      -> rquickjs::Result<Value<'js>> {
-                    match b.query_spill_json(&spill_id, query.0, offset.0, limit.0) {
-                        Ok(resp) => ctx.json_parse(resp.as_str()),
-                        Err(e) => Err(throw_js_error(&ctx, e)),
-                    }
-                },
-            )?,
+                    serde_json::to_string(&pattern).map_err(|e| throw_js_error(&ctx, e))?
+                } else {
+                    value_to_json_string(&ctx, arg)?
+                };
+                sdk_result(&ctx, b.explore_json(&raw))
+            }),
         )?;
     }
 
-    // Env-gated test hooks for managed-quota and 650ms hard-SIGKILL verification (not exposed to normal scripts)
+    let b = Arc::clone(bridge);
+    olem.set(
+        "astSearch",
+        Func::from(
+            move |ctx: Ctx<'js>, pattern: String, lang: Opt<String>, path: Opt<String>| {
+                sdk_result(&ctx, b.ast_search_json(&pattern, lang.0, path.0))
+            },
+        ),
+    )?;
+
+    let json_call = |call: fn(&SdkBridge, &str) -> Result<String>| {
+        let b = Arc::clone(bridge);
+        Func::from(move |ctx: Ctx<'js>, arg: Value<'js>| {
+            let raw = value_to_json_string(&ctx, arg)?;
+            sdk_result(&ctx, call(&b, &raw))
+        })
+    };
+    olem.set("outline", json_call(SdkBridge::outline_json))?;
+    olem.set("callers", json_call(SdkBridge::callers_json))?;
+
+    let b = Arc::clone(bridge);
+    olem.set(
+        "slice",
+        Func::from(
+            move |ctx: Ctx<'js>,
+                  first: Value<'js>,
+                  second: Opt<Value<'js>>,
+                  third: Opt<Value<'js>>| { sdk_slice(&ctx, &b, first, second, third) },
+        ),
+    )?;
+
+    let b = Arc::clone(bridge);
+    olem.set(
+        "read",
+        Func::from(move |ctx: Ctx<'js>, arg: Value<'js>| {
+            let read_files = if let Some(s) = arg.as_string() {
+                vec![s.to_string()?]
+            } else {
+                let raw = value_to_json_string(&ctx, arg)?;
+                serde_json::from_str(&raw).map_err(|e| {
+                    throw_js_error(
+                        &ctx,
+                        format!("olem.read expects a path string or array of paths: {e}"),
+                    )
+                })?
+            };
+            sdk_result(
+                &ctx,
+                b.explore_req(ExploreRequest {
+                    read_files,
+                    ..Default::default()
+                }),
+            )
+        }),
+    )?;
+
+    olem.set("cochange", json_call(SdkBridge::cochange_json))?;
+    let b = Arc::clone(bridge);
+    olem.set(
+        "querySpill",
+        Func::from(
+            move |ctx: Ctx<'js>,
+                  id: String,
+                  query: Opt<String>,
+                  offset: Opt<usize>,
+                  limit: Opt<usize>| {
+                sdk_result(&ctx, b.query_spill_json(&id, query.0, offset.0, limit.0))
+            },
+        ),
+    )?;
+
+    // Only the quota and process termination tests can request these hooks.
     if std::env::var("OLEM_SANDBOX_TEST_HOOKS").ok().as_deref() == Some("1") {
-        let b = bridge.clone();
+        let b = Arc::clone(bridge);
         olem.set(
             "retainNativeParse",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      source: String,
-                      repeat_mb: Opt<usize>|
-                      -> rquickjs::Result<usize> {
-                    match b.retain_native_parse(&source, repeat_mb.0.unwrap_or(1)) {
-                        Ok(n) => Ok(n),
-                        Err(e) => Err(throw_js_error(&ctx, e)),
-                    }
+            Func::from(
+                move |ctx: Ctx<'js>, source: String, repeat_mb: Opt<usize>| {
+                    b.retain_native_parse(&source, repeat_mb.0.unwrap_or(1))
+                        .map_err(|e| throw_js_error(&ctx, e))
                 },
-            )?,
+            ),
         )?;
         olem.set(
             "__testNativeBlock",
-            Function::new(ctx.clone(), move |ms: u64| -> rquickjs::Result<()> {
-                std::thread::sleep(Duration::from_millis(ms));
-                Ok(())
-            })?,
+            Func::from(|ms: u64| std::thread::sleep(Duration::from_millis(ms))),
         )?;
     }
-
     globals.set("olem", olem)?;
     // Freeze `olem` object so user scripts cannot mutate or tamper with SDK handles
     let _: Value<'_> = ctx.eval("Object.freeze(globalThis.olem);")?;
@@ -1957,6 +1285,23 @@ fn install_readonly_sdk<'js>(
     ctx.eval::<Function<'js>, _>(console_init.as_str())
 }
 
+fn prepare_worker(reader: &mut impl BufRead) -> Result<WorkerEnvelope> {
+    let envelope = read_envelope(reader)?;
+    // Change directory before the sandbox removes access to the caller's home.
+    std::env::set_current_dir(&envelope.worktree_root)
+        .with_context(|| format!("stage=worker_cwd root={}", envelope.worktree_root.display()))?;
+    #[cfg(target_os = "macos")]
+    if std::env::var("OLEM_DISABLE_WORKER_SANDBOX").ok().as_deref() != Some("1") {
+        crate::supervisor::apply_macos_worker_seatbelt(
+            &envelope.worktree_root,
+            envelope.daemon_socket.as_deref(),
+            envelope.db_path.as_deref(),
+        )
+        .context("stage=worker_sandbox backend=seatbelt")?;
+    }
+    Ok(envelope)
+}
+
 /// Entrypoint for the hidden `olem __code-mode-worker` subprocess.
 /// Reads 1 JSON line `WorkerEnvelope` from stdin, watches stdin EOF for supervisor-triggered
 /// cooperative cancellation, executes in an isolated `Runtime::new_with_alloc`, and writes 1 JSON
@@ -1965,27 +1310,14 @@ pub fn run_worker_stdio() -> Result<()> {
     let started = Instant::now();
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin);
-    let envelope = match read_envelope(&mut reader) {
+    let envelope = match prepare_worker(&mut reader) {
         Ok(envelope) => envelope,
         Err(error) => {
             let response =
-                failure_response(started, CodeModeStatus::RuntimeError, &error.to_string());
+                failure_response(started, CodeModeStatus::RuntimeError, &format!("{error:#}"));
             return write_worker_response(&response);
         }
     };
-
-    // Pin worker CWD to `worktree_root` BEFORE entering OS sandbox so `std::env::current_dir()`
-    // never hits `EPERM` when the parent process started from an unallowed `$HOME` directory.
-    let _ = std::env::set_current_dir(&envelope.worktree_root);
-
-    #[cfg(target_os = "macos")]
-    if std::env::var("OLEM_DISABLE_WORKER_SANDBOX").ok().as_deref() != Some("1") {
-        crate::supervisor::apply_macos_worker_seatbelt(
-            &envelope.worktree_root,
-            envelope.daemon_socket.as_deref(),
-            envelope.db_path.as_deref(),
-        );
-    }
 
     // Background watcher: when parent supervisor drops child stdin at `coop_timeout_ms`,
     // `read` returns 0 (EOF) immediately and flips `cancel_flag`!
@@ -2014,21 +1346,38 @@ fn write_worker_response(resp: &CodeModeResponse) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use olem_proto::{MAX_EXPLORE_OUTLINES, TempDirGuard};
+    use std::path::Path;
 
-    fn envelope(code: &str) -> WorkerEnvelope {
+    fn worker_request(root: &Path, code: &str) -> WorkerEnvelope {
         WorkerEnvelope {
-            worktree_root: PathBuf::from("."),
+            worktree_root: root.to_owned(),
             daemon_socket: None,
             db_path: None,
             started_at_epoch_ms: None,
             remaining_coop_ms: None,
             request: CodeModeRequest {
                 code: code.to_owned(),
-                coop_timeout_ms: Some(3000),
-                kill_timeout_ms: Some(3500),
                 ..Default::default()
             },
         }
+    }
+
+    fn envelope(code: &str) -> WorkerEnvelope {
+        let mut job = worker_request(Path::new("."), code);
+        job.request.coop_timeout_ms = Some(3000);
+        job.request.kill_timeout_ms = Some(3500);
+        job
+    }
+
+    fn python_project() -> TempDirGuard {
+        let dir = TempDirGuard::new("olem-worker").unwrap();
+        fs::write(
+            dir.path().join("demo.py"),
+            "BONUS_RATE = 1.5\ndef calc(x):\n    return x * BONUS_RATE\n",
+        )
+        .unwrap();
+        dir
     }
 
     #[test]
@@ -2221,39 +1570,84 @@ mod tests {
     }
 
     #[test]
-    fn olem_search_alias_works_for_string_and_object_queries() {
-        let dir = std::env::temp_dir().join(format!(
-            "olem-search-alias-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-        std::fs::write(dir.join("demo.py"), "BONUS_RATE = 2\n").unwrap();
-        let make = |code: &str| WorkerEnvelope {
-            worktree_root: dir.clone(),
-            daemon_socket: None,
-            db_path: None,
-            started_at_epoch_ms: None,
-            remaining_coop_ms: None,
-            request: CodeModeRequest {
-                code: code.to_owned(),
-                coop_timeout_ms: Some(15_000),
-                kill_timeout_ms: Some(16_000),
-                ..Default::default()
-            },
-        };
-        let r1 = execute_worker_envelope(make("olem.search('BONUS_RATE')"), false, None);
-        assert_eq!(r1.status, CodeModeStatus::Ok, "{r1:?}");
-        assert!(r1.output.contains("demo.py"), "{}", r1.output);
-        let r2 = execute_worker_envelope(
-            make("return olem.search({ pattern: 'BONUS_RATE' });"),
+    fn explore_cannot_drop_a_malformed_git_request_from_a_read_batch() {
+        let response = execute_worker_envelope(
+            envelope("return olem.explore({read_files:['Cargo.toml'], git_args:['status']});"),
             false,
             None,
         );
+        assert_eq!(
+            response.status,
+            CodeModeStatus::RuntimeError,
+            "{response:?}"
+        );
+        assert!(response.error.unwrap().contains("git_args"));
+    }
+
+    #[test]
+    fn read_batch_rejects_an_invalid_member_before_returning_partial_data() {
+        let response = execute_worker_envelope(
+            envelope("return olem.explore({queries:[{kind:'read',paths:['Cargo.toml',null]}]});"),
+            false,
+            None,
+        );
+        assert_eq!(
+            response.status,
+            CodeModeStatus::RuntimeError,
+            "{response:?}"
+        );
+        assert!(
+            response
+                .error
+                .unwrap()
+                .contains("queries[0] file at index 1")
+        );
+    }
+
+    #[test]
+    fn standalone_reads_report_missing_inputs_and_redact_partial_secrets() {
+        let dir = TempDirGuard::new("olem-sdk-read").unwrap();
+        let root = dir.path();
+        fs::write(root.join("lib.rs"), "fn skip() {}\nfn wanted() {}\n").unwrap();
+        fs::write(root.join("long.txt"), "x\n".repeat(401)).unwrap();
+        fs::write(
+            root.join("notes.txt"),
+            "-----BEGIN PRIVATE KEY-----\nABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789+/\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let mut job = envelope(
+            r#"return olem.explore({outline_paths:['missing.rs'], read_files:['lib.rs#wanted','notes.txt:2-2','absent.txt','lib.rs:3-4','long.txt?full']});"#,
+        );
+        job.worktree_root = root.to_path_buf();
+        let result = execute_worker_envelope(job, false, None);
+        fs::remove_dir_all(dir.keep()).unwrap();
+        assert_eq!(result.status, CodeModeStatus::Ok, "{result:?}");
+        assert!(result.output.contains("missing.rs"), "{}", result.output);
+        assert!(result.output.contains("absent.txt"), "{}", result.output);
+        assert!(result.output.contains("2|fn wanted()"));
+        assert!(result.output.contains("start_line=3 is past EOF"));
+        assert!(result.output.contains("401|x"));
+        assert!(!result.output.contains("fn skip()"));
+        assert!(!result.output.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+        assert!(result.output.contains(olem_firewall::REDACTED_MARKER));
+    }
+
+    #[test]
+    fn olem_search_alias_works_for_string_and_object_queries() {
+        let project = TempDirGuard::new("olem-search-alias").unwrap();
+        let dir = project.path().canonicalize().unwrap();
+        fs::create_dir(dir.join(".git")).unwrap();
+        fs::write(dir.join("demo.py"), "BONUS_RATE = 2\n").unwrap();
+        let run = |code: &str| {
+            let mut job = worker_request(&dir, code);
+            job.request.coop_timeout_ms = Some(15_000);
+            job.request.kill_timeout_ms = Some(16_000);
+            execute_worker_envelope(job, false, None)
+        };
+        let r1 = run("olem.search('BONUS_RATE')");
+        assert_eq!(r1.status, CodeModeStatus::Ok, "{r1:?}");
+        assert!(r1.output.contains("demo.py"), "{}", r1.output);
+        let r2 = run("return olem.search({ pattern: 'BONUS_RATE' });");
         assert_eq!(r2.status, CodeModeStatus::Ok, "{r2:?}");
         assert!(r2.output.contains("demo.py"), "{}", r2.output);
 
@@ -2265,8 +1659,7 @@ mod tests {
         )
         .unwrap();
         for q in ["'[A-Z]+'", "'[1,2]'", "'{tag}'"] {
-            let rq =
-                execute_worker_envelope(make(&format!("return olem.search({q});")), false, None);
+            let rq = run(&format!("return olem.search({q});"));
             assert_eq!(rq.status, CodeModeStatus::Ok, "failed for {q}: {rq:?}");
             assert!(
                 rq.output.contains("brackets.txt"),
@@ -2275,20 +1668,17 @@ mod tests {
             );
         }
         // Test hook `retainNativeParse` is hidden unless `OLEM_SANDBOX_TEST_HOOKS=1`
-        let hook_type =
-            execute_worker_envelope(make("typeof (olem as any).retainNativeParse"), false, None);
+        let hook_type = run("typeof (olem as any).retainNativeParse");
         assert_eq!(hook_type.output, "undefined");
 
         // `olem.outline` accepts both a single relative path string and an array of paths
-        let out_str =
-            execute_worker_envelope(make("return olem.outline('demo.py');"), false, None);
+        let out_str = run("return olem.outline('demo.py');");
         assert_eq!(out_str.status, CodeModeStatus::Ok, "{out_str:?}");
         assert!(out_str.output.contains("demo.py"), "{}", out_str.output);
-        let out_arr =
-            execute_worker_envelope(make("return olem.outline(['demo.py']);"), false, None);
+        let out_arr = run("return olem.outline(['demo.py']);");
         assert_eq!(out_arr.status, CodeModeStatus::Ok, "{out_arr:?}");
         assert!(out_arr.output.contains("demo.py"), "{}", out_arr.output);
-        let out_bad = execute_worker_envelope(make("return olem.outline(123);"), false, None);
+        let out_bad = run("return olem.outline(123);");
         assert_eq!(out_bad.status, CodeModeStatus::RuntimeError, "{out_bad:?}");
         assert!(
             out_bad
@@ -2300,38 +1690,24 @@ mod tests {
         );
 
         // `olem.slice` supports (path, startLine, endLine), ('path:start-end'), ({path, start_line, end_line}), and backward (path, line, var?)
-        let sl_range = execute_worker_envelope(
-            make("return olem.slice('demo.py', 1, 2);"),
-            false,
-            None,
-        );
+        let sl_range = run("return olem.slice('demo.py', 1, 2);");
         assert_eq!(sl_range.status, CodeModeStatus::Ok, "{sl_range:?}");
-        assert!(sl_range.output.contains("BONUS_RATE"), "{}", sl_range.output);
-
-        let sl_spec = execute_worker_envelope(
-            make("return olem.slice('demo.py:1-2');"),
-            false,
-            None,
+        assert!(
+            sl_range.output.contains("BONUS_RATE"),
+            "{}",
+            sl_range.output
         );
+
+        let sl_spec = run("return olem.slice('demo.py:1-2');");
         assert_eq!(sl_spec.status, CodeModeStatus::Ok, "{sl_spec:?}");
         assert!(sl_spec.output.contains("BONUS_RATE"), "{}", sl_spec.output);
 
-        let sl_read = execute_worker_envelope(
-            make("return olem.read(['demo.py:1-2']);"),
-            false,
-            None,
-        );
+        let sl_read = run("return olem.read(['demo.py:1-2']);");
         assert_eq!(sl_read.status, CodeModeStatus::Ok, "{sl_read:?}");
         assert!(sl_read.output.contains("BONUS_RATE"), "{}", sl_read.output);
 
-        let sl_back = execute_worker_envelope(
-            make("return olem.slice('demo.py', 1, 'BONUS_RATE');"),
-            false,
-            None,
-        );
+        let sl_back = run("return olem.slice('demo.py', 1, 'BONUS_RATE');");
         assert_eq!(sl_back.status, CodeModeStatus::Ok, "{sl_back:?}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2348,11 +1724,8 @@ mod tests {
         assert_eq!(r_log.status, CodeModeStatus::Ok, "{r_log:?}");
         assert_eq!(r_log.output, "ok 42");
 
-        let r_ret = execute_worker_envelope(
-            envelope("console.log('ignored'); return 99;"),
-            false,
-            None,
-        );
+        let r_ret =
+            execute_worker_envelope(envelope("console.log('ignored'); return 99;"), false, None);
         assert_eq!(r_ret.status, CodeModeStatus::Ok, "{r_ret:?}");
         assert_eq!(r_ret.output, "99");
 
@@ -2362,107 +1735,58 @@ mod tests {
     }
 
     #[test]
+    fn standalone_callers_reports_a_truncated_semantic_index() {
+        let root = TempDirGuard::new("olem-sdk-index").unwrap();
+        fs::write(root.path().join("index.scip"), [0x12, 0x7f]).unwrap();
+        let mut job = envelope("return olem.callers('calc');");
+        job.worktree_root = root.path().to_owned();
+        let result = execute_worker_envelope(job, false, None);
+        assert_eq!(result.status, CodeModeStatus::RuntimeError, "{result:?}");
+        assert!(result.error.unwrap().contains("index.scip"));
+    }
+
+    #[test]
     fn sandbox_sdk_normalizes_cwd_budget_and_query_aliases() {
-        let dir = std::env::temp_dir().join(format!(
-            "olem-worker-norm-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("demo.py"),
-            "BONUS_RATE = 1.5\ndef calc(x):\n    return x * BONUS_RATE\n",
-        )
-        .unwrap();
-        let make = |code: &str| WorkerEnvelope {
-            worktree_root: dir.clone(),
-            daemon_socket: None,
-            db_path: None,
-            started_at_epoch_ms: None,
-            remaining_coop_ms: None,
-            request: CodeModeRequest {
-                code: code.to_owned(),
-                ..Default::default()
-            },
-        };
+        let dir = python_project();
+        let run =
+            |code: &str| execute_worker_envelope(worker_request(dir.path(), code), false, None);
 
         // 1. olem.explore with cwd, max_output_tokens, query/limit aliases, omitted kind, outline path
-        let r_exp = execute_worker_envelope(
-            make(
-                "return olem.explore({ queries: [{ kind: 'lexical', query: 'BONUS_RATE', limit: 5 }, { pattern: 'calc' }, { kind: 'outline', path: 'demo.py' }], cwd: '/tmp/ignored', max_output_tokens: 2000 });",
-            ),
-            false,
-            None,
+        let r_exp = run(
+            "return olem.explore({ queries: [{ kind: 'lexical', query: 'BONUS_RATE', limit: 5 }, { pattern: 'calc' }, { kind: 'outline', path: 'demo.py' }], cwd: '/tmp/ignored', max_output_tokens: 2000 });",
         );
         assert_eq!(r_exp.status, CodeModeStatus::Ok, "{r_exp:?}");
         assert!(r_exp.output.contains("demo.py"), "{}", r_exp.output);
 
         // 2. olem.explore with top-level path shorthand
-        let r_path = execute_worker_envelope(
-            make("return olem.explore({ path: 'demo.py:1-2', cwd: '/tmp/ignored' });"),
-            false,
-            None,
-        );
+        let r_path = run("return olem.explore({ path: 'demo.py:1-2', cwd: '/tmp/ignored' });");
         assert_eq!(r_path.status, CodeModeStatus::Ok, "{r_path:?}");
         assert!(r_path.output.contains("BONUS_RATE"), "{}", r_path.output);
 
         // 3. olem.search object with cwd / query / limit / file aliases (ExploreQuery has deny_unknown_fields)
-        let r_search = execute_worker_envelope(
-            make("return olem.search({ query: 'BONUS_RATE', file: 'demo.py', limit: 5, cwd: '/tmp/ignored' });"),
-            false,
-            None,
+        let r_search = run(
+            "return olem.search({ query: 'BONUS_RATE', file: 'demo.py', limit: 5, cwd: '/tmp/ignored' });",
         );
         assert_eq!(r_search.status, CodeModeStatus::Ok, "{r_search:?}");
         assert!(r_search.output.contains("demo.py"), "{}", r_search.output);
 
         // 4. olem.slice object with file/start/end/cwd aliases (SliceRequest has deny_unknown_fields)
-        let r_slice = execute_worker_envelope(
-            make("return olem.slice({ file: 'demo.py', start: 1, end: 2, cwd: '/tmp/ignored' });"),
-            false,
-            None,
-        );
+        let r_slice =
+            run("return olem.slice({ file: 'demo.py', start: 1, end: 2, cwd: '/tmp/ignored' });");
         assert_eq!(r_slice.status, CodeModeStatus::Ok, "{r_slice:?}");
         assert!(r_slice.output.contains("BONUS_RATE"), "{}", r_slice.output);
 
         // 5. olem.callers with singular symbol/file/cwd aliases
-        let r_callers = execute_worker_envelope(
-            make("return olem.callers({ symbol: 'calc', file: 'demo.py', cwd: '/tmp/ignored' });"),
-            false,
-            None,
-        );
+        let r_callers =
+            run("return olem.callers({ symbol: 'calc', file: 'demo.py', cwd: '/tmp/ignored' });");
         assert_eq!(r_callers.status, CodeModeStatus::Ok, "{r_callers:?}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn olem_explore_normalizes_shorthands_and_exposes_self_healing_errors() {
-        let dir = std::env::temp_dir().join(format!(
-            "olem-worker-shorthand-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("demo.py"),
-            "BONUS_RATE = 1.5\ndef calc(x):\n    return x * BONUS_RATE\n",
-        )
-        .unwrap();
-        let make = |code: &str| WorkerEnvelope {
-            worktree_root: dir.clone(),
-            daemon_socket: None,
-            db_path: None,
-            started_at_epoch_ms: None,
-            remaining_coop_ms: None,
-            request: CodeModeRequest {
-                code: code.to_owned(),
-                ..Default::default()
-            },
-        };
+        let dir = python_project();
+        let run =
+            |code: &str| execute_worker_envelope(worker_request(dir.path(), code), false, None);
 
         // String shorthand, single-query object, array shorthand, single-string list fields, and file alias.
         for code in [
@@ -2474,7 +1798,7 @@ mod tests {
             "return olem.explore({ outline_paths: 'demo.py' });",
             "return olem.explore({ file: 'demo.py:1-2' });",
         ] {
-            let r = execute_worker_envelope(make(code), false, None);
+            let r = run(code);
             assert_eq!(r.status, CodeModeStatus::Ok, "failed for `{code}`: {r:?}");
             assert!(
                 r.output.contains("demo.py") || r.output.contains("BONUS_RATE"),
@@ -2490,7 +1814,7 @@ mod tests {
             "return olem.explore({ bogus: 1 });",
             "return olem.explore();",
         ] {
-            let r = execute_worker_envelope(make(bad), false, None);
+            let r = run(bad);
             assert_eq!(r.status, CodeModeStatus::RuntimeError, "{bad}: {r:?}");
             assert_eq!(r.sdk_calls, 0, "{bad}: {r:?}");
             let err = r.error.unwrap_or_default();
@@ -2501,19 +1825,21 @@ mod tests {
         }
 
         // Underlying serde field errors must NOT be swallowed by anyhow .to_string().
-        let bad_field = execute_worker_envelope(
-            make("return olem.explore({ queries: [{ kind: 'lexical', pattern: 'BONUS_RATE', extra_bad: 1 }] });"),
-            false,
-            None,
+        let bad_field = run(
+            "return olem.explore({ queries: [{ kind: 'lexical', pattern: 'BONUS_RATE', extra_bad: 1 }] });",
         );
-        assert_eq!(bad_field.status, CodeModeStatus::RuntimeError, "{bad_field:?}");
+        assert_eq!(
+            bad_field.status,
+            CodeModeStatus::RuntimeError,
+            "{bad_field:?}"
+        );
         let err = bad_field.error.unwrap_or_default();
         assert!(
-            err.contains("unknown field") && err.contains("extra_bad") && err.contains("Usage: olem.explore"),
+            err.contains("unknown field")
+                && err.contains("extra_bad")
+                && err.contains("Usage: olem.explore"),
             "underlying serde cause was swallowed: {err}"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
