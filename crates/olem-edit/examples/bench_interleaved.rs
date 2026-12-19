@@ -26,46 +26,17 @@
 //! cover original-line landing after multi-line inserts, `AbortedConflict` on re-editing replaced
 //! or deleted ranges, and Unicode + CRLF + no-trailing-LF byte fidelity.
 //! Only public `olem_edit` / `olem_graph` / `olem_proto` APIs are used.
-use olem_edit::{commit_prepared_edits_with_hooks, prepare_edits};
-use olem_proto::{ApplyRequest, ApplyResponse, EditStatus, FileEdit, GrammarId, TextBlock};
+mod common;
+
+use common::{
+    Benchmark, HEADER_LINES, PATH as RS, UNIT_LINES, base_stmt, check_rust, fn_decl, run_once,
+    rust_source, tag_stmt,
+};
+use olem_proto::{ApplyRequest, EditStatus, FileEdit, TextBlock};
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant};
 
-const RS: &str = "bench.rs";
 const TXT: &str = "data.txt";
-const HEADER_LINES: usize = 8;
-const UNIT_LINES: usize = 20;
-
-// ---------------------------------------------------------------------------------------------
-// Generated Rust source (same unit shape as bench_ast_edits)
-// ---------------------------------------------------------------------------------------------
-
-fn rust_source(units: usize) -> String {
-    let mut text = String::with_capacity(units * 720 + 256);
-    text.push_str("//! Generated benchmark module.\n#![allow(dead_code, unused_imports)]\n\nuse std::cell::RefCell;\nuse std::collections::HashMap;\nuse std::fmt::Write as _;\nuse std::sync::Arc;\n\n");
-    for k in 0..units {
-        text.push_str(&format!(
-            "/// Record type {k:05}.\n#[derive(Debug, Clone, Copy, Default)]\npub struct Rec{k:05} {{\n    pub a: u64,\n    pub b: [u32; 4],\n}}\n\n/// Computes value for item {k:05}.\n#[inline]\n{}\n\n",
-            fn_decl(k)
-        ));
-    }
-    text
-}
-
-fn fn_decl(k: usize) -> String {
-    format!(
-        "pub fn fn_{k:05}(x: u64, m: &HashMap<u64, u64>) -> u64 {{\n{}\n{}\n    let v = vec![(base, 1u64), (base ^ 0x5, tag.len() as u64)];\n    let s: u64 = v.iter().map(|(p, q)| p.wrapping_add(*q)).sum();\n    match m.get(&s) {{\n        Some(y) => (s ^ y).wrapping_add(Rec{k:05} {{ a: 1, b: [0; 4] }}.a),\n        None => s,\n    }}\n}}",
-        tag_stmt(k),
-        BASE_STMT
-    )
-}
-
-const BASE_STMT: &str = "    let base = x.wrapping_mul(31).rotate_left(3);";
-
-fn tag_stmt(k: usize) -> String {
-    format!("    let tag = \"tag_{k:05}\";")
-}
 
 fn new_fn_decl(k: usize) -> String {
     format!(
@@ -273,7 +244,10 @@ fn plan_head_txt() -> Plan {
 }
 
 fn plan_head_rs() -> Plan {
-    let mut plan = Plan::new(RS, rust_source((100_000 - HEADER_LINES) / UNIT_LINES));
+    let mut plan = Plan::new(
+        RS,
+        rust_source((100_000 - HEADER_LINES) / UNIT_LINES, |_| 31),
+    );
     for k in 0..50 {
         let t = unit_tag_line(k);
         plan.blocks(
@@ -294,7 +268,7 @@ const INTERLEAVED_UNITS: usize = 2_500;
 /// position mapping / line-offset cost from symbol-collection cost.
 fn plan_interleaved(steps: usize, with_symbols: bool) -> Plan {
     let units = INTERLEAVED_UNITS.max(steps);
-    let mut plan = Plan::new(RS, rust_source(units));
+    let mut plan = Plan::new(RS, rust_source(units, |_| 31));
     for s in 0..steps {
         let k = s * units / steps;
         match s % 10 {
@@ -338,127 +312,20 @@ fn blocks_step(plan: &mut Plan, k: usize) {
 // Runner, oracle, measurement
 // ---------------------------------------------------------------------------------------------
 
-fn run_once(
-    root: &Path,
-    path: &str,
-    source: &[u8],
-    req: &ApplyRequest,
-) -> anyhow::Result<(Duration, Duration, ApplyResponse)> {
-    fs::write(root.join(path), source)?;
-    let start = Instant::now();
-    let staged = prepare_edits(root, req)?;
-    let prepare = start.elapsed();
-    let outcome = commit_prepared_edits_with_hooks(staged, None, None, None, None)?;
-    let total = start.elapsed();
-    Ok((prepare, total, outcome.response))
-}
-
-fn first_diff(a: &str, b: &str) -> String {
-    let idx = a
-        .bytes()
-        .zip(b.bytes())
-        .position(|(x, y)| x != y)
-        .unwrap_or(a.len().min(b.len()));
-    let line = a.as_bytes()[..idx].iter().filter(|&&c| c == b'\n').count() + 1;
-    let ctx = |s: &str| {
-        let lo = s.as_bytes()[..idx.min(s.len())]
-            .iter()
-            .rposition(|&c| c == b'\n')
-            .map_or(0, |p| p + 1);
-        String::from_utf8_lossy(&s.as_bytes()[lo..(lo + 160).min(s.len())]).into_owned()
-    };
-    format!(
-        "first difference at byte {idx} (L{line}): got {:?} expected {:?}",
-        ctx(a),
-        ctx(b)
-    )
-}
-
-fn syntax_error_free(text: &str) -> bool {
-    olem_graph::parse_tree(GrammarId::Rust, text).is_some_and(|tree| !tree.root_node().has_error())
-}
-
-fn max_rss_mib() -> f64 {
-    #[cfg(unix)]
-    {
-        // SAFETY: getrusage only writes into the zero-initialised struct we pass.
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
-            return f64::NAN;
-        }
-        let raw = usage.ru_maxrss as f64;
-        if cfg!(target_os = "macos") {
-            raw / (1024.0 * 1024.0)
-        } else {
-            raw / 1024.0
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        f64::NAN
-    }
-}
-
-fn ms(d: Duration) -> f64 {
-    d.as_secs_f64() * 1e3
-}
-
 fn measure(root: &Path, name: &str, plan: &Plan) -> anyhow::Result<()> {
     let expected = plan.simulate();
     let req = plan.request();
-    let is_rust = plan.path == RS;
-    anyhow::ensure!(
-        !is_rust || syntax_error_free(&plan.source),
-        "{name}: generated source must parse cleanly"
-    );
-    // Untimed oracle.
-    let (_, _, resp) = run_once(root, plan.path, plan.source.as_bytes(), &req)?;
-    anyhow::ensure!(
-        resp.edit_status == EditStatus::Committed,
-        "{name}: expected Committed, got {:?}: {:?} {:?}",
-        resp.edit_status,
-        resp.error,
-        resp.failed_files
-    );
-    let after = fs::read_to_string(root.join(plan.path))?;
-    anyhow::ensure!(
-        after == expected,
-        "{name}: output mismatch, {}",
-        first_diff(&after, &expected)
-    );
-    anyhow::ensure!(
-        !is_rust || syntax_error_free(&after),
-        "{name}: committed Rust text has syntax errors"
-    );
-    // Timed.
-    let (warm_prepare, warm_total, _) = run_once(root, plan.path, plan.source.as_bytes(), &req)?;
-    let runs = if warm_total > Duration::from_secs(5) {
-        3
-    } else if warm_total > Duration::from_millis(200) {
-        5
-    } else {
-        9
+    let bench = Benchmark {
+        name,
+        path: plan.path,
+        source: &plan.source,
+        request: &req,
+        expected: &expected,
     };
-    let (mut prepare, mut total) = (Vec::with_capacity(runs), Vec::with_capacity(runs));
-    for _ in 0..runs {
-        let (p, t, resp) = run_once(root, plan.path, plan.source.as_bytes(), &req)?;
-        anyhow::ensure!(
-            resp.edit_status == EditStatus::Committed,
-            "{name}: timed run not committed"
-        );
-        anyhow::ensure!(
-            fs::read(root.join(plan.path))? == expected.as_bytes(),
-            "{name}: timed run output drifted"
-        );
-        prepare.push(p);
-        total.push(t);
-    }
-    prepare.sort_unstable();
-    total.sort_unstable();
-    let mid = runs / 2;
+    bench.check(root)?;
     let count = |pred: fn(&FileEdit) -> bool| req.edits.iter().filter(|e| pred(e)).count();
-    println!(
-        "{:<20} lines={:<6} edits={:<4} (blocks={} lines={} symbol={} insert={}) runs={} prepare_med={:.3}ms [{:.3}..{:.3}] total_med={:.3}ms [{:.3}..{:.3}] warmup={:.3}/{:.3}ms maxrss={:.1}MiB",
+    let label = format!(
+        "{:<20} lines={:<6} edits={:<4} (blocks={} lines={} symbol={} insert={})",
         name,
         plan.source.lines().count(),
         req.edits.len(),
@@ -466,18 +333,8 @@ fn measure(root: &Path, name: &str, plan: &Plan) -> anyhow::Result<()> {
         count(|e| matches!(e, FileEdit::ReplaceLines { .. })),
         count(|e| matches!(e, FileEdit::ReplaceSymbolBody { .. })),
         count(|e| matches!(e, FileEdit::InsertBeforeSymbol { .. })),
-        runs,
-        ms(prepare[mid]),
-        ms(prepare[0]),
-        ms(prepare[runs - 1]),
-        ms(total[mid]),
-        ms(total[0]),
-        ms(total[runs - 1]),
-        ms(warm_prepare),
-        ms(warm_total),
-        max_rss_mib(),
     );
-    Ok(())
+    bench.measure(root, &label)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -589,7 +446,7 @@ fn check_multiline_then_orig_lines(root: &Path) -> anyhow::Result<()> {
     )?;
 
     // Rust: symbol-level multi-line insert, then an original-line edit further down.
-    let src = rust_source(6);
+    let src = rust_source(6, |_| 31);
     let rev = rev_of(&src);
     let insert =
         "/// Inserted A.\npub const A: u64 = 1;\n\n/// Inserted B.\npub const B: u64 = 2;\n";
@@ -621,8 +478,8 @@ fn check_multiline_then_orig_lines(root: &Path) -> anyhow::Result<()> {
         1,
     );
     expected = expected.replacen(&tag_stmt(3), new_tag, 1);
-    expected = expected.replacen(&fn_decl(4), &new_fn_decl(4), 1);
-    let base5 = format!("{}\n{BASE_STMT}", tag_stmt(5));
+    expected = expected.replacen(&fn_decl(4, 31), &new_fn_decl(4), 1);
+    let base5 = format!("{}\n{}", tag_stmt(5), base_stmt(31));
     expected = expected.replacen(
         &base5,
         &format!(
@@ -639,11 +496,7 @@ fn check_multiline_then_orig_lines(root: &Path) -> anyhow::Result<()> {
         edits,
         expected.as_bytes(),
     )?;
-    anyhow::ensure!(
-        syntax_error_free(&expected),
-        "multiline_then_orig_lines/rs: expected text must parse"
-    );
-    Ok(())
+    check_rust("multiline_then_orig_lines/rs", "expected text", &expected)
 }
 
 fn check_conflict_rejections(root: &Path) -> anyhow::Result<()> {

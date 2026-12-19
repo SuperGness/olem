@@ -164,6 +164,32 @@ fn concurrent_save_after_first_publish_rolls_back_new_directories() {
     assert_eq!(fs::read_dir(tx).unwrap().count(), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn crash_recovery_journal_does_not_expose_private_source_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let tx = root.join("tx");
+    let path = root.join("data.txt");
+    fs::write(&path, "private source").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let req = ApplyRequest {
+        edits: vec![block("private source", "changed")],
+        ..Default::default()
+    };
+    let stop = |_: usize, _: &str| anyhow::bail!("interrupted");
+    apply_edits_with_tx_and_hook(root, Some(&tx), &req, Some(&stop)).unwrap_err();
+    let journal = fs::read_dir(&tx).unwrap().next().unwrap().unwrap();
+    assert_eq!(journal.metadata().unwrap().permissions().mode() & 0o077, 0);
+    recover_pending_journals(&tx).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "private source");
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
 #[test]
 fn crash_recovery_removes_shared_new_parents_in_one_pass() {
     let dir = tempdir().unwrap();
@@ -182,6 +208,30 @@ fn crash_recovery_removes_shared_new_parents_in_one_pass() {
     assert!(!recover_pending_journals(&tx).unwrap().is_empty());
     assert!(!root.join("new").exists());
     assert!(recover_pending_journals(&tx).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_preserves_a_new_file_after_only_its_special_permission_bits_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let tx = root.join("tx");
+    let file = root.join("new.txt");
+    let req = ApplyRequest {
+        edits: vec![create("new.txt")],
+        ..Default::default()
+    };
+    let crash = |_: usize, _: &str| anyhow::bail!("interrupted");
+    apply_edits_with_tx_and_hook(root, Some(&tx), &req, Some(&crash)).unwrap_err();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o1644)).unwrap();
+    let notes = recover_pending_journals(&tx).unwrap();
+    assert!(notes.iter().any(|note| note.contains("permission change")));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "published");
+    assert_eq!(
+        fs::metadata(file).unwrap().permissions().mode() & 0o7777,
+        0o1644
+    );
 }
 
 #[cfg(unix)]
@@ -244,7 +294,11 @@ fn gdscript_ast_gate_blocks_broken_syntax_and_supports_symbol_edits() {
         ..Default::default()
     };
     let good_resp = apply_edits(dir.path(), &good_req).unwrap();
-    assert_eq!(good_resp.edit_status, EditStatus::Committed, "{good_resp:?}");
+    assert_eq!(
+        good_resp.edit_status,
+        EditStatus::Committed,
+        "{good_resp:?}"
+    );
     let updated = fs::read_to_string(&file).unwrap();
     assert!(updated.starts_with("@tool\nclass_name Player\nextends Node2D\n"));
     assert!(updated.contains("delta * 2.0"));
@@ -302,7 +356,11 @@ fn php_ast_gate_blocks_broken_syntax_and_supports_symbol_and_import_edits() {
         ..Default::default()
     };
     let good_resp = apply_edits(dir.path(), &good_req).unwrap();
-    assert_eq!(good_resp.edit_status, EditStatus::Committed, "{good_resp:?}");
+    assert_eq!(
+        good_resp.edit_status,
+        EditStatus::Committed,
+        "{good_resp:?}"
+    );
     let updated = fs::read_to_string(&file).unwrap();
     assert!(updated.contains("use App\\Models\\Order;"));
     assert!(updated.contains("return $id * 2;"));
@@ -326,5 +384,9 @@ fn php_ast_gate_blocks_broken_syntax_and_supports_symbol_and_import_edits() {
     };
     let tpl_resp = apply_edits(dir.path(), &tpl_req).unwrap();
     assert_eq!(tpl_resp.edit_status, EditStatus::Committed, "{tpl_resp:?}");
-    assert!(fs::read_to_string(&tpl).unwrap().contains("htmlspecialchars($name)"));
+    assert!(
+        fs::read_to_string(&tpl)
+            .unwrap()
+            .contains("htmlspecialchars($name)")
+    );
 }

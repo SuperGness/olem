@@ -14,20 +14,17 @@
 //! (1 warmup + 9 timed runs; 5 when the warmup exceeds 200 ms, 3 above 5 s) and `ru_maxrss`.
 //! Only public `olem_edit` / `olem_graph` / `olem_proto` APIs are used so the same file builds
 //! against both the pre- and post-optimisation `olem-edit`.
-use olem_edit::{commit_prepared_edits_with_hooks, prepare_edits};
-use olem_proto::{ApplyRequest, EditStatus, FileEdit, GrammarId, TextBlock};
+mod common;
+
+use common::{
+    Benchmark, HEADER_LINES, IMPORTS, PATH, UNIT_LINES, base_stmt, fn_decl, run_once, rust_source,
+    tag_stmt,
+};
+use olem_proto::{ApplyRequest, EditStatus, FileEdit, TextBlock};
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant};
 
-const PATH: &str = "bench.rs";
-const IMPORTS: &str = "use std::cell::RefCell;\nuse std::collections::HashMap;\nuse std::fmt::Write as _;\nuse std::sync::Arc;";
 const NEW_IMPORTS: &str = "use std::cell::RefCell;\nuse std::collections::{BTreeMap, HashMap};\nuse std::fmt::Write as _;\nuse std::rc::Rc;\nuse std::sync::Arc;";
-/// Lines before the first unit: doc, inner attr, blank, 4 `use`, blank.
-const HEADER_LINES: usize = 8;
-/// Lines per generated unit (struct + documented, attributed function + blank separators).
-const UNIT_LINES: usize = 20;
-
 // ---------------------------------------------------------------------------------------------
 // Generated source
 // ---------------------------------------------------------------------------------------------
@@ -42,17 +39,7 @@ impl RustFile {
     fn new(target_lines: usize) -> Self {
         let units = (target_lines - HEADER_LINES) / UNIT_LINES;
         let stride = (units / 100).max(1);
-        let mut text = String::with_capacity(units * 720 + 256);
-        text.push_str("//! Generated benchmark module.\n#![allow(dead_code, unused_imports)]\n\n");
-        text.push_str(IMPORTS);
-        text.push_str("\n\n");
-        for k in 0..units {
-            let mul = mul_for(k, stride);
-            text.push_str(&format!(
-                "/// Record type {k:05}.\n#[derive(Debug, Clone, Copy, Default)]\npub struct Rec{k:05} {{\n    pub a: u64,\n    pub b: [u32; 4],\n}}\n\n/// Computes value for item {k:05}.\n#[inline]\n{}\n\n",
-                fn_decl(k, mul)
-            ));
-        }
+        let text = rust_source(units, |k| mul_for(k, stride));
         let file = Self {
             text,
             units,
@@ -87,22 +74,6 @@ fn mul_for(k: usize, stride: usize) -> u32 {
     } else {
         31
     }
-}
-
-fn fn_decl(k: usize, mul: u32) -> String {
-    format!(
-        "pub fn fn_{k:05}(x: u64, m: &HashMap<u64, u64>) -> u64 {{\n{}\n{}\n    let v = vec![(base, 1u64), (base ^ 0x5, tag.len() as u64)];\n    let s: u64 = v.iter().map(|(p, q)| p.wrapping_add(*q)).sum();\n    match m.get(&s) {{\n        Some(y) => (s ^ y).wrapping_add(Rec{k:05} {{ a: 1, b: [0; 4] }}.a),\n        None => s,\n    }}\n}}",
-        tag_stmt(k),
-        base_stmt(mul)
-    )
-}
-
-fn tag_stmt(k: usize) -> String {
-    format!("    let tag = \"tag_{k:05}\";")
-}
-
-fn base_stmt(mul: u32) -> String {
-    format!("    let base = x.wrapping_mul({mul}).rotate_left(3);")
 }
 
 fn new_fn_decl(k: usize) -> String {
@@ -340,109 +311,6 @@ fn case_100k_full_replace() -> Case {
 // Oracle + measurement
 // ---------------------------------------------------------------------------------------------
 
-/// Counts ERROR / MISSING nodes of a fresh, from-scratch parse; returns the first site.
-fn syntax_errors(text: &str) -> (usize, Option<(usize, usize, String)>) {
-    let tree = olem_graph::parse_tree(GrammarId::Rust, text).expect("Rust grammar is built in");
-    if !tree.root_node().has_error() {
-        return (0, None);
-    }
-    let mut cursor = tree.walk();
-    let (mut count, mut first) = (0usize, None);
-    loop {
-        let node = cursor.node();
-        let bad = node.is_error() || node.is_missing();
-        if bad {
-            count += 1;
-            if first.is_none() {
-                let p = node.start_position();
-                first = Some((p.row + 1, p.column + 1, node.kind().to_owned()));
-            }
-        }
-        if !bad && node.has_error() && cursor.goto_first_child() {
-            continue;
-        }
-        loop {
-            if cursor.goto_next_sibling() {
-                break;
-            }
-            if !cursor.goto_parent() {
-                return (count, first);
-            }
-        }
-    }
-}
-
-fn first_diff(a: &str, b: &str) -> String {
-    let idx = a
-        .bytes()
-        .zip(b.bytes())
-        .position(|(x, y)| x != y)
-        .unwrap_or(a.len().min(b.len()));
-    let line = a[..idx.min(a.len())]
-        .bytes()
-        .filter(|&c| c == b'\n')
-        .count()
-        + 1;
-    let ctx = |s: &str| {
-        let lo = s[..idx.min(s.len())].rfind('\n').map_or(0, |p| p + 1);
-        s[lo..].lines().take(3).collect::<Vec<_>>().join("\\n")
-    };
-    format!(
-        "first difference at byte {idx} (L{line}): got {:?} expected {:?}",
-        ctx(a),
-        ctx(b)
-    )
-}
-
-fn run_once(
-    root: &Path,
-    source: &str,
-    req: &ApplyRequest,
-) -> anyhow::Result<(Duration, Duration, olem_proto::ApplyResponse)> {
-    fs::write(root.join(PATH), source)?;
-    let start = Instant::now();
-    let staged = prepare_edits(root, req)?;
-    let prepare = start.elapsed();
-    let outcome = commit_prepared_edits_with_hooks(staged, None, None, None, None)?;
-    let total = start.elapsed();
-    Ok((prepare, total, outcome.response))
-}
-
-fn check_case(root: &Path, case: &Case) -> anyhow::Result<()> {
-    let (src_errors, _) = syntax_errors(&case.source.text);
-    anyhow::ensure!(
-        src_errors == 0,
-        "{}: generated source must parse cleanly",
-        case.name
-    );
-    let (_, _, resp) = run_once(root, &case.source.text, &case.request)?;
-    anyhow::ensure!(
-        resp.edit_status == EditStatus::Committed,
-        "{}: expected Committed, got {:?}: {:?} {:?}",
-        case.name,
-        resp.edit_status,
-        resp.error,
-        resp.failed_files
-    );
-    let after = fs::read_to_string(root.join(PATH))?;
-    anyhow::ensure!(
-        after == case.expected,
-        "{}: output mismatch, {}",
-        case.name,
-        first_diff(&after, &case.expected)
-    );
-    let (errors, first) = syntax_errors(&after);
-    anyhow::ensure!(
-        errors == 0,
-        "{}: committed text has {errors} syntax error node(s), first {first:?}",
-        case.name
-    );
-    if case.reject_check {
-        check_ast_rejections(root, case)?;
-    }
-    Ok(())
-}
-
 /// Appends intentionally broken edits to the (valid) case request; each must abort with
 /// `AbortedAst` and leave the file untouched.
 fn check_ast_rejections(root: &Path, case: &Case) -> anyhow::Result<()> {
@@ -476,7 +344,7 @@ fn check_ast_rejections(root: &Path, case: &Case) -> anyhow::Result<()> {
     for (label, bad) in broken {
         let mut req = case.request.clone();
         req.edits.push(bad);
-        let (_, _, resp) = run_once(root, &f.text, &req)?;
+        let (_, _, resp) = run_once(root, PATH, f.text.as_bytes(), &req)?;
         anyhow::ensure!(
             resp.edit_status == EditStatus::AbortedAst,
             "{}: broken edit '{label}' must be AbortedAst, got {:?}: {:?}",
@@ -497,82 +365,25 @@ fn check_ast_rejections(root: &Path, case: &Case) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn max_rss_mib() -> f64 {
-    #[cfg(unix)]
-    {
-        // SAFETY: getrusage only writes into the zero-initialised struct we pass.
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
-            return f64::NAN;
-        }
-        let raw = usage.ru_maxrss as f64;
-        if cfg!(target_os = "macos") {
-            raw / (1024.0 * 1024.0)
-        } else {
-            raw / 1024.0
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        f64::NAN
-    }
-}
-
-fn ms(d: Duration) -> f64 {
-    d.as_secs_f64() * 1e3
-}
-
 fn measure(root: &Path, case: &Case) -> anyhow::Result<()> {
-    check_case(root, case)?;
-    let (warm_prepare, warm_total, resp) = run_once(root, &case.source.text, &case.request)?;
-    anyhow::ensure!(
-        resp.edit_status == EditStatus::Committed,
-        "{}: warmup not committed",
-        case.name
-    );
-    let runs = if warm_total > Duration::from_secs(5) {
-        3
-    } else if warm_total > Duration::from_millis(200) {
-        5
-    } else {
-        9
+    let bench = Benchmark {
+        name: case.name,
+        path: PATH,
+        source: &case.source.text,
+        request: &case.request,
+        expected: &case.expected,
     };
-    let (mut prepare, mut total) = (Vec::with_capacity(runs), Vec::with_capacity(runs));
-    for _ in 0..runs {
-        let (p, t, resp) = run_once(root, &case.source.text, &case.request)?;
-        anyhow::ensure!(
-            resp.edit_status == EditStatus::Committed,
-            "{}: timed run not committed",
-            case.name
-        );
-        anyhow::ensure!(
-            fs::read(root.join(PATH))? == case.expected.as_bytes(),
-            "{}: timed run output drifted",
-            case.name
-        );
-        prepare.push(p);
-        total.push(t);
+    bench.check(root)?;
+    if case.reject_check {
+        check_ast_rejections(root, case)?;
     }
-    prepare.sort_unstable();
-    total.sort_unstable();
-    let mid = runs / 2;
-    println!(
-        "{:<32} lines={:<6} edits={:<3} runs={} prepare_med={:.3}ms [{:.3}..{:.3}] total_med={:.3}ms [{:.3}..{:.3}] warmup={:.3}/{:.3}ms maxrss={:.1}MiB",
+    let label = format!(
+        "{:<32} lines={:<6} edits={:<3}",
         case.name,
         case.source.line_count(),
-        case.request.edits.len(),
-        runs,
-        ms(prepare[mid]),
-        ms(prepare[0]),
-        ms(prepare[runs - 1]),
-        ms(total[mid]),
-        ms(total[0]),
-        ms(total[runs - 1]),
-        ms(warm_prepare),
-        ms(warm_total),
-        max_rss_mib(),
+        case.request.edits.len()
     );
-    Ok(())
+    bench.measure(root, &label)
 }
 
 type CaseBuilder = (&'static str, fn() -> Case);

@@ -5,8 +5,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const PROBE_TIMEOUT_MS: u64 = 150;
 const REMOTE_PROBE_TIMEOUT_MS: u64 = 1_500;
@@ -83,62 +82,34 @@ fn resolve_sidecar(
     })
 }
 
-fn strip_toml_comment_quoted(line: &str) -> &str {
-    let (mut in_s, mut in_d, mut esc) = (false, false, false);
-    for (idx, ch) in line.char_indices() {
-        if esc {
-            esc = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_d => esc = true,
-            '"' if !in_s => in_d = !in_d,
-            '\'' if !in_d => in_s = !in_s,
-            '#' if !in_s && !in_d => return &line[..idx],
-            _ => {}
-        }
-    }
-    line
-}
-
 fn load_sidecar_from_config(path: &Path, allow_remote: bool) -> Option<SidecarConfig> {
     let raw = fs::read_to_string(path).ok()?;
-    let (mut in_sec, mut endpoint, mut backend, mut model, mut api_key, mut timeout_ms) = (
-        false,
-        None,
-        SidecarBackend::OpenAiCompatible,
-        "olem-fast-apply".to_string(),
-        None,
-        DEFAULT_REQUEST_TIMEOUT_MS,
-    );
-    for line in raw.lines() {
-        let t = strip_toml_comment_quoted(line).trim();
-        if t.is_empty() {
+    let mut endpoint = None;
+    let mut backend = SidecarBackend::OpenAiCompatible;
+    let mut model = "olem-fast-apply".to_string();
+    let mut api_key = None;
+    let mut timeout_ms = DEFAULT_REQUEST_TIMEOUT_MS;
+    for (section, key, value) in olem_proto::toml_fields::settings(&raw) {
+        if section != "sidecar" {
             continue;
         }
-        if t.starts_with('[') && t.ends_with(']') {
-            in_sec = t[1..t.len() - 1].trim() == "sidecar";
+        let val = value.trim_matches('"').trim_matches('\'').trim();
+        if val.is_empty() {
             continue;
         }
-        if !in_sec {
-            continue;
-        }
-        if let Some((k, v)) = t.split_once('=') {
-            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
-            match k.trim() {
-                "endpoint" | "url" if !val.is_empty() => endpoint = Some(val.to_string()),
-                "backend" if !val.is_empty() => backend = SidecarBackend::from_str_lossy(val),
-                "model" if !val.is_empty() => model = val.to_string(),
-                "api_key" if !val.is_empty() => api_key = Some(val.to_string()),
-                "timeout_ms" => {
-                    if let Ok(ms) = val.parse::<u64>()
-                        && ms >= 200
-                    {
-                        timeout_ms = ms;
-                    }
+        match key {
+            "endpoint" | "url" => endpoint = Some(val.to_string()),
+            "backend" => backend = SidecarBackend::from_str_lossy(val),
+            "model" => model = val.to_string(),
+            "api_key" => api_key = Some(val.to_string()),
+            "timeout_ms" => {
+                if let Ok(ms) = val.parse::<u64>()
+                    && ms >= 200
+                {
+                    timeout_ms = ms;
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
     endpoint.map(|ep| SidecarConfig {
@@ -337,20 +308,12 @@ struct TempBodyFile(PathBuf);
 
 impl TempBodyFile {
     fn create(body: &[u8]) -> Result<Self> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
         let path = std::env::temp_dir().join(format!(
-            "olem-sidecar-{}-{nanos}-{}.json",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
+            "{}.json",
+            olem_proto::next_unique_id("olem-sidecar")
         ));
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let mut file = opts.open(&path).context("sidecar request temp file")?;
+        let mut file =
+            olem_proto::git::create_private_file(&path).context("sidecar request temp file")?;
         let guard = Self(path);
         file.write_all(body).context("sidecar request temp file")?;
         Ok(guard)
@@ -359,7 +322,13 @@ impl TempBodyFile {
 
 impl Drop for TempBodyFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if let Err(error) = olem_proto::remove_file_with_windows_retry(&self.0) {
+            olem_proto::log_daemon_event(
+                "warn",
+                "sidecar_temp_cleanup",
+                &format!("path={} error={error}", self.0.display()),
+            );
+        }
     }
 }
 
