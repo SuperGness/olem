@@ -1,6 +1,11 @@
 use anyhow::{Context, Result};
 use olem_firewall::redact_secrets;
 use olem_graph::backward_slice;
+use olem_proto::encoding::truncate_chars;
+use olem_proto::json_frame::{self, Framing};
+use olem_proto::proc_exec::quote_shell_arg;
+#[cfg(test)]
+use olem_proto::proc_exec::quote_shell_arg_for_platform;
 use olem_proto::{
     DapFrameView, DapVariable, DiagnosticSource, FailureDiagnosticSnapshot, GrammarId,
 };
@@ -9,13 +14,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
-    BufReader as AsyncBufReader,
-};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader as AsyncBufReader};
 
 pub const MAX_DAP_FRAMES: usize = 5;
 pub const MAX_DAP_VAR_DEPTH: usize = 2;
+const VARIABLES_PER_LEVEL: [usize; MAX_DAP_VAR_DEPTH + 1] = [8, 6, 4];
 pub const MAX_SNAPSHOT_BYTES: usize = 1_536;
 const DAP_SESSION_TIMEOUT: Duration = Duration::from_secs(4);
 const BACKTRACE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -222,6 +225,11 @@ async fn capture_failure_diagnostic_with_probe(
     session_timeout: Duration,
 ) -> FailureDiagnosticSnapshot {
     let failed_test = extract_failed_test_name(toolchain, combined_raw);
+    let finish = |mut snap: FailureDiagnosticSnapshot| {
+        attach_source_slice(snap_path, &mut snap);
+        compact_snapshot_to_budget(&mut snap, MAX_SNAPSHOT_BYTES);
+        snap
+    };
 
     let fallback_reason = match probe {
         DapProbeOutcome::Available(spec) => {
@@ -253,66 +261,21 @@ async fn capture_failure_diagnostic_with_probe(
                 ))
             };
             match capture {
-                Ok(mut snap) if !snap.frames.is_empty() => {
-                    if snap.source_slice.is_empty()
-                        && let Some((f, l)) = snap
-                            .frames
-                            .first()
-                            .and_then(|fr| fr.file.as_deref().zip(fr.line))
-                    {
-                        let (slice_lines, extra_redactions, meta) =
-                            extract_redacted_source_slice(snap_path, f, l);
-                        snap.source_slice = slice_lines;
-                        if let Some(m) = meta {
-                            snap.source_file = Some(m.file);
-                            snap.source_start_line = Some(m.start_line);
-                            snap.source_end_line = Some(m.end_line);
-                            snap.source_total_lines = Some(m.total_lines);
-                            snap.source_rev = Some(m.rev);
-                        }
-                        snap.redacted_fields += extra_redactions;
-                    }
-                    compact_snapshot_to_budget(&mut snap, MAX_SNAPSHOT_BYTES);
-                    return snap;
-                }
+                Ok(snap) if !snap.frames.is_empty() => return finish(snap),
                 Ok(_) => {
                     "DAP adapter produced 0 stack frames; fell back to backtrace + static slice"
                         .to_string()
                 }
                 Err(e) => format!(
                     "DAP capture failed ({}); fell back to backtrace + static slice",
-                    truncate_str(&redact_secrets(&e.to_string()).0, 120)
+                    truncate_chars(&redact_secrets(&format!("{e:#}")).0, 120, "...")
                 ),
             }
         }
         DapProbeOutcome::Unavailable(reason) => reason,
     };
 
-    capture_via_backtrace_and_slice(
-        sandbox_spec,
-        snap_path,
-        canon_target_dir,
-        toolchain,
-        combined_raw,
-        failed_test,
-        Some(fallback_reason),
-        executed_targets,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn capture_via_backtrace_and_slice(
-    sandbox_spec: &crate::SandboxSpec,
-    snap_path: &Path,
-    canon_target_dir: &Path,
-    toolchain: &str,
-    combined_raw: &str,
-    failed_test: Option<String>,
-    fallback_reason: Option<String>,
-    executed_targets: &[String],
-) -> FailureDiagnosticSnapshot {
-    let mut diagnostic_text = combined_raw.to_string();
+    let mut diagnostic_text = std::borrow::Cow::Borrowed(combined_raw);
 
     if toolchain == "cargo"
         && !combined_raw.contains("stack backtrace:")
@@ -331,6 +294,7 @@ async fn capture_via_backtrace_and_slice(
         )
         .await
         {
+            let diagnostic_text = diagnostic_text.to_mut();
             diagnostic_text.push('\n');
             diagnostic_text.push_str(&String::from_utf8_lossy(&out.stdout));
             diagnostic_text.push('\n');
@@ -338,57 +302,53 @@ async fn capture_via_backtrace_and_slice(
         }
     }
 
-    let mut redacted_fields = 0usize;
-    let (reason, n) = redact_secrets(&extract_failure_reason(&diagnostic_text));
-    redacted_fields += n;
+    finish(diagnostic_snapshot(
+        &extract_failure_reason(&diagnostic_text),
+        parse_backtrace_frames(&diagnostic_text, snap_path),
+        failed_test.as_deref(),
+        None,
+        Some(&fallback_reason),
+        0,
+    ))
+}
 
-    let mut frames = parse_backtrace_frames(&diagnostic_text, snap_path);
-    for fr in &mut frames {
-        let (clean, n) = redact_secrets(&fr.function);
-        fr.function = clean;
-        redacted_fields += n;
+fn diagnostic_snapshot(
+    reason: &str,
+    mut frames: Vec<DapFrameView>,
+    failed_test: Option<&str>,
+    adapter: Option<&str>,
+    fallback_reason: Option<&str>,
+    mut redacted_fields: usize,
+) -> FailureDiagnosticSnapshot {
+    let mut redact = |value: &str| {
+        let (clean, count) = redact_secrets(value);
+        redacted_fields += count;
+        clean
+    };
+    for frame in &mut frames {
+        frame.function = redact(&frame.function);
     }
-    frames.truncate(MAX_DAP_FRAMES);
-
-    let (source_slice, source_meta) =
-        match frames.iter().find_map(|fr| fr.file.as_deref().zip(fr.line)) {
-            Some((file, line)) => {
-                let (lines, n, meta) = extract_redacted_source_slice(snap_path, file, line);
-                redacted_fields += n;
-                (lines, meta)
-            }
-            None => (Vec::new(), None),
-        };
-    let failed_test = failed_test.map(|t| {
-        let (ct, n) = redact_secrets(&t);
-        redacted_fields += n;
-        ct
-    });
-    let fallback_reason = fallback_reason.map(|r| {
-        let (cr, n) = redact_secrets(&r);
-        redacted_fields += n;
-        cr
-    });
-
-    let mut snap = FailureDiagnosticSnapshot {
-        diagnostic_source: DiagnosticSource::FallbackBacktraceSlice,
-        adapter: None,
-        fallback_reason,
-        failed_test,
-        reason,
+    FailureDiagnosticSnapshot {
+        diagnostic_source: if adapter.is_some() {
+            DiagnosticSource::DapSnapshot
+        } else {
+            DiagnosticSource::FallbackBacktraceSlice
+        },
+        adapter: adapter.map(&mut redact),
+        fallback_reason: fallback_reason.map(&mut redact),
+        failed_test: failed_test.map(&mut redact),
+        reason: redact(reason),
         frames,
-        source_slice,
-        source_file: source_meta.as_ref().map(|m| m.file.clone()),
-        source_start_line: source_meta.as_ref().map(|m| m.start_line),
-        source_end_line: source_meta.as_ref().map(|m| m.end_line),
-        source_total_lines: source_meta.as_ref().map(|m| m.total_lines),
-        source_rev: source_meta.map(|m| m.rev),
+        source_slice: Vec::new(),
+        source_file: None,
+        source_start_line: None,
+        source_end_line: None,
+        source_total_lines: None,
+        source_rev: None,
         redacted_fields,
         serialized_bytes: 0,
         truncated: false,
-    };
-    compact_snapshot_to_budget(&mut snap, MAX_SNAPSHOT_BYTES);
-    snap
+    }
 }
 
 async fn resolve_debug_program(
@@ -476,7 +436,7 @@ async fn run_dap_subprocess(
     session_timeout: Duration,
 ) -> Result<FailureDiagnosticSnapshot> {
     let mut cmd =
-        crate::build_sandboxed_argv_command(sandbox_spec, spec.program.as_os_str(), &spec.args);
+        crate::build_sandboxed_argv_command(sandbox_spec, spec.program.as_os_str(), &spec.args)?;
     crate::apply_spec_env(&mut cmd, sandbox_spec, canon_target_dir);
     cmd.current_dir(snap_path)
         .stdin(Stdio::piped())
@@ -506,37 +466,28 @@ async fn run_dap_subprocess(
         ],
         None => Vec::new(),
     };
-    let res = tokio::time::timeout(
-        session_timeout,
-        run_dap_protocol(
-            stdin,
-            stdout,
+    let res = DapSession::new(stdin, stdout)
+        .capture(
             &spec.label,
             program,
             &test_args,
             snap_path,
             failed_test,
-        ),
-    )
-    .await;
+            session_timeout,
+        )
+        .await;
 
     tree_guard.inner.kill_tree();
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
     tree_guard.disarm();
 
-    match res {
-        Ok(inner) => inner,
-        Err(_) => anyhow::bail!(
-            "DAP session timed out after {}ms",
-            session_timeout.as_millis()
-        ),
-    }
+    res
 }
 
 /// Executes a bounded DAP JSON-RPC session (`<= 5` frames, depth `<= 2`, `<= 1.5 KB`, redacted).
 pub async fn run_dap_protocol<W, R>(
-    mut writer: W,
+    writer: W,
     reader: R,
     adapter_label: &str,
     program: &str,
@@ -548,393 +499,334 @@ where
     W: AsyncWrite + Unpin + Send,
     R: AsyncRead + Unpin + Send,
 {
-    let mut buf_reader = AsyncBufReader::new(reader);
-    let mut seq = 0u64;
-    let mut next_seq = || {
-        seq += 1;
-        seq
-    };
-    let mut pending_events: Vec<Value> = Vec::new();
-
-    // 1. initialize
-    let init_seq = next_seq();
-    write_dap_message(&mut writer, &json!({
-        "seq": init_seq, "type": "request", "command": "initialize",
-        "arguments": { "clientID": "olem", "adapterID": "olem-dap", "linesStartAt1": true, "columnsStartAt1": true, "pathFormat": "path" }
-    })).await?;
-    ensure_dap_success(
-        &read_dap_response(&mut buf_reader, init_seq, &mut pending_events).await?,
-        "initialize",
-    )?;
-
-    // 2. launch
-    let launch_seq = next_seq();
-    write_dap_message(&mut writer, &json!({
-        "seq": launch_seq, "type": "request", "command": "launch",
-        "arguments": { "program": program, "args": test_args, "cwd": snap_path.to_string_lossy(), "stopOnEntry": false }
-    })).await?;
-    ensure_dap_success(
-        &read_dap_response(&mut buf_reader, launch_seq, &mut pending_events).await?,
-        "launch",
-    )?;
-
-    // 3. setExceptionBreakpoints + 4. configurationDone
-    let exc_seq = next_seq();
-    write_dap_message(
-        &mut writer,
-        &json!({
-            "seq": exc_seq, "type": "request", "command": "setExceptionBreakpoints",
-            "arguments": { "filters": ["rust_panic", "all"] }
-        }),
-    )
-    .await?;
-    let _ = read_dap_response(&mut buf_reader, exc_seq, &mut pending_events).await;
-
-    let cfg_seq = next_seq();
-    write_dap_message(
-        &mut writer,
-        &json!({
-            "seq": cfg_seq, "type": "request", "command": "configurationDone", "arguments": {}
-        }),
-    )
-    .await?;
-    let _ = read_dap_response(&mut buf_reader, cfg_seq, &mut pending_events).await;
-
-    // 5. Wait for `stopped` event
-    let stopped = wait_for_stopped_event(&mut buf_reader, &mut pending_events).await?;
-    let thread_id = stopped
-        .pointer("/body/threadId")
-        .and_then(Value::as_i64)
-        .unwrap_or(1);
-    let raw_reason = stopped
-        .pointer("/body/description")
-        .or_else(|| stopped.pointer("/body/text"))
-        .or_else(|| stopped.pointer("/body/reason"))
-        .and_then(Value::as_str)
-        .unwrap_or("exception");
-    let (clean_reason, mut redacted_fields) = redact_secrets(raw_reason);
-
-    // 6. stackTrace (capped at MAX_DAP_FRAMES) + locals for top 2 frames
-    let st_seq = next_seq();
-    write_dap_message(
-        &mut writer,
-        &json!({
-            "seq": st_seq, "type": "request", "command": "stackTrace",
-            "arguments": { "threadId": thread_id, "startFrame": 0, "levels": MAX_DAP_FRAMES }
-        }),
-    )
-    .await?;
-    let st_resp = read_dap_response(&mut buf_reader, st_seq, &mut pending_events).await?;
-    ensure_dap_success(&st_resp, "stackTrace")?;
-
-    let raw_frames = st_resp
-        .pointer("/body/stackFrames")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut frames = Vec::new();
-    for (idx, rf) in raw_frames.into_iter().take(MAX_DAP_FRAMES).enumerate() {
-        let frame_id = rf.get("id").and_then(Value::as_i64).unwrap_or(0);
-        let (fn_name, fn_red) = redact_secrets(
-            rf.get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("<unknown>"),
-        );
-        redacted_fields += fn_red;
-        let file = rf
-            .pointer("/source/path")
-            .or_else(|| rf.pointer("/source/name"))
-            .and_then(Value::as_str)
-            .map(|p| normalize_frame_path(p, snap_path));
-        let line = rf
-            .get("line")
-            .and_then(Value::as_u64)
-            .filter(|&l| l > 0)
-            .map(|l| l as usize);
-
-        let mut locals = Vec::new();
-        if idx < 2 && frame_id > 0 {
-            let scopes_seq = next_seq();
-            write_dap_message(&mut writer, &json!({
-                "seq": scopes_seq, "type": "request", "command": "scopes", "arguments": { "frameId": frame_id }
-            })).await?;
-            if let Ok(scopes_resp) =
-                read_dap_response(&mut buf_reader, scopes_seq, &mut pending_events).await
-            {
-                let scopes = scopes_resp
-                    .pointer("/body/scopes")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let chosen_ref = scopes
-                    .iter()
-                    .find(|s| {
-                        s.get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|n| n.eq_ignore_ascii_case("locals"))
-                    })
-                    .or_else(|| {
-                        scopes
-                            .iter()
-                            .find(|s| !s.get("expensive").and_then(Value::as_bool).unwrap_or(false))
-                    })
-                    .and_then(|s| s.get("variablesReference"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                if chosen_ref > 0 {
-                    locals = fetch_dap_variables(
-                        &mut writer,
-                        &mut buf_reader,
-                        &mut next_seq,
-                        &mut pending_events,
-                        chosen_ref,
-                        0,
-                        &mut redacted_fields,
-                    )
-                    .await;
-                }
-            }
-        }
-        frames.push(DapFrameView {
-            function: fn_name,
-            file,
-            line,
-            locals,
-        });
-    }
-
-    // 7. disconnect
-    let disc_seq = next_seq();
-    let _ = write_dap_message(&mut writer, &json!({
-        "seq": disc_seq, "type": "request", "command": "disconnect", "arguments": { "terminateDebuggee": true }
-    })).await;
-
-    let mut snap = FailureDiagnosticSnapshot {
-        diagnostic_source: DiagnosticSource::DapSnapshot,
-        adapter: Some(adapter_label.to_string()),
-        fallback_reason: None,
-        failed_test: failed_test.map(|s| redact_secrets(s).0),
-        reason: clean_reason,
-        frames,
-        source_slice: Vec::new(),
-        source_file: None,
-        source_start_line: None,
-        source_end_line: None,
-        source_total_lines: None,
-        source_rev: None,
-        redacted_fields,
-        serialized_bytes: 0,
-        truncated: false,
-    };
+    let mut snap = DapSession::new(writer, reader)
+        .capture(
+            adapter_label,
+            program,
+            test_args,
+            snap_path,
+            failed_test,
+            DAP_SESSION_TIMEOUT,
+        )
+        .await?;
     compact_snapshot_to_budget(&mut snap, MAX_SNAPSHOT_BYTES);
     Ok(snap)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fetch_dap_variables<'a, W, R, F>(
-    writer: &'a mut W,
-    buf_reader: &'a mut AsyncBufReader<R>,
-    next_seq: &'a mut F,
-    pending_events: &'a mut Vec<Value>,
-    var_ref: i64,
-    depth: usize,
-    redacted_fields: &'a mut usize,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<DapVariable>> + Send + 'a>>
-where
-    W: AsyncWrite + Unpin + Send,
-    R: AsyncRead + Unpin + Send,
-    F: FnMut() -> u64 + Send,
-{
-    Box::pin(async move {
-        if depth > MAX_DAP_VAR_DEPTH || var_ref <= 0 {
-            return Vec::new();
-        }
-        let max_items = match depth {
-            0 => 8,
-            1 => 6,
-            _ => 4,
-        };
-        let req_seq = next_seq();
-        if write_dap_message(
-            writer,
-            &json!({
-                "seq": req_seq, "type": "request", "command": "variables",
-                "arguments": { "variablesReference": var_ref, "count": max_items }
-            }),
-        )
-        .await
-        .is_err()
-        {
-            return Vec::new();
-        }
-        let Ok(resp) = read_dap_response(buf_reader, req_seq, pending_events).await else {
-            return Vec::new();
-        };
-        let raw_vars = resp
-            .pointer("/body/variables")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut out = Vec::new();
-        for rv in raw_vars.into_iter().take(max_items) {
-            let name = rv
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("<var>")
-                .to_string();
-            let raw_val = rv
-                .get("value")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let var_type = rv
-                .get("type")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| truncate_str(s, 32));
-            let child_ref = rv
-                .get("variablesReference")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            if is_sensitive_variable_name(&name) {
-                *redacted_fields += 1;
-                out.push(DapVariable {
-                    name,
-                    value: "[REDACTED]".into(),
-                    var_type,
-                    redacted: true,
-                    children: Vec::new(),
-                });
-                continue;
+struct DapInput<R> {
+    reader: AsyncBufReader<R>,
+    initialized: bool,
+    launch: Option<u64>,
+    stopped: Option<Value>,
+}
+
+impl<R: AsyncRead + Unpin> DapInput<R> {
+    // Only the launch reply can arrive during another request. Retain the
+    // first stop, not every console-output event emitted by the debuggee.
+    async fn receive(&mut self, seq_expected: u64) -> Result<Option<Value>> {
+        let mut msg = read_dap_message(&mut self.reader).await?;
+        match msg["type"].as_str() {
+            Some("response") => {
+                let seq = msg["request_seq"]
+                    .as_u64()
+                    .context("missing DAP request_seq")?;
+                if self.launch == Some(seq) {
+                    self.launch = None;
+                    ensure_dap_success(&msg, "launch")?;
+                } else if seq == seq_expected {
+                    return Ok(Some(msg));
+                }
             }
-            let (clean_val, n_red) = redact_secrets(&raw_val);
-            let is_redacted = n_red > 0;
-            *redacted_fields += n_red;
-            let children = if depth < MAX_DAP_VAR_DEPTH && child_ref > 0 && !is_redacted {
-                fetch_dap_variables(
-                    writer,
-                    buf_reader,
-                    next_seq,
-                    pending_events,
-                    child_ref,
-                    depth + 1,
-                    redacted_fields,
+            Some("event") => match msg["event"].as_str() {
+                Some("initialized") => self.initialized = true,
+                Some("stopped") if self.stopped.is_none() => {
+                    self.stopped = Some(msg["body"].take())
+                }
+                Some("terminated" | "exited") if self.stopped.is_none() => {
+                    anyhow::bail!("debuggee exited before stopping on failure")
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    async fn reply(&mut self, command: &str, seq: u64) -> Result<Value> {
+        if command == "disconnect" {
+            return Ok(Value::Null);
+        }
+        // Some adapters defer their launch response until configurationDone.
+        if command == "launch" {
+            self.launch = Some(seq);
+            while self.launch.is_some() && !self.initialized {
+                self.receive(seq).await?;
+            }
+            return Ok(Value::Null);
+        }
+        loop {
+            let Some(mut response) = self.receive(seq).await? else {
+                continue;
+            };
+            // Not all adapters support configuring exceptions or enumerating
+            // variables. Only an explicit rejection is optional, never an I/O failure.
+            if response["success"] == false
+                && matches!(
+                    command,
+                    "setExceptionBreakpoints" | "configurationDone" | "scopes" | "variables"
                 )
+            {
+                return Ok(Value::Null);
+            }
+            ensure_dap_success(&response, command)?;
+            return Ok(response["body"].take());
+        }
+    }
+}
+
+struct DapSession<W, R> {
+    writer: W,
+    input: DapInput<R>,
+    seq: u64,
+    command: &'static str,
+    truncated: bool,
+    redacted: usize,
+}
+
+impl<W: AsyncWrite + Unpin + Send, R: AsyncRead + Unpin + Send> DapSession<W, R> {
+    fn new(writer: W, reader: R) -> Self {
+        Self {
+            writer,
+            input: DapInput {
+                reader: AsyncBufReader::new(reader),
+                initialized: false,
+                launch: None,
+                stopped: None,
+            },
+            seq: 0,
+            command: "initialize",
+            truncated: false,
+            redacted: 0,
+        }
+    }
+
+    async fn request(&mut self, command: &'static str, arguments: Value) -> Result<Value> {
+        self.seq += 1;
+        self.command = command;
+        let message = json!({
+            "seq": self.seq, "type": "request", "command": command, "arguments": arguments
+        });
+        // Drain output as we write: an adapter may be finishing its previous
+        // reply while waiting for us to empty its pipe before reading again.
+        let (_, reply) = tokio::try_join!(
+            write_dap_message(&mut self.writer, &message),
+            self.input.reply(command, self.seq)
+        )
+        .with_context(|| format!("stage=dap_exchange command={command} seq={}", self.seq))?;
+        Ok(reply)
+    }
+
+    async fn capture(
+        mut self,
+        adapter: &str,
+        program: &str,
+        args: &[String],
+        root: &Path,
+        failed: Option<&str>,
+        timeout: Duration,
+    ) -> Result<FailureDiagnosticSnapshot> {
+        let session = async {
+            self.request(
+                "initialize",
+                json!({
+                    "clientID": "olem", "adapterID": "olem-dap",
+                    "linesStartAt1": true, "columnsStartAt1": true, "pathFormat": "path"
+                }),
+            )
+            .await?;
+            self.request(
+                "launch",
+                json!({
+                    "program": program, "args": args,
+                    "cwd": root.to_string_lossy(), "stopOnEntry": false
+                }),
+            )
+            .await?;
+            self.request(
+                "setExceptionBreakpoints",
+                json!({"filters": ["rust_panic", "all"]}),
+            )
+            .await?;
+            self.request("configurationDone", json!({})).await?;
+            self.command = "stopped";
+            while self.input.stopped.is_none() || self.input.launch.is_some() {
+                self.input
+                    .receive(self.seq)
+                    .await
+                    .context("stage=dap_stop")?;
+            }
+            let stopped = self.input.stopped.take().unwrap();
+            let reason = ["description", "text", "reason"]
+                .iter()
+                .find_map(|key| stopped[*key].as_str())
+                .unwrap_or("exception");
+            let thread = stopped["threadId"].as_i64().unwrap_or(1);
+            let frames = self.frames(root, thread).await?;
+            // The adapter may already have exited after sending the stack.
+            if let Err(e) = self
+                .request("disconnect", json!({"terminateDebuggee": true}))
                 .await
+            {
+                olem_proto::log_daemon_event("warn", "dap_disconnect", &format!("{e:#}"));
+            }
+            let mut snap =
+                diagnostic_snapshot(reason, frames, failed, Some(adapter), None, self.redacted);
+            snap.truncated = self.truncated;
+            Ok(snap)
+        };
+        tokio::time::timeout(timeout, session)
+            .await
+            .with_context(|| {
+                format!(
+                    "stage=dap_timeout command={} seq={} after {}ms",
+                    self.command,
+                    self.seq,
+                    timeout.as_millis()
+                )
+            })?
+    }
+
+    async fn frames(&mut self, root: &Path, thread: i64) -> Result<Vec<DapFrameView>> {
+        let trace = self
+            .request(
+                "stackTrace",
+                json!({
+                    "threadId": thread, "startFrame": 0, "levels": MAX_DAP_FRAMES
+                }),
+            )
+            .await?;
+        let raw = trace["stackFrames"]
+            .as_array()
+            .context("missing DAP stackFrames")?;
+        self.truncated |= raw.len() > MAX_DAP_FRAMES;
+        let mut frames = Vec::new();
+        for (index, frame) in raw.iter().take(MAX_DAP_FRAMES).enumerate() {
+            let source = &frame["source"];
+            let file = source["path"]
+                .as_str()
+                .or_else(|| source["name"].as_str())
+                .map(|p| normalize_frame_path(p, root));
+            let locals = if index < 2
+                && let Some(id) = frame["id"].as_i64()
+            {
+                self.locals(id).await?
             } else {
                 Vec::new()
             };
-            out.push(DapVariable {
-                name,
-                value: truncate_str(&clean_val, 80),
-                var_type,
-                redacted: is_redacted,
+            frames.push(DapFrameView {
+                function: frame["name"].as_str().unwrap_or("<unknown>").into(),
+                file,
+                line: frame["line"]
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .map(|n| n as usize),
+                locals,
+            });
+        }
+        Ok(frames)
+    }
+
+    async fn locals(&mut self, id: i64) -> Result<Vec<DapVariable>> {
+        let reply = self.request("scopes", json!({"frameId": id})).await?;
+        let Some(scopes) = reply["scopes"].as_array() else {
+            return Ok(Vec::new());
+        };
+        let scope = scopes
+            .iter()
+            .find(|s| {
+                s["name"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("locals"))
+            })
+            .or_else(|| scopes.iter().find(|s| s["expensive"] != true));
+        if let Some(reference) = scope
+            .and_then(|s| s["variablesReference"].as_i64())
+            .filter(|&r| r > 0)
+        {
+            self.variables(reference, 0).await
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    async fn variables(&mut self, reference: i64, depth: usize) -> Result<Vec<DapVariable>> {
+        let count = VARIABLES_PER_LEVEL[depth];
+        let reply = self
+            .request(
+                "variables",
+                json!({"variablesReference": reference, "count": count}),
+            )
+            .await?;
+        let mut vars = Vec::new();
+        let Some(items) = reply["variables"].as_array() else {
+            return Ok(vars);
+        };
+        self.truncated |= items.len() > count;
+        for var in items.iter().take(count) {
+            let name = var["name"].as_str().unwrap_or("<var>");
+            let (value, n) = if is_sensitive_variable_name(name) {
+                ("[REDACTED]".into(), 1)
+            } else {
+                redact_secrets(var["value"].as_str().unwrap_or(""))
+            };
+            self.redacted += n;
+            let children = if n == 0
+                && depth < MAX_DAP_VAR_DEPTH
+                && let Some(child) = var["variablesReference"].as_i64().filter(|&r| r > 0)
+            {
+                Box::pin(self.variables(child, depth + 1)).await?
+            } else {
+                Vec::new()
+            };
+            vars.push(DapVariable {
+                name: name.into(),
+                value: truncate_chars(&value, 80, "..."),
+                var_type: var["type"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_chars(s, 32, "...")),
+                redacted: n > 0,
                 children,
             });
         }
-        out
-    })
+        Ok(vars)
+    }
 }
 
 async fn write_dap_message<W: AsyncWrite + Unpin>(writer: &mut W, msg: &Value) -> Result<()> {
-    let body = serde_json::to_vec(msg)?;
-    let header = format!("Content-Length: {}\r\n\r\n", body.len());
-    writer.write_all(header.as_bytes()).await?;
-    writer.write_all(&body).await?;
+    let bytes = json_frame::encode_jsonrpc_frame(msg, Framing::ContentLength)?;
+    writer.write_all(&bytes).await?;
     writer.flush().await?;
     Ok(())
 }
 
 async fn read_dap_message<R: AsyncRead + Unpin>(reader: &mut AsyncBufReader<R>) -> Result<Value> {
-    let mut content_len: Option<usize> = None;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
-            anyhow::bail!("unexpected EOF while reading DAP header");
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            if content_len.is_some() {
-                break;
-            }
-            continue;
-        }
-        if let Some((k, v)) = trimmed.split_once(':')
-            && k.trim().eq_ignore_ascii_case("Content-Length")
-        {
-            content_len = v.trim().parse::<usize>().ok();
-        }
-    }
-    let len = content_len.ok_or_else(|| anyhow::anyhow!("missing Content-Length in DAP header"))?;
+    let (body, framing) = json_frame::read(reader, 4 * 1024 * 1024)
+        .await?
+        .context("unexpected EOF reading DAP message")?;
     anyhow::ensure!(
-        len <= 4 * 1024 * 1024,
-        "DAP message exceeds 4MB safety limit ({len} bytes)"
+        framing == Framing::ContentLength,
+        "missing DAP Content-Length"
     );
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body).await?;
-    Ok(serde_json::from_slice(&body)?)
-}
-
-async fn read_dap_response<R: AsyncRead + Unpin>(
-    reader: &mut AsyncBufReader<R>,
-    request_seq: u64,
-    pending_events: &mut Vec<Value>,
-) -> Result<Value> {
-    for _ in 0..64 {
-        let msg = read_dap_message(reader).await?;
-        match msg.get("type").and_then(Value::as_str) {
-            Some("response")
-                if msg.get("request_seq").and_then(Value::as_u64) == Some(request_seq) =>
-            {
-                return Ok(msg);
-            }
-            Some("event") => pending_events.push(msg),
-            _ => {}
-        }
-    }
-    anyhow::bail!("did not receive DAP response for request_seq={request_seq}")
-}
-
-async fn wait_for_stopped_event<R: AsyncRead + Unpin>(
-    reader: &mut AsyncBufReader<R>,
-    pending_events: &mut Vec<Value>,
-) -> Result<Value> {
-    if let Some(pos) = pending_events
-        .iter()
-        .position(|e| e.get("event").and_then(Value::as_str) == Some("stopped"))
-    {
-        return Ok(pending_events.remove(pos));
-    }
-    for _ in 0..128 {
-        let msg = read_dap_message(reader).await?;
-        if msg.get("type").and_then(Value::as_str) == Some("event") {
-            match msg.get("event").and_then(Value::as_str) {
-                Some("stopped") => return Ok(msg),
-                Some("terminated" | "exited") => {
-                    anyhow::bail!("debuggee exited before stopping on failure")
-                }
-                _ => {}
-            }
-        }
-    }
-    anyhow::bail!("timed out waiting for DAP stopped event")
+    Ok(serde_json::from_str(&body)?)
 }
 
 fn ensure_dap_success(resp: &Value, cmd: &str) -> Result<()> {
-    if resp
-        .get("success")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        Ok(())
-    } else {
-        let msg = resp
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown error");
-        anyhow::bail!("DAP `{cmd}` failed: {msg}")
+    if resp["success"] == true {
+        return Ok(());
     }
+    let message = resp["message"].as_str().unwrap_or("unknown error");
+    anyhow::bail!("DAP {cmd} failed: {}", redact_secrets(message).0)
 }
 
 fn cargo_diagnostic_build_command(original: &str) -> Option<String> {
@@ -950,74 +842,6 @@ fn cargo_single_test_command(original: &str, failed_test: &str) -> Option<String
         cargo_test_invocation(original)?,
         quote_shell_arg(failed_test)
     ))
-}
-
-pub(crate) fn quote_shell_arg(arg: &str) -> String {
-    quote_shell_arg_for_platform(arg, cfg!(windows))
-}
-
-fn quote_shell_arg_for_platform(arg: &str, windows: bool) -> String {
-    if !arg.is_empty()
-        && arg
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
-    {
-        arg.to_string()
-    } else if windows {
-        // Safely quote an argument destined for `cmd.exe /d /s /c` + MSVC CRT argv parsing:
-        // - Neutralize `%VAR%` expansion via `"^%"` outside quotes (doubling preceding `\`).
-        // - Track `cmd.exe`'s quote-parity across `\"` so metacharacters cannot execute unquoted.
-        let mut out = String::with_capacity(arg.len() + 2);
-        out.push('"');
-        let mut backslashes = 0usize;
-        let mut cmd_in_quotes = true;
-        for ch in arg.chars() {
-            match ch {
-                '\\' => backslashes += 1,
-                '"' => {
-                    for _ in 0..(backslashes * 2 + 1) {
-                        out.push('\\');
-                    }
-                    out.push('"');
-                    backslashes = 0;
-                    cmd_in_quotes = !cmd_in_quotes;
-                }
-                '%' => {
-                    if cmd_in_quotes {
-                        for _ in 0..(backslashes * 2) {
-                            out.push('\\');
-                        }
-                        out.push_str(r#""^%""#);
-                    } else {
-                        for _ in 0..backslashes {
-                            out.push('\\');
-                        }
-                        out.push_str("^%");
-                    }
-                    backslashes = 0;
-                }
-                _ => {
-                    for _ in 0..backslashes {
-                        out.push('\\');
-                    }
-                    backslashes = 0;
-                    if !cmd_in_quotes
-                        && matches!(ch, '&' | '|' | '<' | '>' | '(' | ')' | '^' | '!')
-                    {
-                        out.push('^');
-                    }
-                    out.push(ch);
-                }
-            }
-        }
-        for _ in 0..(backslashes * 2) {
-            out.push('\\');
-        }
-        out.push('"');
-        out
-    } else {
-        format!("'{}'", arg.replace('\'', "'\\''"))
-    }
 }
 
 fn cargo_flag_takes_value(flag: &str) -> bool {
@@ -1101,45 +925,46 @@ fn cargo_test_invocation(original: &str) -> Option<String> {
     Some(kept.join(" "))
 }
 
-struct SourceSliceMeta {
-    file: String,
-    start_line: usize,
-    end_line: usize,
-    total_lines: usize,
-    rev: String,
-}
-
-fn extract_redacted_source_slice(
-    snap_path: &Path,
-    rel_or_abs: &str,
-    line: usize,
-) -> (Vec<String>, usize, Option<SourceSliceMeta>) {
-    let candidate = if Path::new(rel_or_abs).is_absolute() {
-        PathBuf::from(rel_or_abs)
-    } else {
-        snap_path.join(rel_or_abs)
-    };
-    let Ok(raw_bytes) = std::fs::read(&candidate) else {
-        return (Vec::new(), 0, None);
-    };
-    let Ok(source) = std::str::from_utf8(&raw_bytes) else {
-        return (Vec::new(), 0, None);
-    };
-    let all: Vec<&str> = source.lines().collect();
-    if all.is_empty() || line == 0 {
-        return (Vec::new(), 0, None);
+fn attach_source_slice(snap_path: &Path, snap: &mut FailureDiagnosticSnapshot) {
+    if !snap.source_slice.is_empty() {
+        return;
     }
-    let rev = olem_store::blake3_hex(&raw_bytes)[..6].to_string();
-    let canon_snap = std::fs::canonicalize(snap_path).unwrap_or_else(|_| snap_path.to_path_buf());
-    let canon_cand = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-    let rel_file = canon_cand
-        .strip_prefix(&canon_snap)
-        .ok()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|| rel_or_abs.replace('\\', "/"));
-
+    let frames = match snap.diagnostic_source {
+        DiagnosticSource::DapSnapshot => &snap.frames[..snap.frames.len().min(1)],
+        DiagnosticSource::FallbackBacktraceSlice => &snap.frames,
+    };
+    let Some((rel_or_abs, line)) = frames.iter().find_map(|fr| fr.file.as_deref().zip(fr.line))
+    else {
+        return;
+    };
+    if olem_proto::is_sensitive_path(Path::new(rel_or_abs)) {
+        return;
+    }
+    let Ok(candidate) = snap_path.join(rel_or_abs).canonicalize() else {
+        return;
+    };
+    let Ok(root) = snap_path.canonicalize() else {
+        return;
+    };
+    let Ok(rel) = candidate.strip_prefix(&root) else {
+        return;
+    };
+    if olem_proto::is_sensitive_path(rel) {
+        return;
+    }
+    let Ok(bytes) = olem_proto::read_regular_file(&candidate) else {
+        return;
+    };
+    let Ok(source) = std::str::from_utf8(&bytes) else {
+        return;
+    };
+    let total = source.lines().count();
+    if !(1..=total).contains(&line) {
+        return;
+    }
+    let rel_file = olem_proto::git::slash_path(rel);
     let mut start_line = line.saturating_sub(4).max(1);
-    let mut end_line = (line + 4).min(all.len());
+    let mut end_line = (line + 4).min(total);
     let grammar = GrammarId::from_path(&candidate);
     if grammar != GrammarId::PlainText
         && let Ok(slice) = backward_slice(&rel_file, grammar, source, line, None)
@@ -1153,27 +978,27 @@ fn extract_redacted_source_slice(
             .unwrap_or(start_line);
         let max_l = slice.lines.iter().map(|l| l.line).max().unwrap_or(end_line);
         if max_l.saturating_sub(min_l) < 12 {
-            start_line = min_l.clamp(1, all.len());
-            end_line = max_l.clamp(start_line, all.len());
+            start_line = min_l.clamp(1, total);
+            end_line = max_l.clamp(start_line, total);
         }
     }
 
-    let mut redactions = 0usize;
-    let out = (start_line..=end_line)
-        .map(|ln| {
-            let (clean, n) = redact_secrets(all[ln - 1].trim_end());
-            redactions += n;
-            format!("{ln}|{}", truncate_str(&clean, 100))
-        })
+    // A selected line may belong to a YAML block or a key that began before
+    // the slice. Redact with the original context and preserve line numbers.
+    let (safe, count) = olem_firewall::redact_secrets_keep_lines_cow(source);
+    snap.redacted_fields += count;
+    snap.source_slice = safe
+        .lines()
+        .enumerate()
+        .take(end_line)
+        .skip(start_line - 1)
+        .map(|(i, line)| format!("{}|{}", i + 1, truncate_chars(line.trim_end(), 100, "...")))
         .collect();
-    let meta = SourceSliceMeta {
-        file: rel_file,
-        start_line,
-        end_line,
-        total_lines: all.len(),
-        rev,
-    };
-    (out, redactions, Some(meta))
+    snap.source_file = Some(rel_file);
+    snap.source_start_line = Some(start_line);
+    snap.source_end_line = Some(end_line);
+    snap.source_total_lines = Some(total);
+    snap.source_rev = Some(olem_store::blake3_hex(source.as_bytes())[..6].to_owned());
 }
 
 fn extract_failed_test_name(toolchain: &str, output: &str) -> Option<String> {
@@ -1205,7 +1030,7 @@ fn extract_failed_test_name(toolchain: &str, output: &str) -> Option<String> {
         "node" => output.lines().find_map(|l| {
             l.trim()
                 .strip_prefix("not ok ")
-                .map(|r| truncate_str(r.trim(), 80))
+                .map(|r| truncate_chars(r.trim(), 80, "..."))
         }),
         "go" => output.lines().find_map(|l| {
             l.trim()
@@ -1218,7 +1043,7 @@ fn extract_failed_test_name(toolchain: &str, output: &str) -> Option<String> {
         "maven" | "gradle" => output.lines().find_map(|l| {
             let t = l.trim();
             if let Some(before) = t.strip_suffix(" FAILED").filter(|b| b.contains(" > ")) {
-                return Some(truncate_str(before.trim(), 80));
+                return Some(truncate_chars(before.trim(), 80, "..."));
             }
             let tok = t.strip_prefix("[ERROR]")?.split_whitespace().next()?;
             let is_win_drive = tok.len() >= 3
@@ -1272,13 +1097,13 @@ fn extract_failure_reason(output: &str) -> String {
                 })
                 .unwrap_or("");
             return if next.is_empty() {
-                truncate_str(line.trim(), 180)
+                truncate_chars(line.trim(), 180, "...")
             } else {
-                truncate_str(&format!("{} | {}", line.trim(), next), 180)
+                truncate_chars(&format!("{} | {}", line.trim(), next), 180, "...")
             };
         }
         if line.trim_start().starts_with("assertion") || line.trim_start().starts_with("error[E") {
-            return truncate_str(line.trim(), 180);
+            return truncate_chars(line.trim(), 180, "...");
         }
     }
     lines
@@ -1289,7 +1114,7 @@ fn extract_failure_reason(output: &str) -> String {
         })
         .map_or_else(
             || "test verification failed".into(),
-            |l| truncate_str(l.trim(), 180),
+            |l| truncate_chars(l.trim(), 180, "..."),
         )
 }
 
@@ -1300,56 +1125,44 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
         .filter(|l| !is_verify_cmd_echo_line(l))
         .collect();
 
-    for line in &lines {
-        if let Some(pos) = line.find("panicked at ")
-            && let Some((path, ln)) = parse_file_line(line[pos + 12..].trim().trim_end_matches(':'))
-        {
-            let norm = normalize_frame_path(&path, snap_path);
-            if seen.insert((norm.clone(), ln)) {
-                let fr = DapFrameView {
-                    function: "panic_site".into(),
-                    file: Some(norm.clone()),
-                    line: Some(ln),
-                    locals: Vec::new(),
-                };
-                if is_workspace_source(&norm, snap_path) {
-                    ws_frames.push(fr);
-                } else {
-                    other_frames.push(fr);
-                }
-            }
+    let panics = lines.iter().filter_map(|line| {
+        let (_, tail) = line.split_once("panicked at ")?;
+        let (file, line) = parse_file_line(tail.trim().trim_end_matches(':'))?;
+        Some(("panic_site", file, line))
+    });
+    let calls = lines.windows(2).filter_map(|pair| {
+        let (index, function) = pair[0].trim().split_once(':')?;
+        if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
-    }
-
-    for i in 0..lines.len() {
-        if let Some((num_s, fn_part)) = lines[i].trim().split_once(':')
-            && !num_s.is_empty()
-            && num_s.bytes().all(|b| b.is_ascii_digit())
-            && let Some(at_rest) = lines.get(i + 1).and_then(|l| l.trim().strip_prefix("at "))
-            && let Some((p, ln)) = parse_file_line(at_rest)
-        {
-            let (f, fn_name) = (normalize_frame_path(&p, snap_path), fn_part.trim());
-            if seen.insert((f.clone(), ln)) {
-                let fr = DapFrameView {
-                    function: truncate_str(fn_name, 72),
-                    file: Some(f.clone()),
-                    line: Some(ln),
-                    locals: Vec::new(),
-                };
-                if is_workspace_source(&f, snap_path) {
-                    ws_frames.push(fr);
-                } else if !["std::", "core::", "__rust_", "test::"]
-                    .iter()
-                    .any(|p| fn_name.starts_with(p))
-                {
-                    other_frames.push(fr);
-                }
-            }
+        let (file, line) = parse_file_line(pair[1].trim().strip_prefix("at ")?)?;
+        Some((function.trim(), file, line))
+    });
+    for (function, file, line) in panics.chain(calls) {
+        let file = normalize_frame_path(file, snap_path);
+        if !seen.insert((file.clone(), line)) {
+            continue;
         }
+        let frames = if is_workspace_source(&file, snap_path) {
+            &mut ws_frames
+        } else if ["std::", "core::", "__rust_", "test::"]
+            .iter()
+            .any(|p| function.starts_with(p))
+        {
+            continue;
+        } else {
+            &mut other_frames
+        };
+        frames.push(DapFrameView {
+            function: truncate_chars(function, 72, "..."),
+            file: Some(file),
+            line: Some(line),
+            locals: Vec::new(),
+        });
     }
 
     if ws_frames.is_empty() {
-        let mut push_frame = |func: String, raw_path: &str, ln: usize| {
+        let mut push_frame = |func: &str, raw_path: &str, ln: usize| {
             let norm = normalize_frame_path(raw_path, snap_path);
             let resolved = if is_workspace_source(&norm, snap_path) {
                 Some(norm)
@@ -1360,7 +1173,7 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
                 && seen.insert((path.clone(), ln))
             {
                 ws_frames.push(DapFrameView {
-                    function: truncate_str(&func, 72),
+                    function: truncate_chars(func, 72, "..."),
                     file: Some(path),
                     line: Some(ln),
                     locals: Vec::new(),
@@ -1372,7 +1185,7 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
             if let Some(rest) = trimmed.strip_prefix("--> ")
                 && let Some((p, ln)) = parse_file_line(rest)
             {
-                push_frame("diagnostic_site".into(), &p, ln);
+                push_frame("diagnostic_site", p, ln);
             } else if let Some(rest) = trimmed.strip_prefix("File \"")
                 && let Some((path, after_q)) = rest.split_once("\", line ")
                 && let Ok(ln) = after_q
@@ -1386,7 +1199,7 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
                     .map(|(_, f)| f.trim())
                     .filter(|f| !f.is_empty())
                     .unwrap_or("python_frame");
-                push_frame(fn_name.into(), path, ln);
+                push_frame(fn_name, path, ln);
             } else if let Some(rest) = trimmed.strip_prefix("at ")
                 && let Some(open) = rest.rfind('(')
                 && let Some(close) = rest[open + 1..].find(')')
@@ -1399,24 +1212,22 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
                         segs.truncate(segs.len() - 2);
                     }
                     let pkg_rel = if segs.is_empty() {
-                        file_part
+                        file_part.to_string()
                     } else {
                         format!("{}/{file_part}", segs.join("/"))
                     };
-                    push_frame(fn_part.into(), &pkg_rel, ln);
+                    push_frame(fn_part, &pkg_rel, ln);
                 } else if matches!(
-                    Path::new(&file_part).extension().and_then(|e| e.to_str()),
+                    Path::new(file_part).extension().and_then(|e| e.to_str()),
                     Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
                 ) {
-                    let clean = strip_file_uri(&file_part);
-                    push_frame(fn_part.into(), &clean, ln);
+                    push_frame(fn_part, file_part, ln);
                 }
             } else if let Some(rest) = trimmed.strip_prefix("at ")
                 && !rest.contains('(')
                 && let Some((p, ln)) = parse_file_line(rest)
             {
-                let clean = strip_file_uri(&p);
-                push_frame("js_frame".into(), &clean, ln);
+                push_frame("js_frame", p, ln);
             } else if let Some((p, ln)) = parse_go_frame_line(trimmed) {
                 let fn_name = i
                     .checked_sub(1)
@@ -1429,7 +1240,7 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
                             && p.contains('(')
                     })
                     .map_or("go_frame", |p| p.split('(').next().unwrap_or(p).trim());
-                push_frame(fn_name.into(), &p, ln);
+                push_frame(fn_name, &p, ln);
             } else if trimmed.starts_with('#')
                 && let Some(at_idx) = trimmed.find(" at ")
                 && let Some((p, ln)) = parse_file_line(&trimmed[at_idx + 4..])
@@ -1438,9 +1249,9 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
                     .split_once(" in ")
                     .and_then(|(_, r)| r.split_once(" at "))
                     .map_or("cpp_frame", |(f, _)| f.trim());
-                push_frame(fn_name.into(), &p, ln);
+                push_frame(fn_name, p, ln);
             } else if let Some((p, ln)) = parse_cpp_diagnostic_line(trimmed) {
-                push_frame("cpp_diagnostic".into(), &p, ln);
+                push_frame("cpp_diagnostic", &p, ln);
             }
         }
     }
@@ -1474,51 +1285,20 @@ fn resolve_workspace_suffix_path(snap_path: &Path, candidate: &str) -> Option<St
     }
     let suffix = format!("/{cand}");
     let mut matched = None;
-    let root_buf = snap_path.to_path_buf();
-    let has_root_gi = olem_proto::root_has_gitignore_coverage(snap_path);
-    let extra_ignore = std::sync::Arc::new(olem_proto::load_workspace_ignore_config(snap_path));
-    let extra_patterns = olem_graph::build_extra_ignore_matcher(snap_path, &extra_ignore);
-    let mut walker = ignore::WalkBuilder::new(snap_path);
-    walker
-        .hidden(true)
-        .require_git(false)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(true)
-        .ignore(true)
-        .max_depth(Some(12));
-    if let Some(g) = olem_proto::resolve_global_gitignore() {
-        let _ = walker.add_ignore(g);
-    }
-    walker.filter_entry(move |e| {
-        if e.depth() == 0 {
-            return true;
-        }
-        let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
-        if let Some(ref pat_gi) = extra_patterns
-            && pat_gi.matched(e.path(), is_dir).is_ignore()
-        {
-            return false;
-        }
-        let name = e.file_name().to_string_lossy();
-        !olem_proto::should_prune_walk_entry(
-            &root_buf,
-            e.path(),
-            name.as_ref(),
-            is_dir,
-            &root_buf,
-            has_root_gi,
-            Some(&extra_ignore),
-        )
-    });
-    for entry in walker.build().flatten() {
+    for entry in super::verification_walk(snap_path, super::VerifyWalk::Sources) {
+        // A partial search cannot establish a unique suffix.
+        let entry = entry
+            .map_err(|error| {
+                olem_proto::log_daemon_event("warn", "dap_source_walk", &error.to_string());
+            })
+            .ok()?;
         if !entry.path().is_file() {
             continue;
         }
         let Ok(rel) = entry.path().strip_prefix(snap_path) else {
             continue;
         };
-        let norm = rel.to_string_lossy().replace('\\', "/");
+        let norm = olem_proto::git::slash_path(rel);
         if norm == cand || norm.ends_with(&suffix) {
             if matched.is_some() {
                 return None;
@@ -1529,45 +1309,28 @@ fn resolve_workspace_suffix_path(snap_path: &Path, candidate: &str) -> Option<St
     matched
 }
 
-fn parse_file_line(s: &str) -> Option<(String, usize)> {
-    let trimmed = s.trim().trim_matches(['\'', '"']);
-    let parts: Vec<&str> = trimmed.rsplitn(3, ':').collect();
-    if parts.len() == 3
-        && let (Ok(_), Ok(ln)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>())
+fn parse_file_line(s: &str) -> Option<(&str, usize)> {
+    let (file, number) = s.trim().trim_matches(['\'', '"']).rsplit_once(':')?;
+    let number = number.parse().ok()?;
+    if let Some((path, line)) = file.rsplit_once(':')
+        && let Ok(line) = line.parse()
     {
-        return Some((parts[2].to_string(), ln));
+        return Some((path, line));
     }
-    if parts.len() >= 2
-        && let Ok(ln) = parts[0].parse::<usize>()
-    {
-        return Some((trimmed.rsplit_once(':')?.0.to_string(), ln));
-    }
-    None
+    Some((file, number))
 }
 
-fn strip_file_uri(raw: &str) -> String {
-    if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("file://") {
-        if let Some(p) = olem_proto::parse_file_uri_or_path(raw) {
-            return p.to_string_lossy().into_owned();
-        }
-        return raw[7..].to_string();
+fn diagnostic_line(after: &str) -> Option<usize> {
+    let end = after.bytes().take_while(u8::is_ascii_digit).count();
+    match after.as_bytes().get(end) {
+        None | Some(b':' | b' ' | b'\t') => after[..end].parse().ok(),
+        _ => None,
     }
-    raw.to_string()
 }
 
 fn parse_go_frame_line(trimmed: &str) -> Option<(String, usize)> {
     let idx = trimmed.find(".go:")?;
-    let after = &trimmed[idx + 4..];
-    let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits_len == 0 {
-        return None;
-    }
-    if let Some(next) = after.as_bytes().get(digits_len)
-        && !matches!(next, b':' | b' ' | b'\t')
-    {
-        return None;
-    }
-    let ln = after[..digits_len].parse::<usize>().ok()?;
+    let ln = diagnostic_line(&trimmed[idx + 4..])?;
     let raw_path = trimmed[..idx + 3].rsplit('\t').next()?.trim();
     if raw_path.is_empty() || raw_path.contains(": ") {
         return None;
@@ -1613,17 +1376,7 @@ fn parse_cpp_diagnostic_line(trimmed: &str) -> Option<(String, usize)> {
     for needle in [".cpp:", ".cxx:", ".hpp:", ".cc:", ".c:", ".h:"] {
         if let Some(idx) = lower.find(needle) {
             let ext_end = idx + needle.len() - 1;
-            let after = &trimmed[ext_end + 1..];
-            let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
-            if digits_len == 0 {
-                continue;
-            }
-            if let Some(next) = after.as_bytes().get(digits_len)
-                && !matches!(next, b':' | b' ' | b'\t')
-            {
-                continue;
-            }
-            if let Ok(ln) = after[..digits_len].parse::<usize>() {
+            if let Some(ln) = diagnostic_line(&trimmed[ext_end + 1..]) {
                 let path = trimmed[..ext_end].trim();
                 if !path.is_empty() && !path.contains(": ") {
                     return Some((path.to_string(), ln));
@@ -1635,12 +1388,16 @@ fn parse_cpp_diagnostic_line(trimmed: &str) -> Option<(String, usize)> {
 }
 
 fn strip_windows_verbatim(p: &str) -> std::borrow::Cow<'_, str> {
-    if p.len() >= 8 && p[..8].eq_ignore_ascii_case("//?/UNC/") {
-        std::borrow::Cow::Owned(format!("//{}", &p[8..]))
-    } else if p.len() >= 4 && p[..4].eq_ignore_ascii_case("//?/") {
-        std::borrow::Cow::Borrowed(&p[4..])
+    let Some(rest) = p.strip_prefix("//?/") else {
+        return p.into();
+    };
+    if rest
+        .get(..4)
+        .is_some_and(|s| s.eq_ignore_ascii_case("UNC/"))
+    {
+        format!("//{}", &rest[4..]).into()
     } else {
-        std::borrow::Cow::Borrowed(p)
+        rest.into()
     }
 }
 
@@ -1660,10 +1417,11 @@ fn strip_prefix_platform_slash<'a>(path: &'a str, prefix: &str, windows: bool) -
 }
 
 fn normalize_frame_path(raw: &str, snap_path: &Path) -> String {
-    let raw_slash = raw.trim().replace('\\', "/");
+    let decoded = olem_proto::git::parse_file_uri_str_for_platform(raw, cfg!(windows));
+    let raw_slash = super::request_path(snap_path, decoded.as_deref().unwrap_or(raw.trim()));
     let cleaned_cow = strip_windows_verbatim(&raw_slash);
     let cleaned = cleaned_cow.trim_start_matches("./");
-    let snap_slash = snap_path.to_string_lossy().replace('\\', "/");
+    let snap_slash = olem_proto::git::slash_path(snap_path);
     let snap_clean_cow = strip_windows_verbatim(&snap_slash);
     let snap_clean = snap_clean_cow.trim_end_matches('/');
     strip_prefix_platform_slash(cleaned, snap_clean, cfg!(windows))
@@ -1681,7 +1439,7 @@ fn is_workspace_source(norm_path: &str, snap_path: &Path) -> bool {
         && norm_path.as_bytes()[1] == b':'
         && norm_path.as_bytes()[2] == b'/';
     if Path::new(norm_path).is_absolute() || is_win_abs {
-        let snap_slash = snap_path.to_string_lossy().replace('\\', "/");
+        let snap_slash = olem_proto::git::slash_path(snap_path);
         let snap_clean_cow = strip_windows_verbatim(&snap_slash);
         let snap_clean = snap_clean_cow.trim_end_matches('/');
         return strip_prefix_platform_slash(norm_path, snap_clean, cfg!(windows))
@@ -1718,72 +1476,144 @@ pub fn is_sensitive_variable_name(name: &str) -> bool {
     .any(|p| low.contains(p))
 }
 
-fn trim_var_depth(vars: &mut [DapVariable], keep_depth: usize, current: usize) {
-    for v in vars.iter_mut() {
-        if current >= keep_depth {
-            v.children.clear();
+fn trim_var_depth(vars: &mut [DapVariable], depth: usize) -> bool {
+    let mut trimmed = false;
+    for var in vars {
+        if depth == MAX_DAP_VAR_DEPTH {
+            trimmed |= !var.children.is_empty();
+            var.children.clear();
         } else {
-            trim_var_depth(&mut v.children, keep_depth, current + 1);
+            trimmed |= trim_var_depth(&mut var.children, depth + 1);
         }
     }
+    trimmed
+}
+
+fn snapshot_bytes(snap: &mut FailureDiagnosticSnapshot) -> usize {
+    snap.serialized_bytes = 0;
+    let base = json_frame::encoded_len(snap).expect("diagnostic fields are JSON values") - 1;
+    // The byte count itself is a decimal field. Adding its digits can cross
+    // a power of ten, so settle the width without serializing the frame again.
+    let mut size = base;
+    loop {
+        let next = base + size.ilog10() as usize + 1;
+        if next == size {
+            snap.serialized_bytes = size;
+            return size;
+        }
+        size = next;
+    }
+}
+
+fn narrow_source(snap: &mut FailureDiagnosticSnapshot, keep: usize) {
+    if snap.source_slice.len() <= keep {
+        return;
+    }
+    let mut offset = 0;
+    if let Some(start) = snap.source_start_line {
+        let line = snap
+            .frames
+            .iter()
+            .find(|frame| frame.file == snap.source_file)
+            .and_then(|frame| frame.line)
+            .unwrap_or(start);
+        offset = line
+            .saturating_sub(start + keep / 2)
+            .min(snap.source_slice.len() - keep);
+        snap.source_start_line = Some(start + offset);
+        snap.source_end_line = Some(start + offset + keep - 1);
+    }
+    snap.source_slice.drain(..offset);
+    snap.source_slice.truncate(keep);
 }
 
 pub fn compact_snapshot_to_budget(snap: &mut FailureDiagnosticSnapshot, max_bytes: usize) {
-    if snap.frames.len() > MAX_DAP_FRAMES {
-        snap.frames.truncate(MAX_DAP_FRAMES);
-        snap.truncated = true;
+    snap.truncated |= snap.frames.len() > MAX_DAP_FRAMES;
+    snap.frames.truncate(MAX_DAP_FRAMES);
+    for frame in &mut snap.frames {
+        snap.truncated |= trim_var_depth(&mut frame.locals, 0);
     }
-    for fr in &mut snap.frames {
-        trim_var_depth(&mut fr.locals, MAX_DAP_VAR_DEPTH, 0);
-    }
-    let measure = |s: &mut FailureDiagnosticSnapshot| -> usize {
-        s.serialized_bytes = serde_json::to_string(s).map_or(0, |j| j.len());
-        s.serialized_bytes = serde_json::to_string(s).map_or(s.serialized_bytes, |j| j.len());
-        s.serialized_bytes
-    };
-    if measure(snap) <= max_bytes {
+    if snapshot_bytes(snap) <= max_bytes {
         return;
     }
     snap.truncated = true;
-    snap.reason = truncate_str(&snap.reason, 120);
+    snap.reason = truncate_chars(&snap.reason, 120, "...");
     for line in &mut snap.source_slice {
-        *line = truncate_str(line, 64);
+        *line = truncate_chars(line, 64, "...");
     }
-    for fr in snap.frames.iter_mut().skip(1) {
-        fr.locals.clear();
+    for frame in snap.frames.iter_mut().skip(1) {
+        frame.locals.clear();
     }
-    if measure(snap) <= max_bytes {
-        return;
-    }
-    for keep in [5usize, 2, 0] {
-        snap.source_slice.truncate(keep);
-        if keep == 0 {
-            snap.source_start_line = None;
-            snap.source_end_line = None;
-        } else if let Some(s) = snap.source_start_line {
-            snap.source_end_line = Some(s + keep - 1);
-        }
-        if measure(snap) <= max_bytes {
+    for keep in [5, 2] {
+        if snapshot_bytes(snap) <= max_bytes {
             return;
         }
+        narrow_source(snap, keep);
     }
-    while snap.frames.len() > 1 && measure(snap) > max_bytes {
+    while snap.frames.len() > 1 && snapshot_bytes(snap) > max_bytes {
         snap.frames.pop();
     }
-    if measure(snap) > max_bytes {
-        snap.reason = truncate_str(&snap.reason, 64);
-        snap.fallback_reason = snap.fallback_reason.as_deref().map(|f| truncate_str(f, 48));
-        measure(snap);
+    if snapshot_bytes(snap) <= max_bytes {
+        return;
     }
-}
-
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
+    // Preserve the fault location and source line before large variable trees.
+    if let Some(first) = snap.frames.first_mut() {
+        first.locals.truncate(VARIABLES_PER_LEVEL[0]);
+        for var in &mut first.locals {
+            var.children.clear();
+        }
+        loop {
+            if snapshot_bytes(snap) <= max_bytes {
+                return;
+            }
+            if snap.frames[0].locals.pop().is_none() {
+                break;
+            }
+        }
     }
-    let mut out: String = s.chars().take(max_chars.saturating_sub(3)).collect();
-    out.push_str("...");
-    out
+    snap.source_slice.clear();
+    snap.source_start_line = None;
+    snap.source_end_line = None;
+    snap.source_file = None;
+    snap.source_rev = None;
+    snap.source_total_lines = None;
+    snap.reason = truncate_chars(&snap.reason, 64, "...");
+    snap.fallback_reason = snap
+        .fallback_reason
+        .as_deref()
+        .map(|f| truncate_chars(f, 48, "..."));
+    if snapshot_bytes(snap) <= max_bytes {
+        return;
+    }
+    snap.failed_test = None;
+    snap.fallback_reason = None;
+    snap.adapter = None;
+    if let Some(first) = snap.frames.first_mut() {
+        first.function = truncate_chars(&first.function, 72, "...");
+        if snapshot_bytes(snap) > max_bytes {
+            snap.frames[0].file = None;
+        }
+    }
+    if snapshot_bytes(snap) > max_bytes {
+        snap.frames.clear();
+        if snapshot_bytes(snap) > max_bytes {
+            let mut reason = std::mem::take(&mut snap.reason);
+            let minimum = snapshot_bytes(snap);
+            if max_bytes < minimum {
+                olem_proto::log_daemon_event(
+                    "warn",
+                    "dap_snapshot_budget",
+                    &format!("required={minimum} limit={max_bytes}"),
+                );
+                return;
+            }
+            let extra_digits = max_bytes.ilog10() - minimum.ilog10();
+            let mut room = max_bytes - minimum - extra_digits as usize;
+            json_frame::trim_string(&mut reason, &mut room);
+            snap.reason = reason;
+            snapshot_bytes(snap);
+        }
+    }
 }
 
 pub fn format_snapshot_summary_line(snap: &FailureDiagnosticSnapshot) -> String {
@@ -1817,6 +1647,181 @@ mod tests {
         assert!(devtools_cache_is_valid(true, Duration::from_secs(86_400)));
         assert!(devtools_cache_is_valid(false, Duration::from_secs(59)));
         assert!(!devtools_cache_is_valid(false, Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn backtrace_handles_non_ascii_paths_and_file_uris() {
+        let dir = tempdir().unwrap();
+        let name = "计费系统.rs";
+        std::fs::write(dir.path().join(name), "fn main() {}\n").unwrap();
+        let frames =
+            parse_backtrace_frames("thread 'job' panicked at 计费系统.rs:1:4:", dir.path());
+        assert_eq!(frames[0].file.as_deref(), Some(name));
+        let js = "计费系统.js";
+        std::fs::write(dir.path().join(js), "run();\n").unwrap();
+        let uri = format!(
+            "at run (file://{}/计费系统.js:1:2)",
+            dir.path().to_string_lossy().replace('\\', "/")
+        );
+        for line in ["at run (计费系统.js:1:2)", &uri] {
+            let frames = parse_backtrace_frames(line, dir.path());
+            assert_eq!(frames[0].file.as_deref(), Some(js));
+        }
+    }
+
+    #[test]
+    fn diagnostic_source_never_exposes_excluded_files_or_multiline_values() {
+        let ws = tempdir().unwrap();
+        for (file, data, line) in [
+            (".env", "ORDINARY_SETTING=fixture_value\n", 1),
+            (
+                "app.yaml",
+                "password: |\n  a\n  b\n  c\n  d\n  e\n  fixture_value\nport: 42\n",
+                7,
+            ),
+        ] {
+            std::fs::write(ws.path().join(file), data).unwrap();
+            let mut snap: FailureDiagnosticSnapshot = serde_json::from_value(json!({
+                "diagnostic_source":"dap_snapshot", "reason":"failed", "serialized_bytes":0,
+                "frames":[{"function":"run","file":file,"line":line}]
+            }))
+            .unwrap();
+            attach_source_slice(ws.path(), &mut snap);
+            assert!(
+                !snap.source_slice.join("\n").contains("fixture_value"),
+                "{file}"
+            );
+            if file == ".env" {
+                assert!(snap.source_slice.is_empty());
+            } else {
+                assert!(snap.redacted_fields > 0);
+                assert!(snap.source_slice.iter().any(|s| s.contains("port: 42")));
+            }
+        }
+    }
+
+    fn adapter_reply(request: &Value, seq: u64) -> Value {
+        json!({
+            "type": "response", "seq": seq, "success": true,
+            "request_seq": request["seq"], "command": request["command"]
+        })
+    }
+
+    #[tokio::test]
+    async fn adapter_can_delay_launch_reply_until_configuration_and_stop_early() {
+        let dir = tempdir().unwrap();
+        for delayed in [false, true] {
+            let (client, server) = tokio::io::duplex(16);
+            let (r, w) = tokio::io::split(client);
+            let (r2, mut w2) = tokio::io::split(server);
+            let mut reader = AsyncBufReader::new(r2);
+            let adapter = async {
+                let mut launch = None;
+                for expected in [
+                    "initialize",
+                    "launch",
+                    "setExceptionBreakpoints",
+                    "configurationDone",
+                    "stackTrace",
+                    "scopes",
+                    "disconnect",
+                ] {
+                    let request = read_dap_message(&mut reader).await.unwrap();
+                    assert_eq!(request["command"], expected);
+                    let mut reply = adapter_reply(&request, request["seq"].as_u64().unwrap());
+                    match expected {
+                        "disconnect" => break,
+                        "launch" => {
+                            let ready = json!({"type": "event", "event": "initialized"});
+                            write_dap_message(&mut w2, &ready).await.unwrap();
+                            if delayed {
+                                launch = Some(reply);
+                                continue;
+                            }
+                        }
+                        "configurationDone" => {
+                            let stop = json!({
+                                "type": "event", "event": "stopped",
+                                "body": {"reason": "breakpoint", "threadId": 5}
+                            });
+                            write_dap_message(&mut w2, &stop).await.unwrap();
+                            if let Some(late) = launch.take() {
+                                write_dap_message(&mut w2, &late).await.unwrap();
+                            }
+                        }
+                        "stackTrace" => {
+                            assert_eq!(request["arguments"]["threadId"], 5);
+                            reply["body"] =
+                                json!({"stackFrames": [{"id": 0, "name": "run", "line": 2}]});
+                        }
+                        "scopes" | "setExceptionBreakpoints" => reply["success"] = json!(false),
+                        _ => {}
+                    }
+                    write_dap_message(&mut w2, &reply).await.unwrap();
+                }
+            };
+            let session = run_dap_protocol(w, r, "mock", "app", &[], dir.path(), None);
+            let (_, snap) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(adapter, session)
+            })
+            .await
+            .expect("launch deadlocked with configurationDone");
+            let snap = snap.unwrap();
+            assert_eq!(snap.reason, "breakpoint");
+            assert_eq!(snap.frames[0].function, "run");
+        }
+    }
+
+    #[test]
+    fn snapshot_counts_its_own_size_when_the_digit_count_changes() {
+        let mut snap: FailureDiagnosticSnapshot = serde_json::from_value(json!({
+            "diagnostic_source": "dap_snapshot", "reason": "", "serialized_bytes": 0
+        }))
+        .unwrap();
+        let base = serde_json::to_vec(&snap).unwrap().len();
+        snap.reason = "x".repeat(998 - base);
+        compact_snapshot_to_budget(&mut snap, 1000);
+        let wire = serde_json::to_vec(&snap).unwrap();
+        assert_eq!(snap.serialized_bytes, wire.len());
+        assert!(wire.len() <= 1000 && snap.truncated);
+        compact_snapshot_to_budget(&mut snap, 1000);
+        assert_eq!(serde_json::to_vec(&snap).unwrap(), wire);
+    }
+
+    #[test]
+    fn nested_locals_cannot_overflow_the_budget_or_hide_the_failure_site() {
+        let locals = (0..8)
+            .map(|i| {
+                json!({
+                    "name":format!("arg_{i}"), "value":"界".repeat(80),
+                    "children":[{"name":"arg", "value":"\\\"".repeat(40)}]
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut snap: FailureDiagnosticSnapshot = serde_json::from_value(json!({
+            "diagnostic_source": "dap_snapshot", "reason": "assertion failed", "serialized_bytes": 0,
+            "frames":[{"function":"run", "file":"src/lib.rs", "line":62, "locals":locals}],
+            "source_file":"src/lib.rs", "source_start_line":58, "source_end_line":62,
+            "source_slice":["58|a","59|b","60|c","61|d","62|panic!()"]
+        })).unwrap();
+        compact_snapshot_to_budget(&mut snap, MAX_SNAPSHOT_BYTES);
+        let bytes = serde_json::to_vec(&snap).unwrap().len();
+        assert_eq!(snap.serialized_bytes, bytes);
+        assert!(snap.truncated && bytes <= MAX_SNAPSHOT_BYTES, "{bytes}");
+        assert_eq!(snap.frames[0].line, Some(62));
+        assert_eq!(snap.frames[0].file.as_deref(), Some("src/lib.rs"));
+        assert!(snap.source_slice.iter().any(|s| s.starts_with("62|")));
+        assert_eq!(snap.source_end_line, Some(62));
+    }
+
+    #[tokio::test]
+    async fn duplicate_or_broken_dap_length_cannot_consume_the_next_reply() {
+        for first in ["Content-Length: 2", "Content-Length: bad"] {
+            let frame = format!("{first}\r\nContent-Length: 2\r\n\r\n{{}}");
+            let mut reader = AsyncBufReader::new(frame.as_bytes());
+            let err = read_dap_message(&mut reader).await.unwrap_err();
+            assert!(format!("{err:#}").contains("Content-Length"), "{err:#}");
+        }
     }
 
     #[test]
@@ -1898,37 +1903,27 @@ mod tests {
             let mut writer = adapter_w;
             let mut seq = 100u64;
             while let Ok(req) = read_dap_message(&mut reader).await {
-                let req_seq = req["seq"].as_u64().unwrap_or(0);
-                let cmd = req["command"].as_str().unwrap_or("");
+                let cmd = req["command"].as_str().unwrap();
                 seq += 1;
+                let mut reply = adapter_reply(&req, seq);
                 match cmd {
-                    "initialize" => {
-                        write_dap_message(&mut writer, &json!({"seq": seq, "type": "response", "request_seq": req_seq, "success": true, "command": cmd, "body": {}})).await.unwrap();
-                    }
-                    "launch" | "setExceptionBreakpoints" => {
-                        write_dap_message(&mut writer, &json!({"seq": seq, "type": "response", "request_seq": req_seq, "success": true, "command": cmd})).await.unwrap();
-                    }
-                    "configurationDone" => {
-                        write_dap_message(&mut writer, &json!({"seq": seq, "type": "response", "request_seq": req_seq, "success": true, "command": cmd})).await.unwrap();
-                        seq += 1;
-                        write_dap_message(&mut writer, &json!({"seq": seq, "type": "event", "event": "stopped", "body": {"reason": "exception", "description": "assertion failed: x != 42", "threadId": 7}})).await.unwrap();
-                    }
+                    "initialize" => reply["body"] = json!({}),
+                    "launch" | "setExceptionBreakpoints" | "configurationDone" => {}
                     "stackTrace" => {
-                        write_dap_message(&mut writer, &json!({
-                            "seq": seq, "type": "response", "request_seq": req_seq, "success": true, "command": cmd,
-                            "body": {"stackFrames": [
-                                {"id": 1, "name": "calc::compute", "source": {"path": src_path}, "line": 2},
-                                {"id": 2, "name": "calc::tests::it_fails", "source": {"path": src_path}, "line": 1}
-                            ]}
-                        })).await.unwrap();
+                        reply["body"] = json!({"stackFrames": [
+                            {"id": 1, "name": "calc::compute", "source": {"path": src_path}, "line": 2},
+                            {"id": 2, "name": "calc::tests::it_fails", "source": {"path": src_path}, "line": 1}
+                        ]});
                     }
                     "scopes" => {
-                        let fid = req["arguments"]["frameId"].as_i64().unwrap_or(0);
-                        let vref = if fid == 1 { 10 } else { 0 };
-                        write_dap_message(&mut writer, &json!({
-                            "seq": seq, "type": "response", "request_seq": req_seq, "success": true, "command": cmd,
-                            "body": {"scopes": [{"name": "Locals", "variablesReference": vref, "expensive": false}]}
-                        })).await.unwrap();
+                        let vref = if req["arguments"]["frameId"] == 1 {
+                            10
+                        } else {
+                            0
+                        };
+                        reply["body"] = json!({"scopes": [
+                            {"name": "Locals", "variablesReference": vref, "expensive": false}
+                        ]});
                     }
                     "variables" => {
                         let vref = req["arguments"]["variablesReference"].as_i64().unwrap_or(0);
@@ -1944,13 +1939,19 @@ mod tests {
                                 json!([{"name": "too_deep", "value": "C", "variablesReference": 0}])
                             }
                         };
-                        write_dap_message(&mut writer, &json!({
-                            "seq": seq, "type": "response", "request_seq": req_seq, "success": true, "command": cmd,
-                            "body": {"variables": vars}
-                        })).await.unwrap();
+                        reply["body"] = json!({"variables": vars});
                     }
                     "disconnect" => break,
-                    _ => {}
+                    _ => panic!("unexpected adapter command: {cmd}"),
+                }
+                write_dap_message(&mut writer, &reply).await.unwrap();
+                if cmd == "configurationDone" {
+                    seq += 1;
+                    let stop = json!({
+                        "seq": seq, "type": "event", "event": "stopped",
+                        "body": {"reason": "exception", "description": "assertion failed: x != 42", "threadId": 7}
+                    });
+                    write_dap_message(&mut writer, &stop).await.unwrap();
                 }
             }
         });
@@ -2000,16 +2001,8 @@ mod tests {
         )
         .unwrap();
         let spec = crate::SandboxSpec {
-            seatbelt_profile: None,
-            linux_writable_dirs: vec![],
-            linux_extra_read_dirs: vec![],
-            linux_target_dir: PathBuf::new(),
-            linux_landlock_abi: 0,
-            isolated_tmpdir: None,
-            write_fenced: false,
-            network_isolated: false,
             label: "test".into(),
-            client_env: std::collections::BTreeMap::new(),
+            ..Default::default()
         };
         let raw_err = "test calc::tests::it_fails ... FAILED\nthread 'calc::tests::it_fails' panicked at src/calc.rs:2:5:\nboom\nstack backtrace:\n   0: calc::fail\n             at src/calc.rs:2:5\n";
 
@@ -2157,7 +2150,10 @@ mod tests {
             strip_windows_verbatim("//?/UNC/server/share/repo/src/lib.rs"),
             "//server/share/repo/src/lib.rs"
         );
-        assert_eq!(strip_windows_verbatim("//?/C:/repo/src/lib.rs"), "C:/repo/src/lib.rs");
+        assert_eq!(
+            strip_windows_verbatim("//?/C:/repo/src/lib.rs"),
+            "C:/repo/src/lib.rs"
+        );
         assert_eq!(
             strip_prefix_platform_slash("c:/Repo/src/lib.rs", "C:/repo", true),
             Some("/src/lib.rs")
