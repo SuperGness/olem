@@ -6,9 +6,16 @@ import { accessSync, constants, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { parseArgs } from 'node:util';
 
-const binaries = process.argv.slice(2);
-if (binaries.length !== 2) throw new Error('Usage: node scripts/bench-impact.mjs <old-olem> <new-olem>');
+const { positionals: binaries, values } = parseArgs({
+  allowPositionals: true,
+  options: { pairs: { type: 'string', default: '1' }, history: { type: 'boolean' } },
+});
+const pairs = Number(values.pairs);
+if (binaries.length !== 2 || !Number.isSafeInteger(pairs) || pairs < 1) {
+  throw new Error('Usage: node scripts/bench-impact.mjs <old-olem> <new-olem> [--pairs N] [--history]');
+}
 for (const binary of binaries) accessSync(binary, constants.X_OK);
 const part = i => String(i - (i % 256)).padStart(4, '0');
 const batch = round => Array.from({ length: 512 }, (_, i) => (round % 8) * 512 + i);
@@ -31,6 +38,16 @@ function fixture(dir, env) {
   }
   writeFileSync(join(src, 'lib.rs'), modules);
   execFileSync('git', ['-C', dir, 'add', 'src'], { env });
+  if (values.history) {
+    execFileSync('git', ['-C', dir, '-c', 'user.name=benchmark', '-c', 'user.email=bench@example.invalid',
+      'commit', '-qm', 'Initial snapshot'], { env });
+  }
+}
+
+function median(samples) {
+  const sorted = [...samples].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
 async function measure(binary, home) {
@@ -72,7 +89,7 @@ async function measure(binary, home) {
       assert.equal(callers.length, ids.length, `round ${round} missing or extra callers`);
       for (const [index, i] of ids.entries()) {
         const line = i % 256 + 1;
-        const from = `src/calls${part(i)}.rs:${line} (caller${i} [0 downstream callers])`;
+        const from = `src/calls${part(i)}.rs:${line} (caller${i} [0 indexed callers])`;
         const to = `src/service${part(i)}.rs:${2 * line} (Service${i}::run)`;
         assert.equal(callers[index].trim(), `${from} -> ${to}`);
       }
@@ -87,20 +104,36 @@ async function measure(binary, home) {
       await closed;
     }
   }
-  return { first_ms: times[0], median_ms: times.slice(1).sort((a, b) => a - b)[7], answers };
+  const metrics = { first_ms: times[0], median_ms: median(times.slice(1)) };
+  // The second pass repeats exactly the first eight target sets.
+  if (values.history) {
+    metrics.distinct_ms = median(times.slice(1, 8));
+    metrics.repeat_ms = median(times.slice(8));
+  }
+  return { metrics, answers };
 }
 
 const root = mkdtempSync(join(tmpdir(), 'olem-impact-'));
 try {
-  const before = await measure(binaries[0], mkdtempSync(join(root, 'old-')));
-  const after = await measure(binaries[1], mkdtempSync(join(root, 'new-')));
-  for (let i = 0; i < before.answers.length; i++) {
-    assert(before.answers[i] === after.answers[i], `round ${i} changed the complete MCP result`);
+  const samples = [];
+  for (let pair = 0; pair < pairs; pair++) {
+    const results = [];
+    for (const index of pair % 2 ? [1, 0] : [0, 1]) {
+      results[index] = await measure(binaries[index], mkdtempSync(join(root, index ? 'new-' : 'old-')));
+    }
+    const [before, after] = results;
+    for (let i = 0; i < before.answers.length; i++) {
+      assert(before.answers[i] === after.answers[i], `pair ${pair} round ${i} changed the complete MCP result`);
+    }
+    samples.push([before.metrics, after.metrics]);
   }
-  console.log('16 identical responses, 512 verified callers per request');
-  for (const key of ['first_ms', 'median_ms']) {
-    const a = before[key], b = after[key];
-    console.log(`${key} old=${a.toFixed(3)} new=${b.toFixed(3)} speedup=${(a / b).toFixed(2)}x`);
+  console.log(`${pairs * 16} identical responses, 512 verified callers per request`);
+  for (const key of Object.keys(samples[0][0])) {
+    const a = median(samples.map(([before]) => before[key]));
+    const b = median(samples.map(([, after]) => after[key]));
+    const diff = samples.map(([before, after]) => after[key] - before[key]);
+    const paired = pairs === 1 ? '' : ` paired_delta_ms=${median(diff).toFixed(3)} slower=${diff.filter(d => d > 0).length}/${pairs}`;
+    console.log(`${key} old=${a.toFixed(3)} new=${b.toFixed(3)} speedup=${(a / b).toFixed(2)}x${paired}`);
   }
 } finally {
   rmSync(root, { recursive: true, force: true });
