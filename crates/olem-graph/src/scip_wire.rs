@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
-use crate::outline::extract_outline;
+use crate::outline::{extract_outline_with_tree, walk_preorder};
 use crate::semantic_common::{
     empty_tree_stamp, optional_file, report_invalid_stamp, semantic_root,
 };
@@ -25,6 +25,7 @@ pub struct ScipIndex {
 
 #[derive(Debug, Clone, Default)]
 pub struct ScipDocument {
+    pub position_encoding: u32,
     pub relative_path: String,
     pub language: String,
     pub occurrences: Vec<ScipOccurrence>,
@@ -96,6 +97,7 @@ fn decode_document(mut buf: &[u8]) -> Result<ScipDocument> {
             (2, Bytes(data)) => doc.occurrences.push(decode_occurrence(data)?),
             (3, Bytes(data)) => doc.symbols.push(decode_symbol_info(data)?),
             (4, Bytes(lang)) => doc.language = std::str::from_utf8(lang)?.to_owned(),
+            (6, Number(value)) => doc.position_encoding = value as u32,
             _ => {}
         }
     }
@@ -184,6 +186,9 @@ pub fn encode_scip_index(index: &ScipIndex) -> Vec<u8> {
     for doc in &index.documents {
         let mut dbuf = Vec::new();
         write_bytes_field(&mut dbuf, 1, doc.relative_path.as_bytes());
+        if doc.position_encoding != 0 {
+            write_varint_field(&mut dbuf, 6, doc.position_encoding.into());
+        }
         for occ in &doc.occurrences {
             let mut obuf = Vec::new();
             if !occ.range.is_empty() {
@@ -287,6 +292,83 @@ fn resolve_stale_def_line(
     pick(&|n| n == want).or_else(|| pick(&|n| n.rsplit('.').next() == Some(want_last)))
 }
 
+// A SCIP method descriptor identifies a callable, including when its value is
+// returned or passed as an argument. Only the invoked operand is a call site.
+type CallSite = (usize, usize, usize);
+
+fn call_sites(tree: &tree_sitter::Tree, source: &str, encoding: u32) -> Vec<CallSite> {
+    let mut sites = Vec::new();
+    walk_preorder(tree.root_node(), |node, _| {
+        let field = match node.kind() {
+            "call" | "call_expression" | "function_call_expression" => "function",
+            "method_invocation"
+            | "member_call_expression"
+            | "scoped_call_expression"
+            | "nullsafe_member_call_expression" => "name",
+            "new_expression" => "constructor",
+            "object_creation_expression" => "type",
+            _ => return true,
+        };
+        let Some(mut called) = node.child_by_field_name(field) else {
+            return true;
+        };
+        loop {
+            let part = match called.kind() {
+                "member_expression" => called.child_by_field_name("property"),
+                "field_expression" | "selector_expression" => called.child_by_field_name("field"),
+                "attribute" => called.child_by_field_name("attribute"),
+                "scoped_identifier" | "qualified_identifier" => called.child_by_field_name("name"),
+                "parenthesized_expression" | "generic_function" | "non_null_expression" => {
+                    called.named_child(0)
+                }
+                "subscript_expression" => called
+                    .child_by_field_name("index")
+                    .filter(|n| n.kind() == "string"),
+                _ => None,
+            };
+            if let Some(inner) = part {
+                called = inner;
+            } else {
+                break;
+            }
+        }
+        if called.child_count() == 0 || called.kind() == "string" {
+            let start = called.start_position();
+            let end = called.end_position();
+            let column = |col: usize| {
+                let base = called.start_byte() - start.column;
+                match encoding {
+                    2 => source[base..base + col].encode_utf16().count(),
+                    3 => source[base..base + col].chars().count(),
+                    _ => col,
+                }
+            };
+            if start.row == end.row {
+                sites.push((start.row, column(start.column), column(end.column)));
+            }
+        }
+        true
+    });
+    sites.sort_unstable();
+    sites
+}
+
+fn is_call(sites: &[CallSite], occ: &ScipOccurrence) -> bool {
+    let (line, start, end) = match *occ.range.as_slice() {
+        [row, start, end] => (row, start, end),
+        [row, start, last, end] if row == last => (row, start, end),
+        _ => return false,
+    };
+    if start < 0 || end <= start {
+        return false;
+    }
+    let idx =
+        sites.partition_point(|&(row, _, right)| (row, right) <= (line as usize, start as usize));
+    sites
+        .get(idx)
+        .is_some_and(|&(row, left, _)| row == line as usize && left < end as usize)
+}
+
 /// Extracts cross-file `SemanticEdge`s from a decoded `ScipIndex`, scoped to documents
 /// belonging to `lang_filter` (`"rust"` or `"typescript"`) whose paths exist in `worktree_root`.
 /// Documents modified after `index_mtime` only contribute re-resolved definitions; their
@@ -344,28 +426,37 @@ pub fn extract_edges_from_scip(
         })
         .collect();
 
-    type DocEnclosingSpans = (String, Vec<(usize, usize, String)>);
+    type DocEnclosingSpans = (String, Vec<(usize, usize, String)>, Vec<CallSite>);
     let extracted_spans: Vec<DocEnclosingSpans> = doc_rels
         .par_iter()
-        .filter_map(|rel| {
+        .zip(&matching_docs)
+        .filter_map(|(rel, (doc, state))| {
             let full = worktree_root.join(rel);
             let src_arc = crate::search::load_cached_search_text(&full)
                 .or_else(|| std::fs::read_to_string(&full).ok().map(Arc::<str>::from))?;
             let grammar = GrammarId::from_path(Path::new(rel));
-            let outline = extract_outline(rel, grammar, &src_arc);
+            let tree = crate::parse_tree(grammar, &src_arc);
+            let sites = tree
+                .as_ref()
+                .filter(|_| *state == ScipDocState::Fresh)
+                .map(|tree| call_sites(tree, &src_arc, doc.position_encoding))
+                .unwrap_or_default();
+            let outline = extract_outline_with_tree(rel, grammar, &src_arc, tree.as_ref());
             let mut spans: Vec<(usize, usize, String)> = outline
                 .symbols
                 .into_iter()
                 .map(|s| (s.start_line, s.end_line, s.name))
                 .collect();
             spans.sort_by_key(|(s, e, _)| (*s, std::cmp::Reverse(*e)));
-            Some((rel.clone(), spans))
+            Some((rel.clone(), spans, sites))
         })
         .collect();
 
     let mut file_enclosing: HashMap<String, Vec<(usize, usize, String)>> =
         HashMap::with_capacity(matching_docs.len());
-    for (rel, spans) in extracted_spans {
+    let mut sites_by_file = HashMap::new();
+    for (rel, spans, sites) in extracted_spans {
+        sites_by_file.insert(rel.clone(), sites);
         file_enclosing.insert(rel, spans);
     }
 
@@ -438,7 +529,10 @@ pub fn extract_edges_from_scip(
             }
             let kind = if occ.is_import() {
                 EdgeKind::Imports
-            } else if occ.symbol.ends_with("().") {
+            } else if sites_by_file
+                .get(&rel)
+                .is_some_and(|sites| is_call(sites, occ))
+            {
                 EdgeKind::Calls
             } else {
                 EdgeKind::References
@@ -449,7 +543,8 @@ pub fn extract_edges_from_scip(
                 from_line,
                 to_file.clone(),
                 to_sym.clone(),
-                kind.as_str().to_string(),
+                *to_line,
+                kind,
             );
             if seen.insert(key) {
                 edges.push(SemanticEdge::new(
@@ -486,7 +581,8 @@ pub fn extract_edges_from_scip(
                     *from_line,
                     to_file.clone(),
                     to_sym.clone(),
-                    kind.as_str().to_string(),
+                    *to_line,
+                    kind,
                 );
                 if seen.insert(key) {
                     edges.push(SemanticEdge::new(
@@ -504,7 +600,7 @@ pub fn extract_edges_from_scip(
     Some(edges)
 }
 
-pub const SCIP_OVERLAY_VERSION: &str = "scip-overlay-v2";
+pub const SCIP_OVERLAY_VERSION: &str = "scip-overlay-v4";
 
 pub(crate) struct ScipOverlay {
     pub stamps: (String, String),
@@ -672,6 +768,7 @@ pub(crate) mod fixture {
 
     pub(super) fn doc(language: &str, rel: &str, occurrences: Vec<ScipOccurrence>) -> ScipDocument {
         ScipDocument {
+            position_encoding: 0,
             relative_path: rel.into(),
             language: language.into(),
             occurrences,
@@ -841,6 +938,49 @@ mod scip_freshness_tests {
 
     fn extract(root: &Path, t: SystemTime) -> Vec<SemanticEdge> {
         extract_edges_from_scip(root, &index(), "rust", EdgeSource::Scip, Some(t)).unwrap()
+    }
+
+    #[test]
+    fn scip_references_are_not_calls_even_on_the_same_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("lib.ts"), "export function pay() {}").unwrap();
+        let src = "export function use() { const note='计费'; const cb=pay; pay(); return pay; }";
+        std::fs::write(root.join("use.ts"), src).unwrap();
+        let name = "scip-typescript npm demo 1 lib/pay().";
+        let mut caller = doc("typescript", "use.ts", vec![]);
+        caller.position_encoding = 2;
+        for (i, _) in src.match_indices("pay") {
+            let col = src[..i].encode_utf16().count() as i32;
+            caller.occurrences.push(ScipOccurrence {
+                range: vec![0, col, col + 3],
+                symbol: name.into(),
+                symbol_roles: 0,
+            });
+        }
+        let idx = ScipIndex {
+            documents: vec![
+                caller,
+                doc(
+                    "typescript",
+                    "lib.ts",
+                    vec![occ(0, name, SCIP_ROLE_DEFINITION)],
+                ),
+            ],
+        };
+        let edges =
+            extract_edges_from_scip(root, &idx, "typescript", EdgeSource::Scip, None).unwrap();
+        assert_eq!(
+            edges.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            [EdgeKind::References, EdgeKind::Calls]
+        );
+        let mut just_values = idx;
+        just_values.documents[0].occurrences.remove(1);
+        let edges =
+            extract_edges_from_scip(root, &just_values, "typescript", EdgeSource::Scip, None)
+                .unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].kind, EdgeKind::References);
     }
 
     #[test]

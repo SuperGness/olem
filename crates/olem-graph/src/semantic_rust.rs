@@ -122,7 +122,7 @@ struct RustCallSite {
 type RustTraitImpl = (String, String, String, usize, Vec<(String, usize)>);
 
 /// Bump whenever Rust semantic resolution rules change so stale SQLite snapshots invalidate.
-pub const RUST_SEMANTIC_ANALYZER_VERSION: &str = "rust-sem-v15";
+pub const RUST_SEMANTIC_ANALYZER_VERSION: &str = "rust-sem-v16";
 
 static SEMANTIC_POOL_INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1575,11 +1575,13 @@ pub(crate) fn diff_exported_signatures_matching(
 ) -> Vec<String> {
     let prev_map: HashMap<(&str, &str), &ExportedSymbolSig> = prev
         .iter()
+        .filter(|s| !s.kind.starts_with("local_"))
         .map(|s| ((s.file.as_str(), s.symbol.as_str()), s))
         .collect();
     let curr_map: HashMap<(&str, &str), &ExportedSymbolSig> = curr
         .iter()
         .copied()
+        .filter(|s| !s.kind.starts_with("local_"))
         .map(|s| ((s.file.as_str(), s.symbol.as_str()), s))
         .collect();
 

@@ -32,6 +32,7 @@ struct TsExport {
     kind: String,
     line: usize,
     signature: String,
+    visible: bool,
 }
 
 struct Binding {
@@ -60,6 +61,45 @@ enum TsTarget {
         line: usize,
         detail: String,
     },
+    TypedMember {
+        owners: Vec<String>,
+        member: String,
+    },
+}
+
+#[derive(Clone)]
+struct TsMethod {
+    owner: String,
+    name: String,
+    line: usize,
+    signature: String,
+    return_types: Vec<String>,
+}
+
+#[derive(Default)]
+struct TsTypeFacts {
+    types: HashMap<String, usize>,
+    aliases: HashMap<String, Vec<String>>,
+    methods: Vec<TsMethod>,
+    factories: HashMap<String, Vec<String>>,
+    properties: HashMap<(String, String), Vec<String>>,
+}
+
+type VariableHistory = std::collections::BTreeMap<usize, Vec<String>>;
+#[derive(Default)]
+struct Bindings {
+    parents: HashMap<usize, usize>,
+    variables: HashMap<usize, HashMap<String, VariableHistory>>,
+}
+
+fn bind(updates: &mut Bindings, scope: usize, name: String, position: usize, types: Vec<String>) {
+    updates
+        .variables
+        .entry(scope)
+        .or_default()
+        .entry(name)
+        .or_default()
+        .insert(position, types);
 }
 
 struct ParsedTsFile {
@@ -68,6 +108,7 @@ struct ParsedTsFile {
     imports: Vec<ModuleClause>,
     reexports: Vec<ModuleClause>,
     usages: Vec<TsUsage>,
+    type_facts: TsTypeFacts,
 }
 
 /// Strips JSONC `//` comments, `/* ... */` block comments, and trailing commas outside strings.
@@ -269,7 +310,7 @@ pub(crate) fn is_ts_source_file(rel: &str) -> bool {
 }
 
 /// Bump whenever TypeScript/NodeNext/CommonJS resolution rules change so stale SQLite snapshots invalidate.
-pub const TS_SEMANTIC_ANALYZER_VERSION: &str = "ts-sem-v7";
+pub const TS_SEMANTIC_ANALYZER_VERSION: &str = "ts-sem-v9";
 
 /// Computes `(config_hash, tree_stamp)` for TypeScript/TSX sources and tsconfig/package.json.
 pub fn compute_ts_stamps(root: &Path) -> (String, String) {
@@ -474,6 +515,635 @@ fn import_clause(clause: Node<'_>, source: &str) -> Vec<Binding> {
     names
 }
 
+fn ts_type_refs(raw: &str) -> Vec<String> {
+    fn split_union(raw: &str, out: &mut Vec<String>) {
+        let mut depth = 0_i32;
+        let mut start = 0;
+        for (index, ch) in raw.char_indices() {
+            match ch {
+                '<' | '(' | '[' => depth += 1,
+                '>' | ')' | ']' => depth -= 1,
+                '|' | '&' if depth == 0 => {
+                    out.push(raw[start..index].trim().to_owned());
+                    start = index + ch.len_utf8();
+                }
+                _ => {}
+            }
+        }
+        out.push(raw[start..].trim().to_owned());
+    }
+
+    let mut parts = Vec::new();
+    split_union(raw.trim().trim_start_matches(':').trim(), &mut parts);
+    let mut names = Vec::new();
+    for mut part in parts {
+        part = part
+            .trim_start_matches("readonly ")
+            .trim_start_matches("keyof ")
+            .trim_start_matches("typeof ")
+            .trim()
+            .trim_end_matches(['?', '!', ';'])
+            .trim()
+            .to_owned();
+        if part.starts_with('(') && part.ends_with(')') {
+            part = part[1..part.len() - 1].trim().to_owned();
+        }
+        if part.is_empty() || part.starts_with(['"', '\'']) || part.contains("=>") {
+            continue;
+        }
+        if let Some(open) = part.find('<') {
+            let base = part[..open].trim();
+            let inner = part[open + 1..].trim_end_matches('>').trim();
+            if matches!(base, "Promise" | "PromiseLike") {
+                names.extend(
+                    ts_type_refs(inner)
+                        .into_iter()
+                        .map(|ty| format!("@promise:{ty}")),
+                );
+                continue;
+            }
+            if matches!(base, "Awaited" | "NonNullable") {
+                names.extend(ts_type_refs(inner));
+                continue;
+            }
+            if matches!(
+                base,
+                "Array" | "ReadonlyArray" | "Map" | "ReadonlyMap" | "Set" | "ReadonlySet"
+            ) {
+                continue;
+            }
+            part.truncate(open);
+        }
+        if part.ends_with("[]") {
+            continue;
+        }
+        let part = part.trim_matches(['(', ')', '?', '!', '[', ']']).trim();
+        if part.is_empty()
+            || matches!(
+                part,
+                "any"
+                    | "unknown"
+                    | "never"
+                    | "void"
+                    | "undefined"
+                    | "null"
+                    | "string"
+                    | "number"
+                    | "boolean"
+                    | "symbol"
+                    | "bigint"
+                    | "object"
+                    | "this"
+                    | "true"
+                    | "false"
+            )
+        {
+            continue;
+        }
+        // Keep qualified names such as `api.Client`, but reject object literals and
+        // mapped/function types that do not denote a concrete class or interface.
+        if part.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|c| c == '_' || c == '$' || c.is_alphanumeric())
+        }) {
+            names.push(part.to_owned());
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn node_type_refs(node: Node<'_>, field_name: &str, source: &str) -> Vec<String> {
+    field(node, field_name, source)
+        .map(ts_type_refs)
+        .unwrap_or_default()
+}
+
+fn ts_node_name(node: Node<'_>, source: &str) -> Option<String> {
+    field(node, "name", source).map(str::to_owned).or_else(|| {
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor)
+            .find(|child| child.kind() == "property_identifier" || child.kind() == "identifier")
+            .map(|child| text(child, source).to_owned())
+    })
+}
+
+fn callable_return_types(node: Node<'_>, source: &str) -> Vec<String> {
+    node_type_refs(node, "return_type", source)
+}
+
+fn direct_new_return_types(node: Node<'_>, source: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let Some(body) = node.child_by_field_name("body") else {
+        return found;
+    };
+    if !source[body.byte_range()].contains("new") {
+        return found;
+    }
+    if body.kind() == "new_expression" {
+        return field(body, "constructor", source)
+            .map(ts_type_refs)
+            .unwrap_or_default();
+    }
+    crate::outline::walk_preorder(body, |child, _| {
+        if child.id() != node.id()
+            && matches!(
+                child.kind(),
+                "function_declaration"
+                    | "function_expression"
+                    | "arrow_function"
+                    | "method_definition"
+            )
+        {
+            return false;
+        }
+        if child.kind() == "return_statement"
+            && let Some(value) = child.named_child(0)
+            && value.kind() == "new_expression"
+            && let Some(ctor) = field(value, "constructor", source)
+        {
+            found.extend(ts_type_refs(ctor));
+        }
+        true
+    });
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn parameter_items(params: Node<'_>, source: &str) -> Vec<(String, Vec<String>, bool)> {
+    let mut items = Vec::new();
+    crate::outline::walk_preorder(params, |node, _| {
+        if !matches!(
+            node.kind(),
+            "required_parameter" | "optional_parameter" | "rest_parameter"
+        ) {
+            return true;
+        }
+        let name = field(node, "pattern", source)
+            .or_else(|| field(node, "name", source))
+            .map(str::to_owned)
+            .or_else(|| {
+                let mut c = node.walk();
+                node.named_children(&mut c)
+                    .find(|child| child.kind() == "identifier")
+                    .map(|child| text(child, source).to_owned())
+            });
+        if let Some(name) = name
+            && !name.is_empty()
+        {
+            let raw = source[node.start_byte()..node.end_byte()].trim_start();
+            let injected = ["private ", "public ", "protected ", "readonly "]
+                .iter()
+                .any(|modifier| raw.starts_with(modifier));
+            items.push((name, node_type_refs(node, "type", source), injected));
+        }
+        false
+    });
+    items
+}
+
+fn constructor_properties(node: Node<'_>, source: &str) -> Vec<(String, Vec<String>)> {
+    let Some(body) = node.child_by_field_name("body") else {
+        return Vec::new();
+    };
+    if !source[body.byte_range()].contains("this") {
+        return Vec::new();
+    }
+    let params = node
+        .child_by_field_name("parameters")
+        .map(|params| {
+            parameter_items(params, source)
+                .into_iter()
+                .map(|(name, types, _)| (name, types))
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
+    let mut properties = Vec::new();
+    crate::outline::walk_preorder(body, |child, _| {
+        if matches!(
+            child.kind(),
+            "function_declaration" | "function_expression" | "arrow_function" | "method_definition"
+        ) {
+            return false;
+        }
+        if child.kind() == "assignment_expression"
+            && let (Some(left), Some(right)) = (
+                child.child_by_field_name("left"),
+                child.child_by_field_name("right"),
+            )
+            && let Some(name) = assigned_identifier(left, source)
+            && let Some(property) = name.strip_prefix("this.")
+        {
+            let types = if right.kind() == "new_expression" {
+                field(right, "constructor", source)
+                    .map(ts_type_refs)
+                    .unwrap_or_default()
+            } else if right.kind() == "identifier" {
+                params.get(text(right, source)).cloned().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if !types.is_empty() {
+                properties.push((property.to_owned(), types));
+            }
+        }
+        true
+    });
+    properties
+}
+
+fn assigned_identifier(node: Node<'_>, source: &str) -> Option<String> {
+    match node.kind() {
+        "identifier" | "property_identifier" => Some(text(node, source).to_owned()),
+        "member_expression" => {
+            let object = field(node, "object", source)?;
+            let property = field(node, "property", source)?;
+            if object == "this" {
+                Some(format!("this.{property}"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_type_facts(root: Node<'_>, source: &str) -> TsTypeFacts {
+    let mut facts = TsTypeFacts::default();
+    let mut classes = Vec::<(u32, String)>::new();
+    crate::outline::walk_preorder(root, |node, depth| {
+        if !node.is_named() {
+            return false;
+        }
+        while classes.last().is_some_and(|(d, _)| *d >= depth) {
+            classes.pop();
+        }
+        let class = classes.last().map(|(_, name)| name);
+        match node.kind() {
+            "class_declaration" | "class" | "interface_declaration" => {
+                if let Some(name) = ts_node_name(node, source) {
+                    facts
+                        .types
+                        .insert(name.clone(), node.start_position().row + 1);
+                    classes.push((depth, name));
+                }
+            }
+            "type_alias_declaration" => {
+                if let Some(name) = field(node, "name", source) {
+                    let types = field(node, "value", source)
+                        .map(ts_type_refs)
+                        .unwrap_or_default();
+                    facts.aliases.insert(name.to_owned(), types);
+                }
+            }
+            "method_definition" | "method_signature" => {
+                if let (Some(owner), Some(name)) = (class, ts_node_name(node, source)) {
+                    let mut returns = callable_return_types(node, source);
+                    if returns.is_empty() {
+                        returns = direct_new_return_types(node, source);
+                    }
+                    facts.methods.push(TsMethod {
+                        owner: owner.clone(),
+                        name: name.clone(),
+                        line: node.start_position().row + 1,
+                        signature: first_header(node, source),
+                        return_types: returns,
+                    });
+                    if name == "constructor"
+                        && let Some(params) = node.child_by_field_name("parameters")
+                    {
+                        for (param, types, injected) in parameter_items(params, source) {
+                            if injected && !types.is_empty() {
+                                facts.properties.insert((owner.clone(), param), types);
+                            }
+                        }
+                    }
+                    if name == "constructor" && node.kind() == "method_definition" {
+                        for (property, types) in constructor_properties(node, source) {
+                            facts.properties.insert((owner.clone(), property), types);
+                        }
+                    }
+                }
+            }
+            "function_declaration" | "function_expression" => {
+                if let Some(name) = ts_node_name(node, source) {
+                    let mut returns = callable_return_types(node, source);
+                    if returns.is_empty() {
+                        returns = direct_new_return_types(node, source);
+                    }
+                    if !returns.is_empty()
+                        && (class.is_none() || node.kind() == "function_declaration")
+                    {
+                        facts.factories.entry(name).or_default().extend(returns);
+                    }
+                }
+            }
+            "arrow_function" => {
+                let mut parent = node.parent();
+                let mut name = None;
+                for _ in 0..4 {
+                    let Some(current) = parent else { break };
+                    if matches!(
+                        current.kind(),
+                        "variable_declarator" | "public_field_definition"
+                    ) {
+                        name = ts_node_name(current, source);
+                        break;
+                    }
+                    parent = current.parent();
+                }
+                if let Some(name) = name {
+                    let mut returns = callable_return_types(node, source);
+                    if returns.is_empty() {
+                        returns = direct_new_return_types(node, source);
+                    }
+                    if let Some(owner) = class
+                        && node
+                            .parent()
+                            .is_some_and(|parent| parent.kind() == "public_field_definition")
+                    {
+                        facts.methods.push(TsMethod {
+                            owner: owner.clone(),
+                            name,
+                            line: node.start_position().row + 1,
+                            signature: first_header(node, source),
+                            return_types: returns,
+                        });
+                    } else if !returns.is_empty() {
+                        facts.factories.entry(name).or_default().extend(returns);
+                    }
+                }
+            }
+            "public_field_definition" | "property_signature" => {
+                if let (Some(owner), Some(name)) = (class, ts_node_name(node, source)) {
+                    let mut types = node_type_refs(node, "type", source);
+                    if types.is_empty()
+                        && let Some(value) = node.child_by_field_name("value")
+                        && value.kind() == "new_expression"
+                        && let Some(ctor) = field(value, "constructor", source)
+                    {
+                        types = ts_type_refs(ctor);
+                    }
+                    if !types.is_empty() {
+                        facts.properties.insert((owner.clone(), name), types);
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+    facts
+        .methods
+        .sort_by(|a, b| (&a.owner, &a.name, a.line).cmp(&(&b.owner, &b.name, b.line)));
+    facts
+}
+
+fn latest_variable_types<'a>(
+    scope: usize,
+    name: &str,
+    position: usize,
+    updates: &'a Bindings,
+) -> Option<(usize, &'a [String])> {
+    let mut scope = Some(scope);
+    while let Some(current) = scope {
+        if let Some((_, types)) = updates
+            .variables
+            .get(&current)
+            .and_then(|names| names.get(name))
+            .and_then(|history| history.range(..=position).next_back())
+        {
+            return Some((current, types));
+        }
+        scope = updates.parents.get(&current).copied();
+    }
+    None
+}
+
+// An assignment in a branch or a loop may never execute. Keep the previous
+// receiver as a candidate after control returns to the enclosing scope.
+fn conditional_exit(mut node: Node<'_>, owner: usize) -> Option<usize> {
+    while let Some(p) = node.parent() {
+        if p.start_byte() < owner {
+            break;
+        }
+        let conditional = match p.kind() {
+            "if_statement" | "ternary_expression" => {
+                p.child_by_field_name("condition") != Some(node)
+            }
+            "for_statement" | "for_in_statement" | "while_statement" => {
+                p.child_by_field_name("body") == Some(node)
+            }
+            "binary_expression" => {
+                p.child_by_field_name("right") == Some(node)
+                    && p.child_by_field_name("operator")
+                        .is_some_and(|op| matches!(op.kind(), "&&" | "||" | "??"))
+            }
+            "switch_case" | "catch_clause" => return Some(p.end_byte()),
+            _ => false,
+        };
+        if conditional {
+            return Some(node.end_byte());
+        }
+        node = p;
+    }
+    None
+}
+
+fn imported_call_ref(name: &str, imports: &[ModuleClause]) -> Option<String> {
+    imports.iter().enumerate().find_map(|(index, clause)| {
+        clause.names.iter().find_map(|binding| {
+            (binding.local == name && binding.imported != "*")
+                .then(|| format!("@factory:{index}:{}", binding.imported))
+        })
+    })
+}
+
+fn member_access<'a>(node: Node<'a>, source: &str) -> Option<(Node<'a>, String)> {
+    match node.kind() {
+        "member_expression" => Some((
+            node.child_by_field_name("object")?,
+            field(node, "property", source)?.to_owned(),
+        )),
+        "subscript_expression" => {
+            let object = node.child_by_field_name("object")?;
+            let index = node
+                .child_by_field_name("index")
+                .or_else(|| node.named_child(1))?;
+            (index.kind() == "string"
+                || (index.kind() == "template_string" && !text(index, source).contains("${")))
+            .then(|| (object, unquote_js_str(text(index, source))))
+        }
+        _ => None,
+    }
+}
+
+fn namespace_call_ref(
+    object: Node<'_>,
+    member: &str,
+    source: &str,
+    imports: &[ModuleClause],
+) -> Option<String> {
+    if object.kind() != "identifier" {
+        return None;
+    }
+    let name = text(object, source);
+    imports.iter().enumerate().find_map(|(index, clause)| {
+        clause
+            .names
+            .iter()
+            .any(|binding| binding.local == name && binding.imported == "*")
+            .then(|| format!("@factory:{index}:{member}"))
+    })
+}
+
+#[derive(Clone, Copy)]
+struct ExpressionContext<'a> {
+    source: &'a str,
+    scope: usize,
+    position: usize,
+    class: Option<&'a str>,
+    facts: &'a TsTypeFacts,
+    updates: &'a Bindings,
+    imports: &'a [ModuleClause],
+}
+
+fn expression_type_refs(node: Node<'_>, ctx: ExpressionContext<'_>, depth: usize) -> Vec<String> {
+    let ExpressionContext {
+        source,
+        scope,
+        position,
+        class,
+        facts,
+        updates,
+        imports,
+    } = ctx;
+    if depth > 12 {
+        return Vec::new();
+    }
+    let mut result = match node.kind() {
+        "this" => class.map(|name| vec![name.to_owned()]).unwrap_or_default(),
+        "identifier" => {
+            let name = text(node, source);
+            latest_variable_types(scope, name, position, updates)
+                .map(|(_, types)| types.to_vec())
+                .unwrap_or_else(|| {
+                    if facts.types.contains_key(name)
+                        || facts.aliases.contains_key(name)
+                        || imports
+                            .iter()
+                            .any(|clause| clause.names.iter().any(|b| b.local == name))
+                    {
+                        vec![name.to_owned()]
+                    } else {
+                        Vec::new()
+                    }
+                })
+        }
+        "new_expression" => field(node, "constructor", source)
+            .map(ts_type_refs)
+            .unwrap_or_default(),
+        "call_expression" => {
+            let Some(function) = node.child_by_field_name("function") else {
+                return Vec::new();
+            };
+            if let Some((object, member)) = member_access(function, source) {
+                if let Some(factory) = namespace_call_ref(object, &member, source, imports) {
+                    vec![factory]
+                } else {
+                    let owners = expression_type_refs(object, ctx, depth + 1);
+                    let mut returns = Vec::new();
+                    for owner in owners {
+                        let methods = facts
+                            .methods
+                            .iter()
+                            .filter(|m| m.owner == owner && m.name == member);
+                        let mut found = false;
+                        for method in methods {
+                            found = true;
+                            returns.extend(method.return_types.iter().cloned());
+                        }
+                        if !found {
+                            returns.push(format!("@member:{owner}:{member}"));
+                        }
+                    }
+                    returns
+                }
+            } else if function.kind() == "identifier" {
+                let name = text(function, source);
+                if let Some(returns) = facts.factories.get(name) {
+                    returns.clone()
+                } else {
+                    imported_call_ref(name, imports).into_iter().collect()
+                }
+            } else {
+                Vec::new()
+            }
+        }
+        "member_expression" => {
+            let Some(object) = node.child_by_field_name("object") else {
+                return Vec::new();
+            };
+            let Some(name) = field(node, "property", source) else {
+                return Vec::new();
+            };
+            let owners = expression_type_refs(object, ctx, depth + 1);
+            let mut types = Vec::new();
+            for owner in owners {
+                if let Some(found) = facts.properties.get(&(owner.clone(), name.to_owned())) {
+                    types.extend(found.iter().cloned());
+                } else if owner.starts_with('@') {
+                    types.push(format!("@property:{owner}:{name}"));
+                }
+            }
+            types
+        }
+        "subscript_expression" => {
+            let Some((object, name)) = member_access(node, source) else {
+                return Vec::new();
+            };
+            let owners = expression_type_refs(object, ctx, depth + 1);
+            let mut types = Vec::new();
+            for owner in owners {
+                if let Some(found) = facts.properties.get(&(owner.clone(), name.clone())) {
+                    types.extend(found.iter().cloned());
+                }
+            }
+            types
+        }
+        "parenthesized_expression" | "non_null_expression" => node
+            .named_child(0)
+            .map(|child| expression_type_refs(child, ctx, depth + 1))
+            .unwrap_or_default(),
+        "await_expression" => node
+            .named_child(0)
+            .map(|child| {
+                expression_type_refs(child, ctx, depth + 1)
+                    .into_iter()
+                    .map(|ty| ty.strip_prefix("@promise:").unwrap_or(&ty).to_owned())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        "as_expression" | "satisfies_expression" => node_type_refs(node, "type", source),
+        "ternary_expression" | "conditional_expression" => {
+            let mut types = Vec::new();
+            let mut c = node.walk();
+            for child in node.named_children(&mut c).skip(1) {
+                types.extend(expression_type_refs(child, ctx, depth + 1));
+            }
+            types
+        }
+        _ => Vec::new(),
+    };
+    result.sort();
+    result.dedup();
+    result
+}
+
 fn parse_ts_file(grammar: GrammarId, source: &str) -> ParsedTsFile {
     let mut file = ParsedTsFile {
         grammar,
@@ -481,6 +1151,7 @@ fn parse_ts_file(grammar: GrammarId, source: &str) -> ParsedTsFile {
         imports: Vec::new(),
         reexports: Vec::new(),
         usages: Vec::new(),
+        type_facts: TsTypeFacts::default(),
     };
     let Some(tree) = parse_tree(grammar, source) else {
         return file;
@@ -504,11 +1175,18 @@ fn parse_ts_file(grammar: GrammarId, source: &str) -> ParsedTsFile {
                 }
             }
             "export_statement" => file.export_statement(node, source),
+            "function_declaration" => file.local_function(node, source),
             "lexical_declaration" | "variable_declaration" => {
                 for decl in node
                     .named_children(&mut c)
                     .filter(|n| n.kind() == "variable_declarator")
                 {
+                    if decl.child_by_field_name("value").is_some_and(|v| {
+                        matches!(v.kind(), "arrow_function" | "function_expression")
+                    }) {
+                        file.local_function(decl, source);
+                        continue;
+                    }
                     let Some(call) = decl
                         .child_by_field_name("value")
                         .filter(|v| v.kind() == "call_expression")
@@ -543,11 +1221,134 @@ fn parse_ts_file(grammar: GrammarId, source: &str) -> ParsedTsFile {
             _ => {}
         }
     }
-    file.usages = collect_usages(tree.root_node(), source, &file.imports);
+    file.type_facts = collect_type_facts(tree.root_node(), source);
+    file.exports
+        .extend(file.type_facts.methods.iter().map(|method| TsExport {
+            name: format!("{}.{}", method.owner, method.name),
+            symbol: format!("{}.{}", method.owner, method.name),
+            kind: "local_method".into(),
+            line: method.line,
+            signature: method.signature.clone(),
+            visible: false,
+        }));
+    file.usages = collect_usages(tree.root_node(), source, &file.imports, &file.type_facts);
     file
 }
 
+// Reuse the indexer's import and alias rules for tests missing from a partial
+// graph. A same-named export in a different module is not a dependency.
+pub(crate) fn test_imports(
+    grammar: GrammarId,
+    source: &str,
+    names: Option<&HashSet<&str>>,
+    mut target: impl FnMut(&str) -> bool,
+) -> bool {
+    let Some(tree) = parse_tree(grammar, source) else {
+        return false;
+    };
+    let mut matched = false;
+    let mut namespaces = HashSet::new();
+    let mut members = HashSet::new();
+    crate::outline::walk_preorder(tree.root_node(), |node, _| {
+        if matched || !node.is_named() {
+            return false;
+        }
+        let (path, binding) = match node.kind() {
+            "member_expression" => {
+                if let Some(property) = field(node, "property", source)
+                    && names.is_some_and(|n| n.contains(property))
+                    && let Some(base) = field(node, "object", source)
+                {
+                    members.insert(base);
+                }
+                return true;
+            }
+            "import_statement" | "export_statement" => {
+                let Some(path) = field(node, "source", source) else {
+                    return true;
+                };
+                let mut cursor = node.walk();
+                let clause = node
+                    .named_children(&mut cursor)
+                    .find(|n| matches!(n.kind(), "import_clause" | "export_clause"));
+                (path, clause)
+            }
+            "call_expression"
+                if matches!(field(node, "function", source), Some("require" | "import")) =>
+            {
+                let Some(path) = node
+                    .child_by_field_name("arguments")
+                    .and_then(|args| args.named_child(0))
+                    .filter(|n| matches!(n.kind(), "string" | "template_string"))
+                else {
+                    return true;
+                };
+                let mut value = node;
+                while let Some(wrapper) = value
+                    .parent()
+                    .filter(|n| matches!(n.kind(), "await_expression" | "parenthesized_expression"))
+                {
+                    value = wrapper;
+                }
+                let binding = value.parent().and_then(|parent| match parent.kind() {
+                    "variable_declarator" => parent.child_by_field_name("name"),
+                    "member_expression" => parent.child_by_field_name("property"),
+                    _ => None,
+                });
+                (text(path, source), binding)
+            }
+            _ => return true,
+        };
+        let spec = path.trim_matches(['"', '\'', '`']);
+        if !target(spec) {
+            return false;
+        }
+        let Some(names) = names else {
+            matched = true;
+            return false;
+        };
+        if let Some(binding) = binding {
+            match binding.kind() {
+                "property_identifier" => matched = names.contains(text(binding, source)),
+                "export_clause" => {
+                    let mut cursor = binding.walk();
+                    matched = binding
+                        .named_children(&mut cursor)
+                        .filter_map(|n| alias(n, source))
+                        .any(|b| names.contains(b.imported.as_str()));
+                }
+                _ => {
+                    for b in import_clause(binding, source) {
+                        match b.imported.as_str() {
+                            "*" => {
+                                namespaces.insert(b.local);
+                            }
+                            "default" => matched |= names.contains(b.local.as_str()),
+                            name => matched |= names.contains(name),
+                        }
+                    }
+                }
+            }
+        }
+        false
+    });
+    matched || members.iter().any(|base| namespaces.contains(*base))
+}
+
 impl ParsedTsFile {
+    fn local_function(&mut self, node: Node<'_>, source: &str) {
+        if let Some(name) = field(node, "name", source) {
+            self.exports.push(TsExport {
+                name: name.into(),
+                symbol: name.into(),
+                kind: "local_function".into(),
+                line: node.start_position().row + 1,
+                signature: first_header(node, source),
+                visible: false,
+            });
+        }
+    }
+
     fn export(&mut self, node: Node<'_>, source: &str, name: &str, default: bool, kind: &str) {
         self.exports.push(TsExport {
             name: if default { "default" } else { name }.into(),
@@ -555,6 +1356,7 @@ impl ParsedTsFile {
             kind: kind.into(),
             line: node.start_position().row + 1,
             signature: first_header(node, source),
+            visible: true,
         });
     }
 
@@ -636,6 +1438,7 @@ impl ParsedTsFile {
                     kind: "export".into(),
                     line,
                     signature: signature.clone(),
+                    visible: true,
                 });
             }
         }
@@ -695,58 +1498,230 @@ impl ParsedTsFile {
     }
 }
 
-// Collect definitions and uses together. References may precede their definitions.
-fn collect_usages<'s>(root: Node<'_>, source: &'s str, imports: &[ModuleClause]) -> Vec<TsUsage> {
+// Collect declarations, assignments and call sites from the one parsed tree.
+fn collect_usages(
+    root: Node<'_>,
+    source: &str,
+    imports: &[ModuleClause],
+    facts: &TsTypeFacts,
+) -> Vec<TsUsage> {
     let aliases: HashSet<_> = imports
         .iter()
         .flat_map(|clause| &clause.names)
         .map(|name| name.local.as_str())
         .collect();
-    let mut defs = HashMap::new();
-    let mut pending = Vec::new();
-    let mut scopes = Vec::<(u32, &str, Option<&str>)>::new();
+    let mut defs =
+        HashMap::<(Option<String>, String), Option<(std::ops::Range<usize>, usize)>>::new();
+    let mut raw_usages = Vec::new();
+    let mut typed_calls = Vec::new();
+    let mut updates = Bindings::default();
+    let mut classes = Vec::<(u32, String)>::new();
+    let mut functions = Vec::<(u32, String, usize)>::new();
+    let mut scopes = Vec::<(u32, usize)>::new();
+
     crate::outline::walk_preorder(root, |node, depth| {
         if !node.is_named() {
             return false;
         }
-        while scopes.last().is_some_and(|s| s.0 >= depth) {
+        while classes.last().is_some_and(|(d, _)| *d >= depth) {
+            classes.pop();
+        }
+        while functions.last().is_some_and(|(d, _, _)| *d >= depth) {
+            functions.pop();
+        }
+        while scopes.last().is_some_and(|(d, _)| *d >= depth) {
             scopes.pop();
         }
-        let (_, caller, class) = scopes.last().copied().unwrap_or((0, "<module>", None));
+        let class = classes.last().map(|(_, name)| name.as_str());
+        let scope = scopes.last().map_or(0, |(_, s)| *s);
+        let (caller, function_scope) = functions
+            .last()
+            .map(|(_, caller, scope)| (caller.as_str(), *scope))
+            .unwrap_or(("<module>", 0));
         let line = node.start_position().row + 1;
-        let mut usage = |ident: &'s str, kind| {
+        let mut usage = |ident: &str, kind| {
             if !ident.is_empty() {
-                pending.push((caller, line, node.start_byte(), class, ident, kind));
+                raw_usages.push((
+                    if kind == EdgeKind::ImplementsTrait {
+                        class.unwrap_or(caller)
+                    } else {
+                        caller
+                    }
+                    .to_owned(),
+                    line,
+                    node.start_byte(),
+                    class.map(str::to_owned),
+                    ident.to_owned(),
+                    kind,
+                ));
             }
         };
+
         match node.kind() {
-            "class" | "class_declaration" => {
-                let name = field(node, "name", source);
-                let owner = if node.kind() == "class" {
-                    caller
-                } else {
-                    name.unwrap_or(caller)
-                };
-                scopes.push((depth, owner, name));
-            }
-            "function_declaration" | "method_definition" | "variable_declarator" => {
-                if node.kind() == "variable_declarator"
-                    && !node.child_by_field_name("value").is_some_and(|v| {
-                        matches!(v.kind(), "arrow_function" | "function_expression")
-                    })
+            "statement_block" | "for_statement" | "for_in_statement" | "catch_clause"
+            | "switch_body" => {
+                let id = node.start_byte() + 1;
+                updates.parents.insert(id, scope);
+                scopes.push((depth, id));
+                if node.kind() == "catch_clause"
+                    && let Some(param) = field(node, "parameter", source)
                 {
-                    return true;
+                    bind(
+                        &mut updates,
+                        id,
+                        param.to_owned(),
+                        node.start_byte(),
+                        Vec::new(),
+                    );
                 }
-                if let Some(name) = field(node, "name", source) {
-                    let owner = if node.kind() == "method_definition" {
-                        class
-                    } else {
-                        None
-                    };
-                    defs.entry((owner, name))
+            }
+            "class_declaration" | "class" | "interface_declaration" => {
+                if let Some(name) = ts_node_name(node, source) {
+                    classes.push((depth, name));
+                }
+            }
+            "function_declaration"
+            | "method_definition"
+            | "arrow_function"
+            | "function_expression" => {
+                let method = node.kind() == "method_definition";
+                let mut name = ts_node_name(node, source);
+                if node.kind() == "arrow_function" || node.kind() == "function_expression" {
+                    let mut parent = node.parent();
+                    for _ in 0..4 {
+                        let Some(current) = parent else { break };
+                        if matches!(
+                            current.kind(),
+                            "variable_declarator" | "public_field_definition"
+                        ) {
+                            name = ts_node_name(current, source);
+                            break;
+                        }
+                        parent = current.parent();
+                    }
+                }
+                let owner = if method
+                    || (node.kind() == "arrow_function"
+                        && node
+                            .parent()
+                            .is_some_and(|p| p.kind() == "public_field_definition"))
+                {
+                    class.map(str::to_owned)
+                } else {
+                    None
+                };
+                let next_caller = match (owner.as_deref(), name.as_deref()) {
+                    (Some(owner), Some(name)) => format!("{owner}.{name}"),
+                    (None, Some(name)) => name.to_owned(),
+                    _ => caller.to_owned(),
+                };
+                if let Some(name) = name.as_ref() {
+                    let key = (owner.clone(), name.clone());
+                    defs.entry(key)
                         .and_modify(|previous| *previous = None)
                         .or_insert(Some((node.byte_range(), line)));
-                    scopes.push((depth, name, class));
+                }
+                let next_scope = node.start_byte() + 1;
+                updates.parents.insert(next_scope, scope);
+                scopes.push((depth, next_scope));
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    for (param, types, _) in parameter_items(params, source) {
+                        bind(&mut updates, next_scope, param, node.start_byte(), types);
+                    }
+                }
+                functions.push((depth, next_caller, next_scope));
+            }
+            "variable_declarator" => {
+                if let Some(name) = field(node, "name", source)
+                    && !name.contains(['{', '[', ','])
+                {
+                    let annotation = node_type_refs(node, "type", source);
+                    let annotated = !annotation.is_empty();
+                    let owner = if node
+                        .parent()
+                        .is_some_and(|d| d.kind() == "variable_declaration")
+                    {
+                        function_scope
+                    } else {
+                        scope
+                    };
+                    bind(
+                        &mut updates,
+                        owner,
+                        name.to_owned(),
+                        node.start_byte(),
+                        annotation,
+                    );
+                    if let Some(value) = node.child_by_field_name("value") {
+                        let types = expression_type_refs(
+                            value,
+                            ExpressionContext {
+                                source,
+                                scope,
+                                position: value.start_byte(),
+                                class,
+                                facts,
+                                updates: &updates,
+                                imports,
+                            },
+                            0,
+                        );
+                        if !annotated {
+                            bind(
+                                &mut updates,
+                                owner,
+                                name.to_owned(),
+                                value.end_byte(),
+                                types,
+                            );
+                        }
+                    }
+                }
+            }
+            "assignment_expression" => {
+                if let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) && let Some(name) = assigned_identifier(left, source)
+                {
+                    let types = expression_type_refs(
+                        right,
+                        ExpressionContext {
+                            source,
+                            scope,
+                            position: right.start_byte(),
+                            class,
+                            facts,
+                            updates: &updates,
+                            imports,
+                        },
+                        0,
+                    );
+                    let previous = latest_variable_types(scope, &name, node.start_byte(), &updates);
+                    // A nested function may not be called. Its writes must not
+                    // overwrite the enclosing function's type history.
+                    let owner = previous.map_or(function_scope, |(id, _)| id.max(function_scope));
+                    let after = conditional_exit(node, owner).map(|exit| {
+                        let mut merged = Vec::new();
+                        if let Some((_, old)) = latest_variable_types(scope, &name, exit, &updates)
+                            && !old.is_empty()
+                            && !types.is_empty()
+                        {
+                            merged.extend_from_slice(old);
+                            merged.extend_from_slice(&types);
+                            merged.sort_unstable();
+                            merged.dedup();
+                        }
+                        (exit, merged)
+                    });
+                    if let Some((exit, merged)) = after {
+                        if node.end_byte() < exit {
+                            bind(&mut updates, owner, name.clone(), node.end_byte(), types);
+                        }
+                        bind(&mut updates, owner, name, exit, merged);
+                        return true;
+                    }
+                    bind(&mut updates, owner, name, node.end_byte(), types);
                 }
             }
             "call_expression" | "new_expression" => {
@@ -755,16 +1730,33 @@ fn collect_usages<'s>(root: Node<'_>, source: &'s str, imports: &[ModuleClause])
                 } else {
                     "constructor"
                 };
-                if let Some(full) = field(node, key, source) {
-                    usage(full, EdgeKind::Calls);
-                    if let Some((base, _)) = full.split_once('.') {
-                        usage(base.trim(), EdgeKind::Calls);
+                if node.kind() == "call_expression"
+                    && let Some(function) = node.child_by_field_name("function")
+                    && let Some((receiver, member)) = member_access(function, source)
+                {
+                    let object = text(receiver, source);
+                    if object == "this"
+                        || namespace_call_ref(receiver, &member, source, imports).is_some()
+                    {
+                        usage(&format!("{object}.{member}"), EdgeKind::Calls);
+                    } else {
+                        typed_calls.push((
+                            caller.to_owned(),
+                            line,
+                            scope,
+                            class.map(str::to_owned),
+                            receiver,
+                            member,
+                            node.start_byte(),
+                        ));
                     }
+                } else if let Some(full) = field(node, key, source) {
+                    usage(full, EdgeKind::Calls);
                 }
             }
             "jsx_opening_element" | "jsx_self_closing_element" => {
                 if let Some(tag) = field(node, "name", source)
-                    && tag.as_bytes()[0].is_ascii_uppercase()
+                    && tag.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
                 {
                     usage(tag.split('.').next().unwrap(), EdgeKind::Calls);
                 }
@@ -783,43 +1775,82 @@ fn collect_usages<'s>(root: Node<'_>, source: &'s str, imports: &[ModuleClause])
         }
         true
     });
-    pending
+
+    let mut usages = raw_usages
         .into_iter()
         .filter_map(|(caller, line, pos, class, ident, kind)| {
             let root = ident.split('.').next().unwrap();
-            let target = if aliases.contains(root) || aliases.contains(ident) {
-                TsTarget::Imported(ident.to_owned())
+            let target = if aliases.contains(root) || aliases.contains(ident.as_str()) {
+                TsTarget::Imported(ident)
+            } else if kind == EdgeKind::ImplementsTrait {
+                TsTarget::Local {
+                    line: *facts.types.get(&ident)?,
+                    detail: format!("ts_implements:{ident}"),
+                    symbol: ident,
+                }
             } else {
                 if kind != EdgeKind::Calls {
                     return None;
                 }
-                let (owner, name) = match ident.split_once('.') {
-                    Some(("this", method)) if !method.contains('.') => (Some(class?), method),
+                let (owner, name, this_call) = match ident.split_once('.') {
+                    Some(("this", method)) if !method.contains('.') => {
+                        (Some(class.clone()?), method, true)
+                    }
                     Some(_) => return None,
-                    None => (None, ident),
+                    None => (None, ident.as_str(), false),
                 };
-                let (span, target_line) = defs.get(&(owner, name))?.as_ref()?;
+                let (span, target_line) = defs.get(&(owner.clone(), name.to_owned()))?.as_ref()?;
                 if span.contains(&pos) {
                     return None;
                 }
-                let detail = match owner {
-                    Some(owner) => format!("ts_this_call:{owner}.{name}"),
-                    None => format!("ts_local_call:{name}"),
+                let symbol = owner
+                    .as_ref()
+                    .map(|owner| format!("{owner}.{name}"))
+                    .unwrap_or_else(|| name.to_owned());
+                let detail = if this_call {
+                    format!("ts_this_call:{symbol}")
+                } else {
+                    format!("ts_local_call:{symbol}")
                 };
                 TsTarget::Local {
-                    symbol: name.into(),
+                    symbol,
                     line: *target_line,
                     detail,
                 }
             };
             Some(TsUsage {
-                caller: caller.to_owned(),
+                caller,
                 line,
                 kind,
                 target,
             })
         })
-        .collect()
+        .collect::<Vec<_>>();
+
+    for (caller, line, scope, class, receiver, member, position) in typed_calls {
+        let owners = expression_type_refs(
+            receiver,
+            ExpressionContext {
+                source,
+                scope,
+                position,
+                class: class.as_deref(),
+                facts,
+                updates: &updates,
+                imports,
+            },
+            0,
+        );
+        if !owners.is_empty() {
+            usages.push(TsUsage {
+                caller,
+                line,
+                kind: EdgeKind::Calls,
+                target: TsTarget::TypedMember { owners, member },
+            });
+        }
+    }
+    usages
 }
 
 /// Builds the cross-file TypeScript/TSX semantic index for a worktree, sharing the exact
@@ -935,6 +1966,98 @@ fn resolve_export<'a>(
     Some((path.into(), symbol.into(), line, detail))
 }
 
+struct TypeResolver<'a> {
+    files: HashMap<&'a str, &'a ParsedTsFile>,
+    modules: HashMap<(&'a str, &'a str), (String, String)>,
+    members: HashMap<(&'a str, &'a str, &'a str), Vec<&'a TsMethod>>,
+}
+
+impl TypeResolver<'_> {
+    fn expand(
+        &self,
+        path: &str,
+        name: &str,
+        resolve: &mut impl FnMut(&str, &str, &str) -> Option<TsExportOrigin>,
+        depth: usize,
+        out: &mut Vec<(String, String)>,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        let file = self.files[path];
+        let mut next = |file: &str, ty: &str| self.expand(file, ty, resolve, depth + 1, out);
+        if let Some(alias) = file.type_facts.aliases.get(name) {
+            for ty in alias {
+                next(path, ty);
+            }
+        } else if file.type_facts.types.contains_key(name) {
+            out.push((path.into(), name.into()));
+        } else if let Some(rest) = name.strip_prefix("@factory:") {
+            let (index, imported) = rest.split_once(':').unwrap();
+            let clause = &file.imports[index.parse::<usize>().unwrap()];
+            if let Some((target, via)) = self.modules.get(&(path, clause.specifier.as_str()))
+                && let Some((origin, symbol, _, _)) = resolve(target, imported, via)
+                && let Some(returns) = self.files[origin.as_str()]
+                    .type_facts
+                    .factories
+                    .get(&symbol)
+            {
+                for ty in returns {
+                    self.expand(&origin, ty, resolve, depth + 1, out);
+                }
+            }
+        } else if let Some(rest) = name
+            .strip_prefix("@member:")
+            .or_else(|| name.strip_prefix("@property:"))
+        {
+            let (receiver, member) = rest.rsplit_once(':').unwrap();
+            let mut owners = Vec::new();
+            self.expand(path, receiver, resolve, depth + 1, &mut owners);
+            for (file, owner) in owners {
+                if name.starts_with("@property:") {
+                    if let Some(types) = self.files[file.as_str()]
+                        .type_facts
+                        .properties
+                        .get(&(owner, member.into()))
+                    {
+                        for ty in types {
+                            self.expand(&file, ty, resolve, depth + 1, out);
+                        }
+                    }
+                } else if let Some(methods) =
+                    self.members.get(&(file.as_str(), owner.as_str(), member))
+                {
+                    for method in methods {
+                        for ty in &method.return_types {
+                            self.expand(&file, ty, resolve, depth + 1, out);
+                        }
+                    }
+                }
+            }
+        } else {
+            let (local, member) = name
+                .split_once('.')
+                .map_or((name, None), |(n, m)| (n, Some(m)));
+            for clause in &file.imports {
+                let Some(binding) = clause
+                    .names
+                    .iter()
+                    .find(|b| b.local == local && (b.imported == "*") == member.is_some())
+                else {
+                    continue;
+                };
+                if let Some((target, via)) = self.modules.get(&(path, clause.specifier.as_str()))
+                    && let Some((origin, symbol, _, _)) =
+                        resolve(target, member.unwrap_or(&binding.imported), via)
+                {
+                    self.expand(&origin, &symbol, resolve, depth + 1, out);
+                }
+                break;
+            }
+        }
+    }
+}
+
 fn index_typescript_worktree_inner(
     root: &Path,
     worktree_id: &str,
@@ -958,7 +2081,14 @@ fn index_typescript_worktree_inner(
                 .chain(&file.reexports)
                 .map(|c| c.names.len())
                 .sum();
-            let bytes = 128 + file.exports.len() * 128 + names * 96 + file.usages.len() * 128;
+            let facts = &file.type_facts;
+            let bytes = 128
+                + file.exports.len() * 160
+                + names * 96
+                + file.usages.len() * 128
+                + facts.methods.len() * 160
+                + facts.factories.len() * 96
+                + (facts.aliases.len() + facts.properties.len() + facts.types.len()) * 112;
             (file, bytes)
         },
     )?;
@@ -978,11 +2108,34 @@ fn index_typescript_worktree_inner(
     let mut exports = Vec::new();
     let mut direct = HashMap::new();
     let mut redirects = HashMap::<_, Vec<_>>::new();
+    let files_by_name: HashMap<&str, &ParsedTsFile> = files
+        .iter()
+        .map(|(rel, file)| (rel.as_str(), file.as_ref()))
+        .collect();
+    let mut types = TypeResolver {
+        files: files_by_name,
+        modules: HashMap::new(),
+        members: HashMap::new(),
+    };
     for ((rel, file), targets) in files.iter().zip(&links) {
+        for clause in &file.imports {
+            if let Some(target) = module(rel, clause) {
+                types.modules.insert((rel, &clause.specifier), target);
+            }
+        }
+        for method in &file.type_facts.methods {
+            types
+                .members
+                .entry((rel, &method.owner, &method.name))
+                .or_default()
+                .push(method);
+        }
         for def in &file.exports {
-            direct
-                .entry((rel.as_str(), def.name.as_str()))
-                .or_insert(def);
+            if def.visible {
+                direct
+                    .entry((rel.as_str(), def.name.as_str()))
+                    .or_insert(def);
+            }
             exports.push(ExportedSymbolSig {
                 file: rel.clone(),
                 symbol: def.symbol.clone(),
@@ -1033,28 +2186,32 @@ fn index_typescript_worktree_inner(
             continue;
         }
         let mut seen = HashSet::new();
-        let mut link =
-            |caller: &str, line, kind, (to_file, to_symbol, to_line, detail): TsExportOrigin| {
-                if seen.insert((
-                    caller.to_owned(),
-                    line,
-                    to_file.clone(),
-                    to_symbol.clone(),
-                    kind,
-                )) {
-                    edges.push(SemanticEdge::new(
-                        (rel.clone(), caller, line),
-                        (to_file, to_symbol, to_line),
+        let mut link = |caller: &str,
+                        line,
                         kind,
-                        EdgeSource::SyntaxInferred,
-                        detail,
-                    ));
-                }
-            };
+                        (to_file, to_symbol, to_line, detail): TsExportOrigin,
+                        source| {
+            if seen.insert((
+                caller.to_owned(),
+                line,
+                to_file.clone(),
+                to_symbol.clone(),
+                to_line,
+                kind,
+            )) {
+                edges.push(SemanticEdge::new(
+                    (rel.clone(), caller, line),
+                    (to_file, to_symbol, to_line),
+                    kind,
+                    source,
+                    detail,
+                ));
+            }
+        };
         let mut bindings = HashMap::new();
         let mut namespaces = HashMap::new();
         for clause in &file.imports {
-            let Some((path, via)) = module(rel, clause) else {
+            let Some((path, via)) = types.modules.get(&(rel, &clause.specifier)).cloned() else {
                 continue;
             };
             for Binding { local, imported } in &clause.names {
@@ -1078,7 +2235,13 @@ fn index_typescript_worktree_inner(
                     bindings.insert(local.as_str(), target.clone());
                     target
                 };
-                link("<module>", clause.line, EdgeKind::Imports, target);
+                link(
+                    "<module>",
+                    clause.line,
+                    EdgeKind::Imports,
+                    target,
+                    EdgeSource::SyntaxInferred,
+                );
             }
         }
         for (clause, target) in file.reexports.iter().zip(targets) {
@@ -1089,6 +2252,7 @@ fn index_typescript_worktree_inner(
                         clause.line,
                         EdgeKind::ReExports,
                         (path.clone(), name.imported.clone(), 1, via.clone()),
+                        EdgeSource::SyntaxInferred,
                     );
                 }
             }
@@ -1115,9 +2279,55 @@ fn index_typescript_worktree_inner(
                             .and_then(|(path, via)| resolve(path, "default", via))
                     }
                 }
+                TsTarget::TypedMember { owners, member } => {
+                    let declared_alternatives = owners.len();
+                    let mut resolved = Vec::new();
+                    for owner in owners {
+                        types.expand(rel, owner, &mut resolve, 0, &mut resolved);
+                    }
+                    resolved.sort_unstable();
+                    resolved.dedup();
+                    let owners = resolved;
+                    let mut ambiguous = declared_alternatives > 1 || owners.len() > 1;
+                    let mut targets = Vec::new();
+                    for (owner_file, owner_type) in owners {
+                        if let Some(methods) = types.members.get(&(
+                            owner_file.as_str(),
+                            owner_type.as_str(),
+                            member.as_str(),
+                        )) {
+                            ambiguous |= methods.len() > 1;
+                            for method in methods {
+                                targets.push((
+                                    owner_file.clone(),
+                                    format!("{owner_type}.{member}"),
+                                    method.line,
+                                    format!("ts_typed_member:{owner_type}.{member}"),
+                                ));
+                            }
+                        }
+                    }
+                    targets.sort();
+                    targets.dedup();
+                    let source = if ambiguous {
+                        EdgeSource::DynamicCandidate
+                    } else {
+                        EdgeSource::SyntaxInferred
+                    };
+                    for candidate in targets {
+                        link(&usage.caller, usage.line, usage.kind, candidate, source);
+                    }
+                    continue;
+                }
             };
             if let Some(target) = target {
-                link(&usage.caller, usage.line, usage.kind, target);
+                link(
+                    &usage.caller,
+                    usage.line,
+                    usage.kind,
+                    target,
+                    EdgeSource::SyntaxInferred,
+                );
             }
         }
     }
@@ -1198,10 +2408,270 @@ class Missing { go() { this.ping(); } }
         assert_eq!(
             calls,
             [
+                ("First.start", "First.ping", "ts_this_call:First.ping"),
+                ("Second.tick", "Second.ping", "ts_this_call:Second.ping"),
                 ("run", "helper", "ts_local_call:helper"),
-                ("start", "ping", "ts_this_call:First.ping"),
-                ("tick", "ping", "ts_this_call:Second.ping"),
             ]
+        );
+        assert!(data.exports.iter().any(|symbol| {
+            symbol.file == "calls.ts"
+                && symbol.symbol == "First.ping"
+                && symbol.kind == "local_method"
+        }));
+        assert!(data.exports.iter().any(|symbol| {
+            symbol.file == "calls.ts"
+                && symbol.symbol == "Second.ping"
+                && symbol.kind == "local_method"
+        }));
+    }
+
+    #[test]
+    fn typed_members_follow_parameters_fields_factories_aliases_and_subscripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("models.ts"),
+            r#"export interface Billing {
+  collectPayment(): void;
+}
+export class Online {
+  create(): Ticket { return new Ticket(); }
+  onlineOnly() {}
+  unused() {}
+}
+export class Offline {
+  create(): Disk { return new Disk(); }
+  offlineOnly() {}
+}
+export class Ticket { onlineOnly() {} }
+export class Disk { offlineOnly() {} }
+export class Service { run() {} }
+export function makeService() { return new Service(); }
+"#,
+        );
+        write_file(
+            root.join("barrel.ts"),
+            "export { Online as Live, Billing as BillingApi } from './models';\n",
+        );
+        write_file(
+            root.join("main.ts"),
+            r#"import { Live as Active, BillingApi as Bill } from './barrel';
+import { makeService, Service, Offline } from './models';
+class Controller {
+  constructor(private service: Service) {}
+  byField() { this.service.run(); }
+}
+function online(value: Active) { value.create().onlineOnly(); }
+function offline(value: Offline) { value.create().offlineOnly(); }
+function assigned() { let value: Offline; value = new Offline(); value.create().offlineOnly(); }
+function billing(value: Bill) { value['collectPayment'](); }
+function factory() { makeService().run(); }
+"#,
+        );
+        let data = index_typescript_worktree(root, "typed").unwrap();
+        let calls: Vec<_> = data
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::Calls)
+            .map(|edge| {
+                (
+                    edge.from_symbol.as_str(),
+                    edge.to_file.as_str(),
+                    edge.to_symbol.as_str(),
+                    edge.source,
+                )
+            })
+            .collect();
+        assert!(
+            calls.contains(&(
+                "online",
+                "models.ts",
+                "Online.create",
+                EdgeSource::SyntaxInferred
+            )),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&(
+                "online",
+                "models.ts",
+                "Ticket.onlineOnly",
+                EdgeSource::SyntaxInferred
+            )),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&(
+                "offline",
+                "models.ts",
+                "Offline.create",
+                EdgeSource::SyntaxInferred
+            )),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&(
+                "offline",
+                "models.ts",
+                "Disk.offlineOnly",
+                EdgeSource::SyntaxInferred
+            )),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&(
+                "assigned",
+                "models.ts",
+                "Offline.create",
+                EdgeSource::SyntaxInferred
+            )),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&(
+                "billing",
+                "models.ts",
+                "Billing.collectPayment",
+                EdgeSource::SyntaxInferred
+            )),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&(
+                "factory",
+                "models.ts",
+                "Service.run",
+                EdgeSource::SyntaxInferred
+            )),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&(
+                "Controller.byField",
+                "models.ts",
+                "Service.run",
+                EdgeSource::SyntaxInferred
+            )),
+            "{calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .filter(|(caller, _, symbol, _)| *caller == "online" && *symbol == "Offline.create")
+                .count()
+                == 0
+        );
+        assert!(data.exports.iter().any(|symbol| {
+            symbol.file == "models.ts"
+                && symbol.symbol == "Online.unused"
+                && symbol.kind == "local_method"
+        }));
+    }
+
+    #[test]
+    fn block_shadowing_and_conditional_assignments_preserve_receiver_alternatives() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path().join("orders.ts"),
+            r#"class Online { pay(){} }
+class Offline { pay(){} }
+function run(p: Online) {
+  { const p = new Offline(); p.pay(); }
+  p.pay();
+  { p = new Offline(); }
+  p.pay();
+}
+function choose(flag: boolean) {
+  let obj = new Online();
+  if (flag) obj = new Offline();
+  obj.pay();
+}
+function varScope() {
+  { var value = new Online(); }
+  value.pay();
+}
+function capture(p: Online) {
+  { const p = new Offline(); const inner = () => p.pay(); }
+  p.pay();
+}
+function inside(flag: boolean) {
+  let obj;
+  if (flag) { obj = new Online(); obj.pay(); }
+  obj.pay();
+}
+function shortCircuit(flag: boolean, value: Online) {
+  flag && (value = new Offline());
+  value.pay();
+}
+"#,
+        );
+        let snap = index_typescript_worktree(dir.path(), "blocks").unwrap();
+        let mut calls = snap
+            .edges
+            .iter()
+            .filter(|e| e.to_symbol.ends_with(".pay"))
+            .map(|e| {
+                (
+                    e.from_line,
+                    e.to_symbol.as_str(),
+                    e.source == EdgeSource::DynamicCandidate,
+                )
+            })
+            .collect::<Vec<_>>();
+        calls.sort();
+        assert_eq!(
+            calls,
+            [
+                (4, "Offline.pay", false),
+                (5, "Online.pay", false),
+                (7, "Offline.pay", false),
+                (12, "Offline.pay", true),
+                (12, "Online.pay", true),
+                (16, "Online.pay", false),
+                (19, "Offline.pay", false),
+                (20, "Online.pay", false),
+                (24, "Online.pay", false),
+                (29, "Offline.pay", true),
+                (29, "Online.pay", true)
+            ]
+        );
+    }
+
+    #[test]
+    fn union_typed_receivers_are_candidates_and_unknown_receivers_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path().join("main.ts"),
+            r#"class First { act() {} }
+class Second { act() {} }
+function ambiguous(value: First | Second) { value.act(); }
+function unknown(value: any) { value.act(); }
+function stale(value: any) { let local: First = new First(); local = value.create(); local.act(); }
+"#,
+        );
+        let data = index_typescript_worktree(dir.path(), "ambiguous").unwrap();
+        let mut candidates: Vec<_> = data
+            .edges
+            .iter()
+            .filter(|edge| edge.source == EdgeSource::DynamicCandidate)
+            .map(|edge| (edge.from_symbol.as_str(), edge.to_symbol.as_str()))
+            .collect();
+        candidates.sort();
+        assert_eq!(
+            candidates,
+            [("ambiguous", "First.act"), ("ambiguous", "Second.act")]
+        );
+        assert!(
+            !data
+                .edges
+                .iter()
+                .any(|edge| edge.from_symbol == "unknown" && edge.kind == EdgeKind::Calls)
+        );
+        assert!(
+            !data
+                .edges
+                .iter()
+                .any(|edge| edge.from_symbol == "stale" && edge.to_symbol == "First.act")
         );
     }
 
@@ -1353,6 +2823,72 @@ class Missing { go() { this.ping(); } }
         assert_eq!(config.source_files.len(), 12);
         assert_eq!(config.source_files[0], "base-10.json");
         assert_eq!(config.source_files[11], "tsconfig.json");
+    }
+
+    #[test]
+    fn local_and_imported_interfaces_retain_the_implementing_class() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path().join("remote.ts"),
+            "export interface Remote { charge(): void }",
+        );
+        write_file(
+            dir.path().join("shop.ts"),
+            r#"
+            import { Remote as Api } from './remote';
+            interface Billing { pay(): void }
+            class Card implements Billing, Api {
+                pay() {}
+                charge() {}
+            }
+            const makeCard = () => new Card();
+            const service = makeCard();
+            function submit() { service.pay(); }
+        "#,
+        );
+        let graph = index_typescript_worktree(dir.path(), "wt").unwrap();
+        let mut implementations = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::ImplementsTrait)
+            .map(|e| (e.from_symbol.as_str(), e.to_symbol.as_str()))
+            .collect::<Vec<_>>();
+        implementations.sort();
+        assert_eq!(implementations, [("Card", "Billing"), ("Card", "Remote")]);
+        assert!(graph.edges.iter().any(|e| e.kind == EdgeKind::Calls
+            && e.from_symbol == "submit"
+            && e.to_symbol == "Card.pay"));
+    }
+
+    #[test]
+    fn namespace_literal_brackets_and_bare_functions_do_not_alias_methods() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path().join("payments.ts"),
+            "export function collectPayment() {}",
+        );
+        write_file(
+            dir.path().join("client.ts"),
+            r#"
+            import * as billing from './payments';
+            function save() {}
+            class Consumer {
+                save() {}
+                run(key: string) { save(); billing['collectPayment'](); billing[key](); }
+            }
+        "#,
+        );
+        let graph = index_typescript_worktree(dir.path(), "wt").unwrap();
+        let got: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| (e.from_symbol.as_str(), e.to_symbol.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [("Consumer.run", "save"), ("Consumer.run", "collectPayment")]
+        );
     }
 
     #[test]

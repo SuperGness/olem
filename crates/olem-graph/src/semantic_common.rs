@@ -571,6 +571,28 @@ impl SyntaxGraph {
                 edge.kind.as_str(),
             )
         }
+        self.exports
+            .sort_by(|a, b| (&a.file, a.line, &a.symbol).cmp(&(&b.file, b.line, &b.symbol)));
+        self.exports
+            .dedup_by(|a, b| a.file == b.file && a.line == b.line && a.symbol == b.symbol);
+        // Only competing sites need this lookup. Distinct overloads declared
+        // on different lines can both be invoked from the same source line.
+        let destination = |edge: &SemanticEdge| {
+            let declaration = (edge.kind == EdgeKind::Calls)
+                .then(|| {
+                    self.exports
+                        .binary_search_by(|def| {
+                            (&def.file, def.line, &def.symbol).cmp(&(
+                                &edge.to_file,
+                                edge.to_line,
+                                &edge.to_symbol,
+                            ))
+                        })
+                        .ok()
+                })
+                .flatten();
+            (edge.source, declaration)
+        };
         // Keep the first evidence from each source in discovery order, even
         // when records for the same source are interleaved within a group.
         self.edges.sort_by(|a, b| key(a).cmp(&key(b)));
@@ -580,13 +602,9 @@ impl SyntaxGraph {
                 sources.clear();
                 return false;
             }
-            sources.insert(previous.source);
-            !sources.insert(current.source)
+            sources.insert(destination(previous));
+            !sources.insert(destination(current))
         });
-        self.exports
-            .sort_by(|a, b| (&a.file, a.line, &a.symbol).cmp(&(&b.file, b.line, &b.symbol)));
-        self.exports
-            .dedup_by(|a, b| a.file == b.file && a.line == b.line && a.symbol == b.symbol);
     }
 }
 

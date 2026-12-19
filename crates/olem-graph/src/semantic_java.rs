@@ -8,11 +8,11 @@ use tree_sitter::Node;
 use crate::grammars::parse_tree;
 use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
-    SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, field, find_in_hierarchy,
-    first_line_header, text, walk_method_body,
+    SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, field, first_line_header, text,
+    walk_method_body,
 };
 
-pub const JAVA_SEMANTIC_ANALYZER_VERSION: &str = "java-sem-v2";
+pub const JAVA_SEMANTIC_ANALYZER_VERSION: &str = "java-sem-v4";
 
 fn is_java_source(rel: &str) -> bool {
     rel.ends_with(".java")
@@ -41,6 +41,8 @@ struct JavaMethodInfo {
     qualified_symbol: String,
     line: usize,
     signature: String,
+    parameter_types: Vec<String>,
+    return_type: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -59,10 +61,14 @@ struct JavaTypeInfo {
 struct JavaCallSite {
     enclosing_type_fqn: Arc<str>,
     from_symbol: Arc<str>,
+    declaration_line: usize,
     line: usize,
     receiver: Option<String>,
     resolved_receiver_type: Option<String>,
+    receiver_call_span: Option<(usize, usize)>,
+    call_span: (usize, usize),
     method_name: String,
+    argument_count: usize,
     is_ctor: bool,
 }
 
@@ -140,8 +146,14 @@ fn java_type(node: Node<'_>, source: &str) -> Option<String> {
     field(node, "type", source).and_then(strip_java_type_name)
 }
 
+#[derive(Debug, Clone)]
+enum JavaBinding {
+    Type(String),
+    CallResult((usize, usize)),
+}
+
 // A local whose type is unknown still shadows an identically named field.
-type JavaBindings = HashMap<String, Option<String>>;
+type JavaBindings = HashMap<String, Option<JavaBinding>>;
 
 fn java_params(node: Node<'_>, source: &str, out: &mut JavaBindings) {
     let Some(params) = node.child_by_field_name("parameters") else {
@@ -149,7 +161,7 @@ fn java_params(node: Node<'_>, source: &str, out: &mut JavaBindings) {
     };
     for arg in params.named_children(&mut params.walk()) {
         if let Some(name) = field(arg, "name", source) {
-            out.insert(name.into(), java_type(arg, source));
+            out.insert(name.into(), java_type(arg, source).map(JavaBinding::Type));
         } else if arg.kind() == "spread_parameter" {
             let mut cursor = arg.walk();
             let mut children = arg
@@ -158,10 +170,36 @@ fn java_params(node: Node<'_>, source: &str, out: &mut JavaBindings) {
             if let Some(ty) = children.next()
                 && let Some(name) = children.find_map(|n| field(n, "name", source))
             {
-                out.insert(name.into(), strip_java_type_name(text(ty, source)));
+                out.insert(
+                    name.into(),
+                    strip_java_type_name(text(ty, source)).map(JavaBinding::Type),
+                );
             }
         }
     }
+}
+
+fn java_parameter_types(node: Node<'_>, source: &str) -> Vec<String> {
+    node.child_by_field_name("parameters")
+        .map(|params| {
+            params
+                .named_children(&mut params.walk())
+                .filter(|arg| !matches!(arg.kind(), "receiver_parameter"))
+                .map(|arg| {
+                    field(arg, "type", source)
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .collect::<String>()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn java_argument_count(node: Node<'_>) -> usize {
+    node.child_by_field_name("arguments")
+        .map(|args| args.named_child_count())
+        .unwrap_or(0)
 }
 
 fn java_variables<'a>(node: Node<'a>, source: &str, mut bind: impl FnMut(&str, Option<Node<'a>>)) {
@@ -188,6 +226,7 @@ fn collect_java_calls(
     };
     let mut params = HashMap::new();
     java_params(node, source, &mut params);
+    let declaration_line = node.start_position().row + 1;
     // Named types are indexed separately. Enter an anonymous class only after its constructor arguments.
     let mut owners: Vec<(usize, Arc<str>, Arc<str>)> = vec![(
         body.end_byte(),
@@ -216,26 +255,35 @@ fn collect_java_calls(
             "field_declaration" | "local_variable_declaration" => {
                 let declared = java_type(node, source);
                 java_variables(node, source, |name, value| {
-                    let ty = declared.clone().or_else(|| {
+                    let binding = declared.clone().map(JavaBinding::Type).or_else(|| {
                         let value = value?;
                         match value.kind() {
-                            "object_creation_expression" => java_type(value, source),
+                            "object_creation_expression" => {
+                                java_type(value, source).map(JavaBinding::Type)
+                            }
                             "identifier" | "field_access" => {
                                 types.receiver_type(text(value, source)).flatten()
                             }
+                            "method_invocation" => Some(JavaBinding::CallResult((
+                                value.start_byte(),
+                                value.end_byte(),
+                            ))),
                             _ => None,
                         }
                     });
-                    types.locals().insert(name.into(), ty);
+                    types.locals().insert(name.into(), binding);
                 });
             }
             "enhanced_for_statement" => {
                 if let Some(name) = field(node, "name", source) {
-                    types.locals().insert(name.into(), java_type(node, source));
+                    types
+                        .locals()
+                        .insert(name.into(), java_type(node, source).map(JavaBinding::Type));
                 }
             }
             "method_invocation" | "object_creation_expression" => {
                 let is_ctor = node.kind() == "object_creation_expression";
+                let mut receiver_call_span = None;
                 let (receiver, resolved, method_name) = if is_ctor {
                     let Some(ty) = java_type(node, source) else {
                         return;
@@ -252,23 +300,123 @@ fn collect_java_calls(
                         "array_access" => field(obj, "array", source),
                         _ => recv,
                     });
-                    let resolved = binding.and_then(|r| types.receiver_type(r)).flatten();
+                    let resolved_binding = binding.and_then(|r| types.receiver_type(r)).flatten();
+                    let (resolved, resolved_call_span) = match resolved_binding {
+                        Some(JavaBinding::Type(ty)) => (Some(ty), None),
+                        Some(JavaBinding::CallResult(span)) => (None, Some(span)),
+                        None => (None, None),
+                    };
                     let receiver = recv.map(|r| r.strip_prefix("this.").unwrap_or(r).to_owned());
+                    receiver_call_span = object
+                        .and_then(|obj| {
+                            matches!(
+                                obj.kind(),
+                                "method_invocation" | "object_creation_expression"
+                            )
+                            .then_some((obj.start_byte(), obj.end_byte()))
+                        })
+                        .or(resolved_call_span);
                     (receiver, resolved, name.into())
                 };
                 calls.push(JavaCallSite {
                     enclosing_type_fqn: Arc::clone(owner),
                     from_symbol: Arc::clone(caller),
+                    declaration_line,
                     line: node.start_position().row + 1,
                     receiver,
                     resolved_receiver_type: resolved,
+                    receiver_call_span,
+                    call_span: (node.start_byte(), node.end_byte()),
                     method_name,
+                    argument_count: java_argument_count(node),
                     is_ctor,
                 });
             }
             _ => {}
         }
     });
+}
+
+fn java_method_accepts_arity(method: &JavaMethodInfo, argument_count: usize) -> bool {
+    if method
+        .parameter_types
+        .last()
+        .is_some_and(|ty| ty.ends_with("..."))
+    {
+        argument_count + 1 >= method.parameter_types.len()
+    } else {
+        method.parameter_types.len() == argument_count
+    }
+}
+
+fn java_hierarchy(start: &str, supers: &HashMap<&str, Vec<String>>) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = std::collections::VecDeque::from([start.to_owned()]);
+    while let Some(name) = pending.pop_front() {
+        if found.iter().any(|seen: &String| seen == &name) {
+            continue;
+        }
+        found.push(name.clone());
+        if let Some(parents) = supers.get(name.as_str()) {
+            pending.extend(parents.iter().cloned());
+        }
+    }
+    found
+}
+
+fn java_find_method<'a>(
+    start: &str,
+    method_name: &str,
+    argument_count: usize,
+    by_fqn: &HashMap<&'a str, &'a JavaTypeInfo>,
+    supers: &HashMap<&str, Vec<String>>,
+) -> Option<(&'a JavaTypeInfo, &'a JavaMethodInfo)> {
+    let mut candidates: Vec<(String, &'a JavaTypeInfo, &'a JavaMethodInfo)> = Vec::new();
+    for owner_name in java_hierarchy(start, supers) {
+        let Some(owner) = by_fqn.get(owner_name.as_str()).copied() else {
+            continue;
+        };
+        for method in owner.methods.iter().filter(|method| {
+            method.name == method_name && java_method_accepts_arity(method, argument_count)
+        }) {
+            let signature = if method.parameter_types.iter().all(|ty| !ty.is_empty()) {
+                method.parameter_types.join("\u{1f}")
+            } else {
+                method.signature.clone()
+            };
+            if !candidates.iter().any(|(known, _, _)| known == &signature) {
+                candidates.push((signature, owner, method));
+            }
+        }
+    }
+    if candidates.len() == 1 {
+        let (_, owner, method) = candidates.pop().unwrap();
+        Some((owner, method))
+    } else {
+        None
+    }
+}
+
+fn java_find_signature<'a>(
+    start: &str,
+    method_name: &str,
+    parameter_types: &[String],
+    by_fqn: &HashMap<&'a str, &'a JavaTypeInfo>,
+    supers: &HashMap<&str, Vec<String>>,
+) -> Option<(&'a JavaTypeInfo, &'a JavaMethodInfo)> {
+    for owner_name in java_hierarchy(start, supers) {
+        let Some(owner) = by_fqn.get(owner_name.as_str()).copied() else {
+            continue;
+        };
+        if let Some(method) = owner
+            .methods
+            .iter()
+            .find(|method| method.name == method_name && method.parameter_types == parameter_types)
+        {
+            return Some((owner, method));
+        }
+    }
+    None
 }
 
 fn collect_java_type_decl(
@@ -306,7 +454,7 @@ fn collect_java_type_decl(
                 "field_declaration" => {
                     let ty = java_type(member, source);
                     java_variables(member, source, |name, _| {
-                        fields.insert(name.into(), ty.clone());
+                        fields.insert(name.into(), ty.clone().map(JavaBinding::Type));
                     });
                 }
                 "method_declaration"
@@ -335,6 +483,8 @@ fn collect_java_type_decl(
                 qualified_symbol: symbol,
                 line: member.start_position().row + 1,
                 signature: first_line_header(member, source),
+                parameter_types: java_parameter_types(member, source),
+                return_type: java_type(member, source),
             });
         }
     }
@@ -461,14 +611,6 @@ fn resolve(
             .or_else(|| pf.wildcard_imports.iter().find_map(|pkg| in_package(pkg)))
             .or_else(|| by_simple.get(name).copied().flatten())
     };
-    let mut methods = HashMap::new();
-    for (&name, &ty) in &by_fqn {
-        for method in &ty.methods {
-            methods
-                .entry((name, method.name.as_str()))
-                .or_insert((ty, method));
-        }
-    }
     let mut resolved_supers = HashMap::new();
     for pf in parsed_files {
         for ty in &pf.types {
@@ -483,11 +625,129 @@ fn resolve(
         }
     }
     let parents = |name: &str| resolved_supers.get(name).map(Vec::as_slice);
-    let find_method_on_type = |start: &str, method: &str| {
-        find_in_hierarchy(start, parents, |owner| {
-            methods.get(&(owner, method)).copied()
-        })
-    };
+    let parsed_by_rel: HashMap<&str, &ParsedJavaFile> = parsed_files
+        .iter()
+        .map(|pf| (pf.rel.as_str(), pf.as_ref()))
+        .collect();
+
+    let mut call_targets = HashMap::new();
+    for pf in parsed_files {
+        let mut ordered_calls: Vec<&JavaCallSite> = pf.calls.iter().collect();
+        ordered_calls.sort_by_key(|call| {
+            (
+                call.call_span.0,
+                call.call_span.1.saturating_sub(call.call_span.0),
+            )
+        });
+        let mut inferred = HashMap::new();
+        for call in ordered_calls {
+            if call.is_ctor {
+                let Some(type_raw) = call.receiver.as_deref() else {
+                    continue;
+                };
+                let Some(type_fqn) = resolve_type_fqn(pf, type_raw) else {
+                    continue;
+                };
+                let ty = by_fqn[type_fqn];
+                inferred.insert(call.call_span, type_fqn.to_owned());
+                if let Some(target) = java_find_method(
+                    type_fqn,
+                    &ty.simple_name,
+                    call.argument_count,
+                    &by_fqn,
+                    &resolved_supers,
+                ) {
+                    call_targets.insert((pf.rel.as_str(), call.call_span), target);
+                }
+                continue;
+            }
+
+            let target = match call.receiver.as_deref() {
+                Some("this") => java_find_method(
+                    &call.enclosing_type_fqn,
+                    &call.method_name,
+                    call.argument_count,
+                    &by_fqn,
+                    &resolved_supers,
+                ),
+                Some("super") => parents(&call.enclosing_type_fqn).and_then(|supers| {
+                    supers.iter().find_map(|super_fqn| {
+                        java_find_method(
+                            super_fqn,
+                            &call.method_name,
+                            call.argument_count,
+                            &by_fqn,
+                            &resolved_supers,
+                        )
+                    })
+                }),
+                None => java_find_method(
+                    &call.enclosing_type_fqn,
+                    &call.method_name,
+                    call.argument_count,
+                    &by_fqn,
+                    &resolved_supers,
+                )
+                .or_else(|| {
+                    pf.static_imports
+                        .get(&call.method_name)
+                        .and_then(|owner| resolve_type_fqn(pf, owner))
+                        .and_then(|owner| {
+                            java_find_method(
+                                owner,
+                                &call.method_name,
+                                call.argument_count,
+                                &by_fqn,
+                                &resolved_supers,
+                            )
+                        })
+                })
+                .or_else(|| {
+                    pf.static_wildcards.iter().find_map(|owner| {
+                        resolve_type_fqn(pf, owner).and_then(|owner| {
+                            java_find_method(
+                                owner,
+                                &call.method_name,
+                                call.argument_count,
+                                &by_fqn,
+                                &resolved_supers,
+                            )
+                        })
+                    })
+                }),
+                Some(recv) => {
+                    let receiver_type = call
+                        .resolved_receiver_type
+                        .as_deref()
+                        .and_then(|raw| resolve_type_fqn(pf, raw))
+                        .or_else(|| {
+                            call.receiver_call_span
+                                .and_then(|span| inferred.get(&span).map(String::as_str))
+                        })
+                        .or_else(|| resolve_type_fqn(pf, recv));
+                    receiver_type.and_then(|receiver_type| {
+                        java_find_method(
+                            receiver_type,
+                            &call.method_name,
+                            call.argument_count,
+                            &by_fqn,
+                            &resolved_supers,
+                        )
+                    })
+                }
+            };
+            let Some(target) = target else {
+                continue;
+            };
+            if let Some(return_type) = target.1.return_type.as_deref()
+                && let Some(owner_file) = parsed_by_rel.get(target.0.file.as_str())
+                && let Some(return_fqn) = resolve_type_fqn(owner_file, return_type)
+            {
+                inferred.insert(call.call_span, return_fqn.to_owned());
+            }
+            call_targets.insert((pf.rel.as_str(), call.call_span), target);
+        }
+    }
 
     for pf in parsed_files {
         for (fqn, line) in &pf.import_lines {
@@ -512,7 +772,13 @@ fn resolve(
                     format!("java_impl:{}->{}", ty.simple_name, sup.simple_name),
                 );
                 for m in &ty.methods {
-                    if let Some((_, sm)) = methods.get(&(sup.fqn.as_str(), m.name.as_str())) {
+                    if let Some((_, sm)) = java_find_signature(
+                        sup.fqn.as_str(),
+                        &m.name,
+                        &m.parameter_types,
+                        &by_fqn,
+                        &resolved_supers,
+                    ) {
                         graph.link(
                             (&ty.file, &m.qualified_symbol, m.line),
                             (&sup.file, &sm.qualified_symbol, sm.line),
@@ -534,10 +800,18 @@ fn resolve(
                     && let Some(tfqn) = resolve_type_fqn(pf, ty_raw)
                 {
                     let tt = by_fqn[tfqn];
-                    let (ts, tl) = methods
-                        .get(&(tfqn, tt.simple_name.as_str()))
-                        .map(|(_, m)| m)
-                        .map(|m| (m.qualified_symbol.as_str(), m.line))
+                    let constructor = call_targets
+                        .get(&(pf.rel.as_str(), call.call_span))
+                        .map(|(_, method)| *method);
+                    let has_declared_constructor = tt
+                        .methods
+                        .iter()
+                        .any(|method| method.name == tt.simple_name);
+                    if constructor.is_none() && has_declared_constructor {
+                        continue;
+                    }
+                    let (ts, tl) = constructor
+                        .map(|method| (method.qualified_symbol.as_str(), method.line))
                         .unwrap_or((tt.simple_name.as_str(), tt.line));
                     graph.link(
                         caller,
@@ -549,43 +823,71 @@ fn resolve(
                 }
                 continue;
             }
-            let target = match call.receiver.as_deref() {
-                None | Some("this") => {
-                    find_method_on_type(&call.enclosing_type_fqn, &call.method_name)
-                        .map(|(t, m)| (t, m, format!("java_this_call:{}", m.qualified_symbol)))
-                        .or_else(|| {
-                            if let Some(owner) = pf.static_imports.get(&call.method_name) {
-                                return find_method_on_type(owner, &call.method_name).map(
-                                    |(t, m)| {
-                                        (t, m, format!("java_static_import:{}", m.qualified_symbol))
-                                    },
-                                );
-                            }
-                            pf.static_wildcards.iter().find_map(|o| {
-                                find_method_on_type(o, &call.method_name).map(|(t, m)| {
-                                    (t, m, format!("java_static_wildcard:{}", m.qualified_symbol))
-                                })
+            let target = call_targets
+                .get(&(pf.rel.as_str(), call.call_span))
+                .map(|(tt, tm)| {
+                    let detail = match call.receiver.as_deref() {
+                        Some("this") => format!("java_this_call:{}", tm.qualified_symbol),
+                        Some("super") => format!("java_super_call:{}", tm.qualified_symbol),
+                        None if java_find_method(
+                            &call.enclosing_type_fqn,
+                            &call.method_name,
+                            call.argument_count,
+                            &by_fqn,
+                            &resolved_supers,
+                        )
+                        .is_some_and(|(_, candidate)| {
+                            candidate.qualified_symbol == tm.qualified_symbol
+                        }) =>
+                        {
+                            format!("java_this_call:{}", tm.qualified_symbol)
+                        }
+                        None if pf
+                            .static_imports
+                            .get(&call.method_name)
+                            .and_then(|owner| resolve_type_fqn(pf, owner))
+                            .and_then(|owner| {
+                                java_find_method(
+                                    owner,
+                                    &call.method_name,
+                                    call.argument_count,
+                                    &by_fqn,
+                                    &resolved_supers,
+                                )
                             })
-                        })
-                }
-                Some("super") => parents(&call.enclosing_type_fqn).and_then(|ss| {
-                    ss.iter().find_map(|sf| {
-                        find_method_on_type(sf, &call.method_name)
-                            .map(|(t, m)| (t, m, format!("java_super_call:{}", m.qualified_symbol)))
-                    })
-                }),
-                Some(recv) => call
-                    .resolved_receiver_type
-                    .as_deref()
-                    .and_then(|tn| resolve_type_fqn(pf, tn))
-                    .or_else(|| resolve_type_fqn(pf, recv))
-                    .and_then(|tfqn| {
-                        find_method_on_type(tfqn, &call.method_name)
-                            .map(|(t, m)| (t, m, format!("java_call:{recv}.{}", call.method_name)))
-                    }),
-            };
+                            .is_some_and(|(_, candidate)| {
+                                candidate.qualified_symbol == tm.qualified_symbol
+                            }) =>
+                        {
+                            format!("java_static_import:{}", tm.qualified_symbol)
+                        }
+                        None if pf.static_wildcards.iter().any(|owner| {
+                            resolve_type_fqn(pf, owner)
+                                .and_then(|owner| {
+                                    java_find_method(
+                                        owner,
+                                        &call.method_name,
+                                        call.argument_count,
+                                        &by_fqn,
+                                        &resolved_supers,
+                                    )
+                                })
+                                .is_some_and(|(_, candidate)| {
+                                    candidate.qualified_symbol == tm.qualified_symbol
+                                })
+                        }) =>
+                        {
+                            format!("java_static_wildcard:{}", tm.qualified_symbol)
+                        }
+                        None => format!("java_this_call:{}", tm.qualified_symbol),
+                        Some(recv) => format!("java_call:{recv}.{}", call.method_name),
+                    };
+                    (*tt, *tm, detail)
+                });
             if let Some((tt, tm, detail)) = target
-                && !(tt.file == pf.rel && tm.qualified_symbol == call.from_symbol.as_ref())
+                && !(tt.file == pf.rel
+                    && tm.qualified_symbol == call.from_symbol.as_ref()
+                    && tm.line == call.declaration_line)
             {
                 graph.link(
                     caller,
@@ -598,4 +900,57 @@ fn resolve(
         }
     }
     Ok(graph)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn java_resolves_factory_chains_inherited_calls_and_unambiguous_overloads() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Client.java"),
+            r#"package app;
+class Service { void run() {} }
+class Factory { Service create() { return null; } }
+class Base { void inherited() {} }
+class Overloaded {
+    void select(int value) {}
+    void select(String value) {}
+    void unique() {}
+    void unique(int first, int second) {}
+}
+class Client extends Base {
+    void test(Factory factory, Overloaded overloaded) {
+        factory.create().run();
+        Service first = factory.create();
+        first.run();
+        inherited();
+        overloaded.select(1);
+        overloaded.unique();
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let snap = index_java_worktree(dir.path(), "java-factory-chain").unwrap();
+        let calls_to = |symbol: &str| {
+            snap.edges
+                .iter()
+                .filter(|edge| {
+                    edge.from_symbol == "Client::test"
+                        && edge.to_symbol == symbol
+                        && edge.kind == EdgeKind::Calls
+                })
+                .count()
+        };
+        assert_eq!(calls_to("Factory::create"), 2, "{:#?}", snap.edges);
+        assert_eq!(calls_to("Service::run"), 2, "{:#?}", snap.edges);
+        assert_eq!(calls_to("Base::inherited"), 1, "{:#?}", snap.edges);
+        assert_eq!(calls_to("Overloaded::unique"), 1, "{:#?}", snap.edges);
+        assert_eq!(calls_to("Overloaded::select"), 0, "{:#?}", snap.edges);
+    }
 }

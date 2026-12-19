@@ -12,7 +12,7 @@ use crate::semantic_common::{
     optional_file, read_config, relative_source_path,
 };
 
-pub const PHP_SEMANTIC_ANALYZER_VERSION: &str = "php-sem-v3";
+pub const PHP_SEMANTIC_ANALYZER_VERSION: &str = "php-sem-v4";
 
 pub(crate) fn is_php_source(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
@@ -74,7 +74,7 @@ struct PhpMember {
     qualified_symbol: String,
     line: usize,
     signature: String,
-    return_type: Option<String>,
+    return_types: Vec<String>,
     is_private: bool,
 }
 
@@ -98,7 +98,7 @@ struct PhpTypeInfo {
     implements: Vec<String>,
     traits: Vec<String>,
     /// property name (without `$`) -> raw type string in `scope_idx`
-    properties: HashMap<String, String>,
+    properties: HashMap<String, Vec<String>>,
     methods: Vec<PhpMember>,
     constants: Vec<PhpMember>,
 }
@@ -117,7 +117,7 @@ struct PhpFuncInfo {
     fqn: String,
     line: usize,
     signature: String,
-    return_type: Option<String>,
+    return_types: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -133,7 +133,7 @@ struct PhpTopConstInfo {
 enum PhpReceiver {
     This,
     ThisProp(String),
-    Type(String),
+    Types(Vec<String>),
     // Earlier call in the same body, including a result assigned to a variable.
     Result(usize),
 }
@@ -274,14 +274,15 @@ fn extract_php_type_names(node: Node<'_>, source: &str, out: &mut Vec<String>) {
     }
 }
 
-fn strip_phpdoc_type_token(tok: &str) -> Option<String> {
+fn strip_phpdoc_type_tokens(tok: &str) -> Vec<String> {
     let cleaned = tok
         .trim()
         .trim_start_matches('?')
         .trim_matches(|c| matches!(c, '(' | ')' | ','));
     if cleaned.is_empty() {
-        return None;
+        return Vec::new();
     }
+    let mut out = Vec::new();
     for part in cleaned.split(['|', '&']) {
         let p = part.trim().trim_start_matches('?');
         // Skip collection types like `User[]`, `array<int, User>`, `list<User>` as direct receiver types
@@ -289,19 +290,24 @@ fn strip_phpdoc_type_token(tok: &str) -> Option<String> {
             continue;
         }
         let base = p.split('<').next().unwrap_or(p).trim();
-        if !base.is_empty() && !is_php_builtin_type(base) {
-            return Some(base.to_string());
+        if !base.is_empty()
+            && !is_php_builtin_type(base)
+            && !out
+                .iter()
+                .any(|candidate: &String| candidate.eq_ignore_ascii_case(base))
+        {
+            out.push(base.to_string());
         }
     }
-    None
+    out
 }
 
 #[derive(Default)]
 struct PhpDocHints {
-    var_type: Option<String>,
-    named_vars: HashMap<String, String>,
-    params: HashMap<String, String>,
-    return_type: Option<String>,
+    var_type: Vec<String>,
+    named_vars: HashMap<String, Vec<String>>,
+    params: HashMap<String, Vec<String>>,
+    return_types: Vec<String>,
 }
 
 fn extract_preceding_phpdoc(node: Node<'_>, source: &str) -> PhpDocHints {
@@ -336,37 +342,35 @@ fn parse_phpdoc_block(doc: &str, hints: &mut PhpDocHints) {
             && rest.starts_with(char::is_whitespace)
         {
             let toks: Vec<&str> = rest.split_whitespace().collect();
-            if toks.len() >= 2
-                && let Some(ty) = strip_phpdoc_type_token(toks[0])
-            {
+            if toks.len() >= 2 {
+                let types = strip_phpdoc_type_tokens(toks[0]);
                 let var = toks[1].trim_start_matches('&').trim_start_matches("...");
-                if let Some(name) = var.strip_prefix('$')
-                    && !name.is_empty()
+                if let Some(name) = var.strip_prefix('$').filter(|name| !name.is_empty())
+                    && !types.is_empty()
                 {
-                    hints.params.insert(name.to_string(), ty);
+                    hints.params.insert(name.to_string(), types);
                 }
             }
         } else if let Some(rest) = line.strip_prefix("@return")
             && rest.starts_with(char::is_whitespace)
         {
-            if let Some(tok) = rest.split_whitespace().next()
-                && let Some(ty) = strip_phpdoc_type_token(tok)
-            {
-                hints.return_type = Some(ty);
+            if let Some(tok) = rest.split_whitespace().next() {
+                hints.return_types = strip_phpdoc_type_tokens(tok);
             }
         } else if let Some(rest) = line.strip_prefix("@var")
             && rest.starts_with(char::is_whitespace)
         {
             let toks: Vec<&str> = rest.split_whitespace().collect();
-            if let Some(&first) = toks.first()
-                && let Some(ty) = strip_phpdoc_type_token(first)
-            {
-                if let Some(var) = toks.get(1).and_then(|v| v.strip_prefix('$'))
-                    && !var.is_empty()
-                {
-                    hints.named_vars.insert(var.to_string(), ty.clone());
+            if let Some(&first) = toks.first() {
+                let types = strip_phpdoc_type_tokens(first);
+                if !types.is_empty() {
+                    if let Some(var) = toks.get(1).and_then(|v| v.strip_prefix('$'))
+                        && !var.is_empty()
+                    {
+                        hints.named_vars.insert(var.to_string(), types.clone());
+                    }
+                    hints.var_type = types;
                 }
-                hints.var_type = Some(ty);
             }
         }
     }
@@ -678,7 +682,7 @@ impl<'s> PhpFileParser<'s> {
             }
             "function_definition" => {
                 let Some(name) = self.name(node) else { return };
-                let return_type = self.callable(node, PhpBody::new(scope, None, name), None);
+                let return_types = self.callable(node, PhpBody::new(scope, None, name), None);
                 self.file.functions.push(PhpFuncInfo {
                     file: self.file.rel.clone(),
                     scope_idx: scope,
@@ -686,7 +690,7 @@ impl<'s> PhpFileParser<'s> {
                     fqn: join_ns(&self.file.scopes[scope].namespace, name),
                     line: node.start_position().row + 1,
                     signature: php_node_header(node, self.source),
-                    return_type,
+                    return_types,
                 });
             }
             "const_declaration" => self.constants(node, scope, None),
@@ -715,7 +719,7 @@ impl<'s> PhpFileParser<'s> {
                     line,
                     signature: signature.clone(),
                     is_private: private,
-                    return_type: None,
+                    return_types: Vec::new(),
                 });
             } else {
                 self.file.top_consts.push(PhpTopConstInfo {
@@ -814,12 +818,16 @@ impl<'s> PhpFileParser<'s> {
                     else {
                         continue;
                     };
-                    if let Some(target) = types
-                        .first()
-                        .or_else(|| doc.named_vars.get(prop))
-                        .or(doc.var_type.as_ref())
-                    {
-                        ty.properties.insert(prop.into(), target.clone());
+                    let receiver_types = if !types.is_empty() {
+                        types.clone()
+                    } else {
+                        doc.named_vars
+                            .get(prop)
+                            .cloned()
+                            .unwrap_or_else(|| doc.var_type.clone())
+                    };
+                    if !receiver_types.is_empty() {
+                        ty.properties.insert(prop.into(), receiver_types);
                     }
                     let mut body = PhpBody::new(scope, Some(&ty.fqn), &format!("{name}::{prop}"));
                     body.record_types(el, &types, "php_prop_type");
@@ -833,14 +841,14 @@ impl<'s> PhpFileParser<'s> {
                 };
                 let symbol = format!("{name}::{bare}");
                 let method = member.kind() == "method_declaration";
-                let return_type = if method {
+                let return_types = if method {
                     self.callable(
                         member,
                         PhpBody::new(scope, Some(&ty.fqn), &symbol),
                         Some(&mut ty.properties),
                     )
                 } else {
-                    None
+                    Vec::new()
                 };
                 let target = if method {
                     &mut ty.methods
@@ -856,7 +864,7 @@ impl<'s> PhpFileParser<'s> {
                     qualified_symbol: symbol,
                     line: member.start_position().row + 1,
                     signature: php_node_header(member, self.source),
-                    return_type,
+                    return_types,
                     is_private: method && has_private_modifier(member, self.source),
                 });
             }
@@ -868,8 +876,8 @@ impl<'s> PhpFileParser<'s> {
         &mut self,
         node: Node<'_>,
         mut body: PhpBody,
-        properties: Option<&mut HashMap<String, String>>,
-    ) -> Option<String> {
+        properties: Option<&mut HashMap<String, Vec<String>>>,
+    ) -> Vec<String> {
         let doc = extract_preceding_phpdoc(node, self.source);
         let results = self.types(node, "return_type");
         body.record_types(node, &results, "php_return_type");
@@ -880,7 +888,11 @@ impl<'s> PhpFileParser<'s> {
             self.walk(block, &mut body, &mut locals);
         }
         self.finish_body(body);
-        results.into_iter().next().or(doc.return_type)
+        if results.is_empty() {
+            doc.return_types
+        } else {
+            results
+        }
     }
 
     fn parameters(
@@ -889,7 +901,7 @@ impl<'s> PhpFileParser<'s> {
         doc: &PhpDocHints,
         body: &mut PhpBody,
         locals: &mut Locals,
-        mut properties: Option<&mut HashMap<String, String>>,
+        mut properties: Option<&mut HashMap<String, Vec<String>>>,
     ) {
         let Some(params) = node.child_by_field_name("parameters") else {
             return;
@@ -911,13 +923,18 @@ impl<'s> PhpFileParser<'s> {
             else {
                 continue;
             };
-            if let Some(target) = types.first().or_else(|| doc.params.get(name)) {
+            let receiver_types = if !types.is_empty() {
+                types
+            } else {
+                doc.params.get(name).cloned().unwrap_or_default()
+            };
+            if !receiver_types.is_empty() {
                 if param.kind() == "property_promotion_parameter"
                     && let Some(props) = properties.as_deref_mut()
                 {
-                    props.insert(name.into(), target.clone());
+                    props.insert(name.into(), receiver_types.clone());
                 }
-                locals.insert(name.into(), PhpReceiver::Type(target.clone()));
+                locals.insert(name.into(), PhpReceiver::Types(receiver_types));
             } else {
                 locals.remove(name);
             }
@@ -945,7 +962,7 @@ impl<'s> PhpFileParser<'s> {
                     .text(first.named_child(1)?)
                     .eq_ignore_ascii_case("class") =>
             {
-                PhpReceiver::Type(self.text(first.named_child(0)?).to_owned())
+                PhpReceiver::Types(vec![self.text(first.named_child(0)?).to_owned()])
             }
             "variable_name" => self.variable(first, locals)?,
             _ => return None,
@@ -1085,7 +1102,7 @@ impl<'s> PhpFileParser<'s> {
                 locals.extend(
                     doc.named_vars
                         .into_iter()
-                        .map(|(v, ty)| (v, PhpReceiver::Type(ty))),
+                        .map(|(v, ty)| (v, PhpReceiver::Types(ty))),
                 );
             }
             "assignment_expression" | "reference_assignment_expression" => {
@@ -1136,9 +1153,12 @@ impl<'s> PhpFileParser<'s> {
                     let types = self.types(node, "type");
                     body.record_types(node, &types, "php_catch_type");
                     if let Some(name) = self.name(node)
-                        && let Some(ty) = types.into_iter().next()
+                        && !types.is_empty()
                     {
-                        inner.insert(name.trim_start_matches('$').into(), PhpReceiver::Type(ty));
+                        inner.insert(
+                            name.trim_start_matches('$').into(),
+                            PhpReceiver::Types(types),
+                        );
                     }
                 } else {
                     let doc = extract_preceding_phpdoc(node, self.source);
@@ -1162,7 +1182,7 @@ impl<'s> PhpFileParser<'s> {
             "object_creation_expression" => {
                 if let Some((_, name)) = self.names(node).into_iter().next() {
                     body.record(node, PhpUse::New(name.into()));
-                    result = Some(PhpReceiver::Type(name.into()));
+                    result = Some(PhpReceiver::Types(vec![name.into()]));
                 }
             }
             "variable_name" => result = self.variable(node, locals),
@@ -1182,7 +1202,7 @@ impl<'s> PhpFileParser<'s> {
                         .child_by_field_name("name")
                         .filter(|n| n.kind() == "name")
                 {
-                    let receiver = PhpReceiver::Type(self.text(class).into());
+                    let receiver = PhpReceiver::Types(vec![self.text(class).into()]);
                     result = Some(body.record(
                         node,
                         PhpUse::Method(receiver, self.text(name).into(), Dispatch::Static),
@@ -1534,8 +1554,13 @@ fn resolve(
             let ty = pick_type(name_in_tree)?;
             let raw = ty.properties.get(prop)?;
             let file = files_by_rel[ty.file.as_str()];
-            resolve_type(file, ty.scope_idx, Some(&ty.fqn), raw)
+            Some(
+                raw.iter()
+                    .filter_map(|raw| resolve_type(file, ty.scope_idx, Some(&ty.fqn), raw))
+                    .collect::<Vec<_>>(),
+            )
         })
+        .unwrap_or_default()
     };
 
     let resolve_func = |pf: &ParsedPhpFile, scope_idx: usize, raw: &str| -> Option<&PhpFuncInfo> {
@@ -1645,10 +1670,74 @@ fn resolve(
         for body in &pf.bodies {
             let enclosing = body.owner.as_deref();
             let class = |raw: &str| resolve_type(pf, body.scope, enclosing, raw);
-            let mut results = vec![None; body.uses.len()];
+            let mut results: Vec<Vec<&PhpTypeInfo>> = vec![Vec::new(); body.uses.len()];
             for (idx, (line, site)) in body.uses.iter().enumerate() {
                 let origin = (pf.rel.as_str(), body.symbol.as_str(), *line);
-                let mut source = EdgeSource::SyntaxInferred;
+                let source = EdgeSource::SyntaxInferred;
+                if let PhpUse::Method(receiver, name, dispatch) = site {
+                    let mut receiver_types: Vec<&PhpTypeInfo> = match receiver {
+                        PhpReceiver::Types(raw) => {
+                            raw.iter().filter_map(|raw| class(raw)).collect()
+                        }
+                        PhpReceiver::This => enclosing.and_then(&pick_type).into_iter().collect(),
+                        PhpReceiver::ThisProp(prop) => enclosing
+                            .map(|owner| find_prop_type_on_type(owner, prop))
+                            .unwrap_or_default(),
+                        PhpReceiver::Result(prev) => results[*prev].clone(),
+                    };
+                    receiver_types.sort_by(|a, b| {
+                        a.fqn.to_ascii_lowercase().cmp(&b.fqn.to_ascii_lowercase())
+                    });
+                    receiver_types.dedup_by(|a, b| a.fqn.eq_ignore_ascii_case(&b.fqn));
+                    let dynamic_receiver = receiver_types.len() > 1;
+                    let mut result_types = Vec::new();
+                    for ty in receiver_types {
+                        let Some((owner, method)) = find_member(&ty.fqn, name, true) else {
+                            continue;
+                        };
+                        for raw in &method.return_types {
+                            let candidate = if raw.eq_ignore_ascii_case("self")
+                                || raw.eq_ignore_ascii_case("static")
+                                || matches!(dispatch, Dispatch::Instance)
+                                    && raw.eq_ignore_ascii_case("$this")
+                            {
+                                Some(ty)
+                            } else {
+                                resolve_type(
+                                    files_by_rel[owner.file.as_str()],
+                                    owner.scope_idx,
+                                    Some(&owner.fqn),
+                                    raw,
+                                )
+                            };
+                            if let Some(candidate) = candidate
+                                && !result_types.iter().any(|known: &&PhpTypeInfo| {
+                                    known.fqn.eq_ignore_ascii_case(&candidate.fqn)
+                                })
+                            {
+                                result_types.push(candidate);
+                            }
+                        }
+                        let label = match dispatch {
+                            Dispatch::Static => "php_static_call",
+                            Dispatch::Instance => "php_method_call",
+                            Dispatch::Array => "php_callable",
+                        };
+                        graph.link(
+                            origin,
+                            (&owner.file, &method.qualified_symbol, method.line),
+                            EdgeKind::Calls,
+                            if dynamic_receiver || matches!(dispatch, Dispatch::Array) {
+                                EdgeSource::DynamicCandidate
+                            } else {
+                                EdgeSource::SyntaxInferred
+                            },
+                            format!("{label}:{}", method.qualified_symbol),
+                        );
+                    }
+                    results[idx] = result_types;
+                    continue;
+                }
                 let (target, kind, detail) = match site {
                     PhpUse::Type(name, label) => {
                         let Some(ty) = class(name) else { continue };
@@ -1716,63 +1805,20 @@ fn resolve(
                         let Some(f) = resolve_func(pf, body.scope, raw) else {
                             continue;
                         };
-                        if let Some(raw) = &f.return_type {
-                            results[idx] =
-                                resolve_type(files_by_rel[f.file.as_str()], f.scope_idx, None, raw);
-                        }
+                        results[idx] = f
+                            .return_types
+                            .iter()
+                            .filter_map(|raw| {
+                                resolve_type(files_by_rel[f.file.as_str()], f.scope_idx, None, raw)
+                            })
+                            .collect();
                         (
                             (f.file.as_str(), f.simple_name.as_str(), f.line),
                             EdgeKind::Calls,
                             format!("php_func_call:{}", f.simple_name),
                         )
                     }
-                    PhpUse::Method(receiver, name, dispatch) => {
-                        let ty = match receiver {
-                            PhpReceiver::Type(raw) => class(raw),
-                            PhpReceiver::This => enclosing.and_then(&pick_type),
-                            PhpReceiver::ThisProp(prop) => {
-                                enclosing.and_then(|owner| find_prop_type_on_type(owner, prop))
-                            }
-                            PhpReceiver::Result(prev) => results[*prev],
-                        };
-                        let Some(ty) = ty else { continue };
-                        let Some((owner, method)) = find_member(&ty.fqn, name, true) else {
-                            continue;
-                        };
-                        if let Some(raw) = method.return_type.as_deref() {
-                            results[idx] = if raw.eq_ignore_ascii_case("self")
-                                || raw.eq_ignore_ascii_case("static")
-                                || matches!(dispatch, Dispatch::Instance)
-                                    && raw.eq_ignore_ascii_case("$this")
-                            {
-                                Some(ty)
-                            } else {
-                                resolve_type(
-                                    files_by_rel[owner.file.as_str()],
-                                    owner.scope_idx,
-                                    Some(&owner.fqn),
-                                    raw,
-                                )
-                            };
-                        }
-                        let label = match dispatch {
-                            Dispatch::Static => "php_static_call",
-                            Dispatch::Instance => "php_method_call",
-                            Dispatch::Array => {
-                                source = EdgeSource::DynamicCandidate;
-                                "php_callable"
-                            }
-                        };
-                        (
-                            (
-                                owner.file.as_str(),
-                                method.qualified_symbol.as_str(),
-                                method.line,
-                            ),
-                            EdgeKind::Calls,
-                            format!("{label}:{}", method.qualified_symbol),
-                        )
-                    }
+                    PhpUse::Method(_, _, _) => unreachable!("method sites are handled above"),
                 };
                 if target.0 != origin.0 || target.1 != origin.1 {
                     graph.link(origin, target, kind, source, detail);
@@ -2267,5 +2313,85 @@ class CheckoutService {
         let (cfg2, tree2) = compute_php_stamps(root);
         assert_eq!(cfg1, cfg2);
         assert_ne!(tree1, tree2);
+    }
+
+    #[test]
+    fn php_union_receivers_keep_all_method_candidates_through_returns_and_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("payments.php"),
+            r#"<?php
+class ApplePay {
+    function charge(): ApplePay { return $this; }
+}
+class BankPay {
+    function charge(): BankPay { return $this; }
+}
+class Gateway {
+    function create(): ApplePay|BankPay { return new ApplePay(); }
+}
+class Checkout {
+    function __construct(public ApplePay|BankPay $payment) {}
+    function send(): void { $this->payment->charge()->charge(); }
+}
+function apple_first(ApplePay|BankPay $payment): void { $payment->charge(); }
+function bank_first(BankPay|ApplePay $payment): void { $payment->charge(); }
+function returned(): ApplePay|BankPay { return new ApplePay(); }
+function call_return(): void { returned()->charge(); }
+function call_factory(): void { (new Gateway())->create()->charge(); }
+function unknown_receiver($payment): void { $payment->charge(); }
+"#,
+        )
+        .unwrap();
+
+        let snap = index_php_worktree(dir.path(), "union-types").unwrap();
+        let candidate_calls = |caller: &str| {
+            let mut targets: Vec<_> = snap
+                .edges
+                .iter()
+                .filter(|edge| {
+                    edge.from_symbol == caller
+                        && edge.kind == EdgeKind::Calls
+                        && matches!(
+                            edge.to_symbol.as_str(),
+                            "ApplePay::charge" | "BankPay::charge"
+                        )
+                })
+                .map(|edge| (edge.to_symbol.as_str(), edge.source))
+                .collect();
+            targets.sort_by_key(|(symbol, _)| *symbol);
+            targets
+        };
+        for caller in [
+            "Checkout::send",
+            "apple_first",
+            "bank_first",
+            "call_return",
+            "call_factory",
+        ] {
+            let calls = candidate_calls(caller);
+            assert_eq!(
+                calls.iter().map(|(symbol, _)| *symbol).collect::<Vec<_>>(),
+                ["ApplePay::charge", "BankPay::charge"],
+                "missing a union candidate for {caller}: {:#?}",
+                snap.edges
+            );
+            assert!(
+                calls
+                    .iter()
+                    .all(|(_, source)| *source == EdgeSource::DynamicCandidate)
+            );
+        }
+        assert!(
+            !snap.edges.iter().any(|edge| {
+                edge.from_symbol == "unknown_receiver"
+                    && edge.kind == EdgeKind::Calls
+                    && matches!(
+                        edge.to_symbol.as_str(),
+                        "ApplePay::charge" | "BankPay::charge"
+                    )
+            }),
+            "untyped receivers must not acquire unrelated class methods"
+        );
     }
 }
