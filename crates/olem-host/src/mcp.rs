@@ -737,6 +737,7 @@ fn prepare_impact(args: &mut JsonObject) -> Result<()> {
     check_keys(
         args,
         &[
+            "calls",
             "symbols",
             "paths",
             "line",
@@ -754,7 +755,11 @@ fn prepare_impact(args: &mut JsonObject) -> Result<()> {
         .get("error_hint")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
-    if syms_len == 0 && paths_len == 0 && !has_hint {
+    if syms_len == 0
+        && paths_len == 0
+        && !has_hint
+        && !args.get("calls").is_some_and(Value::is_object)
+    {
         return Err(fail_fast_err(
             "E_EMPTY_IMPACT_TARGET",
             "olem_impact requires at least one of 'symbols', 'paths', or 'error_hint'",
@@ -952,7 +957,7 @@ pub fn tool_definitions_with_options(
     let mut explore = json!({
         "queries": {
             "type": "array",
-            "description": "Search: pattern,path; git: args; outline: paths",
+            "description": "git: args; outline: paths",
             "items": {
                 "type": "object",
                 "properties": {
@@ -1008,7 +1013,7 @@ pub fn tool_definitions_with_options(
         .read_only(),
         McpToolDef::new(
             "olem_apply",
-            "AST-gated edits: line+rev, target, or blocks.",
+            "AST edits by line, target or blocks.",
             json!({
                 "type": "object",
                 "required": ["edits"],
@@ -1040,11 +1045,12 @@ pub fn tool_definitions_with_options(
     if mode != OlemMode::Lite {
         tools.push(McpToolDef::new(
             "olem_impact",
-            "Callers, co-changes, slice.",
+            "Calls or impact.",
             json!({
                 "type": "object",
                 "properties": {
                     "symbols": strings,
+                    "calls": {"type":"object"},
                     "paths": strings,
                     "line": integer,
                     "var": string,
@@ -1055,7 +1061,7 @@ pub fn tool_definitions_with_options(
         ));
         tools.push(McpToolDef::new(
             "olem_code_mode",
-            "Sync TS (no await): olem.explore/search, olem.outline, callers/slice/ast.",
+            "TS: olem.explore/search,olem.outline,callers/callees/callChain/callPath,tests/changes.",
             json!({
                 "type": "object",
                 "required": ["code"],
@@ -2379,9 +2385,12 @@ fn format_grouped_semantic_edges<'a>(
     let mut index = HashMap::new();
     let mut imports = HashSet::new();
     for e in edges {
-        let target =
-            (e.from_symbol != "<module>").then_some((&e.from_symbol, &e.to_symbol, e.to_line));
-        let key = (e.source, &e.from_file, &e.to_file, target);
+        let target = (e.kind != olem_proto::EdgeKind::Imports).then_some((
+            &e.from_symbol,
+            &e.to_symbol,
+            e.to_line,
+        ));
+        let key = (e.source, e.kind, &e.from_file, &e.to_file, target);
         let i = *index.entry(key).or_insert_with(|| {
             let sites = if target.is_none() {
                 CallSites::Imports(Vec::new())
@@ -2464,7 +2473,9 @@ fn format_grouped_semantic_edges<'a>(
                     line_str.push_str(&format!(",+{}", lines.len() - 4));
                 }
                 let tail = caller.rsplit("::").next().unwrap();
-                let note = if hop2 {
+                let note = if e.kind != olem_proto::EdgeKind::Calls {
+                    e.kind.as_str()
+                } else if hop2 {
                     " [2-hop]"
                 } else if from != to
                     && !caller.starts_with("tests::")
@@ -2473,9 +2484,14 @@ fn format_grouped_semantic_edges<'a>(
                     && !hop2_targets.contains(&(from, caller))
                     && !hop2_targets.contains(&(from, tail))
                 {
-                    " [0 downstream callers]"
+                    " [0 indexed callers]"
                 } else {
                     ""
+                };
+                let note = if e.kind == olem_proto::EdgeKind::Calls {
+                    std::borrow::Cow::Borrowed(note)
+                } else {
+                    std::borrow::Cow::Owned(format!(" [{note}]"))
                 };
                 out.push(format!(
                     "  {tag}{from}:{line_str} ({caller}{note}) -> {target} ({})",
@@ -2636,6 +2652,50 @@ impl<'a> ImpactText<'a> {
             .map(|w| format!("[Warning] {w}"))
             .collect::<Vec<_>>()
             .join("\n");
+        if let Some(a) = &resp.analysis {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "[Indexed calls: {} exact, {} inferred, {} unresolved",
+                a.exact_calls, a.inferred_calls, a.unresolved_candidates
+            ));
+            if a.scope_limited {
+                out.push_str(", scoped");
+            }
+            if !a.scan_complete {
+                out.push_str(", incomplete: ");
+                out.push_str(&a.unresolved_reasons.join(", "));
+            }
+            if a.truncated {
+                out.push_str(", truncated");
+            }
+            out.push(']');
+            for entry in a
+                .targets
+                .iter()
+                .filter(|e| a.targets.len() == 1 || e.status != olem_proto::SymbolStatus::Found)
+                .take(8)
+            {
+                let status = match entry.status {
+                    olem_proto::SymbolStatus::Found => "found",
+                    olem_proto::SymbolStatus::Ambiguous => "ambiguous",
+                    olem_proto::SymbolStatus::NotFound => "definition not found in index",
+                    olem_proto::SymbolStatus::Unresolved => "definition unresolved",
+                    olem_proto::SymbolStatus::Unsupported => "unsupported language",
+                };
+                out.push_str(&format!("\n{}: {status}", entry.query));
+                for c in entry.candidates.iter().take(6) {
+                    out.push_str(&format!(
+                        "\n  {}:{} {} id={}",
+                        c.file, c.line, c.symbol, c.id
+                    ));
+                }
+                if entry.candidates.len() > 6 {
+                    out.push_str("\n  … more candidates, narrow with paths");
+                }
+            }
+        }
         if self.sections.is_empty() {
             if out.is_empty() {
                 out.push_str("[No callers, co-changes, or affected tests found]");
@@ -2774,7 +2834,8 @@ fn render_impact_u_shaped_capped_with_delivered(
         let graph_exhaustive =
             resp.unresolved_lexical_hits.is_empty() && !resp.lexical_audit_incomplete;
         let guidance = if all_callers_covered && graph_exhaustive {
-            "exhaustive 1-hop & 2-hop workspace callers covered (unshown lines/files have 0 references); edit attached slices directly via olem_apply without follow-up olem_explore".to_string()
+            "all discovered 1-hop & 2-hop sites shown; dynamic references may be missing"
+                .to_string()
         } else if all_callers_covered && !resp.unresolved_lexical_hits.is_empty() {
             format!(
                 "all discovered static callers sliced below, plus {} unverified lexical candidate(s) listed below — inspect those before cross-module signature edits",
@@ -2840,7 +2901,7 @@ fn render_impact_u_shaped_capped_with_delivered(
     }
     if !resp.exact_edges.is_empty() {
         let lines = format_grouped_semantic_edges("exact", resp.exact_edges.iter(), &hop2_targets);
-        out.lines("Exact Callers", lines);
+        out.lines("Exact Edges", lines);
     }
     if let Some(ref sl) = resp.slice {
         let sl_lines: Vec<String> = sl
@@ -2931,7 +2992,7 @@ const IMPACT_SACRIFICE_ORDER: [&str; 8] = [
     "=== Unresolved Lexical Candidates",
     "=== Inferred Edges",
     "=== Dynamic Candidates",
-    "=== Exact Callers",
+    "=== Exact Edges",
     "=== Git Co-Changes",
     "=== Associated Tests",
     "=== Suggested Checks",
@@ -3810,6 +3871,11 @@ struct CallIdentity {
     window: Option<String>,
 }
 
+struct SessionRevision {
+    root: PathBuf,
+    view: Box<olem_proto::ChangeSnapshot>,
+}
+
 #[derive(Clone)]
 pub struct OlemMcpServer {
     backend: ExecutionBackend,
@@ -3820,6 +3886,7 @@ pub struct OlemMcpServer {
     in_flight: Arc<AtomicUsize>,
     host_id: Option<String>,
     read_tracker: Arc<Lock<ReadTracker>>,
+    revision: Arc<Lock<Option<SessionRevision>>>,
     started_at_secs: u64,
     l0_checked_roots: Arc<Lock<HashSet<(PathBuf, CallIdentity)>>>,
     followup_batch1_calls: Arc<AtomicU64>,
@@ -3862,6 +3929,7 @@ impl OlemMcpServer {
             in_flight,
             host_id: None,
             read_tracker: Arc::default(),
+            revision: Arc::default(),
             started_at_secs: now_unix_secs(),
             l0_checked_roots: Arc::default(),
             followup_batch1_calls: Arc::default(),
@@ -4381,6 +4449,12 @@ impl OlemMcpServer {
                     other => anyhow::bail!("unexpected daemon response: {other:?}"),
                 };
                 let cap = host_cap.unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
+                if let Some(query) = &req_f.calls {
+                    return Ok((
+                        redact_secrets_keep_lines(&resp.call_json(cap, query)?).0,
+                        false,
+                    ));
+                }
                 let base = render_impact_u_shaped_capped_with_delivered(&resp, cap);
                 let rem = cap.saturating_sub(base.0.len() + 480);
                 if rem < MIN_FOLLOWUP_BYTES {
@@ -4407,6 +4481,12 @@ impl OlemMcpServer {
             }
             "olem_code_mode" => {
                 let mut req: CodeModeRequest = serde_json::from_value(args_val).map_err(invalid)?;
+                req.previous_revision = self
+                    .revision
+                    .lock()
+                    .as_ref()
+                    .filter(|entry| entry.root == effective_root)
+                    .map(|entry| entry.view.clone());
                 let user_max_bytes = req.max_output_bytes;
                 if user_max_bytes.is_none_or(|u| u <= olem_sandbox::worker::MAX_OUTPUT_BYTES) {
                     let base_gen = user_max_bytes.unwrap_or(olem_sandbox::DEFAULT_MAX_OUTPUT_BYTES);
@@ -4416,7 +4496,7 @@ impl OlemMcpServer {
                     });
                 }
                 req.worktree_root = Some(effective_root.to_owned());
-                let resp = match self
+                let mut resp = match self
                     .backend
                     .request(effective_root.to_owned(), DaemonRequest::CodeMode(req))
                     .await?
@@ -4424,7 +4504,20 @@ impl OlemMcpServer {
                     DaemonResponse::CodeMode { result: response } => response,
                     other => anyhow::bail!("unexpected daemon response: {other:?}"),
                 };
-                serialize_code_mode_bounded(resp, user_max_bytes, host_cap)
+                let pending = resp.revision.take();
+                let result = serialize_code_mode_bounded(resp, user_max_bytes, host_cap)?;
+                if let Some(view) = pending
+                    && !result.1
+                {
+                    let sent: olem_proto::CodeModeResponse = serde_json::from_str(&result.0)?;
+                    if !sent.truncated && sent.output.contains(&view.revision) {
+                        *self.revision.lock() = Some(SessionRevision {
+                            root: effective_root.to_owned(),
+                            view,
+                        });
+                    }
+                }
+                Ok(result)
             }
             other => anyhow::bail!("[E_UNKNOWN_TOOL] unknown tool '{other}'"),
         }
@@ -5529,6 +5622,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issue5_changes_tracks_only_delivered_revisions_in_the_same_session() {
+        async fn query(srv: &OlemMcpServer, code: &str) -> Value {
+            let outer = srv.expect_ok("olem_code_mode", json!({"code":code})).await;
+            let response: olem_proto::CodeModeResponse = serde_json::from_str(&outer).unwrap();
+            assert!(
+                response.revision.is_none() && !response.truncated,
+                "{outer}"
+            );
+            serde_json::from_str(&response.output).unwrap()
+        }
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("client.ts");
+        write_file(
+            root.join("lib.ts"),
+            "export function pay() {}\nexport function save() {}\n",
+        );
+        write_file(
+            src.clone(),
+            "import {pay} from './lib';\nexport function run() { pay(); }\n",
+        );
+        let engine = OlemEngine::open(root).unwrap();
+        let srv = OlemMcpServer::direct(engine.clone());
+        let first = query(&srv, "return olem.changes({paths:['client.ts']})").await;
+        assert_eq!(first["status"], "baseline");
+        let id = first["revision"].as_str().unwrap();
+        let code = format!("return olem.changes({{since:'{id}'}})");
+        assert_eq!(
+            query(&OlemMcpServer::direct(engine), &code).await["status"],
+            "expired"
+        );
+        assert_eq!(
+            query(
+                &srv,
+                "return olem.changes({since:'previous_revision',paths:['other.ts']})"
+            )
+            .await["status"],
+            "scope_mismatch"
+        );
+        write_file(
+            src.clone(),
+            "import {save} from './lib';\nexport function run(x: number) { save(); }\nexport function extra() {}\n",
+        );
+        let _ = srv
+            .expect_ok("olem_impact", json!({"symbols":["save"]}))
+            .await;
+        let clipped = srv
+            .expect_ok(
+                "olem_code_mode",
+                json!({"code":code, "max_output_bytes":80}),
+            )
+            .await;
+        assert!(serde_json::from_str::<Value>(&clipped).unwrap()["truncated"] == true);
+        let delta = query(&srv, &code).await;
+        assert_eq!(delta["status"], "delta", "{delta}");
+        let matches = |key: &str, symbol: &str| {
+            delta[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["target"]["symbol"] == symbol && e["kind"] == "calls")
+        };
+        assert!(
+            matches("added", "save") && matches("removed", "pay"),
+            "{delta}"
+        );
+        assert!(
+            delta["changed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["before"]["symbol"] == "run"),
+            "{delta}"
+        );
+        assert!(
+            delta["added"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["symbol"] == "extra"),
+            "{delta}"
+        );
+        assert_eq!(query(&srv, &code).await["status"], "expired");
+        let same = query(&srv, "return olem.changes({since:'previous_revision'})").await;
+        for key in ["added", "removed", "changed"] {
+            assert_eq!(same[key], json!([]));
+        }
+    }
+
+    #[tokio::test]
     async fn step1_fail_fast_validation_and_is_error_semantics() {
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -6196,6 +6379,7 @@ mod tests {
     #[test]
     fn code_mode_post_serialization_enforces_host_and_user_budgets_with_valid_json() {
         let mk_resp = |output: String, error: Option<String>| olem_proto::CodeModeResponse {
+            revision: None,
             status: if error.is_some() {
                 CodeModeStatus::RuntimeError
             } else {
@@ -6392,8 +6576,50 @@ mod tests {
     }
 
     #[test]
+    fn call_options_are_nested_and_validate_before_indexing() {
+        let mut args = call_args(json!({"symbol":"create","calls":{"direction":"both","depth":3}}));
+        validate_and_prepare_mcp_args("olem_impact", &mut args).unwrap();
+        let mut req: ImpactRequest = serde_json::from_value(Value::Object(args)).unwrap();
+        req.validate_calls().unwrap();
+        req.calls.as_mut().unwrap().depth = 0;
+        assert!(
+            req.validate_calls()
+                .unwrap_err()
+                .to_string()
+                .contains("depth")
+        );
+    }
+
+    #[tokio::test]
+    async fn impact_reports_static_coverage_and_calls_returns_only_graph_json() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(root.join("billing.ts"), "export function pay() {}\n");
+        write_file(
+            root.join("client.ts"),
+            "import * as billing from './billing';\nexport function checkout() { billing['pay'](); }\n",
+        );
+        let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
+        let text = srv
+            .expect_ok("olem_impact", json!({"symbols":["pay"]}))
+            .await;
+        assert!(
+            text.contains("checkout")
+                && text.contains("1 inferred")
+                && !text.contains("have 0 references"),
+            "{text}"
+        );
+        let result=srv.expect_ok("olem_impact",json!({"symbols":["checkout"],"calls":{"direction":"callees","depth":3,"to":"pay"}})).await;
+        let graph: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(graph["path_found"], true, "{graph}");
+        assert_eq!(graph["edges"][0]["kind"], "calls");
+        assert_eq!(graph["edges"][0]["to_symbol"], "pay");
+        assert!(graph.get("caller_slices").is_none());
+    }
+
+    #[test]
     fn impact_2hop_closure_verify_compaction_and_files_audit() {
-        // 1. 1-hop external caller without hop2 callers reports `[0 downstream callers]` & exhaustive banner.
+        // All indexed sites are visible. This says nothing about dynamic callers.
         let resp = ImpactResponse {
             inferred_edges: vec![olem_proto::SemanticEdge::new(
                 ("crates/api/src/handlers.rs", "handle_single", 5),
@@ -6457,21 +6683,25 @@ mod tests {
         };
         let rendered = render_impact_u_shaped(&resp);
         assert!(
-            rendered.contains("handle_single [0 downstream callers]"),
+            rendered.contains("handle_single [0 indexed callers]"),
             "{rendered}"
         );
         assert!(
-            rendered.contains("exhaustive 1-hop & 2-hop workspace callers covered"),
+            rendered.contains(
+                "all discovered 1-hop & 2-hop sites shown; dynamic references may be missing"
+            ) && !rendered.contains("have 0 references"),
             "{rendered}"
         );
-        // 1b. Large target file attached via partial slices covering all edge lines still qualifies as exhaustive.
+        // A partial slice may cover every known site without proving completeness.
         let mut partial_target = resp.clone();
         partial_target.caller_slices[0].end_line = 64;
         partial_target.caller_slices[0].total_lines = 400;
         let partial_rendered = render_impact_u_shaped(&partial_target);
         assert!(
-            partial_rendered.contains("exhaustive 1-hop & 2-hop workspace callers covered (unshown lines/files have 0 references)"),
-            "partial target slice covering edge line 18 must still report exhaustive coverage: {partial_rendered}"
+            partial_rendered.contains(
+                "all discovered 1-hop & 2-hop sites shown; dynamic references may be missing"
+            ) && !partial_rendered.contains("have 0 references"),
+            "partial target slice should report indexed coverage only: {partial_rendered}"
         );
         assert!(
             !rendered.contains("e.g. 7979113"),
@@ -8217,8 +8447,10 @@ mod tests {
             "must discover wrap, 2-hop mainflow, and other_call:\n{clean_out}"
         );
         assert!(
-            clean_out.contains("exhaustive 1-hop & 2-hop workspace callers covered (unshown lines/files have 0 references)"),
-            "zero-residual workspace should confirm exhaustive 0-reference coverage:\n{clean_out}"
+            clean_out.contains(
+                "all discovered 1-hop & 2-hop sites shown; dynamic references may be missing"
+            ) && !clean_out.contains("have 0 references"),
+            "zero residuals do not establish exhaustive coverage:\n{clean_out}"
         );
 
         // High-frequency short method name `A::get` skips lexical scan and withholds 0-reference claim

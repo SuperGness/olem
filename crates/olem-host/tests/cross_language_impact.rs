@@ -177,6 +177,30 @@ async fn cross_language_second_hops_survive_store_projection_and_reopen() {
         assert_eq!(actual.dynamic_candidates, expected.dynamic_candidates);
         assert_eq!(actual.affected_tests, expected.affected_tests);
     }
+    // Call paths must read forward from the source segments across languages.
+    // A cached two-hop impact projection has neither the root nor the third hop.
+    let path = engine
+        .impact(ImpactRequest {
+            symbols: vec!["entry".into()],
+            calls: Some(olem_proto::CallQuery {
+                direction: olem_proto::CallDirection::Callees,
+                to: Some("api".into()),
+                depth: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let walk = path.traversal.unwrap();
+    assert_eq!(walk.path_found, Some(true), "{:?}", path.analysis);
+    assert_eq!(
+        walk.edges
+            .iter()
+            .map(|s| s.edge.from_file.as_str())
+            .collect::<Vec<_>>(),
+        ["main.ts", "app.ts", "bridge.rs"]
+    );
     engine.shutdown().await;
 }
 

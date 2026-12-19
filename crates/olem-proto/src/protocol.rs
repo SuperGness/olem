@@ -2,7 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::GrammarId;
+use crate::{CallAnalysis, CallQuery, CallTraversal, GrammarId};
 
 pub const MAX_EXPLORE_QUERIES: usize = 20;
 pub const MAX_EXPLORE_OUTLINES: usize = 40;
@@ -1443,6 +1443,11 @@ pub struct HistoricalFixHint {
 #[serde(default, deny_unknown_fields)]
 pub struct ImpactRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<crate::ChangeScope>,
+    /// Opt in to a bounded call-only traversal instead of the two-hop impact report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calls: Option<CallQuery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_root: Option<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub symbols: Vec<String>,
@@ -1460,6 +1465,12 @@ pub struct ImpactRequest {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImpactResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Box<crate::ChangeSnapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<CallAnalysis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traversal: Option<CallTraversal>,
     pub exact_edges: Vec<SemanticEdge>,
     pub inferred_edges: Vec<SemanticEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1504,6 +1515,9 @@ pub enum CodeModeStatus {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CodeModeRequest {
+    /// Supplied by the MCP session, never taken from tool arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_revision: Option<Box<crate::ChangeSnapshot>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_root: Option<PathBuf>,
     pub code: String,
@@ -1521,6 +1535,8 @@ pub struct CodeModeRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeModeResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Box<crate::ChangeSnapshot>>,
     pub status: CodeModeStatus,
     pub output: String,
     #[serde(default, skip_serializing_if = "is_false")]

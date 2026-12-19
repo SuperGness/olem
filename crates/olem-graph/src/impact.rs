@@ -33,7 +33,7 @@ pub struct ImpactInput<'a, S = SemanticIndexSnapshot> {
     pub var: Option<&'a str>,
 }
 
-fn is_test_path(rel: &str) -> bool {
+pub(crate) fn is_test_path(rel: &str) -> bool {
     let lower = crate::map::lowercase(rel);
     if rel.ends_with("IT.java") || lower.ends_with(".spec.tsx") {
         return true;
@@ -94,6 +94,7 @@ fn discover_affected_tests(
     canon_root: &Path,
     touched_files: &BTreeSet<String>,
     touched_symbols: &BTreeSet<&str>,
+    paths_only: bool,
     warnings: &mut Vec<String>,
 ) -> Vec<String> {
     let mut found: BTreeSet<String> = BTreeSet::new();
@@ -116,21 +117,20 @@ fn discover_affected_tests(
         found.extend(rs_candidates.iter().filter_map(inline));
     }
 
-    let mut needles: Vec<_> = touched_symbols
+    let names: HashSet<_> = touched_symbols
         .iter()
         .map(|s| symbol_tail_name(s))
-        .filter(|s| s.len() >= 3)
+        .filter(|s| s.len() >= 3 && !s.starts_with('<'))
         .collect();
+    let mut needles: HashSet<_> = names.clone();
     for f in touched_files {
         if let Some(stem) = Path::new(f).file_stem().and_then(|s| s.to_str())
             && stem.len() >= 3
             && !matches!(stem, "lib" | "mod" | "main" | "index")
         {
-            needles.push(stem);
+            needles.insert(stem);
         }
     }
-    needles.sort();
-    needles.dedup();
 
     if needles.is_empty() {
         return found.into_iter().collect();
@@ -146,14 +146,46 @@ fn discover_affected_tests(
 
     let candidates =
         crate::trigram::query_literal_files(canon_root, &walked, needles.iter().copied(), None);
+    let ts = std::sync::LazyLock::new(|| {
+        let known: HashSet<_> = walked
+            .iter()
+            .filter(|e| is_ts_source_file(&e.rel_path))
+            .map(|e| norm_rel_path(&e.rel_path))
+            .collect();
+        (
+            crate::semantic_ts::load_tsconfig_resolved(canon_root),
+            known,
+        )
+    });
     let matching_test = |entry: &WalkedFileEntry| {
         let rel = norm_rel_path_cow(&entry.rel_path);
-        if !is_test_path(&rel) {
+        if !is_test_path(&rel) || found.contains(rel.as_ref()) {
             return None;
         }
         match try_load_search_text(&entry.abs_path) {
             Ok(Some(text)) if needles.iter().any(|n| text.contains(n)) => {
-                Some(Ok(rel.into_owned()))
+                let linked = if is_ts_source_file(&rel) && !touched_files.is_empty() {
+                    let matched = |specifier: &str| {
+                        let (config, known) = &*ts;
+                        crate::semantic_ts::resolve_ts_module_specifier(
+                            &rel, specifier, config, known,
+                        )
+                        .is_some_and(|(path, _)| touched_files.contains(&path))
+                    };
+                    crate::semantic_ts::test_imports(
+                        entry.grammar,
+                        &text,
+                        (!paths_only).then_some(&names),
+                        matched,
+                    )
+                } else {
+                    let mut linked = false;
+                    code_references(entry.grammar, &text, &needles, |name, _, import| {
+                        linked |= import || names.contains(name);
+                    });
+                    linked
+                };
+                linked.then(|| Ok(rel.into_owned()))
             }
             Err(err) => Some(Err(format!(
                 "affected test discovery incomplete: path={rel} error={err}"
@@ -239,11 +271,6 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     let canon_root =
         fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
     let target_paths = normalized_targets(paths);
-    let target_path_set: HashSet<_> = target_paths
-        .iter()
-        .map(|p| p.trim_end_matches('/'))
-        .collect();
-    let in_scope = |file: &str| target_paths.is_empty() || path_in_scope(&target_path_set, file);
     let target_symbols: BTreeSet<_> = symbols
         .iter()
         .map(|s| s.trim())
@@ -324,17 +351,21 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             add_implementation(&mut response, idx, true);
         }
         let file = csr.arena.file_str(e.from_file);
-        callers.insert((file, csr.arena.sym_str(e.from_sym)));
+        if e.source() != EdgeSource::DynamicCandidate {
+            callers.insert((file, csr.arena.sym_str(e.from_sym)));
+        }
         files.insert(file);
         add_edge(&mut response, idx, false);
     }
-    for &symbol in &symbols {
-        traits.insert_trait_target(symbol);
-    }
-    for eid in matching_trait_edges(csr, &traits) {
-        let idx = eid as usize;
-        files.insert(csr.arena.file_str(csr.edges[idx].from_file));
-        add_implementation(&mut response, idx, false);
+    if csr.has_implementations {
+        for &symbol in &symbols {
+            traits.insert_trait_target(symbol);
+        }
+        for eid in matching_trait_edges(csr, &traits) {
+            let idx = eid as usize;
+            files.insert(csr.arena.file_str(csr.edges[idx].from_file));
+            add_implementation(&mut response, idx, false);
+        }
     }
     for eid in second_hop_edges(csr, callers.iter().copied()) {
         add_edge(&mut response, eid as usize, true);
@@ -358,6 +389,12 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     }
 
     if !prev_exports.is_empty() {
+        let target_path_set: HashSet<_> = target_paths
+            .iter()
+            .map(|p| p.trim_end_matches('/'))
+            .collect();
+        let in_scope =
+            |file: &str| target_paths.is_empty() || path_in_scope(&target_path_set, file);
         let exports: Vec<_> = snapshots
             .iter()
             .flat_map(|s| s.borrow().exports.iter())
@@ -383,10 +420,18 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     }
     let mut touched: BTreeSet<_> = cochange_targets.into_iter().collect();
     for edge in response.exact_edges.iter().chain(&response.inferred_edges) {
-        touched.insert(norm_rel_path(&edge.from_file));
+        if edge.source != EdgeSource::GitCoChange && !touched.contains(&edge.from_file) {
+            // Materialized CSR file names are already normalized.
+            touched.insert(edge.from_file.clone());
+        }
     }
-    response.affected_tests =
-        discover_affected_tests(&canon_root, &touched, &symbols, &mut response.warnings);
+    response.affected_tests = discover_affected_tests(
+        &canon_root,
+        &touched,
+        &symbols,
+        target_symbols.is_empty(),
+        &mut response.warnings,
+    );
     response.suggested_checks = build_offline_suggested_checks(
         worktree_root,
         &touched,
@@ -405,6 +450,13 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             .warnings
             .push(format!("lexical audit incomplete: {err:#}"));
     }
+    response.analysis = Some(crate::calls::impact_analysis(
+        &csr.arena,
+        &first.definitions,
+        input.symbols,
+        &target_paths,
+        &response,
+    ));
     response.duration_ms = t0.elapsed().as_millis() as u64;
     Ok(response)
 }
@@ -485,123 +537,127 @@ fn is_code_grammar_for_lexical_audit(g: GrammarId) -> bool {
     )
 }
 
-#[inline]
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn line_has_unresolved_call_token(line: &str, tail: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("//")
-        || trimmed.starts_with('#')
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with('*')
-        || trimmed.starts_with("--")
-        || trimmed.starts_with("use ")
-        || trimmed.starts_with("pub use ")
-        || trimmed.starts_with("import ")
-        || trimmed.starts_with("from ")
-    {
-        return false;
-    }
-
-    let mut cursor = 0;
-    let mut in_string = false;
-    let bytes = trimmed.as_bytes();
-    for (idx, _) in trimmed.match_indices(tail) {
-        let end = idx + tail.len();
-        let before = &trimmed[..idx];
-        let ident = |c: char| c.is_alphanumeric() || c == '_';
-        if before.ends_with(ident) || trimmed[end..].starts_with(ident) {
-            continue;
-        }
-        // Visit each prefix once. A byte offset from match_indices always
-        // starts on a UTF-8 character boundary, including after a skipped hit.
-        while cursor < idx {
-            match bytes[cursor] {
-                b'\\' if in_string => cursor += 1,
-                b'"' => in_string = !in_string,
-                b'/' if !in_string && bytes.get(cursor + 1) == Some(&b'/') => return false,
-                _ => {}
+// Graph edges take precedence. For unindexed files, inspect syntax instead of
+// counting a matching substring in an object key, comment or quoted example.
+fn code_references(
+    grammar: GrammarId,
+    source: &str,
+    names: &HashSet<&str>,
+    mut visit: impl FnMut(&str, usize, bool),
+) -> bool {
+    let mut complete = true;
+    let mut scan = |grammar, text: &str, offset| {
+        let Some(tree) = crate::parse_tree(grammar, text) else {
+            complete = false;
+            return;
+        };
+        complete &= !tree.root_node().has_error();
+        crate::outline::walk_preorder(tree.root_node(), |node, _| {
+            if !node.is_named() {
+                return false;
             }
-            cursor += 1;
-        }
-        if in_string {
-            continue;
-        }
-        let before_trim = before.trim_end();
-        let prev_word = before_trim
-            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .next()
-            .unwrap_or("");
-        if matches!(prev_word, "fn" | "def" | "function") {
-            continue;
-        }
-        if trimmed.starts_with("func ") && !before_trim.contains('=') && !before_trim.ends_with('.')
-        {
-            continue;
-        }
-
-        let after_trim = trimmed[end..].trim_start();
-        let is_call_like = after_trim.starts_with('(') || after_trim.starts_with("::<");
-        let is_path_ref = before_trim.ends_with("::") && !after_trim.starts_with("::");
-        if !is_call_like && !is_path_ref {
-            continue;
-        }
-
-        // Skip class/type method declarations in TS/Java/C++ (e.g. `public int calc(int x) {` or `calc(x: number) {`).
-        if is_call_like
-            && !before_trim.ends_with('.')
-            && !before_trim.ends_with("->")
-            && !before_trim.ends_with("::")
-        {
-            if before_trim.is_empty() && trimmed.ends_with('{') {
-                continue;
+            if node.child_count() != 0 {
+                return true;
             }
-            if !prev_word.is_empty()
-                && !matches!(
-                    prev_word,
-                    "return"
-                        | "throw"
-                        | "new"
-                        | "await"
-                        | "yield"
-                        | "case"
-                        | "if"
-                        | "elif"
-                        | "while"
-                        | "assert"
-                        | "not"
-                        | "and"
-                        | "or"
-                        | "go"
-                        | "defer"
-                )
+            if !node.kind().ends_with("identifier") && node.kind() != "name" {
+                return false;
+            }
+            let name = &text[node.byte_range()];
+            if !names.contains(name) {
+                return false;
+            }
+            let mut parent = node.parent();
+            while let Some(ancestor) = parent {
+                match ancestor.kind() {
+                    "import_statement"
+                    | "import_from_statement"
+                    | "import_declaration"
+                    | "use_declaration"
+                    | "namespace_use_declaration"
+                    | "using_declaration" => {
+                        visit(name, offset + node.start_position().row + 1, true);
+                        return false;
+                    }
+                    "function_declarator"
+                    | "function_definition"
+                    | "function_declaration"
+                    | "method_declaration"
+                    | "method_definition"
+                    | "constructor_declaration"
+                    | "class_declaration"
+                    | "class_definition"
+                    | "function_item"
+                    | "function_signature"
+                    | "method_signature" => return false,
+                    "call"
+                    | "call_expression"
+                    | "new_expression"
+                    | "method_invocation"
+                    | "function_call_expression"
+                    | "member_call_expression"
+                    | "scoped_call_expression"
+                    | "object_creation_expression"
+                    | "token_tree"
+                    | "argument_list"
+                    | "expression_statement"
+                    | "arguments"
+                    | "block"
+                    | "statement_block" => break,
+                    _ => parent = ancestor.parent(),
+                }
+            }
+            let after = text[node.end_byte()..].trim_start();
+            if after.starts_with('(')
+                || after.starts_with("::<")
+                || (text[..node.start_byte()].trim_end().ends_with("::")
+                    && !after.starts_with("::"))
             {
-                continue;
+                visit(name, offset + node.start_position().row + 1, false);
             }
-        }
-        // C++ out-of-line method definition `RetType Class::method(...)`
-        if is_call_like
-            && before_trim.ends_with("::")
-            && let Some((pre_scope, _)) = before_trim.trim_end_matches("::").rsplit_once(' ')
-        {
-            let pre_tok = pre_scope.trim_end();
-            if !pre_tok.is_empty()
-                && pre_tok
-                    .bytes()
-                    .last()
-                    .is_some_and(|b| is_ident_byte(b) || matches!(b, b'*' | b'&' | b'>'))
-                && !pre_tok.ends_with("return")
-            {
-                continue;
-            }
-        }
-
-        return true;
+            false
+        });
+    };
+    if !matches!(grammar, GrammarId::Vue | GrammarId::Svelte) {
+        scan(grammar, source, 0);
+        return complete;
     }
-    false
+    // Script blocks and template expressions have different grammars. Keep
+    // source offsets when visiting interpolations, including multi-line ones.
+    let (open, close) = if grammar == GrammarId::Vue {
+        ("{{", "}}")
+    } else {
+        ("{", "}")
+    };
+    let mut start = 0;
+    let mut line = 0;
+    let mut unknown = false;
+    let blocks = crate::outline::extract_sfc_script_blocks(source);
+    for block in blocks.iter().map(Some).chain([None]) {
+        let end = block.map_or(source.len(), |b| b.body_start_byte);
+        let mut template = &source[start..end];
+        while let Some((before, rest)) = template.split_once(open) {
+            line += memchr::memchr_iter(b'\n', before.as_bytes()).count();
+            unknown |= names.iter().any(|n| before.contains(n));
+            let Some((expr, after)) = rest.split_once(close) else {
+                unknown = true;
+                break;
+            };
+            if names.iter().any(|n| expr.contains(n)) {
+                scan(GrammarId::TypeScript, expr, line);
+            }
+            line += memchr::memchr_iter(b'\n', expr.as_bytes()).count();
+            template = after;
+        }
+        unknown |= names.iter().any(|n| template.contains(n));
+        if let Some(block) = block {
+            let code = &source[block.body_start_byte..block.body_end_byte];
+            scan(block.grammar, code, block.start_line_offset);
+            start = block.body_end_byte;
+            line = block.start_line_offset + memchr::memchr_iter(b'\n', code.as_bytes()).count();
+        }
+    }
+    complete &= !unknown;
+    complete
 }
 
 fn audit_unresolved_lexical_callsites(
@@ -694,12 +750,7 @@ fn audit_unresolved_lexical_callsites(
                 continue;
             }
         };
-        let present: Vec<_> = tails
-            .iter()
-            .copied()
-            .filter(|&t| text.contains(t))
-            .collect();
-        if present.is_empty() {
+        if !tails.iter().any(|&t| text.contains(t)) {
             continue;
         }
         matched_files += 1;
@@ -708,12 +759,19 @@ fn audit_unresolved_lexical_callsites(
             return Ok(());
         }
         let covered = known.get(rel.as_ref());
+        let mut lines = BTreeSet::new();
+        let complete = code_references(entry.grammar, &text, &tails, |tail, n, import| {
+            if !import && !covered.is_some_and(|set| set.contains(&(n, tail))) {
+                lines.insert(n);
+            }
+        });
+        incomplete |= !complete;
+        if lines.is_empty() {
+            continue;
+        }
         for (i, line) in text.lines().enumerate() {
             let n = i + 1;
-            if present.iter().any(|&tail| {
-                !covered.is_some_and(|set| set.contains(&(n, tail)))
-                    && line_has_unresolved_call_token(line, tail)
-            }) {
+            if lines.contains(&n) {
                 let snippet: String = line.trim().chars().take(96).collect();
                 hits.push(format!("{rel}:L{n}: {snippet}"));
                 if hits.len() == MAX_UNRESOLVED_LEXICAL_HITS {
@@ -1333,6 +1391,163 @@ mod tests {
             "{:?}",
             resp.warnings
         );
+    }
+
+    #[test]
+    fn cinema_tests_follow_imports_and_callers_instead_of_mentions() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for (file, source) in [
+            (
+                "src/cinema.ts",
+                "export function resourceKey(id: string) { return id; }\nexport function other() {}",
+            ),
+            (
+                "src/admin.ts",
+                "import {resourceKey} from './cinema';\nexport function saveCinema() { return resourceKey('7'); }",
+            ),
+            (
+                "src/billing/cinema.ts",
+                "export function resourceKey() { return 'billing'; }",
+            ),
+            (
+                "tests/cinema.test.ts",
+                "import {resourceKey as key} from '../src/cinema';\ntest('identity', () => key('7'));",
+            ),
+            (
+                "tests/save.test.ts",
+                "import {saveCinema} from '../src/admin';\ntest('save', () => saveCinema());",
+            ),
+            (
+                "tests/Billing.test.ts",
+                "import {resourceKey} from '../src/billing/cinema';\ntest('bill', () => resourceKey());",
+            ),
+            (
+                "tests/Form.test.ts",
+                "const model = { resourceKey: 'feedback', message: 'great' };",
+            ),
+            (
+                "tests/Dialog.test.tsx",
+                "const props = { testId: 'delete-cinema-dialog' };",
+            ),
+            (
+                "tests/Account.test.ts",
+                "// resourceKey should never appear here\n/* resourceKey('7') */",
+            ),
+            (
+                "tests/Words.test.ts",
+                "const label = 'resourceKey()'; const resourceKeySuffix = 1;",
+            ),
+            (
+                "tests/Other.test.ts",
+                "import {other} from '../src/cinema';\ntest('other', () => other());",
+            ),
+        ] {
+            write_file(root.join(file), source);
+        }
+        let graph = crate::semantic_ts::index_typescript_worktree(root, "cinema").unwrap();
+        let target = ["src/cinema.ts".to_owned()];
+        let query = ["resourceKey".to_owned()];
+        let resp = impact(root, std::slice::from_ref(&graph), &query, &target);
+        assert_eq!(
+            resp.affected_tests,
+            ["tests/cinema.test.ts", "tests/save.test.ts"]
+        );
+        let suggested: Vec<_> = resp
+            .suggested_checks
+            .iter()
+            .filter(|check| check.kind == "test")
+            .map(|check| check.target.clone())
+            .collect();
+        assert_eq!(suggested, [resp.affected_tests.join(", ")]);
+        assert!(
+            resp.unresolved_lexical_hits
+                .iter()
+                .all(|hit| !hit.contains("Words") && !hit.contains("Account")),
+            "{:?}",
+            resp.unresolved_lexical_hits
+        );
+        let all = impact(root, &[graph], &[], &target);
+        assert_eq!(
+            all.affected_tests,
+            [
+                "tests/Other.test.ts",
+                "tests/cinema.test.ts",
+                "tests/save.test.ts"
+            ]
+        );
+        let fallback = impact(root, &[], &query, &target);
+        assert_eq!(fallback.affected_tests, ["tests/cinema.test.ts"]);
+        let file = impact(root, &[], &[], &target);
+        assert_eq!(
+            file.affected_tests,
+            ["tests/Other.test.ts", "tests/cinema.test.ts"]
+        );
+    }
+
+    #[test]
+    fn lazy_test_imports_and_component_templates_are_not_dropped() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for (path, body) in [
+            (
+                "src/cinema.ts",
+                "export function resourceKey() { return 1; }",
+            ),
+            (
+                "src/View.vue",
+                "<template>\n{{ resourceKey() }}\n</template>",
+            ),
+            ("src/Panel.svelte", "<div>{resourceKey()}</div>"),
+            (
+                "tests/dynamic.test.ts",
+                "test('dynamic', async () => { const {resourceKey} = await import('../src/cinema'); expect(resourceKey()).toBe(1); });",
+            ),
+            (
+                "tests/require.test.ts",
+                "test('require', () => { const {resourceKey: key} = require('../src/cinema'); expect(key()).toBe(1); });",
+            ),
+            (
+                "tests/namespace.test.ts",
+                "const service = await import('../src/cinema'); test('lookup', () => service.resourceKey());",
+            ),
+            (
+                "tests/inline.test.ts",
+                "test('lookup', () => require('../src/cinema').resourceKey());",
+            ),
+            (
+                "tests/other.test.ts",
+                "test('other', async () => { const {other} = await import('../src/cinema'); expect(other()).toBe(1); });",
+            ),
+            (
+                "tests/example.test.ts",
+                "const label = `await import('../src/cinema').resourceKey()`;",
+            ),
+        ] {
+            write_file(root.join(path), body);
+        }
+        let graph = crate::semantic_ts::index_typescript_worktree(root, "lazy").unwrap();
+        let result = impact(
+            root,
+            &[graph],
+            &["resourceKey".into()],
+            &["src/cinema.ts".into()],
+        );
+        assert_eq!(
+            result.affected_tests,
+            [
+                "tests/dynamic.test.ts",
+                "tests/inline.test.ts",
+                "tests/namespace.test.ts",
+                "tests/require.test.ts"
+            ]
+        );
+        let hits = result.unresolved_lexical_hits.join("\n");
+        assert!(
+            hits.contains("src/View.vue:L2:") && hits.contains("src/Panel.svelte:L1:"),
+            "{hits}"
+        );
+        assert!(!hits.contains("example.test.ts"));
     }
 
     #[test]

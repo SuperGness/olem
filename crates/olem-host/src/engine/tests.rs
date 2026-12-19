@@ -611,13 +611,11 @@ async fn p0_impact_attaches_rev_and_editable_caller_slices() {
     let engine = OlemEngine::open(root).unwrap();
     let resp = engine
         .impact(ImpactRequest {
-            worktree_root: None,
             symbols: vec!["compute".into()],
             paths: vec!["src/calc.rs".into()],
             line: Some(3),
             var: Some("doubled".into()),
-            error_hint: None,
-            run_checks: false,
+            ..Default::default()
         })
         .await
         .unwrap();

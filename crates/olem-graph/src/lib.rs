@@ -1,5 +1,9 @@
 pub use olem_proto::arena_csr;
+pub mod calls;
 pub mod cochange;
+pub mod contracts;
+mod related_tests;
+pub use related_tests::related_tests;
 pub(crate) mod fswatch;
 pub mod grammars;
 pub mod impact;

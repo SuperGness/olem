@@ -59,6 +59,197 @@ async fn search(socket: &Path, root: &Path, pattern: &str) -> DaemonResponse {
 }
 
 #[tokio::test]
+async fn issue5_ambiguous_routes_stop_and_source_is_redacted_before_script_access() {
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let secret = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+    write_file(root.join("client.ts"), format!(
+        "export function submit() {{ return fetch('/list'); }}\nexport function load() {{ submit(); const token = '{secret}'; }}\n"
+    ).as_str());
+    for name in ["one", "two"] {
+        write_file(
+            root.join(format!("{name}.py")),
+            format!("@app.get('/list')\ndef {name}():\n    return 1\n").as_str(),
+        );
+    }
+    let script = r#"
+        const query = olem.callees("submit",{includeContracts:true});
+        const callers = olem.callers("submit",{includeSource:true});
+        const source = callers.edges[0].source_line;
+        return [query.analysis.contract_links || 0,query.analysis.scan_complete,
+            query.analysis.unresolved_reasons, query.candidates.filter(e=>e.detail.startsWith('contract:')).length,
+            source.includes("submit()"),source.includes("a1B2c3D4")];
+    "#;
+    let result = local_worker(&root, script, deadlines(12_000, 13_000)).await;
+    assert_eq!(result.status, CodeModeStatus::Ok, "{result:?}");
+    let data: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(
+        data,
+        serde_json::json!([0, false, ["ambiguous_contract"], 2, true, false])
+    );
+}
+
+#[tokio::test]
+async fn issue5_call_reports_and_http_links_match_in_both_backends() {
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    write_file(
+        root.join("client.ts"),
+        "export function submit() { return fetch('/orders/42'); }\nexport function checkout() { return submit(); }\n",
+    );
+    write_file(
+        root.join("orders.py"),
+        "@app.get('/orders/{id}')\ndef read_order(id):\n    return load(id)\n\ndef load(id):\n    return id\n",
+    );
+    write_file(root.join("a.test.ts"), "// submit and checkout\n");
+    write_file(
+        root.join("z.test.ts"),
+        "import {submit} from './client';\nexport function directTest() { submit(); }\n",
+    );
+    write_file(
+        root.join("b.test.ts"),
+        "import {checkout} from './client';\nexport function indirectTest() { checkout(); }\n",
+    );
+    let script = r#"
+        const options={depth:2,includeTests:false};
+        const short=olem.callers('submit',{...options,compact:true});
+        const full=olem.callers('submit',{...options,format:'detailed'});
+        const path=olem.callPath({from:'checkout',to:'load',includeContracts:true});
+        const local=olem.callPath({from:'checkout',to:'load'});
+        const tests=olem.tests('submit',{expand:true});
+        const initial=olem.changes({paths:['client.ts'], include:['calls']});
+        const diff=olem.changes({since:initial.revision});
+        return {short,full,path,local,tests, diff:[diff.added,diff.removed,diff.changed], kinds:initial.items.map(x=>x.kind)};
+    "#;
+    let local = local_worker(&root, script, deadlines(12_000, 13_000)).await;
+    assert_eq!(local.status, CodeModeStatus::Ok, "{local:?}");
+    let result: serde_json::Value = serde_json::from_str(&local.output).unwrap();
+    let short = &result["short"];
+    let full = &result["full"];
+    assert_eq!(short["edges"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(short["edges"][0]["from"][0], "checkout");
+    assert_eq!(short["analysis"], full["analysis"]);
+    assert!(
+        full["edges"][0]["source_line"]
+            .as_str()
+            .unwrap()
+            .contains("return submit()")
+    );
+    assert!(short.to_string().len() < full.to_string().len());
+    assert_eq!(result["path"]["path_found"], true, "{result}");
+    assert_ne!(result["local"]["path_found"], true);
+    assert_eq!(result["path"]["analysis"]["contract_links"], 1);
+    assert_eq!(result["path"]["edges"][1]["kind"], "references");
+    assert_eq!(result["tests"]["tests"][0]["path"], "z.test.ts", "{result}");
+    assert_eq!(result["tests"]["tests"][0]["rank"], "direct");
+    assert_eq!(result["tests"]["tests"][1]["rank"], "indirect");
+    assert_eq!(result["tests"]["total"], 2);
+    assert_eq!(result["diff"], serde_json::json!([[], [], []]));
+    assert_eq!(result["kinds"], serde_json::json!(["calls"]));
+    let engine = OlemEngine::open_with_db(&root, root.join("index.sqlite")).unwrap();
+    let sock = root.join("issue5.sock");
+    let task = start_daemon(engine.clone(), &sock, 30).await;
+    let remote = engine
+        .code_mode(
+            CodeModeRequest {
+                worktree_root: Some(root.clone()),
+                code: script.into(),
+                ..deadlines(12_000, 13_000)
+            },
+            Some(&sock),
+        )
+        .await
+        .unwrap();
+    stop_daemon(&sock, task).await;
+    assert_eq!(remote.status, CodeModeStatus::Ok, "{remote:?}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&remote.output).unwrap(),
+        result
+    );
+}
+
+#[tokio::test]
+async fn call_sdk_resolves_directed_paths_and_disambiguates_identical_method_names() {
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    write_file(
+        root.join("payments.ts"),
+        "export class PaymentService { pay() {} unused() {} }\n",
+    );
+    write_file(
+        root.join("orders.ts"),
+        r#"
+        import { PaymentService } from './payments';
+        export class Online {
+            constructor(private payment: PaymentService) {}
+            create() { this.payment.pay(); }
+            submit() { this.create(); }
+        }
+        class Offline {
+            create() {}
+            archive() { this.create(); }
+        }
+        export function entry(service: Online) { service.submit(); }
+    "#,
+    );
+    let code = r#"
+        const path=olem.callPath({from:"entry", to:"PaymentService.pay"});
+        const short=olem.callChain("create",{direction:"callers"});
+        const online=short.analysis.targets[0].candidates.find(c=>c.symbol==="Online.create");
+        const scoped=olem.callers("PaymentService.pay",{file:"orders.ts"});
+        const up=olem.callers("PaymentService.pay",{depth:3, includeTests:false});
+        const all=olem.callers("PaymentService.pay");
+        return [
+          path.path_found,path.edges.map(e=>e.from_symbol),
+          short.analysis.targets[0].status, short.edges.length,
+          olem.callees({symbolId:online.id}).edges.map(e=>e.to_symbol),
+          scoped.inferred_edges.length,up.edges.map(e=>e.from_symbol),
+          all.inferred_edges.filter(e=>e.kind==="calls").map(e=>e.from_symbol).sort(),
+          olem.callers("PaymentService.unused").analysis.targets[0].status,
+          olem.callers("PaymentService.missing").analysis.targets[0].status
+        ];
+    "#;
+    let expected = serde_json::json!([
+        true,
+        ["entry", "Online.submit", "Online.create"],
+        "ambiguous",
+        0,
+        ["PaymentService.pay"],
+        0,
+        ["Online.create", "Online.submit", "entry"],
+        ["Online.create", "Online.submit"],
+        "found",
+        "not_found"
+    ]);
+    let local = local_worker(&root, code, deadlines(12_000, 13_000)).await;
+    assert_eq!(local.status, CodeModeStatus::Ok, "{local:?}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&local.output).unwrap(),
+        expected
+    );
+    let engine = OlemEngine::open_with_db(&root, root.join("index.sqlite")).unwrap();
+    let sock = root.join("queries.sock");
+    let task = start_daemon(engine.clone(), &sock, 30).await;
+    let remote = engine
+        .code_mode(
+            CodeModeRequest {
+                worktree_root: Some(root.clone()),
+                code: code.into(),
+                ..deadlines(12_000, 13_000)
+            },
+            Some(&sock),
+        )
+        .await
+        .unwrap();
+    stop_daemon(&sock, task).await;
+    assert_eq!(remote.status, CodeModeStatus::Ok, "{remote:?}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&remote.output).unwrap(),
+        expected
+    );
+}
+
+#[tokio::test]
 async fn dual_tier_quotas_js_64mb_and_combined_128mb_with_separate_rss() {
     if rerun_with_env(
         dual_tier_quotas_js_64mb_and_combined_128mb_with_separate_rss,

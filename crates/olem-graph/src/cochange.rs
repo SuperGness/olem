@@ -1,7 +1,5 @@
 use anyhow::Result;
-use olem_proto::{
-    CoChangeExample, CoChangeMatch, RepoIdentity, git_readonly, norm_rel_path, norm_rel_path_cow,
-};
+use olem_proto::{CoChangeExample, CoChangeMatch, RepoIdentity, git_readonly, norm_rel_path_cow};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -48,6 +46,49 @@ fn cache_cochanges(key: String, matches: &[CoChangeMatch]) {
     cache.truncate(COCHANGE_CACHE_MAX_ENTRIES);
 }
 
+fn cached_pairs(key: &str) -> Option<Vec<CoChangeMatch>> {
+    let mut cache = cochange_cache().lock().ok()?;
+    let pos = cache.iter().position(|(stored, _)| stored == key)?;
+    cache[..=pos].rotate_right(1);
+    Some(cache[0].1.clone())
+}
+
+/// Check loose branch refs before starting Git. Packed or symbolic refs and
+/// unfamiliar layouts are left to Git. Never cache an unborn branch by name.
+fn lookup_head(repo: &RepoIdentity, targets: &[String]) -> Option<Vec<CoChangeMatch>> {
+    use std::io::Read;
+    let read = |path: &Path| -> std::io::Result<String> {
+        let (file, _) = olem_proto::encoding::open_regular_file(path)?;
+        let mut text = String::new();
+        file.take(1024).read_to_string(&mut text)?;
+        Ok(text)
+    };
+    let head = read(&repo.git_dir.join("HEAD")).ok()?;
+    let oid = if let Some(branch) = head.trim_end().strip_prefix("ref: refs/heads/") {
+        if branch.contains(['\\', ':']) || branch.split('/').any(|p| matches!(p, "" | "." | "..")) {
+            return None;
+        }
+        match read(&repo.common_dir.join("refs/heads").join(branch)) {
+            Ok(value) => value,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !repo.common_dir.join("packed-refs").try_exists().ok()?
+                    && !repo.common_dir.join("reftable").try_exists().ok()? =>
+            {
+                return Some(Vec::new());
+            }
+            Err(_) => return None,
+        }
+    } else {
+        head
+    };
+    let oid = oid.trim_end();
+    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    cached_pairs(&cochange_cache_key(&repo.worktree_root, oid, targets))
+}
+
 /// Computes Git historical co-change coupling for `target_files` with three `git` calls:
 /// - `rev-list` bounds the window to `COCHANGE_MAX_COMMITS` (1,000) commits from `HEAD`.
 /// - `log --full-diff -- <targets>` lists every file of only the window commits touching a target.
@@ -58,14 +99,15 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
         return Ok(Vec::new());
     }
 
-    let mut target_list: Vec<String> = Vec::new();
-    let mut target_set: HashSet<String> = HashSet::new();
+    let mut target_list = Vec::with_capacity(target_files.len());
+    let mut target_set = HashSet::with_capacity(target_files.len());
     for s in target_files {
-        let norm = norm_rel_path(s);
+        let norm = norm_rel_path_cow(s);
         if !norm.is_empty() && target_set.insert(norm.clone()) {
-            target_list.push(norm);
+            target_list.push(norm.into_owned());
         }
     }
+    drop(target_set);
     if target_list.is_empty() {
         return Ok(Vec::new());
     }
@@ -128,6 +170,11 @@ fn compute_cochanges_in_repo(
     target_list: &[String],
 ) -> Result<Vec<CoChangeMatch>> {
     let root = repo.worktree_root.as_path();
+    // Fetching more history can change a shallow window without moving HEAD.
+    let cacheable = matches!(repo.common_dir.join("shallow").try_exists(), Ok(false));
+    if cacheable && let Some(matches) = lookup_head(repo, target_list) {
+        return Ok(matches);
+    }
     let max_count = format!("--max-count={COCHANGE_MAX_COMMITS}");
     let Some(window) = git_readonly(root, &["rev-list", "--parents", &max_count, "HEAD"], None)
     else {
@@ -139,12 +186,8 @@ fn compute_cochanges_in_repo(
         return Ok(Vec::new());
     };
     let cache_key = cochange_cache_key(root, head_id, target_list);
-    if let Ok(mut cache) = cochange_cache().lock()
-        && let Some(pos) = cache.iter().position(|(key, _)| key == &cache_key)
-    {
-        let entry = cache.remove(pos);
-        cache.insert(0, entry);
-        return Ok(cache[0].1.clone());
+    if cacheable && let Some(matches) = cached_pairs(&cache_key) {
+        return Ok(matches);
     }
 
     // Excluding the window's outside parents limits the walk to exactly the window commits.
@@ -154,7 +197,7 @@ fn compute_cochanges_in_repo(
         .flat_map(|c| c[1..].iter().copied())
         .filter(|p| !in_window.contains(p))
         .collect();
-    let mut stdin = String::from("HEAD\n");
+    let mut stdin = format!("{head_id}\n");
     boundary
         .iter()
         .for_each(|p| stdin.push_str(&format!("^{p}\n")));
@@ -293,7 +336,9 @@ fn compute_cochanges_in_repo(
     }
 
     let result: Vec<CoChangeMatch> = matches.into_iter().map(|(_, m)| m).collect();
-    cache_cochanges(cache_key, &result);
+    if cacheable {
+        cache_cochanges(cache_key, &result);
+    }
     Ok(result)
 }
 
@@ -493,6 +538,31 @@ mod tests {
     }
 
     #[test]
+    fn loose_head_cache_tracks_new_commits_and_falls_back_to_packed_refs() {
+        let (_dir, root) = init_repo();
+        let targets = ["a.rs".into()];
+        let repo = olem_proto::discover_repo_fast(&root);
+        assert!(compute_cochanges(&root, &targets).unwrap().is_empty());
+        for value in ["one", "two", "three"] {
+            write(&root, "a.rs", value);
+            write(&root, "b.rs", value);
+            commit_all(&root, value);
+        }
+        let support = || compute_cochanges(&root, &targets).unwrap()[0].support;
+        assert_eq!(support(), 3);
+        assert_eq!(lookup_head(&repo, &targets).unwrap()[0].support, 3);
+        git(&root, &["pack-refs", "--all", "--prune"]);
+        assert_eq!(support(), 3);
+        write(&root, "a.rs", "four");
+        write(&root, "b.rs", "four");
+        commit_all(&root, "four");
+        assert!(lookup_head(&repo, &targets).is_none());
+        assert_eq!(support(), 4);
+        git(&root, &["checkout", "--detach", "HEAD~1"]);
+        assert_eq!(support(), 3);
+    }
+
+    #[test]
     fn shallow_boundary_is_not_an_initial_commit() {
         let (_dir, root) = init_repo();
         write(&root, "a.rs", "base");
@@ -508,6 +578,10 @@ mod tests {
         git(&root, &["clone", "--no-local", "--depth=3", ".", "shallow"]);
         let pairs = compute_cochanges(&root.join("shallow"), &["a.rs".into()]).unwrap();
         assert!(pairs.is_empty(), "only two known joint changes: {pairs:?}");
+        let clone = root.join("shallow");
+        git(&clone, &["fetch", "--unshallow"]);
+        let pairs = compute_cochanges(&clone, &["a.rs".into()]).unwrap();
+        assert_eq!(pairs[0].support, 3);
     }
 
     #[test]

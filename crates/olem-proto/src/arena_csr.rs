@@ -42,7 +42,7 @@ impl Hasher for EdgeIdHasher {
 }
 
 pub(crate) type EdgeIdBuildHasher = BuildHasherDefault<EdgeIdHasher>;
-pub(crate) type EdgeSet = HashSet<(u32, u32, u32, u32, u32, u16), EdgeIdBuildHasher>;
+pub(crate) type EdgeSet = HashSet<(u32, u32, u32, u32, u32, u32, u16), EdgeIdBuildHasher>;
 
 #[inline]
 pub fn norm_rel_path(path: &str) -> String {
@@ -140,7 +140,7 @@ pub struct StringArena {
 }
 
 impl StringArena {
-    pub(crate) fn materialize_edge(&self, e: CompactEdge) -> SemanticEdge {
+    pub fn materialize_edge(&self, e: CompactEdge) -> SemanticEdge {
         let (kind, source) = unpack_kind_source(e.kind_src);
         SemanticEdge::new(
             (
@@ -315,8 +315,11 @@ impl ArenaBuilder {
         let to_file = self.intern_file(&edge.to_file);
         let to_sym = self.intern_sym(&edge.to_symbol);
         let from_line = edge.from_line.min(u32::MAX as usize) as u32;
+        let to_line = edge.to_line.min(u32::MAX as usize) as u32;
         let kind_src = pack_kind_source(edge.kind, edge.source);
-        if !seen.insert((from_file, from_sym, from_line, to_file, to_sym, kind_src)) {
+        if !seen.insert((
+            from_file, from_sym, from_line, to_file, to_sym, to_line, kind_src,
+        )) {
             return None;
         }
         Some(CompactEdge {
@@ -326,7 +329,7 @@ impl ArenaBuilder {
             to_sym,
             from_line,
             kind_src,
-            to_line: edge.to_line.min(u32::MAX as usize) as u32,
+            to_line,
             detail_id: self.intern_detail(&edge.detail),
         })
     }
@@ -426,6 +429,8 @@ impl ArenaBuilder {
 /// Eliminates per-edge `String` heap bloat and turns reverse caller lookups into `O(1)` slice indexing.
 #[derive(Debug, Default, Clone)]
 pub struct CsrSemanticGraph {
+    /// Derived during construction, never serialized.
+    pub has_implementations: bool,
     pub arena: StringArena,
     pub edges: Box<[CompactEdge]>,
     pub exports: Box<[CompactExport]>,
@@ -467,9 +472,12 @@ impl CsrSemanticGraph {
         I: IntoIterator<Item = &'a SemanticIndexSnapshot>,
     {
         let snapshots: Vec<&SemanticIndexSnapshot> = snapshots.into_iter().collect();
-        let edge_capacity = snapshots.iter().map(|s| s.edges.len()).sum();
-        let export_capacity = snapshots.iter().map(|s| s.exports.len()).sum();
-        let mut arena = ArenaBuilder::default();
+        let edge_capacity: usize = snapshots.iter().map(|s| s.edges.len()).sum();
+        let export_capacity: usize = snapshots.iter().map(|s| s.exports.len()).sum();
+        // Most declaration names are distinct, while calls often share both
+        // endpoints. Bound the initial reservation for highly repetitive graphs.
+        let names = (export_capacity + edge_capacity / 2).min(4096);
+        let mut arena = ArenaBuilder::with_capacity(names / 8, names, 32 * names);
         // Reserve detail id 0 for empty string.
         let _ = arena.intern_detail("");
 
@@ -498,6 +506,7 @@ impl CsrSemanticGraph {
         edges: Vec<CompactEdge>,
         exports: Vec<CompactExport>,
     ) -> Self {
+        let has_implementations = edges.iter().any(|e| e.kind() == EdgeKind::ImplementsTrait);
         let (rev_tail_offsets, rev_tail_edge_ids) = reverse_index(&edges, arena.tails.len(), |e| {
             (!arena.sym_str(e.to_sym).trim().is_empty()).then(|| arena.sym_tail_id(e.to_sym))
         });
@@ -505,6 +514,7 @@ impl CsrSemanticGraph {
             reverse_index(&edges, arena.files.len(), |e| Some(e.to_file));
 
         Self {
+            has_implementations,
             arena,
             edges: edges.into_boxed_slice(),
             exports: exports.into_boxed_slice(),

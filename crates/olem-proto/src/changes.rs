@@ -1,0 +1,197 @@
+//! Session-scoped views of indexed declarations and outgoing edges.
+use crate::{EdgeKind, SegmentedSemanticGraph, impact_query::path_in_scope, norm_rel_path};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Symbols,
+    Calls,
+    Dependencies,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChangeScope {
+    pub paths: BTreeSet<String>,
+    pub include: BTreeSet<ChangeKind>,
+}
+
+impl ChangeScope {
+    pub fn normalize(&mut self) -> Result<()> {
+        ensure!(
+            self.paths.iter().all(|p| !p.trim().is_empty()),
+            "changes requires non-empty paths"
+        );
+        self.paths = self
+            .paths
+            .iter()
+            .map(|p| norm_rel_path(p).trim_end_matches('/').to_owned())
+            .collect();
+        if self.paths.contains(".") || self.paths.contains("") {
+            self.paths.clear();
+        }
+        if self.include.is_empty() {
+            self.include.extend([
+                ChangeKind::Symbols,
+                ChangeKind::Calls,
+                ChangeKind::Dependencies,
+            ]);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Fact {
+    kind: ChangeKind,
+    file: String,
+    symbol: String,
+    line: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<Target>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Target {
+    relation: String,
+    file: String,
+    symbol: String,
+    line: u32,
+    source: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChangeSnapshot {
+    pub revision: String,
+    pub scope: ChangeScope,
+    facts: BTreeSet<Fact>,
+}
+
+impl ChangeSnapshot {
+    pub fn collect(graphs: &[Arc<SegmentedSemanticGraph>], scope: ChangeScope) -> Result<Self> {
+        let paths: HashSet<_> = scope.paths.iter().map(String::as_str).collect();
+        let wanted = |file: &str| paths.is_empty() || path_in_scope(&paths, file);
+        let mut facts = BTreeSet::new();
+        const LIMIT: usize = 512;
+        for graph in graphs {
+            graph.visit_sources(None, |arena, exports, edges| {
+                if facts.len() > LIMIT {
+                    return;
+                }
+                // A segment owns the exports and outgoing edges of one source file.
+                let file = exports
+                    .first()
+                    .map(|ex| ex.file)
+                    .or_else(|| edges.first().map(|e| e.from_file));
+                let Some(file) = file.map(|id| arena.file_str(id)).filter(|p| wanted(p)) else {
+                    return;
+                };
+                if scope.include.contains(&ChangeKind::Symbols) {
+                    for ex in exports {
+                        facts.insert(Fact {
+                            kind: ChangeKind::Symbols,
+                            file: file.into(),
+                            symbol: arena.sym_str(ex.sym).into(),
+                            line: ex.line,
+                            signature: Some(arena.slice(ex.sig_off, ex.sig_len).to_owned()),
+                            target: None,
+                        });
+                        if facts.len() > LIMIT {
+                            return;
+                        }
+                    }
+                }
+                for edge in edges {
+                    let kind = if edge.kind() == EdgeKind::Calls {
+                        ChangeKind::Calls
+                    } else {
+                        ChangeKind::Dependencies
+                    };
+                    if !scope.include.contains(&kind) {
+                        continue;
+                    }
+                    facts.insert(Fact {
+                        kind,
+                        file: file.into(),
+                        symbol: arena.sym_str(edge.from_sym).into(),
+                        line: edge.from_line,
+                        signature: None,
+                        target: Some(Target {
+                            relation: edge.kind().as_str().into(),
+                            file: arena.file_str(edge.to_file).into(),
+                            symbol: arena.sym_str(edge.to_sym).into(),
+                            line: edge.to_line,
+                            source: edge.source().as_str().into(),
+                        }),
+                    });
+                    if facts.len() > LIMIT {
+                        return;
+                    }
+                }
+            });
+            ensure!(
+                facts.len() <= LIMIT,
+                "changes exceeds 512 facts, narrow paths or include"
+            );
+        }
+        let view = Self {
+            revision: crate::next_unique_id("rev"),
+            scope,
+            facts,
+        };
+        ensure!(
+            crate::json_frame::encoded_len(&view)? <= 64 * 1024,
+            "changes exceeds 64 KiB, narrow paths or include"
+        );
+        Ok(view)
+    }
+
+    pub fn report(&self, before: Option<&Self>) -> Result<String> {
+        let Some(old) = before else {
+            return Ok(serde_json::to_string(&serde_json::json!({
+                "status":"baseline", "revision":self.revision, "items":self.facts
+            }))?);
+        };
+        // Compare equal rows first. Pair only unique remaining sites for the
+        // same declaration or edge, never guess between multiple overloads.
+        let mut groups = BTreeMap::<_, (Vec<&Fact>, Vec<&Fact>)>::new();
+        for (prior, rows) in [
+            (true, old.facts.difference(&self.facts)),
+            (false, self.facts.difference(&old.facts)),
+        ] {
+            for row in rows {
+                let target = row
+                    .target
+                    .as_ref()
+                    .map(|t| (&t.relation, &t.file, &t.symbol));
+                let group = groups
+                    .entry((row.kind, &row.file, &row.symbol, target))
+                    .or_default();
+                if prior {
+                    group.0.push(row);
+                } else {
+                    group.1.push(row);
+                }
+            }
+        }
+        let (mut added, mut removed, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+        for (before, after) in groups.into_values() {
+            if let ([a], [b]) = (before.as_slice(), after.as_slice()) {
+                changed.push(serde_json::json!({"before":a,"after":b}));
+            } else {
+                added.extend(after);
+                removed.extend(before);
+            }
+        }
+        Ok(serde_json::to_string(&serde_json::json!({
+            "status":"delta", "revision":self.revision, "since":old.revision,
+            "added":added, "removed":removed, "changed":changed
+        }))?)
+    }
+}

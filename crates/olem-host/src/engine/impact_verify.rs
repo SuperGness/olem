@@ -1,9 +1,13 @@
 use super::*;
+use olem_proto::SegmentedSemanticGraph;
 use olem_proto::file_meta::{FileMetaIdentity, extract_file_meta_identity};
 use olem_proto::impact_query::first_hop_callers;
 use std::sync::LazyLock;
 
 const SEMANTIC_FULL_LOAD_MAX_ITEMS: usize = 200_000;
+// Below this size the store also builds a compact recovery copy. Avoid
+// scheduling a second blocking task for such small snapshots.
+const PARALLEL_IMPACT_THRESHOLD: usize = 4_096;
 const SEMANTIC_MEM_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const INDEX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const INDEX_BATCH_FILES: usize = 128;
@@ -17,6 +21,15 @@ pub(super) struct ImpactGraph {
 }
 
 impl ImpactGraph {
+    fn build(snapshots: &[Arc<SemanticIndexSnapshot>]) -> Self {
+        Self {
+            inputs: snapshots.iter().map(Arc::downgrade).collect(),
+            graph: Arc::new(CsrSemanticGraph::from_snapshots(
+                snapshots.iter().map(Arc::as_ref),
+            )),
+        }
+    }
+
     fn matches(&self, snapshots: &[Arc<SemanticIndexSnapshot>]) -> bool {
         self.inputs.len() == snapshots.len()
             && self
@@ -277,16 +290,26 @@ fn parse_index_file(
 
 enum IndexRead {
     Empty,
+    Calls(Arc<SegmentedSemanticGraph>),
     Full(Arc<SemanticIndexSnapshot>),
     Projection(SemanticIndexSnapshot),
 }
 
 struct SemanticRefreshCtx<'a> {
+    calls: bool,
+    prebuild_csr: bool,
     canon_root: &'a Path,
     wt_id: &'a str,
     empty_hash: &'a str,
     symbols: &'a [String],
     paths: &'a [String],
+}
+
+struct SemanticInputs {
+    snapshots: Vec<Arc<SemanticIndexSnapshot>>,
+    prev_exports: Vec<ExportedSymbolSig>,
+    graphs: Vec<Arc<SegmentedSemanticGraph>>,
+    cross_language_hop_limit_reached: bool,
 }
 
 impl OlemEngine {
@@ -387,33 +410,25 @@ impl OlemEngine {
         &self,
         root: &Path,
     ) -> Result<(Vec<Arc<SemanticIndexSnapshot>>, Vec<ExportedSymbolSig>)> {
-        let (snapshots, prev_exports, _) =
-            self.prepare_impact_semantic_inputs(root, &[], &[]).await?;
-        Ok((snapshots, prev_exports))
+        let inputs = self
+            .prepare_impact_semantic_inputs(discover_repo(root), &[], &[], false)
+            .await?;
+        Ok((inputs.snapshots, inputs.prev_exports))
     }
 
     async fn prepare_impact_semantic_inputs(
         &self,
-        root: &Path,
+        wt: RepoIdentity,
         symbols: &[String],
         paths: &[String],
-    ) -> Result<(
-        Vec<Arc<SemanticIndexSnapshot>>,
-        Vec<ExportedSymbolSig>,
-        bool,
-    )> {
-        let (engine, root, symbols, paths) = (
-            self.clone(),
-            root.to_path_buf(),
-            symbols.to_vec(),
-            paths.to_vec(),
-        );
+        calls: bool,
+    ) -> Result<SemanticInputs> {
+        let (engine, symbols, paths) = (self.clone(), symbols.to_vec(), paths.to_vec());
         tokio::spawn(async move {
-            let wt = discover_repo(&root);
             let lock = weak_async_lock(&mut SEMANTIC_LOCKS.lock(), wt.worktree_id.as_str(), 0);
             let _guard = lock.lock().await;
             engine
-                .prepare_impact_semantic_inputs_locked(wt, &symbols, &paths)
+                .prepare_impact_semantic_inputs_locked(wt, &symbols, &paths, calls)
                 .await
         })
         .await?
@@ -441,6 +456,7 @@ impl OlemEngine {
             .unwrap_or_default()
         };
         let header = self.store.semantic_snapshot_header(id, lang).await;
+        let no_previous = matches!(header, Ok(None));
         if tree == ctx.empty_hash {
             let removed = if let Some((_, saved, _)) = header?
                 && saved != tree
@@ -486,36 +502,58 @@ impl OlemEngine {
             IndexRead::Full(snapshot)
         };
         let mut before_delta = None;
+        let read_graph = async || {
+            let graph = self
+                .store
+                .load_call_graph(id, lang, &cfg, &tree)
+                .await?
+                .with_context(|| {
+                    format!("stage=call_graph lang={lang} revision changed during query")
+                })?;
+            anyhow::Ok((IndexRead::Calls(graph), Vec::new()))
+        };
         if let Some((saved_cfg, saved_tree, size)) =
             semantic_read_or_miss(header, lang, "header", id)
             && saved_cfg == cfg
         {
             if saved_tree == tree {
-                if let Some(hit) = self
-                    .semantic_mem_cache
-                    .lock()
-                    .get_if(&key, |s| s.config_hash == cfg && s.tree_stamp == tree)
-                {
-                    return Ok((IndexRead::Full(hit), Vec::new()));
-                }
-                let large = size > SEMANTIC_FULL_LOAD_MAX_ITEMS;
-                if (large || !ctx.symbols.is_empty() || !ctx.paths.is_empty())
-                    && let Some(sub) =
-                        semantic_read_or_miss(project(Vec::new()).await, lang, "subgraph", id)
-                {
-                    return Ok((IndexRead::Projection(sub), Vec::new()));
-                }
-                if !large
-                    && let Some(hit) = semantic_read_or_miss(
-                        self.store.load_semantic_index(id, lang, &cfg, &tree).await,
+                if ctx.calls {
+                    if let Some(graph) = semantic_read_or_miss(
+                        self.store.load_call_graph(id, lang, &cfg, &tree).await,
                         lang,
-                        "load",
+                        "call_graph",
                         id,
-                    )
-                {
-                    return Ok((remember(Arc::new(hit)), Vec::new()));
+                    ) {
+                        return Ok((IndexRead::Calls(graph), Vec::new()));
+                    }
+                } else {
+                    if let Some(hit) = self
+                        .semantic_mem_cache
+                        .lock()
+                        .get_if(&key, |s| s.config_hash == cfg && s.tree_stamp == tree)
+                    {
+                        return Ok((IndexRead::Full(hit), Vec::new()));
+                    }
+                    let large = size > SEMANTIC_FULL_LOAD_MAX_ITEMS;
+                    if (large || !ctx.symbols.is_empty() || !ctx.paths.is_empty())
+                        && let Some(sub) =
+                            semantic_read_or_miss(project(Vec::new()).await, lang, "subgraph", id)
+                    {
+                        return Ok((IndexRead::Projection(sub), Vec::new()));
+                    }
+                    if !large
+                        && let Some(hit) = semantic_read_or_miss(
+                            self.store.load_semantic_index(id, lang, &cfg, &tree).await,
+                            lang,
+                            "load",
+                            id,
+                        )
+                    {
+                        return Ok((remember(Arc::new(hit)), Vec::new()));
+                    }
                 }
             } else if lang == "rust" {
+                let (cfg, tree) = (cfg.clone(), tree.clone());
                 let root = ctx.canon_root.to_path_buf();
                 let worktree_id = id.to_owned();
                 let delta = olem_proto::spawn_blocking_with_disk_io(move || {
@@ -542,6 +580,9 @@ impl OlemEngine {
                         id,
                     ) {
                         self.semantic_mem_cache.lock().remove(&key);
+                        if ctx.calls {
+                            return read_graph().await;
+                        }
                         if let Some(sub) =
                             semantic_read_or_miss(project(touched).await, lang, "subgraph", id)
                         {
@@ -555,6 +596,7 @@ impl OlemEngine {
         }
 
         let prior = match before_delta {
+            _ if ctx.calls || no_previous => Vec::new(),
             Some(exports) => exports,
             None => previous("previous_exports").await,
         };
@@ -566,11 +608,31 @@ impl OlemEngine {
             return Ok((IndexRead::Empty, prior));
         };
         let fresh = Arc::new(fresh);
-        let saved = self
-            .store
-            .save_semantic_index_shared(Arc::clone(&fresh))
-            .await;
-        if fresh.edges.len() + fresh.exports.len() <= SEMANTIC_FULL_LOAD_MAX_ITEMS {
+        let size = fresh.edges.len() + fresh.exports.len();
+        let save = self.store.save_semantic_index_shared(Arc::clone(&fresh));
+        // A single full snapshot is already the complete input to impact.
+        // Build its read-only CSR while the store encodes the file segments.
+        // Keep both tasks inside the refresh lock and await the write as usual.
+        let saved = if ctx.prebuild_csr
+            && size > PARALLEL_IMPACT_THRESHOLD
+            && size <= SEMANTIC_FULL_LOAD_MAX_ITEMS
+        {
+            let input = Arc::clone(&fresh);
+            let (saved, built) = tokio::join!(
+                save,
+                tokio::task::spawn_blocking(move || ImpactGraph::build(&[input]))
+            );
+            *self.impact_csr_cache.lock() = Some(built?);
+            saved
+        } else {
+            save.await
+        };
+        if ctx.calls {
+            saved?;
+            self.semantic_mem_cache.lock().remove(&key);
+            return read_graph().await;
+        }
+        if size <= SEMANTIC_FULL_LOAD_MAX_ITEMS {
             if let Err(err) = saved {
                 olem_proto::log_daemon_event(
                     "warn",
@@ -600,19 +662,36 @@ impl OlemEngine {
         wt: RepoIdentity,
         symbols: &[String],
         paths: &[String],
-    ) -> Result<(
-        Vec<Arc<SemanticIndexSnapshot>>,
-        Vec<ExportedSymbolSig>,
-        bool,
-    )> {
+        calls: bool,
+    ) -> Result<SemanticInputs> {
         let wt_id = wt.worktree_id;
         let root = wt.worktree_root.clone();
         let all = olem_proto::spawn_blocking_with_disk_io(move || AllSemanticStamps::load(&root))
             .await??;
+        let empty_hash = blake3::hash(b"").to_hex();
+        let prebuild_csr = !calls
+            && (!symbols.is_empty() || !paths.is_empty())
+            && [
+                &all.rust,
+                &all.ts,
+                &all.go,
+                &all.java,
+                &all.python,
+                &all.cpp,
+                &all.gdscript,
+                &all.php,
+                &all.scip,
+            ]
+            .iter()
+            .filter(|s| s.1 != empty_hash.as_str())
+            .count()
+                == 1;
         let ctx = SemanticRefreshCtx {
+            calls,
+            prebuild_csr,
             canon_root: &wt.worktree_root,
             wt_id: &wt_id,
-            empty_hash: &blake3::hash(b"").to_hex(),
+            empty_hash: &empty_hash,
             symbols,
             paths,
         };
@@ -627,10 +706,12 @@ impl OlemEngine {
         let mut snapshots = Vec::new();
         let mut prev_exports = Vec::new();
         let mut projected_langs = Vec::new();
+        let mut graphs = Vec::new();
         let mut append = |(read, exports): (IndexRead, Vec<ExportedSymbolSig>)| {
             prev_exports.extend(exports);
             match read {
                 IndexRead::Empty => {}
+                IndexRead::Calls(graph) => graphs.push(graph),
                 IndexRead::Full(data) => snapshots.push(data),
                 IndexRead::Projection(sub) => {
                     projected_langs.push(sub.lang.clone());
@@ -691,7 +772,12 @@ impl OlemEngine {
                 }
             }
         }
-        Ok((snapshots, prev_exports, cross_language_hop_limit_reached))
+        Ok(SemanticInputs {
+            snapshots,
+            prev_exports,
+            graphs,
+            cross_language_hop_limit_reached,
+        })
     }
 
     pub async fn impact(&self, req: ImpactRequest) -> Result<ImpactResponse> {
@@ -701,9 +787,43 @@ impl OlemEngine {
         );
         let root = self.resolve_root(req.worktree_root.as_ref())?;
         let wt = discover_repo(&root);
-        let (snapshots, prev_exports, cross_language_hop_limit_reached) = self
-            .prepare_impact_semantic_inputs(&root, &req.symbols, &req.paths)
+        req.validate_calls()?;
+        let worktree_id = wt.worktree_id.clone();
+        let SemanticInputs {
+            snapshots,
+            prev_exports,
+            graphs,
+            cross_language_hop_limit_reached,
+        } = self
+            .prepare_impact_semantic_inputs(
+                wt,
+                &req.symbols,
+                &req.paths,
+                req.calls.is_some() || req.changes.is_some(),
+            )
             .await?;
+        if let Some(scope) = req.changes {
+            return olem_proto::spawn_blocking_with_disk_io(move || {
+                Ok(ImpactResponse {
+                    revision: Some(Box::new(olem_proto::ChangeSnapshot::collect(
+                        &graphs, scope,
+                    )?)),
+                    ..Default::default()
+                })
+            })
+            .await?;
+        }
+        if req.calls.is_some() {
+            return olem_proto::spawn_blocking_with_disk_io(move || {
+                olem_graph::calls::query_calls(
+                    &root,
+                    graphs,
+                    &req,
+                    olem_firewall::redact_secrets_keep_lines,
+                )
+            })
+            .await?;
+        }
 
         let csr_cache = Arc::clone(&self.impact_csr_cache);
 
@@ -713,14 +833,10 @@ impl OlemEngine {
             {
                 Arc::clone(&cached.graph)
             } else {
-                let built = Arc::new(CsrSemanticGraph::from_snapshots(
-                    snapshots.iter().map(Arc::as_ref),
-                ));
-                *csr_cache.lock() = Some(ImpactGraph {
-                    inputs: snapshots.iter().map(Arc::downgrade).collect(),
-                    graph: Arc::clone(&built),
-                });
-                built
+                let built = ImpactGraph::build(&snapshots);
+                let graph = Arc::clone(&built.graph);
+                *csr_cache.lock() = Some(built);
+                graph
             };
             let resp = analyze_impact_shared_with_csr(
                 olem_graph::ImpactInput {
@@ -738,6 +854,10 @@ impl OlemEngine {
         })
         .await??;
         if cross_language_hop_limit_reached {
+            resp.analysis
+                .as_mut()
+                .unwrap()
+                .incomplete("cross_language_hop_limit");
             resp.warnings.push(
                 "cross-language second-hop caller lookup skipped because more than 1024 caller pairs were found"
                     .into(),
@@ -750,9 +870,11 @@ impl OlemEngine {
                     "path '{p}' is not a regular file; callers/tests below are name-based matches only"
                 )),
                 Ok(_) => {}
-                Err(_) => resp.warnings.push(format!(
+                Err(_) => {
+                    resp.analysis.as_mut().unwrap().incomplete("path_not_found");
+                    resp.warnings.push(format!(
                     "path '{p}' not found in workspace; callers/tests below are name-based matches only"
-                )),
+                ))},
             }
         }
         if let Some(line) = req.line
@@ -796,7 +918,7 @@ impl OlemEngine {
         let raw_hints = self
             .store
             .query_fix_clues(
-                Some(wt.worktree_id.clone()),
+                Some(worktree_id.clone()),
                 query_syms.into_iter().collect(),
                 query_files.into_iter().collect(),
                 req.error_hint.clone(),
@@ -808,7 +930,7 @@ impl OlemEngine {
                 olem_proto::log_daemon_event(
                     "warn",
                     "impact_history_query_failed",
-                    &format!("worktree={} error={}", wt.worktree_id, truncate_chars(&detail, 200, "…")),
+                    &format!("worktree={} error={}", worktree_id, truncate_chars(&detail, 200, "…")),
                 );
                 resp.warnings.push("historical hints unavailable: check the local store (impact_history_query_failed)".into());
                 Vec::new()

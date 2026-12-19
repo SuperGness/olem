@@ -322,7 +322,7 @@ fn strict_workflow(host: &str, mode: OlemMode, global: bool) -> String {
                 ""
             } else {
                 r#"
-- **Signature/schema change**: `mcp_olem_olem_olem_impact` first (attaches 1-hop & 2-hop callers + `rev` slices -> edit full slices (`1-N/N`) directly via `mcp_olem_olem_olem_apply` without re-reading; skip follow-up `olem_explore` only when the response header confirms exhaustive 0-reference coverage; co-edit `Git Co-Changes` if fields/schema changed). Lazy `olem_code_mode` via `call_mcp_tool`."#
+- **Signature/schema change**: `mcp_olem_olem_olem_impact` first (attaches 1-hop & 2-hop callers + `rev` slices -> edit full slices (`1-N/N`) directly via `mcp_olem_olem_olem_apply` without re-reading; check dynamic or unresolved uses via `olem_explore` before removing a symbol; co-edit `Git Co-Changes` if fields/schema changed). Lazy `olem_code_mode` via `call_mcp_tool`."#
             };
             format!(
                 r#"## Olem Workflow (Antigravity, mode={mode_name}, v{version})

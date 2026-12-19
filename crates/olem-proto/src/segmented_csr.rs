@@ -1187,6 +1187,58 @@ impl SegmentedSemanticGraph {
         })
     }
 
+    /// Borrow live per-file rows. Outgoing calls already share a source segment.
+    pub fn visit_sources(
+        &self,
+        file: Option<&str>,
+        mut visit: impl FnMut(&StringArena, &[CompactExport], &[CompactEdge]),
+    ) {
+        let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
+        let mut read = |seg: &LoadedSegment| visit(&g.arena, &seg.exports, &seg.edges);
+        if let Some(path) = file {
+            if let Some(id) = g.arena.lookup_file_id(path)
+                && let Some(Some(seq)) = self.file_to_seq.get(id as usize)
+                && let Some(Some(seg)) = self.seg_by_seq.get(*seq as usize)
+            {
+                read(seg);
+            }
+        } else {
+            for seg in self.seg_by_seq.iter().flatten() {
+                read(seg);
+            }
+        }
+    }
+
+    pub fn visit_incoming(
+        &self,
+        file: &str,
+        tail: &str,
+        mut visit: impl FnMut(&StringArena, CompactEdge) -> bool,
+    ) {
+        let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
+        let by_name = self.rev_tail_edges(&g.arena, tail);
+        let resolved = g
+            .arena
+            .lookup_file_id(file)
+            .map_or(&[][..], |id| self.rev_file_edges(id));
+        let unknown = g
+            .arena
+            .lookup_file_id("")
+            .map_or(&[][..], |id| self.rev_file_edges(id));
+        let lists = if by_name.len() < resolved.len() + unknown.len() {
+            [by_name, &[][..]]
+        } else {
+            [resolved, unknown]
+        };
+        for &key in lists.into_iter().flatten() {
+            let e = self.edge_at(key);
+            let path = g.arena.file_str(e.to_file);
+            if (path.is_empty() || path == file) && !visit(&g.arena, e) {
+                break;
+            }
+        }
+    }
+
     pub fn all_exports(&self) -> Vec<ExportedSymbolSig> {
         let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
         let arena = &g.arena;

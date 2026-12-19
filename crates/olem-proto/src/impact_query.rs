@@ -60,7 +60,7 @@ impl<'a> SymbolQueries<'a> {
     }
 
     pub fn insert_trait_target(&mut self, symbol: &'a str) {
-        if let Some((prefix, _)) = symbol.rsplit_once("::") {
+        if let Some((prefix, _)) = symbol.rsplit_once("::").or_else(|| symbol.rsplit_once('.')) {
             let tail = prefix.rsplit("::").next().unwrap_or(prefix).trim();
             if !tail.is_empty() {
                 self.insert(tail);
@@ -138,6 +138,7 @@ pub(crate) fn trait_keys<'g, K: Copy + 'g>(
 pub struct FirstHop<'a> {
     pub files: BTreeSet<&'a str>,
     pub symbols: BTreeSet<&'a str>,
+    pub definitions: Vec<&'a crate::CompactExport>,
     pub edges: Vec<u32>,
 }
 
@@ -156,6 +157,7 @@ pub fn first_hop<'a>(
     let mut edges = Vec::new();
     let paths_only = queries.is_empty() && !paths.is_empty();
     let mut exports = SymbolQueries::default();
+    let mut definitions = Vec::new();
     for exp in &csr.exports {
         let file = csr.arena.file_str(exp.file);
         let symbol = csr.arena.sym_str(exp.sym);
@@ -164,6 +166,8 @@ pub fn first_hop<'a>(
             symbols.insert(symbol);
             if paths_only {
                 exports.insert(symbol);
+            } else {
+                definitions.push(exp);
             }
         }
     }
@@ -195,7 +199,8 @@ pub fn first_hop<'a>(
                 if !file.is_empty() {
                     files.insert(file);
                 }
-                if in_scope(file) {
+                // Resolved files passed the scope check above.
+                if !file.is_empty() || in_scope(file) {
                     symbols.insert(symbol);
                 }
             }
@@ -205,6 +210,7 @@ pub fn first_hop<'a>(
     FirstHop {
         files,
         symbols,
+        definitions,
         edges,
     }
 }

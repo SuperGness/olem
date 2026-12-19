@@ -211,6 +211,7 @@ pub(crate) fn failure_response(
 ) -> CodeModeResponse {
     let end = message.floor_char_boundary(MAX_ERROR_BYTES);
     CodeModeResponse {
+        revision: None,
         status,
         output: String::new(),
         truncated: end < message.len(),
@@ -284,6 +285,8 @@ pub struct WorkerEnvelope {
 }
 
 struct SdkBridge {
+    previous_revision: Option<Box<olem_proto::ChangeSnapshot>>,
+    pending_revision: Mutex<Option<Box<olem_proto::ChangeSnapshot>>>,
     worktree_root: PathBuf,
     daemon_socket: Option<PathBuf>,
     db_path: Option<PathBuf>,
@@ -511,31 +514,177 @@ impl SdkBridge {
         self.explore_req(req)
     }
 
-    fn callers_json(&self, arg_json: &str) -> Result<String> {
+    fn callers_json(&self, method: &str, arg_json: &str, options: Option<&str>) -> Result<String> {
         self.bump_call()?;
         let mut val: serde_json::Value = serde_json::from_str(arg_json)?;
-        let req = if let Some(sym) = val.as_str() {
-            ImpactRequest {
-                worktree_root: Some(self.worktree_root.clone()),
-                symbols: vec![sym.to_string()],
-                ..Default::default()
+        if let Some(symbol) = val.as_str() {
+            val = serde_json::json!({"symbol":symbol});
+        }
+        let args = val
+            .as_object_mut()
+            .context("expected a symbol or call query")?;
+        if let Some(raw) = options {
+            let extra: serde_json::Map<String, serde_json::Value> = serde_json::from_str(raw)?;
+            for (key, value) in extra {
+                anyhow::ensure!(!args.contains_key(&key), "duplicate call option {key}");
+                args.insert(key, value);
             }
+        }
+        if method == "callPath" {
+            take_alias(args, "symbol", "from");
+            take_alias(args, "file", "fromFile");
+            take_alias(args, "symbol_id", "fromId");
+            anyhow::ensure!(
+                args.contains_key("to") || args.contains_key("toId") || args.contains_key("to_id"),
+                "callPath needs a destination"
+            );
+        }
+        normalize_sandbox_impact_value(&mut val);
+        let args = val.as_object_mut().unwrap();
+        let tests = if method == "tests" {
+            let expand = args
+                .remove("expand")
+                .map(serde_json::from_value::<bool>)
+                .transpose()?
+                .unwrap_or(false);
+            let limit = args
+                .remove("limit")
+                .map(serde_json::from_value::<usize>)
+                .transpose()?;
+            Some((expand, limit))
         } else {
-            normalize_sandbox_impact_value(&mut val);
-            let mut ir: ImpactRequest = serde_json::from_value(val)?;
-            ir.worktree_root = Some(self.worktree_root.clone());
-            ir.run_checks = false; // Code Mode SDK is strictly read-only!
-            ir
+            None
         };
+        let mut call = serde_json::Map::new();
+        for key in [
+            "depth",
+            "direction",
+            "limit",
+            "scope",
+            "includeTests",
+            "includeGenerated",
+            "includeDependencies",
+            "includeReferences",
+            "includeSource",
+            "includeContracts",
+            "include_references",
+            "include_source",
+            "include_contracts",
+            "format",
+            "maxTokens",
+            "max_tokens",
+            "include_tests",
+            "include_generated",
+            "include_dependencies",
+            "signature",
+            "symbolId",
+            "symbol_id",
+            "to",
+            "toFile",
+            "toId",
+            "toSignature",
+            "to_file",
+            "to_id",
+            "to_signature",
+        ] {
+            if let Some(v) = args.remove(key) {
+                call.insert(key.into(), v);
+            }
+        }
+        let compact = args
+            .remove("compact")
+            .map(serde_json::from_value::<bool>)
+            .transpose()?
+            .unwrap_or(false);
+        if tests.is_some() {
+            anyhow::ensure!(
+                call.is_empty() && !compact && !args.contains_key("calls"),
+                "tests accepts impact selectors, expand and limit"
+            );
+        } else if method != "callers" || !call.is_empty() || compact {
+            call.insert("compact".into(), compact.into());
+            if method != "callChain" {
+                let direction = if method == "callers" {
+                    "callers"
+                } else {
+                    "callees"
+                };
+                anyhow::ensure!(
+                    call.get("direction").is_none_or(|v| v == direction),
+                    "use callChain to select a direction"
+                );
+                call.insert("direction".into(), direction.into());
+            } else {
+                call.entry("direction").or_insert("both".into());
+            }
+            call.entry("depth").or_insert(
+                match method {
+                    "callPath" => 8,
+                    "callChain" => 3,
+                    _ => 1,
+                }
+                .into(),
+            );
+            anyhow::ensure!(!args.contains_key("calls"), "duplicate call options");
+            args.insert("calls".into(), call.into());
+        }
+        let mut req: ImpactRequest = serde_json::from_value(val)?;
+        anyhow::ensure!(
+            req.changes.is_none(),
+            "use olem.changes for a revision query"
+        );
+        req.worktree_root = Some(self.worktree_root.clone());
+        req.run_checks = false;
+        req.validate_calls()?;
 
         if self.daemon_socket.is_some() {
+            let query = req.calls.clone();
             match self.send_daemon(&DaemonRequest::Impact(req))? {
-                DaemonResponse::Impact(resp) => return Ok(serde_json::to_string(&resp)?),
+                DaemonResponse::Impact(mut resp) => {
+                    if let Some(q) = query {
+                        return resp.call_json(usize::MAX, &q);
+                    }
+                    if let Some((expand, limit)) = tests {
+                        return olem_graph::related_tests(&resp, expand, limit);
+                    }
+                    return Ok(serde_json::to_string(&resp)?);
+                }
                 DaemonResponse::Error { message } => anyhow::bail!("{message}"),
                 other => anyhow::bail!("unexpected daemon response: {other:?}"),
             }
         }
 
+        let snaps = self.local_snapshots()?;
+        if let Some(query) = &req.calls {
+            let csr = olem_proto::CsrSemanticGraph::from_snapshots(&snaps);
+            let graph = Arc::new(olem_proto::SegmentedSemanticGraph::from_legacy_csr(&csr));
+            return olem_graph::calls::query_calls(
+                &self.worktree_root,
+                vec![graph],
+                &req,
+                olem_firewall::redact_secrets_keep_lines,
+            )?
+            .call_json(usize::MAX, query);
+        }
+        let mut resp = analyze_impact(ImpactInput {
+            worktree_root: &self.worktree_root,
+            snapshots: &snaps,
+            prev_exports: &[],
+            symbols: &req.symbols,
+            paths: &req.paths,
+            line: req.line,
+            var: req.var.as_deref(),
+        })?;
+        if let Some((expand, limit)) = tests {
+            return olem_graph::related_tests(&resp, expand, limit);
+        }
+        if let Some(ref mut sl) = resp.slice {
+            redact_slice_lines(sl);
+        }
+        Ok(serde_json::to_string(&resp)?)
+    }
+
+    fn local_snapshots(&self) -> Result<Vec<olem_proto::SemanticIndexSnapshot>> {
         let wt = discover_repo(&self.worktree_root);
         let mut snaps = Vec::new();
         type WorktreeIndexer =
@@ -562,19 +711,60 @@ impl SdkBridge {
             snaps.push(scip);
         }
         self.check_deadline()?;
-        let mut resp = analyze_impact(ImpactInput {
-            worktree_root: &self.worktree_root,
-            snapshots: &snaps,
-            prev_exports: &[],
-            symbols: &req.symbols,
-            paths: &req.paths,
-            line: req.line,
-            var: req.var.as_deref(),
-        })?;
-        if let Some(ref mut sl) = resp.slice {
-            redact_slice_lines(sl);
+        Ok(snaps)
+    }
+
+    fn changes_json(&self, raw: &str) -> Result<String> {
+        self.bump_call()?;
+        let mut options: serde_json::Map<String, serde_json::Value> = serde_json::from_str(raw)?;
+        let since = options
+            .remove("since")
+            .map(serde_json::from_value::<String>)
+            .transpose()?;
+        let mut scope: olem_proto::ChangeScope = serde_json::from_value(options.into())?;
+        let mut pending = self.pending_revision.lock();
+        let previous = if let Some(id) = since {
+            let Some(view) = pending
+                .as_deref()
+                .or(self.previous_revision.as_deref())
+                .filter(|view| id == "previous_revision" || id == view.revision)
+            else {
+                return Ok(r#"{"status":"expired"}"#.into());
+            };
+            if scope.paths.is_empty() {
+                scope.paths.clone_from(&view.scope.paths);
+            }
+            if scope.include.is_empty() {
+                scope.include.clone_from(&view.scope.include);
+            }
+            Some(view)
+        } else {
+            None
+        };
+        scope.normalize()?;
+        if previous.is_some_and(|view| view.scope != scope) {
+            return Ok(r#"{"status":"scope_mismatch"}"#.into());
         }
-        Ok(serde_json::to_string(&resp)?)
+        let current = if self.daemon_socket.is_some() {
+            let request = ImpactRequest {
+                worktree_root: Some(self.worktree_root.clone()),
+                changes: Some(scope),
+                ..Default::default()
+            };
+            match self.send_daemon(&DaemonRequest::Impact(request))? {
+                DaemonResponse::Impact(resp) => resp.revision.context("missing change snapshot")?,
+                DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+                other => anyhow::bail!("unexpected daemon response: {other:?}"),
+            }
+        } else {
+            let snaps = self.local_snapshots()?;
+            let csr = olem_proto::CsrSemanticGraph::from_snapshots(&snaps);
+            let graph = Arc::new(olem_proto::SegmentedSemanticGraph::from_legacy_csr(&csr));
+            Box::new(olem_proto::ChangeSnapshot::collect(&[graph], scope)?)
+        };
+        let output = current.report(previous)?;
+        *pending = Some(current);
+        Ok(output)
     }
 
     fn slice_json(&self, path: &str, line: usize, var: Option<String>) -> Result<String> {
@@ -918,6 +1108,8 @@ fn execute_worker_envelope_at(
 
     let counters = JsQuotaCounters::new(js_quota, managed_quota);
     let bridge = Arc::new(SdkBridge {
+        previous_revision: envelope.request.previous_revision,
+        pending_revision: Mutex::default(),
         worktree_root: envelope.worktree_root,
         daemon_socket: envelope.daemon_socket,
         db_path: envelope.db_path,
@@ -948,6 +1140,7 @@ fn execute_worker_envelope_at(
     };
     // Measure RSS before dropping the retained native allocations.
     let mut response = CodeModeResponse {
+        revision: bridge.pending_revision.lock().take(),
         status,
         output,
         truncated,
@@ -1172,7 +1365,28 @@ fn install_readonly_sdk<'js>(
         })
     };
     olem.set("outline", json_call(SdkBridge::outline_json))?;
-    olem.set("callers", json_call(SdkBridge::callers_json))?;
+    let b = Arc::clone(bridge);
+    olem.set(
+        "changes",
+        Func::from(move |ctx: Ctx<'js>, arg: Value<'js>| {
+            let raw = value_to_json_string(&ctx, arg)?;
+            sdk_result(&ctx, b.changes_json(&raw))
+        }),
+    )?;
+
+    for method in ["callers", "callees", "callChain", "callPath", "tests"] {
+        let b = Arc::clone(bridge);
+        olem.set(
+            method,
+            Func::from(
+                move |ctx: Ctx<'js>, arg: Value<'js>, opts: Opt<Value<'js>>| {
+                    let raw = value_to_json_string(&ctx, arg)?;
+                    let opts = opts.0.map(|v| value_to_json_string(&ctx, v)).transpose()?;
+                    sdk_result(&ctx, b.callers_json(method, &raw, opts.as_deref()))
+                },
+            ),
+        )?;
+    }
 
     let b = Arc::clone(bridge);
     olem.set(

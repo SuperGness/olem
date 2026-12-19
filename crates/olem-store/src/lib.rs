@@ -1391,6 +1391,23 @@ impl StoreHandle {
         .await
     }
 
+    /// Pin exactly the revision selected by the host for the whole traversal.
+    pub async fn load_call_graph(
+        &self,
+        worktree: &str,
+        lang: &str,
+        config: &str,
+        tree: &str,
+    ) -> Result<Option<Arc<SegmentedSemanticGraph>>> {
+        self.read_semantic(
+            worktree.into(),
+            lang.into(),
+            Some((config.into(), tree.into())),
+            |entry| entry.graph,
+        )
+        .await
+    }
+
     pub async fn query_semantic_impact_subgraph(
         &self,
         worktree_id: impl Into<String>,

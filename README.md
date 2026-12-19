@@ -110,6 +110,68 @@
 | `olem_verify` | 全部模式 | 快照隔离测试验证 | 基于 APFS `clonefile` / Linux `reflink` 快照与 Seatbelt / Landlock 写围栏运行测试；失败时附加 `≤ 1.5 KB` DAP 栈帧快照；`ultra` 模式追加变异测试（cargo 项目合并为一次插桩编译） |
 | `olem_code_mode` | `full` / `ultra` | TypeScript 只读编排 | 基于 Tree-sitter 擦除类型后在独立 QuickJS Worker 进程中调用只读 `olem.*` SDK，单次往返完成多步复杂查询（`64 MB` JS 堆上限、`500 ms` 协作式中断） |
 
+### 查询调用关系
+
+`olem.callers("PaymentService.pay")` 和 `olem_impact` 默认仍返回两层影响分析，包括引用、关联测试和历史共变。只查调用关系时，可以在 Code Mode 中使用以下写法。每行都是一条独立查询，执行时用 `return` 返回所需结果。
+
+```ts
+olem.callers("PaymentService.pay", { file: "src/payments.ts", depth: 1 })
+olem.callees("OrderService.create")
+olem.callChain("OrderService.create", { direction: "both", depth: 3, includeTests: false })
+olem.callPath({ from: "OrderController.create", to: "PaymentService.pay", depth: 8 })
+```
+
+MCP 的 `olem_impact` 接受同样的查询。下面的请求从一个定义出发，沿调用方向寻找一条最短路径。
+
+```json
+{"symbols":["OrderController.create"],"paths":["src/controller.ts"],"calls":{"direction":"callees","depth":8,"to":"PaymentService.pay"}}
+```
+
+- `file` 或 `paths` 限定起点定义，`toFile` 限定终点。用 `scope: ["src", "lib"]` 限制整条链的范围。可将 `includeTests`、`includeGenerated`、`includeDependencies` 设为 `false`，按路径排除测试、生成代码或依赖目录。
+- `callers` 和 `callees` 分别向上、向下查询。`both` 从同一起点分别向两个方向查找。深度范围为 1 到 16，单向查询默认 1 层，`callChain` 默认 3 层，`callPath` 默认 8 层。`limit` 限制返回数量，默认 64，最大 512。
+- `analysis.targets` 记录符号定位状态。出现 `ambiguous` 时，查看候选的文件、行号和签名，用 `olem.callees({ symbolId: id })` 或 `signature` 精确选择本次索引中的定义。路径查询也可用 `fromId` 和 `toId`。
+- `edges` 按层级或路径顺序返回调用位置和来源。导入、普通引用和历史共变不会形成调用路径。动态候选单独列在 `candidates` 中。路径查询返回 `path_found`，若搜索受限且未找到路径，则不提供否定结论。
+- `analysis.scan_complete` 只说明指定范围内的静态索引查询是否完成。请同时查看 `scope_limited`、`truncated` 和 `unresolved_reasons`。即使没有返回调用，运行时注入、反射或动态下标仍可能引用目标。删除符号前应核对这些用法。
+
+### 控制输出和查看测试依据
+
+```ts
+return olem.callers("OrderService.create", {
+  depth: 2, compact: true, includeTests: false, maxTokens: 800
+})
+```
+
+- `format` 可选 `normal`、`compact`、`detailed`。`compact: true` 等同于精简格式，`from` 和 `to` 依次列出符号、文件、行号。`hop: 1` 是直接调用，更大的值表示间接调用。
+- 详细格式默认附带脱敏后的调用行。`includeSource` 可显式开关源码。`includeReferences: true` 单列 `references`，不会沿普通引用继续遍历。
+- `maxTokens` 按每个 Token 约 4 字节估算。超出预算时保留分析状态和计数，标记 `truncated`。如果连元数据也放不下，查询会提示缩小范围。Code Mode 的整个脚本另受 `max_output_bytes` 限制。
+- `return olem.tests("OrderService.create")` 按直接调用、间接调用、依赖、历史共变、名称匹配排序。同一文件合并依据，按最强依据计数。默认最多展示前 16 个有调用或依赖证据的测试，`counts` 包含全部分组，`omitted` 是未展示的数量。使用第二个参数 `{expand: true}` 展开全部，或用 `limit` 指定上限。推荐结果不会自动执行。
+
+### 会话内的结构差异
+
+首次在 Code Mode 中执行 `return olem.changes({paths: ["src/orders.ts"]})`，保存响应中的 `revision`。修改文件后，在同一 MCP 会话中执行下一次查询。
+
+```ts
+return olem.changes({ since: "previous_revision" })
+```
+
+也可以把 `since` 换为上次返回的版本标识。首次查询可用 `include: ["symbols", "calls", "dependencies"]` 选择索引中的定义签名、从选定文件发出的调用和其他依赖。后续省略条件会沿用上次的范围。`added`、`removed` 和 `changed` 只描述索引结构和位置的变化，不比较完整函数体。
+
+会话仅保留最近一次成功返回版本标识且未截断的结果。索引刷新不会替换它。跨工作区、会话重启或版本被替换后返回 `expired`，更改查询范围返回 `scope_mismatch`。单个版本最多包含 512 条记录和 64 KiB 数据，超限时请按文件或目录拆分查询。
+
+### 跨进程关联
+
+```ts
+return olem.callPath({from: "checkout", to: "load_order", includeContracts: true})
+```
+
+仅在请求时解析 JavaScript 和 TypeScript 中可静态识别的相对地址 `fetch`、Axios 请求，按方法和路径模板匹配 Python FastAPI 或 Flask 路由。OpenAPI JSON 可提供 `operationId`。外部绝对网址不会自动关联本地路由。同一路由匹配多个处理函数时只列出候选。跨进程关联保留 `contract:` 证据，计入 `analysis.contract_links`，不会增加精确调用数。
+
+消息队列、事件或 RPC 可在根目录 `olem.contracts.json` 中显式指定调用位置和接收端定义。两端都必须能在工作区源码中定位。
+
+```json
+{"contracts":[{"name":"queue:orders","from":{"file":"producer.ts","symbol":"publishOrder","line":4},"to":{"file":"consumer.py","symbol":"process_order"}}]}
+```
+
 ### 上下文防火墙 (`olem-firewall`)
 
 - **敏感资产阻断与全链路脱敏**：默认阻断 `.env*`、SSH/TLS 私钥等高危文件进入上下文；实时识别并掩码响应文本及 `olem exec` 本地失败日志中的 API Key、Bearer Token 与各类密钥。
