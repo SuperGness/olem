@@ -44,7 +44,7 @@ import qrcode, pytest
 class TestAccountIdentity(unittest.TestCase):
     def test_account_identity(self):
         env = Path(sys.prefix)
-        role = Path('role.txt').read_text()
+        role = Path(__file__).with_name('role.txt').read_text()
         self.assertEqual((env / 'role.txt').read_text(), role)
         self.assertTrue(env.samefile(os.environ['VIRTUAL_ENV']))
         self.assertTrue(Path(qrcode.__file__).is_relative_to(env))
@@ -57,6 +57,8 @@ class TestAccountIdentity(unittest.TestCase):
             self.assertIsNone(importlib.util.find_spec('telethon'))
         child = subprocess.check_output([shutil.which('python'),'-c','import sys,qrcode; print(sys.prefix)'],text=True).strip()
         self.assertTrue(env.samefile(child))
+        nested = subprocess.check_output(['cmd.exe','/d','/c','python -c "import sys,qrcode; print(sys.prefix)"'],text=True).strip()
+        self.assertTrue(env.samefile(nested))
     def test_qrcode(self):
         qr = qrcode.QRCode()
         qr.add_data('example')
@@ -79,7 +81,16 @@ class TestAccountIdentity(unittest.TestCase):
             assert_eq!(result.executed_test_count, Some(2), "{}", result.output);
         }
     }
+    let absolute = format!(
+        r#""{}" -q "sub project\test_account_identity.py" && python -m pytest -q test_account_identity.py"#,
+        api.join(".venv/Scripts/pytest.exe").display()
+    );
     for (command, count) in [
+        (absolute.as_str(), 4),
+        (
+            r#"python -m pytest -q test_account_identity.py && "sub project\.venv\Scripts\pytest.exe" -q "sub project\test_account_identity.py""#,
+            4,
+        ),
         (r"python.exe -m unittest test_account_identity.py", 2),
         (
             r".venv\Scripts\python.exe -m unittest test_account_identity.py",

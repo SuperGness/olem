@@ -267,7 +267,9 @@ fn visit_programs(
         };
         let arg = arg.trim();
         let arg = if cfg!(windows) {
-            arg.strip_prefix("/d ").unwrap_or(arg)
+            arg.split_once(char::is_whitespace)
+                .filter(|(flag, _)| flag.eq_ignore_ascii_case("/d"))
+                .map_or(arg, |(_, dir)| dir)
         } else {
             arg.strip_prefix("-- ").unwrap_or(arg)
         };
@@ -285,30 +287,39 @@ fn visit_programs(
     }
 }
 
+// A caller can name another project's interpreter without changing directory.
+// Resolve the bin directory, never the executable symlink to the base Python.
+fn workspace_program(root: &Path, cwd: &Path, word: &str) -> Option<(PathBuf, &'static str)> {
+    let path = literal_path(word);
+    let (name, _) = python_name(path.file_name()?.to_str()?, cfg!(windows))?;
+    let dir = path.parent()?;
+    if !olem_proto::paths_eq_platform(Path::new(dir.file_name()?), Path::new(BIN)) {
+        return None;
+    }
+    let bin = olem_proto::try_normalize_canon_path(&cwd.join(dir)).ok()?;
+    (bin.starts_with(root)
+        && bin.parent()?.join("pyvenv.cfg").is_file()
+        && executable(&bin, name).is_file())
+    .then_some((bin, name))
+}
+
 pub(super) fn explicit_commands(root: &Path, request: &VerifyRequest) -> Vec<String> {
     let mut commands = request.commands.clone();
     for cmd in &mut commands {
         let mut edits = Vec::new();
         visit_programs(root, cmd, |cwd, range| {
-            let Some((name, dir)) = python_name(&cmd[range.clone()], cfg!(windows)) else {
-                return;
-            };
-            let bin = match dir {
-                Some(dir) => {
+            let word = &cmd[range.clone()];
+            let selected = match python_name(word, cfg!(windows)) {
+                Some((name, None)) => venv_bin(cwd, root, request).map(|bin| (bin, name)),
+                Some((name, Some(dir))) => {
                     let bin = cwd.join(dir).join(BIN);
-                    if !executable(&bin, name).is_file() {
-                        return;
-                    }
-                    bin
+                    executable(&bin, name).is_file().then_some((bin, name))
                 }
-                None => {
-                    let Some(bin) = venv_bin(cwd, root, request) else {
-                        return;
-                    };
-                    bin
-                }
+                None => workspace_program(root, cwd, word),
             };
-            edits.push((range, program(&bin, name)));
+            if let Some((bin, name)) = selected {
+                edits.push((range, program(&bin, name)));
+            }
         });
         for (range, resolved) in edits.into_iter().rev() {
             cmd.replace_range(range, &resolved);
@@ -676,25 +687,21 @@ pub(super) fn allow_environment(
     workspace: &Path,
     commands: &[String],
 ) {
-    let first = spec.python_bins.len();
     for cmd in commands {
         visit_programs(root, cmd, |cwd, range| {
             let word = &cmd[range];
-            for bin in venv_bins(cwd, workspace, &spec.client_env) {
-                if spec.python_bins.contains(&bin) || !is_program(word, &bin) {
-                    continue;
-                }
-                let dir = bin.parent().unwrap();
-                if dir.join("pyvenv.cfg").is_file() {
-                    spec.python_bins.push(bin);
-                    break;
-                }
+            let bin = venv_bins(cwd, workspace, &spec.client_env)
+                .find(|bin| is_program(word, bin))
+                .or_else(|| workspace_program(workspace, cwd, word).map(|(bin, _)| bin));
+            if let Some(bin) = bin
+                && !spec.python_bins.contains(&bin)
+                && bin.parent().unwrap().join("pyvenv.cfg").is_file()
+            {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                spec.allow_read_directory(bin.parent().unwrap());
+                spec.python_bins.push(bin);
             }
         });
-    }
-    for i in first..spec.python_bins.len() {
-        let bin = spec.python_bins[i].clone();
-        spec.allow_read_directory(bin.parent().unwrap());
     }
 }
 

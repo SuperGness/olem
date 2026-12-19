@@ -411,17 +411,34 @@ assert not Path(".venv").exists()
     create_venvs(dir.path(), &[".venv", "sub project/.venv"]);
     fs::write(dir.path().join(".venv/label"), "root").unwrap();
     fs::write(dir.path().join("sub project/.venv/label"), "sub").unwrap();
-    let command = r#"python probe.py root && cd "sub project" && python probe.py sub && cd .. && python probe.py root"#;
-    let req = VerifyRequest {
-        commands: vec![command.to_owned()],
-        ..Default::default()
+    let relative = if cfg!(windows) {
+        r"sub project\.venv\Scripts\python.exe"
+    } else {
+        "sub project/.venv/bin/python"
     };
-    let result = run_verify(dir.path(), &req, None).await.unwrap();
-    assert!(
-        result.passed && result.snapshot_isolated,
-        "{}",
-        result.output
-    );
+    let absolute = dir.path().join(relative);
+    let cd = if cfg!(windows) { "CD /D" } else { "cd" };
+    for command in [
+        format!(
+            r#"python probe.py root && {cd} "sub project" && python probe.py sub && cd .. && python probe.py root"#
+        ),
+        format!(r#"python probe.py root && "{relative}" probe.py sub && python probe.py root"#),
+        format!(
+            r#""{}" probe.py sub && python probe.py root"#,
+            absolute.display()
+        ),
+    ] {
+        let req = VerifyRequest {
+            commands: vec![command],
+            ..Default::default()
+        };
+        let result = run_verify(dir.path(), &req, None).await.unwrap();
+        assert!(
+            result.passed && result.snapshot_isolated,
+            "{}",
+            result.output
+        );
+    }
 }
 
 #[cfg(windows)]

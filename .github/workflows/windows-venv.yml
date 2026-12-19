@@ -32,3 +32,8 @@ jobs:
       - name: Run Windows verifier unit tests
         if: always()
         run: cargo test --locked -p olem-verify --lib
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Check real virtual environments again on Python 3.11
+        run: cargo test --locked -p olem-verify --test python -- real_venv windows_python_chain repeated_runner_totals

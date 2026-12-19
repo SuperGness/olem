@@ -1835,6 +1835,7 @@ pub(crate) struct SandboxSpec {
     python_bins: Vec<PathBuf>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl SandboxSpec {
     fn allow_read_directory(&mut self, path: &Path) {
         let canon = olem_proto::normalize_canon_path(path);
@@ -3555,6 +3556,7 @@ fn build_cargo_metadata_sandbox_and_cmd(
         request.client_env.get("HOME").map(String::as_str),
     );
     spec.client_env = request.client_env.clone();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if same_root {
         spec.allow_read_directory(orig_root);
     }
@@ -5969,6 +5971,8 @@ fn set_file_modified_preserving_readonly(
     #[cfg(windows)]
     if permissions.readonly() {
         let mut writable = permissions.clone();
+        // This block only clears the Windows read-only attribute.
+        #[allow(clippy::permissions_set_readonly_false)]
         writable.set_readonly(false);
         fs::set_permissions(dst, writable)?;
     }
