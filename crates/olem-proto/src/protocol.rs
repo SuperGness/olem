@@ -1728,3 +1728,17 @@ mod file_edit_inference_tests {
         }
     }
 }
+
+impl VerifyResponse {
+    pub fn status(&self) -> VerifyStatus {
+        if self.tainted_by_concurrent_edit {
+            VerifyStatus::TaintedByConcurrentEdit
+        } else if self.passed {
+            VerifyStatus::Passed
+        } else if self.zero_tests_executed {
+            VerifyStatus::UncoveredZeroTests
+        } else {
+            VerifyStatus::Failed
+        }
+    }
+}

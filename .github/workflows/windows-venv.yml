@@ -1,0 +1,28 @@
+name: Windows Python verification
+on:
+  push:
+    branches: [codex/windows-venv-20261219]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTUP_TOOLCHAIN: "1.96.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.96.0"
+      - name: Run real virtual environments through the Windows verifier
+        run: cargo test --locked -p olem-verify --test python -- real_venv --nocapture
+      - name: Run all Python verification tests
+        if: always()
+        run: cargo test --locked -p olem-verify --test python -- --skip real_venv

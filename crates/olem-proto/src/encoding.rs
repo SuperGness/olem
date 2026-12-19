@@ -4,6 +4,44 @@ use std::borrow::Cow;
 use std::io::Read;
 use std::path::Path;
 
+/// Strip terminal formatting (CSI) and hyperlinks or titles (OSC) from tool output.
+pub fn strip_ansi_sequences(raw: &str) -> Cow<'_, str> {
+    if !raw.as_bytes().contains(&0x1b) {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.next_if_eq(&'[').is_some() {
+            // CSI parameters and intermediate bytes precede a single final byte.
+            while chars.next_if(|c| (' '..='?').contains(c)).is_some() {}
+            chars.next_if(|c| ('@'..='~').contains(c));
+        } else if c == '\x1b' && chars.next_if_eq(&']').is_some() {
+            // A truncated OSC from one stream must not hide the next log line.
+            while let Some(ch) = chars.next_if(|c| !matches!(c, '\r' | '\n')) {
+                if ch == '\x07' || (ch == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Retain at most `limit` Unicode scalar values, including the omission marker.
+pub fn truncate_chars(text: &str, limit: usize, marker: &str) -> String {
+    if text.len() <= limit || text.chars().nth(limit).is_none() {
+        return text.to_owned();
+    }
+    text.chars()
+        .take(limit.saturating_sub(marker.chars().count()))
+        .chain(marker.chars())
+        .take(limit)
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LineEnding {
@@ -20,12 +58,9 @@ impl LineEnding {
     }
 }
 
-/// Opens and reads a caller-supplied path only if the opened descriptor is a regular file,
-/// returning both its raw bytes and `Metadata` in a single `open` + `fstat` pass so FIFOs,
-/// sockets, and device nodes inside a workspace cannot block the reader via `stat`->`open` TOCTOU.
-pub fn read_regular_file_with_metadata(
-    path: &Path,
-) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
+/// Check the descriptor we actually opened. Nonblocking open prevents a FIFO
+/// in a workspace from hanging a reader before it can inspect the file type.
+pub fn open_regular_file(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -33,7 +68,7 @@ pub fn read_regular_file_with_metadata(
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NONBLOCK);
     }
-    let mut file = opts.open(path)?;
+    let file = opts.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
@@ -41,6 +76,13 @@ pub fn read_regular_file_with_metadata(
             format!("'{}' is not a regular file", path.display()),
         ));
     }
+    Ok((file, meta))
+}
+
+pub fn read_regular_file_with_metadata(
+    path: &Path,
+) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
+    let (mut file, meta) = open_regular_file(path)?;
     let mut buf = Vec::with_capacity(meta.len() as usize);
     file.read_to_end(&mut buf)?;
     Ok((buf, meta))

@@ -6268,3 +6268,117 @@ pub fn after_tests_dedup() {}
         );
     }
 }
+
+fn rust_code(text: &str) -> impl Iterator<Item = (usize, u8)> + '_ {
+    let bytes = text.as_bytes();
+    let (mut i, mut line) = (0, 1);
+    std::iter::from_fn(move || {
+        while let Some(&c) = bytes.get(i) {
+            let start = i;
+            i += 1;
+            match c {
+                b'\n' => {
+                    line += 1;
+                    continue;
+                }
+                b'/' if bytes.get(i) == Some(&b'/') => {
+                    i += bytes[i..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .unwrap_or(bytes.len() - i);
+                    continue;
+                }
+                b'/' if bytes.get(i) == Some(&b'*') => {
+                    i += 1;
+                    let mut depth = 1;
+                    while depth > 0 && i < bytes.len() {
+                        match &bytes[i..] {
+                            [b'/', b'*', ..] => {
+                                depth += 1;
+                                i += 2;
+                            }
+                            [b'*', b'/', ..] => {
+                                depth -= 1;
+                                i += 2;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                }
+                b'r' if matches!(bytes.get(i), Some(b'#' | b'"')) => {
+                    let first = i;
+                    while bytes.get(i) == Some(&b'#') {
+                        i += 1;
+                    }
+                    if bytes.get(i) != Some(&b'"') {
+                        return Some((line, c));
+                    }
+                    let hashes = &bytes[first..i];
+                    i += 1;
+                    while i < bytes.len() {
+                        i += 1;
+                        if bytes[i - 1] == b'"' && bytes[i..].starts_with(hashes) {
+                            i += hashes.len();
+                            break;
+                        }
+                    }
+                }
+                b'"' => {
+                    while i < bytes.len() {
+                        i += 1;
+                        match bytes[i - 1] {
+                            b'\\' if i < bytes.len() => i += 1,
+                            b'"' => break,
+                            _ => {}
+                        }
+                    }
+                }
+                b'\'' if bytes.get(i) == Some(&b'\\') => {
+                    i = (i + 2).min(bytes.len());
+                    while i < bytes.len() && bytes[i] != b'\'' {
+                        i += 1;
+                    }
+                    i = (i + 1).min(bytes.len());
+                }
+                b'\'' if bytes.get(i + 1) == Some(&b'\'') => i += 2,
+                _ if c.is_ascii_whitespace() => continue,
+                _ => return Some((line, c)),
+            }
+            line += bytes[start..i].iter().filter(|&&b| b == b'\n').count();
+        }
+        None
+    })
+}
+
+fn test_attribute(body: &[u8]) -> bool {
+    let name = body.split(|&c| c == b'(').next().unwrap();
+    if name == b"test" || name.ends_with(b"::test") || body == b"cfg(test)" {
+        return true;
+    }
+    let Some(args) = body
+        .strip_prefix(b"cfg(all(")
+        .and_then(|b| b.strip_suffix(b"))"))
+    else {
+        return false;
+    };
+    // Only a direct conjunct implies a test build. E.g. any(test, unix)
+    // can still select production code.
+    let mut depth = 0usize;
+    args.split(|&c| {
+        match c {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        c == b',' && depth == 0
+    })
+    .any(|arg| arg == b"test")
+}
+
+pub fn is_rust_test_attribute(raw: &str) -> bool {
+    if !raw.contains("test") {
+        return false;
+    }
+    let tokens: Vec<_> = rust_code(raw).map(|(_, c)| c).collect();
+    matches!(tokens.as_slice(), [b'#', b'[', body @ .., b']'] if test_attribute(body))
+}

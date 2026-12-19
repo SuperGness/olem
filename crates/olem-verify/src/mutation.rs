@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
 use olem_firewall::redact_secrets;
 use olem_graph::{is_sensitive_path, parse_tree};
+use olem_proto::encoding::truncate_chars;
 use olem_proto::{GrammarId, MutantOutcome, MutantResult, MutationReport, OlemMode, VerifyRequest};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tree_sitter::Node;
@@ -56,27 +57,13 @@ enum CandidateCategory {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct MutantCandidate {
-    pub rel_path: String,
-    pub line: usize,
-    pub operator: &'static str,
-    pub mutated_source: String,
-    pub diff: String,
-    pub start_byte: usize,
-    pub end_byte: usize,
-    pub replacement: String,
-    pub expr_start: usize,
-    pub expr_end: usize,
-    pub schema_ok: bool,
-}
-
-#[derive(Debug)]
 struct CandidateEdit {
-    rel_path: String,
+    source: Arc<str>,
+    rel_path: Arc<str>,
     line: usize,
     start_byte: usize,
     end_byte: usize,
-    replacement: String,
+    replacement: &'static str,
     operator: &'static str,
     category: CandidateCategory,
     expr_start: usize,
@@ -84,14 +71,56 @@ struct CandidateEdit {
     schema_ok: bool,
 }
 
-struct FileRestoreGuard {
+struct FileRestoreGuard<'a> {
+    root: &'a Path,
     path: PathBuf,
-    original_bytes: Vec<u8>,
+    permissions: fs::Permissions,
+    original: Option<&'a str>,
 }
 
-impl Drop for FileRestoreGuard {
+impl<'a> FileRestoreGuard<'a> {
+    fn patch(root: &'a Path, rel: &str, original: &'a str, changed: &str) -> Result<Self> {
+        let path = root.join(rel);
+        let meta = fs::symlink_metadata(&path)?;
+        anyhow::ensure!(
+            meta.is_file() && fs::read(&path)? == original.as_bytes(),
+            "stage=mutation_patch source changed since selection path={path:?}"
+        );
+        let guard = Self {
+            root,
+            path,
+            permissions: meta.permissions(),
+            original: Some(original),
+        };
+        guard.replace(changed)?;
+        Ok(guard)
+    }
+
+    fn replace(&self, source: &str) -> Result<()> {
+        let dir = self.path.parent().context("missing mutation parent")?;
+        anyhow::ensure!(
+            crate::is_snapshot_dir(self.root, dir),
+            "stage=mutation_write snapshot directory was replaced path={dir:?}"
+        );
+        olem_proto::write_bytes_atomic(&self.path, source.as_bytes())?;
+        fs::set_permissions(&self.path, self.permissions.clone())?;
+        Ok(())
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        if let Some(original) = self.original.take() {
+            self.replace(original)
+                .with_context(|| format!("stage=mutation_restore path={:?}", self.path))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FileRestoreGuard<'_> {
     fn drop(&mut self) {
-        let _ = fs::write(&self.path, &self.original_bytes);
+        if let Err(err) = self.restore() {
+            olem_proto::log_daemon_event("error", "mutation_restore_failed", &format!("{err:#}"));
+        }
     }
 }
 
@@ -109,33 +138,27 @@ fn load_core_dirs_from_olem_config(canon_root: &Path) -> Vec<String> {
     let Ok(raw) = fs::read_to_string(canon_root.join(".olem/config.toml")) else {
         return Vec::new();
     };
-    let (mut in_sec, mut out) = (false, Vec::new());
-    for line in raw.lines() {
-        let trimmed = line.split('#').next().unwrap_or("").trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(sec) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            in_sec = matches!(sec.trim(), "mutation" | "verify.mutation");
-        } else if let Some((k, v)) = trimmed.split_once('=')
-            && (k.trim() == "mutation_core_dirs" || (k.trim() == "core_dirs" && in_sec))
-            && let (Some(l), Some(r)) = (v.find('['), v.rfind(']'))
-        {
-            out.extend(
-                v[l + 1..r]
-                    .split(',')
-                    .map(|p| p.trim().trim_matches(['"', '\'']).trim())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-            );
-        }
-    }
-    out
+    olem_proto::toml_fields::settings(&raw)
+        .filter(|&(section, key, _)| {
+            key == "mutation_core_dirs"
+                || (key == "core_dirs" && matches!(section, "mutation" | "verify.mutation"))
+        })
+        .flat_map(|(_, _, value)| olem_proto::toml_fields::array_items(value))
+        .map(|s| olem_proto::toml_fields::string(s).unwrap_or_else(|| s.to_string()))
+        .collect()
 }
 
 pub fn resolve_mutation_trigger(
     canon_root: &Path,
     request: &VerifyRequest,
+) -> Option<(String, Vec<String>)> {
+    trigger_for_files(canon_root, request, &request.changed_files)
+}
+
+pub(super) fn trigger_for_files(
+    canon_root: &Path,
+    request: &VerifyRequest,
+    changed_files: &[String],
 ) -> Option<(String, Vec<String>)> {
     if request.mutate {
         return Some(("explicit_request".into(), Vec::new()));
@@ -155,33 +178,23 @@ pub fn resolve_mutation_trigger(
             core_dirs.push(norm);
         }
     }
-    if core_dirs.is_empty() {
-        return None;
-    }
-    if !request.changed_files.is_empty() {
-        for cf in &request.changed_files {
-            let norm = cf.replace('\\', "/").trim_start_matches("./").to_string();
-            if let Some(prefix) = core_dirs
-                .iter()
-                .find(|p| norm.starts_with(p.as_str()) || norm == p.trim_end_matches('/'))
-            {
-                return Some((
-                    format!("core_dir:{}", prefix.trim_end_matches('/')),
-                    core_dirs,
-                ));
-            }
-        }
-        return None;
-    }
-    core_dirs
-        .iter()
-        .find(|p| canon_root.join(p.trim_end_matches('/')).exists())
-        .map(|p| {
-            (
-                format!("core_dir:{}", p.trim_end_matches('/')),
-                core_dirs.clone(),
-            )
+    let matched = if changed_files.is_empty() {
+        core_dirs
+            .iter()
+            .find(|p| canon_root.join(p.trim_end_matches('/')).exists())
+    } else {
+        changed_files.iter().find_map(|file| {
+            let normalized = crate::request_path(canon_root, file);
+            let path = normalized.trim_start_matches("./");
+            core_dirs.iter().find(|prefix| {
+                path.starts_with(prefix.as_str()) || path == prefix.trim_end_matches('/')
+            })
         })
+    }?;
+    Some((
+        format!("core_dir:{}", matched.trim_end_matches('/')),
+        core_dirs,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -250,34 +263,45 @@ pub(crate) async fn run_mutation_testing_inner(
             changed_files.to_vec(),
             core_dir_filters.to_vec(),
         );
-        move || {
-            let files = collect_mutation_target_files(&sp, &cf, &cd);
+        move || -> Result<_> {
+            let paths = crate::snapshot_paths(
+                &olem_proto::normalize_canon_path(&cr),
+                cf.iter(),
+                "changed_files",
+            )?;
+            let paths = crate::snapshot_paths(
+                &olem_proto::normalize_canon_path(&sp),
+                paths.iter(),
+                "changed_files",
+            )?;
+            let files = collect_mutation_target_files(&sp, &paths, &cd)?;
             let prio = collect_changed_line_ranges(&cr, &files);
-            generate_mutants(&sp, &files, &prio, MAX_MUTANTS)
+            generate_mutants(&sp, &files, &prio)
         }
     })
     .await
-    .context("mutation candidate worker panicked")?;
+    .context("mutation candidate worker panicked")??;
 
     let mutant_cmds = select_mutant_commands(toolchain, executed_targets);
+    let mut report = MutationReport {
+        triggered_by,
+        total_mutants: 0,
+        killed: 0,
+        survived: 0,
+        timeout: 0,
+        equivalent_candidates: 0,
+        infra_errors: 0,
+        effective_samples: 0,
+        zero_effective_samples: true,
+        effective_kill_rate: None,
+        mutation_score: None,
+        isolated_replicas_used: 0,
+        timeout_budget_ms: test_timeout.as_millis() as u64,
+        duration_ms: started.elapsed().as_millis() as u64,
+        results: Vec::with_capacity(candidates.len()),
+    };
     if candidates.is_empty() || mutant_cmds.is_empty() {
-        return Ok(MutationReport {
-            triggered_by,
-            total_mutants: 0,
-            killed: 0,
-            survived: 0,
-            timeout: 0,
-            equivalent_candidates: 0,
-            infra_errors: 0,
-            effective_samples: 0,
-            zero_effective_samples: true,
-            effective_kill_rate: None,
-            mutation_score: None,
-            isolated_replicas_used: 0,
-            timeout_budget_ms: test_timeout.as_millis() as u64,
-            duration_ms: started.elapsed().as_millis() as u64,
-            results: Vec::new(),
-        });
+        return Ok(report);
     }
 
     // Landlock can grant Cargo permission to move artifacts within the target only if it exists.
@@ -295,116 +319,94 @@ pub(crate) async fn run_mutation_testing_inner(
         cow_backend,
     );
     spec.client_env = client_env.clone();
+    crate::python::allow_environment(&mut spec, canon_root, canon_root, executed_targets);
     apply_mutant_cargo_thread_caps(&mut spec.client_env);
 
-    let mut done: Vec<Option<(MutantOutcome, String, u64)>> = vec![None; candidates.len()];
-    let eligible = if allow_schemata {
-        select_schemata_eligible(&candidates)
-    } else {
-        Vec::new()
+    let trials = MutantTrials {
+        snapshot: snap_path,
+        target: canon_target_dir,
+        commands: mutant_cmds,
+        timeout: test_timeout,
+        sandbox: spec,
     };
-    if eligible.len() >= 2 {
-        run_schemata_phase(
-            &spec,
-            &candidates,
-            &eligible,
-            &mutant_cmds,
-            snap_path,
-            canon_target_dir,
-            test_timeout,
-            &mut done,
-        )
-        .await;
+    let mut done = vec![None; candidates.len()];
+    if allow_schemata {
+        trials.run_schemata(&candidates, &mut done).await?;
     }
-
-    let mut results = Vec::with_capacity(candidates.len());
     for (idx, cand) in candidates.into_iter().enumerate() {
         let (outcome, evidence, duration_ms) = match done[idx].take() {
             Some(r) => r,
             None => {
                 let m_start = Instant::now();
-                let (outcome, evidence) = run_mutant_legacy(
-                    &spec,
-                    &cand,
-                    &mutant_cmds,
-                    snap_path,
-                    canon_target_dir,
-                    test_timeout,
-                )
-                .await;
+                let (outcome, evidence) = trials.run_single(&cand).await;
                 (outcome, evidence, m_start.elapsed().as_millis() as u64)
             }
         };
-        results.push(MutantResult {
+        match outcome {
+            MutantOutcome::Killed => report.killed += 1,
+            MutantOutcome::Survived => report.survived += 1,
+            MutantOutcome::Timeout => report.timeout += 1,
+            MutantOutcome::InfraError => report.infra_errors += 1,
+            MutantOutcome::EquivalentCandidate => report.equivalent_candidates += 1,
+        }
+        report.results.push(MutantResult {
             id: format!("M{}", idx + 1),
-            path: cand.rel_path,
+            diff: cand.diff(),
+            path: cand.rel_path.to_string(),
             line: cand.line,
             operator: cand.operator.to_string(),
-            diff: cand.diff,
             outcome,
             evidence,
             duration_ms,
         });
     }
 
-    let count = |o: MutantOutcome| results.iter().filter(|r| r.outcome == o).count();
-    let (total_mutants, killed, survived, timeout, equiv, infra) = (
-        results.len(),
-        count(MutantOutcome::Killed),
-        count(MutantOutcome::Survived),
-        count(MutantOutcome::Timeout),
-        count(MutantOutcome::EquivalentCandidate),
-        count(MutantOutcome::InfraError),
-    );
-    let effective = total_mutants.saturating_sub(equiv + infra);
-    Ok(MutationReport {
-        triggered_by,
-        total_mutants,
-        killed,
-        survived,
-        timeout,
-        equivalent_candidates: equiv,
-        infra_errors: infra,
-        effective_samples: effective,
-        zero_effective_samples: effective == 0,
-        effective_kill_rate: (effective > 0).then_some(killed as f64 / effective as f64),
-        mutation_score: (effective > 0).then_some((killed + timeout) as f64 / effective as f64),
-        isolated_replicas_used: 1,
-        timeout_budget_ms: test_timeout.as_millis() as u64,
-        duration_ms: started.elapsed().as_millis() as u64,
-        results,
-    })
+    report.total_mutants = report.results.len();
+    report.effective_samples = report.killed + report.survived + report.timeout;
+    report.zero_effective_samples = report.effective_samples == 0;
+    if report.effective_samples > 0 {
+        let count = report.effective_samples as f64;
+        report.effective_kill_rate = Some(report.killed as f64 / count);
+        report.mutation_score = Some((report.killed + report.timeout) as f64 / count);
+    }
+    report.isolated_replicas_used = 1;
+    report.duration_ms = started.elapsed().as_millis() as u64;
+    Ok(report)
 }
 
-async fn run_mutant_steps(
-    spec: &SandboxSpec,
-    mutant_cmds: &[String],
-    with_precompile: bool,
-    snap_path: &Path,
-    canon_target_dir: &Path,
-    test_timeout: Duration,
-) -> (MutantOutcome, String) {
-    let mut outcome = MutantOutcome::Survived;
-    let mut evidence = "all baseline tests passed against mutated code".to_string();
-    'cmds: for cmd_str in mutant_cmds {
-        let steps: Vec<(String, Duration, bool)> = cargo_precompile_command(cmd_str)
-            .filter(|_| with_precompile)
-            .into_iter()
-            .map(|pre| (pre, MUTANT_PRECOMPILE_TIMEOUT, true))
-            .chain(std::iter::once((cmd_str.clone(), test_timeout, false)))
-            .collect();
-        for (step_cmd, step_timeout, is_precompile) in steps {
-            match execute_command_unqueued(
-                spec,
-                &step_cmd,
-                snap_path,
-                canon_target_dir,
-                step_timeout,
-            )
-            .await
-            {
-                Ok(run) if run.timed_out => {
-                    (outcome, evidence) = if is_precompile {
+struct MutantTrials<'a> {
+    snapshot: &'a Path,
+    target: &'a Path,
+    commands: Vec<&'a str>,
+    timeout: Duration,
+    sandbox: SandboxSpec,
+}
+
+impl MutantTrials<'_> {
+    async fn run_steps(&self, spec: &SandboxSpec, precompile: bool) -> (MutantOutcome, String) {
+        for &cmd in &self.commands {
+            let build = precompile.then(|| cargo_precompile_command(cmd)).flatten();
+            let steps = build
+                .as_deref()
+                .map(|pre| (pre, MUTANT_PRECOMPILE_TIMEOUT, true))
+                .into_iter()
+                .chain([(cmd, self.timeout, false)]);
+            for (step, timeout, building) in steps {
+                let run =
+                    match execute_command_unqueued(spec, step, self.snapshot, self.target, timeout)
+                        .await
+                    {
+                        Ok(run) => run,
+                        Err(err) => {
+                            let label = if building { "precompile" } else { "mutant" };
+                            return (
+                                MutantOutcome::InfraError,
+                                format!("{label} exec failed: {err:#}"),
+                            );
+                        }
+                    };
+                if run.timed_out {
+                    return if building {
                         (
                             MutantOutcome::InfraError,
                             "mutant precompile timed out".into(),
@@ -412,126 +414,158 @@ async fn run_mutant_steps(
                     } else {
                         (
                             MutantOutcome::Timeout,
-                            format!("mutant timed out after {}ms", test_timeout.as_millis()),
+                            format!("mutant timed out after {}ms", timeout.as_millis()),
                         )
                     };
-                    break 'cmds;
                 }
-                Ok(run) if !run.passed => {
-                    let combined = format!(
+                if !run.passed {
+                    let output = format!(
                         "{}\n{}",
                         String::from_utf8_lossy(&run.stdout),
                         String::from_utf8_lossy(&run.stderr)
                     );
-                    (outcome, evidence) =
-                        if let Some(infra_msg) =
-                            classify_mutant_startup_infra_error(run.exit_code, &combined)
-                        {
-                            (MutantOutcome::InfraError, infra_msg)
-                        } else {
-                            (
-                                MutantOutcome::Killed,
-                                extract_kill_evidence(&combined, run.exit_code),
-                            )
-                        };
-                    break 'cmds;
-                }
-                Err(e) => {
-                    let lbl = if is_precompile {
-                        "precompile"
+                    return if let Some(detail) =
+                        classify_mutant_startup_infra_error(run.exit_code, &output)
+                    {
+                        (MutantOutcome::InfraError, detail)
                     } else {
-                        "mutant"
+                        (
+                            MutantOutcome::Killed,
+                            extract_kill_evidence(&output, run.exit_code),
+                        )
                     };
-                    (outcome, evidence) =
-                        (MutantOutcome::InfraError, format!("{lbl} exec failed: {e}"));
-                    break 'cmds;
                 }
-                Ok(_) => {}
             }
         }
-    }
-    (outcome, evidence)
-}
-
-async fn run_mutant_legacy(
-    spec: &SandboxSpec,
-    cand: &MutantCandidate,
-    mutant_cmds: &[String],
-    snap_path: &Path,
-    canon_target_dir: &Path,
-    test_timeout: Duration,
-) -> (MutantOutcome, String) {
-    let target_file = snap_path.join(&cand.rel_path);
-    let original_bytes = match fs::read(&target_file) {
-        Ok(b) => b,
-        Err(e) => {
-            return (
-                MutantOutcome::InfraError,
-                format!("failed to read snapshot file: {e}"),
-            );
-        }
-    };
-    let _restore = FileRestoreGuard {
-        path: target_file.clone(),
-        original_bytes,
-    };
-    if let Err(e) = fs::write(&target_file, cand.mutated_source.as_bytes()) {
-        return (
-            MutantOutcome::InfraError,
-            format!("failed to patch mutant: {e}"),
-        );
-    }
-    run_mutant_steps(
-        spec,
-        mutant_cmds,
-        true,
-        snap_path,
-        canon_target_dir,
-        test_timeout,
-    )
-    .await
-}
-
-fn select_schemata_eligible(cands: &[MutantCandidate]) -> Vec<usize> {
-    let mut idxs: Vec<usize> = (0..cands.len()).filter(|&i| cands[i].schema_ok).collect();
-    idxs.sort_by(|&a, &b| {
         (
-            &cands[a].rel_path,
-            cands[a].expr_start,
-            std::cmp::Reverse(cands[a].expr_end),
+            MutantOutcome::Survived,
+            "all baseline tests passed against mutated code".into(),
         )
-            .cmp(&(
-                &cands[b].rel_path,
-                cands[b].expr_start,
-                std::cmp::Reverse(cands[b].expr_end),
-            ))
-    });
-    let mut last_end: HashMap<&str, usize> = HashMap::new();
-    let mut accepted = Vec::new();
-    for i in idxs {
-        let c = &cands[i];
-        let end = last_end.entry(c.rel_path.as_str()).or_insert(0);
-        if c.expr_start >= *end {
-            *end = c.expr_end;
-            accepted.push(i);
+    }
+
+    async fn run_single(&self, cand: &CandidateEdit) -> (MutantOutcome, String) {
+        let mut guard = match FileRestoreGuard::patch(
+            self.snapshot,
+            &cand.rel_path,
+            &cand.source,
+            &cand.mutated(0..cand.source.len()),
+        ) {
+            Ok(guard) => guard,
+            Err(err) => {
+                return (
+                    MutantOutcome::InfraError,
+                    format!("failed to patch mutant: {err:#}"),
+                );
+            }
+        };
+        let result = self.run_steps(&self.sandbox, true).await;
+        match guard.restore() {
+            Ok(()) => result,
+            Err(err) => (MutantOutcome::InfraError, format!("{err:#}")),
         }
     }
-    accepted.sort_unstable();
-    accepted
+
+    async fn run_schemata(
+        &self,
+        cands: &[CandidateEdit],
+        done: &mut [Option<(MutantOutcome, String, u64)>],
+    ) -> Result<()> {
+        let eligible = select_schemata_eligible(cands);
+        if eligible.len() < 2 {
+            return Ok(());
+        }
+        let mut by_file: BTreeMap<&str, Vec<(u32, &CandidateEdit)>> = BTreeMap::new();
+        for i in eligible {
+            by_file
+                .entry(&cands[i].rel_path)
+                .or_default()
+                .push((i as u32 + 1, &cands[i]));
+        }
+        let mut guards = Vec::new();
+        let mut active = Vec::new();
+        for (rel, picks) in by_file {
+            let source = &picks[0].1.source;
+            let instrumented = build_schemata_source(source, &picks);
+            if parse_tree(GrammarId::Rust, &instrumented).is_none_or(|t| t.root_node().has_error())
+            {
+                continue;
+            }
+            if let Ok(guard) = FileRestoreGuard::patch(self.snapshot, rel, source, &instrumented) {
+                guards.push(guard);
+                active.extend(picks.iter().map(|(id, _)| *id));
+            }
+        }
+        if active.len() >= 2 {
+            let mut spec = self.sandbox.clone();
+            spec.client_env
+                .insert(MUTANT_SELECTOR_ENV.into(), "0".into());
+            if self.schemata_baseline_passed(&spec).await {
+                for id in active {
+                    let started = Instant::now();
+                    spec.client_env
+                        .insert(MUTANT_SELECTOR_ENV.into(), id.to_string());
+                    let (outcome, evidence) = self.run_steps(&spec, false).await;
+                    SCHEMATA_MUTANTS_RUN.fetch_add(1, Ordering::Relaxed);
+                    done[id as usize - 1] =
+                        Some((outcome, evidence, started.elapsed().as_millis() as u64));
+                }
+            }
+        }
+        for mut guard in guards {
+            guard.restore()?;
+        }
+        Ok(())
+    }
+
+    async fn schemata_baseline_passed(&self, spec: &SandboxSpec) -> bool {
+        let builds = self
+            .commands
+            .iter()
+            .filter_map(|s| cargo_precompile_command(s));
+        for (sandbox, command) in builds
+            .map(|c| (&self.sandbox, c))
+            .chain(self.commands.iter().map(|c| (spec, (*c).to_owned())))
+        {
+            if !matches!(
+                execute_command_unqueued(sandbox, &command, self.snapshot, self.target, MUTANT_PRECOMPILE_TIMEOUT).await,
+                Ok(run) if run.passed && !run.timed_out
+            ) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
-fn build_schemata_source(source: &str, picks: &[(u32, &MutantCandidate)]) -> String {
-    let mut ordered: Vec<&(u32, &MutantCandidate)> = picks.iter().collect();
+fn select_schemata_eligible(cands: &[CandidateEdit]) -> Vec<usize> {
+    let mut idxs: Vec<usize> = (0..cands.len()).filter(|&i| cands[i].schema_ok).collect();
+    idxs.sort_by_key(|&i| {
+        (
+            &cands[i].rel_path,
+            cands[i].expr_start,
+            std::cmp::Reverse(cands[i].expr_end),
+        )
+    });
+    let mut previous = None;
+    idxs.retain(|&i| {
+        let c = &cands[i];
+        if previous.is_some_and(|(path, end)| path == &c.rel_path && c.expr_start < end) {
+            return false;
+        }
+        previous = Some((&c.rel_path, c.expr_end));
+        true
+    });
+    idxs.sort_unstable();
+    idxs
+}
+
+fn build_schemata_source(source: &str, picks: &[(u32, &CandidateEdit)]) -> String {
+    let mut ordered: Vec<&(u32, &CandidateEdit)> = picks.iter().collect();
     ordered.sort_by_key(|(_, c)| std::cmp::Reverse(c.expr_start));
     let mut out = source.to_string();
     for (id, c) in ordered {
         let orig = &source[c.expr_start..c.expr_end];
-        let mutated = format!(
-            "{}{}{}",
-            &orig[..c.start_byte - c.expr_start],
-            c.replacement,
-            &orig[c.end_byte - c.expr_start..]
-        );
+        let mutated = c.mutated(c.expr_start..c.expr_end);
         out.replace_range(
             c.expr_start..c.expr_end,
             &format!(
@@ -540,115 +574,6 @@ fn build_schemata_source(source: &str, picks: &[(u32, &MutantCandidate)]) -> Str
         );
     }
     out
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_schemata_phase(
-    spec: &SandboxSpec,
-    cands: &[MutantCandidate],
-    eligible: &[usize],
-    mutant_cmds: &[String],
-    snap_path: &Path,
-    canon_target_dir: &Path,
-    test_timeout: Duration,
-    done: &mut [Option<(MutantOutcome, String, u64)>],
-) {
-    let mut by_file: BTreeMap<&str, Vec<(u32, &MutantCandidate)>> = BTreeMap::new();
-    for &i in eligible {
-        by_file
-            .entry(cands[i].rel_path.as_str())
-            .or_default()
-            .push((i as u32 + 1, &cands[i]));
-    }
-    let mut guards = Vec::new();
-    let mut active: Vec<u32> = Vec::new();
-    for (rel, picks) in &by_file {
-        let path = snap_path.join(rel);
-        let Ok(original_bytes) = fs::read(&path) else {
-            continue;
-        };
-        let Ok(source) = std::str::from_utf8(&original_bytes) else {
-            continue;
-        };
-        let consistent = picks.iter().all(|(_, c)| {
-            c.expr_start <= c.start_byte
-                && c.start_byte <= c.end_byte
-                && c.end_byte <= c.expr_end
-                && c.expr_end <= source.len()
-                && [c.expr_start, c.start_byte, c.end_byte, c.expr_end]
-                    .iter()
-                    .all(|&i| source.is_char_boundary(i))
-                && format!(
-                    "{}{}{}",
-                    &source[..c.start_byte],
-                    c.replacement,
-                    &source[c.end_byte..]
-                ) == c.mutated_source
-        });
-        if !consistent {
-            continue;
-        }
-        let instrumented = build_schemata_source(source, picks);
-        if parse_tree(GrammarId::Rust, &instrumented).is_none_or(|t| t.root_node().has_error()) {
-            continue;
-        }
-        let guard = FileRestoreGuard {
-            path: path.clone(),
-            original_bytes,
-        };
-        if fs::write(&path, instrumented.as_bytes()).is_err() {
-            drop(guard);
-            continue;
-        }
-        guards.push(guard);
-        active.extend(picks.iter().map(|(id, _)| *id));
-    }
-    if active.len() < 2 {
-        return;
-    }
-
-    let mut sanity_spec = spec.clone();
-    sanity_spec
-        .client_env
-        .insert(MUTANT_SELECTOR_ENV.into(), "0".into());
-    for cmd_str in mutant_cmds {
-        if let Some(pre) = cargo_precompile_command(cmd_str)
-            && !matches!(
-                execute_command_unqueued(spec, &pre, snap_path, canon_target_dir, MUTANT_PRECOMPILE_TIMEOUT).await,
-                Ok(run) if run.passed && !run.timed_out
-            )
-        {
-            return;
-        }
-    }
-    for cmd_str in mutant_cmds {
-        if !matches!(
-            execute_command_unqueued(&sanity_spec, cmd_str, snap_path, canon_target_dir, MUTANT_PRECOMPILE_TIMEOUT).await,
-            Ok(run) if run.passed && !run.timed_out
-        ) {
-            return;
-        }
-    }
-
-    for id in active {
-        let m_start = Instant::now();
-        let mut mutant_spec = spec.clone();
-        mutant_spec
-            .client_env
-            .insert(MUTANT_SELECTOR_ENV.into(), id.to_string());
-        let (outcome, evidence) = run_mutant_steps(
-            &mutant_spec,
-            mutant_cmds,
-            false,
-            snap_path,
-            canon_target_dir,
-            test_timeout,
-        )
-        .await;
-        SCHEMATA_MUTANTS_RUN.fetch_add(1, Ordering::Relaxed);
-        done[id as usize - 1] = Some((outcome, evidence, m_start.elapsed().as_millis() as u64));
-    }
-    drop(guards);
 }
 
 fn cargo_precompile_command(cmd_str: &str) -> Option<String> {
@@ -662,18 +587,13 @@ fn cargo_precompile_command(cmd_str: &str) -> Option<String> {
     ))
 }
 
-fn select_mutant_commands(toolchain: &str, executed_targets: &[String]) -> Vec<String> {
-    if toolchain == "cargo" {
-        let non_doc: Vec<String> = executed_targets
-            .iter()
-            .filter(|c| !c.contains("--doc"))
-            .cloned()
-            .collect();
-        if !non_doc.is_empty() {
-            return non_doc;
-        }
-    }
-    executed_targets.to_vec()
+fn select_mutant_commands<'a>(toolchain: &str, targets: &'a [String]) -> Vec<&'a str> {
+    let skip_docs = toolchain == "cargo" && targets.iter().any(|c| !c.contains("--doc"));
+    targets
+        .iter()
+        .map(String::as_str)
+        .filter(|c| !skip_docs || !c.contains("--doc"))
+        .collect()
 }
 
 fn classify_mutant_startup_infra_error(exit_code: i32, combined: &str) -> Option<String> {
@@ -694,7 +614,7 @@ fn classify_mutant_startup_infra_error(exit_code: i32, combined: &str) -> Option
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .map(|line| truncate_chars(&redact_secrets(line).0, 160))
+        .map(|line| truncate_chars(&redact_secrets(line).0, 160, "..."))
         .unwrap_or_else(|| "test runner failed to start".to_string());
     Some(format!(
         "mutant command startup failed (exit={exit_code}): {detail}"
@@ -711,7 +631,7 @@ fn extract_kill_evidence(combined: &str, exit_code: i32) -> String {
         {
             return format!(
                 "exit={exit_code} | {}",
-                truncate_chars(&redact_secrets(t).0, 160)
+                truncate_chars(&redact_secrets(t).0, 160, "...")
             );
         }
     }
@@ -722,10 +642,10 @@ fn collect_mutation_target_files(
     snap_path: &Path,
     changed_files: &[String],
     core_dir_filters: &[String],
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let mut files: Vec<String> = changed_files
         .iter()
-        .map(|cf| cf.replace('\\', "/").trim_start_matches("./").to_string())
+        .map(|cf| cf.trim_start_matches("./").to_string())
         .filter(|norm| {
             let full = snap_path.join(norm);
             full.is_file()
@@ -735,12 +655,11 @@ fn collect_mutation_target_files(
         })
         .collect();
     if !files.is_empty() {
-        return files;
+        return Ok(files);
     }
     let mut stack = vec![snap_path.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        let mut entries: Vec<_> = rd.flatten().collect();
+        let mut entries = fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let path = entry.path();
@@ -753,13 +672,14 @@ fn collect_mutation_target_files(
             {
                 continue;
             }
-            if path.is_dir() {
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
                 stack.push(path);
-            } else if path.is_file()
+            } else if kind.is_file()
                 && !is_sensitive_path(&path)
                 && let Ok(rel) = path.strip_prefix(snap_path)
             {
-                let norm = rel.to_string_lossy().replace('\\', "/");
+                let norm = olem_proto::git::slash_path(rel);
                 if is_test_source_path(&norm)
                     || !supports_mutation_grammar(GrammarId::from_path(&path))
                 {
@@ -774,12 +694,12 @@ fn collect_mutation_target_files(
                 }
                 files.push(norm);
                 if files.len() >= 16 {
-                    return files;
+                    return Ok(files);
                 }
             }
         }
     }
-    files
+    Ok(files)
 }
 
 fn is_test_source_path(norm: &str) -> bool {
@@ -805,97 +725,110 @@ fn supports_mutation_grammar(g: GrammarId) -> bool {
 }
 
 fn collect_changed_line_ranges(
-    canon_root: &Path,
+    root: &Path,
     target_files: &[String],
 ) -> HashMap<String, Vec<(usize, usize)>> {
+    let mut ranges = HashMap::new();
     if target_files.is_empty() {
-        return HashMap::new();
+        return ranges;
     }
-    let mut cmd = StdCommand::new("git");
-    cmd.current_dir(canon_root)
-        .args(["diff", "-U0", "--no-color", "HEAD", "--"])
-        .args(target_files);
-    olem_proto::configure_no_window_std(&mut cmd, false);
-    let Ok(out) = cmd.output() else {
-        return HashMap::new();
+    let mut args = vec![
+        "diff",
+        "--raw",
+        "-z",
+        "-U0",
+        "--relative",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "HEAD",
+        "--",
+    ];
+    args.extend(target_files.iter().map(String::as_str));
+    let Some(diff) = olem_proto::git_readonly(root, &args, None) else {
+        // A project without Git history has no changed-line priority.
+        return ranges;
     };
-    if !out.status.success() {
-        return HashMap::new();
-    }
-    let mut map: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-    let mut cur_file: Option<String> = None;
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            cur_file = Some(rest.trim().replace('\\', "/"));
-        } else if line.starts_with("+++ /dev/null") {
-            cur_file = None;
-        } else if line.starts_with("@@ ")
-            && let Some(ref f) = cur_file
-            && let Some(plus) = line.split('+').nth(1)
-        {
-            let span = plus.split_whitespace().next().unwrap_or("");
-            let (s, c) = span.split_once(',').unwrap_or((span, "1"));
-            if let (Ok(start), Ok(count)) = (s.parse::<usize>(), c.parse::<usize>())
-                && start > 0
-                && count > 0
-            {
-                map.entry(f.clone())
-                    .or_default()
-                    .push((start, start.saturating_add(count - 1)));
-            }
+    let diff = String::from_utf8_lossy(&diff);
+    let Some((raw, patch)) = diff.split_once("\0\0") else {
+        return ranges;
+    };
+    // --raw -z lists literal paths in patch order. A +++ line can be part
+    // of the source itself, and Git may quote or omit the displayed prefix.
+    let mut records = raw.split('\0');
+    let mut patches = patch.split("\ndiff --git ");
+    while let Some(header) = records.next() {
+        let status = header.rsplit(' ').next().unwrap();
+        if status.starts_with(['R', 'C']) {
+            records.next(); // The first path is the old name.
+        } else if status == "T" {
+            patches.next(); // Type changes are emitted as deletion and addition.
+        }
+        let (Some(path), Some(section)) = (records.next(), patches.next()) else {
+            olem_proto::log_daemon_event(
+                "warn",
+                "mutation_diff",
+                "git path and patch counts differ",
+            );
+            return HashMap::new();
+        };
+        let lines: Vec<_> = section
+            .lines()
+            .filter_map(|line| {
+                let span = line
+                    .strip_prefix("@@ -")?
+                    .split_once(" +")?
+                    .1
+                    .split_once(' ')?
+                    .0;
+                let (start, count) = span.split_once(',').unwrap_or((span, "1"));
+                let start: usize = start.parse().ok()?;
+                let count: usize = count.parse().ok()?;
+                Some((start, start.checked_add(count.checked_sub(1)?)?))
+            })
+            .collect();
+        if !lines.is_empty() {
+            ranges.insert(path.to_owned(), lines);
         }
     }
-    map
+    ranges
 }
 
-pub(crate) fn generate_mutants(
+fn generate_mutants(
     snap_path: &Path,
     target_files: &[String],
     priority_lines: &HashMap<String, Vec<(usize, usize)>>,
-    max_mutants: usize,
-) -> Vec<MutantCandidate> {
-    if max_mutants == 0 {
-        return Vec::new();
-    }
-    let mut sources = HashMap::new();
-    let mut groups: BTreeMap<(String, usize), Vec<CandidateEdit>> = BTreeMap::new();
+) -> Result<Vec<CandidateEdit>> {
+    let mut edits = Vec::new();
     for rel in target_files {
         let full = snap_path.join(rel);
-        let Ok(source) = fs::read_to_string(&full) else {
-            continue;
-        };
+        let source = fs::read_to_string(&full)
+            .with_context(|| format!("stage=mutation_read path={rel:?}"))?;
         let grammar = GrammarId::from_path(&full);
-        let Some(tree) = parse_tree(grammar, &source) else {
-            continue;
-        };
-        let mut offsets = vec![0];
-        offsets.extend(source.match_indices('\n').map(|(i, _)| i + 1));
-        let mut raw = Vec::new();
-        collect_ast_candidates(tree.root_node(), rel, grammar, &source, &mut raw);
-        for mut edit in raw {
-            edit.line = offsets.partition_point(|&off| off <= edit.start_byte);
-            groups
-                .entry((rel.clone(), edit.line))
-                .or_default()
-                .push(edit);
+        if let Some(tree) = parse_tree(grammar, &source) {
+            collect_ast_candidates(tree.root_node(), rel, grammar, &source, &mut edits);
         }
-        sources.insert(rel.clone(), (grammar, source, offsets));
     }
-    let mut buckets: [VecDeque<VecDeque<CandidateEdit>>; 3] =
-        std::array::from_fn(|_| VecDeque::new());
-    for (_, mut group) in groups {
-        group.sort_by_key(|c| c.category as usize);
-        buckets[group[0].category as usize].push_back(group.into());
+    edits.sort_by(|a, b| {
+        (&a.rel_path, a.line, a.category as usize).cmp(&(&b.rel_path, b.line, b.category as usize))
+    });
+    let mut buckets: [VecDeque<_>; 3] = std::array::from_fn(|_| VecDeque::new());
+    for line in edits.chunk_by(|a, b| a.line == b.line && a.rel_path == b.rel_path) {
+        buckets[line[0].category as usize].push_back(line);
     }
     for bucket in &mut buckets {
-        bucket.make_contiguous().sort_by_key(|g| {
+        bucket.make_contiguous().sort_by_key(|line| {
+            let edit = &line[0];
             !priority_lines
-                .get(&g[0].rel_path)
-                .is_some_and(|rs| rs.iter().any(|&(s, e)| g[0].line >= s && g[0].line <= e))
+                .get(edit.rel_path.as_ref())
+                .is_some_and(|ranges| {
+                    let i = ranges.partition_point(|&(_, end)| end < edit.line);
+                    ranges.get(i).is_some_and(|&(start, _)| start <= edit.line)
+                })
         });
     }
-    let (mut selected, mut cursor, order) = (Vec::with_capacity(max_mutants), 0usize, [1, 2, 0]);
-    while selected.len() < max_mutants {
+    let (mut selected, mut cursor, order) = (Vec::with_capacity(MAX_MUTANTS), 0usize, [1, 2, 0]);
+    while selected.len() < MAX_MUTANTS {
         let Some(i) = (0..3)
             .map(|off| (cursor + off) % 3)
             .find(|&i| !buckets[order[i]].is_empty())
@@ -903,17 +836,18 @@ pub(crate) fn generate_mutants(
             break;
         };
         cursor = (i + 1) % 3;
-        let mut group = buckets[order[i]].pop_front().unwrap();
-        let edit = group.pop_front().unwrap();
-        let (grammar, source, offsets) = &sources[&edit.rel_path];
-        let cand = materialize_candidate(&edit, source, offsets);
-        if parse_tree(*grammar, &cand.mutated_source).is_some_and(|t| !t.root_node().has_error()) {
-            selected.push(cand);
-        } else if let Some(next) = group.front() {
-            buckets[next.category as usize].push_front(group);
+        let line = buckets[order[i]].pop_front().unwrap();
+        let (edit, rest) = line.split_first().unwrap();
+        let grammar = GrammarId::from_path(Path::new(edit.rel_path.as_ref()));
+        if parse_tree(grammar, &edit.mutated(0..edit.source.len()))
+            .is_some_and(|t| !t.root_node().has_error())
+        {
+            selected.push(edit.clone());
+        } else if let Some(next) = rest.first() {
+            buckets[next.category as usize].push_front(rest);
         }
     }
-    selected
+    Ok(selected)
 }
 
 fn collect_ast_candidates(
@@ -923,48 +857,92 @@ fn collect_ast_candidates(
     source: &str,
     out: &mut Vec<CandidateEdit>,
 ) {
-    let mut outer_loop = None;
+    let source = Arc::<str>::from(source);
+    let rel_path = Arc::<str>::from(rel_path);
+    let rust = grammar == GrammarId::Rust;
+    let mut loops = Vec::new();
+    let mut blocked_until = 0;
+    let mut since_let = out.len();
     olem_graph::outline::walk_preorder(root, |node, depth| {
-        if outer_loop.is_some_and(|level| level >= depth) {
-            outer_loop = None;
-        }
-        if grammar == GrammarId::Rust && is_rust_test_item(node, source) {
-            return false;
-        }
+        let start = node.start_byte();
         let kind = node.kind();
-        if matches!(
-            kind,
-            "while_expression"
-                | "while_statement"
-                | "loop_expression"
-                | "for_expression"
-                | "for_statement"
-        ) {
-            outer_loop.get_or_insert(depth);
+        if rust {
+            if is_rust_test_item(node, &source) {
+                return false;
+            }
+            if start >= blocked_until && blocks_schemata(node, &source) {
+                blocked_until = node.end_byte();
+            }
+            // In preorder only enclosing expressions can still contain this let.
+            // One let disqualifies them, so each edit is checked at most once.
+            if kind.starts_with("let_") {
+                for edit in &mut out[since_let..] {
+                    if (edit.expr_start..edit.expr_end).contains(&start) {
+                        edit.schema_ok = false;
+                    }
+                }
+                since_let = out.len();
+            }
         }
-        if outer_loop.is_some()
-            && matches!(
-                kind,
-                "compound_assignment_expr"
-                    | "augmented_assignment"
-                    | "augmented_assignment_expression"
-            )
-            && let Some(mut cand) = try_loop_step_mutant(node, rel_path, source)
-        {
-            cand.schema_ok &= grammar == GrammarId::Rust;
-            out.push(cand);
+        while loops.last().is_some_and(|&(level, _)| level >= depth) {
+            loops.pop();
         }
-        if matches!(
-            kind,
-            "binary_expression" | "binary_operator" | "comparison_operator" | "boolean_operator"
-        ) && !node
-            .parent()
-            .is_some_and(|p| matches!(p.kind(), "while_expression" | "while_statement"))
-            && let Some(mut cand) = try_binary_mutant(node, rel_path, source)
-        {
-            cand.schema_ok &= grammar == GrammarId::Rust;
-            out.push(cand);
-        }
+        let (token, expr, mutation) = match kind {
+            "while_expression" | "while_statement" | "loop_expression" | "for_expression"
+            | "for_statement" => {
+                loops.push((depth, kind.starts_with("while")));
+                return true;
+            }
+            "compound_assignment_expr"
+            | "augmented_assignment"
+            | "augmented_assignment_expression"
+                if !loops.is_empty() =>
+            {
+                let Some(rhs) = loop_step(node, &source) else {
+                    return true;
+                };
+                (
+                    rhs,
+                    rhs,
+                    ("0", "loop_step_zero", CandidateCategory::LoopStep),
+                )
+            }
+            "binary_expression"
+            | "binary_operator"
+            | "comparison_operator"
+            | "boolean_operator"
+                if node.child_count() >= 3
+                    && !loops
+                        .last()
+                        .is_some_and(|&(level, is_while)| is_while && level + 1 == depth) =>
+            {
+                let Some(op) = node
+                    .child_by_field_name("operator")
+                    .or_else(|| node.child(1))
+                else {
+                    return true;
+                };
+                let Some(mutation) = binary_mutation(source[op.byte_range()].trim()) else {
+                    return true;
+                };
+                (op, node, mutation)
+            }
+            _ => return true,
+        };
+        let (replacement, operator, category) = mutation;
+        out.push(CandidateEdit {
+            rel_path: Arc::clone(&rel_path),
+            source: Arc::clone(&source),
+            line: token.start_position().row + 1,
+            start_byte: token.start_byte(),
+            end_byte: token.end_byte(),
+            replacement,
+            operator,
+            category,
+            expr_start: expr.start_byte(),
+            expr_end: expr.end_byte(),
+            schema_ok: rust && start >= blocked_until,
+        });
         true
     });
 }
@@ -978,7 +956,7 @@ fn is_rust_test_item(node: Node<'_>, source: &str) -> bool {
         match sib.kind() {
             "attribute_item" => {
                 let txt = &source[sib.byte_range()];
-                if txt.contains("cfg(test)") || txt.contains("#[test]") || txt.contains("::test]") {
+                if olem_graph::search::is_rust_test_attribute(txt) {
                     return true;
                 }
             }
@@ -990,86 +968,59 @@ fn is_rust_test_item(node: Node<'_>, source: &str) -> bool {
     false
 }
 
-fn rust_schema_ok(wrapped: Node<'_>, source: &str) -> bool {
-    const BLOCKED: [&str; 13] = [
-        "let_chain",
-        "const_item",
-        "static_item",
-        "const_block",
-        "array_type",
-        "enum_variant",
-        "attribute_item",
-        "inner_attribute_item",
-        "const_parameter",
-        "type_arguments",
-        "macro_invocation",
-        "macro_definition",
-        "token_tree",
-    ];
-    let mut ancestor = wrapped.parent();
-    while let Some(n) = ancestor {
-        let kind = n.kind();
-        if BLOCKED.contains(&kind)
-            || (kind == "function_item"
-                && (0..n.child_count()).filter_map(|i| n.child(i)).any(|c| {
-                    c.kind() == "function_modifiers" && source[c.byte_range()].contains("const")
-                }))
-        {
-            return false;
-        }
-        ancestor = n.parent();
-    }
-    let mut has_let = false;
-    olem_graph::outline::walk_preorder(wrapped, |node, _| {
-        has_let |= node.kind().starts_with("let_");
-        !has_let
-    });
-    !has_let
+fn blocks_schemata(node: Node<'_>, source: &str) -> bool {
+    matches!(
+        node.kind(),
+        "let_chain"
+            | "const_item"
+            | "static_item"
+            | "const_block"
+            | "array_type"
+            | "enum_variant"
+            | "attribute_item"
+            | "inner_attribute_item"
+            | "const_parameter"
+            | "type_arguments"
+            | "macro_invocation"
+            | "macro_definition"
+            | "token_tree"
+    ) || (node.kind() == "function_item"
+        && node
+            .children(&mut node.walk())
+            .any(|c| c.kind() == "function_modifiers" && source[c.byte_range()].contains("const")))
 }
 
-fn try_loop_step_mutant(node: Node<'_>, rel_path: &str, source: &str) -> Option<CandidateEdit> {
-    let text = &source[node.byte_range()];
-    if !text.contains("+=") && !text.contains("-=") {
+fn loop_step<'t>(node: Node<'t>, source: &str) -> Option<Node<'t>> {
+    if !node
+        .children(&mut node.walk())
+        .any(|n| matches!(n.kind(), "+=" | "-="))
+    {
         return None;
     }
-    let rhs = node.child_by_field_name("right").or_else(|| {
-        (node.child_count() >= 3)
-            .then(|| node.child(node.child_count() - 1))
-            .flatten()
-    })?;
-    if source[rhs.byte_range()].trim().parse::<i64>().ok()? == 0 {
-        return None;
-    }
-    Some(CandidateEdit {
-        rel_path: rel_path.into(),
-        line: 0,
-        start_byte: rhs.start_byte(),
-        end_byte: rhs.end_byte(),
-        replacement: "0".into(),
-        operator: "loop_step_zero",
-        category: CandidateCategory::LoopStep,
-        expr_start: rhs.start_byte(),
-        expr_end: rhs.end_byte(),
-        schema_ok: rust_schema_ok(rhs, source),
-    })
+    let rhs = node
+        .child_by_field_name("right")
+        .or_else(|| node.child(node.child_count() - 1))?;
+    (source[rhs.byte_range()].trim().parse::<i64>().ok()? != 0).then_some(rhs)
 }
 
-fn try_binary_mutant(node: Node<'_>, rel_path: &str, source: &str) -> Option<CandidateEdit> {
-    if node.child_count() < 3 {
-        return None;
-    }
-    let op_node = node
-        .child_by_field_name("operator")
-        .or_else(|| node.child(1))?;
-    let (rep, label, cat) = match source[op_node.byte_range()].trim() {
+fn binary_mutation(op: &str) -> Option<(&'static str, &'static str, CandidateCategory)> {
+    Some(match op {
         "<=" => ("<", "rel_le_to_lt", CandidateCategory::RelationalBoundary),
         ">=" => (">", "rel_ge_to_gt", CandidateCategory::RelationalBoundary),
         "<" => ("<=", "rel_lt_to_le", CandidateCategory::RelationalBoundary),
         ">" => (">=", "rel_gt_to_ge", CandidateCategory::RelationalBoundary),
         "==" => ("!=", "eq_to_ne", CandidateCategory::RelationalBoundary),
         "!=" => ("==", "ne_to_eq", CandidateCategory::RelationalBoundary),
-        "===" => ("!==", "strict_eq_to_ne", CandidateCategory::RelationalBoundary),
-        "!==" => ("===", "strict_ne_to_eq", CandidateCategory::RelationalBoundary),
+        "===" => (
+            "!==",
+            "strict_eq_to_ne",
+            CandidateCategory::RelationalBoundary,
+        ),
+        "!==" => (
+            "===",
+            "strict_ne_to_eq",
+            CandidateCategory::RelationalBoundary,
+        ),
         "+" => ("-", "arith_add_to_sub", CandidateCategory::ArithOrBool),
         "-" => ("+", "arith_sub_to_add", CandidateCategory::ArithOrBool),
         "*" => ("/", "arith_mul_to_div", CandidateCategory::ArithOrBool),
@@ -1078,53 +1029,28 @@ fn try_binary_mutant(node: Node<'_>, rel_path: &str, source: &str) -> Option<Can
         "and" => ("or", "py_and_to_or", CandidateCategory::ArithOrBool),
         "or" => ("and", "py_or_to_and", CandidateCategory::ArithOrBool),
         _ => return None,
-    };
-    Some(CandidateEdit {
-        rel_path: rel_path.into(),
-        line: 0,
-        start_byte: op_node.start_byte(),
-        end_byte: op_node.end_byte(),
-        replacement: rep.into(),
-        operator: label,
-        category: cat,
-        expr_start: node.start_byte(),
-        expr_end: node.end_byte(),
-        schema_ok: rust_schema_ok(node, source),
     })
 }
 
-fn materialize_candidate(edit: &CandidateEdit, source: &str, offsets: &[usize]) -> MutantCandidate {
-    let mut mutated = String::with_capacity(source.len() + edit.replacement.len());
-    mutated.push_str(&source[..edit.start_byte]);
-    mutated.push_str(&edit.replacement);
-    mutated.push_str(&source[edit.end_byte..]);
-    let (line, rel_path, ls) = (edit.line, &edit.rel_path, offsets[edit.line - 1]);
-    let orig = source[ls..].lines().next().unwrap_or("");
-    let mut_l = mutated[ls..].lines().next().unwrap_or("");
-    let diff =
-        format!("--- a/{rel_path}\n+++ b/{rel_path}\n@@ -{line},1 +{line},1 @@\n-{orig}\n+{mut_l}");
-    MutantCandidate {
-        rel_path: edit.rel_path.clone(),
-        line,
-        operator: edit.operator,
-        mutated_source: mutated,
-        diff,
-        start_byte: edit.start_byte,
-        end_byte: edit.end_byte,
-        replacement: edit.replacement.clone(),
-        expr_start: edit.expr_start,
-        expr_end: edit.expr_end,
-        schema_ok: edit.schema_ok,
+impl CandidateEdit {
+    fn mutated(&self, range: std::ops::Range<usize>) -> String {
+        let mut source = String::with_capacity(range.len() + self.replacement.len());
+        source.push_str(&self.source[range.start..self.start_byte]);
+        source.push_str(self.replacement);
+        source.push_str(&self.source[self.end_byte..range.end]);
+        source
     }
-}
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
+    fn diff(&self) -> String {
+        let path = &self.rel_path;
+        let line = self.line;
+        let start = self.source[..self.start_byte]
+            .rfind('\n')
+            .map_or(0, |i| i + 1);
+        let original = self.source[start..].lines().next().unwrap_or("");
+        let changed = self.mutated(start..start + original.len());
+        format!("--- a/{path}\n+++ b/{path}\n@@ -{line},1 +{line},1 @@\n-{original}\n+{changed}")
     }
-    let mut out: String = s.chars().take(max_chars.saturating_sub(3)).collect();
-    out.push_str("...");
-    out
 }
 
 pub fn format_mutation_summary_line(report: &MutationReport) -> String {
@@ -1158,6 +1084,116 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn core_directories_preserve_commas_and_hashes_across_lines() {
+        let project = tempdir().unwrap();
+        fs::create_dir(project.path().join(".olem")).unwrap();
+        fs::write(project.path().join(".olem/config.toml"),
+            "[verify.mutation]\ncore_dirs = [\n 'src/part,one', # split here\n \"src/order#2\",\n]\n",
+        ).unwrap();
+        let request = VerifyRequest {
+            changed_files: vec!["src/order#2/a.rs".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_mutation_trigger(project.path(), &request),
+            Some((
+                "core_dir:src/order#2".into(),
+                vec!["src/part,one/".into(), "src/order#2/".into()]
+            ))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_mutation_scan_skips_links_to_non_snapshot_sources() {
+        let snap = tempdir().unwrap();
+        let other = tempdir().unwrap();
+        fs::write(other.path().join("lib.rs"), "fn f() -> i32 { 1 + 1 }").unwrap();
+        std::os::unix::fs::symlink(other.path(), snap.path().join("src")).unwrap();
+        let files = collect_mutation_target_files(snap.path(), &[], &[]).unwrap();
+        assert!(files.is_empty(), "unexpected mutation targets: {files:?}");
+    }
+
+    #[tokio::test]
+    async fn mutation_targets_cannot_leave_the_requested_project() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("project");
+        fs::create_dir(&root).unwrap();
+        fs::write(temp.path().join("lib.rs"), "fn f() -> i32 { 1 + 1 }").unwrap();
+        let result = run_mutation_testing(
+            &root,
+            &root,
+            &root,
+            &root.join("target"),
+            "none",
+            "cargo",
+            &[],
+            &["../lib.rs".into()],
+            &[],
+            "test".into(),
+            500,
+            &BTreeMap::new(),
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("changed_files"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutant_restore_does_not_follow_a_replaced_file_link() {
+        let snap = tempdir().unwrap();
+        let source = snap.path().join("a.rs");
+        let other = snap.path().join("b.rs");
+        fs::write(&source, "a").unwrap();
+        fs::write(&other, "b").unwrap();
+        let guard = FileRestoreGuard::patch(snap.path(), "a.rs", "a", "patch").unwrap();
+        fs::remove_file(&source).unwrap();
+        std::os::unix::fs::symlink(&other, &source).unwrap();
+        drop(guard);
+        assert_eq!(fs::read_to_string(other).unwrap(), "b");
+        assert_eq!(fs::read_to_string(source).unwrap(), "a");
+    }
+
+    #[test]
+    fn changed_lines_follow_the_index_path_even_when_code_looks_like_a_patch_header() {
+        let ws = tempdir().unwrap();
+        let root = ws.path();
+        let project = root.join("src");
+        fs::create_dir(&project).unwrap();
+        let path = "分 数.rs";
+        let file = project.join(path);
+        fs::write(&file, "one\ntwo\nthree\nfour\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        ] {
+            assert!(crate::test_git::run(root, args).success());
+        }
+        fs::write(file, "one\n++ b/unrelated.rs\nthree\nchanged\n").unwrap();
+        assert_eq!(
+            collect_changed_line_ranges(&project, &[path.into()]),
+            HashMap::from([(path.into(), vec![(2, 2), (4, 4)])])
+        );
+    }
+
+    #[test]
+    fn assignment_comments_do_not_turn_multiplication_into_a_loop_step() {
+        let edits = rust_candidates("fn f(mut i: i32) { loop { i *= /* += */ 2; break; } }");
+        assert!(edits.is_empty(), "{edits:#?}");
+    }
+
+    #[test]
     fn generates_syntax_valid_mutants_and_prioritizes_changed_lines() {
         let dir = tempdir().unwrap();
         fs::write(
@@ -1166,7 +1202,7 @@ mod tests {
         )
         .unwrap();
         let prio = HashMap::from([("lib.rs".to_string(), vec![(2, 2)])]);
-        let cands = generate_mutants(dir.path(), &["lib.rs".into()], &prio, MAX_MUTANTS);
+        let cands = generate_mutants(dir.path(), &["lib.rs".into()], &prio).unwrap();
         assert!(
             !cands.is_empty() && cands.len() <= MAX_MUTANTS && cands.iter().all(|c| c.line == 2)
         );
@@ -1201,27 +1237,39 @@ mod tests {
         edits
     }
 
-    fn materialized(source: &str, edits: &[CandidateEdit]) -> Vec<MutantCandidate> {
-        let mut offsets = vec![0];
-        offsets.extend(source.match_indices('\n').map(|(i, _)| i + 1));
-        edits
+    #[test]
+    fn rust_mutants_skip_conditional_tests_but_keep_shared_production_code() {
+        let source = r#"#[cfg(all(unix, test))]
+fn helper(x: i32) -> i32 { x + 1 }
+#[tokio::test(flavor = "current_thread")]
+async fn check() { let _ = 1 + 1; }
+#[cfg(any(test, windows))]
+fn production(x: i32) -> i32 { x + 3 }
+"#;
+        let edits = rust_candidates(source);
+        assert!(!edits.is_empty());
+        assert!(edits.iter().all(|edit| edit.line == 6));
+    }
+
+    #[test]
+    fn mutant_diff_preserves_utf8_byte_offsets_and_real_line_breaks() {
+        let source = "fn 计算(x: i32) -> i32 {\r\n    let 结果 = x + 1;\r\n    结果\r\n}\r\n";
+        let edits = rust_candidates(source);
+        let add = edits
             .iter()
-            .map(|e| {
-                let mut e = CandidateEdit {
-                    rel_path: e.rel_path.clone(),
-                    replacement: e.replacement.clone(),
-                    ..*e
-                };
-                e.line = offsets.partition_point(|&off| off <= e.start_byte);
-                materialize_candidate(&e, source, &offsets)
-            })
-            .collect()
+            .find(|c| c.operator == "arith_add_to_sub")
+            .unwrap();
+        assert_eq!(add.line, 2);
+        assert_eq!(
+            add.diff(),
+            "--- a/lib.rs\n+++ b/lib.rs\n@@ -2,1 +2,1 @@\n-    let 结果 = x + 1;\n+    let 结果 = x - 1;"
+        );
     }
 
     #[test]
     fn schemata_source_wraps_each_pick_and_still_parses() {
         let source = "pub fn f(a: i32, b: i32) -> bool {\n    let s = a + b;\n    let t = a * b;\n    s > 3 && t >= 2\n}\n";
-        let cands = materialized(source, &rust_candidates(source));
+        let cands = rust_candidates(source);
         let pick = |op: &str| cands.iter().find(|c| c.operator == op).unwrap();
         let picks = [
             (1, pick("arith_add_to_sub")),
@@ -1239,7 +1287,7 @@ mod tests {
             assert!(out.contains(&format!("== {id} {{ ")), "{out}");
             assert!(out.contains(&source[c.expr_start..c.expr_end]));
             let orig = &source[c.expr_start..c.expr_end];
-            let mutated = orig.replacen(&source[c.start_byte..c.end_byte], &c.replacement, 1);
+            let mutated = orig.replacen(&source[c.start_byte..c.end_byte], c.replacement, 1);
             assert!(out.contains(&format!("{{ {mutated} }}")), "{out}");
         }
     }
@@ -1274,7 +1322,7 @@ mod tests {
 
         let source =
             "pub fn f(a: i32, b: i32, c: i32) -> bool {\n    a +\n        b\n        < c\n}\n";
-        let cands = materialized(source, &rust_candidates(source));
+        let cands = rust_candidates(source);
         assert_eq!(cands.len(), 2);
         assert!(cands.iter().all(|c| c.schema_ok));
         assert_eq!(select_schemata_eligible(&cands).len(), 1);
@@ -1444,9 +1492,17 @@ function countMatching(array $xs, int $target): int {
 "#;
         let tree = parse_tree(GrammarId::Php, source).expect("parse PHP");
         let mut cands = Vec::new();
-        collect_ast_candidates(tree.root_node(), "src/calc.php", GrammarId::Php, source, &mut cands);
+        collect_ast_candidates(
+            tree.root_node(),
+            "src/calc.php",
+            GrammarId::Php,
+            source,
+            &mut cands,
+        );
         assert!(
-            cands.iter().any(|c| c.operator == "strict_eq_to_ne" && c.replacement == "!=="),
+            cands
+                .iter()
+                .any(|c| c.operator == "strict_eq_to_ne" && c.replacement == "!=="),
             "expected === -> !== mutant, got: {cands:?}"
         );
         assert!(
@@ -1456,7 +1512,7 @@ function countMatching(array $xs, int $target): int {
         for c in &cands {
             let mut mutated = String::with_capacity(source.len() + 4);
             mutated.push_str(&source[..c.start_byte]);
-            mutated.push_str(&c.replacement);
+            mutated.push_str(c.replacement);
             mutated.push_str(&source[c.end_byte..]);
             let reparsed = parse_tree(GrammarId::Php, &mutated).unwrap();
             assert!(
