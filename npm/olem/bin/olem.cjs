@@ -2,7 +2,7 @@
 "use strict";
 
 const fs = require("node:fs");
-const path = require("node:path");
+const { installedBinary, hostKey, platformPkg } = require("../scripts/platform.cjs");
 const { spawnSync } = require("node:child_process");
 
 const pkg = require("../package.json");
@@ -12,40 +12,11 @@ function resolveBinaryPath() {
     return process.env.OLEM_BINARY_PATH;
   }
 
-  const isWin = process.platform === "win32";
-  const binName = isWin ? "olem.exe" : "olem";
-  const platformKey = `${process.platform}-${process.arch}`;
-  const platformMap = pkg.olemPlatformPackages || {};
-  const platformPkg = platformMap[platformKey];
-
-  if (platformPkg) {
-    try {
-      const pkgJsonPath = require.resolve(`${platformPkg}/package.json`);
-      const candidate = path.join(path.dirname(pkgJsonPath), "bin", binName);
-      if (fs.existsSync(candidate)) {
-        return candidate;
-      }
-    } catch {
-      // Fall through to local sibling or postinstall vendor directory
-    }
-
-    // Check staged sibling directory layout (local smoke testing / workspaces)
-    const siblingDir = platformPkg.includes("/")
-      ? platformPkg.split("/")[1]
-      : platformPkg;
-    const siblingCandidate = path.resolve(__dirname, "..", "..", siblingDir, "bin", binName);
-    if (fs.existsSync(siblingCandidate)) {
-      return siblingCandidate;
-    }
-  }
-
-  const vendorCandidate = path.resolve(__dirname, "..", "vendor", binName);
-  if (fs.existsSync(vendorCandidate)) {
-    return vendorCandidate;
-  }
+  const installed = installedBinary({ allowSibling: true });
+  if (installed) return installed;
 
   throw new Error(
-    `Could not locate prebuilt Olem binary for ${platformKey}` +
+    `Could not locate prebuilt Olem binary for ${hostKey}` +
       (platformPkg ? ` (package ${platformPkg})` : "") +
       ".\nReinstall without `--no-optional`, or install directly via:\n" +
       "  macOS/Linux: curl -fsSL https://raw.githubusercontent.com/" +

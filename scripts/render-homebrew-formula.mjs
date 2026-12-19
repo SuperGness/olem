@@ -12,79 +12,51 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { REPO_ROOT, releaseOptions } from "./release-options.mjs";
+import platform from "../npm/olem/scripts/platform.cjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(__dirname, "..");
-
-function parseArgs(argv) {
-  const opts = {
-    version: null,
-    repo: process.env.OLEM_REPO || "SuperGness/olem",
-    checksums: null,
-    out: path.join(REPO_ROOT, "Formula", "olem.rb"),
-    allowPlaceholders: false,
-  };
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--version" && argv[i + 1]) opts.version = argv[++i].replace(/^v/, "");
-    else if (a === "--repo" && argv[i + 1]) opts.repo = argv[++i];
-    else if (a === "--checksums" && argv[i + 1]) opts.checksums = path.resolve(argv[++i]);
-    else if (a === "--out" && argv[i + 1]) opts.out = path.resolve(argv[++i]);
-    else if (a === "--allow-placeholders") opts.allowPlaceholders = true;
-  }
-  return opts;
-}
-
-function readCargoVersion() {
-  const cargoToml = fs.readFileSync(path.join(REPO_ROOT, "Cargo.toml"), "utf8");
-  const m = cargoToml.match(/\[workspace\.package\][\s\S]*?version\s*=\s*"([^"]+)"/);
-  if (!m) throw new Error("Could not parse [workspace.package].version from Cargo.toml");
-  return m[1];
-}
-
-function loadChecksums(checksumsPath) {
+function loadChecksums(checksumsPath, version) {
   const map = new Map();
   if (!checksumsPath || !fs.existsSync(checksumsPath)) return map;
+  const targets = new Set(
+    platform.platforms.filter((item) => item.os !== "win32").map((item) => platform.archiveName(version, item))
+  );
   const lines = fs.readFileSync(checksumsPath, "utf8").split(/\r?\n/);
   for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const parts = trimmed.split(/\s+/);
-    if (parts.length >= 2) {
-      const sha = parts[0].toLowerCase();
-      const file = path.basename(parts[1].replace(/^\*/, ""));
-      map.set(file, sha);
+    const [checksum, name] = line.trim().split(/\s+/);
+    if (!name) continue;
+    const file = path.basename(name.replace(/^\*/, ""));
+    if (!targets.has(file)) continue;
+    const sha = checksum.toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(sha)) throw new Error(`Invalid SHA-256 for ${file} in ${checksumsPath}`);
+    if (map.has(file) && map.get(file) !== sha) {
+      throw new Error(`Conflicting SHA-256 entries for ${file} in ${checksumsPath}`);
     }
+    map.set(file, sha);
   }
   return map;
 }
 
 function main() {
-  const opts = parseArgs(process.argv.slice(2));
-  const version = opts.version || readCargoVersion();
-  const sums = loadChecksums(opts.checksums);
-
-  const targets = {
-    macosArm: `olem-v${version}-aarch64-apple-darwin.tar.gz`,
-    macosIntel: `olem-v${version}-x86_64-apple-darwin.tar.gz`,
-    linuxArm: `olem-v${version}-aarch64-unknown-linux-gnu.tar.gz`,
-    linuxIntel: `olem-v${version}-x86_64-unknown-linux-gnu.tar.gz`,
-  };
-
-  const getSha = (file, label) => {
-    const found = sums.get(file);
-    if (found) return found;
-    if (opts.allowPlaceholders) return `REPLACE_WITH_SHA256_${label}`;
-    throw new Error(`Missing SHA-256 for ${file} in ${opts.checksums}`);
-  };
-
-  const shaMacArm = getSha(targets.macosArm, "AARCH64_APPLE_DARWIN");
-  const shaMacIntel = getSha(targets.macosIntel, "X86_64_APPLE_DARWIN");
-  const shaLinuxArm = getSha(targets.linuxArm, "AARCH64_UNKNOWN_LINUX_GNU");
-  const shaLinuxIntel = getSha(targets.linuxIntel, "X86_64_UNKNOWN_LINUX_GNU");
-
+  const opts = releaseOptions({
+    checksums: { type: "string" },
+    out: { type: "string", default: path.join(REPO_ROOT, "Formula", "olem.rb") },
+    "allow-placeholders": { type: "boolean" },
+  });
+  const { version } = opts;
+  const sums = loadChecksums(opts.checksums, version);
   const baseUrl = `https://github.com/${opts.repo}/releases/download/v${version}`;
+
+  function binary(key) {
+    const target = platform.platforms.find((item) => item.key === key);
+    const file = platform.archiveName(version, target);
+    let digest = sums.get(file);
+    if (!digest && opts["allow-placeholders"]) {
+      digest = `REPLACE_WITH_SHA256_${target.triple.replaceAll("-", "_").toUpperCase()}`;
+    }
+    if (!digest) throw new Error(`Missing SHA-256 for ${file} in ${opts.checksums || "--checksums"}`);
+    return `url "${baseUrl}/${file}"\n      sha256 "${digest}"`;
+  }
 
   const formula = `# typed: false
 # frozen_string_literal: true
@@ -98,21 +70,17 @@ class Olem < Formula
 
   on_macos do
     if Hardware::CPU.arm?
-      url "${baseUrl}/${targets.macosArm}"
-      sha256 "${shaMacArm}"
+      ${binary("darwin-arm64")}
     else
-      url "${baseUrl}/${targets.macosIntel}"
-      sha256 "${shaMacIntel}"
+      ${binary("darwin-x64")}
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "${baseUrl}/${targets.linuxArm}"
-      sha256 "${shaLinuxArm}"
+      ${binary("linux-arm64")}
     else
-      url "${baseUrl}/${targets.linuxIntel}"
-      sha256 "${shaLinuxIntel}"
+      ${binary("linux-x64")}
     end
   end
 
@@ -138,9 +106,15 @@ class Olem < Formula
 end
 `;
 
-  fs.mkdirSync(path.dirname(opts.out), { recursive: true });
-  fs.writeFileSync(opts.out, formula);
-  console.log(`[render-homebrew-formula] Wrote ${opts.out} (v${version})`);
+  const dest = path.resolve(opts.out);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.writeFileSync(dest, formula);
+  console.log(`[render-homebrew-formula] Wrote ${dest} (v${version})`);
 }
 
-main();
+try {
+  main();
+} catch (error) {
+  console.error(`[render-homebrew-formula] ${error.message}`);
+  process.exitCode = 1;
+}

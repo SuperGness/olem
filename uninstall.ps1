@@ -5,14 +5,14 @@
 #   $env:OLEM_HOSTS='claude'; irm https://raw.githubusercontent.com/SuperGness/olem/main/uninstall.ps1 | iex
 
 param(
-    [string]$InstallDir = $(if ($env:OLEM_INSTALL_DIR) {
+    [ValidateNotNullOrEmpty()][string]$InstallDir = $(if ($env:OLEM_INSTALL_DIR) {
         $env:OLEM_INSTALL_DIR
     } elseif ($env:LOCALAPPDATA) {
         Join-Path $env:LOCALAPPDATA 'olem\bin'
     } else {
         Join-Path $HOME '.local\bin'
     }),
-    [string]$Hosts = $(if ($env:OLEM_HOSTS) { $env:OLEM_HOSTS } elseif ($env:OLEM_HOST) { $env:OLEM_HOST } else { '' }),
+    [ValidateNotNullOrEmpty()][string]$Hosts = $(if ($env:OLEM_HOSTS) { $env:OLEM_HOSTS } elseif ($env:OLEM_HOST) { $env:OLEM_HOST } else { '' }),
     [switch]$KeepBinary,
     [switch]$Purge,
     [switch]$DryRun,
@@ -27,7 +27,7 @@ if ($Help.IsPresent) {
 Olem Uninstaller (Windows PowerShell)
 
 Detects configured AI coding tools (Google Antigravity, Claude Code, Codex CLI,
-DeepSeek Harness), the installed olem.exe binary, and local cache/config, then
+DeepSeek Harness, Pi Coding Agent), the installed olem.exe binary, and local cache/config, then
 lets you interactively check which items to remove while preserving your own
 host settings.
 
@@ -107,11 +107,6 @@ function Get-OlemCacheDir {
     return (Join-Path ([System.IO.Path]::GetTempPath()) 'olem-cache')
 }
 
-function Write-OlemUtf8NoBom([string]$Path, [string]$Content) {
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
-}
-
 function Format-OlemDirSize([string]$DirPath) {
     if (-not (Test-Path -LiteralPath $DirPath)) { return '' }
     try {
@@ -127,218 +122,126 @@ function Format-OlemDirSize([string]$DirPath) {
     }
 }
 
-$script:OlemBin = ''
 $script:BinKind = 'none'
 $script:BinPath = ''
 $script:CacheDir = Get-OlemCacheDir
 $script:ConfigDir = Join-Path $HOME '.config\olem'
 
+$script:Roots = [ordered]@{
+    agy = if ($env:GEMINI_HOME) { $env:GEMINI_HOME } else { Join-Path $HOME '.gemini' }
+    claude = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
+    codex = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+    dsh = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME '.dsh' }
+    pi = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $HOME '.pi\agent' }
+}
+
+function New-OlemMenuItem($Id, $Name, $Info, $Version, $Default = $true) {
+    $checked = [bool]$Info -and $Default
+    [pscustomobject]@{
+        Id = $Id
+        Name = $Name
+        Present = [bool]$Info
+        Info = $Info
+        Version = $Version
+        DefaultChecked = $checked
+        Checked = $checked
+    }
+}
+
+function Test-OlemFile($Path, $Pattern) {
+    return [IO.File]::Exists($Path) -and [IO.File]::ReadAllText($Path) -match $Pattern
+}
+
+function Test-OlemMcpEntry($Path) {
+    if (-not [IO.File]::Exists($Path)) { return $false }
+    $raw = [IO.File]::ReadAllText($Path)
+    return $raw.Contains('"mcpServers"') -and $raw.Contains('"olem"')
+}
+
 function Get-OlemUninstallItems {
-    $items = @()
-
-    # 1. Google Antigravity
-    $agyRoot = if ($env:GEMINI_HOME) { $env:GEMINI_HOME } else { Join-Path $HOME '.gemini' }
-    $agyPlugin = Join-Path $agyRoot 'config\plugins\olem'
-    $agyPresent = Test-Path -LiteralPath $agyPlugin
-    $agyVer = if ($agyPresent) { Get-OlemManagedVersion (Join-Path $agyPlugin 'rules\AGENTS.md') } else { $null }
-    $items += [pscustomobject]@{
-        Id             = 'agy'
-        Name           = 'Google Antigravity'
-        Present        = $agyPresent
-        Version        = $agyVer
-        Info           = if ($agyPresent) { Format-OlemHomePath $agyRoot } else { '' }
-        DefaultChecked = $agyPresent
-        Checked        = $agyPresent
-    }
-
-    # 2. Claude Code
-    $claudeDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
-    $claudeJson = Join-Path $HOME '.claude.json'
-    $claudeHit = $false
-    if (Test-Path -LiteralPath $claudeJson) {
-        $cj = Get-Content -LiteralPath $claudeJson -Raw -ErrorAction SilentlyContinue
-        if ($cj -and $cj.Contains('"mcpServers"') -and $cj.Contains('"olem"')) { $claudeHit = $true }
-    }
-    $claudeMd = Join-Path $claudeDir 'CLAUDE.md'
-    if (-not $claudeHit -and (Test-Path -LiteralPath $claudeMd)) {
-        $cm = Get-Content -LiteralPath $claudeMd -Raw -ErrorAction SilentlyContinue
-        if ($cm -and $cm.Contains('<!-- OLEM_MANAGED_START -->')) { $claudeHit = $true }
-    }
-    $claudeSettings = Join-Path $claudeDir 'settings.json'
-    if (-not $claudeHit -and (Test-Path -LiteralPath $claudeSettings)) {
-        $cs = Get-Content -LiteralPath $claudeSettings -Raw -ErrorAction SilentlyContinue
-        if ($cs -and ($cs -match 'mcp__olem__|hook (session-start|pre-compact|pre-tool-use|post-tool-use)')) { $claudeHit = $true }
-    }
-    $claudeVer = if ($claudeHit) { Get-OlemManagedVersion $claudeMd } else { $null }
-    $items += [pscustomobject]@{
-        Id             = 'claude'
-        Name           = 'Claude Code'
-        Present        = $claudeHit
-        Version        = $claudeVer
-        Info           = if ($claudeHit) { Format-OlemHomePath $claudeDir } else { '' }
-        DefaultChecked = $claudeHit
-        Checked        = $claudeHit
-    }
-
-    # 3. Codex CLI
-    $codexDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
-    $codexHit = $false
-    $codexToml = Join-Path $codexDir 'config.toml'
-    if (Test-Path -LiteralPath $codexToml) {
-        $ct = Get-Content -LiteralPath $codexToml -Raw -ErrorAction SilentlyContinue
-        if ($ct -and ($ct -match '\[mcp_servers\.olem\]')) { $codexHit = $true }
-    }
-    if (Test-Path -LiteralPath (Join-Path $codexDir 'skills\olem')) { $codexHit = $true }
-    $codexAgents = Join-Path $codexDir 'AGENTS.md'
-    if (-not $codexHit -and (Test-Path -LiteralPath $codexAgents)) {
-        $ca = Get-Content -LiteralPath $codexAgents -Raw -ErrorAction SilentlyContinue
-        if ($ca -and $ca.Contains('<!-- OLEM_MANAGED_START -->')) { $codexHit = $true }
-    }
-    $codexVer = if ($codexHit) { Get-OlemManagedVersion $codexAgents } else { $null }
-    $items += [pscustomobject]@{
-        Id             = 'codex'
-        Name           = 'Codex CLI'
-        Present        = $codexHit
-        Version        = $codexVer
-        Info           = if ($codexHit) { Format-OlemHomePath $codexDir } else { '' }
-        DefaultChecked = $codexHit
-        Checked        = $codexHit
-    }
-
-    # 4. DeepSeek Harness (dsh)
-    $dshDir = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME '.dsh' }
-    $dshHit = $false
-    $dshProfiles = Join-Path $dshDir 'profiles'
-    if (Test-Path -LiteralPath $dshProfiles) {
-        $patches = Get-ChildItem -Path $dshProfiles -Directory -ErrorAction SilentlyContinue |
-            ForEach-Object { Join-Path $_.FullName 'cordis.patch.yml' } |
-            Where-Object { Test-Path -LiteralPath $_ }
-        foreach ($p in $patches) {
-            $pr = Get-Content -LiteralPath $p -Raw -ErrorAction SilentlyContinue
-            if ($pr -and $pr.Contains('mcp-olem')) { $dshHit = $true; break }
-        }
-    }
-    if (Test-Path -LiteralPath (Join-Path $dshDir 'skills\olem')) { $dshHit = $true }
-    $dshAgents = Join-Path $dshDir 'AGENTS.md'
-    if (-not $dshHit -and (Test-Path -LiteralPath $dshAgents)) {
-        $da = Get-Content -LiteralPath $dshAgents -Raw -ErrorAction SilentlyContinue
-        if ($da -and $da.Contains('<!-- OLEM_MANAGED_START -->')) { $dshHit = $true }
-    }
-    $dshVer = if ($dshHit) { Get-OlemManagedVersion $dshAgents } else { $null }
-    $items += [pscustomobject]@{
-        Id             = 'dsh'
-        Name           = 'DeepSeek Harness (dsh)'
-        Present        = $dshHit
-        Version        = $dshVer
-        Info           = if ($dshHit) { Format-OlemHomePath $dshDir } else { '' }
-        DefaultChecked = $dshHit
-        Checked        = $dshHit
-    }
-
-    # 5. Pi Coding Agent
-    $piDir = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $HOME '.pi\agent' }
-    $piHit = $false
-    $piMcp = Join-Path $piDir 'mcp.json'
-    if (Test-Path -LiteralPath $piMcp) {
-        $pm = Get-Content -LiteralPath $piMcp -Raw -ErrorAction SilentlyContinue
-        if ($pm -and $pm.Contains('"mcpServers"') -and $pm.Contains('"olem"')) { $piHit = $true }
-    }
-    $piAgents = Join-Path $piDir 'AGENTS.md'
-    if (-not $piHit -and (Test-Path -LiteralPath $piAgents)) {
-        $pa = Get-Content -LiteralPath $piAgents -Raw -ErrorAction SilentlyContinue
-        if ($pa -and $pa.Contains('<!-- OLEM_MANAGED_START -->')) { $piHit = $true }
-    }
-    $piExt = Join-Path $piDir 'extensions\olem.ts'
-    if (-not $piHit -and (Test-Path -LiteralPath $piExt)) {
-        $pe = Get-Content -LiteralPath $piExt -Raw -ErrorAction SilentlyContinue
-        if ($pe -and $pe.Contains('OLEM_MANAGED_EXTENSION')) { $piHit = $true }
-    }
-    $piVer = if ($piHit) { Get-OlemManagedVersion $piAgents } else { $null }
-    $items += [pscustomobject]@{
-        Id             = 'pi'
-        Name           = 'Pi Coding Agent'
-        Present        = $piHit
-        Version        = $piVer
-        Info           = if ($piHit) { Format-OlemHomePath $piDir } else { '' }
-        DefaultChecked = $piHit
-        Checked        = $piHit
-    }
-
-    # 6. Olem Binary
-    $candidateExe = Join-Path $InstallDir 'olem.exe'
-    $binPresent = $false
-    $binVer = $null
-    $binInfo = ''
-    $binDefault = $false
-    if (Test-Path -LiteralPath $candidateExe) {
-        $script:BinPath = $candidateExe
-        $script:OlemBin = $candidateExe
-        $script:BinKind = 'standalone'
-        $binPresent = $true
-        $binDefault = -not $IsKeepBinary
-        $binInfo = Format-OlemHomePath $candidateExe
-        try {
-            $verLine = (& $candidateExe --version 2>$null | Select-Object -First 1)
-            if ($verLine) { $binVer = ($verLine.Trim() -split '\s+')[-1] }
-        } catch {}
-    } else {
-        $cmd = Get-Command olem -ErrorAction SilentlyContinue
-        if ($cmd -and $cmd.Source) {
-            $src = $cmd.Source
-            $script:BinPath = $src
-            $script:OlemBin = $src
-            $binPresent = $true
-            if ($src -like '*node_modules*' -or $src -like '*npm*' -or $src -like '*.cmd' -or $src -like '*.ps1') {
-                $script:BinKind = 'npm'
-                $binInfo = 'npm (npm uninstall -g @olemer/cli)'
-                $binDefault = $false
-            } else {
-                $script:BinKind = 'standalone'
-                $binInfo = Format-OlemHomePath $src
-                $binDefault = -not $IsKeepBinary
+    foreach ($id in $script:Roots.Keys) {
+        $dir = $script:Roots[$id]
+        $rules = Join-Path $dir 'AGENTS.md'
+        $found = Test-Path -LiteralPath (Join-Path $dir 'olem-install.json')
+        switch ($id) {
+            'agy' {
+                $name = 'Google Antigravity'
+                $found = Test-Path -LiteralPath (Join-Path $dir 'config\plugins\olem')
+                $rules = Join-Path $dir 'config\plugins\olem\rules\AGENTS.md'
             }
-            try {
-                $verLine = (& $src --version 2>$null | Select-Object -First 1)
-                if ($verLine) { $binVer = ($verLine.Trim() -split '\s+')[-1] }
-            } catch {}
+            'claude' {
+                $name = 'Claude Code'
+                $rules = Join-Path $dir 'CLAUDE.md'
+                $found = $found -or (Test-OlemMcpEntry (Join-Path $HOME '.claude.json')) -or
+                    (Test-OlemFile (Join-Path $dir 'settings.json') 'mcp__olem__|hook (session-start|session-end|pre-compact|pre-tool-use|post-tool-use)')
+            }
+            'codex' {
+                $name = 'Codex CLI'
+                $found = $found -or (Test-OlemFile (Join-Path $dir 'config.toml') '\[mcp_servers\.olem\]') -or
+                    (Test-Path -LiteralPath (Join-Path $dir 'skills\olem'))
+            }
+            'dsh' {
+                $name = 'DeepSeek Harness (dsh)'
+                $found = $found -or (Test-Path -LiteralPath (Join-Path $dir 'skills\olem'))
+                $profiles = Join-Path $dir 'profiles'
+                if (-not $found -and [IO.Directory]::Exists($profiles)) {
+                    foreach ($profileDir in [IO.Directory]::EnumerateDirectories($profiles)) {
+                        if (Test-OlemFile (Join-Path $profileDir 'cordis.patch.yml') 'mcp-olem') {
+                            $found = $true
+                            break
+                        }
+                    }
+                }
+            }
+            'pi' {
+                $name = 'Pi Coding Agent'
+                $found = $found -or (Test-OlemMcpEntry (Join-Path $dir 'mcp.json')) -or
+                    (Test-OlemFile (Join-Path $dir 'extensions\olem.ts') 'OLEM_MANAGED_EXTENSION')
+            }
+        }
+        $found = $found -or (Test-OlemFile $rules '<!-- OLEM_MANAGED_START -->')
+        $info = if ($found) { Format-OlemHomePath $dir } else { '' }
+        $version = if ($found -and $interactive) { Get-OlemManagedVersion $rules }
+        New-OlemMenuItem $id $name $info $version
+    }
+
+    $candidate = Join-Path $InstallDir 'olem.exe'
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+        $script:BinPath = $candidate
+        $script:BinKind = 'standalone'
+    } else {
+        $script:BinPath = (Get-Command olem -CommandType Application,ExternalScript -ErrorAction SilentlyContinue).Source
+        if ($script:BinPath) {
+            $script:BinKind = if ($script:BinPath -match 'node_modules|npm|\.(cmd|ps1)$') { 'npm' } else { 'standalone' }
         }
     }
-    $items += [pscustomobject]@{
-        Id             = 'binary'
-        Name           = 'Olem Binary'
-        Present        = $binPresent
-        Version        = $binVer
-        Info           = $binInfo
-        DefaultChecked = $binDefault
-        Checked        = $binDefault
+    $info = ''
+    $version = $null
+    if ($script:BinPath) {
+        $info = if ($script:BinKind -eq 'npm') { 'npm (npm uninstall -g @olemer/cli)' } else { Format-OlemHomePath $script:BinPath }
     }
+    if ($script:BinPath -and $interactive) {
+        try {
+            $line = & $script:BinPath --version 2>$null | Select-Object -First 1
+            if ($line) { $version = ($line.Trim() -split '\s+')[-1] }
+        } catch {
+            Write-Verbose "Could not read the installed version from $script:BinPath. $_"
+        }
+    }
+    New-OlemMenuItem binary 'Olem Binary' $info $version ($script:BinKind -eq 'standalone' -and -not $IsKeepBinary)
 
-    # 7. Cache & Global Config
-    $cacheParts = @()
+    $parts = @()
     if (Test-Path -LiteralPath $script:CacheDir) {
-        $sz = Format-OlemDirSize $script:CacheDir
-        $cacheParts += if ($sz) { "cache $sz" } else { 'cache' }
+        $size = if ($interactive) { Format-OlemDirSize $script:CacheDir }
+        $parts += "cache $size".TrimEnd()
     }
-    if (Test-Path -LiteralPath $script:ConfigDir) {
-        $cacheParts += '~/.config/olem'
-    }
-    $cachePresent = ($cacheParts.Count -gt 0)
-    $cacheDefault = $cachePresent -and $IsPurge
-    $items += [pscustomobject]@{
-        Id             = 'cache'
-        Name           = 'Cache & Global Config'
-        Present        = $cachePresent
-        Version        = $null
-        Info           = ($cacheParts -join ', ')
-        DefaultChecked = $cacheDefault
-        Checked        = $cacheDefault
-    }
-
-    return $items
+    if (Test-Path -LiteralPath $script:ConfigDir) { $parts += '~/.config/olem' }
+    New-OlemMenuItem cache 'Cache & Global Config' ($parts -join ', ') $null $IsPurge
 }
 
 function Apply-OlemExplicitHosts([object[]]$Items, [string]$RawHosts) {
     $lower = ($RawHosts -replace '\s+', '').ToLowerInvariant()
+    if (-not $lower.Trim(',')) { throw 'Empty host list. Use -Hosts none to skip host cleanup.' }
     for ($i = 0; $i -lt 5; $i++) { $Items[$i].Checked = $false }
     if ($lower -eq 'none') { return }
     if ($lower -eq 'all') {
@@ -365,13 +268,13 @@ function Write-OlemPart([string]$Text, [string]$Color = 'Gray') {
     Write-Host $Text -ForegroundColor $Color -NoNewline
 }
 
-function Clear-OlemLineTail([int]$PrintedLength) {
+function Clear-OlemLineTail {
     try {
-        $width = [Console]::BufferWidth - 1
-        if ($width -gt $PrintedLength) {
-            Write-Host (' ' * ($width - $PrintedLength)) -NoNewline
-        }
-    } catch {}
+        $room = [Console]::BufferWidth - 1 - [Console]::CursorLeft
+        if ($room -gt 0) { Write-Host (' ' * $room) -NoNewline }
+    } catch {
+        # Console dimensions may be unavailable in embedded terminals.
+    }
     Write-Host ''
 }
 
@@ -400,24 +303,21 @@ function Show-OlemUninstallSelector([object[]]$Items) {
             }
 
             $dryTag = if ($IsDryRun) { ' · dry-run' } else { '' }
-            $sub = "(preserves user host configs$dryTag)"
             Write-OlemPart '*  ' 'Cyan'
             Write-OlemPart 'Olem Uninstaller ' 'White'
-            Write-OlemPart $sub 'DarkGray'
-            Clear-OlemLineTail (3 + 17 + $sub.Length)
+            Write-OlemPart "(preserves user host configs$dryTag)" 'DarkGray'
+            Clear-OlemLineTail
 
-            $l2 = 'Select components to uninstall:'
             Write-OlemPart '|  ' 'Cyan'
-            Write-OlemPart $l2 'White'
-            Clear-OlemLineTail (3 + $l2.Length)
+            Write-OlemPart 'Select components to uninstall:' 'White'
+            Clear-OlemLineTail
 
-            $l3 = 'Up/Down move · Space toggle · a all · d installed · Enter remove · q cancel'
             Write-OlemPart '|  ' 'Cyan'
-            Write-OlemPart $l3 'DarkGray'
-            Clear-OlemLineTail (3 + $l3.Length)
+            Write-OlemPart 'Up/Down move · Space toggle · a all · d installed · Enter remove · q cancel' 'DarkGray'
+            Clear-OlemLineTail
 
             Write-OlemPart '|' 'Cyan'
-            Clear-OlemLineTail 1
+            Clear-OlemLineTail
 
             for ($i = 0; $i -lt $Items.Count; $i++) {
                 $it = $Items[$i]
@@ -431,53 +331,32 @@ function Show-OlemUninstallSelector([object[]]$Items) {
                 Write-OlemPart "$box " $(if ($it.Checked) { 'Yellow' } else { 'DarkGray' })
                 Write-OlemPart "$padded " $(if ($isActive) { 'White' } else { 'Gray' })
 
-                $metaLen = 0
+                $state = if ($i -lt 5) { 'configured' } elseif ($i -eq 5) { 'installed' } else { 'found' }
                 if ($it.Present) {
-                    $statusWord = if ($i -lt 5) {
-                        if ($it.Version) { "configured v$($it.Version)" } else { 'configured' }
-                    } elseif ($i -eq 5) {
-                        if ($it.Version) { "installed v$($it.Version)" } else { 'installed' }
-                    } else {
-                        'found'
-                    }
-                    Write-OlemPart $statusWord 'Cyan'
-                    $metaLen += $statusWord.Length
-                    if ($it.Info) {
-                        $inf = " ($($it.Info))"
-                        Write-OlemPart $inf 'DarkGray'
-                        $metaLen += $inf.Length
-                    }
+                    if ($it.Version -and $i -ne 6) { $state += " v$($it.Version)" }
+                    Write-OlemPart $state 'Cyan'
+                    if ($it.Info) { Write-OlemPart " ($($it.Info))" 'DarkGray' }
                 } else {
-                    $emptyWord = if ($i -lt 5) { 'not configured' } elseif ($i -eq 5) { 'not installed' } else { 'not found' }
-                    Write-OlemPart $emptyWord 'DarkGray'
-                    $metaLen += $emptyWord.Length
+                    Write-OlemPart "not $state" 'DarkGray'
                 }
-                Clear-OlemLineTail (3 + 2 + 4 + 25 + $metaLen)
+                Clear-OlemLineTail
             }
 
             Write-OlemPart '|' 'Cyan'
-            Clear-OlemLineTail 1
+            Clear-OlemLineTail
 
             $checkedCount = @($Items | Where-Object { $_.Checked }).Count
             $presentCount = @($Items | Where-Object { $_.Present }).Count
+            Write-OlemPart '\  ' 'Cyan'
             if ($checkedCount -gt 0) {
-                $f1 = "$checkedCount selected"
-                $f2 = ' — press Enter to uninstall'
-                Write-OlemPart '\  ' 'Cyan'
-                Write-OlemPart $f1 'Yellow'
-                Write-OlemPart $f2 'DarkGray'
-                Clear-OlemLineTail (3 + $f1.Length + $f2.Length)
+                Write-OlemPart "$checkedCount selected" 'Yellow'
+                Write-OlemPart ' — press Enter to uninstall' 'DarkGray'
             } elseif ($presentCount -gt 0) {
-                $f = '0 selected — Space to check an item, or Enter to exit'
-                Write-OlemPart '\  ' 'Cyan'
-                Write-OlemPart $f 'DarkGray'
-                Clear-OlemLineTail (3 + $f.Length)
+                Write-OlemPart '0 selected — Space to check an item, or Enter to exit' 'DarkGray'
             } else {
-                $f = 'No Olem installation found — press Enter to exit'
-                Write-OlemPart '\  ' 'Cyan'
-                Write-OlemPart $f 'DarkGray'
-                Clear-OlemLineTail (3 + $f.Length)
+                Write-OlemPart 'No Olem installation found — press Enter to exit' 'DarkGray'
             }
+            Clear-OlemLineTail
 
             if ($startTop -lt 0) {
                 try { $startTop = [Math]::Max(0, [Console]::CursorTop - $totalLines) } catch { $startTop = 0 }
@@ -489,36 +368,22 @@ function Show-OlemUninstallSelector([object[]]$Items) {
                 $outcome = 'cancel'
                 break
             }
-            switch ($key.Key) {
-                ([ConsoleKey]::UpArrow)   { $cursor = ($cursor + $Items.Count - 1) % $Items.Count }
-                ([ConsoleKey]::K)         { $cursor = ($cursor + $Items.Count - 1) % $Items.Count }
-                ([ConsoleKey]::DownArrow) { $cursor = ($cursor + 1) % $Items.Count }
-                ([ConsoleKey]::J)         { $cursor = ($cursor + 1) % $Items.Count }
-                ([ConsoleKey]::Spacebar)  { $Items[$cursor].Checked = -not $Items[$cursor].Checked }
-                ([ConsoleKey]::A) {
-                    $allChecked = (@($Items | Where-Object { $_.Checked }).Count -eq $Items.Count)
-                    foreach ($it in $Items) { $it.Checked = -not $allChecked }
+            if ($key.Key -eq [ConsoleKey]::Enter) { break }
+            switch -Regex ($key.Key.ToString()) {
+                '^(UpArrow|K)$' { $cursor = ($cursor + $Items.Count - 1) % $Items.Count }
+                '^(DownArrow|J)$' { $cursor = ($cursor + 1) % $Items.Count }
+                '^A$' {
+                    foreach ($it in $Items) { $it.Checked = $checkedCount -ne $Items.Count }
                 }
-                ([ConsoleKey]::D) {
+                '^D$' {
                     foreach ($it in $Items) { $it.Checked = $it.DefaultChecked }
                 }
-                ([ConsoleKey]::D1)      { $cursor = 0; $Items[0].Checked = -not $Items[0].Checked }
-                ([ConsoleKey]::NumPad1) { $cursor = 0; $Items[0].Checked = -not $Items[0].Checked }
-                ([ConsoleKey]::D2)      { $cursor = 1; $Items[1].Checked = -not $Items[1].Checked }
-                ([ConsoleKey]::NumPad2) { $cursor = 1; $Items[1].Checked = -not $Items[1].Checked }
-                ([ConsoleKey]::D3)      { $cursor = 2; $Items[2].Checked = -not $Items[2].Checked }
-                ([ConsoleKey]::NumPad3) { $cursor = 2; $Items[2].Checked = -not $Items[2].Checked }
-                ([ConsoleKey]::D4)      { $cursor = 3; $Items[3].Checked = -not $Items[3].Checked }
-                ([ConsoleKey]::NumPad4) { $cursor = 3; $Items[3].Checked = -not $Items[3].Checked }
-                ([ConsoleKey]::D5)      { $cursor = 4; $Items[4].Checked = -not $Items[4].Checked }
-                ([ConsoleKey]::NumPad5) { $cursor = 4; $Items[4].Checked = -not $Items[4].Checked }
-                ([ConsoleKey]::D6)      { $cursor = 5; $Items[5].Checked = -not $Items[5].Checked }
-                ([ConsoleKey]::NumPad6) { $cursor = 5; $Items[5].Checked = -not $Items[5].Checked }
-                ([ConsoleKey]::D7)      { $cursor = 6; $Items[6].Checked = -not $Items[6].Checked }
-                ([ConsoleKey]::NumPad7) { $cursor = 6; $Items[6].Checked = -not $Items[6].Checked }
-                ([ConsoleKey]::Enter)   { $outcome = 'confirm' }
+                '^(D|NumPad)([1-7])$' {
+                    $cursor = [int]$Matches[2] - 1
+                    $Items[$cursor].Checked = -not $Items[$cursor].Checked
+                }
+                '^Spacebar$' { $Items[$cursor].Checked = -not $Items[$cursor].Checked }
             }
-            if ($key.Key -eq [ConsoleKey]::Enter) { break }
         }
     } finally {
         if ($startTop -ge 0) {
@@ -548,136 +413,234 @@ function Show-OlemUninstallSelector([object[]]$Items) {
     return $true
 }
 
-function Remove-OlemManagedBlock([string]$FilePath, [string]$StartMarker, [string]$EndMarker) {
-    if (-not (Test-Path -LiteralPath $FilePath)) { return }
-    $raw = Get-Content -LiteralPath $FilePath -Raw -ErrorAction SilentlyContinue
-    if (-not $raw -or -not $raw.Contains($StartMarker)) { return }
-    $pattern = '(?s)' + [regex]::Escape($StartMarker) + '.*?' + [regex]::Escape($EndMarker) + '\r?\n?'
-    $updated = [regex]::Replace($raw, $pattern, '')
-    if ($updated -ne $raw) {
-        if ($IsDryRun) {
-            Write-OlemLog "[dry-run] Would remove OLEM_MANAGED block from $FilePath"
-        } else {
-            Copy-Item -LiteralPath $FilePath -Destination "$FilePath.olem.bak" -Force -ErrorAction SilentlyContinue
-            Write-OlemUtf8NoBom -Path $FilePath -Content $updated
-            Write-OlemLog "Removed OLEM_MANAGED block from $FilePath"
+function Update-OlemFile($Path, $Content, $Section) {
+    if ($IsDryRun) {
+        Write-OlemLog "[dry-run] Would remove $Section from $Path"
+        return
+    }
+    $tmp = "$Path.olem.$([guid]::NewGuid().ToString('N'))"
+    try {
+        [IO.File]::Copy($Path, $tmp)
+        [IO.File]::WriteAllText($tmp, $Content, [Text.UTF8Encoding]::new($false))
+        [IO.File]::Replace($tmp, $Path, "$Path.olem.bak")
+    } finally {
+        if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+    }
+    Write-OlemLog "Removed $Section from $Path"
+}
+
+function Remove-OlemFile($Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    if ($IsDryRun) {
+        Write-OlemLog "[dry-run] Would remove $Path"
+    } else {
+        Remove-Item -LiteralPath $Path -Force
+        Write-OlemLog "Removed $Path"
+    }
+}
+
+function Remove-OlemEmptyDir($Path) {
+    if (-not $IsDryRun -and [IO.Directory]::Exists($Path) -and
+        -not (Get-ChildItem -LiteralPath $Path -Force | Select-Object -First 1)) {
+        [IO.Directory]::Delete($Path)
+    }
+}
+
+function Remove-OlemTomlServer($Path) {
+    if (-not [IO.File]::Exists($Path)) { return }
+    $raw = [IO.File]::ReadAllText($Path)
+    if (-not $raw.Contains('[mcp_servers.olem]')) { return }
+    $kept = [Text.StringBuilder]::new()
+    $skip = $false
+    $depth = 0
+    $quote = ''
+    foreach ($line in [regex]::Split($raw, '(?<=\n)')) {
+        if (-not $quote -and -not $depth -and $line.TrimStart().StartsWith('[')) {
+            $skip = $line.Trim() -cmatch '^\[mcp_servers\.olem\]\s*(#.*)?$'
         }
+        if (-not $skip) { [void]$kept.Append($line) }
+        # Table examples inside quoted strings and arrays are user data.
+        for ($i = 0; $i -lt $line.Length; $i++) {
+            $c = $line[$i]
+            if ($quote) {
+                if ($c -eq '\' -and $quote[0] -eq '"') {
+                    $i++
+                } elseif ($c -eq $quote[0] -and ($quote.Length -eq 1 -or
+                    ($line[$i + 1] -eq $c -and $line[$i + 2] -eq $c))) {
+                    $i += $quote.Length - 1
+                    if ($quote.Length -eq 3) {
+                        while ($line[$i + 1] -eq $c) { $i++ }
+                    }
+                    $quote = ''
+                }
+            } elseif ($c -eq '#') { break }
+            elseif ($c -eq '[') { $depth++ }
+            elseif ($c -eq ']') { $depth-- }
+            elseif ($c -eq "'" -or $c -eq '"') {
+                $quote = [string]$c
+                if ($line[$i + 1] -eq $c -and $line[$i + 2] -eq $c) {
+                    $quote *= 3
+                    $i += 2
+                }
+            }
+        }
+    }
+    if ($quote -or $depth) { throw "Unbalanced TOML delimiters in $Path" }
+    if ($kept.Length -ne $raw.Length) { Update-OlemFile $Path $kept.ToString() '[mcp_servers.olem]' }
+}
+
+function Remove-OlemManagedBlock($Path, [switch]$Plugin) {
+    if (-not [IO.File]::Exists($Path)) { return }
+    $raw = [IO.File]::ReadAllText($Path)
+    if ($Path -like '*.yml') {
+        $start = '# --- OLEM_MANAGED_START ---'
+        $end = '# --- OLEM_MANAGED_END ---'
+    } else {
+        $start = '<!-- OLEM_MANAGED_START -->'
+        $end = '<!-- OLEM_MANAGED_END -->'
+    }
+    if (-not $raw.Contains($start)) { return }
+    $kept = [Text.StringBuilder]::new()
+    $inside = $false
+    foreach ($line in [regex]::Split($raw, '(?<=\n)')) {
+        $text = $line.Trim()
+        if ($text -ceq $start -or $text -ceq $end) {
+            if ($inside -eq ($text -ceq $start)) { throw "Unpaired Olem marker in $Path" }
+            $inside = -not $inside
+        } elseif (-not $inside) {
+            [void]$kept.Append($line)
+        }
+    }
+    if ($inside) { throw "Missing $end in $Path" }
+    if ($Plugin -and -not $kept.Length) {
+        Remove-OlemFile $Path
+    } elseif ($kept.Length -ne $raw.Length) {
+        Update-OlemFile $Path $kept.ToString() 'OLEM_MANAGED block'
+    }
+}
+
+function Read-OlemJson($Path) {
+    if (-not $Path -or -not [IO.File]::Exists($Path)) { return }
+    try {
+        $raw = [IO.File]::ReadAllText($Path)
+        if (-not $raw.TrimStart().StartsWith('{')) { throw 'Expected a JSON object' }
+        if ($PSVersionTable.PSVersion -ge [version]'7.5') {
+            return ConvertFrom-Json -InputObject $raw -DateKind String
+        }
+        return ConvertFrom-Json -InputObject $raw
+    } catch {
+        throw "Cannot parse $Path. $($_.Exception.Message)"
+    }
+}
+
+function Remove-OlemJsonEntries($HostId, $McpPath, $SettingsPath) {
+    $mcp = Read-OlemJson $McpPath
+    $prefs = Read-OlemJson $SettingsPath
+    $server = $mcp.mcpServers.PSObject.Properties.Name -ccontains 'olem'
+    $previous = $mcp.mcpServers.olem.command
+    $changed = $false
+    if ($HostId -eq 'claude' -and $prefs.permissions.allow -is [array]) {
+        $allow = @($prefs.permissions.allow | Where-Object { $_ -cnotlike 'mcp__olem__*' })
+        if ($allow.Count -ne $prefs.permissions.allow.Count) {
+            $prefs.permissions.allow = $allow
+            $changed = $true
+        }
+    }
+
+    $pattern = '^(?:& )?(?<exe>"[^"]+"|''[^'']+''|[^"'';&|<> \t]+) hook (session-start|session-end|pre-compact|pre-tool-use|post-tool-use) --host ' + $HostId + '$'
+    foreach ($event in @($prefs.hooks.PSObject.Properties)) {
+        if ($event.Value -isnot [array] -or -not $event.Value.Count) { continue }
+        $groups = foreach ($group in $event.Value) {
+            if ($group.hooks -is [array] -and $group.hooks.Count) {
+                $handlers = @($group.hooks | Where-Object {
+                    if ($_.command -notmatch $pattern) { return $true }
+                    $exe = $Matches.exe.Trim("'", '"')
+                    $exe -ne $previous -and $exe -notmatch '(^|[\\/])olem(\.exe)?$'
+                })
+                if ($handlers.Count -ne $group.hooks.Count) {
+                    $changed = $true
+                    if (-not $handlers.Count) { continue }
+                    $group.hooks = $handlers
+                }
+            }
+            $group
+        }
+        if ($groups) { $event.Value = @($groups) }
+        else { $prefs.hooks.PSObject.Properties.Remove($event.Name) }
+    }
+    if ($changed) {
+        if ($prefs.hooks -and -not $prefs.hooks.PSObject.Properties.Name) {
+            $prefs.PSObject.Properties.Remove('hooks')
+        }
+        $text = ConvertTo-Json -InputObject $prefs -Depth 100 -WarningAction Stop
+        Update-OlemFile $SettingsPath ($text + "`n") 'Olem hooks & permissions'
+    }
+    if ($server) {
+        $mcp.mcpServers.PSObject.Properties.Remove('olem')
+        $text = ConvertTo-Json -InputObject $mcp -Depth 100 -WarningAction Stop
+        Update-OlemFile $McpPath ($text + "`n") 'mcpServers.olem'
     }
 }
 
 function Invoke-OlemHostUninstall([string]$HostId) {
-    if ($script:OlemBin -and (Test-Path -LiteralPath $script:OlemBin)) {
+    if ($script:BinPath -and (Test-Path -LiteralPath $script:BinPath)) {
         $args = @('uninstall', '--global', '--host', $HostId)
         if ($IsDryRun) { $args += '--dry-run' }
-        & $script:OlemBin @args
+        & $script:BinPath @args
+        if ($LASTEXITCODE -ne 0) {
+            $code = $LASTEXITCODE
+            [Console]::Error.WriteLine("[olem-uninstall] Failed to remove $HostId (exit=$code). Keeping the binary.")
+            exit $code
+        }
         return
     }
 
-    # Safe fallback when olem.exe is already absent
+    # Standalone cleanup when the executable has already been removed.
+    $dir = $script:Roots[$HostId]
     switch ($HostId) {
         'agy' {
-            $agyRoot = if ($env:GEMINI_HOME) { $env:GEMINI_HOME } else { Join-Path $HOME '.gemini' }
-            $pluginDir = Join-Path $agyRoot 'config\plugins\olem'
-            if (Test-Path -LiteralPath $pluginDir) {
-                if ($IsDryRun) {
-                    Write-OlemLog "[dry-run] Would remove $pluginDir"
-                } else {
-                    Remove-Item -LiteralPath $pluginDir -Recurse -Force
-                    Write-OlemLog "Removed $pluginDir"
-                }
+            $dir = Join-Path $dir 'config\plugins\olem'
+            Remove-OlemManagedBlock (Join-Path $dir 'rules\AGENTS.md') -Plugin
+            foreach ($name in 'plugin.json', 'mcp_config.json', 'hooks.json', 'assets\logo.svg') {
+                Remove-OlemFile (Join-Path $dir $name)
             }
+            Remove-OlemEmptyDir (Join-Path $dir 'rules')
+            Remove-OlemEmptyDir (Join-Path $dir 'assets')
         }
         'claude' {
-            $claudeDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
-            $claudeJson = Join-Path $HOME '.claude.json'
-            if (Test-Path -LiteralPath $claudeJson) {
-                try {
-                    $obj = Get-Content -LiteralPath $claudeJson -Raw | ConvertFrom-Json
-                    if ($obj.mcpServers -and ($obj.mcpServers.PSObject.Properties.Name -contains 'olem')) {
-                        if ($IsDryRun) {
-                            Write-OlemLog "[dry-run] Would remove mcpServers.olem from $claudeJson"
-                        } else {
-                            Copy-Item -LiteralPath $claudeJson -Destination "$claudeJson.olem.bak" -Force -ErrorAction SilentlyContinue
-                            $obj.mcpServers.PSObject.Properties.Remove('olem')
-                            Write-OlemUtf8NoBom -Path $claudeJson -Content (($obj | ConvertTo-Json -Depth 16) + "`n")
-                            Write-OlemLog "Removed mcpServers.olem from $claudeJson"
-                        }
-                    }
-                } catch {
-                    Write-OlemLog "Could not parse $claudeJson automatically; remove mcpServers.olem manually if present."
-                }
-            }
-            Remove-OlemManagedBlock (Join-Path $claudeDir 'CLAUDE.md') '<!-- OLEM_MANAGED_START -->' '<!-- OLEM_MANAGED_END -->'
+            Remove-OlemJsonEntries claude (Join-Path $HOME '.claude.json') (Join-Path $dir 'settings.json')
+            Remove-OlemManagedBlock (Join-Path $dir 'CLAUDE.md')
         }
         'codex' {
-            $codexDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
-            $codexToml = Join-Path $codexDir 'config.toml'
-            if (Test-Path -LiteralPath $codexToml) {
-                $raw = Get-Content -LiteralPath $codexToml -Raw -ErrorAction SilentlyContinue
-                if ($raw -and ($raw -match '\[mcp_servers\.olem\]')) {
-                    $cleaned = [regex]::Replace($raw, '(?ms)^\[mcp_servers\.olem\]\r?\n.*?(?=^\[|\z)', '')
-                    if ($IsDryRun) {
-                        Write-OlemLog "[dry-run] Would remove [mcp_servers.olem] from $codexToml"
-                    } else {
-                        Copy-Item -LiteralPath $codexToml -Destination "$codexToml.olem.bak" -Force -ErrorAction SilentlyContinue
-                        Write-OlemUtf8NoBom -Path $codexToml -Content $cleaned
-                        Write-OlemLog "Removed [mcp_servers.olem] from $codexToml"
-                    }
-                }
-            }
-            $skillDir = Join-Path $codexDir 'skills\olem'
-            if (Test-Path -LiteralPath $skillDir) {
-                if ($IsDryRun) { Write-OlemLog "[dry-run] Would remove $skillDir" }
-                else { Remove-Item -LiteralPath $skillDir -Recurse -Force; Write-OlemLog "Removed $skillDir" }
-            }
-            Remove-OlemManagedBlock (Join-Path $codexDir 'AGENTS.md') '<!-- OLEM_MANAGED_START -->' '<!-- OLEM_MANAGED_END -->'
+            Remove-OlemJsonEntries codex $null (Join-Path $dir 'hooks.json')
+            Remove-OlemTomlServer (Join-Path $dir 'config.toml')
         }
         'dsh' {
-            $dshDir = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME '.dsh' }
-            $dshProfiles = Join-Path $dshDir 'profiles'
-            if (Test-Path -LiteralPath $dshProfiles) {
-                Get-ChildItem -Path $dshProfiles -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-                    Remove-OlemManagedBlock (Join-Path $_.FullName 'cordis.patch.yml') '# --- OLEM_MANAGED_START ---' '# --- OLEM_MANAGED_END ---'
+            $profiles = Join-Path $dir 'profiles'
+            if ([IO.Directory]::Exists($profiles)) {
+                foreach ($profileDir in [IO.Directory]::EnumerateDirectories($profiles)) {
+                    Remove-OlemManagedBlock (Join-Path $profileDir 'cordis.patch.yml')
                 }
             }
-            $skillDir = Join-Path $dshDir 'skills\olem'
-            if (Test-Path -LiteralPath $skillDir) {
-                if ($IsDryRun) { Write-OlemLog "[dry-run] Would remove $skillDir" }
-                else { Remove-Item -LiteralPath $skillDir -Recurse -Force; Write-OlemLog "Removed $skillDir" }
-            }
-            Remove-OlemManagedBlock (Join-Path $dshDir 'AGENTS.md') '<!-- OLEM_MANAGED_START -->' '<!-- OLEM_MANAGED_END -->'
         }
         'pi' {
-            $piDir = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $HOME '.pi\agent' }
-            $piMcp = Join-Path $piDir 'mcp.json'
-            if (Test-Path -LiteralPath $piMcp) {
-                try {
-                    $obj = Get-Content -LiteralPath $piMcp -Raw | ConvertFrom-Json
-                    if ($obj.mcpServers -and ($obj.mcpServers.PSObject.Properties.Name -contains 'olem')) {
-                        if ($IsDryRun) {
-                            Write-OlemLog "[dry-run] Would remove mcpServers.olem from $piMcp"
-                        } else {
-                            Copy-Item -LiteralPath $piMcp -Destination "$piMcp.olem.bak" -Force -ErrorAction SilentlyContinue
-                            $obj.mcpServers.PSObject.Properties.Remove('olem')
-                            Write-OlemUtf8NoBom -Path $piMcp -Content (($obj | ConvertTo-Json -Depth 16) + "`n")
-                            Write-OlemLog "Removed mcpServers.olem from $piMcp"
-                        }
-                    }
-                } catch {
-                    Write-OlemLog "Could not parse $piMcp automatically; remove mcpServers.olem manually if present."
-                }
-            }
-            Remove-OlemManagedBlock (Join-Path $piDir 'AGENTS.md') '<!-- OLEM_MANAGED_START -->' '<!-- OLEM_MANAGED_END -->'
-            $piExt = Join-Path $piDir 'extensions\olem.ts'
-            if (Test-Path -LiteralPath $piExt) {
-                $pe = Get-Content -LiteralPath $piExt -Raw -ErrorAction SilentlyContinue
-                if ($pe -and $pe.Contains('OLEM_MANAGED_EXTENSION')) {
-                    if ($IsDryRun) { Write-OlemLog "[dry-run] Would remove $piExt" }
-                    else { Remove-Item -LiteralPath $piExt -Force; Write-OlemLog "Removed $piExt" }
-                }
-            }
+            Remove-OlemJsonEntries pi (Join-Path $dir 'mcp.json') $null
+            $extension = Join-Path $dir 'extensions\olem.ts'
+            if (Test-OlemFile $extension 'OLEM_MANAGED_EXTENSION') { Remove-OlemFile $extension }
         }
     }
+    if ($HostId -in 'codex', 'dsh') {
+        $skill = Join-Path $dir 'skills\olem'
+        $file = Join-Path $skill 'SKILL.md'
+        if ((Test-OlemFile $file '(?m)^# Olem (Skill|CLI Fallback) \(mode=') -and
+            -not ((Get-Item -LiteralPath $skill -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Remove-OlemFile $file
+            Remove-OlemEmptyDir $skill
+        }
+    }
+    if ($HostId -in 'codex', 'dsh', 'pi') { Remove-OlemManagedBlock (Join-Path $dir 'AGENTS.md') }
+    Remove-OlemFile (Join-Path $dir 'olem-install.json')
+    if ($HostId -eq 'agy') { Remove-OlemEmptyDir $dir }
 }
 
 function Normalize-OlemPathEntry([string]$Entry) {
@@ -781,7 +744,23 @@ function Remove-OlemFromUserPath([string]$TargetDir) {
     }
 }
 
-# Step 1: Detect installed Olem components
+function Assert-OlemCachePath {
+    if (-not (Test-Path -LiteralPath $script:CacheDir -PathType Container)) { return }
+    $cache = Get-Item -LiteralPath $script:CacheDir -Force
+    foreach ($protected in @((Join-Path $HOME '.config'), $env:LOCALAPPDATA)) {
+        if (-not $protected) { continue }
+        $dir = [IO.DirectoryInfo]::new($protected)
+        while ($dir) {
+            if ($cache.FullName.TrimEnd('\','/') -eq $dir.FullName.TrimEnd('\','/')) {
+                throw "Unsafe OLEM_CACHE_DIR '$script:CacheDir'. Use a dedicated cache directory."
+            }
+            $dir = $dir.Parent
+        }
+    }
+}
+
+if ($IsPurge) { Assert-OlemCachePath }
+$interactive = -not $Hosts -and -not $IsYes -and (Test-OlemInteractiveConsole)
 $allItems = Get-OlemUninstallItems
 
 # Step 2: Resolve selection
@@ -791,7 +770,7 @@ if ($Hosts) {
         $allItems[5].Checked = $false
         if (-not $IsPurge) { $allItems[6].Checked = $false }
     }
-} elseif ((-not $IsYes) -and (Test-OlemInteractiveConsole)) {
+} elseif ($interactive) {
     $proceed = Show-OlemUninstallSelector -Items $allItems
     if (-not $proceed) { exit 0 }
 } else {
@@ -804,6 +783,8 @@ if ($Hosts) {
     Write-OlemLog "Selected for uninstall (non-interactive): $names"
 }
 
+if ($allItems[6].Checked -and -not $IsPurge) { Assert-OlemCachePath }
+
 # Step 3: Clean selected host integrations FIRST (while olem.exe is still available)
 for ($i = 0; $i -lt 5; $i++) {
     if ($allItems[$i].Checked) {
@@ -813,7 +794,7 @@ for ($i = 0; $i -lt 5; $i++) {
 }
 
 # Step 4: Remove olem.exe binary & clean User PATH if selected
-if ($allItems[5].Checked) {
+if ($allItems[5].Checked -and -not $IsKeepBinary) {
     switch ($script:BinKind) {
         'standalone' {
             if ($script:BinPath -and (Test-Path -LiteralPath $script:BinPath)) {
@@ -834,14 +815,13 @@ if ($allItems[5].Checked) {
                     }
                     $binParentForOld = Split-Path -Parent $script:BinPath
                     $binNameForOld = Split-Path -Leaf $script:BinPath
-                    Get-ChildItem -LiteralPath $binParentForOld -Filter "$binNameForOld.old*" -File -ErrorAction SilentlyContinue |
-                        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+                    $oldName = '^' + [regex]::Escape($binNameForOld) + '\.old\.(\d+)\.\d+$'
+                    Get-ChildItem -LiteralPath $binParentForOld -Filter "$binNameForOld.old.*" -File |
+                        Where-Object { $_.Name -match $oldName -and -not (Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue) } |
+                        Remove-Item -Force -ErrorAction SilentlyContinue
                 }
                 Remove-OlemFromUserPath (Split-Path -Parent $script:BinPath)
-                $binParent = Split-Path -Parent $script:BinPath
-                if (-not $IsDryRun -and (Test-Path -LiteralPath $binParent) -and @(Get-ChildItem -LiteralPath $binParent -Force).Count -eq 0) {
-                    Remove-Item -LiteralPath $binParent -Force -ErrorAction SilentlyContinue
-                }
+                Remove-OlemEmptyDir (Split-Path -Parent $script:BinPath)
             } else {
                 Write-OlemLog 'Olem binary is already removed.'
             }
@@ -855,25 +835,22 @@ if ($allItems[5].Checked) {
     }
 }
 
-# Step 5: Remove cache & global config if selected
+# Step 5: Remove cache and global config if selected
 if ($allItems[6].Checked) {
-    if ($script:CacheDir -and (Test-Path -LiteralPath $script:CacheDir)) {
-        if ($IsDryRun) { Write-OlemLog "[dry-run] Would remove cache directory: $($script:CacheDir)" }
-        else { Remove-Item -LiteralPath $script:CacheDir -Recurse -Force; Write-OlemLog "Removed cache directory: $($script:CacheDir)" }
-    }
-    if (Test-Path -LiteralPath $script:ConfigDir) {
-        if ($IsDryRun) { Write-OlemLog "[dry-run] Would remove config directory: $($script:ConfigDir)" }
-        else { Remove-Item -LiteralPath $script:ConfigDir -Recurse -Force; Write-OlemLog "Removed config directory: $($script:ConfigDir)" }
+    foreach ($kind in 'cache', 'config') {
+        $path = if ($kind -eq 'cache') { $script:CacheDir } else { $script:ConfigDir }
+        if (-not (Test-Path -LiteralPath $path -PathType Container)) { continue }
+        if ($IsDryRun) {
+            Write-OlemLog "[dry-run] Would remove $kind directory: $path"
+        } else {
+            Remove-Item -LiteralPath $path -Recurse -Force
+            Write-OlemLog "Removed $kind directory: $path"
+        }
     }
 }
 
 # Clean empty %LOCALAPPDATA%\olem parent directory if nothing remains
-if (-not $IsDryRun -and $env:LOCALAPPDATA) {
-    $olemLocalRoot = Join-Path $env:LOCALAPPDATA 'olem'
-    if ((Test-Path -LiteralPath $olemLocalRoot) -and @(Get-ChildItem -LiteralPath $olemLocalRoot -Force).Count -eq 0) {
-        Remove-Item -LiteralPath $olemLocalRoot -Force -ErrorAction SilentlyContinue
-    }
-}
+if ($env:LOCALAPPDATA) { Remove-OlemEmptyDir (Join-Path $env:LOCALAPPDATA 'olem') }
 
 if ($IsDryRun) {
     Write-OlemLog 'Dry-run complete — no files were modified.'

@@ -20,13 +20,14 @@ FROM_SHA256=""
 OLD_STTY=""
 CURSOR_HIDDEN=0
 TMP_DIR=""
+STAGE_BIN=""
 
 usage() {
   cat <<'EOF'
 Olem Installer (macOS & Linux)
 
 Detects installed AI coding tools (Google Antigravity, Claude Code, Codex CLI,
-DeepSeek Harness) and lets you interactively check which ones to configure.
+DeepSeek Harness, Pi Coding Agent) and lets you interactively check which ones to configure.
 
 Options:
   --version <vX.Y.Z|latest>   Release version to install (default: latest)
@@ -56,78 +57,52 @@ err() {
   exit 1
 }
 
-require_value() {
-  if [ "$2" -lt 2 ]; then
-    err "Option '$1' requires a value."
-  fi
-}
-
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --version)
-      require_value "$1" "$#"
-      VERSION="$2"
-      shift 2
-      ;;
-    --repo)
-      require_value "$1" "$#"
-      REPO="$2"
-      shift 2
-      ;;
-    --install-dir)
-      require_value "$1" "$#"
-      INSTALL_DIR="$2"
-      shift 2
-      ;;
-    --mode)
-      require_value "$1" "$#"
-      MODE="$2"
-      shift 2
-      ;;
-    --host|--hosts)
-      require_value "$1" "$#"
-      HOSTS_ARG="$2"
-      shift 2
-      ;;
-    -y|--yes)
-      YES="1"
+while [ "$#" -gt 0 ]; do
+  option="$1"
+  shift
+  case "$option" in
+    --version|--repo|--install-dir|--mode|--host|--hosts|--from-archive|--sha256-file)
+      case "${1:-}" in
+        ""|--*|-y|-h) err "Option '$option' requires a value." ;;
+      esac
+      case "$option" in
+        --install-dir) INSTALL_DIR="$1" ;;
+        --host|--hosts) HOSTS_ARG="$1" ;;
+        --version) VERSION="$1" ;;
+        --repo) REPO="$1" ;;
+        --mode) MODE="$1" ;;
+        --from-archive) FROM_ARCHIVE="$1" ;;
+        --sha256-file) FROM_SHA256="$1" ;;
+      esac
       shift
       ;;
-    --no-setup)
-      NO_SETUP="1"
-      shift
-      ;;
-    --from-archive)
-      require_value "$1" "$#"
-      FROM_ARCHIVE="$2"
-      shift 2
-      ;;
-    --sha256-file)
-      require_value "$1" "$#"
-      FROM_SHA256="$2"
-      shift 2
-      ;;
+    -y|--yes) YES=1 ;;
+    --no-setup) NO_SETUP=1 ;;
     -h|--help)
       usage
       exit 0
       ;;
     *)
-      printf '[olem-install] Unknown argument: %s\n' "$1" >&2
+      printf '[olem-install] Unknown argument: %s\n' "$option" >&2
       usage >&2
       exit 1
       ;;
   esac
 done
-
-case "$YES" in
-  1|true|TRUE|yes|YES) YES="1" ;;
-  *) YES="0" ;;
+if [ -n "$FROM_SHA256" ] && [ -z "$FROM_ARCHIVE" ]; then
+  err "--sha256-file requires --from-archive."
+fi
+case "$MODE" in
+  ""|lite|full|ultra) ;;
+  *) err "Unknown mode '$MODE'. Expected lite, full, or ultra." ;;
 esac
 
-case "$NO_SETUP" in
-  1|true|TRUE|yes|YES) NO_SETUP="1" ;;
-  *) NO_SETUP="0" ;;
-esac
+enabled() {
+  case "$1" in
+    1|true|TRUE|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 # Terminal colors (respect NO_COLOR and dumb terminals)
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
@@ -163,11 +138,15 @@ restore_tty() {
 
 cleanup() {
   restore_tty
+  if [ -n "$STAGE_BIN" ]; then
+    rm -f "$STAGE_BIN"
+  fi
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 need_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -177,12 +156,8 @@ need_cmd() {
 
 can_prompt_tty() {
   [ -t 1 ] || return 1
-  case "${CI:-}" in
-    1|true|TRUE|yes|YES) return 1 ;;
-  esac
-  case "${OLEM_NON_INTERACTIVE:-}" in
-    1|true|TRUE|yes|YES) return 1 ;;
-  esac
+  enabled "${CI:-}" && return 1
+  enabled "${OLEM_NON_INTERACTIVE:-}" && return 1
   (exec </dev/tty >/dev/tty) 2>/dev/null
 }
 
@@ -197,7 +172,7 @@ can_use_raw_tui() {
 format_home_path() {
   p="$1"
   case "$p" in
-    "$HOME"/*) printf '~/%s' "${p#"$HOME"/}" ;;
+    "$HOME"/*) printf '%s/%s' '~' "${p#"$HOME"/}" ;;
     "$HOME") printf '~' ;;
     *) printf '%s' "$p" ;;
   esac
@@ -219,278 +194,138 @@ extract_managed_version() {
   ' "$file" 2>/dev/null || true
 }
 
-append_signal() {
-  cur="$1"
-  add="$2"
-  if [ -z "$cur" ]; then
-    printf '%s' "$add"
+# The menu has 5 fixed single-digit shortcuts. Store the selected digits
+# once, in any order. Reports and commands always follow menu order.
+is_checked() {
+  case "$checked" in
+    *"$1"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+toggle_choice() {
+  if is_checked "$1"; then
+    checked="${checked%%"$1"*}${checked#*"$1"}"
   else
-    printf '%s, %s' "$cur" "$add"
+    checked="$checked$1"
   fi
 }
 
-# Host table (indices 1..5) — pure POSIX without arrays
-DET_1=0; CFG_1=0; VER_1=""; SIG_1=""; CHK_1=0
-DET_2=0; CFG_2=0; VER_2=""; SIG_2=""; CHK_2=0
-DET_3=0; CFG_3=0; VER_3=""; SIG_3=""; CHK_3=0
-DET_4=0; CFG_4=0; VER_4=""; SIG_4=""; CHK_4=0
-DET_5=0; CFG_5=0; VER_5=""; SIG_5=""; CHK_5=0
-
-host_id() {
-  case "$1" in
-    1) printf 'agy' ;;
-    2) printf 'claude' ;;
-    3) printf 'codex' ;;
-    4) printf 'dsh' ;;
-    5) printf 'pi' ;;
-  esac
-}
-
-host_name() {
-  case "$1" in
-    1) printf 'Google Antigravity' ;;
-    2) printf 'Claude Code' ;;
-    3) printf 'Codex CLI' ;;
-    4) printf 'DeepSeek Harness (dsh)' ;;
-    5) printf 'Pi Coding Agent' ;;
-  esac
-}
-
-get_det() {
-  case "$1" in
-    1) printf '%s' "$DET_1" ;;
-    2) printf '%s' "$DET_2" ;;
-    3) printf '%s' "$DET_3" ;;
-    4) printf '%s' "$DET_4" ;;
-    5) printf '%s' "$DET_5" ;;
-  esac
-}
-
-get_cfg() {
-  case "$1" in
-    1) printf '%s' "$CFG_1" ;;
-    2) printf '%s' "$CFG_2" ;;
-    3) printf '%s' "$CFG_3" ;;
-    4) printf '%s' "$CFG_4" ;;
-    5) printf '%s' "$CFG_5" ;;
-  esac
-}
-
-get_ver() {
-  case "$1" in
-    1) printf '%s' "$VER_1" ;;
-    2) printf '%s' "$VER_2" ;;
-    3) printf '%s' "$VER_3" ;;
-    4) printf '%s' "$VER_4" ;;
-    5) printf '%s' "$VER_5" ;;
-  esac
-}
-
-get_sig() {
-  case "$1" in
-    1) printf '%s' "$SIG_1" ;;
-    2) printf '%s' "$SIG_2" ;;
-    3) printf '%s' "$SIG_3" ;;
-    4) printf '%s' "$SIG_4" ;;
-    5) printf '%s' "$SIG_5" ;;
-  esac
-}
-
-get_chk() {
-  case "$1" in
-    1) printf '%s' "$CHK_1" ;;
-    2) printf '%s' "$CHK_2" ;;
-    3) printf '%s' "$CHK_3" ;;
-    4) printf '%s' "$CHK_4" ;;
-    5) printf '%s' "$CHK_5" ;;
-  esac
-}
-
-set_chk() {
-  case "$1" in
-    1) CHK_1="$2" ;;
-    2) CHK_2="$2" ;;
-    3) CHK_3="$2" ;;
-    4) CHK_4="$2" ;;
-    5) CHK_5="$2" ;;
-  esac
-}
-
-toggle_chk() {
-  cur="$(get_chk "$1")"
-  if [ "$cur" = "1" ]; then
-    set_chk "$1" 0
+toggle_all() {
+  if [ "${#checked}" -eq 5 ]; then
+    checked=""
   else
-    set_chk "$1" 1
+    checked=12345
   fi
 }
 
-count_checked() {
-  printf '%d' $((CHK_1 + CHK_2 + CHK_3 + CHK_4 + CHK_5))
+menu_item() {
+  case "$1" in
+    1) set -- agy 'Google Antigravity' "$agy_signal" "$agy_config" ;;
+    2) set -- claude 'Claude Code' "$claude_signal" "$claude_config" ;;
+    3) set -- codex 'Codex CLI' "$codex_signal" "$codex_config" ;;
+    4) set -- dsh 'DeepSeek Harness (dsh)' "$dsh_signal" "$dsh_config" ;;
+    5) set -- pi 'Pi Coding Agent' "$pi_signal" "$pi_config" ;;
+  esac
+  item_id="$1"
+  name="$2"
+  signal="$3"
+  configured="$4"
 }
 
-count_detected() {
-  printf '%d' $((DET_1 + DET_2 + DET_3 + DET_4 + DET_5))
+host_signal() {
+  hint=""
+  if [ -e "$2" ]; then
+    hint="$(format_home_path "$2")"
+  elif [ -n "${3:-}" ] && [ -e "$3" ]; then
+    hint="$(format_home_path "$3")"
+  fi
+  if command -v "$1" >/dev/null 2>&1; then
+    hint="${hint:+$hint, }$1"
+  fi
+  printf '%s' "$hint"
+}
+
+configured_version() {
+  version="$(extract_managed_version "$1")"
+  printf 'configured%s' "${version:+ v$version}"
+}
+
+has_mcp_entry() {
+  [ -f "$1" ] && grep -q '"mcpServers"' "$1" && grep -q '"olem"' "$1"
 }
 
 detect_dev_tools() {
-  # 1. Google Antigravity
-  agy_root="${GEMINI_HOME:-$HOME/.gemini}"
-  agy_cfg="${agy_root}/config"
-  SIG_1=""
-  if [ -e "$agy_root" ]; then
-    SIG_1="$(append_signal "$SIG_1" "$(format_home_path "$agy_root")")"
+  agy="${GEMINI_HOME:-$HOME/.gemini}"
+  claude="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+  codex="${CODEX_HOME:-$HOME/.codex}"
+  dsh="${DSH_HOME:-$HOME/.dsh}"
+  pi="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+  agy_signal="$(host_signal agy "$agy")"
+  if [ -z "$agy_signal" ] && [ "$(uname -s)" = Darwin ]; then
+    if [ -d "$HOME/Applications/Antigravity.app" ] \
+      || { [ "$HOME" = "/Users/$(id -un)" ] && [ -d /Applications/Antigravity.app ]; }; then
+      agy_signal="Antigravity.app"
+    fi
   fi
-  if command -v agy >/dev/null 2>&1; then
-    SIG_1="$(append_signal "$SIG_1" "agy")"
+  claude_signal="$(host_signal claude "$claude" "$HOME/.claude.json")"
+  codex_signal="$(host_signal codex "$codex")"
+  dsh_signal="$(host_signal dsh "$dsh")"
+  pi_signal="$(host_signal pi "$pi")"
+
+  plugin="$agy/config/plugins/olem"
+  agy_config=""
+  if [ -f "$plugin/plugin.json" ] && grep -q '"olem"' "$plugin/mcp_config.json" 2>/dev/null; then
+    agy_config="$(configured_version "$plugin/rules/AGENTS.md")"
   fi
-  if [ "$(uname -s)" = "Darwin" ] && [ -z "$SIG_1" ]; then
-    if [ -d "$HOME/Applications/Antigravity.app" ]; then
-      SIG_1="$(append_signal "$SIG_1" "Antigravity.app")"
+  claude_config=""
+  if has_mcp_entry "$HOME/.claude.json"; then
+    claude_config="$(configured_version "$claude/CLAUDE.md")"
+  fi
+  codex_config=""
+  if grep -q '\[mcp_servers\.olem\]' "$codex/config.toml" 2>/dev/null; then
+    codex_config="$(configured_version "$codex/AGENTS.md")"
+  fi
+  dsh_config=""
+  for patch in "$dsh"/profiles/*/cordis.patch.yml; do
+    if [ -f "$patch" ] && grep -q 'mcp-olem' "$patch"; then
+      dsh_config="$(configured_version "$dsh/AGENTS.md")"
+      break
+    fi
+  done
+  pi_config=""
+  if has_mcp_entry "$pi/mcp.json"; then
+    pi_config="$(configured_version "$pi/AGENTS.md")"
+  fi
+  defaults=""
+  for i in 1 2 3 4 5; do
+    menu_item "$i"
+    if [ -n "$signal$configured" ]; then
+      defaults="$defaults$i"
+    fi
+  done
+  checked="$defaults"
+}
+
+selected_hosts() {
+  result=""
+  for i in 1 2 3 4 5; do
+    is_checked "$i" || continue
+    menu_item "$i"
+    if [ "$1" = names ]; then
+      result="${result:+$result, }$name"
     else
-      cur_user="$(id -un 2>/dev/null || true)"
-      if [ -n "$cur_user" ] && [ "$HOME" = "/Users/${cur_user}" ] && [ -d "/Applications/Antigravity.app" ]; then
-        SIG_1="$(append_signal "$SIG_1" "Antigravity.app")"
-      fi
-    fi
-  fi
-  if [ -f "$agy_cfg/plugins/olem/plugin.json" ] \
-    && grep -q '"olem"' "$agy_cfg/plugins/olem/mcp_config.json" 2>/dev/null; then
-    CFG_1=1
-    VER_1="$(extract_managed_version "$agy_cfg/plugins/olem/rules/AGENTS.md")"
-  fi
-  if [ -n "$SIG_1" ] || [ "$CFG_1" = "1" ]; then
-    DET_1=1
-  fi
-
-  # 2. Claude Code
-  claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-  claude_json="$HOME/.claude.json"
-  SIG_2=""
-  if [ -e "$claude_dir" ]; then
-    SIG_2="$(append_signal "$SIG_2" "$(format_home_path "$claude_dir")")"
-  elif [ -e "$claude_json" ]; then
-    SIG_2="$(append_signal "$SIG_2" "$(format_home_path "$claude_json")")"
-  fi
-  if command -v claude >/dev/null 2>&1; then
-    SIG_2="$(append_signal "$SIG_2" "claude")"
-  fi
-  if [ -f "$claude_json" ] \
-    && grep -q '"mcpServers"' "$claude_json" 2>/dev/null \
-    && grep -q '"olem"' "$claude_json" 2>/dev/null; then
-    CFG_2=1
-    VER_2="$(extract_managed_version "$claude_dir/CLAUDE.md")"
-  fi
-  if [ -n "$SIG_2" ] || [ "$CFG_2" = "1" ]; then
-    DET_2=1
-  fi
-
-  # 3. Codex CLI
-  codex_dir="${CODEX_HOME:-$HOME/.codex}"
-  SIG_3=""
-  if [ -e "$codex_dir" ]; then
-    SIG_3="$(append_signal "$SIG_3" "$(format_home_path "$codex_dir")")"
-  fi
-  if command -v codex >/dev/null 2>&1; then
-    SIG_3="$(append_signal "$SIG_3" "codex")"
-  fi
-  if [ -f "$codex_dir/config.toml" ] \
-    && grep -q '\[mcp_servers\.olem\]' "$codex_dir/config.toml" 2>/dev/null; then
-    CFG_3=1
-    VER_3="$(extract_managed_version "$codex_dir/AGENTS.md")"
-  fi
-  if [ -n "$SIG_3" ] || [ "$CFG_3" = "1" ]; then
-    DET_3=1
-  fi
-
-  # 4. DeepSeek Harness (dsh)
-  dsh_dir="${DSH_HOME:-$HOME/.dsh}"
-  SIG_4=""
-  if [ -e "$dsh_dir" ]; then
-    SIG_4="$(append_signal "$SIG_4" "$(format_home_path "$dsh_dir")")"
-  fi
-  if command -v dsh >/dev/null 2>&1; then
-    SIG_4="$(append_signal "$SIG_4" "dsh")"
-  fi
-  if [ -d "$dsh_dir/profiles" ]; then
-    for patch in "$dsh_dir"/profiles/*/cordis.patch.yml; do
-      if [ -f "$patch" ] && grep -q 'mcp-olem' "$patch" 2>/dev/null; then
-        CFG_4=1
-        break
-      fi
-    done
-  fi
-  if [ "$CFG_4" = "1" ]; then
-    VER_4="$(extract_managed_version "$dsh_dir/AGENTS.md")"
-  fi
-  if [ -n "$SIG_4" ] || [ "$CFG_4" = "1" ]; then
-    DET_4=1
-  fi
-
-  # 5. Pi Coding Agent
-  pi_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
-  SIG_5=""
-  if [ -e "$pi_dir" ]; then
-    SIG_5="$(append_signal "$SIG_5" "$(format_home_path "$pi_dir")")"
-  fi
-  if command -v pi >/dev/null 2>&1; then
-    SIG_5="$(append_signal "$SIG_5" "pi")"
-  fi
-  if [ -f "$pi_dir/mcp.json" ] \
-    && grep -q '"mcpServers"' "$pi_dir/mcp.json" 2>/dev/null \
-    && grep -q '"olem"' "$pi_dir/mcp.json" 2>/dev/null; then
-    CFG_5=1
-    VER_5="$(extract_managed_version "$pi_dir/AGENTS.md")"
-  fi
-  if [ -n "$SIG_5" ] || [ "$CFG_5" = "1" ]; then
-    DET_5=1
-  fi
-
-  CHK_1="$DET_1"
-  CHK_2="$DET_2"
-  CHK_3="$DET_3"
-  CHK_4="$DET_4"
-  CHK_5="$DET_5"
-}
-
-build_selected_csv() {
-  out=""
-  for i in 1 2 3 4 5; do
-    if [ "$(get_chk "$i")" = "1" ]; then
-      id="$(host_id "$i")"
-      if [ -z "$out" ]; then
-        out="$id"
-      else
-        out="${out},${id}"
-      fi
+      result="${result:+$result,}$item_id"
     fi
   done
-  printf '%s' "$out"
-}
-
-build_selected_names() {
-  out=""
-  for i in 1 2 3 4 5; do
-    if [ "$(get_chk "$i")" = "1" ]; then
-      name="$(host_name "$i")"
-      if [ -z "$out" ]; then
-        out="$name"
-      else
-        out="${out}, ${name}"
-      fi
-    fi
-  done
-  printf '%s' "$out"
+  printf '%s' "$result"
 }
 
 normalize_explicit_hosts() {
   raw="$1"
   lower="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -d ' \t')"
   case "$lower" in
-    "")
-      printf ''
-      return 0
-      ;;
+    "") err "Empty host list. Use --host none to install only the binary." ;;
     none)
       printf 'NONE'
       return 0
@@ -502,9 +337,10 @@ normalize_explicit_hosts() {
   esac
 
   out=""
-  old_ifs="$IFS"
-  IFS=','
-  for tok in $lower; do
+  tokens="$lower,"
+  while [ -n "$tokens" ]; do
+    tok="${tokens%%,*}"
+    tokens="${tokens#*,}"
     case "$tok" in
       agy|antigravity) tok="agy" ;;
       claude|claude-code) tok="claude" ;;
@@ -513,49 +349,26 @@ normalize_explicit_hosts() {
       pi) tok="pi" ;;
       "") continue ;;
       *)
-        IFS="$old_ifs"
         err "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, pi, all, none."
         ;;
     esac
     case ",${out}," in
       *",${tok},"*) ;;
-      *)
-        if [ -z "$out" ]; then
-          out="$tok"
-        else
-          out="${out},${tok}"
-        fi
-        ;;
+      *) out="${out:+$out,}$tok" ;;
     esac
   done
-  IFS="$old_ifs"
+  [ -n "$out" ] || err "Empty host list. Use --host none to install only the binary."
   printf '%s' "$out"
 }
 
 format_host_meta() {
-  i="$1"
-  det="$(get_det "$i")"
-  sig="$(get_sig "$i")"
-  cfg="$(get_cfg "$i")"
-  ver="$(get_ver "$i")"
-  meta=""
-  if [ "$det" = "1" ]; then
-    if [ -n "$sig" ]; then
-      meta="${C_GREEN}detected${C_RESET} ${C_DIM}(${sig})${C_RESET}"
-    else
-      meta="${C_GREEN}detected${C_RESET}"
-    fi
-  else
-    meta="${C_DIM}not detected${C_RESET}"
+  meta="${C_DIM}not detected${C_RESET}"
+  if [ -n "$signal$configured" ]; then
+    meta="${C_GREEN}detected${C_RESET}${signal:+ $C_DIM($signal)$C_RESET}"
   fi
-  if [ "$cfg" = "1" ]; then
-    if [ -n "$ver" ]; then
-      meta="${meta} ${C_DIM}·${C_RESET} ${C_CYAN}configured v${ver}${C_RESET}"
-    else
-      meta="${meta} ${C_DIM}·${C_RESET} ${C_CYAN}configured${C_RESET}"
-    fi
+  if [ -n "$configured" ]; then
+    meta="$meta ${C_DIM}·${C_RESET} ${C_CYAN}$configured${C_RESET}"
   fi
-  printf '%s' "$meta"
 }
 
 render_tui_frame() {
@@ -574,28 +387,27 @@ render_tui_frame() {
   printf '\r\033[2K%s│%s\r\n' "$C_CYAN" "$C_RESET" >/dev/tty
 
   for i in 1 2 3 4 5; do
-    name="$(host_name "$i")"
-    chk="$(get_chk "$i")"
-    meta="$(format_host_meta "$i")"
+    menu_item "$i"
+    format_host_meta "$i"
     if [ "$i" = "$cursor" ]; then
       ptr="${C_BCYAN}❯${C_RESET}"
-      label="$(printf '%s%-24s%s' "$C_BOLD" "$name" "$C_RESET")"
+      label_style="$C_BOLD"
     else
       ptr=" "
-      label="$(printf '%-24s' "$name")"
+      label_style=""
     fi
-    if [ "$chk" = "1" ]; then
+    if is_checked "$i"; then
       box="${C_BGREEN}[✓]${C_RESET}"
     else
       box="${C_DIM}[ ]${C_RESET}"
     fi
-    printf '\r\033[2K%s│%s  %s %s %s %s\r\n' \
-      "$C_CYAN" "$C_RESET" "$ptr" "$box" "$label" "$meta" >/dev/tty
+    printf '\r\033[2K%s│%s  %s %s %s%-24s%s %s\r\n' \
+      "$C_CYAN" "$C_RESET" "$ptr" "$box" "$label_style" "$name" "${label_style:+$C_RESET}" "$meta" >/dev/tty
   done
 
   printf '\r\033[2K%s│%s\r\n' "$C_CYAN" "$C_RESET" >/dev/tty
-  cnt="$(count_checked)"
-  dcnt="$(count_detected)"
+  cnt="${#checked}"
+  dcnt="${#defaults}"
   if [ "$cnt" -gt 0 ]; then
     printf '\r\033[2K%s└%s  %s%d selected%s %s— press Enter to install%s\r\n' \
       "$C_CYAN" "$C_RESET" "$C_BGREEN" "$cnt" "$C_RESET" "$C_DIM" "$C_RESET" >/dev/tty
@@ -615,8 +427,8 @@ read_byte_hex() {
 prompt_hosts_tui() {
   cursor=1
   for i in 1 2 3 4 5; do
-    if [ "$(get_det "$i")" = "1" ]; then
-      cursor="$i"
+    if is_checked "$i"; then
+      cursor=$i
       break
     fi
   done
@@ -632,63 +444,34 @@ prompt_hosts_tui() {
     render_tui_frame "$cursor" "$rendered"
     rendered=11
 
-    b1="$(read_byte_hex)"
-    case "$b1" in
-      ""|03|04|71|51)
-        action="cancel"
-        break
-        ;;
-      0d|0a)
-        action="confirm"
-        break
-        ;;
-      20)
-        toggle_chk "$cursor"
-        ;;
-      6b|4b)
-        cursor=$((cursor - 1))
-        [ "$cursor" -lt 1 ] && cursor=5
-        ;;
-      6a|4a)
-        cursor=$((cursor + 1))
-        [ "$cursor" -gt 5 ] && cursor=1
-        ;;
-      61|41)
-        if [ "$(count_checked)" -eq 5 ]; then
-          CHK_1=0; CHK_2=0; CHK_3=0; CHK_4=0; CHK_5=0
-        else
-          CHK_1=1; CHK_2=1; CHK_3=1; CHK_4=1; CHK_5=1
-        fi
-        ;;
-      64|44)
-        CHK_1="$DET_1"; CHK_2="$DET_2"; CHK_3="$DET_3"; CHK_4="$DET_4"; CHK_5="$DET_5"
-        ;;
-      31) cursor=1; toggle_chk 1 ;;
-      32) cursor=2; toggle_chk 2 ;;
-      33) cursor=3; toggle_chk 3 ;;
-      34) cursor=4; toggle_chk 4 ;;
-      35) cursor=5; toggle_chk 5 ;;
-      1b)
-        stty -icanon -echo -isig min 0 time 1 </dev/tty 2>/dev/null || true
-        b2="$(read_byte_hex)"
-        if [ -z "$b2" ]; then
-          stty -icanon -echo -isig min 1 time 0 </dev/tty 2>/dev/null || true
-          action="cancel"
-          break
-        elif [ "$b2" = "5b" ] || [ "$b2" = "4f" ]; then
-          b3="$(read_byte_hex)"
-          case "$b3" in
-            41)
-              cursor=$((cursor - 1))
-              [ "$cursor" -lt 1 ] && cursor=5
-              ;;
-            42)
-              cursor=$((cursor + 1))
-              [ "$cursor" -gt 5 ] && cursor=1
-              ;;
+    key="$(read_byte_hex)"
+    if [ "$key" = "1b" ]; then
+      stty -icanon -echo -isig min 0 time 1 </dev/tty 2>/dev/null || true
+      case "$(read_byte_hex)" in
+        "") key="" ;;
+        5b|4f)
+          case "$(read_byte_hex)" in
+            41) key=6b ;;
+            42) key=6a ;;
           esac
-        fi
-        stty -icanon -echo -isig min 1 time 0 </dev/tty 2>/dev/null || true
+          ;;
+      esac
+      stty -icanon -echo -isig min 1 time 0 </dev/tty 2>/dev/null || true
+    fi
+    case "$key" in
+      ""|03|04|71|51)
+        action=cancel
+        break
+        ;;
+      0d|0a) break ;;
+      20) toggle_choice "$cursor" ;;
+      6b|4b) cursor=$(( (cursor + 3) % 5 + 1 )) ;;
+      6a|4a) cursor=$(( cursor % 5 + 1 )) ;;
+      61|41) toggle_all ;;
+      64|44) checked="$defaults" ;;
+      3[1-5])
+        cursor="${key#3}"
+        toggle_choice "$cursor"
         ;;
     esac
   done
@@ -704,10 +487,10 @@ prompt_hosts_tui() {
     exit 0
   fi
 
-  SELECTED_HOSTS="$(build_selected_csv)"
+  SELECTED_HOSTS="$(selected_hosts ids)"
   if [ -n "$SELECTED_HOSTS" ]; then
     printf '%s◇%s  Selected tools: %s%s%s\n' \
-      "$C_CYAN" "$C_RESET" "$C_BOLD" "$(build_selected_names)" "$C_RESET"
+      "$C_CYAN" "$C_RESET" "$C_BOLD" "$(selected_hosts names)" "$C_RESET"
   else
     printf '%s◇%s  No tools selected %s— installing olem binary only.%s\n' \
       "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
@@ -719,28 +502,13 @@ prompt_hosts_numbered() {
   while :; do
     printf '\nSelect AI coding tools to configure globally:\n' >/dev/tty
     for i in 1 2 3 4 5; do
+      menu_item "$i"
       mark=" "
-      [ "$(get_chk "$i")" = "1" ] && mark="x"
-      name="$(host_name "$i")"
-      det="$(get_det "$i")"
-      sig="$(get_sig "$i")"
-      cfg="$(get_cfg "$i")"
-      ver="$(get_ver "$i")"
-      if [ "$det" = "1" ]; then
-        if [ -n "$sig" ]; then
-          status="detected: $sig"
-        else
-          status="detected"
-        fi
+      is_checked "$i" && mark="x"
+      if [ -n "$signal$configured" ]; then
+        status="detected${signal:+: $signal}${configured:+, $configured}"
       else
         status="not detected"
-      fi
-      if [ "$cfg" = "1" ]; then
-        if [ -n "$ver" ]; then
-          status="${status}, configured v${ver}"
-        else
-          status="${status}, configured"
-        fi
       fi
       printf '  %d) [%s] %-24s (%s)\n' "$i" "$mark" "$name" "$status" >/dev/tty
     done
@@ -760,34 +528,32 @@ prompt_hosts_numbered() {
         exit 0
         ;;
       a|all)
-        if [ "$(count_checked)" -eq 5 ]; then
-          CHK_1=0; CHK_2=0; CHK_3=0; CHK_4=0; CHK_5=0
-        else
-          CHK_1=1; CHK_2=1; CHK_3=1; CHK_4=1; CHK_5=1
-        fi
+        toggle_all
         continue
         ;;
       d|detected)
-        CHK_1="$DET_1"; CHK_2="$DET_2"; CHK_3="$DET_3"; CHK_4="$DET_4"; CHK_5="$DET_5"
+        checked="$defaults"
         continue
         ;;
     esac
 
-    tokens="$(printf '%s' "$lower" | tr ',' ' ')"
-    for tok in $tokens; do
+    tokens="$(printf '%s' "$lower" | tr '[:space:]' ','),"
+    while [ -n "$tokens" ]; do
+      tok="${tokens%%,*}"
+      tokens="${tokens#*,}"
       case "$tok" in
-        1|agy|antigravity) toggle_chk 1 ;;
-        2|claude|claude-code) toggle_chk 2 ;;
-        3|codex) toggle_chk 3 ;;
-        4|dsh|deepseek) toggle_chk 4 ;;
-        5|pi) toggle_chk 5 ;;
+        1|agy|antigravity) toggle_choice 1 ;;
+        2|claude|claude-code) toggle_choice 2 ;;
+        3|codex) toggle_choice 3 ;;
+        4|dsh|deepseek) toggle_choice 4 ;;
+        5|pi) toggle_choice 5 ;;
       esac
     done
   done
 
-  SELECTED_HOSTS="$(build_selected_csv)"
+  SELECTED_HOSTS="$(selected_hosts ids)"
   if [ -n "$SELECTED_HOSTS" ]; then
-    printf 'Selected tools: %s\n' "$(build_selected_names)"
+    printf 'Selected tools: %s\n' "$(selected_hosts names)"
   else
     printf 'No tools selected — installing olem binary only.\n'
   fi
@@ -834,26 +600,30 @@ fetch_file() {
   url="$1"
   dest="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 3 "$url" -o "$dest"
+    curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 "$url" -o "$dest"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dest" "$url"
+    wget -q -T 60 -t 4 -O "$dest" "$url"
   else
     err "Neither 'curl' nor 'wget' is installed."
   fi
 }
 
 resolve_latest_tag() {
+  url="https://github.com/${REPO}/releases/latest"
   if command -v curl >/dev/null 2>&1; then
-    final_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+    final_url="$(curl -fsSLI --retry 3 --max-time 30 -o /dev/null -w '%{url_effective}' "$url")" \
+      || err "Could not resolve latest release from $url."
   elif command -v wget >/dev/null 2>&1; then
-    final_url="$(wget --server-response --max-redirect=5 -O /dev/null "https://github.com/${REPO}/releases/latest" 2>&1 | awk '/^  Location: /{print $2}' | tail -n 1 | tr -d '\r')"
+    headers="$(wget -T 30 -t 4 --server-response --max-redirect=5 -O /dev/null "$url" 2>&1)" \
+      || err "Could not resolve latest release from $url."
+    final_url="$(printf '%s\n' "$headers" | awk 'tolower($1)=="location:" {url=$2} END {sub(/\r$/, "", url); print url}')"
   else
     err "Neither 'curl' nor 'wget' is installed."
   fi
   tag="${final_url##*/}"
   case "$tag" in
-    v*) printf '%s' "$tag" ;;
-    *) err "Could not resolve latest release tag from https://github.com/${REPO}/releases/latest (got '$final_url')." ;;
+    v[0-9]*) printf '%s' "$tag" ;;
+    *) err "Could not resolve latest release tag from $url (got '$final_url')." ;;
   esac
 }
 
@@ -886,7 +656,7 @@ verify_checksum() {
 
 # Step 1: Resolve host selection before downloading/modifying disk
 SELECTED_HOSTS=""
-if [ "$NO_SETUP" != "1" ]; then
+if ! enabled "$NO_SETUP"; then
   if [ -n "$HOSTS_ARG" ]; then
     norm="$(normalize_explicit_hosts "$HOSTS_ARG")"
     if [ "$norm" = "NONE" ]; then
@@ -897,14 +667,14 @@ if [ "$NO_SETUP" != "1" ]; then
     fi
   else
     detect_dev_tools
-    if [ "$YES" != "1" ] && can_prompt_tty; then
+    if ! enabled "$YES" && can_prompt_tty; then
       if can_use_raw_tui; then
         prompt_hosts_tui
       else
         prompt_hosts_numbered
       fi
     else
-      SELECTED_HOSTS="$(build_selected_csv)"
+      SELECTED_HOSTS="$(selected_hosts ids)"
       if [ -n "$SELECTED_HOSTS" ]; then
         log "Detected hosts (non-interactive): ${SELECTED_HOSTS}"
       else
@@ -964,19 +734,27 @@ fi
 
 mkdir -p "$INSTALL_DIR"
 DEST_BIN="${INSTALL_DIR}/olem"
-STAGE_BIN="${INSTALL_DIR}/.olem.tmp.$$"
+[ ! -d "$DEST_BIN" ] || err "Expected a binary path, found a directory: $DEST_BIN"
+STAGE_BIN="$(mktemp "${INSTALL_DIR}/.olem.XXXXXXXX")"
 
 cp "$BIN_SRC" "$STAGE_BIN"
 chmod 0755 "$STAGE_BIN"
 if [ "$(uname -s)" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
   xattr -d com.apple.quarantine "$STAGE_BIN" 2>/dev/null || true
 fi
+INSTALLED_VER="$("$STAGE_BIN" --version)" || err "Cannot run the extracted binary. Existing installation unchanged."
+case "$INSTALLED_VER" in
+  "olem "[0-9]*) ;;
+  *) err "Unexpected --version response: $INSTALLED_VER" ;;
+esac
+if [ -z "$FROM_ARCHIVE" ] && [ "${INSTALLED_VER#olem }" != "${TAG#v}" ]; then
+  err "Expected $TAG, got $INSTALLED_VER. Existing installation unchanged."
+fi
 mv -f "$STAGE_BIN" "$DEST_BIN"
-
-INSTALLED_VER="$("$DEST_BIN" --version 2>/dev/null || echo "olem")"
+STAGE_BIN=""
 log "Installed ${INSTALLED_VER} -> ${DEST_BIN}"
 
-if [ "$NO_SETUP" != "1" ]; then
+if ! enabled "$NO_SETUP"; then
   if [ -n "$SELECTED_HOSTS" ]; then
     log "Configuring selected host(s): ${SELECTED_HOSTS} (mode=${MODE:-saved or full})..."
     set -- setup --binary "$DEST_BIN" --host "$SELECTED_HOSTS"
@@ -995,6 +773,6 @@ case ":${PATH}:" in
     printf '\n'
     log "Note: '${INSTALL_DIR}' is not in your current shell PATH."
     log "Add it to ~/.zshrc or ~/.bashrc:"
-    printf '  export PATH="%s:$PATH"\n' "$INSTALL_DIR"
+    printf '  export PATH="%s:%s"\n' "$INSTALL_DIR" "\$PATH"
     ;;
 esac

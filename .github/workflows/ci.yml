@@ -64,7 +64,7 @@ jobs:
       - name: Offline concurrency and Pi benchmark smoke
         shell: bash
         run: |
-          node --test scripts/test-pi-extension.mjs
+          node --test scripts/test-pi-extension.mjs scripts/test-distribution.mjs
           node scripts/bench-concurrency.mjs --binary=target/debug/olem${{ runner.os == 'Windows' && '.exe' || '' }} --workers=1,4 --rounds=1 --timeout-ms=30000 --hook-timeout-ms=5000
           mkdir -p "$RUNNER_TEMP/pi-bench"
           cat > "$RUNNER_TEMP/pi-bench/fixture.cjs" <<'EOF'

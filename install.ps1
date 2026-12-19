@@ -7,7 +7,7 @@
 param(
     [string]$Version = $(if ($env:OLEM_VERSION) { $env:OLEM_VERSION } else { 'latest' }),
     [string]$Repo = $(if ($env:OLEM_REPO) { $env:OLEM_REPO } else { 'SuperGness/olem' }),
-    [string]$InstallDir = $(if ($env:OLEM_INSTALL_DIR) {
+    [ValidateNotNullOrEmpty()][string]$InstallDir = $(if ($env:OLEM_INSTALL_DIR) {
         $env:OLEM_INSTALL_DIR
     } elseif ($env:LOCALAPPDATA) {
         Join-Path $env:LOCALAPPDATA 'olem\bin'
@@ -15,7 +15,7 @@ param(
         Join-Path $HOME '.local\bin'
     }),
     [string]$Mode = $env:OLEM_MODE,
-    [string]$Hosts = $(if ($env:OLEM_HOSTS) { $env:OLEM_HOSTS } elseif ($env:OLEM_HOST) { $env:OLEM_HOST } else { '' }),
+    [ValidateNotNullOrEmpty()][string]$Hosts = $(if ($env:OLEM_HOSTS) { $env:OLEM_HOSTS } elseif ($env:OLEM_HOST) { $env:OLEM_HOST } else { '' }),
     [switch]$Yes,
     [switch]$NoSetup,
     [string]$FromArchive = $env:OLEM_ARCHIVE,
@@ -36,7 +36,7 @@ if ($Help.IsPresent) {
 Olem Installer (Windows PowerShell)
 
 Detects installed AI coding tools (Google Antigravity, Claude Code, Codex CLI,
-DeepSeek Harness) and lets you interactively check which ones to configure.
+DeepSeek Harness, Pi Coding Agent) and lets you interactively check which ones to configure.
 
 Parameters:
   -Version <vX.Y.Z|latest>   Release version to install (default: latest)
@@ -59,7 +59,9 @@ Environment Variables:
 
 $IsYes = $Yes.IsPresent -or ($env:OLEM_YES -in @('1', 'true', 'yes'))
 $IsNoSetup = $NoSetup.IsPresent -or ($env:OLEM_NO_SETUP -in @('1', 'true', 'yes'))
-$LocalArchive = $FromArchive
+if ($Mode -and $Mode -cnotin @('lite', 'full', 'ultra')) {
+    throw "Unknown mode '$Mode'. Expected lite, full, or ultra."
+}
 
 function Write-OlemLog([string]$Message) {
     Write-Host "[olem-install] $Message"
@@ -109,156 +111,67 @@ function Get-OlemManagedVersion([string]$FilePath) {
     return $null
 }
 
+function Get-OlemHostItem($Id, $Name, $Root, $Rules, [bool]$Configured, $ExtraPath) {
+    $signals = @()
+    foreach ($path in @($Root, $ExtraPath)) {
+        if ($path -and (Test-Path -LiteralPath $path)) { $signals += Format-OlemHomePath $path }
+    }
+    if (Get-Command $Id -ErrorAction SilentlyContinue) { $signals += $Id }
+    $detected = $signals.Count -gt 0 -or $Configured
+    [pscustomobject]@{
+        Id                = $Id
+        Name              = $Name
+        Detected          = $detected
+        Configured        = $Configured
+        ConfiguredVersion = if ($Configured) { Get-OlemManagedVersion (Join-Path $Root $Rules) }
+        Signals           = $signals
+        Checked           = $detected
+    }
+}
+
+function Test-OlemMcpEntry($Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $raw = [IO.File]::ReadAllText($Path)
+    return $raw.Contains('"mcpServers"') -and $raw.Contains('"olem"')
+}
+
 function Get-OlemDetectedHosts {
-    $items = @()
+    $agy = if ($env:GEMINI_HOME) { $env:GEMINI_HOME } else { Join-Path $HOME '.gemini' }
+    $plugin = Join-Path $agy 'config\plugins\olem'
+    $mcp = Join-Path $plugin 'mcp_config.json'
+    $active = (Test-Path -LiteralPath (Join-Path $plugin 'plugin.json')) -and
+        (Test-Path -LiteralPath $mcp -PathType Leaf) -and [IO.File]::ReadAllText($mcp).Contains('"olem"')
+    Get-OlemHostItem agy 'Google Antigravity' $agy 'config\plugins\olem\rules\AGENTS.md' $active
 
-    # 1. Google Antigravity
-    $agyRoot = if ($env:GEMINI_HOME) { $env:GEMINI_HOME } else { Join-Path $HOME '.gemini' }
-    $agyCfg = Join-Path $agyRoot 'config'
-    $agySignals = @()
-    if (Test-Path -LiteralPath $agyRoot) { $agySignals += (Format-OlemHomePath $agyRoot) }
-    if (Get-Command agy -ErrorAction SilentlyContinue) { $agySignals += 'agy' }
-    $agyPlugin = Join-Path $agyCfg 'plugins\olem\plugin.json'
-    $agyMcp = Join-Path $agyCfg 'plugins\olem\mcp_config.json'
-    $agyConfigured = $false
-    $agyVer = $null
-    if ((Test-Path -LiteralPath $agyPlugin) -and (Test-Path -LiteralPath $agyMcp)) {
-        $mcpRaw = Get-Content -LiteralPath $agyMcp -Raw -ErrorAction SilentlyContinue
-        if ($mcpRaw -and $mcpRaw.Contains('"olem"')) {
-            $agyConfigured = $true
-            $agyVer = Get-OlemManagedVersion (Join-Path $agyCfg 'plugins\olem\rules\AGENTS.md')
-        }
-    }
-    $agyDetected = ($agySignals.Count -gt 0) -or $agyConfigured
-    $items += [pscustomobject]@{
-        Id                = 'agy'
-        Name              = 'Google Antigravity'
-        Detected          = $agyDetected
-        Configured        = $agyConfigured
-        ConfiguredVersion = $agyVer
-        Signals           = $agySignals
-        Checked           = $agyDetected
-    }
+    $claude = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
+    $json = Join-Path $HOME '.claude.json'
+    Get-OlemHostItem claude 'Claude Code' $claude 'CLAUDE.md' (Test-OlemMcpEntry $json) $json
 
-    # 2. Claude Code
-    $claudeDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
-    $claudeJson = Join-Path $HOME '.claude.json'
-    $claudeSignals = @()
-    if (Test-Path -LiteralPath $claudeDir) { $claudeSignals += (Format-OlemHomePath $claudeDir) }
-    if (Test-Path -LiteralPath $claudeJson) { $claudeSignals += (Format-OlemHomePath $claudeJson) }
-    if (Get-Command claude -ErrorAction SilentlyContinue) { $claudeSignals += 'claude' }
-    $claudeConfigured = $false
-    $claudeVer = $null
-    if (Test-Path -LiteralPath $claudeJson) {
-        $cjRaw = Get-Content -LiteralPath $claudeJson -Raw -ErrorAction SilentlyContinue
-        if ($cjRaw -and $cjRaw.Contains('"mcpServers"') -and $cjRaw.Contains('"olem"')) {
-            $claudeConfigured = $true
-            $claudeVer = Get-OlemManagedVersion (Join-Path $claudeDir 'CLAUDE.md')
-        }
-    }
-    $claudeDetected = ($claudeSignals.Count -gt 0) -or $claudeConfigured
-    $items += [pscustomobject]@{
-        Id                = 'claude'
-        Name              = 'Claude Code'
-        Detected          = $claudeDetected
-        Configured        = $claudeConfigured
-        ConfiguredVersion = $claudeVer
-        Signals           = $claudeSignals
-        Checked           = $claudeDetected
-    }
+    $codex = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+    $toml = Join-Path $codex 'config.toml'
+    $active = (Test-Path -LiteralPath $toml -PathType Leaf) -and [IO.File]::ReadAllText($toml) -match '\[mcp_servers\.olem\]'
+    Get-OlemHostItem codex 'Codex CLI' $codex 'AGENTS.md' $active
 
-    # 3. Codex CLI
-    $codexDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
-    $codexSignals = @()
-    if (Test-Path -LiteralPath $codexDir) { $codexSignals += (Format-OlemHomePath $codexDir) }
-    if (Get-Command codex -ErrorAction SilentlyContinue) { $codexSignals += 'codex' }
-    $codexToml = Join-Path $codexDir 'config.toml'
-    $codexConfigured = $false
-    $codexVer = $null
-    if (Test-Path -LiteralPath $codexToml) {
-        $ctRaw = Get-Content -LiteralPath $codexToml -Raw -ErrorAction SilentlyContinue
-        if ($ctRaw -and ($ctRaw -match '\[mcp_servers\.olem\]')) {
-            $codexConfigured = $true
-            $codexVer = Get-OlemManagedVersion (Join-Path $codexDir 'AGENTS.md')
-        }
-    }
-    $codexDetected = ($codexSignals.Count -gt 0) -or $codexConfigured
-    $items += [pscustomobject]@{
-        Id                = 'codex'
-        Name              = 'Codex CLI'
-        Detected          = $codexDetected
-        Configured        = $codexConfigured
-        ConfiguredVersion = $codexVer
-        Signals           = $codexSignals
-        Checked           = $codexDetected
-    }
-
-    # 4. DeepSeek Harness (dsh)
-    $dshDir = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME '.dsh' }
-    $dshSignals = @()
-    if (Test-Path -LiteralPath $dshDir) { $dshSignals += (Format-OlemHomePath $dshDir) }
-    if (Get-Command dsh -ErrorAction SilentlyContinue) { $dshSignals += 'dsh' }
-    $dshConfigured = $false
-    $dshVer = $null
-    $dshProfiles = Join-Path $dshDir 'profiles'
-    if (Test-Path -LiteralPath $dshProfiles) {
-        $patches = Get-ChildItem -Path $dshProfiles -Directory -ErrorAction SilentlyContinue |
-            ForEach-Object { Join-Path $_.FullName 'cordis.patch.yml' } |
-            Where-Object { Test-Path -LiteralPath $_ }
-        foreach ($p in $patches) {
-            $pRaw = Get-Content -LiteralPath $p -Raw -ErrorAction SilentlyContinue
-            if ($pRaw -and $pRaw.Contains('mcp-olem')) {
-                $dshConfigured = $true
+    $dsh = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME '.dsh' }
+    $profiles = Join-Path $dsh 'profiles'
+    $active = $false
+    if (Test-Path -LiteralPath $profiles -PathType Container) {
+        foreach ($dir in [IO.Directory]::EnumerateDirectories($profiles)) {
+            $patch = Join-Path $dir 'cordis.patch.yml'
+            if ([IO.File]::Exists($patch) -and [IO.File]::ReadAllText($patch).Contains('mcp-olem')) {
+                $active = $true
                 break
             }
         }
     }
-    if ($dshConfigured) {
-        $dshVer = Get-OlemManagedVersion (Join-Path $dshDir 'AGENTS.md')
-    }
-    $dshDetected = ($dshSignals.Count -gt 0) -or $dshConfigured
-    $items += [pscustomobject]@{
-        Id                = 'dsh'
-        Name              = 'DeepSeek Harness (dsh)'
-        Detected          = $dshDetected
-        Configured        = $dshConfigured
-        ConfiguredVersion = $dshVer
-        Signals           = $dshSignals
-        Checked           = $dshDetected
-    }
+    Get-OlemHostItem dsh 'DeepSeek Harness (dsh)' $dsh 'AGENTS.md' $active
 
-    # 5. Pi Coding Agent
-    $piDir = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $HOME '.pi\agent' }
-    $piSignals = @()
-    if (Test-Path -LiteralPath $piDir) { $piSignals += (Format-OlemHomePath $piDir) }
-    if (Get-Command pi -ErrorAction SilentlyContinue) { $piSignals += 'pi' }
-    $piConfigured = $false
-    $piVer = $null
-    $piMcp = Join-Path $piDir 'mcp.json'
-    if (Test-Path -LiteralPath $piMcp) {
-        $pmRaw = Get-Content -LiteralPath $piMcp -Raw -ErrorAction SilentlyContinue
-        if ($pmRaw -and $pmRaw.Contains('"mcpServers"') -and $pmRaw.Contains('"olem"')) {
-            $piConfigured = $true
-            $piVer = Get-OlemManagedVersion (Join-Path $piDir 'AGENTS.md')
-        }
-    }
-    $piDetected = ($piSignals.Count -gt 0) -or $piConfigured
-    $items += [pscustomobject]@{
-        Id                = 'pi'
-        Name              = 'Pi Coding Agent'
-        Detected          = $piDetected
-        Configured        = $piConfigured
-        ConfiguredVersion = $piVer
-        Signals           = $piSignals
-        Checked           = $piDetected
-    }
-
-    return $items
+    $pi = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $HOME '.pi\agent' }
+    Get-OlemHostItem pi 'Pi Coding Agent' $pi 'AGENTS.md' (Test-OlemMcpEntry (Join-Path $pi 'mcp.json'))
 }
 
 function Resolve-OlemExplicitHosts([string]$RawHosts) {
     $lower = ($RawHosts -replace '\s+', '').ToLowerInvariant()
-    if (-not $lower) { return '' }
     if ($lower -eq 'none') { return 'NONE' }
     if ($lower -eq 'all') { return 'agy,claude,codex,dsh,pi' }
 
@@ -280,21 +193,20 @@ function Resolve-OlemExplicitHosts([string]$RawHosts) {
             $resolved.Add($mapped)
         }
     }
+    if (-not $resolved.Count) { throw 'Empty host list. Use -Hosts none to install only the binary.' }
     return ($resolved -join ',')
 }
 
-function Write-OlemPaddedLine([string]$Text, [string]$Color = 'Gray', [switch]$NoNewline) {
-    Write-Host $Text -ForegroundColor $Color -NoNewline:$NoNewline
+function Write-OlemPart([string]$Text, [string]$Color = 'Gray') {
+    Write-Host $Text -ForegroundColor $Color -NoNewline
 }
 
-function Clear-OlemLineTail([int]$PrintedLength) {
+function Clear-OlemLineTail {
     try {
-        $width = [Console]::BufferWidth - 1
-        if ($width -gt $PrintedLength) {
-            Write-Host (' ' * ($width - $PrintedLength)) -NoNewline
-        }
+        $room = [Console]::BufferWidth - 1 - [Console]::CursorLeft
+        if ($room -gt 0) { Write-Host (' ' * $room) -NoNewline }
     } catch {
-        # Ignore when buffer width is unavailable
+        # Console dimensions may be unavailable in embedded terminals.
     }
     Write-Host ''
 }
@@ -323,24 +235,21 @@ function Show-OlemHostSelector([object[]]$HostItems, [string]$ActiveMode) {
                 try { [Console]::SetCursorPosition(0, $startTop) } catch {}
             }
 
-            $l1 = "*  Olem Installer (mode=$ActiveMode)"
-            Write-OlemPaddedLine '*  ' 'Cyan' -NoNewline
-            Write-OlemPaddedLine 'Olem Installer ' 'White' -NoNewline
-            Write-OlemPaddedLine "(mode=$ActiveMode)" 'DarkGray' -NoNewline
-            Clear-OlemLineTail $l1.Length
+            Write-OlemPart '*  ' 'Cyan'
+            Write-OlemPart 'Olem Installer ' 'White'
+            Write-OlemPart "(mode=$ActiveMode)" 'DarkGray'
+            Clear-OlemLineTail
 
-            $l2 = '|  Select AI coding tools to configure globally:'
-            Write-OlemPaddedLine '|  ' 'Cyan' -NoNewline
-            Write-OlemPaddedLine 'Select AI coding tools to configure globally:' 'White' -NoNewline
-            Clear-OlemLineTail $l2.Length
+            Write-OlemPart '|  ' 'Cyan'
+            Write-OlemPart 'Select AI coding tools to configure globally:' 'White'
+            Clear-OlemLineTail
 
-            $l3 = '|  Up/Down move · Space toggle · a all · d detected · Enter install · q cancel'
-            Write-OlemPaddedLine '|  ' 'Cyan' -NoNewline
-            Write-OlemPaddedLine 'Up/Down move · Space toggle · a all · d detected · Enter install · q cancel' 'DarkGray' -NoNewline
-            Clear-OlemLineTail $l3.Length
+            Write-OlemPart '|  ' 'Cyan'
+            Write-OlemPart 'Up/Down move · Space toggle · a all · d detected · Enter install · q cancel' 'DarkGray'
+            Clear-OlemLineTail
 
-            Write-OlemPaddedLine '|' 'Cyan' -NoNewline
-            Clear-OlemLineTail 1
+            Write-OlemPart '|' 'Cyan'
+            Clear-OlemLineTail
 
             for ($i = 0; $i -lt $HostItems.Count; $i++) {
                 $item = $HostItems[$i]
@@ -349,63 +258,42 @@ function Show-OlemHostSelector([object[]]$HostItems, [string]$ActiveMode) {
                 $box = if ($item.Checked) { '[x]' } else { '[ ]' }
                 $paddedName = $item.Name.PadRight(24)
 
-                $sigText = ''
-                if ($item.Signals.Count -gt 0) {
-                    $topSigs = ($item.Signals | Select-Object -First 2) -join ', '
-                    $sigText = " ($topSigs)"
-                }
-                $cfgText = ''
-                if ($item.Configured) {
-                    $cfgText = if ($item.ConfiguredVersion) { " · configured v$($item.ConfiguredVersion)" } else { ' · configured' }
-                }
+                Write-OlemPart '|  ' 'Cyan'
+                Write-OlemPart "$ptr " $(if ($isActive) { 'Cyan' } else { 'Gray' })
+                Write-OlemPart "$box " $(if ($item.Checked) { 'Green' } else { 'DarkGray' })
+                Write-OlemPart "$paddedName " $(if ($isActive) { 'White' } else { 'Gray' })
 
-                Write-OlemPaddedLine '|  ' 'Cyan' -NoNewline
-                Write-OlemPaddedLine "$ptr " $(if ($isActive) { 'Cyan' } else { 'Gray' }) -NoNewline
-                Write-OlemPaddedLine "$box " $(if ($item.Checked) { 'Green' } else { 'DarkGray' }) -NoNewline
-                Write-OlemPaddedLine "$paddedName " $(if ($isActive) { 'White' } else { 'Gray' }) -NoNewline
-
-                $metaLen = 0
                 if ($item.Detected) {
-                    Write-OlemPaddedLine 'detected' 'Green' -NoNewline
-                    $metaLen += 8
-                    if ($sigText) {
-                        Write-OlemPaddedLine $sigText 'DarkGray' -NoNewline
-                        $metaLen += $sigText.Length
+                    Write-OlemPart 'detected' 'Green'
+                    if ($item.Signals.Count) {
+                        $signals = ($item.Signals | Select-Object -First 2) -join ', '
+                        Write-OlemPart " ($signals)" 'DarkGray'
                     }
                 } else {
-                    Write-OlemPaddedLine 'not detected' 'DarkGray' -NoNewline
-                    $metaLen += 12
+                    Write-OlemPart 'not detected' 'DarkGray'
                 }
-                if ($cfgText) {
-                    Write-OlemPaddedLine $cfgText 'Cyan' -NoNewline
-                    $metaLen += $cfgText.Length
+                if ($item.Configured) {
+                    $suffix = if ($item.ConfiguredVersion) { " v$($item.ConfiguredVersion)" }
+                    Write-OlemPart " · configured$suffix" 'Cyan'
                 }
-                Clear-OlemLineTail (3 + 2 + 4 + 25 + $metaLen)
+                Clear-OlemLineTail
             }
 
-            Write-OlemPaddedLine '|' 'Cyan' -NoNewline
-            Clear-OlemLineTail 1
+            Write-OlemPart '|' 'Cyan'
+            Clear-OlemLineTail
 
             $checkedCount = @($HostItems | Where-Object { $_.Checked }).Count
             $detectedCount = @($HostItems | Where-Object { $_.Detected }).Count
+            Write-OlemPart '\  ' 'Cyan'
             if ($checkedCount -gt 0) {
-                $f1 = "$checkedCount selected"
-                $f2 = ' — press Enter to install'
-                Write-OlemPaddedLine '\  ' 'Cyan' -NoNewline
-                Write-OlemPaddedLine $f1 'Green' -NoNewline
-                Write-OlemPaddedLine $f2 'DarkGray' -NoNewline
-                Clear-OlemLineTail (3 + $f1.Length + $f2.Length)
+                Write-OlemPart "$checkedCount selected" 'Green'
+                Write-OlemPart ' — press Enter to install' 'DarkGray'
             } elseif ($detectedCount -gt 0) {
-                $f = '0 selected — press Space to toggle, or Enter for binary-only'
-                Write-OlemPaddedLine '\  ' 'Cyan' -NoNewline
-                Write-OlemPaddedLine $f 'DarkGray' -NoNewline
-                Clear-OlemLineTail (3 + $f.Length)
+                Write-OlemPart '0 selected — press Space to toggle, or Enter for binary-only' 'DarkGray'
             } else {
-                $f = 'No tools auto-detected — Space to check, or Enter for binary-only'
-                Write-OlemPaddedLine '\  ' 'Cyan' -NoNewline
-                Write-OlemPaddedLine $f 'DarkGray' -NoNewline
-                Clear-OlemLineTail (3 + $f.Length)
+                Write-OlemPart 'No tools auto-detected — Space to check, or Enter for binary-only' 'DarkGray'
             }
+            Clear-OlemLineTail
 
             if ($startTop -lt 0) {
                 try {
@@ -421,46 +309,21 @@ function Show-OlemHostSelector([object[]]$HostItems, [string]$ActiveMode) {
                 $outcome = 'cancel'
                 break
             }
-            switch ($key.Key) {
-                ([ConsoleKey]::UpArrow) {
-                    $cursor = ($cursor + $HostItems.Count - 1) % $HostItems.Count
+            if ($key.Key -eq [ConsoleKey]::Enter) { break }
+            switch -Regex ($key.Key.ToString()) {
+                '^(UpArrow|K)$' { $cursor = ($cursor + $HostItems.Count - 1) % $HostItems.Count }
+                '^(DownArrow|J)$' { $cursor = ($cursor + 1) % $HostItems.Count }
+                '^A$' {
+                    foreach ($it in $HostItems) { $it.Checked = $checkedCount -ne $HostItems.Count }
                 }
-                ([ConsoleKey]::K) {
-                    $cursor = ($cursor + $HostItems.Count - 1) % $HostItems.Count
-                }
-                ([ConsoleKey]::DownArrow) {
-                    $cursor = ($cursor + 1) % $HostItems.Count
-                }
-                ([ConsoleKey]::J) {
-                    $cursor = ($cursor + 1) % $HostItems.Count
-                }
-                ([ConsoleKey]::Spacebar) {
-                    $HostItems[$cursor].Checked = -not $HostItems[$cursor].Checked
-                }
-                ([ConsoleKey]::A) {
-                    $allChecked = (@($HostItems | Where-Object { $_.Checked }).Count -eq $HostItems.Count)
-                    foreach ($it in $HostItems) { $it.Checked = -not $allChecked }
-                }
-                ([ConsoleKey]::D) {
+                '^D$' {
                     foreach ($it in $HostItems) { $it.Checked = $it.Detected }
                 }
-                ([ConsoleKey]::D1) { $cursor = 0; $HostItems[0].Checked = -not $HostItems[0].Checked }
-                ([ConsoleKey]::NumPad1) { $cursor = 0; $HostItems[0].Checked = -not $HostItems[0].Checked }
-                ([ConsoleKey]::D2) { $cursor = 1; $HostItems[1].Checked = -not $HostItems[1].Checked }
-                ([ConsoleKey]::NumPad2) { $cursor = 1; $HostItems[1].Checked = -not $HostItems[1].Checked }
-                ([ConsoleKey]::D3) { $cursor = 2; $HostItems[2].Checked = -not $HostItems[2].Checked }
-                ([ConsoleKey]::NumPad3) { $cursor = 2; $HostItems[2].Checked = -not $HostItems[2].Checked }
-                ([ConsoleKey]::D4) { $cursor = 3; $HostItems[3].Checked = -not $HostItems[3].Checked }
-                ([ConsoleKey]::NumPad4) { $cursor = 3; $HostItems[3].Checked = -not $HostItems[3].Checked }
-                ([ConsoleKey]::D5) { $cursor = 4; $HostItems[4].Checked = -not $HostItems[4].Checked }
-                ([ConsoleKey]::NumPad5) { $cursor = 4; $HostItems[4].Checked = -not $HostItems[4].Checked }
-                ([ConsoleKey]::Enter) {
-                    $outcome = 'confirm'
-                    break
+                '^(D|NumPad)([1-5])$' {
+                    $cursor = [int]$Matches[2] - 1
+                    $HostItems[$cursor].Checked = -not $HostItems[$cursor].Checked
                 }
-            }
-            if ($key.Key -eq [ConsoleKey]::Enter) {
-                break
+                '^Spacebar$' { $HostItems[$cursor].Checked = -not $HostItems[$cursor].Checked }
             }
         }
     } finally {
@@ -516,8 +379,8 @@ function Get-OlemTargetTriple {
 function Resolve-LatestTag([string]$RepoSlug) {
     $apiUrl = "https://api.github.com/repos/$RepoSlug/releases/latest"
     $headers = @{ 'User-Agent' = 'olem-installer-ps1' }
-    $resp = Invoke-RestMethod -Uri $apiUrl -Headers $headers
-    if (-not $resp.tag_name) {
+    $resp = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 30
+    if ($resp.tag_name -notmatch '^v[0-9]') {
         throw "Could not resolve latest release tag from $apiUrl"
     }
     return [string]$resp.tag_name
@@ -646,21 +509,11 @@ if (-not $IsNoSetup) {
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("olem-install-" + [System.Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 
+$StageBin = $null
 try {
-    if ($LocalArchive) {
-        if (-not (Test-Path -LiteralPath $LocalArchive)) {
-            throw "Local archive not found: $LocalArchive"
-        }
-        $ZipPath = $LocalArchive
-        $ShaCandidate = "$LocalArchive.sha256"
-        if (Test-Path -LiteralPath $ShaCandidate) {
-            $Expected = ((Get-Content -LiteralPath $ShaCandidate -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
-            $Actual = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($Expected -ne $Actual) {
-                throw "SHA-256 mismatch for $ZipPath (expected $Expected, got $Actual)"
-            }
-            Write-OlemLog "Verified SHA-256 checksum ($Actual)"
-        }
+    if ($FromArchive) {
+        $ZipPath = (Resolve-Path -LiteralPath $FromArchive).ProviderPath
+        $ShaPath = "$ZipPath.sha256"
     } else {
         $Target = Get-OlemTargetTriple
         $Tag = if ($Version -eq 'latest') {
@@ -677,13 +530,15 @@ try {
         $ShaPath = Join-Path $TmpDir "$ZipName.sha256"
 
         Write-OlemLog "Downloading $ZipName from $Repo ($Tag)..."
-        Invoke-WebRequest -Uri "$BaseUrl/$ZipName" -OutFile $ZipPath -UseBasicParsing
-        Invoke-WebRequest -Uri "$BaseUrl/$ZipName.sha256" -OutFile $ShaPath -UseBasicParsing
+        Invoke-WebRequest -Uri "$BaseUrl/$ZipName" -OutFile $ZipPath -UseBasicParsing -TimeoutSec 300
+        Invoke-WebRequest -Uri "$BaseUrl/$ZipName.sha256" -OutFile $ShaPath -UseBasicParsing -TimeoutSec 30
+    }
 
-        $Expected = ((Get-Content -LiteralPath $ShaPath -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+    if (-not $FromArchive -or (Test-Path -LiteralPath $ShaPath)) {
+        $Expected = ([IO.File]::ReadAllText($ShaPath).Trim() -split '\s+')[0].ToLowerInvariant()
         $Actual = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if (-not $Expected -or ($Expected -ne $Actual)) {
-            throw "SHA-256 verification failed! Expected $Expected, got $Actual"
+        if ($Expected -ne $Actual) {
+            throw "SHA-256 mismatch for $ZipPath (expected $Expected, got $Actual)"
         }
         Write-OlemLog "Verified SHA-256 checksum ($Actual)"
     }
@@ -691,7 +546,7 @@ try {
     $ExtractDir = Join-Path $TmpDir 'extract'
     Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDir -Force
 
-    $BinItem = Get-ChildItem -Path $ExtractDir -Filter 'olem.exe' -Recurse | Select-Object -First 1
+    $BinItem = Get-ChildItem -LiteralPath $ExtractDir -Filter 'olem.exe' -File -Recurse | Select-Object -First 1
     if (-not $BinItem) {
         throw "Extracted archive did not contain olem.exe"
     }
@@ -701,26 +556,31 @@ try {
     $StageBin = Join-Path $InstallDir (".olem-tmp-" + $PID + "." + [DateTime]::UtcNow.Ticks + ".exe")
     $BackupBin = "$DestBin.old.$PID.$([DateTime]::UtcNow.Ticks)"
     Copy-Item -LiteralPath $BinItem.FullName -Destination $StageBin -Force
-    $HadExisting = Test-Path -LiteralPath $DestBin
-    if ($HadExisting) {
-        Move-Item -LiteralPath $DestBin -Destination $BackupBin -Force
+    $VerOut = & $StageBin --version
+    if ($LASTEXITCODE -ne 0 -or $VerOut -isnot [string] -or $VerOut -notmatch '^olem [0-9]') {
+        throw "Cannot verify the extracted olem.exe (exit=$LASTEXITCODE, version=$VerOut). Existing installation unchanged."
     }
+    if (-not $FromArchive -and $VerOut -cne "olem $($Tag.Substring(1))") {
+        throw "Expected $Tag, got $VerOut. Existing installation unchanged."
+    }
+    if (Test-Path -LiteralPath $DestBin -PathType Container) {
+        throw "Expected a binary path, found a directory: $DestBin"
+    }
+    $HadExisting = Test-Path -LiteralPath $DestBin
+    if ($HadExisting) { Move-Item -LiteralPath $DestBin -Destination $BackupBin }
     try {
-        Move-Item -LiteralPath $StageBin -Destination $DestBin -Force
+        Move-Item -LiteralPath $StageBin -Destination $DestBin
     } catch {
-        if ($HadExisting -and (Test-Path -LiteralPath $BackupBin) -and (-not (Test-Path -LiteralPath $DestBin))) {
-            Move-Item -LiteralPath $BackupBin -Destination $DestBin -Force -ErrorAction SilentlyContinue
-        }
-        if (Test-Path -LiteralPath $StageBin) {
-            Remove-Item -LiteralPath $StageBin -Force -ErrorAction SilentlyContinue
+        if ($HadExisting -and -not (Test-Path -LiteralPath $DestBin)) {
+            Move-Item -LiteralPath $BackupBin -Destination $DestBin
         }
         throw
     }
-    if (Test-Path -LiteralPath $BackupBin) {
-        Remove-Item -LiteralPath $BackupBin -Force -ErrorAction SilentlyContinue
-    }
-    Get-ChildItem -LiteralPath $InstallDir -Filter 'olem.exe.old*' -File -ErrorAction SilentlyContinue |
-        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    # Keep unrelated user backups and rollback files owned by another active installer.
+    Get-ChildItem -LiteralPath $InstallDir -Filter 'olem.exe.old.*' -File |
+        Where-Object { $_.Name -match '^olem\.exe\.old\.(\d+)\.\d+$' -and
+            ($Matches[1] -eq $PID -or -not (Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue)) } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
 
     $NormInstallDir = Normalize-OlemPathEntry $InstallDir
     $WasInCurrentPath = [bool](($env:Path -split ';') | Where-Object { (Normalize-OlemPathEntry $_) -ieq $NormInstallDir })
@@ -732,10 +592,6 @@ try {
         $env:Path = "$InstallDir;$env:Path"
     }
 
-    $VerOut = & $DestBin --version
-    if ($LASTEXITCODE -ne 0) {
-        throw "Installed binary verification failed (`"$DestBin --version`" exited with code $LASTEXITCODE)"
-    }
     Write-OlemLog "Installed $VerOut -> $DestBin"
 
     if (-not $IsNoSetup) {
@@ -759,6 +615,9 @@ try {
         Write-OlemLog "Note: '$InstallDir' is in Windows User PATH; open a new terminal if other CMD / PowerShell windows still cannot find 'olem'."
     }
 } finally {
+    if ($StageBin -and (Test-Path -LiteralPath $StageBin)) {
+        Remove-Item -LiteralPath $StageBin -Force -ErrorAction SilentlyContinue
+    }
     if (Test-Path -LiteralPath $TmpDir) {
         Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }
