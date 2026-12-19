@@ -1849,7 +1849,9 @@ fn write_slice_section<W: fmt::Write + ?Sized>(
     out: &mut W,
     s: &olem_proto::FileSliceResult,
 ) -> fmt::Result {
-    if s.cache_hit {
+    if s.content.starts_with("[Error]") {
+        write!(out, "=== Slice {} (unavailable) ===", s.path)?;
+    } else if s.cache_hit {
         write!(
             out,
             "=== Slice {}:L{}-L{} ({}L",

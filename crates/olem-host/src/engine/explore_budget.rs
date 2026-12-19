@@ -16,7 +16,6 @@ const OUTLINE_CONVERSION_BUDGET_BYTES: usize = 2_500;
 const OUTLINE_CONVERSION_SOLO_BUDGET_BYTES: usize = 4_500;
 const OUTLINE_CONVERSION_MIN_REMAINING_BYTES: usize = 300;
 const PARTIAL_TRIM_MIN_REMAINING_BYTES: usize = 950;
-const SMALL_SLICE_FAST_ADMIT_BYTES: usize = 1_600;
 const OVERFLOW_SHRINK_MIN_LINES: usize = 8;
 const SOFT_CO_OUTLINE_PER_FILE_BYTES: usize = 1_500;
 const SOFT_CO_OUTLINE_TOTAL_BYTES: usize = 4_000;
@@ -667,13 +666,6 @@ struct SliceState {
 }
 
 impl SliceState {
-    fn spec(&self) -> String {
-        format!(
-            "{}:{}-{}",
-            self.slice.path, self.slice.start_line, self.orig_end
-        )
-    }
-
     fn effective_len(&self) -> usize {
         effective_slice_section_len(&self.slice, self.shortcut.as_ref()) + JOIN_BYTES
     }
@@ -716,6 +708,23 @@ impl SliceState {
         self.fate = Fate::Deferred;
         self.shortcut = None;
     }
+
+    fn report_blocked_line(&mut self) {
+        let s = &mut self.slice;
+        let start = s.start_line;
+        let mut message = format!(
+            "[Error] L{start} cannot fit in this response. Increase max_inline_bytes if supported or use a text search."
+        );
+        if start < self.orig_end {
+            let tail = format!("{}:{}-{}", s.path, start + 1, self.orig_end);
+            let files = serde_json::to_string(&[tail]).unwrap();
+            message.push_str(&format!(
+                " Read the remaining lines with read_files={files}"
+            ));
+        }
+        *s = super::explore::immediate_slice(std::mem::take(&mut s.path), s.total_lines, message);
+        self.real = false;
+    }
 }
 
 fn is_whole_file(s: &FileSliceResult, orig_end: usize) -> bool {
@@ -724,6 +733,11 @@ fn is_whole_file(s: &FileSliceResult, orig_end: usize) -> bool {
 
 fn oversized_files(states: &[SliceState], has_queries: bool, budget: usize) -> Vec<usize> {
     let count = states.iter().filter(|s| s.real).count();
+    // A pure batch asks for source. When there is room for a preview per
+    // file, share the actual inline budget before considering outlines.
+    if !has_queries && count > 1 && budget / count >= OUTLINE_CONVERSION_MIN_REMAINING_BYTES {
+        return Vec::new();
+    }
     let (single, total) = whole_file_soft_limits(has_queries, count, budget);
     let mut used = 0;
     let mut oversized = Vec::new();
@@ -763,12 +777,7 @@ fn trim_slice_head(
         base
     };
     let lines: Vec<&str> = base.lines().collect();
-    let marker = |next: usize| {
-        let files = serde_json::to_string(&[format!("{}:{next}-{orig_end}", s.path)]).unwrap();
-        format!(
-            "... [truncated: L{next}-L{orig_end} not shown (budget); continue with read_files={files}]"
-        )
-    };
+    let marker = |next: usize| format!("... [truncated: L{next}-L{orig_end} not shown (budget)]");
     let marker_len = marker(s.start_line + lines.len()).len();
     let avail = avail_total.saturating_sub(JOIN_BYTES + hdr + 1 + marker_len + 1);
     let kept = fitting_lines(&lines, avail);
@@ -786,65 +795,78 @@ fn intra_batch_hit(s: &FileSliceResult) -> bool {
     s.cache_hit && s.content == super::explore::INTRA_BATCH_NOTICE
 }
 
-fn deferred_note(
-    states: &[SliceState],
-    batch_budget: usize,
-    available: usize,
-) -> Option<ExploreResultItem> {
+// A preview around a search hit can leave unread lines on both sides.
+// Subtract only source actually delivered, never an outline or a cache notice.
+fn deferred_note(plan: &SlicePlan, available: usize) -> Option<ExploreResultItem> {
+    let batch = plan.states.iter().filter(|s| s.real).nth(1).is_some();
+    let mut visible = HashMap::<&str, Vec<(usize, usize)>>::new();
+    for slice in plan
+        .states
+        .iter()
+        .filter(|s| s.keep_source())
+        .map(|s| &s.slice)
+        .chain(&plan.extra_slices)
+    {
+        visible
+            .entry(&slice.path)
+            .or_default()
+            .push((slice.start_line, slice.end_line));
+    }
+    for ranges in visible.values_mut() {
+        super::explore::merge_ranges(ranges, 1, usize::MAX);
+    }
+    // When all the first lines are close to the limit, the continuation
+    // itself may prevent even one row from fitting. Request one row alone.
+    let one_line = visible.is_empty() && plan.included_len() == 0;
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
-    for state in states.iter().filter(|s| s.fate == Fate::Deferred) {
-        if seen.insert((&state.slice.path, state.slice.start_line, state.orig_end)) {
-            entries.push((
-                serde_json::to_string(&state.spec()).unwrap(),
-                state.effective_len(),
-            ));
+    for state in &plan.states {
+        if !state.real || (state.fate == Fate::Converted && !batch) {
+            continue;
         }
+        let path = state.slice.path.as_str();
+        let shown = visible.get(path).map_or(&[][..], Vec::as_slice);
+        super::explore::for_each_gap(
+            state.slice.start_line,
+            state.orig_end,
+            shown,
+            |start, end| {
+                if seen.insert((path, start, end)) {
+                    if one_line && entries.is_empty() && start < end {
+                        entries.push(format!("{path}:{start}-{start}"));
+                        entries.push(format!("{path}:{}-{end}", start + 1));
+                    } else {
+                        entries.push(format!("{path}:{start}-{end}"));
+                    }
+                }
+            },
+        );
     }
     if entries.is_empty() {
         return None;
     }
-    let split = entries.len() >= 3
-        && batch_budget >= MIN_TOTAL_BUDGET_BYTES
-        && entries.iter().map(|(_, size)| size).sum::<usize>() > batch_budget;
-    let limit = batch_budget.saturating_sub(400).max(1_600);
-    let mut batches = vec![String::new()];
-    let mut bytes = 0;
-    for (spec, cost) in &entries {
-        if split && bytes != 0 && bytes + cost > limit && batches.len() < 3 {
-            batches.push(String::new());
-            bytes = 0;
-        }
-        let batch = batches.last_mut().unwrap();
-        if bytes != 0 {
-            batch.push(',');
-        }
-        batch.push_str(spec);
-        bytes += cost;
-    }
-    const PREFIX: &str = "[deferred (budget): call olem_explore again with read_files=";
-    let mut text = format!("{PREFIX}[{}]", batches[0]);
-    if batches.len() > 1 {
-        text.push_str(&format!(" (then: [{}])", batches[1..].join("], [")));
-    }
-    text.push(']');
-    if text.len() + JOIN_BYTES > available {
-        // Keep whole, usable arguments even when the file names alone exceed the budget.
-        let abbreviated = |shown| {
-            let paths = entries[..shown]
-                .iter()
-                .map(|(spec, _)| spec.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
-            format!(
-                "{PREFIX}[{paths}] (+{} more ranges deferred)]",
-                entries.len() - shown
-            )
+    let note = |count: usize| {
+        let skipped = if count == entries.len() {
+            String::new()
+        } else {
+            format!(" ({} more ranges omitted)", entries.len() - count)
         };
+        let (next, rest) = entries[..count].split_at(if one_line { 1 } else { count });
+        let files = serde_json::to_string(next).unwrap();
+        let mut text = format!("[deferred (budget){skipped}: continue with read_files={files}]");
+        if !rest.is_empty() {
+            let files = serde_json::to_string(rest).unwrap();
+            text.push_str(&format!("\n[after that, use read_files={files}]"));
+        }
+        text
+    };
+    let mut text = note(entries.len());
+    if text.len() + JOIN_BYTES > available {
+        // Keep complete JSON even when the file names alone exceed the budget.
         text = largest_fitting(1, entries.len() - 1, |n| {
-            abbreviated(n).len() + JOIN_BYTES <= available
+            note(n).len() + JOIN_BYTES <= available
         })
-        .map(abbreviated)
+        .map(note)
         .unwrap_or_else(|| {
             format!(
                 "[deferred (budget): {} ranges omitted; request fewer files or shorter ranges]",
@@ -856,16 +878,12 @@ fn deferred_note(
 }
 
 fn estimate_deferred_reserve(states: &[SliceState], slice_budget: usize) -> usize {
-    let (mut specs_len, mut count) = (0usize, 0usize);
-    for st in states.iter().filter(|s| s.real) {
-        specs_len += st.spec().len() + 3;
-        count += 1;
-    }
-    if count == 0 {
-        0
-    } else {
-        (92 + specs_len + JOIN_BYTES).min(slice_budget / 3)
-    }
+    let specs: Vec<_> = states
+        .iter()
+        .filter(|s| s.keep_source() || intra_batch_hit(&s.slice))
+        .map(|s| format!("{}:{}-{}", s.slice.path, s.orig_end, s.orig_end))
+        .collect();
+    (92 + JOIN_BYTES + serde_json::to_string(&specs).unwrap().len()).min(slice_budget / 3)
 }
 
 fn prune_redundant_whole_file_outlines(results: &mut Vec<ExploreResultItem>) {
@@ -944,17 +962,13 @@ impl SlicePlan {
 
     fn size_upper_bound(&self) -> usize {
         self.included_len()
-            + deferred_note(&self.states, self.batch_budget, usize::MAX)
+            + deferred_note(self, usize::MAX)
                 .as_ref()
                 .map_or(0, section_total)
     }
 
     fn assemble(mut self) -> Vec<ExploreResultItem> {
-        let deferred = deferred_note(
-            &self.states,
-            self.batch_budget,
-            self.batch_budget.saturating_sub(self.included_len()),
-        );
+        let deferred = deferred_note(&self, self.batch_budget.saturating_sub(self.included_len()));
         let trailing = self.base.split_off(self.slices_pos + 1);
         let mut out = self.base;
         out.pop(); // The empty Slices placeholder.
@@ -1287,25 +1301,47 @@ impl OlemEngine {
         };
 
         if economic_budget {
-            for i in oversized_files(
-                &plan.states,
-                has_queries_or_outlines(&plan.base),
-                slice_budget,
-            ) {
+            let count = plan.states.iter().filter(|s| s.real).count();
+            let discovery = has_queries_or_outlines(&plan.base);
+            let per_file = (count > 1 && discovery).then(|| {
+                slice_budget.saturating_sub(estimate_deferred_reserve(&plan.states, slice_budget))
+                    / count
+            });
+            let per_outline = per_file.map(|n| (n / 2).min(SOFT_CONVERTED_OUTLINE_BUDGET_BYTES));
+            for i in oversized_files(&plan.states, discovery, slice_budget) {
                 documents.check_cancelled()?;
-                if self
-                    .try_outline(&mut plan, i, None, documents, pin_hints)
+                let full_bytes = plan.states[i].effective_len();
+                if let Some(spent) = self
+                    .try_outline(&mut plan, i, per_outline, documents, pin_hints)
                     .await?
-                    .is_some()
                     && let Some(matched_lines) = pin_hints
                         .matched_lines_by_path
                         .get(&plan.states[i].slice.path)
+                        .map(Vec::as_slice)
+                        .or_else(|| per_file.map(|_| &[1][..]))
                 {
                     let slice = &plan.states[i].slice;
                     let path = slice.path.clone();
                     let total_lines = slice.total_lines;
                     let rev = slice.rev.clone();
-                    let windows = merge_match_windows(matched_lines, total_lines);
+                    let mut windows = merge_match_windows(matched_lines, total_lines);
+                    if let Some(share) = per_file {
+                        let space = share
+                            .saturating_sub(spent + path.len() + 80)
+                            .min(SOFT_MIXED_WHOLE_TOTAL_BYTES / count);
+                        let rows = space / full_bytes.div_ceil(total_lines);
+                        if rows < 2 || windows.len() <= 1 {
+                            let start = matched_lines[0].saturating_sub(rows / 2).max(1);
+                            windows =
+                                vec![(start, (start + rows.saturating_sub(1)).min(total_lines))];
+                        } else {
+                            for (start, end) in &mut windows {
+                                let center = (*start + *end) / 2;
+                                *start = (*start).max(center.saturating_sub(rows / 4));
+                                *end = (*end).min(*start + rows / 2 - 1);
+                            }
+                        }
+                    }
                     let doc = documents.get(Path::new(&path))?;
                     let extra = documents
                         .run(move |_| {
@@ -1390,60 +1426,75 @@ impl OlemEngine {
         documents: &Arc<ExploreDocuments>,
         pin_hints: &OutlinePinHints,
     ) -> Result<()> {
-        let mut remaining =
+        let remaining =
             slice_budget.saturating_sub(estimate_deferred_reserve(&plan.states, slice_budget));
-        let mut pending: Vec<_> = plan
+        let pending: Vec<_> = plan
             .states
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.keep_source())
-            .map(|(i, s)| (i, s.effective_len()))
+            .filter_map(|(i, s)| s.keep_source().then_some(i))
             .collect();
-        pending.sort_by_key(|&(_, size)| size);
-        let mut pending = pending.as_mut_slice();
-        // Once a file fails both limits, no larger file can pass. Allocate
-        // previews to the remainder in request order.
-        while let Some(&(_, size)) = pending.first() {
-            if size > remaining / pending.len()
-                && (size > SMALL_SLICE_FAST_ADMIT_BYTES
-                    || remaining < size + PARTIAL_TRIM_MIN_REMAINING_BYTES)
-            {
-                break;
-            }
-            remaining -= size;
-            pending = &mut pending[1..];
-        }
-        pending.sort_unstable_by_key(|&(i, _)| i);
-        let mut partial_done = false;
-        for (rank, &(i, size)) in pending.iter().enumerate() {
+        // Keep small requests whole and divide the rest among the large ones.
+        // If even a header and one line per file won't fit, page the batch too.
+        let slots = pending
+            .len()
+            .min((remaining / OUTLINE_CONVERSION_MIN_REMAINING_BYTES).max(1));
+        let sizes: Vec<_> = pending[..slots]
+            .iter()
+            .map(|&i| plan.states[i].effective_len())
+            .collect();
+        let shares = water_fill(&sizes, remaining);
+        // A wide first line may not fit its share. Give unused bytes to the
+        // next range so retrying the same batch always makes progress.
+        let mut unused = 0;
+        for (rank, &i) in pending.iter().enumerate() {
             documents.check_cancelled()?;
-            if size <= remaining {
-                remaining -= size;
+            let Some(&share) = shares.get(rank) else {
+                plan.states[i].defer();
+                continue;
+            };
+            let share = share + unused;
+            if sizes[rank] <= share
+                || (slots > 1 && plan.states[i].trim_head(documents, share, 1).await?)
+            {
+                unused = share.saturating_sub(plan.states[i].effective_len());
                 continue;
             }
-            if plan.states[i].can_outline() && remaining >= OUTLINE_CONVERSION_MIN_REMAINING_BYTES {
-                let conv_cap = if rank + 1 < pending.len() {
+            if plan.states[i].can_outline() && share >= OUTLINE_CONVERSION_MIN_REMAINING_BYTES {
+                let cap = if slots > 1 {
                     OUTLINE_CONVERSION_BUDGET_BYTES
                 } else {
                     OUTLINE_CONVERSION_SOLO_BUDGET_BYTES
                 };
                 if let Some(spent) = self
-                    .try_outline(plan, i, Some(remaining.min(conv_cap)), documents, pin_hints)
+                    .try_outline(plan, i, Some(share.min(cap)), documents, pin_hints)
                     .await?
                 {
-                    remaining = remaining.saturating_sub(spent);
+                    unused = share.saturating_sub(spent);
                     continue;
                 }
             }
-            let state = &mut plan.states[i];
-            if !partial_done
-                && remaining >= PARTIAL_TRIM_MIN_REMAINING_BYTES
-                && state.trim_head(documents, remaining, 1).await?
+            if slots > 1
+                || share < PARTIAL_TRIM_MIN_REMAINING_BYTES
+                || !plan.states[i].trim_head(documents, share, 1).await?
             {
-                remaining = remaining.saturating_sub(state.effective_len());
-                partial_done = state.slice.end_line < state.orig_end;
-            } else {
-                state.defer();
+                let state = &mut plan.states[i];
+                // Distinguish a small share from a line that cannot be paged,
+                // even if the caller retries this range by itself.
+                let header = state.effective_len() - state.slice.content.len();
+                if state
+                    .slice
+                    .content
+                    .lines()
+                    .next()
+                    .is_some_and(|line| header + line.len() > plan.batch_budget)
+                {
+                    state.report_blocked_line();
+                    unused = share.saturating_sub(state.effective_len());
+                } else {
+                    state.defer();
+                    unused = share;
+                }
             }
         }
         Ok(())

@@ -1526,3 +1526,217 @@ async fn index_worktree_propagates_manifest_write_error_on_readonly_db() {
         "expected manifest + readonly error chain, got: {msg}"
     );
 }
+
+#[tokio::test]
+async fn batch_reads_cover_every_file_and_resume_each_range_exactly_once() {
+    let dir = tempdir().unwrap();
+    let paths: Vec<_> = (0..6).map(|id| {
+        let path = format!("src/report{id}.ts");
+        let body = (1..=150).map(|row| format!(
+            "export function file{id}row{row:03}() {{ return \"item-{id}-{row:03}-content-entry\"; }}\n"
+        )).collect::<String>();
+        write_file(dir.path().join(&path), &body);
+        path
+    }).collect();
+    let engine = OlemEngine::open(dir.path()).unwrap();
+    for (cap, suffix) in [
+        (olem_proto::CODEX_TOTAL_INLINE_CAP_BYTES, ":1-150"),
+        (olem_proto::CODEX_TOTAL_INLINE_CAP_BYTES, ""),
+        (olem_proto::DSH_TOTAL_INLINE_CAP_BYTES, "?full"),
+    ] {
+        let mut files: Vec<_> = paths.iter().map(|p| format!("{p}{suffix}")).collect();
+        let mut end = [0; 6];
+        let session = format!("page-{cap}-{suffix}");
+        let mut pages = 0;
+        while !files.is_empty() {
+            pages += 1;
+            let response = engine
+                .explore_with_session(
+                    ExploreRequest {
+                        read_files: files.clone(),
+                        max_inline_bytes: Some(cap),
+                        economic_budget: true,
+                        ..Default::default()
+                    },
+                    Some(&session),
+                )
+                .await
+                .unwrap();
+            let text = crate::mcp::render_explore_mcp_text(&response);
+            assert!(text.len() <= cap);
+            let mut shown = 0;
+            let mut next = Vec::new();
+            for item in &response.results {
+                match item {
+                    ExploreResultItem::Slices { slices } => {
+                        for slice in slices {
+                            let id = paths.iter().position(|p| p == &slice.path).unwrap();
+                            assert!(!slice.cache_hit);
+                            assert_eq!(slice.start_line, end[id] + 1);
+                            assert!(slice.end_line >= slice.start_line);
+                            for line in slice.start_line..=slice.end_line {
+                                assert!(
+                                    slice
+                                        .content
+                                        .contains(&format!("item-{id}-{line:03}-content-entry"))
+                                );
+                            }
+                            end[id] = slice.end_line;
+                            shown += 1;
+                        }
+                    }
+                    ExploreResultItem::Note { text }
+                        if text.contains("continue with read_files=") =>
+                    {
+                        let (_, hint) = text.split_once("continue with read_files=").unwrap();
+                        next = serde_json::from_str(hint.strip_suffix(']').unwrap()).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                shown,
+                files.len(),
+                "cap={cap}, suffix={suffix}, page={pages}, last lines={end:?}"
+            );
+            assert!(pages <= 15, "last lines={end:?}");
+            files = next;
+        }
+        assert_eq!(end, [150; 6]);
+        if cap == olem_proto::CODEX_TOTAL_INLINE_CAP_BYTES {
+            assert_eq!(pages, 3);
+        }
+    }
+
+    let mixed = engine
+        .explore_with_session(
+            ExploreRequest {
+                queries: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "kind": "lexical", "pattern": "file0row030"
+                    }))
+                    .unwrap(),
+                ],
+                read_files: paths.clone(),
+                max_inline_bytes: Some(olem_proto::CODEX_TOTAL_INLINE_CAP_BYTES),
+                economic_budget: true,
+                ..Default::default()
+            },
+            Some("mixed"),
+        )
+        .await
+        .unwrap();
+    let text = crate::mcp::render_explore_mcp_text(&mixed);
+    assert!(text.len() <= olem_proto::CODEX_TOTAL_INLINE_CAP_BYTES);
+    let slices = mixed
+        .results
+        .iter()
+        .find_map(|r| match r {
+            ExploreResultItem::Slices { slices } => Some(slices),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(slices.len(), paths.len());
+    assert!(slices[0].content.contains("30|export function file0row030"));
+    let next = text
+        .lines()
+        .find_map(|l| l.split_once("continue with read_files="))
+        .unwrap()
+        .1;
+    let ranges: Vec<String> = serde_json::from_str(next.strip_suffix(']').unwrap()).unwrap();
+    let mut expected = Vec::new();
+    for s in slices {
+        if s.start_line > 1 {
+            expected.push(format!("{}:1-{}", s.path, s.start_line - 1));
+        }
+        expected.push(format!("{}:{}-150", s.path, s.end_line + 1));
+    }
+    assert_eq!(ranges, expected);
+}
+
+#[tokio::test]
+async fn batch_reads_make_progress_when_one_row_exceeds_an_equal_share() {
+    let dir = tempdir().unwrap();
+    let engine = OlemEngine::open(dir.path()).unwrap();
+    let mut files = vec!["a.txt:1-1".to_owned(), "b.txt:1-1".to_owned()];
+    for name in ["a.txt", "b.txt"] {
+        write_file(dir.path().join(name), &"value".repeat(240));
+    }
+    let mut shown = HashSet::new();
+    for _ in 0..2 {
+        let response = engine
+            .explore(ExploreRequest {
+                read_files: std::mem::take(&mut files),
+                max_inline_bytes: Some(2048),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(crate::mcp::render_explore_mcp_text(&response).len() <= 2048);
+        for item in response.results {
+            match item {
+                ExploreResultItem::Slices { slices } => {
+                    for slice in slices {
+                        assert!(shown.insert(slice.path));
+                        assert_eq!(slice.content, format!("1|{}", "value".repeat(240)));
+                    }
+                }
+                ExploreResultItem::Note { text } => {
+                    let hint = text.split_once("continue with read_files=").unwrap().1;
+                    files = serde_json::from_str(hint.strip_suffix(']').unwrap()).unwrap();
+                }
+                _ => panic!("{item:?}"),
+            }
+        }
+        assert_eq!(files.len() + shown.len(), 2);
+    }
+    assert_eq!(shown.len(), 2);
+}
+
+#[tokio::test]
+async fn oversized_source_line_reports_the_blocked_range_without_marking_it_read() {
+    let dir = tempdir().unwrap();
+    let engine = OlemEngine::open(dir.path()).unwrap();
+    let wide = "界".repeat(900);
+    write_file(
+        dir.path().join("wide.txt"),
+        &format!("one\n{wide}\nthree\n"),
+    );
+    write_file(dir.path().join("small.txt"), "ok\n");
+    let read = |files: &[&str], budget| {
+        engine.explore(ExploreRequest {
+            read_files: files.iter().map(|f| f.to_string()).collect(),
+            max_inline_bytes: Some(budget),
+            ..Default::default()
+        })
+    };
+    for files in [&["wide.txt:2-3"][..], &["wide.txt:2-3", "small.txt"]] {
+        let response = read(files, 2048).await.unwrap();
+        let text = crate::mcp::render_explore_mcp_text(&response);
+        assert_eq!(response.all_failed(), files.len() == 1, "{text}");
+        assert!(text.len() <= 2048 && text.contains("[Error] L2"), "{text}");
+        assert!(!text.contains("L0-L0"), "{text}");
+        assert!(text.contains(r#"read_files=["wide.txt:3-3"]"#), "{text}");
+        assert!(!text.contains("wide.txt:2-3"), "{text}");
+        if files.len() == 2 {
+            assert!(text.contains("1|ok"), "{text}");
+        }
+    }
+    let tail = read(&["wide.txt:3-3"], 2048).await.unwrap();
+    assert!(crate::mcp::render_explore_mcp_text(&tail).contains("3|three"));
+    let retry = read(&["wide.txt:2-2"], 4096).await.unwrap();
+    assert!(crate::mcp::render_explore_mcp_text(&retry).contains(&format!("2|{wide}")));
+
+    // The line fits alone, but there is no room for a continuation alongside it.
+    write_file(
+        dir.path().join("near.txt"),
+        &format!("{}\n{wide}\n", "x".repeat(1900)),
+    );
+    let near = read(&["near.txt:1-2"], 2048).await.unwrap();
+    let text = crate::mcp::render_explore_mcp_text(&near);
+    assert!(
+        text.contains(r#"read_files=["near.txt:1-1"]"#)
+            && text.contains(r#"read_files=["near.txt:2-2"]"#),
+        "{text}"
+    );
+}

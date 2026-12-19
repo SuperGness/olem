@@ -653,7 +653,7 @@ pub(super) fn merge_ranges(ranges: &mut Vec<(usize, usize)>, distance: usize, ma
 
 // Exclusions are sorted, disjoint, and inclusive. Stop at the last line
 // without constructing an exclusive upper bound for usize::MAX.
-fn for_each_gap(
+pub(super) fn for_each_gap(
     mut start: usize,
     end: usize,
     excluded: &[(usize, usize)],
@@ -962,7 +962,11 @@ fn find_definitions_elsewhere_batch(
     Ok(by_sym)
 }
 
-fn immediate_slice(path: String, total_lines: usize, content: String) -> FileSliceResult {
+pub(super) fn immediate_slice(
+    path: String,
+    total_lines: usize,
+    content: String,
+) -> FileSliceResult {
     FileSliceResult {
         path,
         total_lines,
