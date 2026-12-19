@@ -424,6 +424,33 @@ assert not Path(".venv").exists()
     );
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_python_chain_preserves_arguments_exit_status_and_caller_environment() {
+    let dir = project(&[(
+        "fail.py",
+        "import sys\nassert sys.argv[1:] == ['one & two', '']\nsys.exit(37)\n",
+    )]);
+    create_venvs(dir.path(), &[".venv"]);
+    for (command, expected) in [
+        (r#"python.exe fail.py "one & two" "" && exit /b 91"#, 37),
+        (
+            r#"python -V && if not "%VIRTUAL_ENV%"=="caller" exit /b 92"#,
+            0,
+        ),
+        (r#"python fail.py "one & two" "" || python -V"#, 0),
+    ] {
+        let req = VerifyRequest {
+            commands: vec![command.to_owned()],
+            client_env: [("VIRTUAL_ENV".into(), "caller".into())].into(),
+            ..Default::default()
+        };
+        let result = run_verify(dir.path(), &req, None).await.unwrap();
+        assert_eq!(result.exit_code, expected, "{command}: {}", result.output);
+        assert_eq!(result.passed, expected == 0, "{}", result.output);
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn explicit_commands_use_project_python_inside_the_snapshot() {

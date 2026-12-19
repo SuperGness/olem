@@ -2361,14 +2361,19 @@ fn format_windows_cmd_raw_arg(shell_cmd: &str) -> String {
     format!("\"{shell_cmd}\"")
 }
 
-fn build_sandboxed_command(spec: &SandboxSpec, shell_cmd: &str) -> Result<tokio::process::Command> {
+fn build_sandboxed_command(
+    spec: &SandboxSpec,
+    shell_cmd: &str,
+    target_dir: &Path,
+) -> Result<tokio::process::Command> {
     #[cfg(windows)]
     {
-        let _ = spec;
-        // cmd.exe /s /c strips the outer quotes and needs the inner quotes unchanged.
         let mut cmd = tokio::process::Command::new("cmd.exe");
+        apply_spec_env(&mut cmd, spec, target_dir);
+        let command = python::activate(spec, shell_cmd, &mut cmd)?;
+        // cmd.exe /s /c strips the outer quotes and needs the inner quotes unchanged.
         cmd.args(["/d", "/s", "/c"])
-            .raw_arg(format_windows_cmd_raw_arg(shell_cmd));
+            .raw_arg(format_windows_cmd_raw_arg(&command));
         olem_proto::configure_no_window_tokio(&mut cmd, true);
         Ok(cmd)
     }
@@ -2379,14 +2384,16 @@ fn build_sandboxed_command(spec: &SandboxSpec, shell_cmd: &str) -> Result<tokio:
         } else {
             "sh"
         };
-        build_sandboxed_argv_command(
+        let mut cmd = build_sandboxed_argv_command(
             spec,
             OsStr::new(shell),
             &[
                 "-c".into(),
                 wrap_unix_shell_pipefail(&python::activate(spec, shell_cmd)),
             ],
-        )
+        )?;
+        apply_spec_env(&mut cmd, spec, target_dir);
+        Ok(cmd)
     }
 }
 
@@ -2614,7 +2621,6 @@ pub(crate) async fn execute_command_unqueued(
     );
     execute_process_without_queue(
         spec,
-        build_sandboxed_command(spec, cmd_str)?,
         cmd_str,
         snap_path,
         canon_target_dir,
@@ -2625,7 +2631,6 @@ pub(crate) async fn execute_command_unqueued(
 
 async fn execute_process_without_queue(
     spec: &SandboxSpec,
-    mut proc_cmd: tokio::process::Command,
     label: &str,
     snap_path: &Path,
     canon_target_dir: &Path,
@@ -2646,10 +2651,7 @@ async fn execute_process_without_queue(
     if tokio::time::Instant::now() >= deadline {
         return Ok(timeout_result(Vec::new(), Vec::new()));
     }
-    apply_spec_env(&mut proc_cmd, spec, canon_target_dir);
-    #[cfg(windows)]
-    python::activate(spec, label, &mut proc_cmd)?;
-    let mut child = proc_cmd
+    let mut child = build_sandboxed_command(spec, label, canon_target_dir)?
         .current_dir(snap_path)
         .env("CARGO_TARGET_DIR", canon_target_dir)
         .env("CARGO_TERM_COLOR", "never")
@@ -6938,7 +6940,6 @@ mod tests {
         };
         execute_process_without_queue(
             &spec,
-            build_sandboxed_command(&spec, command).unwrap(),
             command,
             root,
             root,

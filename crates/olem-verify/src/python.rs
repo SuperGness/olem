@@ -674,7 +674,8 @@ fn is_program(word: &str, bin: &Path) -> bool {
     let path = literal_path(word);
     PROGRAMS.iter().any(|name| {
         let exe = executable(bin, name);
-        path == exe || (cfg!(windows) && word == quote_shell_arg(&exe.to_string_lossy()))
+        olem_proto::paths_eq_platform(&path, &exe)
+            || (cfg!(windows) && word == quote_shell_arg(&exe.to_string_lossy()))
     })
 }
 
@@ -704,17 +705,38 @@ pub(super) fn activate<'a>(spec: &SandboxSpec, command: &'a str) -> Cow<'a, str>
 }
 
 #[cfg(windows)]
-pub(super) fn activate(
+pub(super) fn activate<'a>(
     spec: &SandboxSpec,
-    command: &str,
+    command: &'a str,
     proc: &mut tokio::process::Command,
-) -> Result<()> {
-    let Some(bin) = shell_programs(command).into_iter().find_map(|r| {
-        spec.python_bins
-            .iter()
-            .find(|bin| is_program(&command[r.clone()], bin))
-    }) else {
-        return Ok(());
+) -> Result<Cow<'a, str>> {
+    let mut out = Cow::Borrowed(command);
+    if spec.python_bins.is_empty() {
+        return Ok(out);
+    }
+    let programs = cmd_programs(command);
+    let selected = |word: &str| spec.python_bins.iter().find(|bin| is_program(word, bin));
+    // cmd.exe has no per-command environment assignments. Keep shell operators
+    // in the original shell and forward the program's argv without a second
+    // shell parse. Only the child inherits the selected environment.
+    let [single] = programs.as_slice() else {
+        const LAUNCH: &str = concat!(
+            r#" -I -S -c "import os,subprocess,sys; "#,
+            "d=os.path.dirname(sys.argv[1]); os.environ['VIRTUAL_ENV']=os.path.dirname(d); ",
+            "os.environ['PATH']=d+os.pathsep+os.environ.get('PATH',''); ",
+            r#"sys.exit(subprocess.call(sys.argv[1:]))" "#,
+        );
+        for range in programs.into_iter().rev() {
+            if let Some(bin) = selected(&command[range.clone()]) {
+                let python = program(bin, "python");
+                out.to_mut()
+                    .insert_str(range.start, &format!("{python}{LAUNCH}"));
+            }
+        }
+        return Ok(out);
+    };
+    let Some(bin) = selected(&command[single.clone()]) else {
+        return Ok(out);
     };
     let path = spec
         .client_env
@@ -727,7 +749,7 @@ pub(super) fn activate(
         .with_context(|| format!("preparing Python PATH for {}", bin.display()))?;
     proc.env("VIRTUAL_ENV", bin.parent().unwrap())
         .env("PATH", path);
-    Ok(())
+    Ok(out)
 }
 
 #[cfg(test)]
