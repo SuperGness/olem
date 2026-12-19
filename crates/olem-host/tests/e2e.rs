@@ -1,9 +1,21 @@
-use olem_host::{DaemonClient, DaemonServer, OlemEngine};
+#[path = "../../test-support/process.rs"]
+mod isolated;
+use isolated::{rerun_with_env, run_process, test_process};
+
+#[path = "../../test-support/project.rs"]
+mod test_project;
+use test_project::write_file;
+
+mod common;
+
+use common::{git, start_daemon, stop_daemon};
+use olem_host::{DaemonClient, OlemEngine};
 use olem_proto::{
-    ApplyRequest, DaemonRequest, DaemonResponse, EditStatus, ExploreQuery, ExploreRequest,
-    ExploreResultItem, FileEdit, VerifyScope, VerifyStatus,
+    ApplyRequest, ApplyResponse, DaemonRequest, DaemonResponse, EditStatus, ExploreQuery,
+    ExploreRequest, ExploreResultItem, FileEdit, VerifyScope, VerifyStatus,
 };
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use tempfile::tempdir;
@@ -23,19 +35,334 @@ fn short_tempdir(prefix: &str) -> tempfile::TempDir {
     }
 }
 
+fn git_commit(root: &Path, identity: &str, message: &str) -> std::process::ExitStatus {
+    git(
+        root,
+        &[
+            "-c",
+            identity,
+            "-c",
+            "user.email=olem@example.invalid",
+            "commit",
+            "-qm",
+            message,
+        ],
+    )
+}
+
+fn add_worktree(root: &Path, linked: &Path, branch: &str) -> std::process::ExitStatus {
+    Command::new("git")
+        .args(["worktree", "add", "-q", "-b", branch])
+        .arg(linked)
+        .current_dir(root)
+        .status()
+        .unwrap()
+}
+
+fn write_cargo_package(root: &Path, name: &str) {
+    fs::write(
+        root.join("Cargo.toml"),
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+    )
+    .unwrap();
+}
+
+fn block(path: &str, target: &str, replacement: &str) -> FileEdit {
+    FileEdit::ReplaceBlocks {
+        rev: None,
+        path: path.into(),
+        blocks: vec![olem_proto::TextBlock {
+            target: target.into(),
+            replacement: replacement.into(),
+            start_line: None,
+            end_line: None,
+            replace_all: false,
+        }],
+    }
+}
+
+fn edit_request(root: &Path, edit: FileEdit) -> ApplyRequest {
+    ApplyRequest {
+        worktree_root: Some(root.to_owned()),
+        edits: vec![edit],
+        ..Default::default()
+    }
+}
+
+fn snapshot_id(response: &ApplyResponse, context: &str) -> String {
+    response
+        .verify_report
+        .as_ref()
+        .expect(context)
+        .input_snapshot_id
+        .clone()
+}
+
+fn rust_value_project(root: &Path, name: &str) {
+    fs::create_dir_all(root.join("tests")).unwrap();
+    assert!(git(root, &["init", "-q"]).success());
+    write_cargo_package(root, name);
+    write_file(root.join("src/lib.rs"), "pub fn value() -> u8 { 1 }\n");
+}
+
+fn full_rust_edit(root: &Path) -> ApplyRequest {
+    ApplyRequest {
+        verify: Some(VerifyScope::Full),
+        ..edit_request(root, block("src/lib.rs", "{ 1 }", "{ 2 }"))
+    }
+}
+
+fn increments_on_disk(file: impl AsRef<Path>) -> usize {
+    fs::read_to_string(file)
+        .unwrap()
+        .matches("count += 1;")
+        .count()
+}
+
+fn increment_count(file: &str) -> FileEdit {
+    block(
+        file,
+        "    let count = 1;",
+        "    let count = 1;\n    count += 1;",
+    )
+}
+
+const VALUE_SOURCE: &str = "exports.value = function value() { return 1; };\n";
+const COUNTER_SOURCE: &str =
+    "exports.value = function value() {\n    let count = 1;\n    return count;\n};\n";
+
+fn write_value_repo(root: &Path, source: &str) -> PathBuf {
+    fs::create_dir_all(root.join("src")).unwrap();
+    assert!(git(root, &["init", "-q"]).success());
+    let path = root.join("src/value.cjs");
+    fs::write(&path, source).unwrap();
+    path
+}
+
+fn node_project(dir: &Path, name: &str) -> PathBuf {
+    let root = dir.join("repo");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    assert!(git(&root, &["init", "-q"]).success());
+    fs::write(
+        root.join("package.json"),
+        format!("{{\"name\":\"{name}\",\"type\":\"commonjs\",\"version\":\"1.0.0\"}}\n"),
+    )
+    .unwrap();
+    root
+}
+
+fn write_slow_node_test(root: &Path, release: &Path, marker: Option<&str>) {
+    let flag = serde_json::to_string(&release.to_string_lossy()).unwrap();
+    let started = marker.map_or_else(String::new, |file| {
+        format!("fs.writeFileSync(__dirname + '/{file}', 'started');\n")
+    });
+    let test = format!(
+        "const test = require('node:test');\n\
+         const assert = require('node:assert/strict');\n\
+         const fs = require('node:fs');\n\
+         const {{ value }} = require('../src/value.cjs');\n\
+         test('value after release', async () => {{\n\
+             {started}const flag = {flag};\n\
+             const until = Date.now() + 15000;\n\
+             while (!fs.existsSync(flag) && Date.now() < until) {{\n\
+                 await new Promise(resolve => setTimeout(resolve, 25));\n\
+             }}\n\
+             assert.ok(fs.existsSync(flag));\n\
+             assert.equal(value(), 2);\n\
+         }});\n"
+    );
+    fs::write(root.join("tests/value.test.cjs"), test).unwrap();
+}
+
+async fn query_op(socket: &Path, op_id: &str) -> (bool, ApplyResponse) {
+    let request = DaemonRequest::GetOperation {
+        op_id: op_id.into(),
+    };
+    match DaemonClient::send(socket, &request).await.unwrap() {
+        DaemonResponse::Operation {
+            op_id: returned,
+            found: true,
+            in_progress,
+            response: Some(resp),
+        } if returned == op_id => (in_progress, resp),
+        other => panic!("unexpected GetOperation({op_id}) at {socket:?}: {other:?}"),
+    }
+}
+
+fn sqlite_command(db: &Path, sql: &str) -> std::process::ExitStatus {
+    Command::new(PY_BIN)
+        .args([
+            "-c",
+            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
+             c.execute(sys.argv[2]); c.commit(); c.close()",
+        ])
+        .arg(db)
+        .arg(sql)
+        .status()
+        .unwrap()
+}
+
+fn fail_kv_write(
+    db: &Path,
+    name: &str,
+    condition: &str,
+    message: &str,
+) -> std::process::ExitStatus {
+    sqlite_command(
+        db,
+        &format!(
+            "CREATE TRIGGER {name} BEFORE INSERT ON kv_store \
+             WHEN {condition} BEGIN SELECT RAISE(FAIL, '{message}'); END"
+        ),
+    )
+}
+
+fn fail_receipt_write(db_path: &Path) -> std::process::ExitStatus {
+    fail_kv_write(
+        db_path,
+        "fail_receipt",
+        "NEW.key GLOB 'op_fp:*'",
+        "injected receipt write failure",
+    )
+}
+
+async fn lock_sqlite_writer(
+    db: &Path,
+    locked: &Path,
+    release: &Path,
+    hold_secs: f64,
+    poll_secs: f64,
+    attempts: usize,
+) -> std::process::Child {
+    let child = Command::new(PY_BIN)
+        .args([
+            "-c",
+            r#"
+import pathlib, sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1])
+c.execute('BEGIN IMMEDIATE')
+pathlib.Path(sys.argv[2]).write_text('1')
+end = time.monotonic() + float(sys.argv[4])
+while not pathlib.Path(sys.argv[3]).exists() and time.monotonic() < end:
+    time.sleep(float(sys.argv[5]))
+c.commit()
+c.close()
+"#,
+        ])
+        .arg(db)
+        .arg(locked)
+        .arg(release)
+        .arg(hold_secs.to_string())
+        .arg(poll_secs.to_string())
+        .spawn()
+        .unwrap();
+    for _ in 0..attempts {
+        if locked.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    child
+}
+
+fn node_report(snapshot: &str, scope: VerifyScope, passed: bool) -> olem_proto::VerifyResponse {
+    olem_proto::VerifyResponse {
+        passed,
+        commands_succeeded: passed,
+        exit_code: if passed { 0 } else { 1 },
+        scope,
+        verified_scope: if passed {
+            match scope {
+                VerifyScope::Full => olem_proto::VerifiedCoverage::FullSuite,
+                VerifyScope::Affected => olem_proto::VerifiedCoverage::AffectedTargets,
+            }
+        } else {
+            olem_proto::VerifiedCoverage::Uncovered
+        },
+        toolchain: "node".into(),
+        executed_targets: vec!["node --test".into()],
+        executed_test_count: Some(1),
+        zero_tests_executed: false,
+        selection_rationale: String::new(),
+        uncovered_scope: vec![],
+        shell_checks: vec![],
+        raw_bytes: 0,
+        folded_bytes: 0,
+        output: String::new(),
+        spill_id: None,
+        input_snapshot_id: snapshot.into(),
+        plan_id: format!("plan-{scope:?}"),
+        sandbox_backend: "test".into(),
+        tainted_by_concurrent_edit: false,
+        workspace_cloned: true,
+        write_fenced: false,
+        network_isolated: false,
+        snapshot_isolated: true,
+        queue_wait_ms: 0,
+        duration_ms: 1,
+        diagnostic_snapshot: None,
+        mutation_report: None,
+        persistence_warning: None,
+        phase_timings: None,
+    }
+}
+
+#[tokio::test]
+async fn inherited_git_settings_cannot_switch_the_requested_worktree() {
+    if rerun_with_env(
+        inherited_git_settings_cannot_switch_the_requested_worktree,
+        &[
+            ("GIT_DIR", Some("../other/.git")),
+            ("GIT_WORK_TREE", Some("../other")),
+            ("GIT_INDEX_FILE", Some("../other/.git/index")),
+        ],
+    )
+    .await
+    {
+        return;
+    }
+    let base = tempdir().unwrap();
+    let [here, other] = ["here", "other"].map(|name| base.path().join(name));
+    for root in [&here, &other] {
+        fs::create_dir(root).unwrap();
+        assert!(git(root, &["init", "-q"]).success());
+    }
+    fs::write(other.join("other.txt"), "foreign").unwrap();
+    fs::write(here.join("selected.txt"), "local").unwrap();
+    fs::write(here.join(".env"), "LOCAL_TOKEN=private_value\n").unwrap();
+    fs::write(here.join(".gitignore"), ".env\n").unwrap();
+    let mut response = olem_graph::execute_explore(
+        &here,
+        &ExploreRequest {
+            queries: vec![ExploreQuery::Git {
+                args: "status --short".into(),
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    response.redacted_paths = vec![".env".into()];
+    let text = olem_host::mcp::render_explore_mcp_text_for_root(&response, Some(&here));
+    assert!(
+        text.contains("selected.txt") && !text.contains("other.txt"),
+        "{text}"
+    );
+    assert!(
+        text.contains("untracked, git-ignored") && !text.contains("private_value"),
+        "{text}"
+    );
+}
+
 #[tokio::test]
 async fn apply_with_inline_verify_affected_runs_in_single_call() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     fs::create_dir_all(root.join("src")).unwrap();
 
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"inline-verify-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .unwrap();
-    fs::write(root.join("src/lib.rs"), "pub mod calc;\n").unwrap();
-    fs::write(
+    write_cargo_package(root, "inline-verify-demo");
+    write_file(root.join("src/lib.rs"), "pub mod calc;\n");
+    write_file(
         root.join("src/calc.rs"),
         r#"pub fn double(x: i32) -> i32 {
     x + 1
@@ -50,8 +377,7 @@ mod tests {
     }
 }
 "#,
-    )
-    .unwrap();
+    );
 
     let engine = OlemEngine::open_with_db(root, root.join(".olem-data/olem.db")).unwrap();
 
@@ -124,15 +450,10 @@ mod tests {
 
 #[tokio::test]
 async fn dual_mcp_sessions_isolate_reads_and_mixed_explore_preserves_query_indices() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
     let dir = tempdir().unwrap();
     let root = dir.path().join("ws");
     fs::create_dir_all(root.join("src")).unwrap();
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
+    assert!(git(&root, &["init", "-q"]).success());
     fs::write(
         root.join("src/lib.rs"),
         "pub fn shared_service() -> i32 {\n    77\n}\n",
@@ -141,18 +462,7 @@ async fn dual_mcp_sessions_isolate_reads_and_mixed_explore_preserves_query_indic
 
     let sock = dir.path().join("iso.sock");
     let engine = OlemEngine::open(&root).unwrap();
-    let srv = DaemonServer::new(engine, sock.clone());
-    let srv_handle = tokio::spawn(async move { srv.serve().await });
-
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let srv_handle = start_daemon(engine, &sock, 10).await;
 
     // Attach two distinct MCP sessions (`mcp-A` and `mcp-B`) to the SAME daemon!
     for sid in ["mcp-A", "mcp-B"] {
@@ -272,8 +582,7 @@ async fn dual_mcp_sessions_isolate_reads_and_mixed_explore_preserves_query_indic
         "lexical query at index 1 must preserve query_index=1"
     );
 
-    let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
-    let _ = srv_handle.await.unwrap();
+    stop_daemon(&sock, srv_handle).await;
 }
 
 #[tokio::test]
@@ -285,17 +594,9 @@ async fn inline_verify_infra_failure_preserves_committed_edit_status_and_readonl
     let dir = tempdir().unwrap();
     let root = dir.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
+    assert!(git(&root, &["init", "-q"]).success());
 
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"dual-state-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .unwrap();
+    write_cargo_package(&root, "dual-state-demo");
     fs::write(root.join("src/lib.rs"), "pub fn val() -> i32 { 1 }\n").unwrap();
 
     // 1. Report #1 check: Opening a read-only OlemEngine MUST NOT touch or delete pending journals!
@@ -356,42 +657,31 @@ async fn workspace_reverse_dep_verify_and_explore_budget_defers_slice_without_fa
     let root = dir.path();
 
     // 1. Virtual Cargo workspace: `crates/core_lib` (with `src/calc/mod.rs`) depended on by `crates/consumer`!
-    fs::create_dir_all(root.join("crates/core_lib/src/calc")).unwrap();
-    fs::create_dir_all(root.join("crates/consumer/src")).unwrap();
-    fs::create_dir_all(root.join("crates/consumer/tests")).unwrap();
-
-    fs::write(
+    write_file(
         root.join("Cargo.toml"),
         "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core_lib\", \"crates/consumer\"]\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("crates/core_lib/Cargo.toml"),
         "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .unwrap();
-    fs::write(root.join("crates/core_lib/src/lib.rs"), "pub mod calc;\n").unwrap();
-    fs::write(
+    );
+    write_file(root.join("crates/core_lib/src/lib.rs"), "pub mod calc;\n");
+    write_file(
         root.join("crates/core_lib/src/calc/mod.rs"),
         "pub fn tax_rate() -> i64 { 25 }\n#[cfg(test)]\nmod tests { #[test] fn unit_ok() { assert_eq!(super::tax_rate(), 25); } }\n",
-    )
-    .unwrap();
-
-    fs::write(
+    );
+    write_file(
         root.join("crates/consumer/Cargo.toml"),
         "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ncore_lib = { path = \"../core_lib\" }\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("crates/consumer/src/main.rs"),
         "fn main() { println!(\"{}\", core_lib::calc::tax_rate()); }\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("crates/consumer/tests/integration_tax.rs"),
         "#[test]\nfn consumer_expects_old_tax_rate() {\n    assert_eq!(core_lib::calc::tax_rate(), 10);\n}\n",
-    )
-    .unwrap();
+    );
 
     let engine = OlemEngine::open_with_db(root, root.join(".olem-data/olem.db")).unwrap();
 
@@ -481,28 +771,35 @@ async fn workspace_reverse_dep_verify_and_explore_budget_defers_slice_without_fa
     engine.shutdown().await;
 }
 
-fn timeout_env_rwlock() -> &'static tokio::sync::RwLock<()> {
-    static LOCK: std::sync::OnceLock<tokio::sync::RwLock<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::RwLock::new(()))
-}
+const TIMEOUT: &str = "OLEM_DAEMON_CLIENT_TIMEOUT_SECS";
 
 #[tokio::test]
 async fn two_phase_apply_timeout_preserves_committed_op_id_precompact_isolates_sessions_and_ast_gc_bounds_rows()
  {
+    if let Some(dir) = std::env::var_os("OLEM_E2E_APPLY_DIR").map(PathBuf::from) {
+        let req = serde_json::from_slice(&fs::read(dir.join("apply.json")).unwrap()).unwrap();
+        let response =
+            DaemonClient::apply_two_phase(&dir.join("two-phase.sock"), &dir.join("ws"), req)
+                .await
+                .expect(
+                    "two-phase apply MUST return Ok(ApplyResponse) even when verify times out!",
+                );
+        fs::write(
+            dir.join("reply.json"),
+            serde_json::to_vec(&response).unwrap(),
+        )
+        .unwrap();
+        return;
+    }
     let dir = tempdir().unwrap();
     let root = dir.path().join("ws");
     fs::create_dir_all(root.join("src")).unwrap();
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
-    fs::write(
+    assert!(git(&root, &["init", "-q"]).success());
+    write_file(
         root.join("Cargo.toml"),
         "[workspace]\n[package]\nname = \"slow_verify_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("src/lib.rs"),
         r#"pub fn answer() -> i32 {
     1
@@ -517,56 +814,38 @@ mod tests {
     }
 }
 "#,
-    )
-    .unwrap();
+    );
 
     // 1. Pre-compile once so the 2.2s sleep is deterministic rather than cold Cargo compile jitter
     let sock = dir.path().join("two-phase.sock");
     let engine = OlemEngine::open(&root).unwrap();
-    let srv = DaemonServer::new(engine.clone(), sock.clone());
-    let srv_handle = tokio::spawn(async move { srv.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let srv_handle = start_daemon(engine.clone(), &sock, 10).await;
 
     // High #4: Client timeout = 1s while inline verify sleeps 2.2s!
     // Must return `Ok(ApplyResponse)` with `Committed` + `op_id` + `InfraError` (NOT a raw timeout error!)
     let apply_req = ApplyRequest {
-        worktree_root: Some(root.clone()),
         op_id: Some("op-timeout-test-1".into()),
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/lib.rs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "pub fn answer() -> i32 {\n    1\n}".into(),
-                replacement: "pub fn answer() -> i32 {\n    42\n}".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
         verify: Some(VerifyScope::Full),
-        best_effort: false,
+        ..edit_request(
+            &root,
+            block(
+                "src/lib.rs",
+                "pub fn answer() -> i32 {\n    1\n}",
+                "pub fn answer() -> i32 {\n    42\n}",
+            ),
+        )
     };
-    let timed_out_resp = {
-        let _env_guard = timeout_env_rwlock().write().await;
-        unsafe {
-            std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", "1");
-        }
-        let resp = DaemonClient::apply_two_phase(&sock, &root, apply_req.clone())
-            .await
-            .expect("two-phase apply MUST return Ok(ApplyResponse) even when verify times out!");
-        unsafe {
-            std::env::remove_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS");
-        }
-        resp
-    };
+    fs::write(
+        dir.path().join("apply.json"),
+        serde_json::to_vec(&apply_req).unwrap(),
+    )
+    .unwrap();
+    run_process(test_process(two_phase_apply_timeout_preserves_committed_op_id_precompact_isolates_sessions_and_ast_gc_bounds_rows)
+        .env(TIMEOUT, "1")
+        .env("OLEM_E2E_APPLY_DIR", dir.path()))
+        .await;
+    let timed_out_resp: ApplyResponse =
+        serde_json::from_slice(&fs::read(dir.path().join("reply.json")).unwrap()).unwrap();
     assert_eq!(timed_out_resp.edit_status, EditStatus::Committed);
     assert_eq!(timed_out_resp.verify_status, VerifyStatus::InfraError);
     assert_eq!(timed_out_resp.op_id.as_deref(), Some("op-timeout-test-1"));
@@ -577,7 +856,6 @@ mod tests {
             .contains("42")
     );
 
-    let _env_read_guard = timeout_env_rwlock().read().await;
     // Querying `GetOperation` returns the committed record
     let DaemonResponse::Operation {
         found, response, ..
@@ -708,78 +986,52 @@ mod tests {
     assert!(gc.evicted_rows >= 8);
     assert!(gc.total_bytes > 0);
 
-    let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
-    let _ = srv_handle.await.unwrap();
+    stop_daemon(&sock, srv_handle).await;
 }
 
 #[tokio::test]
 async fn apply_scope_upgrade_from_affected_to_full_reruns_full_verification() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
     let dir = tempdir().unwrap();
     let root = dir.path().join("scope-upgrade-repo");
     fs::create_dir_all(root.join("crates/a/src")).unwrap();
     fs::create_dir_all(root.join("crates/b/src")).unwrap();
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
-    fs::write(
+    assert!(git(&root, &["init", "-q"]).success());
+    write_file(
         root.join("Cargo.toml"),
         "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\nresolver = \"2\"\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("crates/a/Cargo.toml"),
         "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("crates/a/src/lib.rs"),
         "pub fn alpha() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn alpha_ok() { assert_eq!(super::alpha(), 2); }\n}\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("crates/b/Cargo.toml"),
         "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("crates/b/src/lib.rs"),
         "#[cfg(test)]\nmod tests {\n    #[test]\n    fn unrelated_crate_fails() { assert_eq!(1, 2); }\n}\n",
-    )
-    .unwrap();
+    );
 
     let engine = OlemEngine::open(&root).unwrap();
     let sock = dir.path().join("scope-upgrade.sock");
-    let srv = DaemonServer::new(engine.clone(), sock.clone());
-    let srv_handle = tokio::spawn(async move { srv.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let srv_handle = start_daemon(engine.clone(), &sock, 20).await;
 
     let req_affected = ApplyRequest {
-        worktree_root: Some(root.clone()),
         op_id: Some("op-scope-upgrade-1".into()),
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "crates/a/src/lib.rs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "pub fn alpha() -> i32 { 1 }".into(),
-                replacement: "pub fn alpha() -> i32 { 2 }".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
         verify: Some(VerifyScope::Affected),
-        best_effort: false,
+        ..edit_request(
+            &root,
+            block(
+                "crates/a/src/lib.rs",
+                "pub fn alpha() -> i32 { 1 }",
+                "pub fn alpha() -> i32 { 2 }",
+            ),
+        )
     };
 
     let first = DaemonClient::apply_two_phase(&sock, &root, req_affected.clone())
@@ -810,36 +1062,20 @@ async fn apply_scope_upgrade_from_affected_to_full_reruns_full_verification() {
         Some(VerifyScope::Full)
     );
 
-    let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
-    let _ = srv_handle.await.unwrap();
+    stop_daemon(&sock, srv_handle).await;
 }
 
 #[tokio::test]
 async fn post_edit_cross_session_first_read_returns_body_not_false_cache_hit() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
     let dir = tempdir().unwrap();
     let root = dir.path().join("cross-session-read-repo");
     fs::create_dir_all(root.join("src")).unwrap();
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
+    assert!(git(&root, &["init", "-q"]).success());
     fs::write(root.join("src/lib.rs"), "pub fn kept() -> i32 { 1 }\n").unwrap();
 
     let engine = OlemEngine::open(&root).unwrap();
     let sock = dir.path().join("cross-session.sock");
-    let srv = DaemonServer::new(engine.clone(), sock.clone());
-    let srv_handle = tokio::spawn(async move { srv.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let srv_handle = start_daemon(engine.clone(), &sock, 20).await;
 
     // Session A edits `src/lib.rs` via apply
     let apply_resp = DaemonClient::apply_two_phase(
@@ -910,26 +1146,16 @@ async fn post_edit_cross_session_first_read_returns_body_not_false_cache_hit() {
     };
     assert!(b2[0].cache_hit, "Session B second read should hit cache");
 
-    let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
-    let _ = srv_handle.await.unwrap();
+    stop_daemon(&sock, srv_handle).await;
 }
 
 #[tokio::test]
 async fn two_phase_timeout_persists_completed_verify_status_when_background_finishes() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
     let dir = tempdir().unwrap();
     let root = dir.path().join("timeout-bg-repo");
     fs::create_dir_all(root.join("src")).unwrap();
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"timeout_bg_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .unwrap();
+    assert!(git(&root, &["init", "-q"]).success());
+    write_cargo_package(&root, "timeout_bg_demo");
     fs::write(
         root.join("src/lib.rs"),
         "pub fn slow_val() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn slow_ok() {\n        std::thread::sleep(std::time::Duration::from_millis(450));\n        assert_eq!(super::slow_val(), 2);\n    }\n}\n",
@@ -938,34 +1164,19 @@ async fn two_phase_timeout_persists_completed_verify_status_when_background_fini
 
     let engine = OlemEngine::open(&root).unwrap();
     let sock = dir.path().join("timeout-bg.sock");
-    let srv = DaemonServer::new(engine.clone(), sock.clone());
-    let srv_handle = tokio::spawn(async move { srv.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let srv_handle = start_daemon(engine.clone(), &sock, 20).await;
 
     let apply_req = ApplyRequest {
-        worktree_root: Some(root.clone()),
         op_id: Some("op-timeout-bg-1".into()),
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/lib.rs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "pub fn slow_val() -> i32 { 1 }".into(),
-                replacement: "pub fn slow_val() -> i32 { 2 }".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
         verify: Some(VerifyScope::Full),
-        best_effort: false,
+        ..edit_request(
+            &root,
+            block(
+                "src/lib.rs",
+                "pub fn slow_val() -> i32 { 1 }",
+                "pub fn slow_val() -> i32 { 2 }",
+            ),
+        )
     };
 
     // Phase 1 commit followed by a client-side Verify request that disconnects after 80ms
@@ -1033,77 +1244,31 @@ async fn two_phase_timeout_persists_completed_verify_status_when_background_fini
         Some(VerifyScope::Full)
     );
 
-    let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
-    let _ = srv_handle.await.unwrap();
+    stop_daemon(&sock, srv_handle).await;
 }
 
 #[tokio::test]
 async fn apply_re_verifies_when_integration_test_changes_while_reusing_committed_edit() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
     let dir = tempdir().unwrap();
     let root = dir.path().join("verify-freshness-repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::create_dir_all(root.join("tests")).unwrap();
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"verify_freshness_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .unwrap();
-    fs::write(root.join("src/lib.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
-    fs::write(
+    rust_value_project(&root, "verify_freshness_demo");
+    write_file(
         root.join("tests/checkout.rs"),
         "#[test] fn checks_edited_value() { assert_eq!(verify_freshness_demo::value(), 2); }\n",
-    )
-    .unwrap();
+    );
 
     let engine = OlemEngine::open(&root).unwrap();
     let sock = dir.path().join("verify-freshness.sock");
-    let srv = DaemonServer::new(engine.clone(), sock.clone());
-    let srv_handle = tokio::spawn(async move { srv.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let srv_handle = start_daemon(engine.clone(), &sock, 20).await;
 
-    let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
-        op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/lib.rs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "{ 1 }".into(),
-                replacement: "{ 2 }".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: Some(VerifyScope::Full),
-        best_effort: false,
-    };
+    let req = full_rust_edit(&root);
 
     let first = DaemonClient::apply_two_phase(&sock, &root, req.clone())
         .await
         .unwrap();
     assert_eq!(first.edit_status, EditStatus::Committed);
     assert_eq!(first.verify_status, VerifyStatus::Passed);
-    let first_snap = first
-        .verify_report
-        .as_ref()
-        .expect("first verify_report")
-        .input_snapshot_id
-        .clone();
+    let first_snap = snapshot_id(&first, "first verify_report");
 
     // Modify ONLY the integration test file (leaving `src/lib.rs` unchanged!)
     fs::write(
@@ -1123,19 +1288,13 @@ async fn apply_re_verifies_when_integration_test_changes_while_reusing_committed
         VerifyStatus::Failed,
         "test file change must invalidate previous verify report and fail: {retry:?}"
     );
-    let retry_snap = retry
-        .verify_report
-        .as_ref()
-        .expect("retry verify_report")
-        .input_snapshot_id
-        .clone();
+    let retry_snap = snapshot_id(&retry, "retry verify_report");
     assert_ne!(
         first_snap, retry_snap,
         "re-verified snapshot id must reflect updated test file"
     );
 
-    let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
-    let _ = srv_handle.await.unwrap();
+    stop_daemon(&sock, srv_handle).await;
 }
 
 #[tokio::test]
@@ -1143,22 +1302,16 @@ async fn ts_disk_cache_upgrade_invalidates_stale_pre_v2_sqlite_snapshot() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("ts-upgrade-repo");
     fs::create_dir_all(&root).unwrap();
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
-    fs::write(
+    assert!(git(&root, &["init", "-q"]).success());
+    write_file(
         root.join("tsconfig.json"),
         r#"{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext","noEmit":true,"types":[]}}"#,
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("main.cts"),
         "import { p } from \"./cost.cjs\";\nexport function total() { return p(); }\n",
-    )
-    .unwrap();
-    fs::write(root.join("cost.cts"), "export function p() { return 2; }\n").unwrap();
+    );
+    write_file(root.join("cost.cts"), "export function p() { return 2; }\n");
 
     let engine = OlemEngine::open(&root).unwrap();
     let wt_id = engine.repo.worktree_id.clone();
@@ -1219,26 +1372,11 @@ async fn ts_disk_cache_upgrade_invalidates_stale_pre_v2_sqlite_snapshot() {
 async fn apply_re_verifies_when_only_script_exec_mode_changes() {
     use std::os::unix::fs::PermissionsExt;
 
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     let dir = tempdir().unwrap();
     let root = dir.path().join("verify-mode-repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::create_dir_all(root.join("tests")).unwrap();
-    fs::create_dir_all(root.join("scripts")).unwrap();
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"verify_mode_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .unwrap();
-    fs::write(root.join("src/lib.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
+    rust_value_project(&root, "verify_mode_demo");
     let script = root.join("scripts/run-check.sh");
-    fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    write_file(script.clone(), "#!/bin/sh\nexit 0\n");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(
         root.join("tests/script_gate.rs"),
@@ -1255,47 +1393,16 @@ async fn apply_re_verifies_when_only_script_exec_mode_changes() {
 
     let engine = OlemEngine::open(&root).unwrap();
     let sock = dir.path().join("verify-mode.sock");
-    let srv = DaemonServer::new(engine.clone(), sock.clone());
-    let srv_handle = tokio::spawn(async move { srv.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let srv_handle = start_daemon(engine.clone(), &sock, 20).await;
 
-    let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
-        op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/lib.rs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "{ 1 }".into(),
-                replacement: "{ 2 }".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: Some(VerifyScope::Full),
-        best_effort: false,
-    };
+    let req = full_rust_edit(&root);
 
     let first = DaemonClient::apply_two_phase(&sock, &root, req.clone())
         .await
         .unwrap();
     assert_eq!(first.edit_status, EditStatus::Committed);
     assert_eq!(first.verify_status, VerifyStatus::Passed);
-    let first_snap = first
-        .verify_report
-        .as_ref()
-        .expect("first verify_report")
-        .input_snapshot_id
-        .clone();
+    let first_snap = snapshot_id(&first, "first verify_report");
 
     // Change ONLY the script's executable bit (0755 -> 0644), leaving all file contents identical!
     fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
@@ -1310,12 +1417,7 @@ async fn apply_re_verifies_when_only_script_exec_mode_changes() {
         VerifyStatus::Failed,
         "chmod 0755 -> 0644 must invalidate previous passed snapshot and fail: {retry:?}"
     );
-    let retry_snap = retry
-        .verify_report
-        .as_ref()
-        .expect("retry verify_report")
-        .input_snapshot_id
-        .clone();
+    let retry_snap = snapshot_id(&retry, "retry verify_report");
     assert_ne!(
         first_snap, retry_snap,
         "snapshot id must change when file permission bits change"
@@ -1338,14 +1440,11 @@ async fn apply_re_verifies_when_only_script_exec_mode_changes() {
         "repeated apply snapshot id must match standalone verify snapshot id"
     );
 
-    let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
-    let _ = srv_handle.await.unwrap();
+    stop_daemon(&sock, srv_handle).await;
 }
 
 #[tokio::test]
 async fn apply_full_pass_does_not_mask_affected_failure_under_cargo_feature_unification() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     let dir = tempdir().unwrap();
     let root = dir.path().join("scope-feature-unification-repo");
     for sub in [
@@ -1355,77 +1454,50 @@ async fn apply_full_pass_does_not_mask_affected_failure_under_cargo_feature_unif
     ] {
         fs::create_dir_all(root.join(sub)).unwrap();
     }
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
-    fs::write(
+    assert!(git(&root, &["init", "-q"]).success());
+    write_file(
         root.join("Cargo.toml"),
         "[workspace]\nmembers = [\"crates/provider\", \"crates/client\", \"crates/enabler\"]\nresolver = \"3\"\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("crates/provider/Cargo.toml"),
         "[package]\nname = \"scope_provider\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nspecial = []\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("crates/provider/src/lib.rs"),
         "#[cfg(feature = \"special\")]\npub fn amount() -> u8 { 7 }\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("crates/client/Cargo.toml"),
         "[package]\nname = \"scope_client\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nscope_provider = { path = \"../provider\" }\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("crates/client/src/lib.rs"),
         "pub fn value() -> u8 { 1 }\n#[test]\nfn check_value() { assert!(value() > 0); }\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("crates/enabler/Cargo.toml"),
         "[package]\nname = \"scope_enabler\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nscope_provider = { path = \"../provider\", features = [\"special\"] }\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("crates/enabler/src/lib.rs"),
         "pub fn enable() -> u8 { scope_provider::amount() }\n",
-    )
-    .unwrap();
+    );
 
     let engine = OlemEngine::open(&root).unwrap();
     let sock = dir.path().join("scope-feature-unification.sock");
-    let srv = DaemonServer::new(engine.clone(), sock.clone());
-    let srv_handle = tokio::spawn(async move { srv.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let srv_handle = start_daemon(engine.clone(), &sock, 20).await;
 
     let base_req = ApplyRequest {
-        worktree_root: Some(root.clone()),
-        op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "crates/client/src/lib.rs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "{ 1 }".into(),
-                replacement: "{ scope_provider::amount() }".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
         verify: Some(VerifyScope::Full),
-        best_effort: false,
+        ..edit_request(
+            &root,
+            block(
+                "crates/client/src/lib.rs",
+                "{ 1 }",
+                "{ scope_provider::amount() }",
+            ),
+        )
     };
 
     // 1. Full workspace verification passes because `scope_enabler` enables `scope_provider/special`.
@@ -1467,133 +1539,70 @@ async fn apply_full_pass_does_not_mask_affected_failure_under_cargo_feature_unif
     assert_eq!(report.scope, VerifyScope::Affected);
     assert!(!report.plan_id.is_empty());
 
-    let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
-    let _ = srv_handle.await.unwrap();
+    stop_daemon(&sock, srv_handle).await;
 }
 
-struct EnvRestoreGuard {
-    saved: Vec<(String, Option<String>)>,
-}
-
-impl EnvRestoreGuard {
-    fn capture(keys: &[&str]) -> Self {
-        let saved = keys
-            .iter()
-            .map(|&k| (k.to_string(), std::env::var(k).ok()))
-            .collect();
-        Self { saved }
+async fn initial_profile_pass(root: &Path, socket: &str) -> Option<ApplyResponse> {
+    let dir = root.parent().unwrap();
+    let initial = dir.join("first.json");
+    if std::env::var("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS").unwrap() == "false" {
+        return Some(serde_json::from_slice(&fs::read(initial).unwrap()).unwrap());
     }
+    let engine = OlemEngine::open(root).unwrap();
+    let sock = dir.join(socket);
+    let handle = start_daemon(engine.clone(), &sock, 20).await;
+    let first = DaemonClient::apply_two_phase(&sock, root, full_rust_edit(root))
+        .await
+        .unwrap();
+    assert_eq!(first.edit_status, EditStatus::Committed);
+    assert_eq!(first.verify_status, VerifyStatus::Passed);
+    stop_daemon(&sock, handle).await;
+    engine.shutdown().await;
+    fs::write(initial, serde_json::to_vec(&first).unwrap()).unwrap();
+    None
 }
 
-impl Drop for EnvRestoreGuard {
-    fn drop(&mut self) {
-        for (k, v) in &self.saved {
-            unsafe {
-                match v {
-                    Some(val) => std::env::set_var(k, val),
-                    None => std::env::remove_var(k),
-                }
-            }
+async fn run_profiles(test: impl FnOnce() + Copy, root: &Path, timeouts: Option<[&str; 2]>) {
+    for (i, profile) in ["true", "false"].iter().enumerate() {
+        let mut cmd = test_process(test);
+        cmd.env("OLEM_E2E_PROFILE_REPO", root)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS", profile);
+        if let Some(seconds) = timeouts {
+            cmd.env(TIMEOUT, seconds[i]);
         }
+        run_process(&mut cmd).await;
     }
 }
 
 #[tokio::test]
 async fn apply_re_verifies_after_daemon_restart_when_verify_environment_changes() {
-    let _env_write_guard = timeout_env_rwlock().write().await;
-    let _restore = EnvRestoreGuard::capture(&[
-        "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS",
-        "RUSTFLAGS",
-        "CARGO_ENCODED_RUSTFLAGS",
-    ]);
-
-    let dir = tempdir().unwrap();
-    let root = dir.path().join("env-profile-restart-repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::create_dir_all(root.join("tests")).unwrap();
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"env_profile_restart_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .unwrap();
-    fs::write(root.join("src/lib.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
-    fs::write(
-        root.join("tests/profile.rs"),
-        "#[test]\nfn debug_checks_enabled() { assert!(cfg!(debug_assertions), \"debug_assertions disabled\"); }\n",
-    )
-    .unwrap();
-
-    unsafe {
-        std::env::remove_var("RUSTFLAGS");
-        std::env::remove_var("CARGO_ENCODED_RUSTFLAGS");
-        std::env::set_var("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS", "true");
-    }
-
-    let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
-        op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/lib.rs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "{ 1 }".into(),
-                replacement: "{ 2 }".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: Some(VerifyScope::Full),
-        best_effort: false,
+    let Some(root) = std::env::var_os("OLEM_E2E_PROFILE_REPO").map(PathBuf::from) else {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("env-profile-restart-repo");
+        rust_value_project(&root, "env_profile_restart_demo");
+        write_file(
+            root.join("tests/profile.rs"),
+            "#[test]\nfn debug_checks_enabled() { assert!(cfg!(debug_assertions), \"debug_assertions disabled\"); }\n",
+        );
+        run_profiles(
+            apply_re_verifies_after_daemon_restart_when_verify_environment_changes,
+            &root,
+            None,
+        )
+        .await;
+        return;
     };
-
-    let engine_a = OlemEngine::open(&root).unwrap();
-    let sock_a = dir.path().join("env-restart-a.sock");
-    let srv_a = DaemonServer::new(engine_a.clone(), sock_a.clone());
-    let handle_a = tokio::spawn(async move { srv_a.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock_a, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-
-    let first = DaemonClient::apply_two_phase(&sock_a, &root, req.clone())
-        .await
-        .unwrap();
-    assert_eq!(first.edit_status, EditStatus::Committed);
-    assert_eq!(first.verify_status, VerifyStatus::Passed);
-    let _ = DaemonClient::send(&sock_a, &DaemonRequest::Shutdown).await;
-    let _ = handle_a.await.unwrap();
-    engine_a.shutdown().await;
-
-    // Flip profile env and restart daemon (fresh OlemEngine instance backed by same SQLite DB)
-    unsafe {
-        std::env::set_var("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS", "false");
-    }
+    let dir = root.parent().unwrap();
+    let Some(first) = initial_profile_pass(&root, "env-restart-a.sock").await else {
+        return;
+    };
     let engine_b = OlemEngine::open(&root).unwrap();
-    let sock_b = dir.path().join("env-restart-b.sock");
-    let srv_b = DaemonServer::new(engine_b.clone(), sock_b.clone());
-    let handle_b = tokio::spawn(async move { srv_b.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock_b, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let sock_b = dir.join("env-restart-b.sock");
+    let handle_b = start_daemon(engine_b.clone(), &sock_b, 20).await;
 
-    let mut retry_req = req;
+    let mut retry_req = full_rust_edit(&root);
     retry_req.op_id = first.op_id.clone();
     let repeated = DaemonClient::apply_two_phase(&sock_b, &root, retry_req)
         .await
@@ -1609,8 +1618,7 @@ async fn apply_re_verifies_after_daemon_restart_when_verify_environment_changes(
         "retry after daemon restart with changed Cargo env must re-verify and fail: {repeated:?}"
     );
 
-    let _ = DaemonClient::send(&sock_b, &DaemonRequest::Shutdown).await;
-    let _ = handle_b.await.unwrap();
+    stop_daemon(&sock_b, handle_b).await;
     engine_b.shutdown().await;
 }
 
@@ -1619,104 +1627,64 @@ async fn apply_re_verifies_after_daemon_restart_when_verify_environment_changes(
 async fn apply_retry_after_snapshot_change_skips_worktree_metadata_probe() {
     use std::os::unix::fs::PermissionsExt;
 
-    let _env_write_guard = timeout_env_rwlock().write().await;
-    let _restore = EnvRestoreGuard::capture(&[
-        "PATH",
-        "OLEM_TEST_CARGO_BIN",
-        "OLEM_TEST_CARGO_TRACE",
-        "OLEM_TEST_WORKTREE",
-    ]);
+    let Some(dir) = std::env::var_os("OLEM_E2E_CARGO_DIR").map(PathBuf::from) else {
+        let which_out = Command::new("which").arg("cargo").output().unwrap();
+        assert!(which_out.status.success());
+        let real_cargo = String::from_utf8_lossy(&which_out.stdout)
+            .trim()
+            .to_string();
 
-    let which_out = Command::new("which").arg("cargo").output().unwrap();
-    assert!(which_out.status.success());
-    let real_cargo = String::from_utf8_lossy(&which_out.stdout)
-        .trim()
-        .to_string();
-
-    let dir = tempdir().unwrap();
-    let tool_dir = dir.path().join("bin");
-    fs::create_dir_all(&tool_dir).unwrap();
-    let trace = dir.path().join("cargo_trace.txt");
-    let wrapper = tool_dir.join("cargo");
-    fs::write(
-        &wrapper,
-        concat!(
-            "#!/bin/sh\n",
-            "if [ \"$1\" = metadata ]; then\n",
-            "  if [ \"$PWD\" = \"$OLEM_TEST_WORKTREE\" ]; then\n",
-            "    printf 'metadata:worktree\\n' >> \"$OLEM_TEST_CARGO_TRACE\"\n",
-            "  else\n",
-            "    printf 'metadata:snapshot\\n' >> \"$OLEM_TEST_CARGO_TRACE\"\n",
-            "  fi\n",
-            "elif [ \"$1\" = test ]; then\n",
-            "  printf 'test\\n' >> \"$OLEM_TEST_CARGO_TRACE\"\n",
-            "fi\n",
-            "exec \"$OLEM_TEST_CARGO_BIN\" \"$@\"\n",
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let root = dir.path().join("meta-probe-repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::create_dir_all(root.join("tests")).unwrap();
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .status()
+        let dir = tempdir().unwrap();
+        let tool_dir = dir.path().join("bin");
+        fs::create_dir_all(&tool_dir).unwrap();
+        let trace = dir.path().join("cargo_trace.txt");
+        let wrapper = tool_dir.join("cargo");
+        fs::write(
+            &wrapper,
+            concat!(
+                "#!/bin/sh\n",
+                "if [ \"$1\" = metadata ]; then\n",
+                "  if [ \"$PWD\" = \"$OLEM_TEST_WORKTREE\" ]; then\n",
+                "    printf 'metadata:worktree\\n' >> \"$OLEM_TEST_CARGO_TRACE\"\n",
+                "  else\n",
+                "    printf 'metadata:snapshot\\n' >> \"$OLEM_TEST_CARGO_TRACE\"\n",
+                "  fi\n",
+                "elif [ \"$1\" = test ]; then\n",
+                "  printf 'test\\n' >> \"$OLEM_TEST_CARGO_TRACE\"\n",
+                "fi\n",
+                "exec \"$OLEM_TEST_CARGO_BIN\" \"$@\"\n",
+            ),
+        )
         .unwrap();
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"meta_probe_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .unwrap();
-    fs::write(root.join("src/lib.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
-    fs::write(
-        root.join("tests/result.rs"),
-        "#[test]\nfn valid_result() { assert!(meta_probe_demo::value() > 0); }\n",
-    )
-    .unwrap();
-    let canon_root = fs::canonicalize(&root).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let orig_path = std::env::var("PATH").unwrap_or_default();
-    unsafe {
-        std::env::set_var("PATH", format!("{}:{orig_path}", tool_dir.display()));
-        std::env::set_var("OLEM_TEST_CARGO_BIN", &real_cargo);
-        std::env::set_var("OLEM_TEST_CARGO_TRACE", &trace);
-        std::env::set_var("OLEM_TEST_WORKTREE", &canon_root);
-    }
+        let root = dir.path().join("meta-probe-repo");
+        rust_value_project(&root, "meta_probe_demo");
+        write_file(
+            root.join("tests/result.rs"),
+            "#[test]\nfn valid_result() { assert!(meta_probe_demo::value() > 0); }\n",
+        );
+        let canon_root = fs::canonicalize(&root).unwrap();
 
-    let engine = OlemEngine::open(&root).unwrap();
-    let sock = dir.path().join("meta-probe.sock");
-    let srv = DaemonServer::new(engine.clone(), sock.clone());
-    let srv_handle = tokio::spawn(async move { srv.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-
-    let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
-        op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/lib.rs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "{ 1 }".into(),
-                replacement: "{ 2 }".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: Some(VerifyScope::Full),
-        best_effort: false,
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        run_process(
+            test_process(apply_retry_after_snapshot_change_skips_worktree_metadata_probe)
+                .env("OLEM_E2E_CARGO_DIR", dir.path())
+                .env("PATH", format!("{}:{orig_path}", tool_dir.display()))
+                .env("OLEM_TEST_CARGO_BIN", real_cargo)
+                .env("OLEM_TEST_CARGO_TRACE", trace)
+                .env("OLEM_TEST_WORKTREE", canon_root),
+        )
+        .await;
+        return;
     };
+    let root = dir.join("meta-probe-repo");
+    let trace = dir.join("cargo_trace.txt");
+    let engine = OlemEngine::open(&root).unwrap();
+    let sock = dir.join("meta-probe.sock");
+    let srv_handle = start_daemon(engine.clone(), &sock, 20).await;
+
+    let req = full_rust_edit(&root);
 
     fs::write(&trace, "").unwrap();
     let first = DaemonClient::apply_two_phase(&sock, &root, req.clone())
@@ -1788,117 +1756,44 @@ async fn apply_retry_after_snapshot_change_skips_worktree_metadata_probe() {
         "manifest-changed retry must still run cargo test, got: {manifest_calls:?}"
     );
 
-    let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
-    let _ = srv_handle.await.unwrap();
+    stop_daemon(&sock, srv_handle).await;
     engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn re_verify_timeout_marks_operation_in_progress_and_invalidates_stale_pass() {
-    let _env_write_guard = timeout_env_rwlock().write().await;
-    let _restore = EnvRestoreGuard::capture(&[
-        "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS",
-        "OLEM_DAEMON_CLIENT_TIMEOUT_SECS",
-        "RUSTFLAGS",
-        "CARGO_ENCODED_RUSTFLAGS",
-    ]);
-
-    let dir = tempdir().unwrap();
-    let root = dir.path().join("reverify-status-repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::create_dir_all(root.join("tests")).unwrap();
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"reverify_status_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .unwrap();
-    fs::write(root.join("src/lib.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
-    fs::write(
-        root.join("tests/slow_recheck.rs"),
-        concat!(
-            "#[test]\n",
-            "fn check_profile() {\n",
-            "    if !cfg!(debug_assertions) {\n",
-            "        std::thread::sleep(std::time::Duration::from_secs(3));\n",
-            "        panic!(\"debug assertions disabled\");\n",
-            "    }\n",
-            "}\n",
-        ),
-    )
-    .unwrap();
-
-    unsafe {
-        std::env::remove_var("RUSTFLAGS");
-        std::env::remove_var("CARGO_ENCODED_RUSTFLAGS");
-        std::env::set_var("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS", "true");
-        std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", "15");
-    }
-
-    let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
-        op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/lib.rs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "{ 1 }".into(),
-                replacement: "{ 2 }".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: Some(VerifyScope::Full),
-        best_effort: false,
+    let Some(root) = std::env::var_os("OLEM_E2E_PROFILE_REPO").map(PathBuf::from) else {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("reverify-status-repo");
+        rust_value_project(&root, "reverify_status_demo");
+        write_file(
+            root.join("tests/slow_recheck.rs"),
+            concat!(
+                "#[test]\n",
+                "fn check_profile() {\n",
+                "    if !cfg!(debug_assertions) {\n",
+                "        std::thread::sleep(std::time::Duration::from_secs(3));\n",
+                "        panic!(\"debug assertions disabled\");\n",
+                "    }\n",
+                "}\n",
+            ),
+        );
+        run_profiles(
+            re_verify_timeout_marks_operation_in_progress_and_invalidates_stale_pass,
+            &root,
+            Some(["15", "1"]),
+        )
+        .await;
+        return;
     };
-
-    let engine_a = OlemEngine::open(&root).unwrap();
-    let sock_a = dir.path().join("reverify-a.sock");
-    let srv_a = DaemonServer::new(engine_a.clone(), sock_a.clone());
-    let handle_a = tokio::spawn(async move { srv_a.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock_a, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-
-    let first = DaemonClient::apply_two_phase(&sock_a, &root, req.clone())
-        .await
-        .unwrap();
-    assert_eq!(first.edit_status, EditStatus::Committed);
-    assert_eq!(first.verify_status, VerifyStatus::Passed);
+    let dir = root.parent().unwrap();
+    let Some(first) = initial_profile_pass(&root, "reverify-a.sock").await else {
+        return;
+    };
     let op_id = first.op_id.clone().expect("op_id");
-    let _ = DaemonClient::send(&sock_a, &DaemonRequest::Shutdown).await;
-    let _ = handle_a.await.unwrap();
-    engine_a.shutdown().await;
-
-    unsafe {
-        std::env::set_var("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS", "false");
-        std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", "1");
-    }
-
     let engine_b = OlemEngine::open(&root).unwrap();
-    let sock_b = dir.path().join("reverify-b.sock");
-    let srv_b = DaemonServer::new(engine_b.clone(), sock_b.clone());
-    let handle_b = tokio::spawn(async move { srv_b.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock_b, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let sock_b = dir.join("reverify-b.sock");
+    let handle_b = start_daemon(engine_b.clone(), &sock_b, 20).await;
 
     let (before_prog, before_resp) = engine_b
         .get_operation(&op_id)
@@ -1908,7 +1803,7 @@ async fn re_verify_timeout_marks_operation_in_progress_and_invalidates_stale_pas
     assert!(!before_prog);
     assert_eq!(before_resp.verify_status, VerifyStatus::Passed);
 
-    let mut retry_req = req;
+    let mut retry_req = full_rust_edit(&root);
     retry_req.op_id = Some(op_id.clone());
     let retry = DaemonClient::apply_two_phase(&sock_b, &root, retry_req)
         .await
@@ -1918,23 +1813,7 @@ async fn re_verify_timeout_marks_operation_in_progress_and_invalidates_stale_pas
 
     // Immediately after client timeout while the 3s test is still running, status MUST show
     // `in_progress = true` and MUST NOT leak the stale `Passed` report!
-    let (mid_prog, mid_resp) = match DaemonClient::send(
-        &sock_b,
-        &DaemonRequest::GetOperation {
-            op_id: op_id.clone(),
-        },
-    )
-    .await
-    .unwrap()
-    {
-        DaemonResponse::Operation {
-            found: true,
-            in_progress,
-            response: Some(resp),
-            ..
-        } => (in_progress, resp),
-        other => panic!("unexpected GetOperation response: {other:?}"),
-    };
+    let (mid_prog, mid_resp) = query_op(&sock_b, &op_id).await;
     assert!(
         mid_prog,
         "expected in_progress=true while background re-verify runs, got resp={mid_resp:?}"
@@ -1976,75 +1855,25 @@ async fn re_verify_timeout_marks_operation_in_progress_and_invalidates_stale_pas
         "background re-verify should settle to Failed"
     );
 
-    let _ = DaemonClient::send(&sock_b, &DaemonRequest::Shutdown).await;
-    let _ = handle_b.await.unwrap();
+    stop_daemon(&sock_b, handle_b).await;
     engine_b.shutdown().await;
 }
 
 #[tokio::test]
 async fn linked_worktrees_sharing_sqlite_preserve_independent_fingerprint_recovery_after_restart() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     let dir = tempdir().unwrap();
     let main_wt = dir.path().join("main");
     let linked_wt = dir.path().join("linked");
     fs::create_dir_all(main_wt.join("src")).unwrap();
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&main_wt)
-        .status()
-        .unwrap();
+    assert!(git(&main_wt, &["init", "-q"]).success());
     fs::write(main_wt.join("src/lib.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
-    assert!(
-        Command::new("git")
-            .args(["add", "src/lib.rs"])
-            .current_dir(&main_wt)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .args([
-                "-c",
-                "user.name=Olem Test",
-                "-c",
-                "user.email=olem@example.invalid",
-                "commit",
-                "-qm",
-                "seed",
-            ])
-            .current_dir(&main_wt)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .args(["worktree", "add", "-q", "-b", "linked-wt"])
-            .arg(&linked_wt)
-            .current_dir(&main_wt)
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(git(&main_wt, &["add", "src/lib.rs"]).success());
+    assert!(git_commit(&main_wt, "user.name=Olem Test", "seed").success());
+    assert!(add_worktree(&main_wt, &linked_wt, "linked-wt").success());
 
-    let make_req = |wt: &std::path::Path, op_id: Option<String>| ApplyRequest {
-        worktree_root: Some(wt.to_path_buf()),
+    let make_req = |wt: &Path, op_id: Option<String>| ApplyRequest {
         op_id,
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/lib.rs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "{ 1 }".into(),
-                replacement: "{ 2 }".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: None,
-        best_effort: false,
+        ..edit_request(wt, block("src/lib.rs", "{ 1 }", "{ 2 }"))
     };
 
     let eng_main_1 = OlemEngine::open(&main_wt).unwrap();
@@ -2134,88 +1963,30 @@ async fn wait_for_node_verification(marker: &str) {
 
 #[tokio::test]
 async fn overlapping_verifications_for_same_op_keep_newest_attempt_outcome() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     let base = short_tempdir("olem-overlap-e2e-");
-    let root = base.path().join("repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::create_dir_all(root.join("tests")).unwrap();
+    let root = node_project(base.path(), "overlap-fixture");
     let release = base.path().join("release-flag");
     let _release_guard = TouchOnDrop(release.clone());
-
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::write(
-        root.join("package.json"),
-        "{\"name\":\"overlap-fixture\",\"type\":\"commonjs\",\"version\":\"1.0.0\"}\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/value.cjs"),
-        "exports.value = function value() { return 1; };\n",
-    )
-    .unwrap();
+    fs::write(root.join("src/value.cjs"), VALUE_SOURCE).unwrap();
     let marker = olem_proto::next_unique_id("olem-overlap-marker");
-    let release_json = serde_json::to_string(&release.to_string_lossy().to_string()).unwrap();
-    let slow_test = format!(
-        "const test = require('node:test');\n\
-const assert = require('node:assert/strict');\n\
-const fs = require('node:fs');\n\
-const {{ value }} = require('../src/value.cjs');\n\
-test('value after release', async () => {{\n\
-    fs.writeFileSync(__dirname + '/{marker}', 'started');\n\
-    const flag = {release_json};\n\
-    const until = Date.now() + 15000;\n\
-    while (!fs.existsSync(flag) && Date.now() < until) {{\n\
-        await new Promise(resolve => setTimeout(resolve, 25));\n\
-    }}\n\
-    assert.ok(fs.existsSync(flag));\n\
-    assert.equal(value(), 2);\n\
-}});\n"
-    );
+    write_slow_node_test(&root, &release, Some(&marker));
     let failing_test = "const test = require('node:test');\n\
 const assert = require('node:assert/strict');\n\
 const { value } = require('../src/value.cjs');\n\
 test('value equals three', () => assert.equal(value(), 3));\n";
-    fs::write(root.join("tests/value.test.cjs"), &slow_test).unwrap();
 
     let engine = OlemEngine::open(&root).unwrap();
     let sock = base.path().join("overlap.sock");
-    let srv = DaemonServer::new(engine.clone(), sock.clone());
-    let srv_handle = tokio::spawn(async move { srv.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let srv_handle = start_daemon(engine.clone(), &sock, 20).await;
 
     let op_id = "op-overlap-test".to_string();
     let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "{ return 1; }".into(),
-                replacement: "{ return 2; }".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
         verify: Some(VerifyScope::Full),
-        best_effort: false,
+        ..edit_request(
+            &root,
+            block("src/value.cjs", "{ return 1; }", "{ return 2; }"),
+        )
     };
 
     let sock_old = sock.clone();
@@ -2236,29 +2007,9 @@ test('value equals three', () => assert.equal(value(), 3));\n";
         .unwrap();
     assert_eq!(newer_resp.edit_status, EditStatus::Committed);
     assert_eq!(newer_resp.verify_status, VerifyStatus::Failed);
-    let newer_snap = newer_resp
-        .verify_report
-        .as_ref()
-        .expect("newer report")
-        .input_snapshot_id
-        .clone();
+    let newer_snap = snapshot_id(&newer_resp, "newer report");
 
-    let query_op = |sock_p: std::path::PathBuf, oid: String| async move {
-        match DaemonClient::send(&sock_p, &DaemonRequest::GetOperation { op_id: oid })
-            .await
-            .unwrap()
-        {
-            DaemonResponse::Operation {
-                found: true,
-                in_progress,
-                response: Some(resp),
-                ..
-            } => (in_progress, resp),
-            other => panic!("unexpected GetOperation: {other:?}"),
-        }
-    };
-
-    let (prog_after_new, resp_after_new) = query_op(sock.clone(), op_id.clone()).await;
+    let (prog_after_new, resp_after_new) = query_op(&sock, &op_id).await;
     assert!(!prog_after_new);
     assert_eq!(resp_after_new.verify_status, VerifyStatus::Failed);
     assert_eq!(
@@ -2283,7 +2034,7 @@ test('value equals three', () => assert.equal(value(), 3));\n";
     );
 
     // Shared operation state MUST retain the newer Failed outcome and snapshot.
-    let (prog_after_both, resp_after_both) = query_op(sock.clone(), op_id.clone()).await;
+    let (prog_after_both, resp_after_both) = query_op(&sock, &op_id).await;
     assert!(!prog_after_both);
     assert_eq!(
         resp_after_both.verify_status,
@@ -2298,97 +2049,60 @@ test('value equals three', () => assert.equal(value(), 3));\n";
         Some(newer_snap.as_str())
     );
 
-    let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
-    let _ = srv_handle.await.unwrap();
+    stop_daemon(&sock, srv_handle).await;
     engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn stopped_daemon_orphaned_verification_transitions_to_interrupted_on_status_query() {
-    let _env_write_guard = timeout_env_rwlock().write().await;
-    let _restore = EnvRestoreGuard::capture(&["OLEM_DAEMON_CLIENT_TIMEOUT_SECS"]);
+    let op_id = "op-orphan-test".to_string();
+    if let Some(dir) = std::env::var_os("OLEM_E2E_VERIFY_DIR").map(PathBuf::from) {
+        let sock_a = dir.join("orphan-a.sock");
+        let verify_req =
+            serde_json::from_slice(&fs::read(dir.join("verify.json")).unwrap()).unwrap();
+        let verify_error = DaemonClient::send(&sock_a, &DaemonRequest::Verify(verify_req))
+            .await
+            .expect_err("verification should still be running when the client times out");
+        assert!(
+            verify_error
+                .to_string()
+                .contains("daemon request timed out"),
+            "unexpected verification error: {verify_error:#}"
+        );
 
+        let (in_progress, _) = query_op(&sock_a, &op_id).await;
+        assert!(in_progress, "expected in_progress=true before daemon stop");
+        return;
+    }
+    if rerun_with_env(
+        stopped_daemon_orphaned_verification_transitions_to_interrupted_on_status_query,
+        &[(TIMEOUT, Some("20"))],
+    )
+    .await
+    {
+        return;
+    }
     let base = short_tempdir("olem-orphan-e2e-");
-    let root = base.path().join("repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::create_dir_all(root.join("tests")).unwrap();
+    let root = node_project(base.path(), "orphan-fixture");
     let release = base.path().join("release-flag");
     let _release_guard = TouchOnDrop(release.clone());
-
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::write(
-        root.join("package.json"),
-        "{\"name\":\"orphan-fixture\",\"type\":\"commonjs\",\"version\":\"1.0.0\"}\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/value.cjs"),
-        "exports.value = function value() { return 1; };\n",
-    )
-    .unwrap();
-    let release_json = serde_json::to_string(&release.to_string_lossy().to_string()).unwrap();
-    let slow_test = format!(
-        "const test = require('node:test');\n\
-const assert = require('node:assert/strict');\n\
-const fs = require('node:fs');\n\
-const {{ value }} = require('../src/value.cjs');\n\
-test('value after release', async () => {{\n\
-    const flag = {release_json};\n\
-    const until = Date.now() + 15000;\n\
-    while (!fs.existsSync(flag) && Date.now() < until) {{\n\
-        await new Promise(resolve => setTimeout(resolve, 25));\n\
-    }}\n\
-    assert.ok(fs.existsSync(flag));\n\
-    assert.equal(value(), 2);\n\
-}});\n"
-    );
-    fs::write(root.join("tests/value.test.cjs"), slow_test).unwrap();
+    fs::write(root.join("src/value.cjs"), VALUE_SOURCE).unwrap();
+    write_slow_node_test(&root, &release, None);
 
     // Keep the commit phase on the normal timeout. Windows runners can need
     // more than one second for the first filesystem transaction. The short
     // timeout is applied only to the verification request below.
-    unsafe {
-        std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", "20");
-    }
-
     let engine_a = OlemEngine::open(&root).unwrap();
     let sock_a = base.path().join("orphan-a.sock");
-    let srv_a = DaemonServer::new(engine_a.clone(), sock_a.clone());
-    let handle_a = tokio::spawn(async move { srv_a.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock_a, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let handle_a = start_daemon(engine_a.clone(), &sock_a, 20).await;
 
-    let op_id = "op-orphan-test".to_string();
     let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "{ return 1; }".into(),
-                replacement: "{ return 2; }".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
         verify: Some(VerifyScope::Full),
-        best_effort: false,
+        ..edit_request(
+            &root,
+            block("src/value.cjs", "{ return 1; }", "{ return 2; }"),
+        )
     };
 
     let DaemonResponse::ApplyCommitted {
@@ -2404,9 +2118,6 @@ test('value after release', async () => {{\n\
     assert_eq!(committed_op_id, op_id);
     assert_eq!(first.edit_status, EditStatus::Committed);
 
-    unsafe {
-        std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", "1");
-    }
     let verify_req = olem_proto::VerifyRequest {
         worktree_root: Some(root.clone()),
         scope: VerifyScope::Full,
@@ -2416,87 +2127,44 @@ test('value after release', async () => {{\n\
         client_env: olem_proto::capture_client_toolchain_env(),
         ..Default::default()
     };
-    let verify_error = DaemonClient::send(&sock_a, &DaemonRequest::Verify(verify_req))
-        .await
-        .expect_err("verification should still be running when the client times out");
-    assert!(
-        verify_error.to_string().contains("daemon request timed out"),
-        "unexpected verification error: {verify_error:#}"
-    );
-
-    match DaemonClient::send(
-        &sock_a,
-        &DaemonRequest::GetOperation {
-            op_id: op_id.clone(),
-        },
+    fs::write(
+        base.path().join("verify.json"),
+        serde_json::to_vec(&verify_req).unwrap(),
     )
-    .await
-    .unwrap()
-    {
-        DaemonResponse::Operation {
-            found: true,
-            in_progress: true,
-            ..
-        } => {}
-        other => panic!("expected in_progress=true before daemon stop, got {other:?}"),
-    }
+    .unwrap();
+    run_process(
+        test_process(
+            stopped_daemon_orphaned_verification_transitions_to_interrupted_on_status_query,
+        )
+        .env(TIMEOUT, "1")
+        .env("OLEM_E2E_VERIFY_DIR", base.path()),
+    )
+    .await;
 
     // Stop daemon A (and its store actor) while verification is still blocked.
-    let _ = DaemonClient::send(&sock_a, &DaemonRequest::Shutdown).await;
-    let _ = handle_a.await.unwrap();
+    stop_daemon(&sock_a, handle_a).await;
     engine_a.shutdown().await;
-
-    unsafe {
-        std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", "20");
-    }
 
     // Start daemon B and query status BEFORE sending any new olem_apply request.
     let engine_b = OlemEngine::open(&root).unwrap();
     let sock_b = base.path().join("orphan-b.sock");
-    let srv_b = DaemonServer::new(engine_b.clone(), sock_b.clone());
-    let handle_b = tokio::spawn(async move { srv_b.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock_b, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let handle_b = start_daemon(engine_b.clone(), &sock_b, 20).await;
 
-    match DaemonClient::send(
-        &sock_b,
-        &DaemonRequest::GetOperation {
-            op_id: op_id.clone(),
-        },
-    )
-    .await
-    .unwrap()
-    {
-        DaemonResponse::Operation {
-            found: true,
-            in_progress,
-            response: Some(resp),
-            ..
-        } => {
-            assert!(
-                !in_progress,
-                "orphaned verification from stopped daemon must not stay in_progress=true"
-            );
-            assert_eq!(resp.edit_status, EditStatus::Committed);
-            assert_eq!(resp.verify_status, VerifyStatus::InfraError);
-            assert!(resp.verify_report.is_none());
-            assert!(
-                resp.error
-                    .as_deref()
-                    .is_some_and(|e| e.contains("interrupted")),
-                "expected interrupted error message, got {:?}",
-                resp.error
-            );
-        }
-        other => panic!("unexpected GetOperation after restart: {other:?}"),
-    }
+    let (in_progress, resp) = query_op(&sock_b, &op_id).await;
+    assert!(
+        !in_progress,
+        "orphaned verification from stopped daemon must not stay in_progress=true"
+    );
+    assert_eq!(resp.edit_status, EditStatus::Committed);
+    assert_eq!(resp.verify_status, VerifyStatus::InfraError);
+    assert!(resp.verify_report.is_none());
+    assert!(
+        resp.error
+            .as_deref()
+            .is_some_and(|e| e.contains("interrupted")),
+        "expected interrupted error message, got {:?}",
+        resp.error
+    );
 
     // Release slow test and verify explicit retry reuses committed edit and settles to Passed.
     fs::write(&release, "go\n").unwrap();
@@ -2507,63 +2175,30 @@ test('value after release', async () => {{\n\
     assert_eq!(recovered.op_id.as_deref(), Some(op_id.as_str()));
     assert_eq!(recovered.verify_status, VerifyStatus::Passed);
 
-    let _ = DaemonClient::send(&sock_b, &DaemonRequest::Shutdown).await;
-    let _ = handle_b.await.unwrap();
+    stop_daemon(&sock_b, handle_b).await;
     engine_b.shutdown().await;
 }
 
 #[tokio::test]
 async fn sqlite_kv_write_fault_rolls_back_both_keys_and_reports_receipt_error_on_committed_edit() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     for (label, prefix) in [("fp_fault", "op_fp:"), ("op_fault", "op:")] {
         let dir = tempdir().unwrap();
         let root = dir.path().join(label);
         fs::create_dir_all(root.join("src")).unwrap();
-        assert!(
-            Command::new("git")
-                .args(["init", "-q"])
-                .current_dir(&root)
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(git(&root, &["init", "-q"]).success());
         fs::write(root.join("src/lib.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
 
         let eng = OlemEngine::open(&root).unwrap();
         let db_path = eng.store.db_path().to_path_buf();
-        let status = Command::new(PY_BIN)
-            .args([
-                "-c",
-                "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
-                 c.execute(f\"CREATE TRIGGER fail_kv BEFORE INSERT ON kv_store \
-                 WHEN NEW.key LIKE '{sys.argv[2]}%' \
-                 BEGIN SELECT RAISE(FAIL, 'injected KV write failure'); END\"); \
-                 c.commit(); c.close()",
-            ])
-            .arg(&db_path)
-            .arg(prefix)
-            .status()
-            .unwrap();
+        let status = fail_kv_write(
+            &db_path,
+            "fail_kv",
+            &format!("NEW.key LIKE '{prefix}%'"),
+            "injected KV write failure",
+        );
         assert!(status.success(), "failed to install sqlite fault trigger");
 
-        let req = ApplyRequest {
-            worktree_root: Some(root.clone()),
-            op_id: None,
-            edits: vec![FileEdit::ReplaceBlocks {
-                rev: None,
-                path: "src/lib.rs".into(),
-                blocks: vec![olem_proto::TextBlock {
-                    target: "{ 1 }".into(),
-                    replacement: "{ 2 }".into(),
-                    start_line: None,
-                    end_line: None,
-                    replace_all: false,
-                }],
-            }],
-            verify: None,
-            best_effort: false,
-        };
+        let req = edit_request(&root, block("src/lib.rs", "{ 1 }", "{ 2 }"));
         let resp = eng.apply(req).await.unwrap();
         assert_eq!(resp.edit_status, EditStatus::Committed, "{label}");
         assert!(resp.op_id.is_some(), "{label}");
@@ -2601,23 +2236,12 @@ async fn sqlite_kv_write_fault_rolls_back_both_keys_and_reports_receipt_error_on
 
 #[tokio::test]
 async fn sqlite_receipt_and_fingerprint_read_failures_reject_retries_and_report_status_error() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
     let dir = tempdir().unwrap();
     let root = dir.path();
     let path = root.join("values.txt");
     fs::write(&path, "value = 1\n").unwrap();
     let req = ApplyRequest {
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "values.txt".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "value = 1".into(),
-                replacement: "value = 1\nadded = 2".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
+        edits: vec![block("values.txt", "value = 1", "value = 1\nadded = 2")],
         ..Default::default()
     };
 
@@ -2656,17 +2280,7 @@ async fn sqlite_receipt_and_fingerprint_read_failures_reject_retries_and_report_
 
     let engine = OlemEngine::open(root).unwrap();
     let sock = root.join("receipt-read.sock");
-    let server = DaemonServer::new(engine.clone(), sock.clone());
-    let server_task = tokio::spawn(async move { server.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let server_task = start_daemon(engine.clone(), &sock, 20).await;
 
     let status = DaemonClient::send(
         &sock,
@@ -2727,35 +2341,14 @@ async fn sqlite_receipt_and_fingerprint_read_failures_reject_retries_and_report_
 
 #[tokio::test]
 async fn concurrent_same_op_id_requests_waiting_on_tx_lock_apply_edit_once() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     let base = short_tempdir("olem-concurrent-op-");
     let root = base.path().join("repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let initial = "exports.value = function value() {\n    let count = 1;\n    return count;\n};\n";
-    fs::write(root.join("src/value.cjs"), initial).unwrap();
+    let initial = COUNTER_SOURCE;
+    write_value_repo(&root, initial);
 
     let engine = OlemEngine::open(&root).unwrap();
     let sock = base.path().join("concurrent-op.sock");
-    let srv = DaemonServer::new(engine.clone(), sock.clone());
-    let srv_handle = tokio::spawn(async move { srv.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let srv_handle = start_daemon(engine.clone(), &sock, 20).await;
 
     let tx_lock_path = engine.repo.tx_lock_path();
     let held_lock = olem_proto::TxLock::acquire(&tx_lock_path, std::time::Duration::from_secs(5))
@@ -2763,21 +2356,8 @@ async fn concurrent_same_op_id_requests_waiting_on_tx_lock_apply_edit_once() {
 
     let op_id = "op-concurrent-same-edit".to_string();
     let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "    let count = 1;".into(),
-                replacement: "    let count = 1;\n    count += 1;".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: None,
-        best_effort: false,
+        ..edit_request(&root, increment_count("src/value.cjs"))
     };
 
     let t1 = {
@@ -2814,65 +2394,25 @@ async fn concurrent_same_op_id_requests_waiting_on_tx_lock_apply_edit_once() {
         "overlapping same op_id must apply edit exactly once, got:\n{final_src}"
     );
 
-    let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
-    let _ = srv_handle.await.unwrap();
+    stop_daemon(&sock, srv_handle).await;
     engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn retry_with_same_op_id_after_transient_receipt_failure_backfills_without_duplicate_edit() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     let dir = tempdir().unwrap();
     let root = dir.path().join("retry-backfill");
-    fs::create_dir_all(root.join("src")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::write(
-        root.join("src/value.cjs"),
-        "exports.value = function value() {\n    let count = 1;\n    return count;\n};\n",
-    )
-    .unwrap();
+    write_value_repo(&root, COUNTER_SOURCE);
 
     let eng = OlemEngine::open(&root).unwrap();
     let db_path = eng.store.db_path().to_path_buf();
-    let status = Command::new(PY_BIN)
-        .args([
-            "-c",
-            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
-             c.execute(\"CREATE TRIGGER fail_receipt BEFORE INSERT ON kv_store \
-             WHEN NEW.key GLOB 'op_fp:*' \
-             BEGIN SELECT RAISE(FAIL, 'injected receipt write failure'); END\"); \
-             c.commit(); c.close()",
-        ])
-        .arg(&db_path)
-        .status()
-        .unwrap();
+    let status = fail_receipt_write(&db_path);
     assert!(status.success());
 
     let op_id = "op-retry-backfill".to_string();
     let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "    let count = 1;".into(),
-                replacement: "    let count = 1;\n    count += 1;".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: None,
-        best_effort: false,
+        ..edit_request(&root, increment_count("src/value.cjs"))
     };
 
     let first = eng.apply(req.clone()).await.unwrap();
@@ -2885,13 +2425,7 @@ async fn retry_with_same_op_id_after_transient_receipt_failure_backfills_without
         "expected receipt persistence error on first apply, got {:?}",
         first.error
     );
-    assert_eq!(
-        fs::read_to_string(root.join("src/value.cjs"))
-            .unwrap()
-            .matches("count += 1;")
-            .count(),
-        1
-    );
+    assert_eq!(increments_on_disk(root.join("src/value.cjs")), 1);
     assert_eq!(
         eng.store.kv_get(format!("op:{op_id}")).await.unwrap(),
         None,
@@ -2899,15 +2433,7 @@ async fn retry_with_same_op_id_after_transient_receipt_failure_backfills_without
     );
 
     // Clear transient SQLite fault and retry same op_id on the same engine instance.
-    let drop_st = Command::new(PY_BIN)
-        .args([
-            "-c",
-            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
-             c.execute('DROP TRIGGER fail_receipt'); c.commit(); c.close()",
-        ])
-        .arg(&db_path)
-        .status()
-        .unwrap();
+    let drop_st = sqlite_command(&db_path, "DROP TRIGGER fail_receipt");
     assert!(drop_st.success());
 
     let second = eng.apply(req).await.unwrap();
@@ -2937,86 +2463,28 @@ async fn retry_with_same_op_id_after_transient_receipt_failure_backfills_without
 
 #[tokio::test]
 async fn daemon_status_respects_live_direct_verification_and_refreshes_on_completion() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     let base = short_tempdir("olem-mixed-mode-");
-    let root = base.path().join("repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::create_dir_all(root.join("tests")).unwrap();
+    let root = node_project(base.path(), "mixed-mode-fixture");
     let release = base.path().join("release-flag");
     let _release_guard = TouchOnDrop(release.clone());
-
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::write(
-        root.join("package.json"),
-        "{\"name\":\"mixed-mode-fixture\",\"type\":\"commonjs\",\"version\":\"1.0.0\"}\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/value.cjs"),
-        "exports.value = function value() { return 1; };\n",
-    )
-    .unwrap();
+    fs::write(root.join("src/value.cjs"), VALUE_SOURCE).unwrap();
     let marker = olem_proto::next_unique_id("olem-mixed-marker");
-    let release_json = serde_json::to_string(&release.to_string_lossy().to_string()).unwrap();
-    let slow_test = format!(
-        "const test = require('node:test');\n\
-const assert = require('node:assert/strict');\n\
-const fs = require('node:fs');\n\
-const {{ value }} = require('../src/value.cjs');\n\
-test('value after release', async () => {{\n\
-    fs.writeFileSync(__dirname + '/{marker}', 'started');\n\
-    const flag = {release_json};\n\
-    const until = Date.now() + 15000;\n\
-    while (!fs.existsSync(flag) && Date.now() < until) {{\n\
-        await new Promise(resolve => setTimeout(resolve, 25));\n\
-    }}\n\
-    assert.ok(fs.existsSync(flag));\n\
-    assert.equal(value(), 2);\n\
-}});\n"
-    );
-    fs::write(root.join("tests/value.test.cjs"), slow_test).unwrap();
+    write_slow_node_test(&root, &release, Some(&marker));
 
     // Start daemon engine and a separate live direct engine sharing the same SQLite DB.
     let daemon_engine = OlemEngine::open(&root).unwrap();
     let sock = base.path().join("mixed.sock");
-    let srv = DaemonServer::new(daemon_engine.clone(), sock.clone());
-    let srv_handle = tokio::spawn(async move { srv.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let srv_handle = start_daemon(daemon_engine.clone(), &sock, 20).await;
 
     let direct_engine = OlemEngine::open(&root).unwrap();
     let op_id = "op-mixed-live".to_string();
     let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "{ return 1; }".into(),
-                replacement: "{ return 2; }".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
         verify: Some(VerifyScope::Full),
-        best_effort: false,
+        ..edit_request(
+            &root,
+            block("src/value.cjs", "{ return 1; }", "{ return 2; }"),
+        )
     };
 
     let direct_for_task = direct_engine.clone();
@@ -3025,64 +2493,25 @@ test('value after release', async () => {{\n\
     wait_for_node_verification(&marker).await;
 
     // While direct verification is alive, daemon status MUST show in_progress=true (NOT InfraError).
-    match DaemonClient::send(
-        &sock,
-        &DaemonRequest::GetOperation {
-            op_id: op_id.clone(),
-        },
-    )
-    .await
-    .unwrap()
-    {
-        DaemonResponse::Operation {
-            found: true,
-            in_progress,
-            response: Some(resp),
-            ..
-        } => {
-            assert!(in_progress, "live direct verify must stay in_progress=true");
-            assert_eq!(resp.verify_status, VerifyStatus::NotRequested);
-        }
-        other => panic!("unexpected mid GetOperation: {other:?}"),
-    }
+    let (in_progress, resp) = query_op(&sock, &op_id).await;
+    assert!(in_progress, "live direct verify must stay in_progress=true");
+    assert_eq!(resp.verify_status, VerifyStatus::NotRequested);
 
     // Release slow test; once direct finishes and writes SQLite, daemon must refresh its cache.
     fs::write(&release, "go\n").unwrap();
     let direct_resp = direct_task.await.unwrap();
     assert_eq!(direct_resp.verify_status, VerifyStatus::Passed);
-    let expected_snap = direct_resp
-        .verify_report
-        .as_ref()
-        .expect("direct verify report")
-        .input_snapshot_id
-        .clone();
+    let expected_snap = snapshot_id(&direct_resp, "direct verify report");
 
-    match DaemonClient::send(
-        &sock,
-        &DaemonRequest::GetOperation {
-            op_id: op_id.clone(),
-        },
-    )
-    .await
-    .unwrap()
-    {
-        DaemonResponse::Operation {
-            found: true,
-            in_progress,
-            response: Some(resp),
-            ..
-        } => {
-            assert!(!in_progress);
-            assert_eq!(resp.verify_status, VerifyStatus::Passed);
-            assert_eq!(
-                resp.verify_report
-                    .as_ref()
-                    .map(|r| r.input_snapshot_id.as_str()),
-                Some(expected_snap.as_str())
-            );
-        }
-        other => panic!("unexpected final GetOperation: {other:?}"),
-    }
+    let (in_progress, resp) = query_op(&sock, &op_id).await;
+    assert!(!in_progress);
+    assert_eq!(resp.verify_status, VerifyStatus::Passed);
+    assert_eq!(
+        resp.verify_report
+            .as_ref()
+            .map(|r| r.input_snapshot_id.as_str()),
+        Some(expected_snap.as_str())
+    );
 
     // Also verify external live OS PID branch is not treated as orphaned by daemon.
     let mut sleeper = Command::new("sleep").arg("10").spawn().unwrap();
@@ -3127,37 +2556,16 @@ test('value after release', async () => {{\n\
     assert_eq!(ext_dead.1.verify_status, VerifyStatus::InfraError);
 
     direct_engine.shutdown().await;
-    let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
-    let _ = srv_handle.await.unwrap();
+    stop_daemon(&sock, srv_handle).await;
     daemon_engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn terminal_verify_sqlite_write_failure_preserves_outcome_and_surfaces_persistence_warning() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     let base = short_tempdir("olem-term-write-fail-");
-    let root = base.path().join("repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::create_dir_all(root.join("tests")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::write(
-        root.join("package.json"),
-        "{\"name\":\"term-fail-fixture\",\"type\":\"commonjs\",\"version\":\"1.0.0\"}\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/value.cjs"),
-        "exports.value = function value() { return 1; };\n",
-    )
-    .unwrap();
+    let root = node_project(base.path(), "term-fail-fixture");
+
+    fs::write(root.join("src/value.cjs"), VALUE_SOURCE).unwrap();
     fs::write(
         root.join("tests/value.test.cjs"),
         "const test = require('node:test');\n\
@@ -3170,49 +2578,25 @@ test('value equals two', () => assert.equal(value(), 2));\n",
     let engine_a = OlemEngine::open(&root).unwrap();
     let db_path = engine_a.store.db_path().to_path_buf();
     let sock_a = base.path().join("term-a.sock");
-    let srv_a = DaemonServer::new(engine_a.clone(), sock_a.clone());
-    let handle_a = tokio::spawn(async move { srv_a.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock_a, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let handle_a = start_daemon(engine_a.clone(), &sock_a, 20).await;
 
-    let status = Command::new(PY_BIN)
-        .args([
-            "-c",
-            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
-             c.execute(\"\"\"CREATE TRIGGER fail_terminal BEFORE INSERT ON kv_store \
-             WHEN CASE WHEN NEW.key GLOB 'op:*' THEN json_extract(NEW.value,'$.response.verify_status')='passed' ELSE 0 END \
-             BEGIN SELECT RAISE(FAIL,'injected terminal status write failure'); END\"\"\"); \
-             c.commit(); c.close()",
-        ])
-        .arg(&db_path)
-        .status()
-        .unwrap();
+    let status = fail_kv_write(
+        &db_path,
+        "fail_terminal",
+        "CASE WHEN NEW.key GLOB 'op:*' \
+             THEN json_extract(NEW.value,'$.response.verify_status')='passed' ELSE 0 END",
+        "injected terminal status write failure",
+    );
     assert!(status.success());
 
     let op_id = "op-term-write-fail".to_string();
     let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "{ return 1; }".into(),
-                replacement: "{ return 2; }".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
         verify: Some(VerifyScope::Full),
-        best_effort: false,
+        ..edit_request(
+            &root,
+            block("src/value.cjs", "{ return 1; }", "{ return 2; }"),
+        )
     };
 
     let resp = DaemonClient::apply_two_phase(&sock_a, &root, req)
@@ -3231,41 +2615,16 @@ test('value equals two', () => assert.equal(value(), 2));\n",
     );
 
     // Same daemon keeps Passed outcome in memory.
-    match DaemonClient::send(
-        &sock_a,
-        &DaemonRequest::GetOperation {
-            op_id: op_id.clone(),
-        },
-    )
-    .await
-    .unwrap()
-    {
-        DaemonResponse::Operation {
-            found: true,
-            in_progress: false,
-            response: Some(same_resp),
-            ..
-        } => {
-            assert_eq!(same_resp.verify_status, VerifyStatus::Passed);
-            assert!(same_resp.error.is_some());
-        }
-        other => panic!("unexpected same-daemon GetOperation: {other:?}"),
-    }
+    let (in_progress, same_resp) = query_op(&sock_a, &op_id).await;
+    assert!(!in_progress, "same-daemon GetOperation must have finished");
+    assert_eq!(same_resp.verify_status, VerifyStatus::Passed);
+    assert!(same_resp.error.is_some());
 
     // Restart daemon after dropping trigger; unpersisted run settles to interrupted InfraError.
-    let _ = DaemonClient::send(&sock_a, &DaemonRequest::Shutdown).await;
-    let _ = handle_a.await.unwrap();
+    stop_daemon(&sock_a, handle_a).await;
     engine_a.shutdown().await;
 
-    let drop_st = Command::new(PY_BIN)
-        .args([
-            "-c",
-            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
-             c.execute('DROP TRIGGER fail_terminal'); c.commit(); c.close()",
-        ])
-        .arg(&db_path)
-        .status()
-        .unwrap();
+    let drop_st = sqlite_command(&db_path, "DROP TRIGGER fail_terminal");
     assert!(drop_st.success());
 
     let engine_b = OlemEngine::open(&root).unwrap();
@@ -3278,24 +2637,9 @@ test('value equals two', () => assert.equal(value(), 2));\n",
 #[tokio::test]
 async fn cross_process_retry_after_sqlite_receipt_fault_recovers_via_tx_receipt_without_duplicate_edit()
  {
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     let dir = tempdir().unwrap();
     let root = dir.path().join("cross-proc-receipt");
-    fs::create_dir_all(root.join("src")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::write(
-        root.join("src/value.cjs"),
-        "exports.value = function value() {\n    let count = 1;\n    return count;\n};\n",
-    )
-    .unwrap();
+    write_value_repo(&root, COUNTER_SOURCE);
 
     // Two independent engine instances simulating daemon (`engine_a`) and `mcp --direct` (`engine_b`).
     let engine_a = OlemEngine::open(&root).unwrap();
@@ -3303,37 +2647,13 @@ async fn cross_process_retry_after_sqlite_receipt_fault_recovers_via_tx_receipt_
     let db_path = engine_a.store.db_path().to_path_buf();
     let tx_dir = engine_a.repo.tx_dir();
 
-    let status = Command::new(PY_BIN)
-        .args([
-            "-c",
-            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
-             c.execute(\"CREATE TRIGGER fail_receipt BEFORE INSERT ON kv_store \
-             WHEN NEW.key GLOB 'op_fp:*' \
-             BEGIN SELECT RAISE(FAIL, 'injected receipt write failure'); END\"); \
-             c.commit(); c.close()",
-        ])
-        .arg(&db_path)
-        .status()
-        .unwrap();
+    let status = fail_receipt_write(&db_path);
     assert!(status.success());
 
     let op_id = "op-cross-proc-receipt".to_string();
     let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "    let count = 1;".into(),
-                replacement: "    let count = 1;\n    count += 1;".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: None,
-        best_effort: false,
+        ..edit_request(&root, increment_count("src/value.cjs"))
     };
 
     let first = engine_a.apply(req.clone()).await.unwrap();
@@ -3346,13 +2666,7 @@ async fn cross_process_retry_after_sqlite_receipt_fault_recovers_via_tx_receipt_
         "expected receipt persistence warning, got {:?}",
         first.error
     );
-    assert_eq!(
-        fs::read_to_string(root.join("src/value.cjs"))
-            .unwrap()
-            .matches("count += 1;")
-            .count(),
-        1
-    );
+    assert_eq!(increments_on_disk(root.join("src/value.cjs")), 1);
     assert_eq!(
         engine_a.store.kv_get(format!("op:{op_id}")).await.unwrap(),
         None,
@@ -3360,9 +2674,8 @@ async fn cross_process_retry_after_sqlite_receipt_fault_recovers_via_tx_receipt_
     );
     let receipt_count_before = fs::read_dir(&tx_dir)
         .unwrap()
-        .flatten()
-        .filter(|e| {
-            let p = e.path();
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| {
             p.extension().and_then(|x| x.to_str()) == Some("journal")
                 && p.file_name()
                     .and_then(|n| n.to_str())
@@ -3375,15 +2688,7 @@ async fn cross_process_retry_after_sqlite_receipt_fault_recovers_via_tx_receipt_
     );
 
     // Clear SQLite write fault and retry through the separate engine (`engine_b`, empty memory cache).
-    let drop_st = Command::new(PY_BIN)
-        .args([
-            "-c",
-            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
-             c.execute('DROP TRIGGER fail_receipt'); c.commit(); c.close()",
-        ])
-        .arg(&db_path)
-        .status()
-        .unwrap();
+    let drop_st = sqlite_command(&db_path, "DROP TRIGGER fail_receipt");
     assert!(drop_st.success());
 
     let second = engine_b.apply(req).await.unwrap();
@@ -3405,11 +2710,7 @@ async fn cross_process_retry_after_sqlite_receipt_fault_recovers_via_tx_receipt_
             .is_some(),
         "cross-process retry must backfill durable receipt in SQLite"
     );
-    let receipt_count_after = fs::read_dir(&tx_dir)
-        .unwrap()
-        .flatten()
-        .filter(|e| p_is_tx_journal(&e.path()))
-        .count();
+    let receipt_count_after = journal_count(&tx_dir);
     assert_eq!(
         receipt_count_after, 0,
         "committed journal file should be cleaned up once SQLite confirms saving"
@@ -3421,24 +2722,9 @@ async fn cross_process_retry_after_sqlite_receipt_fault_recovers_via_tx_receipt_
 
 #[tokio::test]
 async fn cross_process_concurrent_verifications_under_sqlite_write_lock_preserve_latest_attempt() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     let base = short_tempdir("olem-cross-verify-");
     let root = base.path().join("repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::write(
-        root.join("src/value.cjs"),
-        "exports.value = function value() { return 1; };\n",
-    )
-    .unwrap();
+    write_value_repo(&root, VALUE_SOURCE);
 
     let eng_a = OlemEngine::open(&root).unwrap();
     let eng_b = OlemEngine::open(&root).unwrap();
@@ -3446,21 +2732,11 @@ async fn cross_process_concurrent_verifications_under_sqlite_write_lock_preserve
 
     let op_id = "op-cross-verify".to_string();
     let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "{ return 1; }".into(),
-                replacement: "{ return 2; }".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: None,
-        best_effort: false,
+        ..edit_request(
+            &root,
+            block("src/value.cjs", "{ return 1; }", "{ return 2; }"),
+        )
     };
     let initial = eng_b.apply(req).await.unwrap();
     assert_eq!(initial.edit_status, EditStatus::Committed);
@@ -3468,33 +2744,8 @@ async fn cross_process_concurrent_verifications_under_sqlite_write_lock_preserve
     let locked_flag = base.path().join("db-locked");
     let unlock_flag = base.path().join("db-unlock");
     let _unlock_guard = TouchOnDrop(unlock_flag.clone());
-    let mut locker = Command::new(PY_BIN)
-        .args([
-            "-c",
-            concat!(
-                "import pathlib, sqlite3, sys, time\n",
-                "c = sqlite3.connect(sys.argv[1])\n",
-                "c.execute('BEGIN IMMEDIATE')\n",
-                "pathlib.Path(sys.argv[2]).write_text('1')\n",
-                "end = time.monotonic() + 10\n",
-                "while not pathlib.Path(sys.argv[3]).exists() and time.monotonic() < end:\n",
-                "    time.sleep(0.01)\n",
-                "c.commit()\n",
-                "c.close()\n",
-            ),
-        ])
-        .arg(&db_path)
-        .arg(&locked_flag)
-        .arg(&unlock_flag)
-        .spawn()
-        .unwrap();
-
-    for _ in 0..200 {
-        if locked_flag.exists() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    let mut locker =
+        lock_sqlite_writer(&db_path, &locked_flag, &unlock_flag, 10.0, 0.01, 200).await;
     assert!(
         locked_flag.exists(),
         "python sqlite locker did not acquire BEGIN IMMEDIATE"
@@ -3518,7 +2769,7 @@ async fn cross_process_concurrent_verifications_under_sqlite_write_lock_preserve
     );
 
     fs::write(&unlock_flag, "go\n").unwrap();
-    let _ = locker.wait();
+    assert!(locker.wait().unwrap().success());
 
     let attempt_earlier = t_earlier.await.unwrap().expect("earlier attempt token");
     let attempt_later = t_later.await.unwrap().expect("later attempt token");
@@ -3531,45 +2782,7 @@ async fn cross_process_concurrent_verifications_under_sqlite_write_lock_preserve
         "later caller must hold the winning higher attempt ({attempt_later} vs {attempt_earlier})"
     );
 
-    let make_report = |scope: VerifyScope, passed: bool| olem_proto::VerifyResponse {
-        passed,
-        commands_succeeded: passed,
-        exit_code: if passed { 0 } else { 1 },
-        scope,
-        verified_scope: if passed {
-            match scope {
-                VerifyScope::Full => olem_proto::VerifiedCoverage::FullSuite,
-                VerifyScope::Affected => olem_proto::VerifiedCoverage::AffectedTargets,
-            }
-        } else {
-            olem_proto::VerifiedCoverage::Uncovered
-        },
-        toolchain: "node".into(),
-        executed_targets: vec!["node --test".into()],
-        executed_test_count: Some(1),
-        zero_tests_executed: false,
-        selection_rationale: String::new(),
-        uncovered_scope: vec![],
-        shell_checks: vec![],
-        raw_bytes: 0,
-        folded_bytes: 0,
-        output: String::new(),
-        spill_id: None,
-        input_snapshot_id: "snap-cross-test".into(),
-        plan_id: format!("plan-{scope:?}"),
-        sandbox_backend: "test".into(),
-        tainted_by_concurrent_edit: false,
-        workspace_cloned: true,
-        write_fenced: false,
-        network_isolated: false,
-        snapshot_isolated: true,
-        queue_wait_ms: 0,
-        duration_ms: 1,
-        diagnostic_snapshot: None,
-        mutation_report: None,
-        persistence_warning: None,
-        phase_timings: None,
-    };
+    let make_report = |scope, passed| node_report("snap-cross-test", scope, passed);
 
     // Later (`full`) finishes first with Failed, earlier (`affected`) finishes last with Passed.
     assert_eq!(
@@ -3618,83 +2831,20 @@ async fn cross_process_concurrent_verifications_under_sqlite_write_lock_preserve
 
 #[tokio::test]
 async fn reusing_explicit_op_id_with_different_edits_or_worktree_returns_aborted_conflict() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     let dir = tempdir().unwrap();
     let main_wt = dir.path().join("main");
     let linked_wt = dir.path().join("linked");
     fs::create_dir_all(main_wt.join("src")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&main_wt)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .args(["config", "core.autocrlf", "false"])
-            .current_dir(&main_wt)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::write(
-        main_wt.join("src/value.cjs"),
-        "exports.value = function value() { return 1; };\n",
-    )
-    .unwrap();
-    assert!(
-        Command::new("git")
-            .args(["add", "src/value.cjs"])
-            .current_dir(&main_wt)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .args([
-                "-c",
-                "user.name=Olem Test",
-                "-c",
-                "user.email=olem@example.invalid",
-                "commit",
-                "-qm",
-                "seed",
-            ])
-            .current_dir(&main_wt)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .args(["worktree", "add", "-q", "-b", "linked-op-bind"])
-            .arg(&linked_wt)
-            .current_dir(&main_wt)
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(git(&main_wt, &["init", "-q"]).success());
+    assert!(git(&main_wt, &["config", "core.autocrlf", "false"]).success());
+    fs::write(main_wt.join("src/value.cjs"), VALUE_SOURCE).unwrap();
+    assert!(git(&main_wt, &["add", "src/value.cjs"]).success());
+    assert!(git_commit(&main_wt, "user.name=Olem Test", "seed").success());
+    assert!(add_worktree(&main_wt, &linked_wt, "linked-op-bind").success());
 
-    let make_req = |wt: &std::path::Path, op_id: &str, old: &str, new: &str| ApplyRequest {
-        worktree_root: Some(wt.to_path_buf()),
+    let make_req = |wt: &Path, op_id: &str, old: &str, new: &str| ApplyRequest {
         op_id: Some(op_id.to_string()),
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: old.into(),
-                replacement: new.into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: None,
-        best_effort: false,
+        ..edit_request(wt, block("src/value.cjs", old, new))
     };
 
     let eng = OlemEngine::open(&main_wt).unwrap();
@@ -3776,70 +2926,38 @@ async fn reusing_explicit_op_id_with_different_edits_or_worktree_returns_aborted
     eng.shutdown().await;
 }
 
-fn p_is_tx_journal(p: &std::path::Path) -> bool {
-    matches!(
-        p.extension().and_then(|x| x.to_str()),
-        Some("journal") | Some("receipt")
-    )
+fn journal_count(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| {
+            matches!(
+                p.extension().and_then(|x| x.to_str()),
+                Some("journal") | Some("receipt")
+            )
+        })
+        .count()
 }
 
 #[tokio::test]
 async fn stale_sqlite_fp_index_plus_failed_new_receipt_write_recovers_on_cross_process_implicit_retry()
  {
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     let base = short_tempdir("olem-stale-fp-");
     let root = base.path().join("repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let src_path = root.join("src/value.cjs");
-    fs::write(
-        &src_path,
-        "exports.value = function value() {\n    let count = 1;\n    return count;\n};\n",
-    )
-    .unwrap();
+    let src_path = write_value_repo(&root, COUNTER_SOURCE);
 
     let eng_a = OlemEngine::open(&root).unwrap();
     let eng_b = OlemEngine::open(&root).unwrap();
     let db_path = eng_a.store.db_path().to_path_buf();
     let tx_dir = olem_proto::discover_repo(&root).tx_dir();
 
-    let make_implicit_req = || ApplyRequest {
-        worktree_root: Some(root.clone()),
-        op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "    let count = 1;".into(),
-                replacement: "    let count = 1;\n    count += 1;".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: None,
-        best_effort: false,
-    };
+    let make_implicit_req = || edit_request(&root, increment_count("src/value.cjs"));
 
     // 1. First edit commits cleanly and populates SQLite `op_fp:* -> op_1`.
     let first = eng_a.apply(make_implicit_req()).await.unwrap();
     assert_eq!(first.edit_status, EditStatus::Committed);
     let op_1 = first.op_id.clone().expect("op_1 assigned");
-    assert_eq!(
-        fs::read_to_string(&src_path)
-            .unwrap()
-            .matches("count += 1;")
-            .count(),
-        1
-    );
+    assert_eq!(increments_on_disk(&src_path), 1);
 
     // 2. External user edit changes file hash so `op_1` becomes stale.
     let mut modified = fs::read_to_string(&src_path).unwrap();
@@ -3848,19 +2966,12 @@ async fn stale_sqlite_fp_index_plus_failed_new_receipt_write_recovers_on_cross_p
 
     // 3. Inject SQLite failure on `op_fp:*` before second edit (leaving SQLite pointing to `op_1`,
     //    while `committed-*.journal` holds `op_2`).
-    let add_trig = Command::new(PY_BIN)
-        .args([
-            "-c",
-            concat!(
-                "import sqlite3, sys\n",
-                "c = sqlite3.connect(sys.argv[1])\n",
-                "c.execute(\"CREATE TRIGGER fail_second_fp BEFORE INSERT ON kv_store WHEN NEW.key GLOB 'op_fp:*' BEGIN SELECT RAISE(FAIL, 'injected second receipt write failure'); END\")\n",
-                "c.commit(); c.close()\n",
-            ),
-        ])
-        .arg(&db_path)
-        .status()
-        .unwrap();
+    let add_trig = fail_kv_write(
+        &db_path,
+        "fail_second_fp",
+        "NEW.key GLOB 'op_fp:*'",
+        "injected second receipt write failure",
+    );
     assert!(add_trig.success());
 
     let second = eng_a.apply(make_implicit_req()).await.unwrap();
@@ -3875,23 +2986,10 @@ async fn stale_sqlite_fp_index_plus_failed_new_receipt_write_recovers_on_cross_p
         "expected receipt write warning, got {:?}",
         second.error
     );
-    assert_eq!(
-        fs::read_to_string(&src_path)
-            .unwrap()
-            .matches("count += 1;")
-            .count(),
-        2
-    );
+    assert_eq!(increments_on_disk(&src_path), 2);
 
     // Drop trigger; separate engine (empty memory cache) replays WITHOUT `op_id`.
-    let drop_trig = Command::new(PY_BIN)
-        .args([
-            "-c",
-            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('DROP TRIGGER fail_second_fp'); c.commit(); c.close()",
-        ])
-        .arg(&db_path)
-        .status()
-        .unwrap();
+    let drop_trig = sqlite_command(&db_path, "DROP TRIGGER fail_second_fp");
     assert!(drop_trig.success());
 
     let replay = eng_b.apply(make_implicit_req()).await.unwrap();
@@ -3902,10 +3000,7 @@ async fn stale_sqlite_fp_index_plus_failed_new_receipt_write_recovers_on_cross_p
         "implicit cross-process retry must skip stale op_1 index and recover op_2 from committed journal"
     );
     assert_eq!(
-        fs::read_to_string(&src_path)
-            .unwrap()
-            .matches("count += 1;")
-            .count(),
+        increments_on_disk(&src_path),
         2,
         "file must NOT be modified a third time on implicit retry"
     );
@@ -3918,11 +3013,7 @@ async fn stale_sqlite_fp_index_plus_failed_new_receipt_write_recovers_on_cross_p
             .is_some(),
         "op_2 must be backfilled into SQLite"
     );
-    let leftover = fs::read_dir(&tx_dir)
-        .unwrap()
-        .flatten()
-        .filter(|e| p_is_tx_journal(&e.path()))
-        .count();
+    let leftover = journal_count(&tx_dir);
     assert_eq!(
         leftover, 0,
         "committed journal must be cleaned after backfill"
@@ -3935,24 +3026,9 @@ async fn stale_sqlite_fp_index_plus_failed_new_receipt_write_recovers_on_cross_p
 #[tokio::test]
 async fn verify_start_sqlite_write_fault_returns_caller_outcome_without_overwriting_newer_attempt()
 {
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     let base = short_tempdir("olem-vstart-fault-");
     let root = base.path().join("repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::write(
-        root.join("src/value.cjs"),
-        "exports.value = function value() { return 1; };\n",
-    )
-    .unwrap();
+    write_value_repo(&root, VALUE_SOURCE);
 
     let eng_a = OlemEngine::open(&root).unwrap();
     let eng_b = OlemEngine::open(&root).unwrap();
@@ -3960,21 +3036,11 @@ async fn verify_start_sqlite_write_fault_returns_caller_outcome_without_overwrit
     let op_id = "op-verify-start-fault".to_string();
 
     let commit_req = ApplyRequest {
-        worktree_root: Some(root.clone()),
         op_id: Some(op_id.clone()),
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "{ return 1; }".into(),
-                replacement: "{ return 2; }".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: None,
-        best_effort: false,
+        ..edit_request(
+            &root,
+            block("src/value.cjs", "{ return 1; }", "{ return 2; }"),
+        )
     };
     assert_eq!(
         eng_b.apply(commit_req).await.unwrap().edit_status,
@@ -3982,19 +3048,13 @@ async fn verify_start_sqlite_write_fault_returns_caller_outcome_without_overwrit
     );
 
     // Block `in_progress = 1` writes so earlier verification fails to allocate an attempt in SQLite.
-    let add_trig = Command::new(PY_BIN)
-        .args([
-            "-c",
-            concat!(
-                "import sqlite3, sys\n",
-                "c = sqlite3.connect(sys.argv[1])\n",
-                "c.execute(\"CREATE TRIGGER fail_vstart BEFORE INSERT ON kv_store WHEN CASE WHEN NEW.key = 'op:op-verify-start-fault' THEN json_extract(NEW.value, '$.in_progress') = 1 ELSE 0 END BEGIN SELECT RAISE(FAIL, 'injected verify-start write fault'); END\")\n",
-                "c.commit(); c.close()\n",
-            ),
-        ])
-        .arg(&db_path)
-        .status()
-        .unwrap();
+    let add_trig = fail_kv_write(
+        &db_path,
+        "fail_vstart",
+        "CASE WHEN NEW.key = 'op:op-verify-start-fault' \
+             THEN json_extract(NEW.value, '$.in_progress') = 1 ELSE 0 END",
+        "injected verify-start write fault",
+    );
     assert!(add_trig.success());
 
     let earlier_start = eng_a.begin_op_verify(&op_id).await;
@@ -4014,14 +3074,7 @@ async fn verify_start_sqlite_write_fault_returns_caller_outcome_without_overwrit
     );
 
     // Drop trigger; later verification allocates attempt 1 and finishes FIRST with Failed (Full).
-    let drop_trig = Command::new(PY_BIN)
-        .args([
-            "-c",
-            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('DROP TRIGGER fail_vstart'); c.commit(); c.close()",
-        ])
-        .arg(&db_path)
-        .status()
-        .unwrap();
+    let drop_trig = sqlite_command(&db_path, "DROP TRIGGER fail_vstart");
     assert!(drop_trig.success());
 
     let later_attempt = match eng_b.begin_op_verify(&op_id).await {
@@ -4030,45 +3083,7 @@ async fn verify_start_sqlite_write_fault_returns_caller_outcome_without_overwrit
     };
     assert_eq!(later_attempt, 1);
 
-    let make_report = |scope: VerifyScope, passed: bool| olem_proto::VerifyResponse {
-        passed,
-        commands_succeeded: passed,
-        exit_code: if passed { 0 } else { 1 },
-        scope,
-        verified_scope: if passed {
-            match scope {
-                VerifyScope::Full => olem_proto::VerifiedCoverage::FullSuite,
-                VerifyScope::Affected => olem_proto::VerifiedCoverage::AffectedTargets,
-            }
-        } else {
-            olem_proto::VerifiedCoverage::Uncovered
-        },
-        toolchain: "node".into(),
-        executed_targets: vec!["node --test".into()],
-        executed_test_count: Some(1),
-        zero_tests_executed: false,
-        selection_rationale: String::new(),
-        uncovered_scope: vec![],
-        shell_checks: vec![],
-        raw_bytes: 0,
-        folded_bytes: 0,
-        output: String::new(),
-        spill_id: None,
-        input_snapshot_id: "snap-vstart-fault".into(),
-        plan_id: format!("plan-{scope:?}"),
-        sandbox_backend: "test".into(),
-        tainted_by_concurrent_edit: false,
-        workspace_cloned: true,
-        write_fenced: false,
-        network_isolated: false,
-        snapshot_isolated: true,
-        queue_wait_ms: 0,
-        duration_ms: 1,
-        diagnostic_snapshot: None,
-        mutation_report: None,
-        persistence_warning: None,
-        phase_timings: None,
-    };
+    let make_report = |scope, passed| node_report("snap-vstart-fault", scope, passed);
 
     assert_eq!(
         eng_b
@@ -4133,43 +3148,15 @@ async fn verify_start_sqlite_write_fault_returns_caller_outcome_without_overwrit
 
 #[tokio::test]
 async fn three_boundary_commit_interruption_recovery_matrix() {
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     let setup_repo = |prefix: &str| {
         let base = short_tempdir(prefix);
         let root = base.path().join("repo");
-        fs::create_dir_all(root.join("src")).unwrap();
-        assert!(
-            Command::new("git")
-                .args(["init", "-q"])
-                .current_dir(&root)
-                .status()
-                .unwrap()
-                .success()
-        );
-        fs::write(
-            root.join("src/value.cjs"),
-            "exports.value = function value() {\n    let count = 1;\n    return count;\n};\n",
-        )
-        .unwrap();
+        write_value_repo(&root, COUNTER_SOURCE);
         (base, root)
     };
-    let make_req = |root: &std::path::Path, op_id: Option<&str>| ApplyRequest {
-        worktree_root: Some(root.to_path_buf()),
+    let make_req = |root: &Path, op_id: Option<&str>| ApplyRequest {
         op_id: op_id.map(str::to_string),
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "    let count = 1;".into(),
-                replacement: "    let count = 1;\n    count += 1;".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: None,
-        best_effort: false,
+        ..edit_request(root, increment_count("src/value.cjs"))
     };
 
     // Boundary 1: interrupted right after file rename, BEFORE journal is marked committed.
@@ -4191,31 +3178,15 @@ async fn three_boundary_commit_interruption_recovery_matrix() {
         let eng2 = OlemEngine::open(&root).unwrap();
         eng2.recover_journals_locked().await.unwrap();
         assert_eq!(
-            fs::read_to_string(root.join("src/value.cjs"))
-                .unwrap()
-                .matches("count += 1;")
-                .count(),
+            increments_on_disk(root.join("src/value.cjs")),
             0,
             "Boundary 1 must roll back uncommitted edit"
         );
         assert!(eng2.get_operation("op-b1").await.unwrap().is_none());
         let retry = eng2.apply(make_req(&root, Some("op-b1"))).await.unwrap();
         assert_eq!(retry.edit_status, EditStatus::Committed);
-        assert_eq!(
-            fs::read_to_string(root.join("src/value.cjs"))
-                .unwrap()
-                .matches("count += 1;")
-                .count(),
-            1
-        );
-        assert_eq!(
-            fs::read_dir(&tx_dir)
-                .unwrap()
-                .flatten()
-                .filter(|e| p_is_tx_journal(&e.path()))
-                .count(),
-            0
-        );
+        assert_eq!(increments_on_disk(root.join("src/value.cjs")), 1);
+        assert_eq!(journal_count(&tx_dir), 0);
         eng2.shutdown().await;
     }
 
@@ -4260,24 +3231,14 @@ async fn three_boundary_commit_interruption_recovery_matrix() {
                 .unwrap()
                 .is_some()
         );
-        assert_eq!(
-            fs::read_dir(&tx_dir)
-                .unwrap()
-                .flatten()
-                .filter(|e| p_is_tx_journal(&e.path()))
-                .count(),
-            0
-        );
+        assert_eq!(journal_count(&tx_dir), 0);
         let implicit_retry = eng2.apply(make_req(&root, None)).await.unwrap();
         assert_eq!(implicit_retry.edit_status, EditStatus::Committed);
         assert_eq!(implicit_retry.op_id.as_deref(), Some("op-b2"));
         let explicit_retry = eng2.apply(make_req(&root, Some("op-b2"))).await.unwrap();
         assert_eq!(explicit_retry.edit_status, EditStatus::Committed);
         assert_eq!(
-            fs::read_to_string(root.join("src/value.cjs"))
-                .unwrap()
-                .matches("count += 1;")
-                .count(),
+            increments_on_disk(root.join("src/value.cjs")),
             1,
             "Boundary 2 recovered edit must never execute twice"
         );
@@ -4307,36 +3268,19 @@ async fn three_boundary_commit_interruption_recovery_matrix() {
                 .unwrap()
                 .is_some()
         );
-        assert_eq!(
-            fs::read_dir(&tx_dir)
-                .unwrap()
-                .flatten()
-                .filter(|e| p_is_tx_journal(&e.path()))
-                .count(),
-            1
-        );
+        assert_eq!(journal_count(&tx_dir), 1);
         eng1.shutdown().await;
 
         let eng2 = OlemEngine::open(&root).unwrap();
         eng2.recover_journals_locked().await.unwrap();
-        assert_eq!(
-            fs::read_dir(&tx_dir)
-                .unwrap()
-                .flatten()
-                .filter(|e| p_is_tx_journal(&e.path()))
-                .count(),
-            0
-        );
+        assert_eq!(journal_count(&tx_dir), 0);
         let implicit_retry = eng2.apply(make_req(&root, None)).await.unwrap();
         assert_eq!(implicit_retry.edit_status, EditStatus::Committed);
         assert_eq!(implicit_retry.op_id.as_deref(), Some("op-b3"));
         let explicit_retry = eng2.apply(make_req(&root, Some("op-b3"))).await.unwrap();
         assert_eq!(explicit_retry.edit_status, EditStatus::Committed);
         assert_eq!(
-            fs::read_to_string(root.join("src/value.cjs"))
-                .unwrap()
-                .matches("count += 1;")
-                .count(),
+            increments_on_disk(root.join("src/value.cjs")),
             1,
             "Boundary 3 recovered edit must never execute twice"
         );
@@ -4346,109 +3290,35 @@ async fn three_boundary_commit_interruption_recovery_matrix() {
 
 #[tokio::test]
 async fn commit_returns_op_id_quickly_under_sqlite_write_lock_and_backfills_after_unlock() {
-    let _env_write_guard = timeout_env_rwlock().write().await;
-    let prev_timeout = std::env::var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS").ok();
-    struct RestoreClientTimeout(Option<String>);
-    impl Drop for RestoreClientTimeout {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.0 {
-                    Some(v) => std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", v),
-                    None => std::env::remove_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS"),
-                }
-            }
-        }
-    }
-    let _restore_env = RestoreClientTimeout(prev_timeout);
-    unsafe {
-        std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", "1");
+    if rerun_with_env(
+        commit_returns_op_id_quickly_under_sqlite_write_lock_and_backfills_after_unlock,
+        &[(TIMEOUT, Some("1"))],
+    )
+    .await
+    {
+        return;
     }
 
     let base = short_tempdir("olem-lock-commit-");
     let root = base.path().join("repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let src_path = root.join("src/value.cjs");
-    fs::write(
-        &src_path,
-        "exports.value = function value() {\n    let count = 1;\n    return count;\n};\n",
-    )
-    .unwrap();
+    let src_path = write_value_repo(&root, COUNTER_SOURCE);
 
     let sock = base.path().join("daemon.sock");
     let repo_id = olem_proto::discover_repo(&root);
     let tx_dir = repo_id.tx_dir();
     let engine = OlemEngine::open(&root).unwrap();
     let db_path = engine.store.db_path().to_path_buf();
-    let server = DaemonServer::new(engine, sock.clone());
-    let server_handle = tokio::spawn(async move { server.serve().await });
-
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let server_handle = start_daemon(engine, &sock, 20).await;
 
     // Hold SQLite WAL writer lock externally while client timeout is 1s.
     let locked_flag = base.path().join("locked");
     let unlock_flag = base.path().join("unlock");
     let _unlock_guard = TouchOnDrop(unlock_flag.clone());
-    let mut locker = Command::new(PY_BIN)
-        .args([
-            "-c",
-            concat!(
-                "import pathlib, sqlite3, sys, time\n",
-                "c = sqlite3.connect(sys.argv[1])\n",
-                "c.execute('BEGIN IMMEDIATE')\n",
-                "pathlib.Path(sys.argv[2]).write_text('1')\n",
-                "end = time.monotonic() + 10\n",
-                "while not pathlib.Path(sys.argv[3]).exists() and time.monotonic() < end:\n",
-                "    time.sleep(0.01)\n",
-                "c.commit()\n",
-                "c.close()\n",
-            ),
-        ])
-        .arg(&db_path)
-        .arg(&locked_flag)
-        .arg(&unlock_flag)
-        .spawn()
-        .unwrap();
-    for _ in 0..100 {
-        if locked_flag.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let mut locker =
+        lock_sqlite_writer(&db_path, &locked_flag, &unlock_flag, 10.0, 0.01, 100).await;
     assert!(locked_flag.exists(), "external SQLite locker did not start");
 
-    let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
-        op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "    let count = 1;".into(),
-                replacement: "    let count = 1;\n    count += 1;".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: None,
-        best_effort: false,
-    };
+    let req = edit_request(&root, increment_count("src/value.cjs"));
 
     let t0 = std::time::Instant::now();
     let first = DaemonClient::apply_two_phase(&sock, &root, req.clone())
@@ -4462,13 +3332,7 @@ async fn commit_returns_op_id_quickly_under_sqlite_write_lock_and_backfills_afte
     assert_eq!(first.edit_status, EditStatus::Committed);
     assert_eq!(first.error, None);
     let op_id = first.op_id.clone().expect("op_id must be returned");
-    assert_eq!(
-        fs::read_to_string(&src_path)
-            .unwrap()
-            .matches("count += 1;")
-            .count(),
-        1
-    );
+    assert_eq!(increments_on_disk(&src_path), 1);
     assert!(
         olem_edit::read_committed_journal(&tx_dir, &op_id)
             .expect("committed journal must be readable while SQLite is locked")
@@ -4481,13 +3345,7 @@ async fn commit_returns_op_id_quickly_under_sqlite_write_lock_and_backfills_afte
         .await
         .expect("retry while locked must also return fast");
     assert_eq!(retry_locked.op_id.as_deref(), Some(op_id.as_str()));
-    assert_eq!(
-        fs::read_to_string(&src_path)
-            .unwrap()
-            .matches("count += 1;")
-            .count(),
-        1
-    );
+    assert_eq!(increments_on_disk(&src_path), 1);
 
     // Release SQLite lock and verify replay backfills SQLite and cleans committed journal.
     fs::write(&unlock_flag, "go\n").unwrap();
@@ -4498,13 +3356,7 @@ async fn commit_returns_op_id_quickly_under_sqlite_write_lock_and_backfills_afte
         .unwrap();
     assert_eq!(replay.edit_status, EditStatus::Committed);
     assert_eq!(replay.op_id.as_deref(), Some(op_id.as_str()));
-    assert_eq!(
-        fs::read_to_string(&src_path)
-            .unwrap()
-            .matches("count += 1;")
-            .count(),
-        1
-    );
+    assert_eq!(increments_on_disk(&src_path), 1);
     assert!(
         olem_edit::read_committed_journal(&tx_dir, &op_id)
             .expect("committed journal lookup must succeed after SQLite backfill")
@@ -4519,50 +3371,14 @@ async fn commit_returns_op_id_quickly_under_sqlite_write_lock_and_backfills_afte
 #[tokio::test]
 async fn concurrent_edit_and_verify_under_sqlite_lock_succeeds_without_snapshot_tmp_race_or_queue_stall()
  {
-    struct TouchOnDrop(std::path::PathBuf);
-    impl Drop for TouchOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "1");
-        }
-    }
-
-    let _env_write_guard = timeout_env_rwlock().write().await;
-    let prev_timeout = std::env::var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS").ok();
-    struct RestoreClientTimeout(Option<String>);
-    impl Drop for RestoreClientTimeout {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.0 {
-                    Some(v) => std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", v),
-                    None => std::env::remove_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS"),
-                }
-            }
-        }
-    }
-    let _restore_env = RestoreClientTimeout(prev_timeout);
-    unsafe {
-        std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", "1");
+    if rerun_with_env(concurrent_edit_and_verify_under_sqlite_lock_succeeds_without_snapshot_tmp_race_or_queue_stall, &[(TIMEOUT, Some("1"))]).await {
+        return;
     }
 
     let base = short_tempdir("olem-mixed-sqlite-");
-    let root = base.path().join("repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::create_dir_all(root.join("tests")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::write(
-        root.join("package.json"),
-        "{\"name\":\"mixed-sqlite-fixture\",\"type\":\"commonjs\",\"version\":\"1.0.0\"}\n",
-    )
-    .unwrap();
-    let editable =
-        "exports.value = function value() {\n    let count = 1;\n    return count;\n};\n";
+    let root = node_project(base.path(), "mixed-sqlite-fixture");
+
+    let editable = COUNTER_SOURCE;
     let first_path = root.join("src/value.cjs");
     let second_path = root.join("src/second.cjs");
     fs::write(&first_path, editable).unwrap();
@@ -4576,84 +3392,20 @@ async fn concurrent_edit_and_verify_under_sqlite_lock_succeeds_without_snapshot_
     let sock = base.path().join("daemon.sock");
     let engine = OlemEngine::open(&root).unwrap();
     let db_path = engine.store.db_path().to_path_buf();
-    let server = DaemonServer::new(engine.clone(), sock.clone());
-    let server_handle = tokio::spawn(async move { server.serve().await });
-
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let server_handle = start_daemon(engine.clone(), &sock, 20).await;
 
     let locked_flag = base.path().join("locked");
     let unlock_flag = base.path().join("unlock");
     let _unlock_guard = TouchOnDrop(unlock_flag.clone());
-    let mut locker = Command::new(PY_BIN)
-        .args([
-            "-c",
-            concat!(
-                "import pathlib, sqlite3, sys, time\n",
-                "c = sqlite3.connect(sys.argv[1])\n",
-                "c.execute('BEGIN IMMEDIATE')\n",
-                "pathlib.Path(sys.argv[2]).write_text('1')\n",
-                "end = time.monotonic() + 12\n",
-                "while not pathlib.Path(sys.argv[3]).exists() and time.monotonic() < end:\n",
-                "    time.sleep(0.01)\n",
-                "c.commit()\n",
-                "c.close()\n",
-            ),
-        ])
-        .arg(&db_path)
-        .arg(&locked_flag)
-        .arg(&unlock_flag)
-        .spawn()
-        .unwrap();
-    for _ in 0..100 {
-        if locked_flag.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let mut locker =
+        lock_sqlite_writer(&db_path, &locked_flag, &unlock_flag, 12.0, 0.01, 100).await;
     assert!(locked_flag.exists(), "external SQLite locker did not start");
 
     let verify_req = ApplyRequest {
-        worktree_root: Some(root.clone()),
-        op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "    let count = 1;".into(),
-                replacement: "    let count = 1;\n    count += 1;".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
         verify: Some(VerifyScope::Full),
-        best_effort: false,
+        ..edit_request(&root, increment_count("src/value.cjs"))
     };
-    let second_req = ApplyRequest {
-        worktree_root: Some(root.clone()),
-        op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/second.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "    let count = 1;".into(),
-                replacement: "    let count = 1;\n    count += 1;".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: None,
-        best_effort: false,
-    };
+    let second_req = edit_request(&root, increment_count("src/second.cjs"));
 
     // First edit+verify commits in Phase 1, then Phase 2 times out on client after 1s while
     // `begin_op_verify` waits outside the store actor queue.
@@ -4721,13 +3473,7 @@ async fn concurrent_edit_and_verify_under_sqlite_lock_succeeds_without_snapshot_
         .await
         .unwrap();
     assert_eq!(replay.op_id.as_deref(), Some(second_op.as_str()));
-    assert_eq!(
-        fs::read_to_string(&second_path)
-            .unwrap()
-            .matches("count += 1;")
-            .count(),
-        1
-    );
+    assert_eq!(increments_on_disk(&second_path), 1);
 
     DaemonClient::shutdown_if_running(&sock).await;
     let _ = server_handle.await;
@@ -4735,82 +3481,32 @@ async fn concurrent_edit_and_verify_under_sqlite_lock_succeeds_without_snapshot_
 
 #[tokio::test]
 async fn timed_out_disconnected_edit_request_is_cancelled_before_writing_to_disk() {
-    let _env_write_guard = timeout_env_rwlock().write().await;
-    let prev_timeout = std::env::var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS").ok();
-    struct RestoreClientTimeout(Option<String>);
-    impl Drop for RestoreClientTimeout {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.0 {
-                    Some(v) => std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", v),
-                    None => std::env::remove_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS"),
-                }
-            }
-        }
-    }
-    let _restore_env = RestoreClientTimeout(prev_timeout);
-    unsafe {
-        std::env::set_var("OLEM_DAEMON_CLIENT_TIMEOUT_SECS", "1");
+    if rerun_with_env(
+        timed_out_disconnected_edit_request_is_cancelled_before_writing_to_disk,
+        &[(TIMEOUT, Some("1"))],
+    )
+    .await
+    {
+        return;
     }
 
     let base = short_tempdir("olem-cancel-edit-");
     let root = base.path().join("repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let src_path = root.join("src/value.cjs");
-    fs::write(
-        &src_path,
-        "exports.value = function value() {\n    let count = 1;\n    return count;\n};\n",
-    )
-    .unwrap();
+    let src_path = write_value_repo(&root, COUNTER_SOURCE);
 
     let sock = base.path().join("daemon.sock");
     let repo_id = olem_proto::discover_repo(&root);
     let tx_lock_path = repo_id.tx_lock_path();
     let tx_dir = repo_id.tx_dir();
     let engine = OlemEngine::open(&root).unwrap();
-    let server = DaemonServer::new(engine, sock.clone());
-    let server_handle = tokio::spawn(async move { server.serve().await });
-
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let server_handle = start_daemon(engine, &sock, 20).await;
 
     // Hold the OS `tx.lock` externally past the 1s client timeout so the edit request is queued
     // before Phase 3/4 disk mutation can start.
     let held_tx_lock = olem_proto::TxLock::acquire(&tx_lock_path, Duration::from_secs(5))
         .expect("acquire external tx.lock");
 
-    let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
-        op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "    let count = 1;".into(),
-                replacement: "    let count = 1;\n    count += 1;".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
-        verify: None,
-        best_effort: false,
-    };
+    let req = edit_request(&root, increment_count("src/value.cjs"));
 
     let timed_out = DaemonClient::apply_two_phase(&sock, &root, req.clone()).await;
     assert!(
@@ -4823,10 +3519,7 @@ async fn timed_out_disconnected_edit_request_is_cancelled_before_writing_to_disk
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     assert_eq!(
-        fs::read_to_string(&src_path)
-            .unwrap()
-            .matches("count += 1;")
-            .count(),
+        increments_on_disk(&src_path),
         0,
         "disconnected timed-out edit request must not mutate files after lock release"
     );
@@ -4842,13 +3535,7 @@ async fn timed_out_disconnected_edit_request_is_cancelled_before_writing_to_disk
         .await
         .expect("retry after unlock must succeed");
     assert_eq!(retry.edit_status, EditStatus::Committed);
-    assert_eq!(
-        fs::read_to_string(&src_path)
-            .unwrap()
-            .matches("count += 1;")
-            .count(),
-        1
-    );
+    assert_eq!(increments_on_disk(&src_path), 1);
 
     DaemonClient::shutdown_if_running(&sock).await;
     let _ = server_handle.await;
@@ -4857,38 +3544,11 @@ async fn timed_out_disconnected_edit_request_is_cancelled_before_writing_to_disk
 #[tokio::test]
 async fn verify_start_allocation_timeout_clears_preseeded_in_progress_and_retains_tracked_tmp_fixture()
  {
-    struct TouchOnDrop(std::path::PathBuf);
-    impl Drop for TouchOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "1");
-        }
-    }
-
-    let _env_read_guard = timeout_env_rwlock().read().await;
-
     let base = short_tempdir("olem-unalloc-verify-");
-    let root = base.path().join("repo");
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::create_dir_all(root.join("tests")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::write(
-        root.join("package.json"),
-        "{\"name\":\"unalloc-verify-fixture\",\"type\":\"commonjs\",\"version\":\"1.0.0\"}\n",
-    )
-    .unwrap();
+    let root = node_project(base.path(), "unalloc-verify-fixture");
+
     let src_path = root.join("src/value.cjs");
-    fs::write(
-        &src_path,
-        "exports.value = function value() {\n    let count = 1;\n    return count;\n};\n",
-    )
-    .unwrap();
+    fs::write(&src_path, COUNTER_SOURCE).unwrap();
     let tracked_tmp_rel = "src/.olem-tmp-00000000000000000000000000000000";
     fs::write(root.join(tracked_tmp_rel), "versioned fixture\n").unwrap();
     fs::write(
@@ -4896,96 +3556,25 @@ async fn verify_start_allocation_timeout_clears_preseeded_in_progress_and_retain
         "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst fs = require('node:fs');\nconst path = require('node:path');\ntest('reads tracked .olem-tmp fixture and updated value', () => {\n    assert.equal(fs.readFileSync(path.join(__dirname, '..', 'src/.olem-tmp-00000000000000000000000000000000'), 'utf8'), 'versioned fixture\\n');\n    assert.equal(require('../src/value.cjs').value(), 2);\n});\n",
     )
     .unwrap();
-    assert!(
-        Command::new("git")
-            .args(["add", "--", "."])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .args([
-                "-c",
-                "user.name=Olem",
-                "-c",
-                "user.email=olem@example.invalid",
-                "commit",
-                "-qm",
-                "commit tracked fixture",
-            ])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(git(&root, &["add", "--", "."]).success());
+    assert!(git_commit(&root, "user.name=Olem", "commit tracked fixture").success());
 
     let sock = base.path().join("daemon.sock");
     let engine = OlemEngine::open(&root).unwrap();
     let db_path = engine.store.db_path().to_path_buf();
-    let server = DaemonServer::new(engine.clone(), sock.clone());
-    let server_handle = tokio::spawn(async move { server.serve().await });
-
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let server_handle = start_daemon(engine.clone(), &sock, 20).await;
 
     // Hold SQLite `BEGIN IMMEDIATE` for ~5.8s (> 5s `begin_op_verify` timeout) so attempt
     // allocation returns `Unpersisted` while inline verification itself still runs and passes.
     let locked_flag = base.path().join("locked");
     let unlock_flag = base.path().join("unlock");
     let _unlock_guard = TouchOnDrop(unlock_flag.clone());
-    let mut locker = Command::new(PY_BIN)
-        .args([
-            "-c",
-            concat!(
-                "import pathlib, sqlite3, sys, time\n",
-                "c = sqlite3.connect(sys.argv[1])\n",
-                "c.execute('BEGIN IMMEDIATE')\n",
-                "pathlib.Path(sys.argv[2]).write_text('1')\n",
-                "end = time.monotonic() + 5.8\n",
-                "while not pathlib.Path(sys.argv[3]).exists() and time.monotonic() < end:\n",
-                "    time.sleep(0.02)\n",
-                "c.commit()\n",
-                "c.close()\n",
-            ),
-        ])
-        .arg(&db_path)
-        .arg(&locked_flag)
-        .arg(&unlock_flag)
-        .spawn()
-        .unwrap();
-    for _ in 0..100 {
-        if locked_flag.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let mut locker = lock_sqlite_writer(&db_path, &locked_flag, &unlock_flag, 5.8, 0.02, 100).await;
     assert!(locked_flag.exists(), "external SQLite locker did not start");
 
     let req = ApplyRequest {
-        worktree_root: Some(root.clone()),
-        op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks {
-            rev: None,
-            path: "src/value.cjs".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "    let count = 1;".into(),
-                replacement: "    let count = 1;\n    count += 1;".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-        }],
         verify: Some(VerifyScope::Full),
-        best_effort: false,
+        ..edit_request(&root, increment_count("src/value.cjs"))
     };
 
     let first = DaemonClient::apply_two_phase(&sock, &root, req.clone())
@@ -5011,29 +3600,12 @@ async fn verify_start_allocation_timeout_clears_preseeded_in_progress_and_retain
     // Wait for locker to finish (~0.5s remaining) and check `GetOperation`:
     // `in_progress` MUST ALREADY BE `false` without requiring a manual re-verify!
     assert!(locker.wait().unwrap().success());
-    match DaemonClient::send(
-        &sock,
-        &DaemonRequest::GetOperation {
-            op_id: op_id.clone(),
-        },
-    )
-    .await
-    .unwrap()
-    {
-        DaemonResponse::Operation {
-            found: true,
-            in_progress,
-            response: Some(op_resp),
-            ..
-        } => {
-            assert!(
-                !in_progress,
-                "finished unpersisted verify must clear pre-seeded in_progress"
-            );
-            assert_eq!(op_resp.verify_status, VerifyStatus::NotRequested);
-        }
-        other => panic!("unexpected GetOperation after unlock: {other:?}"),
-    }
+    let (in_progress, op_resp) = query_op(&sock, &op_id).await;
+    assert!(
+        !in_progress,
+        "finished unpersisted verify must clear pre-seeded in_progress"
+    );
+    assert_eq!(op_resp.verify_status, VerifyStatus::NotRequested);
 
     // Retry reuses the committed edit once and persists Passed cleanly.
     let retry = DaemonClient::apply_two_phase(&sock, &root, req)
@@ -5048,13 +3620,7 @@ async fn verify_start_allocation_timeout_clears_preseeded_in_progress_and_retain
     let (in_prog_after, resp_after) = engine.get_operation(&op_id).await.unwrap().unwrap();
     assert!(!in_prog_after);
     assert_eq!(resp_after.verify_status, VerifyStatus::Passed);
-    assert_eq!(
-        fs::read_to_string(&src_path)
-            .unwrap()
-            .matches("count += 1;")
-            .count(),
-        1
-    );
+    assert_eq!(increments_on_disk(&src_path), 1);
 
     DaemonClient::shutdown_if_running(&sock).await;
     let _ = server_handle.await;
@@ -5133,28 +3699,8 @@ async fn non_git_upgrade_recovers_legacy_in_tree_tx_under_legacy_lock() {
     let legacy_tx = legacy_olem.join("tx");
     let crash_req = ApplyRequest {
         edits: vec![
-            FileEdit::ReplaceBlocks {
-                path: "a.txt".into(),
-                blocks: vec![olem_proto::TextBlock {
-                    target: "orig-a".into(),
-                    replacement: "partial-a".into(),
-                    start_line: None,
-                    end_line: None,
-                    replace_all: false,
-                }],
-                rev: None,
-            },
-            FileEdit::ReplaceBlocks {
-                path: "b.txt".into(),
-                blocks: vec![olem_proto::TextBlock {
-                    target: "orig-b".into(),
-                    replacement: "partial-b".into(),
-                    start_line: None,
-                    end_line: None,
-                    replace_all: false,
-                }],
-                rev: None,
-            },
+            block("a.txt", "orig-a", "partial-a"),
+            block("b.txt", "orig-b", "partial-b"),
         ],
         ..Default::default()
     };
@@ -5212,8 +3758,110 @@ async fn non_git_upgrade_recovers_legacy_in_tree_tx_under_legacy_lock() {
                 .is_some_and(|ext| ext == "journal")
         })
         .count();
-    assert_eq!(remaining_journals, 0, "legacy journal must be removed after recovery");
+    assert_eq!(
+        remaining_journals, 0,
+        "legacy journal must be removed after recovery"
+    );
     eng.shutdown().await;
+}
+
+#[tokio::test]
+async fn unreadable_legacy_receipts_block_duplicate_writes_until_the_database_is_restored() {
+    let dir = short_tempdir("olem-legacy-unreadable-");
+    let ws = dir.path().join("workspace");
+    let path = ws.join("a.txt");
+    write_file(path.clone(), "header\n");
+    let db = ws.join(".olem-data/olem/olem.db");
+    let req = ApplyRequest {
+        op_id: Some("legacy-retry".into()),
+        ..edit_request(&ws, block("a.txt", "header\n", "header\nonce\n"))
+    };
+    let legacy = OlemEngine::open_with_db(&ws, &db).unwrap();
+    assert_eq!(
+        legacy.apply(req.clone()).await.unwrap().edit_status,
+        EditStatus::Committed
+    );
+    legacy.shutdown().await;
+    drop(legacy);
+
+    let backup = dir.path().join("saved.db");
+    fs::rename(&db, &backup).unwrap();
+    fs::write(&db, b"not a sqlite database").unwrap();
+    let upgraded = OlemEngine::open(&ws).unwrap();
+    let result = upgraded.apply(req.clone()).await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), "header\nonce\n");
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("legacy") && error.contains("olem.db"),
+        "{error}"
+    );
+    assert!(upgraded.get_operation("legacy-retry").await.is_err());
+
+    fs::remove_file(&db).unwrap();
+    fs::rename(backup, &db).unwrap();
+    let replay = upgraded.apply(req).await.unwrap();
+    assert_eq!(replay.op_id.as_deref(), Some("legacy-retry"));
+    assert_eq!(replay.edit_status, EditStatus::Committed);
+    assert_eq!(fs::read_to_string(path).unwrap(), "header\nonce\n");
+    upgraded.shutdown().await;
+}
+
+#[tokio::test]
+async fn upgrading_an_unchecked_migration_marker_recovers_only_missing_receipts() {
+    let dir = short_tempdir("olem-old-marker-");
+    let ws = dir.path().join("workspace");
+    let file = ws.join("a.txt");
+    write_file(file.clone(), "header\n");
+    let db = ws.join(".olem-data/olem/olem.db");
+    let legacy = OlemEngine::open_with_db(&ws, &db).unwrap();
+    let req = edit_request(&ws, block("a.txt", "header\n", "header\nonce\n"));
+    let first = legacy.apply(req.clone()).await.unwrap();
+    assert_eq!(first.edit_status, EditStatus::Committed);
+    legacy
+        .store
+        .kv_put("op:existing", "from old workspace")
+        .await
+        .unwrap();
+    legacy.shutdown().await;
+    drop(legacy);
+
+    // The old clock can be ahead of the current one. Repair must still preserve live keys.
+    assert!(
+        sqlite_command(
+            &db,
+            "UPDATE kv_store SET updated_at=9223372036854775807 WHERE key='op:existing'"
+        )
+        .success()
+    );
+    // v0.1.12 could write this marker after a failed sqlite_master query.
+    let repo = olem_proto::discover_repo(&ws);
+    let dst = olem_store::StoreHandle::open(repo.db_path()).unwrap();
+    let old = repo.existing_legacy_in_tree_db_path().unwrap();
+    let key = format!(
+        "meta:migrated_op_kv:{}",
+        olem_store::blake3_hex(old.to_string_lossy().as_bytes())
+    );
+    dst.kv_put(key, "1").await.unwrap();
+    dst.kv_put("op:existing", "from active workspace")
+        .await
+        .unwrap();
+    dst.shutdown().await;
+    drop(dst);
+
+    let upgraded = OlemEngine::open(&ws).unwrap();
+    let replay = upgraded.apply(req).await.unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), "header\nonce\n");
+    assert_eq!(replay.op_id, first.op_id);
+    assert_eq!(
+        upgraded
+            .store
+            .kv_get("op:existing")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("from active workspace")
+    );
+    upgraded.shutdown().await;
 }
 
 #[tokio::test]
@@ -5230,39 +3878,10 @@ async fn non_git_upgrade_migrates_legacy_sqlite_receipts_when_tx_dir_is_empty() 
     fs::create_dir_all(legacy_olem.join("tx")).unwrap();
 
     let explicit_req = ApplyRequest {
-        worktree_root: Some(ws.clone()),
         op_id: Some("legacy-explicit-op".into()),
-        edits: vec![FileEdit::ReplaceBlocks {
-            path: "a.txt".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "header\n".into(),
-                replacement: "header\ninserted-once-a\n".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-            rev: None,
-        }],
-        verify: None,
-        best_effort: false,
+        ..edit_request(&ws, block("a.txt", "header\n", "header\ninserted-once-a\n"))
     };
-    let implicit_req = ApplyRequest {
-        worktree_root: Some(ws.clone()),
-        op_id: None,
-        edits: vec![FileEdit::ReplaceBlocks {
-            path: "b.txt".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "header\n".into(),
-                replacement: "header\ninserted-once-b\n".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-            rev: None,
-        }],
-        verify: None,
-        best_effort: false,
-    };
+    let implicit_req = edit_request(&ws, block("b.txt", "header\n", "header\ninserted-once-b\n"));
 
     let legacy_eng = OlemEngine::open_with_db(&ws, &legacy_db).unwrap();
     let r1 = legacy_eng.apply(explicit_req.clone()).await.unwrap();
@@ -5338,21 +3957,8 @@ async fn readonly_sibling_workspace_does_not_lose_committed_op_id_in_other_works
 
     // Commit an op in workspace B under its normal state directory.
     let req_b = ApplyRequest {
-        worktree_root: Some(ws_b.clone()),
         op_id: Some("ws-b-committed-op".into()),
-        edits: vec![FileEdit::ReplaceBlocks {
-            path: "b.txt".into(),
-            blocks: vec![olem_proto::TextBlock {
-                target: "header\n".into(),
-                replacement: "header\nkeep-once-b\n".into(),
-                start_line: None,
-                end_line: None,
-                replace_all: false,
-            }],
-            rev: None,
-        }],
-        verify: None,
-        best_effort: false,
+        ..edit_request(&ws_b, block("b.txt", "header\n", "header\nkeep-once-b\n"))
     };
     let eng_b1 = OlemEngine::open(&ws_b).unwrap();
     let b_state_before = eng_b1.repo.common_dir.clone();

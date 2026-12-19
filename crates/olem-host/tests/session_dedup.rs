@@ -563,3 +563,45 @@ async fn many_long_cache_headers_respect_budget_and_only_displayed_hits_affect_r
     }
     f.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_disappearing_file_does_not_cancel_pending_line_removal() {
+    let source = lines(48);
+    let f = Fixture::new(&source);
+    let path = f.dir.path().join("sample.rs");
+    let read = f.read("replaced", "sample.rs:1-48").await;
+    std::fs::remove_file(&path).unwrap();
+    f.engine.reconcile_delivered_slice_spans(
+        f.dir.path(),
+        "replaced",
+        slices(&read),
+        &[("sample.rs".into(), 1, 16), ("sample.rs".into(), 33, 48)],
+    );
+    std::fs::write(&path, &source).unwrap();
+    let middle = f.read("replaced", "sample.rs:17-32").await;
+    assert!(assert_source(&middle).content.contains("line 0025"));
+    let first = f.read("replaced", "sample.rs:1-16").await;
+    assert!(slices(&first)[0].cache_hit);
+    f.engine.shutdown().await;
+}
+
+#[test]
+fn dropped_ranges_do_not_wrap_after_the_last_representable_line() {
+    let path = "sample.rs".to_string();
+    let fetched = [FileSliceResult {
+        path: path.clone(),
+        start_line: 1,
+        end_line: usize::MAX,
+        total_lines: usize::MAX,
+        cache_hit: false,
+        saved_bytes: 0,
+        content: String::new(),
+        rev: None,
+        scope: None,
+    }];
+    let delivered = [(path.clone(), 42, usize::MAX), (path.clone(), 1, 27)];
+    assert_eq!(
+        OlemEngine::compute_dropped_slice_spans(&fetched, &delivered),
+        [(path, 28, 41)]
+    );
+}

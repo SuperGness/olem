@@ -1,3 +1,7 @@
+#[path = "../../test-support/project.rs"]
+mod test_project;
+use test_project::write_file;
+
 use olem_graph::{analyze_impact_shared, compute_all_semantic_stamps};
 use olem_host::OlemEngine;
 use olem_proto::{
@@ -7,39 +11,80 @@ use std::fs;
 use std::sync::Arc;
 
 fn call(from: &str, caller: &str, to: &str, target: &str, line: usize) -> SemanticEdge {
-    SemanticEdge {
-        from_file: from.into(),
-        from_symbol: caller.into(),
-        from_line: line,
-        to_file: to.into(),
-        to_symbol: target.into(),
-        to_line: 1,
-        kind: EdgeKind::Calls,
-        source: EdgeSource::SyntaxInferred,
-        detail: String::new(),
+    SemanticEdge::new(
+        (from, caller, line),
+        (to, target, 1),
+        EdgeKind::Calls,
+        EdgeSource::SyntaxInferred,
+        "",
+    )
+}
+
+#[tokio::test]
+async fn equal_size_projections_keep_their_own_callers_without_duplicate_store_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::write(root.join("api.rs"), "pub fn foo() {}\npub fn bar() {}\n").unwrap();
+    let engine = OlemEngine::open_with_db(&root, root.join("index.sqlite")).unwrap();
+    let (config_hash, tree_stamp) = compute_all_semantic_stamps(&root).rust;
+    engine
+        .store
+        .save_semantic_index(SemanticIndexSnapshot {
+            worktree_id: engine.repo.worktree_id.clone(),
+            lang: "rust".into(),
+            config_hash,
+            tree_stamp,
+            edges: vec![
+                call("a.rs", "left", "api.rs", "foo", 1),
+                call("b.rs", "right", "api.rs", "bar", 2),
+            ],
+            exports: vec![],
+        })
+        .await
+        .unwrap();
+
+    engine.store.reset_performance_snapshot();
+    for (symbol, caller) in [("foo", "left"), ("bar", "right")]
+        .into_iter()
+        .cycle()
+        .take(32)
+    {
+        let response = engine
+            .impact(ImpactRequest {
+                symbols: vec![symbol.into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.inferred_edges.len(), 1, "{symbol}");
+        assert_eq!(response.inferred_edges[0].from_symbol, caller);
     }
+    let stats = engine.store.performance_snapshot();
+    // One language needs only the initial projection, which contains both hops.
+    assert!(
+        stats.csr_cache_hits + stats.csr_cache_misses <= 32,
+        "{stats:?}"
+    );
+    engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn cross_language_second_hops_survive_store_projection_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
-    fs::write(root.join("api.rs"), "pub fn api() {}\n").unwrap();
-    fs::write(
+    write_file(root.join("api.rs"), "pub fn api() {}\n");
+    write_file(
         root.join("bridge.rs"),
         "pub struct Mod;\nimpl Mod { pub fn bridge() { api() } }\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("unres_bridge.rs"),
         "fn unres_bridge() { api() }\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("app.ts"),
         "export function run() { bridge() }\nexport function run_unres() { unres_bridge() }\n",
-    )
-    .unwrap();
+    );
     let db = root.join("impact.sqlite");
     let engine = OlemEngine::open_with_db(&root, &db).unwrap();
     let stamps = compute_all_semantic_stamps(&root);
@@ -141,26 +186,22 @@ async fn gdscript_host_engine_impact_and_explore_work_end_to_end() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
-    fs::write(
+    write_file(
         root.join("project.godot"),
         "[application]\nconfig/name=\"Arena\"\n\n[autoload]\nBus=\"*res://bus.gd\"\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("bus.gd"),
         "extends Node\n\nfunc notify_hit(dmg: int) -> void:\n\tpass\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("turret.gd"),
         "class_name Turret\nextends Node2D\n\nfunc _on_fire_pressed() -> void:\n\tBus.notify_hit(25)\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("turret.tscn"),
         "[gd_scene load_steps=2 format=3]\n[ext_resource type=\"Script\" path=\"res://turret.gd\" id=\"1_t\"]\n[node name=\"Turret\" type=\"Node2D\"]\nscript = ExtResource(\"1_t\")\n[node name=\"FireBtn\" type=\"Button\" parent=\".\"]\n[connection signal=\"pressed\" from=\"FireBtn\" to=\".\" method=\"_on_fire_pressed\"]\n",
-    )
-    .unwrap();
+    );
 
     let db = root.join("gd_impact.sqlite");
     let engine = OlemEngine::open_with_db(&root, &db).unwrap();
@@ -220,30 +261,22 @@ async fn php_host_engine_impact_and_explore_work_end_to_end() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
-    fs::create_dir_all(root.join("src/Repository")).unwrap();
-    fs::create_dir_all(root.join("src/Service")).unwrap();
-    fs::create_dir_all(root.join("src/Controller")).unwrap();
-
-    fs::write(
+    write_file(
         root.join("composer.json"),
         r#"{"name":"demo/shop","autoload":{"psr-4":{"App\\":"src/"}}}"#,
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("src/Repository/OrderRepository.php"),
         "<?php\nnamespace App\\Repository;\n\nclass OrderRepository {\n    public function save(int $orderId): bool {\n        return $orderId > 0;\n    }\n}\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("src/Service/OrderService.php"),
         "<?php\nnamespace App\\Service;\n\nuse App\\Repository\\OrderRepository;\n\nclass OrderService {\n    public function __construct(private readonly OrderRepository $repo) {}\n\n    public function place(int $orderId): bool {\n        return $this->repo->save($orderId);\n    }\n}\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("src/Controller/OrderController.php"),
         "<?php\nnamespace App\\Controller;\n\nuse App\\Service\\OrderService;\n\nclass OrderController {\n    public function __construct(private readonly OrderService $service) {}\n\n    public function store(int $orderId): bool {\n        return $this->service->place($orderId);\n    }\n}\n",
-    )
-    .unwrap();
+    );
 
     let db = root.join("php_impact.sqlite");
     let engine = OlemEngine::open_with_db(&root, &db).unwrap();

@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
 use olem_proto::{
     ApplyRequest, ApplyResponse, CodeModeStatus, DAEMON_PROTOCOL_VERSION, DaemonDiagnostics,
-    DaemonDiscoveryRecord, DaemonRequest, DaemonResponse, DiskIoBucket, EditStatus, FlightEntry,
-    IpcListener, IpcStream, LeaderLock, Lock, MAX_IPC_REQUEST_BYTES, MAX_IPC_RESPONSE_BYTES,
-    TxLock, VerifyRequest, VerifyStatus, cleanup_endpoint_file, current_disk_io_bucket,
-    endpoint_exists, init_flight_log_file, log_daemon_event, next_req_id, now_epoch_ms,
-    read_ipc_frame_async, recent_flights, record_flight, snapshot_disk_io,
+    DaemonDiscoveryRecord, DaemonRequest, DaemonResponse, DiskIoBucket, EditStatus, ExploreRequest,
+    FlightEntry, IpcListener, IpcStream, LeaderLock, Lock, MAX_IPC_REQUEST_BYTES,
+    MAX_IPC_RESPONSE_BYTES, TxLock, VerifyRequest, VerifyStatus, cleanup_endpoint_file,
+    current_disk_io_bucket, endpoint_exists, init_flight_log_file, log_daemon_event, next_req_id,
+    now_epoch_ms, read_ipc_frame_async, recent_flights, record_flight, snapshot_disk_io,
     sweep_stale_ipc_endpoints, with_request_disk_io, write_ipc_frame_async,
 };
 use std::collections::HashMap;
@@ -16,9 +16,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Semaphore, SemaphorePermit, watch};
 
-use crate::engine::OlemEngine;
+use crate::engine::{
+    DEFAULT_SESSION_ID, OlemEngine, PendingSliceCommit, VerifyStartOutcome, merge_optional_errors,
+    verification_after_commit,
+};
 
 const DEFAULT_DAEMON_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 180;
@@ -106,12 +109,7 @@ async fn write_response<W: AsyncWrite + Unpin>(
 }
 
 async fn reject_overloaded_connection(mut stream: IpcStream, message: &str) {
-    if let Ok(encoded) = serde_json::to_vec(&DaemonResponse::Error {
-        message: message.to_string(),
-    }) {
-        let _ =
-            write_response_with_timeout(&mut stream, &encoded, OVERLOAD_ERROR_WRITE_TIMEOUT).await;
-        let _ = tokio::time::timeout(Duration::from_millis(100), stream.shutdown()).await;
+    if write_busy_and_close(&mut stream, message).await.is_ok() {
         let mut scratch = [0u8; 256];
         let _ = tokio::time::timeout(Duration::from_millis(50), async {
             while matches!(stream.read(&mut scratch).await, Ok(n) if n > 0) {}
@@ -128,7 +126,9 @@ enum RequestAdmissionClass {
     CodeMode,
 }
 
-fn classify_request(req: &DaemonRequest) -> RequestAdmissionClass {
+fn request_policy(req: &DaemonRequest) -> (RequestAdmissionClass, u64) {
+    use RequestAdmissionClass::{CodeMode, Exempt, Heavy, HeavyCallbackEligible};
+
     match req {
         DaemonRequest::Ping
         | DaemonRequest::Status
@@ -136,60 +136,64 @@ fn classify_request(req: &DaemonRequest) -> RequestAdmissionClass {
         | DaemonRequest::AttachSession { .. }
         | DaemonRequest::DetachSession { .. }
         | DaemonRequest::ClearSessionReads { .. }
-        | DaemonRequest::ExploreSessionAck { .. }
-        | DaemonRequest::KvPut { .. }
+        | DaemonRequest::ExploreSessionAck { .. } => (Exempt, DEFAULT_PING_TIMEOUT_SECS),
+        DaemonRequest::KvPut { .. }
         | DaemonRequest::KvGet { .. }
         | DaemonRequest::GetOperation { .. }
-        | DaemonRequest::RecordOpVerify { .. } => RequestAdmissionClass::Exempt,
+        | DaemonRequest::RecordOpVerify { .. } => (Exempt, DEFAULT_META_TIMEOUT_SECS),
         DaemonRequest::Explore(_) | DaemonRequest::Impact(_) => {
-            RequestAdmissionClass::HeavyCallbackEligible
+            (HeavyCallbackEligible, DEFAULT_QUERY_TIMEOUT_SECS)
         }
         DaemonRequest::ExploreSession { .. }
-        | DaemonRequest::IndexWorktree { .. }
-        | DaemonRequest::Apply(_)
         | DaemonRequest::ApplyCommit(_)
-        | DaemonRequest::Verify(_) => RequestAdmissionClass::Heavy,
-        DaemonRequest::CodeMode(_) => RequestAdmissionClass::CodeMode,
+        | DaemonRequest::IndexWorktree { .. } => (Heavy, DEFAULT_QUERY_TIMEOUT_SECS),
+        DaemonRequest::Apply(_) | DaemonRequest::Verify(_) => (Heavy, DEFAULT_VERIFY_TIMEOUT_SECS),
+        DaemonRequest::CodeMode(_) => (CodeMode, DEFAULT_QUERY_TIMEOUT_SECS),
     }
 }
 
-struct ActiveCodeModeGuard(Arc<AtomicUsize>);
-impl Drop for ActiveCodeModeGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-#[allow(dead_code)]
-enum RequestPermit {
+enum RequestPermit<'a> {
     Exempt,
-    Heavy(tokio::sync::OwnedSemaphorePermit),
-    CallbackHeadroom(tokio::sync::OwnedSemaphorePermit),
+    Worker {
+        _slot: SemaphorePermit<'a>,
+    },
     CodeMode {
-        _code_mode: tokio::sync::OwnedSemaphorePermit,
-        _heavy: tokio::sync::OwnedSemaphorePermit,
-        _active: ActiveCodeModeGuard,
+        _code_mode: SemaphorePermit<'a>,
+        _heavy: SemaphorePermit<'a>,
+        active: &'a AtomicUsize,
     },
 }
 
-enum PermitAcquireOutcome {
-    Acquired(RequestPermit),
+impl Drop for RequestPermit<'_> {
+    fn drop(&mut self) {
+        if let Self::CodeMode { active, .. } = self {
+            active.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+enum PermitAcquireOutcome<'a> {
+    Acquired(RequestPermit<'a>),
     Busy(&'static str),
     ClientDisconnected,
+}
+
+// A pipelined frame belongs to the next dispatch. Leave it in the reader.
+async fn disconnected(reader: &mut (impl AsyncBufRead + Unpin)) {
+    if matches!(reader.fill_buf().await, Ok(buf) if !buf.is_empty()) {
+        std::future::pending::<()>().await;
+    }
 }
 
 struct DaemonAdmission {
     connection_permits: Arc<Semaphore>,
     callback_connection_permits: Arc<Semaphore>,
     reject_permits: Arc<Semaphore>,
-    heavy_permits: Arc<Semaphore>,
-    code_mode_permits: Arc<Semaphore>,
-    callback_headroom_permits: Arc<Semaphore>,
-    active_code_mode: Arc<AtomicUsize>,
+    heavy_permits: Semaphore,
+    code_mode_permits: Semaphore,
+    callback_headroom_permits: Semaphore,
+    active_code_mode: AtomicUsize,
     request_queue_timeout: Duration,
-    max_connections: usize,
-    max_heavy: usize,
-    max_code_mode: usize,
 }
 
 impl DaemonAdmission {
@@ -198,14 +202,11 @@ impl DaemonAdmission {
             connection_permits: Arc::new(Semaphore::new(MAX_DAEMON_CONNECTIONS)),
             callback_connection_permits: Arc::new(Semaphore::new(CALLBACK_HEADROOM_REQUESTS)),
             reject_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECTORS)),
-            heavy_permits: Arc::new(Semaphore::new(MAX_HEAVY_REQUESTS)),
-            code_mode_permits: Arc::new(Semaphore::new(MAX_CODE_MODE_REQUESTS)),
-            callback_headroom_permits: Arc::new(Semaphore::new(CALLBACK_HEADROOM_REQUESTS)),
-            active_code_mode: Arc::new(AtomicUsize::new(0)),
+            heavy_permits: Semaphore::new(MAX_HEAVY_REQUESTS),
+            code_mode_permits: Semaphore::new(MAX_CODE_MODE_REQUESTS),
+            callback_headroom_permits: Semaphore::new(CALLBACK_HEADROOM_REQUESTS),
+            active_code_mode: AtomicUsize::new(0),
             request_queue_timeout: default_request_queue_timeout(),
-            max_connections: MAX_DAEMON_CONNECTIONS,
-            max_heavy: MAX_HEAVY_REQUESTS,
-            max_code_mode: MAX_CODE_MODE_REQUESTS,
         }
     }
 
@@ -224,11 +225,11 @@ impl DaemonAdmission {
         };
         Some(DaemonDiagnostics {
             heavy_permits_avail: self.heavy_permits.available_permits(),
-            heavy_permits_max: self.max_heavy,
+            heavy_permits_max: MAX_HEAVY_REQUESTS,
             light_permits_avail: self.connection_permits.available_permits(),
-            light_permits_max: self.max_connections,
+            light_permits_max: MAX_DAEMON_CONNECTIONS,
             code_mode_permits_avail: self.code_mode_permits.available_permits(),
-            code_mode_permits_max: self.max_code_mode,
+            code_mode_permits_max: MAX_CODE_MODE_REQUESTS,
             tx_lock_held,
             active_explore_scans: engine.active_explore_scans(),
             recent_flights: recent_flights(25),
@@ -236,82 +237,50 @@ impl DaemonAdmission {
         })
     }
 
-    async fn acquire_class(&self, class: RequestAdmissionClass) -> Option<RequestPermit> {
-        match class {
-            RequestAdmissionClass::Exempt => Some(RequestPermit::Exempt),
-            RequestAdmissionClass::Heavy => self
-                .heavy_permits
-                .clone()
-                .acquire_owned()
-                .await
-                .ok()
-                .map(RequestPermit::Heavy),
-            RequestAdmissionClass::HeavyCallbackEligible => {
-                if let Ok(p) = self.heavy_permits.clone().try_acquire_owned() {
-                    return Some(RequestPermit::Heavy(p));
-                }
-                if self.active_code_mode.load(Ordering::Acquire) > 0 {
-                    if let Ok(p) = self.callback_headroom_permits.clone().try_acquire_owned() {
-                        return Some(RequestPermit::CallbackHeadroom(p));
-                    }
-                    let (heavy, headroom) = (
-                        self.heavy_permits.clone(),
-                        self.callback_headroom_permits.clone(),
-                    );
-                    tokio::select! {
-                        biased;
-                        r = heavy.acquire_owned() => r.ok().map(RequestPermit::Heavy),
-                        r = headroom.acquire_owned() => r.ok().map(RequestPermit::CallbackHeadroom),
-                    }
-                } else {
-                    self.heavy_permits
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .ok()
-                        .map(RequestPermit::Heavy)
-                }
-            }
-            RequestAdmissionClass::CodeMode => {
-                let code_mode = self.code_mode_permits.clone().acquire_owned().await.ok()?;
-                let heavy = self.heavy_permits.clone().acquire_owned().await.ok()?;
+    async fn acquire_class(&self, class: RequestAdmissionClass) -> Option<RequestPermit<'_>> {
+        use RequestAdmissionClass::{CodeMode, Exempt, Heavy, HeavyCallbackEligible};
+
+        let slot = match class {
+            Exempt => return Some(RequestPermit::Exempt),
+            CodeMode => {
+                let code = self.code_mode_permits.acquire().await.ok()?;
+                let heavy = self.heavy_permits.acquire().await.ok()?;
                 self.active_code_mode.fetch_add(1, Ordering::AcqRel);
-                Some(RequestPermit::CodeMode {
-                    _code_mode: code_mode,
+                return Some(RequestPermit::CodeMode {
+                    _code_mode: code,
                     _heavy: heavy,
-                    _active: ActiveCodeModeGuard(Arc::clone(&self.active_code_mode)),
-                })
+                    active: &self.active_code_mode,
+                });
             }
-        }
+            HeavyCallbackEligible if self.active_code_mode.load(Ordering::Acquire) > 0 => {
+                tokio::select! {
+                    biased;
+                    slot = self.heavy_permits.acquire() => slot,
+                    slot = self.callback_headroom_permits.acquire() => slot,
+                }
+            }
+            Heavy | HeavyCallbackEligible => self.heavy_permits.acquire().await,
+        };
+        Some(RequestPermit::Worker { _slot: slot.ok()? })
     }
 
-    async fn acquire_or_disconnect<R: AsyncBufRead + Unpin>(
+    async fn acquire_or_disconnect(
         &self,
         class: RequestAdmissionClass,
-        reader: &mut R,
-    ) -> PermitAcquireOutcome {
+        reader: &mut (impl AsyncBufRead + Unpin),
+    ) -> PermitAcquireOutcome<'_> {
+        use PermitAcquireOutcome::{Acquired, Busy, ClientDisconnected};
+
         if class == RequestAdmissionClass::Exempt {
-            return PermitAcquireOutcome::Acquired(RequestPermit::Exempt);
+            return Acquired(RequestPermit::Exempt);
         }
-        let mut watch_eof = true;
-        let acquire_fut = self.acquire_class(class);
-        tokio::pin!(acquire_fut);
-        let sleep = tokio::time::sleep(self.request_queue_timeout);
-        tokio::pin!(sleep);
-        loop {
-            tokio::select! {
-                permit = &mut acquire_fut => {
-                    return match permit {
-                        Some(p) => PermitAcquireOutcome::Acquired(p),
-                        None => PermitAcquireOutcome::Busy("daemon busy: server shutting down"),
-                    };
-                }
-                _ = &mut sleep => return PermitAcquireOutcome::Busy("daemon busy: request queue timed out; retry shortly"),
-                peek = reader.fill_buf(), if watch_eof => match peek {
-                    Ok(buf) if !buf.is_empty() => watch_eof = false,
-                    _ => return PermitAcquireOutcome::ClientDisconnected,
-                }
-            }
+        tokio::select! {
+            result = tokio::time::timeout(self.request_queue_timeout, self.acquire_class(class)) => match result {
+                Ok(Some(permit)) => Acquired(permit),
+                Ok(None) => Busy("daemon busy: server shutting down"),
+                Err(_) => Busy("daemon busy: request queue timed out; retry shortly"),
+            },
+            _ = disconnected(reader) => ClientDisconnected,
         }
     }
 
@@ -332,25 +301,26 @@ impl DaemonAdmission {
     }
 }
 
-#[derive(Default)]
-struct BackgroundMaintenance(Option<tokio::task::JoinHandle<()>>);
-
-impl BackgroundMaintenance {
-    fn start<F: std::future::Future<Output = ()> + Send + 'static>(&mut self, work: F) -> bool {
-        if self.0.as_ref().is_some_and(|t| !t.is_finished()) {
-            return false;
-        }
-        self.0 = Some(tokio::spawn(work));
-        true
+async fn maintain(engine: OlemEngine) {
+    if let Err(error) = engine.store.maintain_retention_default().await {
+        log_daemon_event(
+            "warn",
+            "daemon_maintenance_failed",
+            &format!("stage=store_retention error={error:#}"),
+        );
     }
-
-    async fn finish(&mut self) {
-        if let Some(task) = self.0.take()
-            && let Err(err) = task.await
-        {
-            log_daemon_event("warn", "daemon_maintenance_failed", &err.to_string());
-        }
-    }
+    let repo = engine.repo.clone();
+    let gc = tokio::task::spawn_blocking(move || {
+        crate::session::gc_if_due(&repo);
+        olem_verify::gc_verify_cache_default()
+    })
+    .await;
+    let message = match gc {
+        Ok(Ok(_)) => return,
+        Ok(Err(err)) => format!("stage=verify_gc error={err:#}"),
+        Err(err) => format!("stage=gc_worker error={err}"),
+    };
+    log_daemon_event("warn", "daemon_maintenance_failed", &message);
 }
 
 fn timeout_for_request(req: &DaemonRequest) -> Duration {
@@ -360,26 +330,7 @@ fn timeout_for_request(req: &DaemonRequest) -> Duration {
     {
         return Duration::from_secs(secs);
     }
-    Duration::from_secs(match req {
-        DaemonRequest::Ping
-        | DaemonRequest::Status
-        | DaemonRequest::Shutdown
-        | DaemonRequest::AttachSession { .. }
-        | DaemonRequest::DetachSession { .. }
-        | DaemonRequest::ClearSessionReads { .. }
-        | DaemonRequest::ExploreSessionAck { .. } => DEFAULT_PING_TIMEOUT_SECS,
-        DaemonRequest::KvPut { .. }
-        | DaemonRequest::KvGet { .. }
-        | DaemonRequest::GetOperation { .. }
-        | DaemonRequest::RecordOpVerify { .. } => DEFAULT_META_TIMEOUT_SECS,
-        DaemonRequest::Explore(_)
-        | DaemonRequest::ExploreSession { .. }
-        | DaemonRequest::ApplyCommit(_)
-        | DaemonRequest::Impact(_)
-        | DaemonRequest::CodeMode(_)
-        | DaemonRequest::IndexWorktree { .. } => DEFAULT_QUERY_TIMEOUT_SECS,
-        DaemonRequest::Apply(_) | DaemonRequest::Verify(_) => DEFAULT_VERIFY_TIMEOUT_SECS,
-    })
+    Duration::from_secs(request_policy(req).1)
 }
 
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -438,12 +389,46 @@ fn reap_dead_or_expired_sessions(
     live
 }
 
+async fn termination_signal() {
+    let interrupt = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            log_daemon_event(
+                "warn",
+                "daemon_signal_error",
+                &format!("signal=SIGINT error={err}"),
+            );
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                return tokio::select! {
+                    _ = term.recv() => (),
+                    _ = interrupt => (),
+                };
+            }
+            Err(err) => log_daemon_event(
+                "warn",
+                "daemon_signal_error",
+                &format!("signal=SIGTERM error={err}"),
+            ),
+        }
+    }
+    interrupt.await;
+}
+
 pub struct DaemonServer {
     engine: OlemEngine,
     socket_path: PathBuf,
     started_at: Instant,
-    idle_timeout: Duration,
-    admission: Arc<DaemonAdmission>,
+    admission: DaemonAdmission,
+    shutdown: watch::Sender<bool>,
+    last_active: AtomicU64,
+    last_pid_sweep: AtomicU64,
+    sessions: Lock<HashMap<String, SessionRecord>>,
 }
 
 impl DaemonServer {
@@ -452,8 +437,11 @@ impl DaemonServer {
             engine,
             socket_path,
             started_at: Instant::now(),
-            idle_timeout: DEFAULT_DAEMON_IDLE_TIMEOUT,
-            admission: Arc::new(DaemonAdmission::default_limits()),
+            admission: DaemonAdmission::default_limits(),
+            shutdown: watch::Sender::new(false),
+            last_active: AtomicU64::new(0),
+            last_pid_sweep: AtomicU64::new(0),
+            sessions: Lock::new(HashMap::new()),
         }
     }
 
@@ -508,7 +496,7 @@ impl DaemonServer {
 
         let mut listener = IpcListener::bind(&self.socket_path)?;
         let self_pid = std::process::id();
-        let _ = self
+        if let Err(err) = self
             .engine
             .repo
             .write_daemon_discovery(&DaemonDiscoveryRecord {
@@ -518,78 +506,61 @@ impl DaemonServer {
                 protocol_version: DAEMON_PROTOCOL_VERSION,
                 repo_id: self.engine.repo.repo_id.clone(),
                 started_at_epoch_secs: now_epoch_secs(),
-            });
+            })
+        {
+            log_daemon_event("warn", "daemon_discovery_write_failed", &format!("{err:#}"));
+        }
         olem_sandbox::spawn_worker_warmup_background();
 
-        let shutdown_notify = Arc::new(Notify::new());
-        let (shutdown_tx, _) = watch::channel(false);
-        {
-            let (sig_notify, sig_tx) = (Arc::clone(&shutdown_notify), shutdown_tx.clone());
-            tokio::spawn(async move {
-                #[cfg(unix)]
-                {
-                    use tokio::signal::unix::{SignalKind, signal};
-                    let mut sigterm = signal(SignalKind::terminate()).ok();
-                    let mut sigint = signal(SignalKind::interrupt()).ok();
-                    tokio::select! {
-                        _ = async { if let Some(s) = sigterm.as_mut() { let _ = s.recv().await; } else { std::future::pending::<()>().await; } } => {}
-                        _ = async { if let Some(s) = sigint.as_mut() { let _ = s.recv().await; } else { let _ = tokio::signal::ctrl_c().await; } } => {}
-                    }
-                    let _ = sig_tx.send(true);
-                    sig_notify.notify_one();
-                }
-                #[cfg(not(unix))]
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    let _ = sig_tx.send(true);
-                    sig_notify.notify_one();
-                }
-            });
-        }
-
-        let last_active = Arc::new(AtomicU64::new(now_epoch_secs()));
-        let last_pid_sweep = Arc::new(AtomicU64::new(0));
-        let active_conns = Arc::new(AtomicUsize::new(0));
-        let sessions = Arc::new(Lock::new(HashMap::<String, SessionRecord>::new()));
-        let (engine, started_at, idle_secs, sock_cleanup, admission) = (
-            self.engine,
-            self.started_at,
-            self.idle_timeout.as_secs().max(5),
-            self.socket_path,
-            self.admission,
-        );
+        let server = Arc::new(self);
+        let admission = &server.admission;
+        let engine = &server.engine;
+        server
+            .last_active
+            .store(now_epoch_secs(), Ordering::Relaxed);
+        let mut shutdown = server.shutdown.subscribe();
+        let mut connections = tokio::task::JoinSet::new();
+        let signal = termination_signal();
+        tokio::pin!(signal);
 
         let mut idle_tick = tokio::time::interval(Duration::from_secs(15));
         idle_tick.tick().await;
         let mut last_maintenance = now_epoch_secs();
-        let mut maintenance = BackgroundMaintenance::default();
+        let mut maintenance = tokio::task::JoinSet::new();
 
         loop {
             tokio::select! {
-                _ = shutdown_notify.notified() => break,
+                _ = &mut signal => break,
+                _ = shutdown.changed() => break,
+                Some(result) = connections.join_next(), if !connections.is_empty() => {
+                    server.last_active.store(now_epoch_secs(), Ordering::Relaxed);
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => log_daemon_event("warn", "daemon_client_conn_err", &format!("{err:#}")),
+                        Err(err) if err.is_panic() => log_daemon_event("error", "daemon_conn_panic", &panic_payload_message(err.into_panic().as_ref())),
+                        Err(err) => log_daemon_event("warn", "daemon_conn_cancelled", &err.to_string()),
+                    }
+                }
+                Some(result) = maintenance.join_next(), if !maintenance.is_empty() => {
+                    if let Err(err) = result {
+                        log_daemon_event("warn", "daemon_maintenance_failed", &err.to_string());
+                    }
+                }
                 _ = idle_tick.tick() => {
                     let now = now_epoch_secs();
-                    let live_conns = active_conns.load(Ordering::Relaxed);
-                    let live_sessions = reap_dead_or_expired_sessions(&sessions, &engine, now);
-                    let elapsed = now.saturating_sub(last_active.load(Ordering::Relaxed));
+                    let live_conns = connections.len();
+                    let live_sessions = reap_dead_or_expired_sessions(&server.sessions, engine, now);
+                    let elapsed = now.saturating_sub(server.last_active.load(Ordering::Relaxed));
                     let maint_due = live_conns == 0 && if live_sessions == 0 {
                         elapsed >= 60 && now.saturating_sub(last_maintenance) >= 60
                     } else {
                         engine.active_explore_scans() == 0 && now.saturating_sub(last_maintenance) >= 600
                     };
-                    if maint_due {
-                        let store = engine.store.clone();
-                        let repo = engine.repo.clone();
-                        if maintenance.start(async move {
-                            let _ = store.maintain_retention_default().await;
-                            let _ = tokio::task::spawn_blocking(move || {
-                                crate::session::gc_if_due(&repo);
-                                olem_verify::gc_verify_cache_default()
-                            }).await;
-                        }) {
-                            last_maintenance = now;
-                        }
+                    if maint_due && maintenance.is_empty() {
+                        maintenance.spawn(maintain(engine.clone()));
+                        last_maintenance = now;
                     }
-                    if live_conns == 0 && live_sessions == 0 && elapsed >= idle_secs {
+                    if live_conns == 0 && live_sessions == 0 && elapsed >= DEFAULT_DAEMON_IDLE_TIMEOUT.as_secs() {
                         break;
                     }
                 }
@@ -606,32 +577,11 @@ impl DaemonServer {
                             admission.reject_stream(stream).await;
                             continue;
                         };
-                        last_active.store(now_epoch_secs(), Ordering::Relaxed);
-                        active_conns.fetch_add(1, Ordering::Relaxed);
-                        let (eng, notify, tx, rx, active_r, sweep_r, conns_r, sess_r, sock_c, adm_r) = (
-                            engine.clone(),
-                            Arc::clone(&shutdown_notify),
-                            shutdown_tx.clone(),
-                            shutdown_tx.subscribe(),
-                            Arc::clone(&last_active),
-                            Arc::clone(&last_pid_sweep),
-                            Arc::clone(&active_conns),
-                            Arc::clone(&sessions),
-                            sock_cleanup.clone(),
-                            Arc::clone(&admission),
-                        );
-                        tokio::spawn(async move {
+                        server.last_active.store(now_epoch_secs(), Ordering::Relaxed);
+                        let server = Arc::clone(&server);
+                        connections.spawn(async move {
                             let _permit = permit;
-                            match tokio::spawn(handle_connection(
-                                stream, eng, sock_c, started_at, notify, tx, rx, active_r.clone(), sweep_r, sess_r, adm_r, callback_only,
-                            )).await {
-                                Ok(Ok(())) => {}
-                                Ok(Err(err)) => log_daemon_event("warn", "daemon_client_conn_err", &err.to_string()),
-                                Err(j) if j.is_panic() => log_daemon_event("error", "daemon_conn_panic", &panic_payload_message(j.into_panic().as_ref())),
-                                Err(_) => {}
-                            }
-                            conns_r.fetch_sub(1, Ordering::Relaxed);
-                            active_r.store(now_epoch_secs(), Ordering::Relaxed);
+                            handle_connection(stream, &server, callback_only).await
                         });
                     }
                     Err(err) => log_daemon_event("warn", "daemon_accept_err", &err.to_string()),
@@ -639,11 +589,15 @@ impl DaemonServer {
             }
         }
 
-        let _ = shutdown_tx.send(true);
+        server.shutdown.send_replace(true);
+        // Existing connections finish their current request. Idle readers observe shutdown.
+        connections.detach_all();
         engine.repo.remove_daemon_discovery_if_pid(self_pid);
-        maintenance.finish().await;
+        if let Some(Err(err)) = maintenance.join_next().await {
+            log_daemon_event("warn", "daemon_maintenance_failed", &err.to_string());
+        }
         engine.shutdown().await;
-        cleanup_endpoint_file(&sock_cleanup);
+        drop(listener);
         Ok(())
     }
 }
@@ -740,15 +694,72 @@ fn format_join_error(tag: &'static str, j: tokio::task::JoinError) -> String {
     format!("daemon request panicked: {msg}")
 }
 
-fn verify_status_from_report(v: &olem_proto::VerifyResponse) -> VerifyStatus {
-    if v.tainted_by_concurrent_edit {
-        VerifyStatus::TaintedByConcurrentEdit
-    } else if v.passed {
-        VerifyStatus::Passed
-    } else if v.zero_tests_executed {
-        VerifyStatus::UncoveredZeroTests
-    } else {
-        VerifyStatus::Failed
+fn inline_verify_error(id: &str, error: impl std::fmt::Display) -> String {
+    format!(
+        "edits committed durably on disk (op_id={id}), but inline verification failed: {error}; re-run olem_verify without re-applying edits"
+    )
+}
+
+fn with_verify_warning(mut message: String, warning: Option<String>) -> String {
+    if let Some(warning) = warning {
+        message.push_str("; ");
+        message.push_str(&warning);
+    }
+    message
+}
+
+/// An edit is already committed, so a client disconnect must not cancel its verification.
+async fn verify_committed_operation(
+    engine: &OlemEngine,
+    id: String,
+    request: VerifyRequest,
+) -> DaemonResponse {
+    let start = engine.begin_op_verify(&id).await;
+    if start == VerifyStartOutcome::NotFound {
+        return DaemonResponse::Error {
+            message: format!(
+                "unknown op_id={id}. Use a committed apply op_id or omit op_id for standalone verification"
+            ),
+        };
+    }
+    let (worker, op, allocation) = (engine.clone(), id.clone(), start.clone());
+    let task = spawn_with_disk_io(async move {
+        let result = if matches!(allocation, VerifyStartOutcome::Unpersisted(_)) {
+            worker.verify(request).await
+        } else {
+            worker
+                .verify_with_telemetry(&request)
+                .await
+                .map(|(_, report)| report)
+        };
+        let error = result
+            .as_ref()
+            .err()
+            .map(|err| inline_verify_error(&op, err));
+        let warning = worker
+            .finish_op_verify(&op, allocation, result.as_ref().ok(), error)
+            .await;
+        match result {
+            Ok(mut report) => {
+                report.persistence_warning = warning;
+                DaemonResponse::Verify(report)
+            }
+            Err(err) => DaemonResponse::Error {
+                message: with_verify_warning(err.to_string(), warning),
+            },
+        }
+    });
+    match task.await {
+        Ok(response) => response,
+        Err(err) => {
+            let message = format!("verify worker panicked: {err}");
+            let warning = engine
+                .finish_op_verify(&id, start, None, Some(message.clone()))
+                .await;
+            DaemonResponse::Error {
+                message: with_verify_warning(message, warning),
+            }
+        }
     }
 }
 
@@ -759,35 +770,6 @@ async fn write_busy_and_close<W: AsyncWrite + Unpin>(write_half: &mut W, msg: &s
     let _ = write_response_with_timeout(write_half, &encoded, OVERLOAD_ERROR_WRITE_TIMEOUT).await;
     let _ = tokio::time::timeout(Duration::from_millis(100), write_half.shutdown()).await;
     Ok(())
-}
-
-async fn spawn_watch_eof<T, R>(
-    panic_tag: &'static str,
-    reader: &mut R,
-    mut task: tokio::task::JoinHandle<Result<T>>,
-    on_eof: impl FnOnce(
-        tokio::task::JoinHandle<Result<T>>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
-) -> Option<std::result::Result<T, String>>
-where
-    T: Send + 'static,
-    R: AsyncBufRead + Unpin,
-{
-    let joined = tokio::select! {
-        r = &mut task => Some(r),
-        peek = reader.fill_buf() => match peek {
-            Ok(buf) if !buf.is_empty() => Some(task.await),
-            _ => {
-                on_eof(task).await;
-                None
-            }
-        }
-    }?;
-    Some(match joined {
-        Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(j) => Err(format_join_error(panic_tag, j)),
-    })
 }
 
 fn spawn_with_disk_io<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
@@ -802,74 +784,6 @@ where
             None => fut.await,
         }
     })
-}
-
-async fn spawn_abort_on_eof<T, F, R>(
-    panic_tag: &'static str,
-    reader: &mut R,
-    fut: F,
-) -> Option<std::result::Result<T, String>>
-where
-    T: Send + 'static,
-    F: std::future::Future<Output = Result<T>> + Send + 'static,
-    R: AsyncBufRead + Unpin,
-{
-    spawn_watch_eof(panic_tag, reader, spawn_with_disk_io(fut), |t| {
-        Box::pin(async move {
-            t.abort();
-        })
-    })
-    .await
-}
-
-async fn spawn_cancel_bool_on_eof<T, F, R>(
-    panic_tag: &'static str,
-    reader: &mut R,
-    make_fut: impl FnOnce(Arc<AtomicBool>) -> F,
-) -> Option<std::result::Result<T, String>>
-where
-    T: Send + 'static,
-    F: std::future::Future<Output = Result<T>> + Send + 'static,
-    R: AsyncBufRead + Unpin,
-{
-    let cancel = Arc::new(AtomicBool::new(false));
-    let task = spawn_with_disk_io(make_fut(Arc::clone(&cancel)));
-    spawn_watch_eof(panic_tag, reader, task, move |_| {
-        Box::pin(async move {
-            cancel.store(true, Ordering::Release);
-        })
-    })
-    .await
-}
-
-async fn spawn_cancel_apply_on_eof<T, F, R>(
-    panic_tag: &'static str,
-    reader: &mut R,
-    make_fut: impl FnOnce(Arc<AtomicU8>) -> F,
-) -> Option<std::result::Result<T, String>>
-where
-    T: Send + 'static,
-    F: std::future::Future<Output = Result<T>> + Send + 'static,
-    R: AsyncBufRead + Unpin,
-{
-    let cancel = Arc::new(AtomicU8::new(crate::engine::APPLY_CANCEL_ARMED));
-    let task = spawn_with_disk_io(make_fut(Arc::clone(&cancel)));
-    spawn_watch_eof(panic_tag, reader, task, move |t| {
-        Box::pin(async move {
-            if cancel
-                .compare_exchange(
-                    crate::engine::APPLY_CANCEL_ARMED,
-                    crate::engine::APPLY_CANCELLED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-            {
-                let _ = t.await;
-            }
-        })
-    })
-    .await
 }
 
 fn refresh_anonymous_session_liveness<F>(
@@ -896,38 +810,332 @@ fn refresh_anonymous_session_liveness<F>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct Connection<'a> {
+    server: &'a DaemonServer,
+    reader: BufReader<tokio::io::ReadHalf<IpcStream>>,
+    session_id: Option<String>,
+    // Only the very next frame on this stream can confirm a response.
+    pending: Option<(String, u64, PendingSliceCommit)>,
+}
+
+impl Connection<'_> {
+    async fn watch<T: Send + 'static, F: Future<Output = ()>>(
+        &mut self,
+        tag: &'static str,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+        on_disconnect: impl FnOnce(tokio::task::JoinHandle<Result<T>>) -> F,
+    ) -> Result<Option<T>> {
+        let mut task = spawn_with_disk_io(work);
+        let joined = tokio::select! {
+            result = &mut task => result,
+            _ = disconnected(&mut self.reader) => {
+                on_disconnect(task).await;
+                return Ok(None);
+            }
+        };
+        joined
+            .map_err(|err| anyhow::anyhow!(format_join_error(tag, err)))?
+            .map(Some)
+    }
+
+    async fn explore(
+        &mut self,
+        mut request: ExploreRequest,
+        session: Option<String>,
+        req_id: u64,
+    ) -> Result<Option<DaemonResponse>> {
+        let tag = if session.is_some() {
+            request.defer_session_commit = true;
+            "explore_session_req_panic"
+        } else {
+            "explore_req_panic"
+        };
+        let engine = self.server.engine.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let work = async move {
+            let (response, pending) = engine
+                .prepare_explore(request, session.as_deref(), Some(flag))
+                .await?;
+            Ok((response, session.zip(pending)))
+        };
+        let Some((mut response, pending)) = self
+            .watch(tag, work, |_| async move {
+                cancel.store(true, Ordering::Release);
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        if let Some((sid, commit)) = pending {
+            response.session_commit_token = Some(req_id);
+            self.pending = Some((sid, req_id, commit));
+        }
+        Ok(Some(DaemonResponse::Explore(response)))
+    }
+
+    async fn apply(
+        &mut self,
+        request: ApplyRequest,
+        commit_only: bool,
+    ) -> Result<Option<DaemonResponse>> {
+        use crate::engine::{APPLY_CANCEL_ARMED, APPLY_CANCELLED};
+
+        let tag = if commit_only {
+            "apply_commit_req_panic"
+        } else {
+            "apply_req_panic"
+        };
+        let engine = self.server.engine.clone();
+        let cancel = Arc::new(AtomicU8::new(APPLY_CANCEL_ARMED));
+        let flag = Arc::clone(&cancel);
+        let work = async move {
+            if commit_only {
+                let (op_id, response, post_apply_hashes, _) = engine
+                    .apply_commit_only_cancellable(request, Some(flag))
+                    .await?;
+                Ok(DaemonResponse::ApplyCommitted {
+                    op_id,
+                    response,
+                    post_apply_hashes,
+                })
+            } else {
+                engine
+                    .apply_cancellable(request, Some(flag))
+                    .await
+                    .map(DaemonResponse::Apply)
+            }
+        };
+        self.watch(tag, work, |task| async move {
+            // After the commit starts the disk write and its receipt must finish together.
+            if cancel
+                .compare_exchange(
+                    APPLY_CANCEL_ARMED,
+                    APPLY_CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                let _ = task.await;
+            }
+        })
+        .await
+    }
+
+    async fn standalone(
+        &mut self,
+        request: DaemonRequest,
+        tag: &'static str,
+    ) -> Result<Option<DaemonResponse>> {
+        let engine = self.server.engine.clone();
+        let socket = self.server.socket_path.clone();
+        let work = async move { engine.run_worktree_request(request, Some(&socket)).await };
+        self.watch(tag, work, |task| async move { task.abort() })
+            .await
+    }
+
+    async fn dispatch(
+        &mut self,
+        request: DaemonRequest,
+        now: u64,
+        req_id: u64,
+    ) -> Result<Option<DaemonResponse>> {
+        let server = self.server;
+        let engine = &server.engine;
+        let sessions = &server.sessions;
+        let previous = self.pending.take();
+        let response = match request {
+            DaemonRequest::Ping => DaemonResponse::Pong {
+                pid: std::process::id(),
+                repo_id: engine.repo.repo_id.clone(),
+                worktree_root: engine.repo.worktree_root.clone(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                protocol_version: DAEMON_PROTOCOL_VERSION,
+            },
+            DaemonRequest::Status => DaemonResponse::Status {
+                pid: std::process::id(),
+                repo_id: engine.repo.repo_id.clone(),
+                common_dir: engine.repo.common_dir.clone(),
+                db_path: engine.store.db_path().to_path_buf(),
+                active_sessions: reap_dead_or_expired_sessions(sessions, engine, now),
+                uptime_ms: server.started_at.elapsed().as_millis() as u64,
+                diagnostics: server.admission.diagnostics(engine),
+            },
+            DaemonRequest::AttachSession {
+                session_id,
+                worktree_root,
+                client_pid,
+            } => {
+                let root = engine.validate_worktree_root(&worktree_root)?;
+                engine.register_session_meta(&session_id, &root);
+                self.session_id = Some(session_id.clone());
+                let mut sessions = sessions.lock();
+                sessions.insert(
+                    session_id,
+                    SessionRecord {
+                        last_seen: now,
+                        client_pid,
+                    },
+                );
+                DaemonResponse::SessionAck {
+                    active_sessions: sessions.len(),
+                }
+            }
+            DaemonRequest::DetachSession { session_id } => {
+                if self.session_id.as_ref() == Some(&session_id) {
+                    self.session_id = None;
+                }
+                engine.remove_session(&session_id);
+                let mut sessions = sessions.lock();
+                sessions.remove(&session_id);
+                DaemonResponse::SessionAck {
+                    active_sessions: sessions.len(),
+                }
+            }
+            DaemonRequest::ExploreSessionAck {
+                session_id,
+                token,
+                delivered,
+            } => {
+                let Some((sid, id, pending)) = previous else {
+                    anyhow::bail!("unexpected explore acknowledgement")
+                };
+                anyhow::ensure!(
+                    id == token && sid == session_id,
+                    "unexpected explore acknowledgement"
+                );
+                if let Some(spans) = delivered {
+                    engine.commit_attached_slices(pending, &spans);
+                } else {
+                    engine.commit_slice_dedup(pending);
+                }
+                DaemonResponse::SessionAck {
+                    active_sessions: sessions.lock().len(),
+                }
+            }
+            DaemonRequest::ClearSessionReads {
+                session_id,
+                worktree_root,
+                drop_spans,
+            } => {
+                let root = worktree_root
+                    .as_deref()
+                    .map(|path| engine.validate_worktree_root(path))
+                    .transpose()?;
+                let sid = session_id
+                    .as_deref()
+                    .or(self.session_id.as_deref())
+                    .unwrap_or(DEFAULT_SESSION_ID);
+                if drop_spans.is_empty() {
+                    engine.clear_session_reads_scoped(sid, root.as_deref());
+                } else {
+                    let root = root.as_deref().unwrap_or(&engine.repo.worktree_root);
+                    engine.drop_session_read_spans(root, sid, &drop_spans);
+                }
+                DaemonResponse::ReadsCleared
+            }
+            DaemonRequest::Shutdown => DaemonResponse::ShutdownAck,
+            DaemonRequest::KvPut { key, value } => {
+                engine.store.kv_put(key, value).await?;
+                DaemonResponse::KvOk
+            }
+            DaemonRequest::KvGet { key } => DaemonResponse::KvValue {
+                value: engine.store.kv_get(key).await?,
+            },
+            DaemonRequest::IndexWorktree { .. } => engine
+                .run_worktree_request(request, None)
+                .await
+                .map_err(|error| anyhow::anyhow!(format_concise_error(&error)))?,
+            DaemonRequest::Explore(request) => return self.explore(request, None, req_id).await,
+            DaemonRequest::ExploreSession {
+                session_id,
+                request,
+            } => {
+                if let Some(rec) = sessions.lock().get_mut(&session_id) {
+                    rec.last_seen = now;
+                }
+                return self.explore(request, Some(session_id), req_id).await;
+            }
+            DaemonRequest::Apply(edit) => return self.apply(edit, false).await,
+            DaemonRequest::ApplyCommit(edit) => return self.apply(edit, true).await,
+            DaemonRequest::RecordOpVerify {
+                op_id,
+                verify_attempt,
+                verify_status,
+                verify_report,
+                error,
+            } => {
+                anyhow::ensure!(
+                    verify_attempt.is_some_and(|attempt| attempt > 0),
+                    "op_id={op_id} requires verify_attempt >= 1"
+                );
+                if let Some(message) = engine
+                    .record_op_verify_attempt(
+                        &op_id,
+                        verify_attempt,
+                        verify_status,
+                        verify_report,
+                        error,
+                    )
+                    .await
+                {
+                    log_daemon_event("error", "verify_receipt_failed", &message);
+                    anyhow::bail!(message);
+                }
+                DaemonResponse::KvOk
+            }
+            DaemonRequest::GetOperation { op_id } => {
+                let record = engine.get_operation(&op_id).await?;
+                DaemonResponse::Operation {
+                    op_id,
+                    found: record.is_some(),
+                    in_progress: record.as_ref().is_some_and(|(active, _)| *active),
+                    response: record.map(|(_, response)| response),
+                }
+            }
+            DaemonRequest::Verify(verify) => {
+                if let Some(id) = verify.op_id.clone() {
+                    verify_committed_operation(engine, id, verify).await
+                } else {
+                    return self
+                        .standalone(DaemonRequest::Verify(verify), "verify_req_panic")
+                        .await;
+                }
+            }
+            DaemonRequest::Impact(_) => return self.standalone(request, "impact_req_panic").await,
+            DaemonRequest::CodeMode(_) => {
+                return self.standalone(request, "code_mode_req_panic").await;
+            }
+        };
+        Ok(Some(response))
+    }
+}
+
 async fn handle_connection(
     stream: IpcStream,
-    engine: OlemEngine,
-    socket_path: PathBuf,
-    started_at: Instant,
-    shutdown_notify: Arc<Notify>,
-    shutdown_tx: watch::Sender<bool>,
-    mut shutdown_rx: watch::Receiver<bool>,
-    last_active: Arc<AtomicU64>,
-    last_pid_sweep: Arc<AtomicU64>,
-    sessions: Arc<Lock<HashMap<String, SessionRecord>>>,
-    admission: Arc<DaemonAdmission>,
+    server: &DaemonServer,
     callback_only: bool,
 ) -> Result<()> {
+    let mut shutdown_rx = server.shutdown.subscribe();
     let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::new(read_half);
-    let mut conn_session_id: Option<String> = None;
+    let mut connection = Connection {
+        server,
+        reader: BufReader::new(read_half),
+        session_id: None,
+        pending: None,
+    };
     let frame_cap = max_request_frame_bytes();
-    let mut requests_served = 0u64;
-    // Each stream serves one request at a time. Only the very next frame can
-    // confirm that response. EOF, a failed write or a new request drops it.
-    let mut awaiting_ack = None;
+    let mut first_request = true;
 
     loop {
-        if requests_served > 0 {
+        if !first_request {
             if *shutdown_rx.borrow() {
                 break;
             }
             let idle_res = tokio::select! {
                 _ = shutdown_rx.changed() => break,
-                res = tokio::time::timeout(IDLE_KEEPALIVE_TIMEOUT, reader.fill_buf()) => res,
+                res = tokio::time::timeout(IDLE_KEEPALIVE_TIMEOUT, connection.reader.fill_buf()) => res,
             };
             match idle_res {
                 Ok(Ok(buf)) if !buf.is_empty() => {}
@@ -935,39 +1143,29 @@ async fn handle_connection(
                 _ => break,
             }
         }
-        let Some(frame) = read_request_frame(&mut reader, frame_cap, REQUEST_FRAME_TIMEOUT).await?
+        let Some(frame) =
+            read_request_frame(&mut connection.reader, frame_cap, REQUEST_FRAME_TIMEOUT).await?
         else {
             break;
         };
-        requests_served += 1;
+        first_request = false;
         let now = now_epoch_secs();
-        last_active.store(now, Ordering::Relaxed);
-        if let Some(ref sid) = conn_session_id {
-            if let Some(rec) = sessions.lock().get_mut(sid) {
+        server.last_active.store(now, Ordering::Relaxed);
+        if let Some(ref sid) = connection.session_id {
+            if let Some(rec) = server.sessions.lock().get_mut(sid) {
                 rec.last_seen = now;
             }
         } else {
             refresh_anonymous_session_liveness(
-                &sessions,
-                &last_pid_sweep,
+                &server.sessions,
+                &server.last_pid_sweep,
                 now,
                 olem_proto::is_pid_alive,
             );
         }
-        let previous = awaiting_ack.take();
-        if frame.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-
-        let mut should_shutdown = false;
         let req_id = next_req_id();
         let req_started = Instant::now();
         let req_io = Arc::new(DiskIoBucket::default());
-        enum DispatchControl {
-            Respond(Box<DaemonResponse>),
-            ContinueLoop,
-            CloseConn,
-        }
         let (mut flight_tool, mut flight_op_id) = ("invalid_json", None);
         let mut flight_shape = None;
         let response = match serde_json::from_slice::<DaemonRequest>(&frame) {
@@ -976,7 +1174,7 @@ async fn handle_connection(
                 flight_shape = request_flight_shape(&req);
                 let _slow_request_watch =
                     SlowRequestWatch::arm(req_id, flight_tool, flight_shape.as_deref());
-                let class = classify_request(&req);
+                let (class, _) = request_policy(&req);
                 if callback_only
                     && !matches!(
                         class,
@@ -991,415 +1189,37 @@ async fn handle_connection(
                     .await?;
                     break;
                 }
-                let _request_permit =
-                    match admission.acquire_or_disconnect(class, &mut reader).await {
-                        PermitAcquireOutcome::Acquired(p) => p,
-                        PermitAcquireOutcome::ClientDisconnected => return Ok(()),
-                        PermitAcquireOutcome::Busy(msg) => {
-                            write_busy_and_close(&mut write_half, msg).await?;
-                            break;
-                        }
-                    };
-                let dispatch = with_request_disk_io(Arc::clone(&req_io), async {
-                let resp = match req {
-                    DaemonRequest::Ping => DaemonResponse::Pong {
-                        pid: std::process::id(),
-                        repo_id: engine.repo.repo_id.clone(),
-                        worktree_root: engine.repo.worktree_root.clone(),
-                        version: env!("CARGO_PKG_VERSION").to_string(),
-                        protocol_version: DAEMON_PROTOCOL_VERSION,
-                    },
-                    DaemonRequest::Status => DaemonResponse::Status {
-                        pid: std::process::id(),
-                        repo_id: engine.repo.repo_id.clone(),
-                        common_dir: engine.repo.common_dir.clone(),
-                        db_path: engine.store.db_path().to_path_buf(),
-                        active_sessions: reap_dead_or_expired_sessions(&sessions, &engine, now),
-                        uptime_ms: started_at.elapsed().as_millis() as u64,
-                        diagnostics: admission.diagnostics(&engine),
-                    },
-                    DaemonRequest::AttachSession {
-                        session_id,
-                        worktree_root,
-                        client_pid,
-                    } => match engine.validate_worktree_root(&worktree_root) {
-                        Ok(valid_wt) => {
-                            conn_session_id = Some(session_id.clone());
-                            engine.register_session_meta(&session_id, &valid_wt);
-                            let mut g = sessions.lock();
-                            g.insert(
-                                session_id,
-                                SessionRecord {
-                                    last_seen: now,
-                                    client_pid,
-                                },
-                            );
-                            DaemonResponse::SessionAck {
-                                active_sessions: g.len(),
-                            }
-                        }
-                        Err(e) => DaemonResponse::Error {
-                            message: e.to_string(),
-                        },
-                    },
-                    DaemonRequest::DetachSession { session_id } => {
-                        engine.remove_session(&session_id);
-                        let mut g = sessions.lock();
-                        g.remove(&session_id);
-                        DaemonResponse::SessionAck {
-                            active_sessions: g.len(),
-                        }
-                    }
-                    DaemonRequest::ExploreSessionAck {
-                        session_id,
-                        token,
-                        delivered,
-                    } => match previous {
-                        Some((sid, id, pending)) if id == token && sid == session_id => {
-                            if let Some(spans) = delivered {
-                                engine.commit_attached_slices(pending, &spans);
-                            } else {
-                                engine.commit_slice_dedup(pending);
-                            }
-                            DaemonResponse::SessionAck {
-                                active_sessions: sessions.lock().len(),
-                            }
-                        }
-                        _ => DaemonResponse::Error {
-                            message: "unexpected explore acknowledgement".into(),
-                        },
-                    },
-                    DaemonRequest::ClearSessionReads {
-                        session_id,
-                        worktree_root,
-                        drop_spans,
-                    } => {
-                        let valid_wt = match worktree_root {
-                            Some(ref wt) => match engine.validate_worktree_root(wt) {
-                                Ok(v) => Some(v),
-                                Err(e) => {
-                                    let encoded = serde_json::to_vec(&DaemonResponse::Error {
-                                        message: e.to_string(),
-                                    })?;
-                                    write_response(&mut write_half, &encoded).await?;
-                                    return Ok::<_, anyhow::Error>(DispatchControl::ContinueLoop);
-                                }
-                            },
-                            None => None,
-                        };
-                        if !drop_spans.is_empty() {
-                            if let Some(sid) = session_id.as_deref().or(conn_session_id.as_deref())
-                            {
-                                let root_ref =
-                                    valid_wt.as_deref().unwrap_or(&engine.repo.worktree_root);
-                                engine.drop_session_read_spans(root_ref, sid, &drop_spans);
-                            }
-                        } else if let Some(sid) = session_id.as_deref().or(conn_session_id.as_deref()) {
-                            engine.clear_session_reads_scoped(sid, valid_wt.as_deref());
-                        }
-                        DaemonResponse::ReadsCleared
-                    }
-                    DaemonRequest::IndexWorktree { worktree_root } => {
-                        match engine.index_worktree(&worktree_root).await {
-                            Ok(stats) => DaemonResponse::WorktreeIndexed(stats),
-                            Err(e) => DaemonResponse::Error {
-                                message: format_concise_error(&e),
-                            },
-                        }
-                    }
-                    DaemonRequest::Shutdown => {
-                        should_shutdown = true;
-                        DaemonResponse::ShutdownAck
-                    }
-                    DaemonRequest::KvPut { key, value } => {
-                        match engine.store.kv_put(key, value).await {
-                            Ok(()) => DaemonResponse::KvOk,
-                            Err(e) => DaemonResponse::Error {
-                                message: e.to_string(),
-                            },
-                        }
-                    }
-                    DaemonRequest::KvGet { key } => match engine.store.kv_get(key).await {
-                        Ok(value) => DaemonResponse::KvValue { value },
-                        Err(e) => DaemonResponse::Error {
-                            message: e.to_string(),
-                        },
-                    },
-                    DaemonRequest::Explore(er) => {
-                        let eng_c = engine.clone();
-                        match spawn_cancel_bool_on_eof(
-                            "explore_req_panic",
-                            &mut reader,
-                            |c| async move {
-                                eng_c
-                                    .explore_with_session_cancellable(er, None, Some(c))
-                                    .await
-                            },
-                        )
-                        .await
-                        {
-                            Some(Ok(r)) => DaemonResponse::Explore(r),
-                            Some(Err(message)) => DaemonResponse::Error { message },
-                            None => return Ok(DispatchControl::CloseConn),
-                        }
-                    }
-                    DaemonRequest::ExploreSession {
-                        session_id,
-                        mut request,
-                    } => {
-                        if let Some(rec) = sessions.lock().get_mut(&session_id) {
-                            rec.last_seen = now;
-                        }
-                        let eng_c = engine.clone();
-                        request.defer_session_commit = true;
-                        let request_session = session_id.clone();
-                        match spawn_cancel_bool_on_eof(
-                            "explore_session_req_panic",
-                            &mut reader,
-                            |c| async move {
-                                eng_c
-                                    .prepare_explore(request, Some(&request_session), Some(c))
-                                    .await
-                            },
-                        )
-                        .await
-                        {
-                            Some(Ok((mut r, pending))) => {
-                                if let Some(pending) = pending {
-                                    r.session_commit_token = Some(req_id);
-                                    awaiting_ack = Some((session_id, req_id, pending));
-                                }
-                                DaemonResponse::Explore(r)
-                            }
-                            Some(Err(message)) => DaemonResponse::Error { message },
-                            None => return Ok(DispatchControl::CloseConn),
-                        }
-                    }
-                    DaemonRequest::Apply(ar) => {
-                        let eng_c = engine.clone();
-                        match spawn_cancel_apply_on_eof(
-                            "apply_req_panic",
-                            &mut reader,
-                            |c| async move { eng_c.apply_cancellable(ar, Some(c)).await },
-                        )
-                        .await
-                        {
-                            Some(Ok(r)) => DaemonResponse::Apply(r),
-                            Some(Err(message)) => DaemonResponse::Error { message },
-                            None => return Ok(DispatchControl::CloseConn),
-                        }
-                    }
-                    DaemonRequest::ApplyCommit(ar) => {
-                        let eng_c = engine.clone();
-                        match spawn_cancel_apply_on_eof("apply_commit_req_panic", &mut reader, |c| async move {
-                            eng_c.apply_commit_only_cancellable(ar, Some(c)).await
-                        }).await {
-                            Some(Ok((op_id, response, post_apply_hashes, _))) => {
-                                DaemonResponse::ApplyCommitted { op_id, response, post_apply_hashes }
-                            }
-                            Some(Err(message)) => DaemonResponse::Error { message },
-                            None => return Ok(DispatchControl::CloseConn),
-                        }
-                    }
-                    DaemonRequest::RecordOpVerify {
-                        op_id,
-                        verify_attempt,
-                        verify_status,
-                        verify_report,
-                        error,
-                    } => {
-                        if verify_attempt.is_none_or(|attempt| attempt == 0) {
-                            DaemonResponse::Error {
-                                message: format!("op_id={op_id} requires verify_attempt >= 1"),
-                            }
-                        } else if let Some(message) = engine
-                            .record_op_verify_attempt(
-                                &op_id,
-                                verify_attempt,
-                                verify_status,
-                                verify_report,
-                                error,
-                            )
-                            .await
-                        {
-                            log_daemon_event("error", "verify_receipt_failed", &message);
-                            DaemonResponse::Error { message }
-                        } else {
-                            DaemonResponse::KvOk
-                        }
-                    }
-                    DaemonRequest::GetOperation { op_id } => {
-                        match engine.get_operation(&op_id).await {
-                            Ok(Some((in_progress, response))) => DaemonResponse::Operation {
-                                op_id,
-                                found: true,
-                                in_progress,
-                                response: Some(response),
-                            },
-                            Ok(None) => DaemonResponse::Operation {
-                                op_id,
-                                found: false,
-                                in_progress: false,
-                                response: None,
-                            },
-                            Err(err) => DaemonResponse::Error {
-                                message: err.to_string(),
-                            },
-                        }
-                    }
-                    DaemonRequest::Verify(vr) => 'verify: {
-                        let op_id_opt = vr.op_id.clone();
-                        let (verify_attempt, start_warn) = match op_id_opt.as_deref() {
-                            Some(oid) => match engine.begin_op_verify(oid).await {
-                                crate::engine::VerifyStartOutcome::Allocated(n) => (Some(n), None),
-                                crate::engine::VerifyStartOutcome::Unpersisted(w) => {
-                                    (None, Some(w))
-                                }
-                                crate::engine::VerifyStartOutcome::NotFound => {
-                                    break 'verify DaemonResponse::Error {
-                                        message: format!(
-                                            "unknown op_id={oid}. Use a committed apply op_id or omit op_id for standalone verification"
-                                        ),
-                                    };
-                                }
-                                crate::engine::VerifyStartOutcome::Superseded => (
-                                    None,
-                                    Some(format!(
-                                        "op_id={oid} has a newer verification attempt. This result is returned to the caller only"
-                                    )),
-                                ),
-                            },
-                            None => (None, None),
-                        };
-                        let (op_id_panic, start_warn_panic, eng_c) =
-                            (op_id_opt.clone(), start_warn.clone(), engine.clone());
-                        let mut handle = spawn_with_disk_io(async move {
-                            let mut res = eng_c.verify(vr).await;
-                            if let Some(oid) = op_id_opt {
-                                match &mut res {
-                                    Ok(vresp) => {
-                                        if let Some(att) = verify_attempt {
-                                            vresp.persistence_warning = eng_c
-                                                .record_op_verify_attempt(
-                                                    &oid,
-                                                    Some(att),
-                                                    verify_status_from_report(vresp),
-                                                    Some(vresp.clone()),
-                                                    None,
-                                                )
-                                                .await;
-                                        } else if let Some(sw) = start_warn {
-                                            eng_c.clear_unallocated_verify_in_progress(&oid).await;
-                                            vresp.persistence_warning = Some(sw);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if let Some(att) = verify_attempt {
-                                            let msg = format!(
-                                                "edits committed durably on disk (op_id={oid}), but inline verification failed: {e}; re-run olem_verify without re-applying edits"
-                                            );
-                                            if let Some(pw) = eng_c
-                                                .record_op_verify_attempt(
-                                                    &oid,
-                                                    Some(att),
-                                                    VerifyStatus::InfraError,
-                                                    None,
-                                                    Some(msg),
-                                                )
-                                                .await
-                                            {
-                                                *e = anyhow::anyhow!("{e}; {pw}");
-                                            }
-                                        } else if let Some(sw) = start_warn {
-                                            eng_c.clear_unallocated_verify_in_progress(&oid).await;
-                                            *e = anyhow::anyhow!("{e}; {sw}");
-                                        }
-                                    }
-                                }
-                            }
-                            res
-                        });
-                        let joined = if op_id_panic.is_none() {
-                            tokio::select! {
-                                r = &mut handle => Some(r),
-                                peek = reader.fill_buf() => match peek {
-                                    Ok(buf) if !buf.is_empty() => Some(handle.await),
-                                    _ => { handle.abort(); None }
-                                }
-                            }
-                        } else {
-                            Some(handle.await)
-                        };
-                        let Some(joined) = joined else {
-                            return Ok(DispatchControl::CloseConn);
-                        };
-                        match joined {
-                            Ok(Ok(r)) => DaemonResponse::Verify(r),
-                            Ok(Err(e)) => DaemonResponse::Error {
-                                message: e.to_string(),
-                            },
-                            Err(e) => {
-                                let mut msg = format!("verify worker panicked: {e}");
-                                if let Some(oid) = op_id_panic {
-                                    if let Some(att) = verify_attempt {
-                                        if let Some(pw) = engine
-                                            .record_op_verify_attempt(
-                                                &oid,
-                                                Some(att),
-                                                VerifyStatus::InfraError,
-                                                None,
-                                                Some(msg.clone()),
-                                            )
-                                            .await
-                                        {
-                                            msg = format!("{msg}; {pw}");
-                                        }
-                                    } else if let Some(sw) = start_warn_panic {
-                                        engine.clear_unallocated_verify_in_progress(&oid).await;
-                                        msg = format!("{msg}; {sw}");
-                                    }
-                                }
-                                DaemonResponse::Error { message: msg }
-                            }
-                        }
-                    }
-                    DaemonRequest::Impact(ir) => {
-                        let eng_c = engine.clone();
-                        match spawn_abort_on_eof("impact_req_panic", &mut reader, async move {
-                            eng_c.impact(ir).await
-                        })
-                        .await
-                        {
-                            Some(Ok(r)) => DaemonResponse::Impact(Box::new(r)),
-                            Some(Err(message)) => DaemonResponse::Error { message },
-                            None => return Ok(DispatchControl::CloseConn),
-                        }
-                    }
-                    DaemonRequest::CodeMode(cm) => {
-                        let (eng_c, sock_c) = (engine.clone(), socket_path.clone());
-                        match spawn_abort_on_eof("code_mode_req_panic", &mut reader, async move {
-                            eng_c.code_mode(cm, Some(&sock_c)).await
-                        })
-                        .await
-                        {
-                            Some(Ok(result)) => DaemonResponse::CodeMode { result },
-                            Some(Err(message)) => DaemonResponse::Error { message },
-                            None => return Ok(DispatchControl::CloseConn),
-                        }
+                let _request_permit = match server
+                    .admission
+                    .acquire_or_disconnect(class, &mut connection.reader)
+                    .await
+                {
+                    PermitAcquireOutcome::Acquired(p) => p,
+                    PermitAcquireOutcome::ClientDisconnected => return Ok(()),
+                    PermitAcquireOutcome::Busy(msg) => {
+                        write_busy_and_close(&mut write_half, msg).await?;
+                        break;
                     }
                 };
-                    Ok(DispatchControl::Respond(Box::new(resp)))
-                })
-                .await?;
-                match dispatch {
-                    DispatchControl::Respond(resp) => *resp,
-                    DispatchControl::ContinueLoop => continue,
-                    DispatchControl::CloseConn => return Ok(()),
+                match with_request_disk_io(
+                    Arc::clone(&req_io),
+                    connection.dispatch(req, now, req_id),
+                )
+                .await
+                {
+                    Ok(Some(response)) => response,
+                    Ok(None) => break,
+                    Err(error) => DaemonResponse::Error {
+                        message: error.to_string(),
+                    },
                 }
             }
-            Err(e) => DaemonResponse::Error {
-                message: format!("invalid daemon request JSON: {e}"),
-            },
+            Err(error) => {
+                connection.pending = None;
+                DaemonResponse::Error {
+                    message: format!("invalid daemon request JSON: {error}"),
+                }
+            }
         };
 
         if !matches!(flight_tool, "status" | "ping" | "explore_session_ack") {
@@ -1416,7 +1236,7 @@ async fn handle_connection(
                     "high_disk_io",
                     &format!(
                         "req_id={req_id} tool={flight_tool} worktree={} dur_ms={dur_ms} read_files={} read_bytes={} write_files={} write_bytes={} skipped_oversize={} skipped_binary={}",
-                        engine.repo.worktree_root.display(),
+                        server.engine.repo.worktree_root.display(),
                         io_delta.read_files,
                         io_delta.read_bytes,
                         io_delta.write_files,
@@ -1431,7 +1251,12 @@ async fn handle_connection(
                 req_id,
                 tool: flight_tool.to_string(),
                 op_id: flight_op_id,
-                worktree: engine.repo.worktree_root.to_string_lossy().into_owned(),
+                worktree: server
+                    .engine
+                    .repo
+                    .worktree_root
+                    .to_string_lossy()
+                    .into_owned(),
                 status: status.into(),
                 dur_ms,
                 shape: flight_shape,
@@ -1441,10 +1266,16 @@ async fn handle_connection(
         }
 
         let encoded = serde_json::to_vec(&response)?;
-        write_response(&mut write_half, &encoded).await?;
-        if should_shutdown {
-            let _ = shutdown_tx.send(true);
-            shutdown_notify.notify_one();
+        write_response(&mut write_half, &encoded)
+            .await
+            .with_context(|| {
+                format!(
+                    "stage=ipc_write req_id={req_id} tool={flight_tool} bytes={}",
+                    encoded.len()
+                )
+            })?;
+        if matches!(response, DaemonResponse::ShutdownAck) {
+            server.shutdown.send_replace(true);
             break;
         }
         if callback_only {
@@ -1493,9 +1324,52 @@ fn classify_flight_outcome(
     response: &DaemonResponse,
 ) -> (&'static str, Option<String>, Option<String>) {
     match response {
-        DaemonResponse::Error { message } => {
-            ("error", Some(summarize_flight_error(message)), None)
+        DaemonResponse::Explore(result) => {
+            use olem_proto::ExploreResultItem;
+            // Never copy query text, source, paths or regex diagnostics to the log.
+            let failure = result.results.iter().find_map(|item| match item {
+                ExploreResultItem::Error {
+                    query_index,
+                    message,
+                } => {
+                    let stage = message
+                        .split_whitespace()
+                        .next()
+                        .filter(|s| {
+                            matches!(
+                                *s,
+                                "stage=search_walk" | "stage=search_read" | "stage=ast_parse"
+                            )
+                        })
+                        .unwrap_or("stage=explore_query");
+                    Some(format!("{stage} query_index={query_index}"))
+                }
+                ExploreResultItem::Slices { slices } => slices
+                    .iter()
+                    .position(|s| s.content.starts_with("[Error]"))
+                    .map(|index| format!("stage=read_slice index={index}")),
+                _ => None,
+            });
+            if failure.is_none() && result.unavailable_outlines > 0 {
+                return (
+                    "warn",
+                    Some(format!(
+                        "stage=outline_read unavailable={}",
+                        result.unavailable_outlines
+                    )),
+                    None,
+                );
+            }
+            let status = if failure.is_none() {
+                "ok"
+            } else if result.all_failed() {
+                "error"
+            } else {
+                "warn"
+            };
+            (status, failure, None)
         }
+        DaemonResponse::Error { message } => ("error", Some(summarize_flight_error(message)), None),
         DaemonResponse::Apply(result)
         | DaemonResponse::ApplyCommitted {
             response: result, ..
@@ -1503,10 +1377,7 @@ fn classify_flight_outcome(
             let op_id = result.op_id.clone();
             if result.edit_status != EditStatus::Committed {
                 ("error", Some(format!("{:?}", result.edit_status)), op_id)
-            } else if !matches!(
-                result.verify_status,
-                VerifyStatus::NotRequested | VerifyStatus::Passed
-            ) {
+            } else if !result.succeeded() {
                 ("error", Some(format!("{:?}", result.verify_status)), op_id)
             } else if result.error.is_some() {
                 ("warn", Some("committed_with_warning".into()), op_id)
@@ -1514,14 +1385,8 @@ fn classify_flight_outcome(
                 ("ok", None, op_id)
             }
         }
-        DaemonResponse::Verify(report)
-            if !report.passed || report.tainted_by_concurrent_edit =>
-        {
-            (
-                "error",
-                Some(format!("{:?}", verify_status_from_report(report))),
-                None,
-            )
+        DaemonResponse::Verify(report) if !report.passed || report.tainted_by_concurrent_edit => {
+            ("error", Some(format!("{:?}", report.status())), None)
         }
         DaemonResponse::Verify(report) if report.persistence_warning.is_some() => {
             ("warn", Some("verify_receipt_warning".into()), None)
@@ -1568,107 +1433,33 @@ where
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         };
 
-    if response.edit_status == EditStatus::Committed
-        && let Some(scope) = verify_scope
+    if let Some(mut request) =
+        verification_after_commit(&effective_root, verify_scope, &response, post_apply_hashes).await
     {
-        let (cur_snap, cur_plan) = if crate::engine::verify_status_and_scope_reusable(
-            response.verify_status,
-            response.verify_report.as_ref(),
-            scope,
-        ) {
-            let prev_snap = response
-                .verify_report
-                .as_ref()
-                .map(|r| r.input_snapshot_id.clone())
-                .unwrap_or_default();
-            let snap_root = effective_root.clone();
-            let keys: Vec<String> = post_apply_hashes.keys().cloned().collect();
-            let changed: Vec<String> = response.files.iter().map(|f| f.path.clone()).collect();
-            tokio::task::spawn_blocking(move || {
-                let snap = olem_verify::compute_input_snapshot_id(&snap_root, &keys).ok();
-                let plan = (snap.as_deref() == Some(prev_snap.as_str()))
-                    .then(|| {
-                        olem_verify::compute_verify_plan_id(
-                            &snap_root,
-                            &snap_root,
-                            &VerifyRequest {
-                                worktree_root: Some(snap_root.clone()),
-                                scope,
-                                changed_files: changed,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .flatten();
-                (snap, plan)
-            })
-            .await
-            .unwrap_or((None, None))
-        } else {
-            (None, None)
-        };
-        if !crate::engine::verify_satisfies_requested_scope(
-            response.verify_status,
-            response.verify_report.as_ref(),
-            scope,
-            cur_snap.as_deref(),
-            cur_plan.as_deref(),
-        ) {
-            let vreq = VerifyRequest {
-                worktree_root: Some(effective_root),
-                scope,
-                changed_files: response.files.iter().map(|f| f.path.clone()).collect(),
-                expected_post_apply_hashes: post_apply_hashes,
-                op_id: Some(op_id.clone()),
-                client_env: olem_proto::capture_client_toolchain_env(),
-                ..Default::default()
-            };
-            let commit_warn = response.error.clone();
-            let join_warn = |prev: Option<String>, next: Option<String>| match (prev, next) {
-                (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => Some(format!("{a}; {b}")),
-                (Some(a), _) if !a.is_empty() => Some(a),
-                (_, Some(b)) if !b.is_empty() => Some(b),
-                _ => None,
-            };
-            match send_fn(DaemonRequest::Verify(vreq)).await {
-                Ok(DaemonResponse::Verify(mut vresp)) => {
-                    let pw = vresp.persistence_warning.take();
-                    response.verify_status = verify_status_from_report(&vresp);
-                    response.error = join_warn(commit_warn, pw);
-                    response.verify_report = Some(vresp);
-                }
-                Ok(DaemonResponse::Error { message }) => {
-                    response.verify_status = VerifyStatus::InfraError;
-                    response.error = join_warn(
-                        commit_warn,
-                        Some(format!(
-                            "edits committed durably on disk (op_id={op_id}), but inline verification failed: {message}; re-run olem_verify without re-applying edits"
-                        )),
-                    );
-                    response.verify_report = None;
-                }
-                Ok(other) => {
-                    response.verify_status = VerifyStatus::InfraError;
-                    response.error = join_warn(
-                        commit_warn,
-                        Some(format!(
-                            "edits committed durably on disk (op_id={op_id}), but received unexpected verification response: {other:?}"
-                        )),
-                    );
-                    response.verify_report = None;
-                }
-                Err(err) => {
-                    response.verify_status = VerifyStatus::InfraError;
-                    response.error = join_warn(
-                        commit_warn,
-                        Some(format!(
-                            "edits committed durably on disk (op_id={op_id}), but inline verification timed out or disconnected: {err}; query `olem status --op {op_id}` or re-run olem_verify without re-applying edits"
-                        )),
-                    );
-                    response.verify_report = None;
-                }
+        request.op_id = Some(op_id.clone());
+        request.client_env = olem_proto::capture_client_toolchain_env();
+        let warning = match send_fn(DaemonRequest::Verify(request)).await {
+            Ok(DaemonResponse::Verify(mut report)) => {
+                let warning = report.persistence_warning.take();
+                response.verify_status = report.status();
+                response.verify_report = Some(report);
+                warning
             }
-        }
+            failure => {
+                response.verify_status = VerifyStatus::InfraError;
+                response.verify_report = None;
+                Some(match failure {
+                    Ok(DaemonResponse::Error { message }) => inline_verify_error(&op_id, message),
+                    Ok(other) => format!(
+                        "edits committed durably on disk (op_id={op_id}), but received unexpected verification response: {other:?}"
+                    ),
+                    Err(err) => format!(
+                        "edits committed durably on disk (op_id={op_id}), but inline verification timed out or disconnected: {err}; query `olem status --op {op_id}` or re-run olem_verify without re-applying edits"
+                    ),
+                })
+            }
+        };
+        response.error = merge_optional_errors(response.error.take(), warning);
     }
     Ok(response)
 }
@@ -1684,7 +1475,59 @@ impl std::fmt::Display for UnconfirmedVerify {
     }
 }
 
+impl OlemEngine {
+    // Direct MCP sessions and CLI commands use the same owned request. This path
+    // excludes daemon lifecycle commands and the wire-only commit/ack protocol.
+    pub(crate) async fn run_worktree_request(
+        &self,
+        request: DaemonRequest,
+        callback_socket: Option<&Path>,
+    ) -> Result<DaemonResponse> {
+        Ok(match request {
+            DaemonRequest::IndexWorktree { worktree_root } => {
+                DaemonResponse::WorktreeIndexed(self.index_worktree(&worktree_root).await?)
+            }
+            DaemonRequest::Explore(req) => DaemonResponse::Explore(self.explore(req).await?),
+            DaemonRequest::ExploreSession {
+                session_id,
+                request,
+            } => DaemonResponse::Explore(
+                self.explore_with_session(request, Some(&session_id))
+                    .await?,
+            ),
+            DaemonRequest::Apply(req) => DaemonResponse::Apply(self.apply(req).await?),
+            DaemonRequest::Verify(req) => DaemonResponse::Verify(self.verify(req).await?),
+            DaemonRequest::Impact(req) => DaemonResponse::Impact(Box::new(self.impact(req).await?)),
+            DaemonRequest::CodeMode(req) => DaemonResponse::CodeMode {
+                result: self.code_mode(req, callback_socket).await?,
+            },
+            _ => anyhow::bail!("this request requires a running daemon"),
+        })
+    }
+}
+
 impl DaemonClient {
+    /// Pick one execution path before starting work. A lost reply must never
+    /// cause an edit to be executed again in a standalone engine.
+    pub async fn run_once(
+        repo: olem_proto::RepoIdentity,
+        request: DaemonRequest,
+    ) -> Result<DaemonResponse> {
+        let socket = repo.socket_path();
+        if Self::send(&socket, &DaemonRequest::Ping).await.is_err() {
+            let engine = OlemEngine::open_for_repo(repo)?;
+            let result = engine.run_worktree_request(request, None).await;
+            engine.shutdown().await;
+            return result;
+        }
+        if let DaemonRequest::Apply(req) = request {
+            return Self::apply_two_phase(&socket, &repo.worktree_root, req)
+                .await
+                .map(DaemonResponse::Apply);
+        }
+        Self::send(&socket, &request).await?.into_result()
+    }
+
     pub async fn apply_two_phase(
         socket_path: &Path,
         root: &Path,
@@ -2475,12 +2318,76 @@ impl DaemonSessionClient {
 }
 
 #[cfg(test)]
+#[path = "../../test-support/legacy_daemon.rs"]
+mod legacy_daemon;
+
+#[cfg(test)]
 mod tests {
+    use super::legacy_daemon::spawn_mock_v2_daemon;
     use super::*;
     use crate::jsonrpc::McpCallOutcome;
     use crate::mcp::OlemMcpServer;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn saturated_queue_reserves_callbacks_only_for_running_code_and_releases_cancelled_slots()
+    {
+        use RequestAdmissionClass::{CodeMode, Heavy, HeavyCallbackEligible};
+        let gate = DaemonAdmission {
+            request_queue_timeout: Duration::from_millis(10),
+            ..DaemonAdmission::default_limits()
+        };
+        let held = gate
+            .heavy_permits
+            .acquire_many(MAX_HEAVY_REQUESTS as u32 - 1)
+            .await
+            .unwrap();
+        let running = gate.acquire_class(CodeMode).await.unwrap();
+        assert_eq!(gate.heavy_permits.available_permits(), 0);
+        let mut reader = &b"pipelined"[..];
+        let PermitAcquireOutcome::Acquired(callback) = gate
+            .acquire_or_disconnect(HeavyCallbackEligible, &mut reader)
+            .await
+        else {
+            panic!("a callback must make progress under load");
+        };
+        assert_eq!(
+            gate.callback_headroom_permits.available_permits(),
+            CALLBACK_HEADROOM_REQUESTS - 1
+        );
+        assert!(matches!(
+            gate.acquire_or_disconnect(Heavy, &mut reader).await,
+            PermitAcquireOutcome::Busy(_)
+        ));
+        assert!(matches!(
+            gate.acquire_or_disconnect(CodeMode, &mut tokio::io::empty())
+                .await,
+            PermitAcquireOutcome::ClientDisconnected
+        ));
+        assert_eq!(
+            gate.code_mode_permits.available_permits(),
+            MAX_CODE_MODE_REQUESTS - 1
+        );
+        drop(callback);
+        drop(running);
+        let last = gate.heavy_permits.acquire().await.unwrap();
+        assert!(matches!(
+            gate.acquire_or_disconnect(HeavyCallbackEligible, &mut reader)
+                .await,
+            PermitAcquireOutcome::Busy(_)
+        ));
+        assert_eq!(
+            gate.callback_headroom_permits.available_permits(),
+            CALLBACK_HEADROOM_REQUESTS
+        );
+        assert_eq!(
+            gate.code_mode_permits.available_permits(),
+            MAX_CODE_MODE_REQUESTS
+        );
+        drop((held, last));
+        assert_eq!(gate.heavy_permits.available_permits(), MAX_HEAVY_REQUESTS);
+    }
 
     #[tokio::test]
     async fn lost_verify_response_on_pooled_stream_does_not_run_the_command_twice() {
@@ -2704,92 +2611,14 @@ mod tests {
         assert!(taint.tainted_by_concurrent_edit && !taint.passed);
     }
 
-    async fn spawn_mock_v2_daemon(
-        repo: olem_proto::RepoIdentity,
-        endpoint: PathBuf,
-        release_lock_delay: Option<Duration>,
-    ) -> (tokio::task::JoinHandle<()>, Arc<AtomicBool>) {
-        let lock = LeaderLock::try_acquire(repo.lock_path())
-            .unwrap()
-            .expect("mock v2 daemon should acquire leader lock");
-        cleanup_endpoint_file(&endpoint);
-        let mut listener = IpcListener::bind(&endpoint).unwrap();
-        let pid = std::process::id();
-        repo.write_daemon_discovery(&DaemonDiscoveryRecord {
-            endpoint: endpoint.to_string_lossy().into_owned(),
-            pid,
-            version: "0.1.5".to_string(),
-            protocol_version: 2,
-            repo_id: repo.repo_id.clone(),
-            started_at_epoch_secs: now_epoch_secs(),
-        })
-        .unwrap();
-        let shutdown_seen = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&shutdown_seen);
-        let handle = tokio::spawn(async move {
-            let _hold_lock = lock;
-            loop {
-                let Ok(stream) = listener.accept().await else {
-                    break;
-                };
-                let (r, mut w) = tokio::io::split(stream);
-                let mut br = BufReader::new(r);
-                let mut line = String::new();
-                if br.read_line(&mut line).await.unwrap_or(0) == 0 {
-                    continue;
-                }
-                let Ok(req) = serde_json::from_str::<DaemonRequest>(line.trim()) else {
-                    continue;
-                };
-                match req {
-                    DaemonRequest::Ping => {
-                        let resp = DaemonResponse::Pong {
-                            pid,
-                            repo_id: repo.repo_id.clone(),
-                            worktree_root: repo.worktree_root.clone(),
-                            version: "0.1.5".to_string(),
-                            protocol_version: 2,
-                        };
-                        let mut out = serde_json::to_string(&resp).unwrap();
-                        out.push('\n');
-                        let _ = w.write_all(out.as_bytes()).await;
-                        let _ = w.flush().await;
-                    }
-                    DaemonRequest::Shutdown => {
-                        flag.store(true, Ordering::Release);
-                        let mut out = serde_json::to_string(&DaemonResponse::ShutdownAck).unwrap();
-                        out.push('\n');
-                        let _ = w.write_all(out.as_bytes()).await;
-                        let _ = w.flush().await;
-                        if let Some(delay) = release_lock_delay {
-                            drop(listener);
-                            cleanup_endpoint_file(&endpoint);
-                            tokio::time::sleep(delay).await;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            cleanup_endpoint_file(&endpoint);
-        });
-        (handle, shutdown_seen)
-    }
-
     #[tokio::test]
     async fn legacy_v2_daemon_is_probed_and_retired_waiting_for_lock_release() {
         let dir = tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let repo = olem_proto::discover_repo(&root);
-        let v2_ep = repo.legacy_v2_ipc_endpoint();
-
-        // Simulate a v2 daemon that unlinks its socket first and releases daemon.lock 150ms later.
-        let (task, shutdown_seen) = spawn_mock_v2_daemon(
-            repo.clone(),
-            v2_ep.clone(),
-            Some(Duration::from_millis(150)),
-        )
-        .await;
+        // The socket vanishes 150ms before the lock is released.
+        let (task, shutdown_seen) =
+            spawn_mock_v2_daemon(repo.clone(), Some(Duration::from_millis(150)));
 
         assert!(LeaderLock::is_locked(repo.lock_path()));
         // New v3 socket_path ignores v2 discovery and points at v3 endpoint.
@@ -2818,7 +2647,7 @@ mod tests {
             !LeaderLock::is_locked(repo.lock_path()),
             "daemon.lock must already be released when retire returns"
         );
-        let _ = task.await;
+        task.await.unwrap();
     }
 
     #[tokio::test]
@@ -2829,7 +2658,7 @@ mod tests {
         let v2_ep = repo.legacy_v2_ipc_endpoint();
 
         // release_lock_delay = None -> mock v2 daemon refuses to exit and keeps daemon.lock held.
-        let (task, shutdown_seen) = spawn_mock_v2_daemon(repo.clone(), v2_ep.clone(), None).await;
+        let (task, shutdown_seen) = spawn_mock_v2_daemon(repo.clone(), None);
         let err = DaemonClient::retire_legacy_daemon_for_repo(&repo, None)
             .await
             .expect_err("stuck legacy daemon must return diagnostic error");
@@ -2848,7 +2677,7 @@ mod tests {
             "error should include lock path: {msg}"
         );
         task.abort();
-        let _ = task.await;
+        assert!(task.await.unwrap_err().is_cancelled());
         cleanup_endpoint_file(&v2_ep);
     }
 
@@ -2890,7 +2719,9 @@ mod tests {
 
     #[test]
     fn flight_shape_reports_sizes_only() {
-        use olem_proto::{ExploreQuery, ExploreRequest, ImpactRequest};
+        use olem_proto::{
+            ExploreQuery, ExploreRequest, ExploreResponse, ExploreResultItem, ImpactRequest,
+        };
         let explore = DaemonRequest::Explore(ExploreRequest {
             queries: vec![ExploreQuery::Lexical {
                 pattern: "sk-live-SECRETSECRET1234".into(),
@@ -2919,6 +2750,25 @@ mod tests {
             Some("symbols=2 paths=1 line=true")
         );
         assert_eq!(request_flight_shape(&DaemonRequest::Ping), None);
+
+        let mut results = vec![ExploreResultItem::Error {
+            query_index: 1,
+            message: "stage=search_read path=private/client.rs permission denied".into(),
+        }];
+        for expected in ["error", "warn"] {
+            let response = DaemonResponse::Explore(ExploreResponse {
+                results: results.clone(),
+                ..Default::default()
+            });
+            let (level, code, _) = classify_flight_outcome(&response);
+            assert_eq!(level, expected);
+            assert_eq!(code.as_deref(), Some("stage=search_read query_index=1"));
+            results.push(ExploreResultItem::Git {
+                query_index: 0,
+                args: "status".into(),
+                output: "clean".into(),
+            });
+        }
     }
 
     #[test]
@@ -2959,8 +2809,14 @@ mod tests {
         assert!(op_id.is_none());
         let code = code.expect("expected flight error code");
         assert!(code.starts_with("TimedOutKilled: worker failed"), "{code}");
-        assert!(!code.contains('\n'), "error_code must stay single-line: {code}");
-        assert!(!code.contains(&secret), "secret leaked into flight log: {code}");
+        assert!(
+            !code.contains('\n'),
+            "error_code must stay single-line: {code}"
+        );
+        assert!(
+            !code.contains(&secret),
+            "secret leaked into flight log: {code}"
+        );
 
         let err_resp = DaemonResponse::Error {
             message: format!("boom {secret}"),

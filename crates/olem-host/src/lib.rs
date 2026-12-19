@@ -7,6 +7,10 @@ pub mod jsonrpc;
 pub mod mcp;
 pub mod session;
 
+#[cfg(test)]
+#[path = "../../test-support/project.rs"]
+mod test_project;
+
 pub use conflicts::{
     ConflictDisableAction, ConflictSeverity, DetectedConflict, disable_hard_conflicts,
     scan_host_conflicts,
@@ -34,3 +38,21 @@ pub use mcp::{
     run_stdio_mcp_global_with_options, run_stdio_mcp_with_options, tool_definitions_for_mode,
     tool_definitions_with_options, tool_definitions_with_sidecar,
 };
+
+#[cfg(test)]
+fn write_calc_fixture(root: &std::path::Path) {
+    use test_project::write_file;
+
+    write_file(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        root.join("src/lib.rs"),
+        "pub mod calc;\npub fn entry(v: i32) -> i32 {\n    calc::compute(v)\n}\n",
+    );
+    write_file(
+        root.join("src/calc.rs"),
+        "pub fn compute(v: i32) -> i32 {\n    let doubled = v * 2;\n    doubled + 1\n}\n",
+    );
+}

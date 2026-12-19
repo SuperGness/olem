@@ -20,20 +20,22 @@ async fn main() -> anyhow::Result<()> {
         ("typescript", stamps.ts, "app.ts"),
     ] {
         let edges = (0..25_000)
-            .map(|i| SemanticEdge {
-                from_file: file.into(),
-                from_symbol: format!("caller{i}"),
-                from_line: i + 2,
-                to_file: file.into(),
-                to_symbol: if i == 0 {
-                    "api".into()
-                } else {
-                    format!("item{i}")
-                },
-                to_line: 1,
-                kind: EdgeKind::Calls,
-                source: EdgeSource::SyntaxInferred,
-                detail: String::new(),
+            .map(|i| {
+                SemanticEdge::new(
+                    (file, format!("caller{i}"), i + 2),
+                    (
+                        file,
+                        if i == 0 {
+                            "api".into()
+                        } else {
+                            format!("item{i}")
+                        },
+                        1,
+                    ),
+                    EdgeKind::Calls,
+                    EdgeSource::SyntaxInferred,
+                    "",
+                )
             })
             .collect();
         engine

@@ -1,7 +1,8 @@
+use super::explore_hints::{widen_note, widen_query};
 use super::*;
 use olem_graph::outline::{
-    SymbolSpan, Tree, collect_symbol_spans_with_tree, extract_outline_from_spans,
-    find_import_block_span_with_tree, find_symbol_spans_in,
+    SymbolSpan, Tree, build_bounded_line_offsets, collect_symbol_spans_with_tree,
+    extract_outline_from_spans, find_import_block_span_with_tree, find_symbol_spans_in,
     leading_attributed_start_byte_with_offsets,
 };
 use olem_graph::parse_tree;
@@ -10,7 +11,6 @@ use std::io::Read;
 const MAX_EXPLORE_FILE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EXPLORE_DOCUMENT_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_EXPLORE_DEADLINE: Duration = Duration::from_secs(30);
-const MAX_EXPLORE_FALLBACK_SCANS: usize = 3;
 const MAX_EXPLORE_FALLBACK_BUDGET: Duration = Duration::from_secs(4);
 const MIN_PARTIAL_HIT_LINES: usize = 8;
 const OUTLINE_DIR_MAX_FILES: usize = 12;
@@ -19,132 +19,50 @@ const OUTLINE_DIR_LISTED_NAMES: usize = 8;
 const REDIRECT_MAX_FILES: usize = 12;
 const REDIRECT_MAX_DEFS: usize = 5;
 
-pub(super) struct ExploreFallbackBudget {
-    remaining_scans: AtomicUsize,
-    spent_ms: AtomicU64,
-    max_ms: u64,
+struct DeadlineWatchdog {
+    task: tokio::task::JoinHandle<()>,
+    cancelled: Arc<AtomicBool>,
 }
-
-impl Default for ExploreFallbackBudget {
-    fn default() -> Self {
-        Self::new(MAX_EXPLORE_FALLBACK_SCANS, MAX_EXPLORE_FALLBACK_BUDGET)
-    }
-}
-
-impl ExploreFallbackBudget {
-    pub(super) fn new(max_scans: usize, max_duration: Duration) -> Self {
-        Self {
-            remaining_scans: AtomicUsize::new(max_scans),
-            spent_ms: AtomicU64::new(0),
-            max_ms: max_duration.as_millis().min(u64::MAX as u128) as u64,
-        }
-    }
-
-    pub(super) fn try_acquire(
-        &self,
-        documents: &ExploreDocuments,
-    ) -> Option<FallbackScanGuard<'_>> {
-        if documents.check_cancelled().is_err()
-            || self.spent_ms.load(Ordering::Relaxed) >= self.max_ms
-            || documents.remaining_budget() <= Duration::from_millis(50)
-        {
-            return None;
-        }
-        self.remaining_scans
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .ok()?;
-        Some(FallbackScanGuard {
-            budget: self,
-            started: Instant::now(),
-        })
-    }
-}
-
-pub(super) struct FallbackScanGuard<'a> {
-    budget: &'a ExploreFallbackBudget,
-    started: Instant,
-}
-
-impl Drop for FallbackScanGuard<'_> {
-    fn drop(&mut self) {
-        let elapsed = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        self.budget.spent_ms.fetch_add(elapsed, Ordering::Relaxed);
-    }
-}
-
-struct DeadlineWatchdog(Option<tokio::task::JoinHandle<()>>);
 
 impl DeadlineWatchdog {
     fn arm(
         deadline: Instant,
         user_cancel: Option<Arc<AtomicBool>>,
-        effective_cancel: Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
     ) -> Self {
-        let deadline_tokio = tokio::time::Instant::from_std(deadline);
-        let handle = tokio::spawn(async move {
-            if let Some(uc) = user_cancel {
-                loop {
+        let signal = Arc::clone(&cancelled);
+        let deadline = tokio::time::Instant::from_std(deadline);
+        let task = tokio::spawn(async move {
+            if let Some(user_cancel) = user_cancel {
+                while !user_cancel.load(Ordering::Relaxed) {
                     let now = tokio::time::Instant::now();
-                    if uc.load(Ordering::Relaxed) || now >= deadline_tokio {
-                        effective_cancel.store(true, Ordering::Relaxed);
-                        return;
+                    if now >= deadline {
+                        break;
                     }
-                    tokio::time::sleep_until((now + Duration::from_millis(50)).min(deadline_tokio))
-                        .await;
+                    tokio::time::sleep_until((now + Duration::from_millis(50)).min(deadline)).await;
                 }
             } else {
-                tokio::time::sleep_until(deadline_tokio).await;
-                effective_cancel.store(true, Ordering::Relaxed);
+                tokio::time::sleep_until(deadline).await;
             }
+            signal.store(true, Ordering::Relaxed);
         });
-        Self(Some(handle))
+        Self { task, cancelled }
     }
 }
 
 impl Drop for DeadlineWatchdog {
     fn drop(&mut self) {
-        if let Some(h) = self.0.take() {
-            h.abort();
-        }
+        // Dropping a Tokio join handle does not stop a running blocking search.
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.task.abort();
     }
-}
-
-pub(super) fn build_bounded_line_offsets(text: &str, max_doc_bytes: usize) -> Result<Vec<usize>> {
-    anyhow::ensure!(
-        text.len() <= max_doc_bytes,
-        "file line index exceeds explore execution byte limit"
-    );
-    if text.is_empty() {
-        return Ok(Vec::new());
-    }
-    let max_lines = (max_doc_bytes - text.len()) / std::mem::size_of::<usize>();
-    anyhow::ensure!(
-        max_lines >= 1,
-        "file line index exceeds explore execution byte limit"
-    );
-    let bytes = text.as_bytes();
-    let init_cap = (bytes.len() / 40 + 1).clamp(1, 65_536).min(max_lines);
-    let mut offsets = Vec::with_capacity(init_cap);
-    offsets.push(0);
-    let scan_end = bytes.len() - 1;
-    for newline in memchr::memchr_iter(b'\n', bytes) {
-        if newline >= scan_end {
-            break;
-        }
-        if offsets.len() == max_lines {
-            anyhow::bail!("file line index exceeds explore execution byte limit");
-        }
-        offsets.push(newline + 1);
-    }
-    Ok(offsets)
 }
 
 pub(super) struct ExploreDocument {
     core: Arc<CachedDocCore>,
     trees: Mutex<HashMap<GrammarId, Option<Arc<Tree>>>>,
     symbol_spans: Mutex<HashMap<GrammarId, Arc<Vec<SymbolSpan>>>>,
-    tree_parses: AtomicUsize,
-    metrics: Option<Arc<ExploreRuntimeMetrics>>,
+    metrics: Arc<ExploreRuntimeMetrics>,
 }
 
 impl std::ops::Deref for ExploreDocument {
@@ -156,12 +74,11 @@ impl std::ops::Deref for ExploreDocument {
 }
 
 impl ExploreDocument {
-    fn from_core(core: Arc<CachedDocCore>, metrics: Option<Arc<ExploreRuntimeMetrics>>) -> Self {
+    fn from_core(core: Arc<CachedDocCore>, metrics: Arc<ExploreRuntimeMetrics>) -> Self {
         Self {
             core,
             trees: Mutex::new(HashMap::new()),
             symbol_spans: Mutex::new(HashMap::new()),
-            tree_parses: AtomicUsize::new(0),
             metrics,
         }
     }
@@ -169,14 +86,12 @@ impl ExploreDocument {
     fn decode_core(
         bytes: &[u8],
         raw_hash: blake3::Hash,
-        metrics: Option<&Arc<ExploreRuntimeMetrics>>,
+        metrics: &ExploreRuntimeMetrics,
     ) -> Result<Arc<CachedDocCore>> {
         let text = DecodedFile::decode_text(bytes);
         let line_offsets = build_bounded_line_offsets(&text, MAX_EXPLORE_DOCUMENT_BYTES)?;
         let cr_count = text.as_bytes().iter().filter(|&&b| b == b'\r').count();
-        if let Some(m) = metrics {
-            m.files_decoded.fetch_add(1, Ordering::Relaxed);
-        }
+        metrics.files_decoded.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(CachedDocCore {
             text,
             hash: raw_hash.to_hex().to_string(),
@@ -227,47 +142,88 @@ impl ExploreDocument {
     }
 
     fn tree(&self, grammar: GrammarId) -> Option<Arc<Tree>> {
-        if let Some(cached) = self.trees.lock().get(&grammar) {
-            return cached.clone();
-        }
-        self.tree_parses.fetch_add(1, Ordering::Relaxed);
-        if let Some(ref m) = self.metrics {
-            m.tree_parses.fetch_add(1, Ordering::Relaxed);
-        }
-        let parsed = parse_tree(grammar, &self.text).map(Arc::new);
-        self.trees.lock().entry(grammar).or_insert(parsed).clone()
+        self.trees
+            .lock()
+            .entry(grammar)
+            .or_insert_with(|| {
+                self.metrics.tree_parses.fetch_add(1, Ordering::Relaxed);
+                parse_tree(grammar, &self.text).map(Arc::new)
+            })
+            .clone()
     }
 
     fn symbol_spans(&self, grammar: GrammarId) -> Arc<Vec<SymbolSpan>> {
-        if let Some(cached) = self.symbol_spans.lock().get(&grammar) {
-            return Arc::clone(cached);
-        }
-        if let Some(ref m) = self.metrics
-            && let Some(cached_global) = m.span_cache.lock().get(&self.hash, grammar)
-        {
-            m.span_cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Arc::clone(
-                self.symbol_spans
-                    .lock()
-                    .entry(grammar)
-                    .or_insert(cached_global),
-            );
-        }
-        let spans = match self.tree(grammar) {
-            Some(t) => collect_symbol_spans_with_tree(grammar, &self.text, &t),
-            None => olem_graph::collect_symbol_spans(grammar, &self.text),
-        };
-        let arc_spans = Arc::new(spans);
-        if let Some(ref m) = self.metrics {
-            m.span_cache
+        let mut spans = self.symbol_spans.lock();
+        Arc::clone(spans.entry(grammar).or_insert_with(|| {
+            let metrics = &self.metrics;
+            if let Some(cached) = metrics
+                .span_cache
                 .lock()
-                .insert(self.hash.clone(), grammar, Arc::clone(&arc_spans));
-        }
-        Arc::clone(self.symbol_spans.lock().entry(grammar).or_insert(arc_spans))
+                .get_if(&(self.hash.clone(), grammar), |_| true)
+            {
+                metrics.span_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return cached;
+            }
+            let parsed = Arc::new(match self.tree(grammar) {
+                Some(t) => collect_symbol_spans_with_tree(grammar, &self.text, &t),
+                None => olem_graph::collect_symbol_spans(grammar, &self.text),
+            });
+            metrics
+                .span_cache
+                .lock()
+                .insert_spans(&self.hash, grammar, &parsed);
+            parsed
+        }))
     }
 
-    fn find_symbol_spans(&self, grammar: GrammarId, symbol: &str) -> Vec<SymbolSpan> {
+    fn symbol_lines(
+        &self,
+        grammar: GrammarId,
+        symbol: &str,
+    ) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let lines = self.line_count();
         find_symbol_spans_in(&self.symbol_spans(grammar), symbol)
+            .into_iter()
+            .map(move |span| {
+                let (_, start) = leading_attributed_start_byte_with_offsets(
+                    &self.text,
+                    &self.line_offsets,
+                    span.start_byte,
+                );
+                let start = start.clamp(1, lines);
+                (start, span.end_line.clamp(start, lines))
+            })
+    }
+
+    fn fallback_ranges(
+        &self,
+        req: &SliceRequest,
+        grammar: GrammarId,
+        max: usize,
+    ) -> Vec<(usize, usize)> {
+        let lines = self.line_count();
+        let mut ranges = Vec::new();
+        if let Some(symbol) = &req.symbol {
+            ranges.extend(self.symbol_lines(grammar, symbol).take(2));
+        }
+        ranges.extend(req.fallback_ranges.iter().map(|&(s, e)| {
+            let start = s.clamp(1, lines);
+            (start, e.clamp(start, lines))
+        }));
+        if ranges.is_empty() {
+            ranges.push((1, max.clamp(1, lines)));
+        }
+        ranges.sort_unstable();
+        ranges.dedup_by(|next, prev| {
+            let end = prev.1.max(next.1);
+            if next.0 <= prev.1 || (next.0 <= prev.1.saturating_add(4) && end - prev.0 <= max) {
+                prev.1 = end;
+                true
+            } else {
+                false
+            }
+        });
+        ranges
     }
 
     fn find_import_block_span(&self, grammar: GrammarId) -> Option<SymbolSpan> {
@@ -275,60 +231,169 @@ impl ExploreDocument {
         find_import_block_span_with_tree(grammar, &self.text, &tree)
     }
 
-    fn leading_attributed_start_byte(&self, sym_start_byte: usize) -> (usize, usize) {
-        leading_attributed_start_byte_with_offsets(&self.text, &self.line_offsets, sym_start_byte)
+    fn outline(&self, path: &str, grammar: GrammarId) -> &FileOutline {
+        self.outline.get_or_init(|| {
+            extract_outline_from_spans(
+                path,
+                grammar,
+                self.line_count(),
+                &self.symbol_spans(grammar),
+            )
+        })
     }
+}
 
-    fn outline(&self, path: &str, grammar: GrammarId) -> FileOutline {
-        let mut outline = self
-            .outline
-            .get_or_init(|| {
-                extract_outline_from_spans(
-                    path,
-                    grammar,
-                    self.line_count(),
-                    &self.symbol_spans(grammar),
-                )
-            })
-            .clone();
-        outline.path = path.to_string();
-        outline
+#[derive(Default)]
+struct RetainedDocuments {
+    by_path: HashMap<PathBuf, Arc<ExploreDocument>>,
+    bytes: usize,
+}
+
+struct ActiveScan<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveScan<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 pub(super) struct ExploreDocuments {
     pub(super) root: PathBuf,
     cancel: Option<Arc<AtomicBool>>,
-    deadline_cancel: Option<Arc<AtomicBool>>,
+    scan_cancel: Arc<AtomicBool>,
     deadline: Instant,
+    fallback_ms: AtomicU64,
+    permits: Arc<tokio::sync::Semaphore>,
     canonical_paths: Mutex<HashMap<PathBuf, PathBuf>>,
-    files: Mutex<HashMap<PathBuf, Arc<ExploreDocument>>>,
-    retained_bytes: AtomicUsize,
-    metrics: Option<Arc<ExploreRuntimeMetrics>>,
+    files: Mutex<RetainedDocuments>,
+    metrics: Arc<ExploreRuntimeMetrics>,
 }
 
 impl ExploreDocuments {
-    fn with_deadline(
-        root: &Path,
-        cancel: Option<Arc<AtomicBool>>,
-        deadline_cancel: Option<Arc<AtomicBool>>,
-        timeout: Duration,
-        metrics: Option<Arc<ExploreRuntimeMetrics>>,
-    ) -> Self {
-        Self {
-            root: fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
-            cancel,
-            deadline_cancel,
-            deadline: Instant::now() + timeout,
-            canonical_paths: Mutex::new(HashMap::new()),
-            files: Mutex::new(HashMap::new()),
-            retained_bytes: AtomicUsize::new(0),
-            metrics,
-        }
+    pub(super) async fn run<T: Send + 'static>(
+        self: &Arc<Self>,
+        job: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        // Keep our place in the semaphore queue while polling for cancellation.
+        let acquire = Arc::clone(&self.permits).acquire_owned();
+        tokio::pin!(acquire);
+        let permit = loop {
+            self.check_cancelled()?;
+            let wait = self.remaining_budget().min(Duration::from_millis(50));
+            if let Ok(permit) = tokio::time::timeout(wait, &mut acquire).await {
+                break permit.context("explore compute pool closed")?;
+            }
+        };
+        let docs = Arc::clone(self);
+        olem_proto::spawn_blocking_with_disk_io(move || {
+            let _permit = permit;
+            docs.check_cancelled()?;
+            job(&docs)
+        })
+        .await?
     }
 
-    pub(super) fn scan_cancel(&self) -> Option<Arc<AtomicBool>> {
-        self.deadline_cancel.clone().or_else(|| self.cancel.clone())
+    fn scan(&self, batch: &[(usize, ExploreQuery)]) -> Result<ExploreResponse> {
+        self.check_cancelled()?;
+        let result =
+            execute_explore_indexed_cancellable(&self.root, batch, Some(&self.scan_cancel));
+        if result.is_err() && self.scan_cancel.load(Ordering::Relaxed) {
+            self.metrics.cancelled_scans.fetch_add(1, Ordering::Relaxed);
+        }
+        self.check_cancelled()?;
+        result
+    }
+
+    fn active_scan(&self) -> ActiveScan<'_> {
+        self.metrics.active_scans.fetch_add(1, Ordering::Relaxed);
+        ActiveScan(&self.metrics.active_scans)
+    }
+
+    // One pass each for token recovery, widening and missing definitions.
+    fn fallback<T: Default>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.check_cancelled()?;
+        if self.remaining_budget() <= Duration::from_millis(50)
+            || Duration::from_millis(self.fallback_ms.load(Ordering::Relaxed))
+                >= MAX_EXPLORE_FALLBACK_BUDGET
+        {
+            return Ok(T::default());
+        }
+        let started = Instant::now();
+        let result = work()?;
+        self.fallback_ms
+            .fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.check_cancelled()?;
+        Ok(result)
+    }
+
+    fn redact_results(
+        &self,
+        mut results: Vec<ExploreResultItem>,
+    ) -> Result<Vec<ExploreResultItem>> {
+        let mut context = olem_firewall::ContextRedactor::new();
+        for item in &mut results {
+            self.check_cancelled()?;
+            context.redact_search_item(&self.root, item, |redactor, path| {
+                self.check_cancelled()?;
+                if let Some(doc) = self.get_cached(Path::new(path)) {
+                    redactor.seed_in_memory(path, &doc.text);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(results)
+    }
+
+    fn retry_miss(
+        &self,
+        query: ExploreQuery,
+        item: &mut ExploreResultItem,
+    ) -> Result<Option<(ExploreQuery, String)>> {
+        let ExploreResultItem::Matches {
+            query_index,
+            total_matches,
+            matches,
+            files,
+            pattern: label,
+            ..
+        } = item
+        else {
+            return Ok(None);
+        };
+        if *total_matches != 0 || !matches.is_empty() || !files.is_empty() {
+            return Ok(None);
+        }
+        if let ExploreQuery::Lexical {
+            pattern,
+            path,
+            glob,
+            max_results,
+            ..
+        } = &query
+            && pattern
+                .chars()
+                .any(|c| c.is_whitespace() || c == '_' || c == '-')
+        {
+            self.check_cancelled()?;
+            let hits = olem_graph::fallback_multiword_lexical_search(
+                &self.root,
+                pattern,
+                path.as_deref(),
+                glob.as_deref(),
+                max_results.unwrap_or(10).min(12),
+                Some(&self.scan_cancel),
+            )
+            .with_context(|| format!("stage=explore_tokens query={query_index}"))?;
+            if !hits.is_empty() {
+                *total_matches = hits.len();
+                *matches = hits;
+                if !label.ends_with(" [token-fallback]") {
+                    label.push_str(" [token-fallback]");
+                }
+                return Ok(None);
+            }
+        }
+        Ok(widen_query(query))
     }
 
     pub(super) fn remaining_budget(&self) -> Duration {
@@ -344,11 +409,7 @@ impl ExploreDocuments {
             "explore cancelled"
         );
         anyhow::ensure!(
-            !self
-                .deadline_cancel
-                .as_deref()
-                .is_some_and(|c| c.load(Ordering::Relaxed))
-                && Instant::now() < self.deadline,
+            !self.scan_cancel.load(Ordering::Relaxed) && Instant::now() < self.deadline,
             "explore timed out"
         );
         Ok(())
@@ -376,38 +437,34 @@ impl ExploreDocuments {
         self.check_cancelled()?;
         anyhow::ensure!(canon.starts_with(&self.root), "path escapes workspace root");
         anyhow::ensure!(!is_sensitive_path(canon), "sensitive path");
-        if let Some(doc) = self.files.lock().get(canon).cloned() {
+        if let Some(doc) = self.files.lock().by_path.get(canon).cloned() {
             return Ok(doc);
         }
-        let metadata = fs::metadata(canon)?;
+        let core = self.read_core(canon)?;
+        let mut files = self.files.lock();
+        if let Some(existing) = files.by_path.get(canon) {
+            return Ok(Arc::clone(existing));
+        }
+        let size = core.text.len() + std::mem::size_of_val(core.line_offsets.as_slice());
         anyhow::ensure!(
-            metadata.is_file(),
-            "'{}' is not a regular file",
-            canon.display()
+            files.bytes + size <= MAX_EXPLORE_DOCUMENT_BYTES,
+            "request exceeds explore execution byte limit"
         );
-        let stamp = explore_file_stamp(&metadata);
-        if let Some(ref metrics) = self.metrics
-            && let Some(stamp) = stamp
-            && let Some(core) = metrics.doc_cache.lock().get_by_stamp(canon, stamp)
+        let doc = Arc::new(ExploreDocument::from_core(core, self.metrics.clone()));
+        files.bytes += size;
+        files.by_path.insert(canon.to_path_buf(), Arc::clone(&doc));
+        Ok(doc)
+    }
+
+    fn read_core(&self, canon: &Path) -> Result<Arc<CachedDocCore>> {
+        let (file, metadata) = olem_proto::encoding::open_regular_file(canon)?;
+        let metrics = &self.metrics;
+        let stamp = olem_proto::file_meta::extract_file_meta_identity(canon, &metadata);
+        if let Some(stamp) = stamp
+            && let Some(core) = metrics.stamp_cache.lock().get_doc(canon, stamp)
         {
-            let doc = Arc::new(ExploreDocument::from_core(core, self.metrics.clone()));
-            let size = doc.text.len() + doc.line_offsets.len() * std::mem::size_of::<usize>();
-            let mut files = self.files.lock();
-            if let Some(existing) = files.get(canon) {
-                return Ok(Arc::clone(existing));
-            }
-            anyhow::ensure!(
-                self.retained_bytes
-                    .load(Ordering::Relaxed)
-                    .saturating_add(size)
-                    <= MAX_EXPLORE_DOCUMENT_BYTES,
-                "request exceeds explore execution byte limit"
-            );
-            self.retained_bytes.fetch_add(size, Ordering::Relaxed);
-            files.insert(canon.to_path_buf(), Arc::clone(&doc));
-            return Ok(doc);
+            return Ok(core);
         }
-        let file = fs::File::open(canon)?;
         anyhow::ensure!(
             metadata.len() <= MAX_EXPLORE_FILE_BYTES as u64,
             "file exceeds explore execution byte limit"
@@ -420,53 +477,25 @@ impl ExploreDocuments {
             "file exceeds explore execution byte limit"
         );
         olem_proto::record_disk_read(bytes.len() as u64);
-        if let Some(ref m) = self.metrics {
-            m.files_read.fetch_add(1, Ordering::Relaxed);
-            m.bytes_read
-                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        }
+        metrics.files_read.fetch_add(1, Ordering::Relaxed);
+        metrics
+            .bytes_read
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         self.check_cancelled()?;
         let raw_hash = blake3::hash(&bytes);
         let digest = *raw_hash.as_bytes();
-        let core = if let Some(cached_core) = self
-            .metrics
-            .as_ref()
-            .and_then(|m| m.doc_cache.lock().get(canon, digest))
-        {
-            cached_core
+        let cached = metrics.doc_cache.lock().get_doc(canon, digest);
+        let core = if let Some(core) = cached {
+            core
         } else {
-            let built = ExploreDocument::decode_core(&bytes, raw_hash, self.metrics.as_ref())?;
-            if let Some(ref m) = self.metrics {
-                m.doc_cache
-                    .lock()
-                    .insert(canon.to_path_buf(), digest, Arc::clone(&built));
-            }
-            built
+            let core = ExploreDocument::decode_core(&bytes, raw_hash, metrics)?;
+            metrics.doc_cache.lock().insert_doc(canon, digest, &core);
+            core
         };
-        if let Some(ref metrics) = self.metrics
-            && let Some(stamp) = stamp
-        {
-            metrics
-                .doc_cache
-                .lock()
-                .insert_stamp(canon.to_path_buf(), stamp, Arc::clone(&core));
+        if let Some(stamp) = stamp {
+            metrics.stamp_cache.lock().insert_doc(canon, stamp, &core);
         }
-        let doc = Arc::new(ExploreDocument::from_core(core, self.metrics.clone()));
-        let size = doc.text.len() + doc.line_offsets.len() * std::mem::size_of::<usize>();
-        let mut files = self.files.lock();
-        if let Some(existing) = files.get(canon) {
-            return Ok(Arc::clone(existing));
-        }
-        anyhow::ensure!(
-            self.retained_bytes
-                .load(Ordering::Relaxed)
-                .saturating_add(size)
-                <= MAX_EXPLORE_DOCUMENT_BYTES,
-            "request exceeds explore execution byte limit"
-        );
-        self.retained_bytes.fetch_add(size, Ordering::Relaxed);
-        files.insert(canon.to_path_buf(), Arc::clone(&doc));
-        Ok(doc)
+        Ok(core)
     }
 
     pub fn get(&self, path: &Path) -> Result<Arc<ExploreDocument>> {
@@ -476,7 +505,7 @@ impl ExploreDocuments {
 
     pub fn get_cached(&self, path: &Path) -> Option<Arc<ExploreDocument>> {
         let canon = self.canonical_paths.lock().get(path).cloned()?;
-        self.files.lock().get(&canon).cloned()
+        self.files.lock().by_path.get(&canon).cloned()
     }
 }
 
@@ -563,7 +592,7 @@ fn coalesce_same_call_slices(slices: Vec<SliceRequest>) -> Vec<SliceRequest> {
 
     let mut out: Vec<SliceRequest> = Vec::with_capacity(slices.len());
     let mut seen_whole: HashMap<(String, bool), usize> = HashMap::new();
-    for mut sr in slices {
+    for sr in slices {
         let key = (sr.path.clone(), sr.fresh);
         if is_whole(&sr) {
             if let Some(&idx) = seen_whole.get(&key) {
@@ -578,11 +607,8 @@ fn coalesce_same_call_slices(slices: Vec<SliceRequest>) -> Vec<SliceRequest> {
             continue;
         }
         if sr.symbol.is_none()
-            && let (Some(s), Some(e)) = (sr.start_line, sr.end_line)
+            && let (Some(lo), Some(hi)) = (sr.start_line, sr.end_line)
         {
-            let (lo, hi) = (s.min(e), s.max(e));
-            sr.start_line = Some(lo);
-            sr.end_line = Some(hi);
             let merged = out.iter_mut().any(|prev| {
                 if prev.path == sr.path
                     && prev.fresh == sr.fresh
@@ -613,11 +639,40 @@ fn coalesce_same_call_slices(slices: Vec<SliceRequest>) -> Vec<SliceRequest> {
     out
 }
 
-fn is_base64_key_body_text(text: &str) -> bool {
-    let t = text.trim();
-    t.len() >= 40
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+pub(super) fn merge_ranges(ranges: &mut Vec<(usize, usize)>, distance: usize, max_span: usize) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, prev| {
+        let end = prev.1.max(next.1);
+        if next.0 > prev.1.saturating_add(distance) || end - prev.0 > max_span {
+            return false;
+        }
+        prev.1 = end;
+        true
+    });
+}
+
+// Exclusions are sorted, disjoint, and inclusive. Stop at the last line
+// without constructing an exclusive upper bound for usize::MAX.
+fn for_each_gap(
+    mut start: usize,
+    end: usize,
+    excluded: &[(usize, usize)],
+    mut emit: impl FnMut(usize, usize),
+) {
+    let first = excluded.partition_point(|&(_, hi)| hi < start);
+    for &(lo, hi) in &excluded[first..] {
+        if lo > end {
+            break;
+        }
+        if lo > start {
+            emit(start, lo - 1);
+        }
+        if hi >= end {
+            return;
+        }
+        start = hi + 1;
+    }
+    emit(start, end);
 }
 
 fn intersect_ranges(
@@ -629,44 +684,26 @@ fn intersect_ranges(
         .map(|(s, e)| (s.max(start), e.min(end)))
         .filter(|(lo, hi)| lo <= hi)
         .collect();
-    ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (lo, hi) in ranges {
-        match merged.last_mut() {
-            Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
-            _ => merged.push((lo, hi)),
-        }
-    }
-    merged
+    merge_ranges(&mut ranges, 1, usize::MAX);
+    ranges
 }
 
-/// Return the already delivered portions, excluding ranges for which the last
-/// response contained a notice. A repeated request for those lines gets source.
+/// A repeated request for a range that only got a notice must show source.
 fn covered_ranges(
     spans: impl Iterator<Item = (usize, usize)>,
     denied: &[(usize, usize)],
     start: usize,
     end: usize,
 ) -> Vec<(usize, usize)> {
-    let mut merged = intersect_ranges(spans, start, end);
-    for &(ds, de) in denied {
-        let mut next = Vec::new();
-        for (lo, hi) in merged {
-            if hi < ds || lo > de {
-                next.push((lo, hi));
-            } else {
-                if lo < ds {
-                    next.push((lo, ds - 1));
-                }
-                if hi > de {
-                    next.push((de + 1, hi));
-                }
+    let mut covered = Vec::new();
+    for (lo, hi) in intersect_ranges(spans, start, end) {
+        for_each_gap(lo, hi, denied, |a, b| {
+            if (a == start && b == end) || b - a >= MIN_PARTIAL_HIT_LINES - 1 {
+                covered.push((a, b));
             }
-        }
-        merged = next;
+        });
     }
-    merged.retain(|&(lo, hi)| (lo == start && hi == end) || hi - lo + 1 >= MIN_PARTIAL_HIT_LINES);
-    merged
+    covered
 }
 
 /// Check what was shown, including context-sensitive redaction and the actual
@@ -706,10 +743,9 @@ impl<'a> PreviousRevision<'a> {
             blake3::Hash::from_hex(hash).expect("read history contains full BLAKE3 hashes");
         let old = doc
             .metrics
-            .as_ref()?
             .doc_cache
             .lock()
-            .get(path, *digest.as_bytes())?;
+            .get_doc(path, *digest.as_bytes())?;
         let (old_len, new_len) = (old.line_offsets.len(), doc.line_count());
         let prefix = old
             .text
@@ -802,7 +838,7 @@ fn expand_outline_dirs(canon_root: &Path, paths: Vec<String>) -> (Vec<String>, V
                 continue;
             }
             if let Ok(rel) = path.strip_prefix(canon_root) {
-                found.push((depth, rel.to_string_lossy().replace('\\', "/")));
+                found.push((depth, olem_proto::git::slash_path(rel)));
             }
         }
         found.sort();
@@ -838,14 +874,22 @@ fn expand_outline_dirs(canon_root: &Path, paths: Vec<String>) -> (Vec<String>, V
     (out, notes)
 }
 
-type SymbolDefLocation = (PathBuf, String, usize, usize);
+struct SymbolDefLocation {
+    canon: PathBuf,
+    path: String,
+    doc: Arc<ExploreDocument>,
+    range: (usize, usize),
+}
+
+impl std::fmt::Display for SymbolDefLocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:L{}-L{}", self.path, self.range.0, self.range.1)
+    }
+}
 
 fn find_definitions_elsewhere_batch(
-    canon_root: &Path,
     syms: &[String],
     documents: &ExploreDocuments,
-    fallback_budget: &ExploreFallbackBudget,
-    active_scans: &AtomicUsize,
 ) -> Result<HashMap<String, Vec<SymbolDefLocation>>> {
     documents.check_cancelled()?;
     let batch: Vec<(usize, ExploreQuery)> = syms
@@ -872,17 +916,10 @@ fn find_definitions_elsewhere_batch(
     if batch.is_empty() {
         return Ok(HashMap::new());
     }
-    let Some(_fb_guard) = fallback_budget.try_acquire(documents) else {
-        return Ok(HashMap::new());
-    };
-    let scan_cancel = documents.scan_cancel();
-    active_scans.fetch_add(1, Ordering::Relaxed);
-    let resp_res = execute_explore_indexed_cancellable(canon_root, &batch, scan_cancel.as_deref());
-    active_scans.fetch_sub(1, Ordering::Relaxed);
-    documents.check_cancelled()?;
-    let Ok(resp) = resp_res else {
-        return Ok(HashMap::new());
-    };
+    let resp = documents.fallback(|| {
+        let _active = documents.active_scan();
+        documents.scan(&batch)
+    })?;
 
     let mut by_sym = HashMap::new();
     for item in resp.results {
@@ -901,9 +938,6 @@ fn find_definitions_elsewhere_batch(
             let Ok(canon) = documents.canonicalize(Path::new(rel)) else {
                 continue;
             };
-            if !canon.starts_with(canon_root) || is_sensitive_path(&canon) {
-                continue;
-            }
             let Ok(doc) = documents.get_canonical(&canon) else {
                 continue;
             };
@@ -911,13 +945,13 @@ fn find_definitions_elsewhere_batch(
             if total_lines == 0 {
                 continue;
             }
-            if let Some(span) = doc
-                .find_symbol_spans(GrammarId::from_path(&canon), sym)
-                .first()
-            {
-                let (_, adj) = doc.leading_attributed_start_byte(span.start_byte);
-                let sl = adj.clamp(1, total_lines);
-                found.push((canon, rel.clone(), sl, span.end_line.clamp(sl, total_lines)));
+            if let Some((start, end)) = doc.symbol_lines(GrammarId::from_path(&canon), sym).next() {
+                found.push(SymbolDefLocation {
+                    canon,
+                    path: rel.clone(),
+                    doc: Arc::clone(&doc),
+                    range: (start, end),
+                });
                 if found.len() > REDIRECT_MAX_DEFS {
                     break;
                 }
@@ -930,16 +964,189 @@ fn find_definitions_elsewhere_batch(
 
 fn immediate_slice(path: String, total_lines: usize, content: String) -> FileSliceResult {
     FileSliceResult {
-        rev: None,
-        scope: None,
         path,
-        start_line: 0,
-        end_line: 0,
         total_lines,
-        cache_hit: false,
-        saved_bytes: 0,
         content,
+        ..Default::default()
     }
+}
+
+enum StagedSlice<'a> {
+    Immediate(FileSliceResult),
+    Redacted(&'a str),
+    Loaded {
+        req: &'a SliceRequest,
+        canon: PathBuf,
+        doc: Arc<ExploreDocument>,
+        // Only whole-file requests may turn into outlines under a tight budget.
+        range: Option<(usize, usize)>,
+    },
+    Missing {
+        req: &'a SliceRequest,
+        symbol: &'a str,
+        canon: PathBuf,
+        doc: Arc<ExploreDocument>,
+    },
+}
+
+fn stage_slices<'a>(
+    requests: &'a [SliceRequest],
+    docs: &ExploreDocuments,
+) -> Result<Vec<StagedSlice<'a>>> {
+    use StagedSlice::*;
+    let mut staged = Vec::with_capacity(requests.len());
+    for req in requests {
+        docs.check_cancelled()?;
+        let path = &req.path;
+        let error = |lines, reason: String| {
+            Immediate(immediate_slice(
+                path.clone(),
+                lines,
+                format!("[Error] {reason}"),
+            ))
+        };
+        let canon = match docs.canonicalize(Path::new(path)) {
+            Ok(canon) => canon,
+            Err(e) => {
+                let reason = if e.kind() == std::io::ErrorKind::NotFound {
+                    format!("File '{path}' not found")
+                } else {
+                    format!("stage=slice_resolve path={path} {e}")
+                };
+                staged.push(error(0, reason));
+                continue;
+            }
+        };
+        if !canon.starts_with(&docs.root) {
+            staged.push(error(0, format!("Path '{path}' escapes workspace root")));
+            continue;
+        }
+        if is_sensitive_path(&canon) {
+            staged.push(Redacted(path));
+            continue;
+        }
+        let doc = match docs.get_canonical(&canon) {
+            Ok(doc) => doc,
+            Err(e) => {
+                docs.check_cancelled()?;
+                staged.push(error(0, format!("stage=slice_read path={path} {e}")));
+                continue;
+            }
+        };
+        let lines = doc.line_count();
+        if let Err(e) = req.check_start_line(lines) {
+            staged.push(error(lines, e.to_string()));
+            continue;
+        }
+        if lines == 0 {
+            staged.push(Immediate(immediate_slice(path.clone(), 0, String::new())));
+            continue;
+        }
+        let range = if let Some(max) = req.max_whole_file_lines {
+            if lines > max {
+                let grammar = GrammarId::from_path(&canon);
+                for range in doc.fallback_ranges(req, grammar, max) {
+                    staged.push(Loaded {
+                        req,
+                        canon: canon.clone(),
+                        doc: Arc::clone(&doc),
+                        range: Some(range),
+                    });
+                }
+                continue;
+            }
+            None
+        } else if let Some(symbol) = req.symbol.as_deref() {
+            let grammar = GrammarId::from_path(&canon);
+            if matches!(symbol, "imports" | "__imports__") {
+                Some(
+                    doc.find_import_block_span(grammar)
+                        .map_or((1, lines.min(15)), |sp| {
+                            (sp.start_line.clamp(1, lines), sp.end_line.clamp(1, lines))
+                        }),
+                )
+            } else {
+                let range = doc.symbol_lines(grammar, symbol).next();
+                if range.is_none() {
+                    staged.push(Missing {
+                        req,
+                        symbol,
+                        canon,
+                        doc,
+                    });
+                    continue;
+                }
+                range
+            }
+        } else if req.start_line.is_some() || req.end_line.is_some() {
+            Some((
+                req.start_line.unwrap_or(1),
+                req.end_line.unwrap_or(lines).min(lines),
+            ))
+        } else {
+            None
+        };
+        staged.push(Loaded {
+            req,
+            canon,
+            doc,
+            range,
+        });
+    }
+    Ok(staged)
+}
+
+fn symbol_miss<'a>(
+    source: &ExploreDocument,
+    path: &str,
+    canon: &Path,
+    sym: &str,
+    definitions: &'a HashMap<String, Vec<SymbolDefLocation>>,
+    out: &mut Vec<FileSliceResult>,
+) -> Option<&'a SymbolDefLocation> {
+    let elsewhere: Vec<_> = definitions
+        .get(sym)
+        .into_iter()
+        .flatten()
+        .filter(|candidate| candidate.canon != canon)
+        .take(REDIRECT_MAX_DEFS)
+        .collect();
+    let mut target = None;
+    let message = match elsewhere.as_slice() {
+        [location] => {
+            target = Some(*location);
+            format!(
+                "[Redirect] Symbol '{sym}' is not in '{path}'; defined at {location} (shown below)"
+            )
+        }
+        [] => {
+            let names: Vec<_> = source
+                .outline(path, GrammarId::from_path(canon))
+                .symbols
+                .iter()
+                .take(15)
+                .map(|s| format!("{} (L{}-L{})", s.name, s.start_line, s.end_line))
+                .collect();
+            format!(
+                "[Error] Symbol '{sym}' not found in '{path}'. Available symbols: [{}]",
+                names.join(", ")
+            )
+        }
+        many => {
+            let list: Vec<_> = many.iter().map(ToString::to_string).collect();
+            format!(
+                "[Error] Symbol '{sym}' not found in '{path}'. Defined elsewhere: {} — read e.g. \"{}#{sym}\"",
+                list.join(", "),
+                many[0].path
+            )
+        }
+    };
+    out.push(immediate_slice(
+        path.to_owned(),
+        source.line_count(),
+        message,
+    ));
+    target
 }
 
 pub(super) const INTRA_BATCH_NOTICE: &str = "[Cache Hit] see above";
@@ -976,14 +1183,15 @@ impl SessionReadPlan {
                 }
                 let path = Path::new(&slice.path);
                 let canon = documents.canonical_paths.lock()[path].clone();
-                let doc = Arc::clone(&documents.files.lock()[&canon]);
+                let doc = Arc::clone(&documents.files.lock().by_path[&canon]);
                 let key = (canon, doc.hash.clone());
                 let (start_line, end_line) = (slice.start_line, slice.end_line);
                 if slice.cache_hit {
-                    let hits = pending.hits.entry(key).or_default();
-                    if !hits.contains(&(start_line, end_line)) {
-                        hits.push((start_line, end_line));
-                    }
+                    pending
+                        .hits
+                        .entry(key)
+                        .or_default()
+                        .push((start_line, end_line));
                 } else {
                     let rendered_size = self
                         .single_request
@@ -1006,6 +1214,9 @@ impl SessionReadPlan {
                 }
             }
         }
+        for hits in pending.hits.values_mut() {
+            merge_ranges(hits, 1, usize::MAX);
+        }
         pending
     }
 }
@@ -1023,10 +1234,7 @@ fn source_slice(
         start_line: start,
         end_line: end,
         total_lines,
-        cache_hit: false,
-        saved_bytes: 0,
-        content: String::new(),
-        scope: None,
+        ..Default::default()
     }
 }
 
@@ -1242,43 +1450,6 @@ fn compact_slices(
 }
 
 impl OlemEngine {
-    pub(super) async fn run_explore_blocking<F, T>(
-        &self,
-        documents: &ExploreDocuments,
-        f: F,
-    ) -> Result<T>
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        documents.check_cancelled()?;
-        let permit = if let Ok(p) = Arc::clone(&self.explore_compute_permits).try_acquire_owned() {
-            p
-        } else {
-            loop {
-                documents.check_cancelled()?;
-                let wait = documents.remaining_budget().min(Duration::from_millis(50));
-                anyhow::ensure!(!wait.is_zero(), "explore timed out");
-                match tokio::time::timeout(
-                    wait,
-                    Arc::clone(&self.explore_compute_permits).acquire_owned(),
-                )
-                .await
-                {
-                    Ok(Ok(p)) => break p,
-                    Ok(Err(_)) => anyhow::bail!("explore compute pool closed"),
-                    Err(_) => continue,
-                }
-            }
-        };
-        documents.check_cancelled()?;
-        Ok(olem_proto::spawn_blocking_with_disk_io(move || {
-            let _permit = permit;
-            f()
-        })
-        .await?)
-    }
-
     pub async fn explore(&self, req: ExploreRequest) -> Result<ExploreResponse> {
         self.explore_with_session_cancellable(req, None, None).await
     }
@@ -1309,7 +1480,6 @@ impl OlemEngine {
         options: SliceOptions,
         results: &[ExploreResultItem],
         documents: &Arc<ExploreDocuments>,
-        fallback_budget: &Arc<ExploreFallbackBudget>,
     ) -> Result<(
         tokio::sync::OwnedMutexGuard<()>,
         Vec<FileSliceResult>,
@@ -1320,77 +1490,149 @@ impl OlemEngine {
         let sid = session_id.unwrap_or(DEFAULT_SESSION_ID).to_string();
         let guard = self.session_read_lock_for(&sid).lock_owned().await;
         documents.check_cancelled()?;
-        let (eng_c, docs_c, fb_c) = (
-            self.clone(),
-            Arc::clone(documents),
-            Arc::clone(fallback_budget),
-        );
+        let engine = self.clone();
         let include_micro_defs = options.include_micro_defs;
-        let mut prepared = self
-            .run_explore_blocking(documents, move || {
-                eng_c.read_slices_dedup_unlocked(&sid, &specs, options, &docs_c, &fb_c)
-            })
-            .await??;
-        self.annotate_slice_scopes(
-            &documents.root,
-            &mut prepared.slices,
-            documents,
-            include_micro_defs,
-        )
-        .await;
+        let mut prepared = documents
+            .run(move |docs| engine.read_slices_dedup_unlocked(&sid, &specs, options, docs))
+            .await?;
+        self.annotate_slice_scopes(&mut prepared.slices, documents, include_micro_defs)
+            .await?;
         documents.check_cancelled()?;
         let (slices, redacted, pending) = prepared.compact(results);
         Ok((guard, slices, redacted, pending))
     }
 
+    async fn prepare_redacted_section(
+        &self,
+        resp: &mut ExploreResponse,
+        docs: &Arc<ExploreDocuments>,
+    ) -> Result<()> {
+        if !resp.redacted_paths.is_empty() && resp.redacted_section.is_none() {
+            let paths = std::mem::take(&mut resp.redacted_paths);
+            (resp.redacted_section, resp.redacted_paths) = docs
+                .run(move |docs| {
+                    Ok((
+                        crate::mcp::format_redacted_paths_section(&paths, Some(&docs.root)),
+                        paths,
+                    ))
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn explore_queries(
+        &self,
+        queries: Vec<ExploreQuery>,
+        documents: &Arc<ExploreDocuments>,
+    ) -> Result<ExploreResponse> {
+        let mut ordered = Vec::with_capacity(queries.len());
+        let mut batch = Vec::new();
+        for (index, query) in queries.into_iter().enumerate() {
+            documents.check_cancelled()?;
+            match query {
+                ExploreQuery::Spill {
+                    spill_id,
+                    query,
+                    offset,
+                    limit,
+                } => {
+                    let page = self
+                        .store
+                        .spill_query(&spill_id, query, offset.unwrap_or(0), limit.unwrap_or(5))
+                        .await;
+                    let item = match page {
+                        Ok(page) => ExploreResultItem::Spill(page),
+                        Err(err) => ExploreResultItem::Error {
+                            query_index: index,
+                            message: format!("{err:#}"),
+                        },
+                    };
+                    ordered.push((index, item));
+                }
+                ExploreQuery::Outline { .. } => {}
+                _ => batch.push((index, query)),
+            }
+        }
+
+        let mut response = ExploreResponse::default();
+        if !batch.is_empty() {
+            let (results, redacted_paths, labels, wider) = documents
+                .run(move |docs| {
+                    let _active = docs.active_scan();
+                    let mut primary = docs.scan(&batch)?;
+                    let mut labels = HashMap::new();
+                    let mut wider = Vec::new();
+                    // The graph returns one result per non-outline, non-spill query in input order.
+                    docs.fallback(|| {
+                        for ((index, query), item) in batch.into_iter().zip(&mut primary.results) {
+                            if let Some((query, label)) = docs.retry_miss(query, item)? {
+                                labels.insert(index, label);
+                                wider.push((index, query));
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    let hints = if wider.is_empty() {
+                        Vec::new()
+                    } else {
+                        docs.fallback(|| Ok(docs.scan(&wider)?.results))?
+                    };
+                    Ok((primary.results, primary.redacted_paths, labels, hints))
+                })
+                .await?;
+            for item in results {
+                let index = item
+                    .query_index()
+                    .expect("graph returned a non-query result");
+                ordered.push((index, item));
+            }
+            response.redacted_paths = redacted_paths;
+            if !wider.is_empty() {
+                let hints = self.annotate_match_scopes(wider, documents).await?;
+                let hints = documents
+                    .run(move |docs| docs.redact_results(hints))
+                    .await?;
+                ordered.extend(
+                    hints
+                        .into_iter()
+                        .filter_map(|item| widen_note(item, &labels)),
+                );
+            }
+            // Stable sorting places each hint immediately after its original result.
+            ordered.sort_by_key(|(index, _)| *index);
+        }
+        documents.check_cancelled()?;
+        response.results = ordered.into_iter().map(|(_, item)| item).collect();
+        Ok(response)
+    }
+
     pub(crate) async fn prepare_explore(
         &self,
-        req: ExploreRequest,
+        mut req: ExploreRequest,
         session_id: Option<&str>,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<(ExploreResponse, Option<PendingSliceCommit>)> {
-        let timeout = DEFAULT_EXPLORE_DEADLINE;
-        let fallback_budget = Arc::new(ExploreFallbackBudget::default());
-        anyhow::ensure!(
-            req.queries.len() <= MAX_EXPLORE_QUERIES,
-            "too many queries ({}): max supported per request is {}",
-            req.queries.len(),
-            MAX_EXPLORE_QUERIES
-        );
-        let mut all_slices = req.read_slices.clone();
-        all_slices.extend(req.read_files.iter().map(|s| parse_read_file_spec(s)));
-        anyhow::ensure!(
-            all_slices.len() <= MAX_EXPLORE_SLICES,
-            "too many read_slices/read_files ({}): max supported per request is {}",
-            all_slices.len(),
-            MAX_EXPLORE_SLICES
-        );
-
-        let mut all_outline_paths = req.outline_paths.clone();
-        for q in &req.queries {
-            if let ExploreQuery::Outline { paths } = q {
-                all_outline_paths.extend(paths.iter().cloned());
-            }
-        }
-        anyhow::ensure!(
-            all_outline_paths.len() <= MAX_EXPLORE_OUTLINES,
-            "too many outline paths ({}): max supported per request is {}",
-            all_outline_paths.len(),
-            MAX_EXPLORE_OUTLINES
-        );
+        let mut all_outline_paths: Vec<_> = req.checked_outline_paths()?.cloned().collect();
+        let all_slices = req.checked_slices()?;
 
         let root = self.resolve_root(req.worktree_root.as_ref())?;
-        let effective_cancel = Arc::new(AtomicBool::new(
-            cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)),
-        ));
-        let documents = Arc::new(ExploreDocuments::with_deadline(
-            &root,
-            cancel.clone(),
-            Some(Arc::clone(&effective_cancel)),
-            timeout,
-            Some(Arc::clone(&self.explore_metrics)),
-        ));
-        let _watchdog = DeadlineWatchdog::arm(documents.deadline, cancel.clone(), effective_cancel);
+        let documents = Arc::new(ExploreDocuments {
+            root: fs::canonicalize(&root)?,
+            cancel: cancel.clone(),
+            scan_cancel: Arc::new(AtomicBool::new(false)),
+            deadline: Instant::now() + DEFAULT_EXPLORE_DEADLINE,
+            fallback_ms: AtomicU64::new(0),
+            permits: Arc::clone(&self.explore_compute_permits),
+            canonical_paths: Mutex::default(),
+            files: Mutex::default(),
+            metrics: Arc::clone(&self.explore_metrics),
+        });
+        let _watchdog = DeadlineWatchdog::arm(
+            documents.deadline,
+            cancel,
+            Arc::clone(&documents.scan_cancel),
+        );
         documents.check_cancelled()?;
 
         let mut dir_redirect_notes = Vec::new();
@@ -1427,176 +1669,29 @@ impl OlemEngine {
             .max_inline_bytes
             .unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
 
-        let (mut indexed_results, mut indexed_graph_queries) = (Vec::new(), Vec::new());
-        for (idx, q) in req.queries.iter().enumerate() {
-            documents.check_cancelled()?;
-            match q {
-                ExploreQuery::Spill {
-                    spill_id,
-                    query,
-                    offset,
-                    limit,
-                } => {
-                    match self
-                        .store
-                        .spill_query(
-                            spill_id,
-                            query.clone(),
-                            offset.unwrap_or(0),
-                            limit.unwrap_or(5),
-                        )
-                        .await
-                    {
-                        Ok(page) => indexed_results.push((idx, ExploreResultItem::Spill(page))),
-                        Err(e) => indexed_results.push((
-                            idx,
-                            ExploreResultItem::Error {
-                                query_index: idx,
-                                message: e.to_string(),
-                            },
-                        )),
-                    }
-                }
-                ExploreQuery::Outline { .. } => {}
-                other => indexed_graph_queries.push((idx, other.clone())),
-            }
-        }
-
-        let mut redacted_paths = Vec::new();
-        if !indexed_graph_queries.is_empty() {
-            let (root_g, cancel_g, active_r, cancelled_r) = (
-                root.clone(),
-                documents.scan_cancel(),
-                Arc::clone(&self.active_explore_scans),
-                Arc::clone(&self.cancelled_explore_scans),
-            );
-            let graph_resp = self
-                .run_explore_blocking(&documents, move || {
-                    active_r.fetch_add(1, Ordering::Relaxed);
-                    let res = execute_explore_indexed_cancellable(
-                        &root_g,
-                        &indexed_graph_queries,
-                        cancel_g.as_deref(),
-                    );
-                    active_r.fetch_sub(1, Ordering::Relaxed);
-                    if res.is_err()
-                        && cancel_g
-                            .as_deref()
-                            .is_some_and(|c| c.load(Ordering::Relaxed))
-                    {
-                        cancelled_r.fetch_add(1, Ordering::Relaxed);
-                    }
-                    res
-                })
-                .await?;
-            documents.check_cancelled()?;
-            let mut graph_resp = graph_resp?;
-            redacted_paths.append(&mut graph_resp.redacted_paths);
-            for item in graph_resp.results {
-                let qi = match &item {
-                    ExploreResultItem::Matches { query_index, .. }
-                    | ExploreResultItem::Git { query_index, .. }
-                    | ExploreResultItem::Error { query_index, .. } => *query_index,
-                    _ => usize::MAX,
-                };
-                indexed_results.push((qi, item));
-            }
-        }
-
-        indexed_results.sort_by_key(|(qi, _)| *qi);
-        documents.check_cancelled()?;
-        self.fallback_multiword_zero_hits(
-            &root,
-            &req.queries,
-            &mut indexed_results,
-            &documents,
-            &fallback_budget,
-        )
-        .await;
-        documents.check_cancelled()?;
-        let widen_notes = self
-            .widen_zero_hit_queries(
-                &root,
-                &req.queries,
-                &indexed_results,
-                &documents,
-                &fallback_budget,
-            )
-            .await;
-        documents.check_cancelled()?;
-        let mut resp = ExploreResponse {
-            results: indexed_results.into_iter().map(|(_, item)| item).collect(),
-            unavailable_outlines: 0,
-            spill_id: None,
-            summary: None,
-            redacted_paths,
-            redacted_section: None,
-            session_commit_token: None,
-        };
-        for (qi, text) in widen_notes {
-            if let Some(pos) = resp.results.iter().position(
-                |item| matches!(item, ExploreResultItem::Matches { query_index, .. } if *query_index == qi),
-            ) {
-                resp.results.insert(pos + 1, ExploreResultItem::Note { text });
-            }
-        }
+        let is_pure_spill = !req.queries.is_empty()
+            && req.read_slices.is_empty()
+            && req.read_files.is_empty()
+            && all_outline_paths.is_empty()
+            && req
+                .queries
+                .iter()
+                .all(|q| matches!(q, ExploreQuery::Spill { .. }));
+        let mut resp = self
+            .explore_queries(std::mem::take(&mut req.queries), &documents)
+            .await?;
 
         if !all_outline_paths.is_empty() {
-            let (canon_r, paths) = (documents.root.clone(), all_outline_paths.clone());
-            let (mut expanded, dir_notes) = self
-                .run_explore_blocking(&documents, move || expand_outline_dirs(&canon_r, paths))
+            let (mut expanded, dir_notes) = documents
+                .run(move |docs| Ok(expand_outline_dirs(&docs.root, all_outline_paths)))
                 .await?;
             documents.check_cancelled()?;
             expanded.truncate(MAX_EXPLORE_OUTLINES);
-            let (mut outlines, mut outline_redacted) = self
+            let (outlines, mut outline_redacted, problems) = self
                 .resolve_cached_outlines(&expanded, &documents, false)
                 .await?;
-            for sym in outlines.iter_mut().flat_map(|o| &mut o.symbols) {
-                sym.signature = redact_secrets(&sym.signature).0;
-            }
-            let (irregular, missing): (Vec<&String>, Vec<&String>) = expanded
-                .iter()
-                .filter(|p| {
-                    !outlines.iter().any(|o| &o.path == *p) && !outline_redacted.contains(*p)
-                })
-                .partition(|p| {
-                    documents
-                        .canonicalize(Path::new(p.as_str()))
-                        .ok()
-                        .and_then(|canon| fs::metadata(canon).ok())
-                        .is_some_and(|meta| !meta.is_file())
-                });
             resp.results.push(ExploreResultItem::Outlines { outlines });
-            if !irregular.is_empty() {
-                let shown = irregular
-                    .iter()
-                    .map(|p| p.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                resp.results.push(ExploreResultItem::Note {
-                    text: format!(
-                        "[outline: not a regular file (FIFO, socket or device), skipped: {shown}]"
-                    ),
-                });
-            }
-            if !missing.is_empty() {
-                let shown = missing
-                    .iter()
-                    .take(5)
-                    .map(|p| p.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let more = if missing.len() > 5 {
-                    format!(" (+{} more)", missing.len() - 5)
-                } else {
-                    String::new()
-                };
-                resp.results.push(ExploreResultItem::Note {
-                    text: format!(
-                        "[outline: not found or unreadable inside the workspace: {shown}{more} — locate files with {{\"kind\":\"files\",\"pattern\":\"<name>\"}}]"
-                    ),
-                });
-            }
+            resp.report_unavailable_outlines(&problems);
             resp.results.extend(
                 dir_redirect_notes
                     .into_iter()
@@ -1611,14 +1706,7 @@ impl OlemEngine {
         if !all_slices.is_empty() {
             let options = SliceOptions::new(&req, total_cap, &resp.results);
             let (guard, slices, mut slice_redacted, pending) = self
-                .read_session_slices(
-                    session_id,
-                    all_slices,
-                    options,
-                    &resp.results,
-                    &documents,
-                    &fallback_budget,
-                )
+                .read_session_slices(session_id, all_slices, options, &resp.results, &documents)
                 .await?;
             session_slice_guard = Some(guard);
             resp.results.push(ExploreResultItem::Slices { slices });
@@ -1630,57 +1718,15 @@ impl OlemEngine {
         resp.redacted_paths.dedup();
 
         if resp.results.iter().any(|item| {
-            matches!(
+            !matches!(
                 item,
-                ExploreResultItem::Matches { .. }
-                    | ExploreResultItem::Git { .. }
-                    | ExploreResultItem::Error { .. }
+                ExploreResultItem::Slices { .. } | ExploreResultItem::Spill(_)
             )
         }) {
-            let mut results_to_redact = std::mem::take(&mut resp.results);
-            let (root_r, docs_r) = (root.clone(), Arc::clone(&documents));
-            resp.results = self
-                .run_explore_blocking(&documents, move || -> Result<Vec<ExploreResultItem>> {
-                    let mut ctx_red = olem_firewall::ContextRedactor::new();
-                    for item in &mut results_to_redact {
-                        docs_r.check_cancelled()?;
-                        match item {
-                            ExploreResultItem::Matches { matches, .. } => {
-                                for m in matches {
-                                    docs_r.check_cancelled()?;
-                                    let (redacted, changed) = redact_secrets(&m.text);
-                                    m.text = redacted;
-                                    if (changed == 0 || is_base64_key_body_text(&m.text))
-                                        && let Some(doc) = docs_r.get_cached(Path::new(&m.path))
-                                    {
-                                        ctx_red.seed_in_memory(&m.path, &doc.text);
-                                    }
-                                    if changed == 0
-                                        && let Some(safe) =
-                                            ctx_red.redact_match(&root_r, &m.path, m.line, &m.text)
-                                    {
-                                        m.text = safe;
-                                    }
-                                    if is_base64_key_body_text(&m.text)
-                                        && ctx_red
-                                            .inside_private_key_block(&root_r, &m.path, m.line)
-                                    {
-                                        m.text = olem_firewall::REDACTED_MARKER.to_string();
-                                    }
-                                }
-                            }
-                            ExploreResultItem::Git { output, .. } => {
-                                *output = redact_secrets(output).0
-                            }
-                            ExploreResultItem::Error { message, .. } => {
-                                *message = redact_secrets(message).0
-                            }
-                            _ => {}
-                        }
-                    }
-                    Ok(results_to_redact)
-                })
-                .await??;
+            let results = std::mem::take(&mut resp.results);
+            resp.results = documents
+                .run(move |docs| docs.redact_results(results))
+                .await?;
         }
 
         if req.warp_grep
@@ -1732,24 +1778,16 @@ impl OlemEngine {
         }
 
         documents.check_cancelled()?;
-        self.annotate_match_scopes(&root, &mut resp.results, &documents)
-            .await;
+        resp.results = self.annotate_match_scopes(resp.results, &documents).await?;
         documents.check_cancelled()?;
 
-        if !resp.redacted_paths.is_empty() && resp.redacted_section.is_none() {
-            let (root_r, rpaths) = (root.clone(), resp.redacted_paths.clone());
-            resp.redacted_section = self
-                .run_explore_blocking(&documents, move || {
-                    crate::mcp::format_redacted_paths_section(&rpaths, Some(&root_r))
-                })
-                .await?;
-        }
+        self.prepare_redacted_section(&mut resp, &documents).await?;
 
         if req.economic_budget && !had_explicit_slices && !req.internal_peek {
             let decisive_specs =
                 super::explore_hints::collect_decisive_match_slice_specs(&resp.results);
             if !decisive_specs.is_empty() {
-                let base_bytes = crate::mcp::render_explore_mcp_text(&resp).len();
+                let base_bytes = crate::mcp::explore_response_text_len(&resp, None);
                 let auto_cap = if total_cap <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES {
                     1_700
                 } else {
@@ -1765,7 +1803,6 @@ impl OlemEngine {
                             options,
                             &resp.results,
                             &documents,
-                            &fallback_budget,
                         )
                         .await
                 {
@@ -1810,23 +1847,7 @@ impl OlemEngine {
 
         documents.check_cancelled()?;
 
-        if !resp.redacted_paths.is_empty() && resp.redacted_section.is_none() {
-            let (root_r, rpaths) = (root.clone(), resp.redacted_paths.clone());
-            resp.redacted_section = self
-                .run_explore_blocking(&documents, move || {
-                    crate::mcp::format_redacted_paths_section(&rpaths, Some(&root_r))
-                })
-                .await?;
-        }
-
-        let is_pure_spill = !req.queries.is_empty()
-            && req.read_slices.is_empty()
-            && req.read_files.is_empty()
-            && all_outline_paths.is_empty()
-            && req
-                .queries
-                .iter()
-                .all(|q| matches!(q, ExploreQuery::Spill { .. }));
+        self.prepare_redacted_section(&mut resp, &documents).await?;
 
         let budget_report = if is_pure_spill {
             None
@@ -1887,119 +1908,6 @@ impl OlemEngine {
         );
     }
 
-    pub(super) async fn fallback_multiword_zero_hits(
-        &self,
-        root: &Path,
-        req_queries: &[ExploreQuery],
-        results: &mut [(usize, ExploreResultItem)],
-        documents: &Arc<ExploreDocuments>,
-        fallback_budget: &Arc<ExploreFallbackBudget>,
-    ) {
-        type ZeroHitFallbackCandidate = (usize, String, Option<String>, Option<String>, usize);
-        let candidates: Vec<ZeroHitFallbackCandidate> = results
-            .iter()
-            .filter_map(|(_, item)| {
-                let ExploreResultItem::Matches {
-                    query_index,
-                    total_matches: 0,
-                    matches,
-                    files,
-                    ..
-                } = item
-                else {
-                    return None;
-                };
-                if !matches.is_empty() || !files.is_empty() {
-                    return None;
-                }
-                let Some(ExploreQuery::Lexical {
-                    pattern,
-                    path,
-                    glob,
-                    max_results,
-                    ..
-                }) = req_queries.get(*query_index)
-                else {
-                    return None;
-                };
-                if !pattern
-                    .chars()
-                    .any(|c| c.is_whitespace() || c == '_' || c == '-')
-                {
-                    return None;
-                }
-                Some((
-                    *query_index,
-                    pattern.clone(),
-                    path.clone(),
-                    glob.clone(),
-                    max_results.unwrap_or(10).min(12),
-                ))
-            })
-            .collect();
-
-        if candidates.is_empty() {
-            return;
-        }
-        let Some(_fb_guard) = fallback_budget.try_acquire(documents) else {
-            return;
-        };
-        let (root_owned, active_ref, scan_cancel) = (
-            root.to_path_buf(),
-            Arc::clone(&self.active_explore_scans),
-            documents.scan_cancel(),
-        );
-        let Ok(recovered) = self
-            .run_explore_blocking(documents, move || {
-                active_ref.fetch_add(1, Ordering::Relaxed);
-                let mut out = Vec::new();
-                for (qi, pat, path, glob, cap) in candidates {
-                    if scan_cancel
-                        .as_deref()
-                        .is_some_and(|c| c.load(Ordering::Relaxed))
-                    {
-                        break;
-                    }
-                    if let Ok(hits) = olem_graph::fallback_multiword_lexical_search(
-                        &root_owned,
-                        &pat,
-                        path.as_deref(),
-                        glob.as_deref(),
-                        cap,
-                        scan_cancel.as_deref(),
-                    ) && !hits.is_empty()
-                    {
-                        out.push((qi, hits));
-                    }
-                }
-                active_ref.fetch_sub(1, Ordering::Relaxed);
-                out
-            })
-            .await
-        else {
-            return;
-        };
-
-        for (qi, hits) in recovered {
-            if let Some((
-                _,
-                ExploreResultItem::Matches {
-                    pattern,
-                    total_matches,
-                    matches,
-                    ..
-                },
-            )) = results.iter_mut().find(|(idx, _)| *idx == qi)
-            {
-                *total_matches = hits.len();
-                *matches = hits;
-                if !pattern.ends_with(" [token-fallback]") {
-                    pattern.push_str(" [token-fallback]");
-                }
-            }
-        }
-    }
-
     /// `implicit` marks outlines nobody asked for (scope hints, whole-file fallback); those skip
     /// documents that fail `worth_implicit_parse`.
     pub(super) async fn resolve_cached_outlines(
@@ -2007,66 +1915,97 @@ impl OlemEngine {
         rel_paths: &[String],
         documents: &Arc<ExploreDocuments>,
         implicit: bool,
-    ) -> Result<(Vec<FileOutline>, Vec<String>)> {
-        if !rel_paths.is_empty() {
-            let mut fast_outlines = Vec::with_capacity(rel_paths.len());
-            let mut all_ready = true;
-            for rel in rel_paths {
-                if let Some(doc) = documents.get_cached(Path::new(rel))
-                    && let Some(cached) = doc.outline.get()
-                {
-                    let mut cloned = cached.clone();
-                    cloned.path = rel.clone();
-                    fast_outlines.push(cloned);
-                } else {
-                    all_ready = false;
-                    break;
+    ) -> Result<(Vec<FileOutline>, Vec<String>, Vec<String>)> {
+        let (ready, redacted, problems) = self
+            .outline_documents(rel_paths, documents, implicit)
+            .await?;
+        let outlines = ready
+            .into_iter()
+            .map(|(path, doc)| {
+                let outline = doc.outline.get().unwrap();
+                FileOutline {
+                    path,
+                    grammar: outline.grammar,
+                    total_lines: outline.total_lines,
+                    symbols: outline.symbols.clone(),
                 }
-            }
-            if all_ready {
-                return Ok((fast_outlines, Vec::new()));
-            }
+            })
+            .collect();
+        Ok((outlines, redacted, problems))
+    }
+
+    pub(super) async fn outline_documents(
+        &self,
+        rel_paths: &[String],
+        documents: &Arc<ExploreDocuments>,
+        implicit: bool,
+    ) -> Result<(
+        Vec<(String, Arc<ExploreDocument>)>,
+        Vec<String>,
+        Vec<String>,
+    )> {
+        let cached: Option<Vec<_>> = rel_paths
+            .iter()
+            .map(|rel| {
+                let doc = documents.get_cached(Path::new(rel))?;
+                doc.outline.get()?;
+                Some((rel.clone(), doc))
+            })
+            .collect();
+        if let Some(outlines) = cached {
+            return Ok((outlines, Vec::new(), Vec::new()));
         }
 
-        let (paths, docs) = (rel_paths.to_vec(), Arc::clone(documents));
-        let (staged, redacted) = self
-            .run_explore_blocking(documents, move || {
-                type StagedDocTriple = (String, Arc<ExploreDocument>, GrammarId);
-                let stage =
-                    |rel: String| -> Result<Option<std::result::Result<StagedDocTriple, String>>> {
-                        docs.check_cancelled()?;
-                        let Ok(canon) = docs.canonicalize(Path::new(&rel)) else {
-                            return Ok(None);
-                        };
-                        if !canon.starts_with(&docs.root) {
-                            return Ok(None);
+        let paths = rel_paths.to_vec();
+        let (staged, redacted, problems) = documents
+            .run(move |docs| {
+                enum Input {
+                    File(String, Arc<ExploreDocument>, GrammarId),
+                    Redacted(String),
+                    Unavailable(String),
+                    Skip,
+                }
+                let stage = |rel: String| -> Result<Input> {
+                    docs.check_cancelled()?;
+                    let canon = match docs.canonicalize(Path::new(&rel)) {
+                        Ok(canon) if canon.starts_with(&docs.root) => canon,
+                        Ok(_) => {
+                            return Ok(Input::Unavailable(format!("{rel} (outside workspace)")));
                         }
-                        if is_sensitive_path(&canon) {
-                            return Ok(Some(Err(rel)));
-                        }
-                        Ok(docs.get_canonical(&canon).ok().and_then(|doc| {
-                            (!(implicit
-                                && doc.outline.get().is_none()
-                                && !doc.worth_implicit_parse()))
-                            .then(|| Ok((rel, doc, GrammarId::from_path(&canon))))
-                        }))
+                        Err(e) => return Ok(Input::Unavailable(format!("{rel} ({e})"))),
                     };
+                    if is_sensitive_path(&canon) {
+                        return Ok(Input::Redacted(rel));
+                    }
+                    let doc = match docs.get_canonical(&canon) {
+                        Ok(doc) => doc,
+                        Err(e) => {
+                            docs.check_cancelled()?;
+                            return Ok(Input::Unavailable(format!("{rel} ({e})")));
+                        }
+                    };
+                    if implicit && doc.outline.get().is_none() && !doc.worth_implicit_parse() {
+                        return Ok(Input::Skip);
+                    }
+                    Ok(Input::File(rel, doc, GrammarId::from_path(&canon)))
+                };
                 let items: Vec<_> = if paths.len() >= 3 {
                     paths.into_par_iter().map(&stage).collect()
                 } else {
                     paths.into_iter().map(&stage).collect()
                 };
-                let (mut staged, mut redacted) = (Vec::new(), Vec::new());
+                let (mut staged, mut redacted, mut problems) = (Vec::new(), Vec::new(), Vec::new());
                 for item in items {
                     match item? {
-                        Some(Ok(triple)) => staged.push(triple),
-                        Some(Err(red)) => redacted.push(red),
-                        None => {}
+                        Input::File(rel, doc, grammar) => staged.push((rel, doc, grammar)),
+                        Input::Redacted(path) => redacted.push(path),
+                        Input::Unavailable(detail) => problems.push(detail),
+                        Input::Skip => {}
                     }
                 }
-                Ok::<_, anyhow::Error>((staged, redacted))
+                Ok((staged, redacted, problems))
             })
-            .await??;
+            .await?;
         let keys: Vec<(String, String)> = staged
             .iter()
             .filter(|(_, doc, _)| doc.outline.get().is_none())
@@ -2077,48 +2016,52 @@ impl OlemEngine {
         } else {
             self.store.ast_get_batch(keys).await?
         };
-        let docs = Arc::clone(documents);
-        let (outlines, to_store) = self
-            .run_explore_blocking(documents, move || {
-                type AstBlobItem = (String, String, Vec<u8>);
-                let compute = |(rel, doc, grammar): (String, Arc<ExploreDocument>, GrammarId)| -> Result<(FileOutline, Option<AstBlobItem>)> {
-                    docs.check_cancelled()?;
-                    let mut store_item = None;
-                    if doc.outline.get().is_none() {
+        let (staged, to_store) = documents
+            .run(move |docs| {
+                let fill =
+                    |(rel, doc, grammar): &(String, Arc<ExploreDocument>, GrammarId)| -> Result<_> {
+                        docs.check_cancelled()?;
+                        if doc.outline.get().is_some() {
+                            return Ok(None);
+                        }
                         let key = (doc.hash.clone(), grammar.as_str().to_string());
                         if let Some(blob) = cached_map.get(&key)
                             && let Ok(outline) = serde_json::from_slice::<FileOutline>(blob)
                         {
                             let _ = doc.outline.set(outline);
-                        } else {
-                            let outline = doc.outline(&rel, grammar);
-                            if let Ok(blob) = serde_json::to_vec(&outline) {
-                                store_item = Some((key.0, key.1, blob));
-                            }
+                            return Ok(None);
                         }
-                    }
-                    Ok((doc.outline(&rel, grammar), store_item))
-                };
-                let results: Vec<_> = if staged.len() >= 3 {
-                    staged.into_par_iter().map(&compute).collect()
+                        let bytes = serde_json::to_vec(doc.outline(rel, *grammar))?;
+                        Ok(Some((key.0, key.1, bytes)))
+                    };
+                let store: Result<Vec<_>> = if staged.len() >= 3 {
+                    staged
+                        .par_iter()
+                        .filter_map(|item| fill(item).transpose())
+                        .collect()
                 } else {
-                    staged.into_iter().map(&compute).collect()
+                    staged
+                        .iter()
+                        .filter_map(|item| fill(item).transpose())
+                        .collect()
                 };
-                let (mut outlines, mut to_store) = (Vec::with_capacity(results.len()), Vec::new());
-                for r in results {
-                    let (o, s) = r?;
-                    outlines.push(o);
-                    if let Some(item) = s {
-                        to_store.push(item);
-                    }
-                }
-                Ok::<_, anyhow::Error>((outlines, to_store))
+                anyhow::Ok((staged, store?))
             })
-            .await??;
-        if !to_store.is_empty() {
-            let _ = self.store.ast_put_batch(to_store).await;
+            .await?;
+        if !to_store.is_empty()
+            && let Err(error) = self.store.ast_put_batch(to_store).await
+        {
+            olem_proto::log_daemon_event(
+                "warn",
+                "explore_outline_store",
+                &format!("root={:?} error={error:#}", documents.root),
+            );
         }
-        Ok((outlines, redacted))
+        let ready = staged
+            .into_iter()
+            .map(|(path, doc, _)| (path, doc))
+            .collect();
+        Ok((ready, redacted, problems))
     }
 
     fn read_slices_dedup_unlocked(
@@ -2127,323 +2070,40 @@ impl OlemEngine {
         requests: &[SliceRequest],
         options: SliceOptions,
         documents: &ExploreDocuments,
-        fallback_budget: &ExploreFallbackBudget,
     ) -> Result<PreparedSlices> {
-        enum StagedSlice {
-            Immediate(FileSliceResult),
-            Redacted(String),
-            Loaded {
-                req_path: String,
-                fresh: bool,
-                is_unranged_whole_file: bool,
-                allow_outline_conversion: bool,
-                canon_file: PathBuf,
-                hash: String,
-                document: Arc<ExploreDocument>,
-                total_lines: usize,
-                start_l: usize,
-                end_l: usize,
-            },
-        }
-        enum PreStaged {
-            Ready(StagedSlice),
-            SymbolMiss {
-                req: SliceRequest,
-                canon_file: PathBuf,
-                document: Arc<ExploreDocument>,
-                grammar: GrammarId,
-                total_lines: usize,
-                sym: String,
-            },
-        }
-
-        let canon_root = &documents.root;
-        let mut pre_staged = Vec::with_capacity(requests.len());
-        let (mut missed_syms, mut missed_sym_set) = (Vec::new(), HashSet::new());
-
-        for req in requests {
-            documents.check_cancelled()?;
-            let Ok(canon_file) = documents.canonicalize(Path::new(&req.path)) else {
-                pre_staged.push(PreStaged::Ready(StagedSlice::Immediate(immediate_slice(
-                    req.path.clone(),
-                    0,
-                    format!("[Error] File '{}' not found", req.path),
-                ))));
-                continue;
-            };
-            if !canon_file.starts_with(canon_root) {
-                pre_staged.push(PreStaged::Ready(StagedSlice::Immediate(immediate_slice(
-                    req.path.clone(),
-                    0,
-                    format!("[Error] Path '{}' escapes workspace root", req.path),
-                ))));
-                continue;
-            }
-            if is_sensitive_path(&canon_file) {
-                pre_staged.push(PreStaged::Ready(StagedSlice::Redacted(req.path.clone())));
-                continue;
-            }
-            let document = match documents.get_canonical(&canon_file) {
-                Ok(doc) => doc,
-                Err(error) => {
-                    documents.check_cancelled()?;
-                    pre_staged.push(PreStaged::Ready(StagedSlice::Immediate(immediate_slice(
-                        req.path.clone(),
-                        0,
-                        format!("[Error] {}: {error}", req.path),
-                    ))));
-                    continue;
-                }
-            };
-            let hash = document.hash.clone();
-            let total_lines = document.line_count();
-            if total_lines == 0 {
-                pre_staged.push(PreStaged::Ready(StagedSlice::Immediate(immediate_slice(
-                    req.path.clone(),
-                    0,
-                    String::new(),
-                ))));
-                continue;
-            }
-            if let Some(max_wl) = req.max_whole_file_lines {
-                if total_lines <= max_wl {
-                    pre_staged.push(PreStaged::Ready(StagedSlice::Loaded {
-                        req_path: req.path.clone(),
-                        fresh: req.fresh,
-                        is_unranged_whole_file: true,
-                        allow_outline_conversion: !req.full,
-                        canon_file,
-                        hash,
-                        document,
-                        total_lines,
-                        start_l: 1,
-                        end_l: total_lines,
-                    }));
-                } else {
-                    let mut raw_ranges: Vec<(usize, usize)> = Vec::new();
-                    if let Some(ref sym) = req.symbol {
-                        let grammar = GrammarId::from_path(&canon_file);
-                        for sp in document.find_symbol_spans(grammar, sym).into_iter().take(2) {
-                            let (_, adj) = document.leading_attributed_start_byte(sp.start_byte);
-                            let sl = adj.clamp(1, total_lines);
-                            let el = sp.end_line.clamp(sl, total_lines);
-                            raw_ranges.push((sl, el));
-                        }
-                    }
-                    for &(s, e) in &req.fallback_ranges {
-                        let sl = s.max(1).clamp(1, total_lines);
-                        let el = e.max(sl).clamp(sl, total_lines);
-                        raw_ranges.push((sl, el));
-                    }
-                    if raw_ranges.is_empty() {
-                        raw_ranges.push((1, max_wl.max(1).min(total_lines)));
-                    }
-                    raw_ranges.sort_by_key(|&(s, e)| (s, e));
-                    let mut merged_ranges: Vec<(usize, usize)> =
-                        Vec::with_capacity(raw_ranges.len());
-                    for (s, e) in raw_ranges {
-                        if let Some((cur_s, cur_e)) = merged_ranges.last_mut()
-                            && (s <= *cur_e
-                                || (s <= cur_e.saturating_add(4)
-                                    && e.max(*cur_e).saturating_sub(*cur_s) <= max_wl))
-                        {
-                            *cur_e = (*cur_e).max(e);
-                        } else {
-                            merged_ranges.push((s, e));
-                        }
-                    }
-                    for (start_l, end_l) in merged_ranges {
-                        pre_staged.push(PreStaged::Ready(StagedSlice::Loaded {
-                            req_path: req.path.clone(),
-                            fresh: req.fresh,
-                            is_unranged_whole_file: false,
-                            allow_outline_conversion: false,
-                            canon_file: canon_file.clone(),
-                            hash: hash.clone(),
-                            document: Arc::clone(&document),
-                            total_lines,
-                            start_l,
-                            end_l,
-                        }));
-                    }
-                }
-                continue;
-            }
-            let is_unranged_whole_file =
-                req.symbol.is_none() && req.start_line.is_none() && req.end_line.is_none();
-            let (start_l, end_l) = if let Some(ref sym) = req.symbol {
-                let grammar = GrammarId::from_path(&canon_file);
-                if sym == "imports" || sym == "__imports__" {
-                    document.find_import_block_span(grammar).map_or(
-                        (1, total_lines.min(15)),
-                        |sp| {
-                            (
-                                sp.start_line.clamp(1, total_lines),
-                                sp.end_line.clamp(1, total_lines),
-                            )
-                        },
-                    )
-                } else {
-                    let spans = document.find_symbol_spans(grammar, sym);
-                    if spans.is_empty() {
-                        if missed_sym_set.insert(sym.clone()) {
-                            missed_syms.push(sym.clone());
-                        }
-                        pre_staged.push(PreStaged::SymbolMiss {
-                            req: req.clone(),
-                            canon_file,
-                            document,
-                            grammar,
-                            total_lines,
-                            sym: sym.clone(),
-                        });
-                        continue;
-                    }
-                    let (_, adj) = document.leading_attributed_start_byte(spans[0].start_byte);
-                    let sl = adj.clamp(1, total_lines);
-                    (sl, spans[0].end_line.clamp(sl, total_lines))
-                }
-            } else {
-                let sl = req.start_line.unwrap_or(1).clamp(1, total_lines);
-                (
-                    sl,
-                    req.end_line.unwrap_or(total_lines).clamp(sl, total_lines),
-                )
-            };
-            pre_staged.push(PreStaged::Ready(StagedSlice::Loaded {
-                req_path: req.path.clone(),
-                fresh: req.fresh,
-                is_unranged_whole_file,
-                allow_outline_conversion: is_unranged_whole_file && !req.full,
-                canon_file,
-                hash,
-                document,
-                total_lines,
-                start_l,
-                end_l,
-            }));
-        }
-
-        let defs_by_sym = if missed_syms.is_empty() {
-            HashMap::new()
-        } else {
-            find_definitions_elsewhere_batch(
-                canon_root,
-                &missed_syms,
-                documents,
-                fallback_budget,
-                &self.active_explore_scans,
-            )?
-        };
-
-        let mut staged = Vec::with_capacity(pre_staged.len());
-        for entry in pre_staged {
-            documents.check_cancelled()?;
-            match entry {
-                PreStaged::Ready(s) => staged.push(s),
-                PreStaged::SymbolMiss {
-                    req,
-                    canon_file,
-                    document,
-                    grammar,
-                    total_lines,
-                    sym,
-                } => {
-                    let elsewhere: Vec<SymbolDefLocation> = defs_by_sym
-                        .get(&sym)
-                        .map(|defs| {
-                            defs.iter()
-                                .filter(|(c, _, _, _)| c != &canon_file)
-                                .take(REDIRECT_MAX_DEFS)
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let mut redirected_slice = None;
-                    let content = match elsewhere.as_slice() {
-                        [(found_canon, found_rel, s, e)] => {
-                            if let Ok(target_doc) = documents.get_canonical(found_canon) {
-                                let target_lines = target_doc.line_count();
-                                if target_lines > 0 {
-                                    let sl = (*s).clamp(1, target_lines);
-                                    redirected_slice = Some(StagedSlice::Loaded {
-                                        req_path: found_rel.clone(),
-                                        fresh: req.fresh,
-                                        is_unranged_whole_file: false,
-                                        allow_outline_conversion: false,
-                                        canon_file: found_canon.clone(),
-                                        hash: target_doc.hash.clone(),
-                                        document: target_doc,
-                                        total_lines: target_lines,
-                                        start_l: sl,
-                                        end_l: (*e).clamp(sl, target_lines),
-                                    });
-                                }
-                            }
-                            format!(
-                                "[Redirect] Symbol '{sym}' is not in '{}'; defined at {found_rel}:L{s}-L{e} (shown below)",
-                                req.path
-                            )
-                        }
-                        [] => {
-                            let avail: Vec<String> = document
-                                .outline(&req.path, grammar)
-                                .symbols
-                                .iter()
-                                .take(15)
-                                .map(|s| format!("{} (L{}-L{})", s.name, s.start_line, s.end_line))
-                                .collect();
-                            format!(
-                                "[Error] Symbol '{sym}' not found in '{}'. Available symbols: [{}]",
-                                req.path,
-                                avail.join(", ")
-                            )
-                        }
-                        many => {
-                            let list: Vec<String> = many
-                                .iter()
-                                .map(|(_, f, s, e)| format!("{f}:L{s}-L{e}"))
-                                .collect();
-                            format!(
-                                "[Error] Symbol '{sym}' not found in '{}'. Defined elsewhere: {} — read e.g. \"{}#{sym}\"",
-                                req.path,
-                                list.join(", "),
-                                many[0].1
-                            )
-                        }
-                    };
-                    staged.push(StagedSlice::Immediate(immediate_slice(
-                        req.path,
-                        total_lines,
-                        content,
-                    )));
-                    if let Some(redir) = redirected_slice {
-                        staged.push(redir);
-                    }
-                }
-            }
-        }
-
-        documents.check_cancelled()?;
-
-        let now = now_secs();
-        let mut shard = match options.context {
-            olem_proto::ReadContext::Unbound => Arc::new(SessionShard::new(now)),
-            _ => self.session_shard_get_or_create(session_key, now, true),
-        };
-        let requested: HashSet<_> = staged
+        let staged = stage_slices(requests, documents)?;
+        let mut seen = HashSet::new();
+        let missing: Vec<_> = staged
             .iter()
             .filter_map(|item| match item {
-                StagedSlice::Loaded {
-                    canon_file,
-                    fresh: false,
-                    ..
-                } => Some(canon_file),
+                StagedSlice::Missing { symbol, .. } if seen.insert(*symbol) => {
+                    Some((*symbol).to_owned())
+                }
                 _ => None,
             })
             .collect();
+        let definitions = find_definitions_elsewhere_batch(&missing, documents)?;
+        let requested: HashSet<_> = staged
+            .iter()
+            .filter_map(|item| match item {
+                StagedSlice::Loaded { req, canon, .. } if !req.fresh => Some(canon),
+                _ => None,
+            })
+            .chain(
+                definitions
+                    .values()
+                    .flatten()
+                    .map(|location| &location.canon),
+            )
+            .collect();
+
+        let now = now_secs();
+        let mut shard = match options.context {
+            olem_proto::ReadContext::Unbound => SessionReadState::shared(now),
+            _ => self.session_shard_get_or_create(session_key, now),
+        };
         let (observed_clear_epoch, working_entries, last_hits) = {
-            let mut sess = shard.state.lock();
+            let mut sess = shard.lock();
             // Compare epochs and snapshot the read ranges under the same lock.
             // A late request and its eventual acknowledgement must stay isolated.
             if let olem_proto::ReadContext::Bound(epoch) = options.context {
@@ -2452,12 +2112,11 @@ impl OlemEngine {
                     sess.context_epoch = epoch;
                 } else if epoch < sess.context_epoch {
                     drop(sess);
-                    shard = Arc::new(SessionShard::new(now));
-                    sess = shard.state.lock();
+                    shard = SessionReadState::shared(now);
+                    sess = shard.lock();
                 }
             }
             sess.expire_reads(now);
-            sess.worktree_root.get_or_insert_with(|| canon_root.clone());
             let min_valid_call = (sess.call_seq + 1).saturating_sub(DEDUP_SLIDING_WINDOW_CALLS);
             let mut entries = HashMap::new();
             for (key, spans) in &sess.entries {
@@ -2483,8 +2142,9 @@ impl OlemEngine {
             shard,
             observed_clear_epoch,
             single_request: match staged.as_slice() {
-                [StagedSlice::Loaded { start_l, end_l, .. }] => {
-                    Some((*start_l, *end_l, options.include_micro_defs))
+                [StagedSlice::Loaded { range, doc, .. }] => {
+                    let (start, end) = range.unwrap_or((1, doc.line_count()));
+                    Some((start, end, options.include_micro_defs))
                 }
                 _ => None,
             },
@@ -2500,107 +2160,122 @@ impl OlemEngine {
         let mut out = Vec::with_capacity(staged.len());
         for item in staged {
             documents.check_cancelled()?;
-            match item {
-                StagedSlice::Immediate(r) => out.push(r),
-                StagedSlice::Redacted(p) => redacted_paths.push(p),
+            let (req, req_path, canon_file, document, range) = match item {
+                StagedSlice::Immediate(result) => {
+                    out.push(result);
+                    continue;
+                }
+                StagedSlice::Redacted(path) => {
+                    redacted_paths.push(path.to_owned());
+                    continue;
+                }
                 StagedSlice::Loaded {
-                    req_path,
-                    fresh,
-                    is_unranged_whole_file,
-                    allow_outline_conversion,
-                    canon_file,
-                    hash,
-                    document,
-                    total_lines,
-                    start_l,
-                    end_l,
+                    req,
+                    canon,
+                    doc,
+                    range,
+                } => (req, &req.path, canon, doc, range),
+                StagedSlice::Missing {
+                    req,
+                    symbol,
+                    canon,
+                    doc,
                 } => {
-                    let key = (canon_file, hash);
-                    let mut source =
-                        source_slice(&req_path, &key.1[..6], total_lines, start_l, end_l);
-                    let mut cross_revision = false;
-                    if !fresh {
-                        let spans = working_entries.get(&key).map_or(&[][..], Vec::as_slice);
-                        let denied = last_hits.get(&key).map_or(&[][..], Vec::as_slice);
-                        // The same single range has identical annotations and
-                        // redaction at this hash. Reuse its measured size, not
-                        // an estimate based on the unredacted bytes on disk.
-                        if plan.single_request.is_some()
-                            && !(start_l == 1
-                                && end_l == total_lines
-                                && options.outlined.contains(&req_path))
-                            && !denied.iter().any(|&(s, e)| s <= end_l && e >= start_l)
-                            && let Some(size) = spans
-                                .iter()
-                                .find(|s| (s.start_line, s.end_line) == (start_l, end_l))
-                                .and_then(|s| s.rendered_size)
-                                .filter(|size| {
-                                    size.include_micro_defs == options.include_micro_defs
-                                })
-                        {
-                            let mut hit = source.clone();
-                            hit.cache_hit = true;
-                            hit.content = "[Cache Hit]".into();
-                            let original = size.excluding_path + hit.path.len();
-                            let cost = crate::mcp::slice_section_len(&hit);
-                            if cost < original {
-                                hit.saved_bytes = original - cost;
-                                out.push(hit);
-                                continue;
-                            }
-                        }
-                        let same = spans.iter().map(|s| (s.start_line, s.end_line));
-                        let mut ranges: Vec<_> = covered_ranges(same, denied, start_l, end_l)
-                            .into_iter()
-                            .map(|(s, e)| {
-                                let notice = if (s, e) == (start_l, end_l) {
-                                    "[Cache Hit]".to_owned()
-                                } else {
-                                    format!("[Cache Hit] L{s}-L{e}")
-                                };
-                                (s, e, notice)
-                            })
-                            .collect();
-                        if ranges.is_empty()
-                            && !denied.iter().any(|&(s, e)| s <= start_l && e >= end_l)
-                            && let Some(revision) =
-                                previous.entry(key.0.clone()).or_insert_with(|| {
-                                    PreviousRevision::find(&document, &key, &working_entries)
-                                })
-                        {
-                            ranges = revision.candidates(start_l, end_l, denied);
-                            cross_revision = !ranges.is_empty();
-                        }
-                        candidates.insert(out.len(), ranges);
+                    let Some(target) =
+                        symbol_miss(&doc, &req.path, &canon, symbol, &definitions, &mut out)
+                    else {
+                        continue;
+                    };
+                    (
+                        req,
+                        &target.path,
+                        target.canon.clone(),
+                        Arc::clone(&target.doc),
+                        Some(target.range),
+                    )
+                }
+            };
+            let key = (canon_file, document.hash.clone());
+            let total_lines = document.line_count();
+            let (start_l, end_l) = range.unwrap_or((1, total_lines));
+            let mut source = source_slice(req_path, &key.1[..6], total_lines, start_l, end_l);
+            let mut cross_revision = false;
+            if !req.fresh {
+                let spans = working_entries.get(&key).map_or(&[][..], Vec::as_slice);
+                let denied = last_hits.get(&key).map_or(&[][..], Vec::as_slice);
+                // The same single range has identical annotations and
+                // redaction at this hash. Reuse its measured size, not
+                // an estimate based on the unredacted bytes on disk.
+                if plan.single_request.is_some()
+                    && !(start_l == 1
+                        && end_l == total_lines
+                        && options.outlined.contains(req_path))
+                    && !denied.iter().any(|&(s, e)| s <= end_l && e >= start_l)
+                    && let Some(size) = spans
+                        .iter()
+                        .find(|s| (s.start_line, s.end_line) == (start_l, end_l))
+                        .and_then(|s| s.rendered_size)
+                        .filter(|size| size.include_micro_defs == options.include_micro_defs)
+                {
+                    let mut hit = source.clone();
+                    hit.cache_hit = true;
+                    hit.content = "[Cache Hit]".into();
+                    let original = size.excluding_path + hit.path.len();
+                    let cost = crate::mcp::slice_section_len(&hit);
+                    if cost < original {
+                        hit.saved_bytes = original - cost;
+                        out.push(hit);
+                        continue;
                     }
-                    if allow_outline_conversion {
-                        plan.unranged_whole_file_indices.insert(out.len());
-                    }
-                    if is_unranged_whole_file {
-                        let estimated_content_bytes =
-                            estimate_whole_file_formatted_bytes(&document);
-                        if candidates.get(&out.len()).is_none_or(Vec::is_empty)
-                            && crate::mcp::slice_section_len(&source) + 1 + estimated_content_bytes
-                                > effective_cap
-                        {
-                            plan.whole_file_shortcuts.insert(
-                                out.len(),
-                                WholeFileShortcut {
-                                    document,
-                                    estimated_content_bytes,
-                                },
-                            );
-                            out.push(source);
-                            continue;
-                        }
-                    }
-                    source.content = format_and_redact_slice_lines(&document, start_l, end_l);
-                    if cross_revision && !shown_verbatim(&document, &source) {
-                        candidates.remove(&out.len());
-                    }
+                }
+                let same = spans.iter().map(|s| (s.start_line, s.end_line));
+                let mut ranges: Vec<_> = covered_ranges(same, denied, start_l, end_l)
+                    .into_iter()
+                    .map(|(s, e)| {
+                        let notice = if (s, e) == (start_l, end_l) {
+                            "[Cache Hit]".to_owned()
+                        } else {
+                            format!("[Cache Hit] L{s}-L{e}")
+                        };
+                        (s, e, notice)
+                    })
+                    .collect();
+                if ranges.is_empty()
+                    && !denied.iter().any(|&(s, e)| s <= start_l && e >= end_l)
+                    && let Some(revision) = previous.entry(key.0.clone()).or_insert_with(|| {
+                        PreviousRevision::find(&document, &key, &working_entries)
+                    })
+                {
+                    ranges = revision.candidates(start_l, end_l, denied);
+                    cross_revision = !ranges.is_empty();
+                }
+                candidates.insert(out.len(), ranges);
+            }
+            if range.is_none() {
+                if !req.full {
+                    plan.unranged_whole_file_indices.insert(out.len());
+                }
+                let estimated_content_bytes = estimate_whole_file_formatted_bytes(&document);
+                if candidates.get(&out.len()).is_none_or(Vec::is_empty)
+                    && crate::mcp::slice_section_len(&source) + 1 + estimated_content_bytes
+                        > effective_cap
+                {
+                    plan.whole_file_shortcuts.insert(
+                        out.len(),
+                        WholeFileShortcut {
+                            document,
+                            estimated_content_bytes,
+                        },
+                    );
                     out.push(source);
+                    continue;
                 }
             }
+            source.content = format_and_redact_slice_lines(&document, start_l, end_l);
+            if cross_revision && !shown_verbatim(&document, &source) {
+                candidates.remove(&out.len());
+            }
+            out.push(source);
         }
         Ok(PreparedSlices {
             slices: out,
@@ -2651,9 +2326,8 @@ impl OlemEngine {
     pub(crate) fn commit_slice_dedup(&self, pending: PendingSliceCommit) {
         let now = now_secs();
         let shard = pending.shard;
-        shard.last_active_secs.store(now, Ordering::Relaxed);
         {
-            let mut sess = shard.state.lock();
+            let mut sess = shard.lock();
             if sess.clear_epoch == pending.observed_clear_epoch {
                 sess.last_active_secs = now;
                 sess.call_seq += 1;
@@ -2697,16 +2371,10 @@ impl OlemEngine {
                 .iter()
                 .filter(|(p, _, _)| *p == f.path)
                 .map(|&(_, s, e)| (s, e));
-            let mut next = f.start_line;
-            for (ds, de) in intersect_ranges(actual, f.start_line, f.end_line) {
-                if ds > next {
-                    dropped.push((f.path.clone(), next, ds - 1));
-                }
-                next = de + 1;
-            }
-            if next <= f.end_line {
-                dropped.push((f.path.clone(), next, f.end_line));
-            }
+            let visible = intersect_ranges(actual, f.start_line, f.end_line);
+            for_each_gap(f.start_line, f.end_line, &visible, |start, end| {
+                dropped.push((f.path.clone(), start, end));
+            });
         }
         dropped
     }
@@ -2725,47 +2393,52 @@ impl OlemEngine {
         let Some(shard) = self.session_shard_get(session_id) else {
             return;
         };
-        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let mut sess = shard.state.lock();
-        for (rel_path, drop_s, drop_e) in drop_spans {
-            if *drop_s == 0 || drop_e < drop_s {
+        // A file can be replaced while its response is in transit. Resolve
+        // each name once, outside the session lock, retaining absent paths.
+        let root = olem_proto::normalize_canon_path(root);
+        let mut files = HashMap::new();
+        let mut dropped: HashMap<_, Vec<_>> = HashMap::new();
+        for (path, start, end) in drop_spans {
+            if *start == 0 || end < start {
                 continue;
             }
-            let Ok(canon_file) = fs::canonicalize(canon_root.join(rel_path)) else {
-                continue;
-            };
-            let norm_file = olem_proto::strip_windows_verbatim_prefix(canon_file.clone());
-            for ((cp, _hash), spans) in sess.entries.iter_mut() {
-                if cp != &canon_file
-                    && olem_proto::strip_windows_verbatim_prefix(cp.clone()) != norm_file
-                {
-                    continue;
-                }
-                let mut next_spans = Vec::with_capacity(spans.len());
-                for sp in spans.drain(..) {
-                    if sp.end_line < *drop_s || sp.start_line > *drop_e {
-                        next_spans.push(sp);
-                    } else {
-                        if sp.start_line < *drop_s {
-                            next_spans.push(ReadSpanRecord {
-                                end_line: drop_s - 1,
-                                rendered_size: None,
-                                ..sp
-                            });
-                        }
-                        if sp.end_line > *drop_e {
-                            next_spans.push(ReadSpanRecord {
-                                start_line: drop_e + 1,
-                                rendered_size: None,
-                                ..sp
-                            });
-                        }
-                    }
-                }
-                *spans = next_spans;
+            let file = files
+                .entry(path)
+                .or_insert_with(|| olem_proto::normalize_canon_path(&root.join(path)));
+            if file.starts_with(&root) {
+                dropped
+                    .entry(file.clone())
+                    .or_default()
+                    .push((*start, *end));
             }
         }
-        sess.entries.retain(|_, spans| !spans.is_empty());
+        for ranges in dropped.values_mut() {
+            merge_ranges(ranges, 1, usize::MAX);
+        }
+        shard.lock().entries.retain(|(file, _), spans| {
+            #[cfg(windows)]
+            let file = &olem_proto::strip_windows_verbatim_prefix(file.clone());
+            if let Some(excluded) = dropped.get(file) {
+                for span in std::mem::take(spans) {
+                    for_each_gap(
+                        span.start_line,
+                        span.end_line,
+                        excluded,
+                        |start_line, end_line| {
+                            let unchanged =
+                                start_line == span.start_line && end_line == span.end_line;
+                            spans.push(ReadSpanRecord {
+                                start_line,
+                                end_line,
+                                rendered_size: span.rendered_size.filter(|_| unchanged),
+                                ..span
+                            });
+                        },
+                    );
+                }
+            }
+            !spans.is_empty()
+        });
     }
 
     /// Reconciles `SessionReadMap` after post-hoc MCP response capping so any slice lines dropped
@@ -2780,4 +2453,21 @@ impl OlemEngine {
         let drop_spans = Self::compute_dropped_slice_spans(fetched, delivered);
         self.drop_session_read_spans(root, session_id, &drop_spans);
     }
+}
+
+#[tokio::test]
+async fn dropping_a_request_cancels_its_background_search() {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let search = Arc::clone(&cancelled);
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let request = tokio::spawn(async move {
+        let _watchdog =
+            DeadlineWatchdog::arm(Instant::now() + DEFAULT_EXPLORE_DEADLINE, None, cancelled);
+        ready.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    started.await.unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert!(search.load(Ordering::Relaxed));
 }

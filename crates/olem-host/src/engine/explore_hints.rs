@@ -1,6 +1,7 @@
-use super::explore::{ExploreDocuments, ExploreFallbackBudget};
+use super::explore::{ExploreDocument, ExploreDocuments};
 use super::*;
-use olem_proto::MatchScope;
+use crate::followup::is_real_slice;
+use olem_proto::{MatchScope, SymbolEntry};
 
 const SCOPE_MAX_MATCHES: usize = 20;
 const SCOPE_MAX_FILES: usize = 6;
@@ -23,58 +24,25 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn collect_ident_tokens(haystack: &str, min_len: usize) -> HashSet<&str> {
-    let bytes = haystack.as_bytes();
-    let mut out = HashSet::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if is_ident_byte(bytes[i]) {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && is_ident_byte(bytes[i]) {
-                i += 1;
-            }
-            if i - start >= min_len {
-                out.insert(&haystack[start..i]);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
+fn collect_ident_tokens(text: &str, min_len: usize) -> HashSet<&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|token| !token.is_empty() && token.len() >= min_len)
+        .collect()
 }
 
-fn collect_any_call_tokens(haystack: &str, min_len: usize) -> HashSet<&str> {
-    let bytes = haystack.as_bytes();
-    let mut out = HashSet::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && is_ident_byte(bytes[i]) {
-                i += 1;
-            }
-            let tok = &haystack[start..i];
-            if tok.len() >= min_len
+fn collect_any_call_tokens(text: &str, min_len: usize) -> HashSet<&str> {
+    crate::followup::identifier_contexts(text)
+        .filter_map(|(_, token, after)| {
+            let after = after.trim_start_matches([' ', '\t']);
+            (token.len() >= min_len
                 && !matches!(
-                    tok,
+                    token,
                     "Some" | "None" | "format" | "vec" | "json" | "match" | "while" | "return"
                 )
-            {
-                let mut j = i;
-                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                    j += 1;
-                }
-                if bytes.get(j) == Some(&b'(') || bytes[j..].starts_with(b"::<") {
-                    out.insert(tok);
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
+                && (after.starts_with('(') || after.starts_with("::<")))
+            .then_some(token)
+        })
+        .collect()
 }
 
 fn collect_called_ident_tokens<'a>(
@@ -294,7 +262,7 @@ fn extract_wrapper_note_slice(note_text: &str) -> Option<(&str, usize, usize)> {
         let span = at_range.strip_suffix(")]")?;
         let (s_str, e_str) = span.split_once('-')?;
         let (s, e) = (s_str.parse::<usize>().ok()?, e_str.parse::<usize>().ok()?);
-        if s > 0 && e >= s && e - s + 1 <= DECISIVE_DEF_MAX_LINES {
+        if s > 0 && e >= s && e - s < DECISIVE_DEF_MAX_LINES {
             return Some((path, s, e));
         }
         return None;
@@ -303,10 +271,7 @@ fn extract_wrapper_note_slice(note_text: &str) -> Option<(&str, usize, usize)> {
     let span = last_paren.strip_suffix(")]")?;
     let (s_str, e_str) = span.split_once('-')?;
     let (s, e) = (s_str.parse::<usize>().ok()?, e_str.parse::<usize>().ok()?);
-    if s > 0
-        && e >= s
-        && (DECISIVE_DEF_MIN_LINES..=DECISIVE_DEF_MAX_LINES).contains(&(e - s + 1))
-    {
+    if s > 0 && e >= s && (DECISIVE_DEF_MIN_LINES..=DECISIVE_DEF_MAX_LINES).contains(&(e - s + 1)) {
         return Some((path, s, e));
     }
     None
@@ -387,50 +352,40 @@ fn scope_eligible(item: &ExploreResultItem) -> bool {
             <= SCOPE_MAX_FILES
 }
 
-fn restricted_query_label(q: &ExploreQuery) -> Option<(ExploreQuery, String)> {
-    let (path, glob) = match q {
-        ExploreQuery::Lexical { path, glob, .. }
-        | ExploreQuery::Regex { path, glob, .. }
-        | ExploreQuery::Ast { path, glob, .. } => (path, glob),
+pub(super) fn widen_query(mut query: ExploreQuery) -> Option<(ExploreQuery, String)> {
+    let (path, glob, max_results) = match &mut query {
+        ExploreQuery::Lexical {
+            path,
+            glob,
+            max_results,
+            ..
+        }
+        | ExploreQuery::Regex {
+            path,
+            glob,
+            max_results,
+            ..
+        }
+        | ExploreQuery::Ast {
+            path,
+            glob,
+            max_results,
+            ..
+        } => (path, glob, max_results),
         _ => return None,
     };
-    let path_label = path.as_deref().filter(|p| !matches!(*p, "" | "." | "./"));
-    let glob_label = glob.as_deref().filter(|g| !g.is_empty());
-    if path_label.is_none() && glob_label.is_none() {
-        return None;
-    }
     let mut parts = Vec::new();
-    if let Some(p) = path_label {
+    if let Some(p) = path
+        .take()
+        .filter(|p| !matches!(p.as_str(), "" | "." | "./"))
+    {
         parts.push(format!("path=\"{p}\""));
     }
-    if let Some(g) = glob_label {
+    if let Some(g) = glob.take().filter(|g| !g.is_empty()) {
         parts.push(format!("glob=\"{g}\""));
     }
-    let mut widened = q.clone();
-    if let ExploreQuery::Lexical {
-        path,
-        glob,
-        max_results,
-        ..
-    }
-    | ExploreQuery::Regex {
-        path,
-        glob,
-        max_results,
-        ..
-    }
-    | ExploreQuery::Ast {
-        path,
-        glob,
-        max_results,
-        ..
-    } = &mut widened
-    {
-        *path = None;
-        *glob = None;
-        *max_results = Some(WIDEN_MAX_RESULTS);
-    }
-    Some((widened, parts.join(" ")))
+    *max_results = Some(WIDEN_MAX_RESULTS);
+    (!parts.is_empty()).then(|| (query, parts.join(" ")))
 }
 
 fn small_definition_source(lines: &[&str]) -> Option<String> {
@@ -640,25 +595,12 @@ pub(super) fn collect_decisive_match_slice_specs(
         let Some(mut ranges) = by_path.remove(&path) else {
             continue;
         };
-        ranges.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::new();
+        super::explore::merge_ranges(&mut ranges, 6, DECISIVE_DEF_MAX_LINES);
         for (s, e) in ranges {
-            if let Some(last) = merged.last_mut()
-                && s <= last.1.saturating_add(6)
-                && e.max(last.1).saturating_sub(last.0) <= DECISIVE_DEF_MAX_LINES
-            {
-                last.1 = last.1.max(e);
-            } else {
-                merged.push((s, e));
-            }
-        }
-        for (s, e) in merged {
             specs.push(SliceRequest {
                 path: path.clone(),
                 start_line: Some(s),
                 end_line: Some(e),
-                symbol: None,
-                fresh: false,
                 ..Default::default()
             });
             if specs.len() >= 5 {
@@ -669,583 +611,382 @@ pub(super) fn collect_decisive_match_slice_specs(
     specs
 }
 
+fn append_referenced_symbols(s: &mut FileSliceResult, doc: &ExploreDocument) {
+    let content_idents = collect_ident_tokens(&s.content, 4);
+    let called_idents = collect_any_call_tokens(&s.content, 4);
+    let (mut spans, mut larger_ptrs, mut larger_bytes, mut seen) =
+        (Vec::new(), Vec::new(), 0usize, HashSet::new());
+    for sym in &doc.outline.get().unwrap().symbols {
+        if spans.len() >= 3 && larger_ptrs.len() >= 4 {
+            break;
+        }
+        let span_lines = sym.end_line.saturating_sub(sym.start_line) + 1;
+        let short = sym
+            .name
+            .rsplit_once("::")
+            .map_or(sym.name.as_str(), |(_, leaf)| leaf);
+        let identifier = content_idents.contains(short);
+        let called = called_idents.contains(short);
+        if !identifier && !called {
+            continue;
+        }
+        let requires_call = matches!(sym.kind.as_str(), "fn" | "function" | "method" | "def")
+            || sym.name.contains("::")
+            || sym.name.contains('.');
+        if is_declaration_kind(&sym.kind)
+            || is_container_only_kind(&sym.kind)
+            || !(sym.end_line < s.start_line || sym.start_line > s.end_line)
+            || !seen.insert(short)
+            || !(if requires_call { called } else { identifier })
+        {
+            continue;
+        }
+        if span_lines <= SMALL_DEF_INLINE_MAX_LINES {
+            if spans.len() < 3 {
+                spans.push(sym);
+            }
+        } else if larger_ptrs.len() < 4 {
+            let ptr = format!("{short} L{}-{}", sym.start_line, sym.end_line);
+            let sep = if larger_ptrs.is_empty() { 0 } else { 2 };
+            if larger_bytes + sep + ptr.len() <= 140 {
+                larger_bytes += sep + ptr.len();
+                larger_ptrs.push(ptr);
+            }
+        }
+    }
+
+    let mut footer = String::new();
+    for sym in spans {
+        let line = compact_source(doc, sym);
+        if line.is_empty() || line.len() > 180 {
+            continue;
+        }
+        let entry = format!("\n  L{}: {}", sym.start_line, redact_secrets(&line).0);
+        if footer.len() + entry.len() > 380 {
+            break;
+        }
+        footer.push_str(&entry);
+    }
+    if !footer.is_empty() {
+        s.content.push_str("\n[same-file defs referenced above]");
+        s.content.push_str(&footer);
+    }
+    if !larger_ptrs.is_empty() {
+        s.content.push_str(&format!(
+            "\n[same-file symbols referenced above: {}]",
+            larger_ptrs.join(", ")
+        ));
+    }
+}
+
+fn compact_source(doc: &ExploreDocument, symbol: &SymbolEntry) -> String {
+    (symbol.start_line.saturating_sub(1)..symbol.end_line.min(doc.line_count()))
+        .filter_map(|line| doc.line(line))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn leaf(name: &str) -> &str {
+    name.rsplit("::")
+        .next()
+        .unwrap()
+        .rsplit('.')
+        .next()
+        .unwrap()
+}
+
+fn target_range(doc: &ExploreDocument, text: &str, sym: &SymbolEntry) -> String {
+    let (start, end) = (sym.start_line, sym.end_line);
+    let mut label = format!("L{start}-{end}");
+    if let Some((param, first, last, hits)) = find_wrapper_param_span(doc, text, start, end) {
+        let uses = if last.saturating_sub(first) < DECISIVE_DEF_MAX_LINES {
+            format!("L{first}-{last}")
+        } else {
+            hits.iter()
+                .map(|line| format!("L{line}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        label.push_str(&format!("; uses '{param}' at {uses}"));
+    }
+    label
+}
+
+fn callee_notes(
+    doc: &ExploreDocument,
+    path: &str,
+    caller: &MatchScope,
+    text: &str,
+    item: usize,
+    notes: &mut Vec<(usize, String)>,
+) {
+    let name = &caller.name;
+    let (line, end) = (caller.start_line, caller.end_line);
+    let caller_leaf = leaf(name);
+    let calls = collect_called_ident_tokens(text, caller_leaf, 4);
+    if calls.is_empty() {
+        return;
+    }
+    let symbols = &doc.outline.get().unwrap().symbols;
+    let eligible = |s: &SymbolEntry| {
+        !is_declaration_kind(&s.kind)
+            && !is_container_only_kind(&s.kind)
+            && s.end_line >= s.start_line
+            && (s.end_line < line || end < s.start_line)
+            && leaf(&s.name) != caller_leaf
+    };
+    let mut seen = HashSet::new();
+    for callee in symbols
+        .iter()
+        .filter(|s| {
+            let short = leaf(&s.name);
+            calls.contains(short) && eligible(s) && seen.insert(short)
+        })
+        .take(calls.len().min(2))
+    {
+        if notes.len() == 3 {
+            break;
+        }
+        let (start, stop) = (callee.start_line, callee.end_line);
+        let mut kind = "callee";
+        let target = if stop - start < SMALL_DEF_INLINE_MAX_LINES {
+            let raw = compact_source(doc, callee);
+            let safe = redact_secrets(&raw).0;
+            let preview = match safe.char_indices().nth(110) {
+                Some((cut, _)) => format!("{}…", &safe[..cut]),
+                None => safe,
+            };
+            let mut display = format!("{} (L{start}-{stop}: `{preview}`)", callee.name);
+            let next_calls = collect_called_ident_tokens(&raw, leaf(&callee.name), 4);
+            if !next_calls.is_empty()
+                && let Some(next) = symbols.iter().find(|s| {
+                    next_calls.contains(leaf(&s.name))
+                        && eligible(s)
+                        && (s.end_line < start || stop < s.start_line)
+                })
+            {
+                kind = "wrapper";
+                display.push_str(&format!(
+                    " -> {} ({})",
+                    next.name,
+                    target_range(doc, text, next)
+                ));
+            }
+            display
+        } else {
+            format!("{} ({})", callee.name, target_range(doc, text, callee))
+        };
+        let note = format!("[same-file {kind} in {path}: {name} (L{line}-{end}) -> {target}]");
+        if !notes.iter().any(|(_, prior)| *prior == note) {
+            notes.push((item, note));
+        }
+    }
+}
+
+fn annotate_matches(
+    item: usize,
+    matches: &mut [SearchMatch],
+    sources: &HashMap<String, Arc<ExploreDocument>>,
+    notes: &mut Vec<(usize, String)>,
+) {
+    let allow_small = matches.len() <= SMALL_DEF_INLINE_MAX_MATCHES;
+    let mut groups = HashSet::new();
+    for m in matches {
+        let Some(doc) = sources.get(&m.path) else {
+            m.scope = None;
+            continue;
+        };
+        m.scope = pick_tightest_scope(doc.outline.get().unwrap(), |s| {
+            s.start_line <= m.line && m.line <= s.end_line
+        });
+        let Some(scope) = &m.scope else { continue };
+        if m.line != scope.start_line {
+            let key = (&m.path, scope.name.clone(), scope.start_line);
+            if groups.len() < SCOPE_MAX_GROUPS {
+                groups.insert(key);
+            } else if !groups.contains(&key) {
+                m.scope = None;
+            }
+            continue;
+        }
+        let small = paren_delta(&m.text) <= 0;
+        if small
+            && !(allow_small
+                && (2..=SMALL_DEF_INLINE_MAX_LINES)
+                    .contains(&(scope.end_line - scope.start_line + 1)))
+        {
+            continue;
+        }
+        let from = m.line.saturating_sub(1);
+        let limit = if small {
+            SMALL_DEF_INLINE_MAX_LINES
+        } else {
+            SIGNATURE_MAX_LINES
+        };
+        let to = scope.end_line.min(doc.line_count()).min(from + limit);
+        let lines: Vec<_> = (from..to).filter_map(|i| doc.line(i)).collect();
+        let text = if small {
+            small_definition_source(&lines)
+        } else {
+            join_multiline_signature(&lines)
+        };
+        if let Some(text) = text {
+            if small && notes.len() < 3 {
+                callee_notes(doc, &m.path, scope, &text, item, notes);
+            }
+            m.text = redact_secrets(&text).0;
+        }
+    }
+}
+
 impl OlemEngine {
+    async fn scope_documents(
+        &self,
+        paths: Vec<String>,
+        documents: &Arc<ExploreDocuments>,
+    ) -> Result<HashMap<String, Arc<ExploreDocument>>> {
+        let (outlines, ..) = self.outline_documents(&paths, documents, true).await?;
+        Ok(outlines.into_iter().collect())
+    }
+
     pub(super) async fn annotate_match_scopes(
         &self,
-        _root: &Path,
-        results: &mut Vec<ExploreResultItem>,
+        mut results: Vec<ExploreResultItem>,
         documents: &Arc<ExploreDocuments>,
-    ) {
-        let paths: Vec<String> = results
-            .iter()
-            .filter(|i| scope_eligible(i))
-            .filter_map(|i| match i {
-                ExploreResultItem::Matches { matches, .. } => Some(matches),
-                _ => None,
-            })
-            .flatten()
-            .map(|m| m.path.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+    ) -> Result<Vec<ExploreResultItem>> {
+        let mut paths = BTreeSet::new();
+        for item in &results {
+            if let ExploreResultItem::Matches { matches, .. } = item
+                && scope_eligible(item)
+            {
+                paths.extend(matches.iter().map(|m| m.path.clone()));
+            }
+        }
         if paths.is_empty() {
-            return;
+            return Ok(results);
         }
-        let Ok((outlines, _)) = self.resolve_cached_outlines(&paths, documents, true).await else {
-            return;
-        };
-        let by_path: HashMap<&str, &FileOutline> =
-            outlines.iter().map(|o| (o.path.as_str(), o)).collect();
-
-        let mut sig_jobs = Vec::new();
-        for (item_idx, item) in results.iter_mut().enumerate() {
-            if !scope_eligible(item) {
-                continue;
-            }
-            let ExploreResultItem::Matches { matches, .. } = item else {
-                continue;
-            };
-            let allow_small = matches.len() <= SMALL_DEF_INLINE_MAX_MATCHES;
-            for m in matches.iter_mut() {
-                m.scope = by_path.get(m.path.as_str()).and_then(|o| {
-                    pick_tightest_scope(o, |s| s.start_line <= m.line && m.line <= s.end_line)
-                });
-            }
-            let mut allowed_groups: HashSet<(String, String, usize)> = HashSet::new();
-            for m in matches.iter_mut() {
-                let keep = match m.scope.as_ref() {
-                    Some(s) if m.line != s.start_line => {
-                        let gkey = (m.path.clone(), s.name.clone(), s.start_line);
-                        if allowed_groups.contains(&gkey) {
-                            true
-                        } else if allowed_groups.len() < SCOPE_MAX_GROUPS {
-                            allowed_groups.insert(gkey);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    _ => true,
-                };
-                if !keep {
-                    m.scope = None;
-                }
-            }
-            for (match_idx, m) in matches.iter().enumerate() {
-                let Some(sc) = m.scope.as_ref().filter(|s| s.start_line == m.line) else {
-                    continue;
-                };
-                if paren_delta(&m.text) > 0 {
-                    sig_jobs.push((
-                        item_idx,
-                        match_idx,
-                        m.path.clone(),
-                        m.line,
-                        sc.end_line,
-                        false,
-                        sc.name.clone(),
-                    ));
-                } else if allow_small
-                    && (2..=SMALL_DEF_INLINE_MAX_LINES)
-                        .contains(&(sc.end_line.saturating_sub(sc.start_line) + 1))
-                {
-                    sig_jobs.push((
-                        item_idx,
-                        match_idx,
-                        m.path.clone(),
-                        m.line,
-                        sc.end_line,
-                        true,
-                        sc.name.clone(),
-                    ));
-                }
-            }
-        }
-        if sig_jobs.is_empty() {
-            return;
-        }
-        let mut outline_syms: HashMap<String, Vec<(String, String, usize, usize)>> = HashMap::new();
-        if sig_jobs.iter().any(|j| j.5) {
-            for o in &outlines {
-                let syms: Vec<(String, String, usize, usize)> = o
-                    .symbols
-                    .iter()
-                    .filter(|s| {
-                        !is_declaration_kind(&s.kind)
-                            && !is_container_only_kind(&s.kind)
-                            && s.end_line >= s.start_line
-                    })
-                    .map(|s| {
-                        let short = s
-                            .name
-                            .rsplit("::")
-                            .next()
-                            .unwrap_or(&s.name)
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or(&s.name)
-                            .to_string();
-                        (s.name.clone(), short, s.start_line, s.end_line)
-                    })
-                    .collect();
-                if !syms.is_empty() {
-                    outline_syms.insert(o.path.clone(), syms);
-                }
-            }
-        }
-        let docs = Arc::clone(documents);
-        let Ok((patches, wrapper_notes)) = self
-            .run_explore_blocking(documents, move || {
-                let mut patches = Vec::with_capacity(sig_jobs.len());
-                let mut wrapper_notes: Vec<(usize, String)> = Vec::new();
-                let mut seen_notes: HashSet<String> = HashSet::new();
-                for (item_idx, match_idx, path, line, end_line, is_small, sc_name) in sig_jobs {
-                    if docs.check_cancelled().is_err() {
-                        break;
-                    }
-                    let Ok(doc) = docs.get(Path::new(&path)) else {
-                        continue;
-                    };
-                    let from = line.saturating_sub(1);
-                    let to = end_line.min(doc.line_count()).min(
-                        from + if is_small {
-                            SMALL_DEF_INLINE_MAX_LINES
-                        } else {
-                            SIGNATURE_MAX_LINES
-                        },
-                    );
-                    if from >= to {
-                        continue;
-                    }
-                    let window: Vec<&str> = (from..to).filter_map(|i| doc.line(i)).collect();
-                    let collapsed = if is_small {
-                        small_definition_source(&window)
-                    } else {
-                        join_multiline_signature(&window)
-                    };
-                    if let Some(text) = collapsed {
-                        if is_small
-                            && wrapper_notes.len() < 3
-                            && let Some(syms) = outline_syms.get(&path)
-                        {
-                            let sc_leaf = sc_name
-                                .rsplit("::")
-                                .next()
-                                .unwrap_or(&sc_name)
-                                .rsplit('.')
-                                .next()
-                                .unwrap_or(&sc_name);
-                            let idents = collect_called_ident_tokens(&text, sc_leaf, 4);
-                            let mut hop1_seen: HashSet<&str> = HashSet::new();
-                            let mut hop1_count = 0usize;
-                            let format_target_range = |t_start: usize, t_end: usize| -> String {
-                                if let Some((param, s_start, s_end, hits)) =
-                                    find_wrapper_param_span(&doc, &text, t_start, t_end)
-                                {
-                                    if s_end.saturating_sub(s_start) + 1 <= DECISIVE_DEF_MAX_LINES {
-                                        return format!(
-                                            "L{t_start}-{t_end}; uses '{param}' at L{s_start}-{s_end}"
-                                        );
-                                    }
-                                    let list = hits
-                                        .iter()
-                                        .map(|h| format!("L{h}"))
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    return format!("L{t_start}-{t_end}; uses '{param}' at {list}");
-                                }
-                                format!("L{t_start}-{t_end}")
-                            };
-                            for (c_full, c_short, c_start, c_end) in syms {
-                                if hop1_count >= 2 || wrapper_notes.len() >= 3 {
-                                    break;
-                                }
-                                if c_short.len() < 4
-                                    || c_short == sc_leaf
-                                    || c_full == &sc_name
-                                    || (*c_start <= end_line && *c_end >= line)
-                                    || !idents.contains(c_short.as_str())
-                                    || !hop1_seen.insert(c_short.as_str())
-                                {
-                                    continue;
-                                }
-                                hop1_count += 1;
-                                let c_lines = c_end.saturating_sub(*c_start) + 1;
-                                let note = if c_lines <= SMALL_DEF_INLINE_MAX_LINES {
-                                    let cf = c_start.saturating_sub(1);
-                                    let ct = (*c_end).min(doc.line_count());
-                                    let c_raw = (cf..ct)
-                                        .filter_map(|i| doc.line(i))
-                                        .map(str::trim)
-                                        .filter(|l| !l.is_empty())
-                                        .collect::<Vec<_>>()
-                                        .join(" ");
-                                    let c_safe = redact_secrets(&c_raw).0;
-                                    let preview = match c_safe.char_indices().nth(110) {
-                                        Some((cut, _)) => format!("{}…", &c_safe[..cut]),
-                                        None => c_safe.clone(),
-                                    };
-                                    let idents2 = collect_called_ident_tokens(&c_raw, c_short, 4);
-                                    let hop2 = syms.iter().find(|(c2_full, c2_short, c2_s, c2_e)| {
-                                        c2_short.len() >= 4
-                                            && c2_short != sc_leaf
-                                            && c2_short != c_short
-                                            && c2_full != &sc_name
-                                            && c2_full != c_full
-                                            && !(*c2_s <= end_line && *c2_e >= line)
-                                            && !(*c2_s <= *c_end && *c2_e >= *c_start)
-                                            && idents2.contains(c2_short.as_str())
-                                    });
-                                    if let Some((c2_full, _, c2_s, c2_e)) = hop2 {
-                                        let target_range = format_target_range(*c2_s, *c2_e);
-                                        format!(
-                                            "[same-file wrapper in {path}: {sc_name} (L{line}-{end_line}) -> {c_full} (L{c_start}-{c_end}: `{preview}`) -> {c2_full} ({target_range})]"
-                                        )
-                                    } else {
-                                        format!(
-                                            "[same-file callee in {path}: {sc_name} (L{line}-{end_line}) -> {c_full} (L{c_start}-{c_end}: `{preview}`)]"
-                                        )
-                                    }
-                                } else {
-                                    let target_range = format_target_range(*c_start, *c_end);
-                                    format!(
-                                        "[same-file callee in {path}: {sc_name} (L{line}-{end_line}) -> {c_full} ({target_range})]"
-                                    )
-                                };
-                                if seen_notes.insert(note.clone()) {
-                                    wrapper_notes.push((item_idx, note));
-                                }
-                            }
-                        }
-                        patches.push((item_idx, match_idx, redact_secrets(&text).0));
+        let sources = self
+            .scope_documents(paths.into_iter().collect(), documents)
+            .await?;
+        documents
+            .run(move |docs| {
+                let mut notes = Vec::new();
+                for (idx, item) in results.iter_mut().enumerate() {
+                    docs.check_cancelled()?;
+                    if scope_eligible(item)
+                        && let ExploreResultItem::Matches { matches, .. } = item
+                    {
+                        annotate_matches(idx, matches, &sources, &mut notes);
                     }
                 }
-                (patches, wrapper_notes)
+                for (idx, text) in notes.into_iter().rev() {
+                    results.insert(idx + 1, ExploreResultItem::Note { text });
+                }
+                Ok(results)
             })
             .await
-        else {
-            return;
-        };
-        for (item_idx, match_idx, new_text) in patches {
-            if let Some(ExploreResultItem::Matches { matches, .. }) = results.get_mut(item_idx)
-                && let Some(m) = matches.get_mut(match_idx)
-            {
-                m.text = new_text;
-            }
-        }
-        if !wrapper_notes.is_empty() {
-            let mut by_item: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-            for (item_idx, note) in wrapper_notes {
-                by_item.entry(item_idx).or_default().push(note);
-            }
-            for (item_idx, notes) in by_item.into_iter().rev() {
-                let insert_at = (item_idx + 1).min(results.len());
-                for (offset, text) in notes.into_iter().enumerate() {
-                    results.insert(insert_at + offset, ExploreResultItem::Note { text });
-                }
-            }
-        }
     }
 
     pub(super) async fn annotate_slice_scopes(
         &self,
-        _root: &Path,
         slices: &mut [FileSliceResult],
         documents: &Arc<ExploreDocuments>,
         include_micro_defs: bool,
-    ) {
-        let is_real = |s: &FileSliceResult| {
-            !s.cache_hit
-                && !s.content.is_empty()
-                && !s.content.starts_with("[Error]")
-                && !s.content.starts_with("[Redirect]")
-        };
-        let enclosing_ok = |s: &FileSliceResult| is_real(s) && s.start_line > 1;
+    ) -> Result<()> {
+        let enclosing_ok = |s: &FileSliceResult| is_real_slice(s) && s.start_line > 1;
         let micro_ok = |s: &FileSliceResult| {
-            include_micro_defs && is_real(s) && !(s.start_line == 1 && s.end_line >= s.total_lines)
+            include_micro_defs
+                && is_real_slice(s)
+                && !(s.start_line == 1 && s.end_line >= s.total_lines)
         };
         let mut paths = Vec::new();
         for s in slices.iter().filter(|s| enclosing_ok(s) || micro_ok(s)) {
-            if paths.len() < SLICE_SCOPE_MAX_FILES && !paths.contains(&s.path) {
+            if !paths.contains(&s.path) {
                 paths.push(s.path.clone());
+                if paths.len() == SLICE_SCOPE_MAX_FILES {
+                    break;
+                }
             }
         }
-        if paths.is_empty() {
-            return;
-        }
-        let Ok((outlines, _)) = self.resolve_cached_outlines(&paths, documents, true).await else {
-            return;
-        };
-        let by_path: HashMap<&str, &FileOutline> =
-            outlines.iter().map(|o| (o.path.as_str(), o)).collect();
-
-        let (mut micro_jobs, mut ptr_footers) = (Vec::new(), Vec::new());
-        for (slice_idx, s) in slices.iter_mut().enumerate() {
+        let sources = self.scope_documents(paths, documents).await?;
+        for s in slices {
+            let Some(doc) = sources.get(&s.path) else {
+                continue;
+            };
             if enclosing_ok(s) {
-                s.scope = by_path.get(s.path.as_str()).and_then(|o| {
-                    pick_tightest_scope(o, |sym| {
-                        !is_container_only_kind(&sym.kind)
-                            && sym.start_line < s.start_line
-                            && sym.end_line >= s.end_line
-                            && sym.end_line >= s.start_line + 3
-                    })
+                s.scope = pick_tightest_scope(doc.outline.get().unwrap(), |sym| {
+                    !is_container_only_kind(&sym.kind)
+                        && sym.start_line < s.start_line
+                        && sym.end_line >= s.end_line
+                        && sym.end_line >= s.start_line + 3
                 });
             }
-            if micro_ok(s)
-                && let Some(outline) = by_path.get(s.path.as_str())
-            {
-                let content_idents = collect_ident_tokens(&s.content, 4);
-                let called_idents = collect_any_call_tokens(&s.content, 4);
-                let (mut spans, mut larger_ptrs, mut larger_bytes, mut seen) =
-                    (Vec::new(), Vec::new(), 0usize, HashSet::new());
-                for sym in &outline.symbols {
-                    if spans.len() >= 3 && larger_ptrs.len() >= 4 {
-                        break;
-                    }
-                    let span_lines = sym.end_line.saturating_sub(sym.start_line) + 1;
-                    let short = sym.name.rsplit("::").next().unwrap_or(&sym.name);
-                    let requires_call = matches!(
-                        sym.kind.as_str(),
-                        "fn" | "function" | "method" | "def"
-                    ) || sym.name.contains("::")
-                        || sym.name.contains('.');
-                    let referenced = if requires_call {
-                        called_idents.contains(short)
-                    } else {
-                        content_idents.contains(short)
-                    };
-                    if is_declaration_kind(&sym.kind)
-                        || is_container_only_kind(&sym.kind)
-                        || span_lines == 0
-                        || !(sym.end_line < s.start_line || sym.start_line > s.end_line)
-                        || short.len() < 4
-                        || !seen.insert(short)
-                        || !referenced
-                    {
-                        continue;
-                    }
-                    if span_lines <= SMALL_DEF_INLINE_MAX_LINES {
-                        if spans.len() < 3 {
-                            spans.push((sym.start_line, sym.end_line));
-                        }
-                    } else if larger_ptrs.len() < 4 {
-                        let ptr = format!("{short} L{}-{}", sym.start_line, sym.end_line);
-                        let sep = if larger_ptrs.is_empty() { 0 } else { 2 };
-                        if larger_bytes + sep + ptr.len() <= 140 {
-                            larger_bytes += sep + ptr.len();
-                            larger_ptrs.push(ptr);
-                        }
-                    }
-                }
-                if !spans.is_empty() {
-                    micro_jobs.push((slice_idx, s.path.clone(), spans));
-                }
-                if !larger_ptrs.is_empty() {
-                    ptr_footers.push((
-                        slice_idx,
-                        format!(
-                            "\n[same-file symbols referenced above: {}]",
-                            larger_ptrs.join(", ")
-                        ),
-                    ));
-                }
+            if micro_ok(s) {
+                append_referenced_symbols(s, doc);
             }
         }
-        let mut all_footers = Vec::new();
-        if !micro_jobs.is_empty() {
-            const LINE_MAX: usize = 180;
-            const FOOTER_MAX: usize = 380;
-            let build_footer = |doc: &super::explore::ExploreDocument,
-                                spans: &[(usize, usize)]|
-             -> Option<String> {
-                let (mut lines_out, mut used) = (Vec::new(), 0usize);
-                for &(start_l, end_l) in spans {
-                    let from = start_l.saturating_sub(1);
-                    let to = end_l
-                        .min(doc.line_count())
-                        .min(from + SMALL_DEF_INLINE_MAX_LINES);
-                    if from >= to {
-                        continue;
-                    }
-                    let joined = (from..to)
-                        .filter_map(|i| doc.line(i))
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    if joined.is_empty() || joined.len() > LINE_MAX {
-                        continue;
-                    }
-                    let entry = format!("  L{start_l}: {}", redact_secrets(&joined).0);
-                    if used + entry.len() + 1 > FOOTER_MAX {
-                        break;
-                    }
-                    used += entry.len() + 1;
-                    lines_out.push(entry);
+        Ok(())
+    }
+}
+
+pub(super) fn widen_note(
+    item: ExploreResultItem,
+    labels: &HashMap<usize, String>,
+) -> Option<(usize, ExploreResultItem)> {
+    let ExploreResultItem::Matches {
+        query_index,
+        total_matches,
+        count_truncated,
+        matches,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    if total_matches == 0
+        || total_matches > WIDEN_MAX_TOTAL
+        || count_truncated
+        || matches.is_empty()
+    {
+        return None;
+    }
+    let label = labels.get(&query_index)?;
+    let listed: Vec<String> = matches
+        .iter()
+        .take(WIDEN_LISTED_MATCHES)
+        .map(|m| format!("{}:{}", m.path, m.line))
+        .collect();
+    let more = total_matches.saturating_sub(listed.len());
+    let mut text = format!(
+        "[q#{query_index}: 0 matches under {label}; elsewhere: {}",
+        listed.join(", ")
+    );
+    if more > 0 {
+        text.push_str(&format!(" (+{more} more)"));
+    }
+    text.push(']');
+    if total_matches <= WIDEN_MAX_RESULTS {
+        for m in matches.iter().take(WIDEN_MAX_RESULTS) {
+            let snippet = m.text.trim();
+            let scope_tag = match m.scope.as_ref() {
+                Some(sc) if sc.start_line == m.line && sc.end_line > m.line => {
+                    format!(" [→L{}]", sc.end_line)
                 }
-                (!lines_out.is_empty()).then(|| {
+                Some(sc) if sc.start_line != m.line => {
                     format!(
-                        "\n[same-file defs referenced above]\n{}",
-                        lines_out.join("\n")
+                        " [in {} def L{}, L{}-{}]",
+                        sc.name, sc.start_line, sc.start_line, sc.end_line
                     )
-                })
+                }
+                _ => String::new(),
             };
-
-            let mut deferred_jobs = Vec::new();
-            for (slice_idx, path, spans) in micro_jobs {
-                if let Some(doc) = documents.get_cached(Path::new(&path)) {
-                    if let Some(f) = build_footer(&doc, &spans) {
-                        all_footers.push((slice_idx, f));
-                    }
-                } else {
-                    deferred_jobs.push((slice_idx, path, spans));
-                }
-            }
-            if !deferred_jobs.is_empty() {
-                let docs = Arc::clone(documents);
-                if let Ok(footers) = self
-                    .run_explore_blocking(documents, move || {
-                        let mut out = Vec::new();
-                        for (slice_idx, path, spans) in deferred_jobs {
-                            if docs.check_cancelled().is_err() {
-                                break;
-                            }
-                            let Ok(doc) = docs.get(Path::new(&path)) else {
-                                continue;
-                            };
-                            if let Some(f) = build_footer(&doc, &spans) {
-                                out.push((slice_idx, f));
-                            }
-                        }
-                        out
-                    })
-                    .await
-                {
-                    all_footers.extend(footers);
-                }
-            }
-        }
-        all_footers.extend(ptr_footers);
-        for (slice_idx, footer) in all_footers {
-            slices[slice_idx].content.push_str(&footer);
+            text.push_str(&format!(
+                "\n  {}:{}{}: {}",
+                m.path, m.line, scope_tag, snippet
+            ));
         }
     }
-
-    pub(super) async fn widen_zero_hit_queries(
-        &self,
-        root: &Path,
-        req_queries: &[ExploreQuery],
-        results: &[(usize, ExploreResultItem)],
-        documents: &Arc<ExploreDocuments>,
-        fallback_budget: &Arc<ExploreFallbackBudget>,
-    ) -> Vec<(usize, String)> {
-        let (mut widened, mut labels) = (Vec::new(), HashMap::new());
-        for (_, item) in results {
-            if let ExploreResultItem::Matches {
-                query_index,
-                total_matches: 0,
-                files,
-                matches,
-                ..
-            } = item
-                && files.is_empty()
-                && matches.is_empty()
-                && let Some((wq, label)) = req_queries
-                    .get(*query_index)
-                    .and_then(restricted_query_label)
-            {
-                widened.push((*query_index, wq));
-                labels.insert(*query_index, label);
-            }
-        }
-        if widened.is_empty() {
-            return Vec::new();
-        }
-        let Some(_fb_guard) = fallback_budget.try_acquire(documents) else {
-            return Vec::new();
-        };
-        let (root_owned, active_ref, scan_cancel) = (
-            root.to_path_buf(),
-            Arc::clone(&self.active_explore_scans),
-            documents.scan_cancel(),
-        );
-        let Ok(Ok(mut resp)) = self
-            .run_explore_blocking(documents, move || {
-                active_ref.fetch_add(1, Ordering::Relaxed);
-                let res = execute_explore_indexed_cancellable(
-                    &root_owned,
-                    &widened,
-                    scan_cancel.as_deref(),
-                );
-                active_ref.fetch_sub(1, Ordering::Relaxed);
-                res
-            })
-            .await
-        else {
-            return Vec::new();
-        };
-        self.annotate_match_scopes(root, &mut resp.results, documents)
-            .await;
-
-        let mut notes = Vec::new();
-        for item in resp.results {
-            let ExploreResultItem::Matches {
-                query_index,
-                total_matches,
-                count_truncated,
-                matches,
-                ..
-            } = item
-            else {
-                continue;
-            };
-            if total_matches == 0
-                || total_matches > WIDEN_MAX_TOTAL
-                || count_truncated
-                || matches.is_empty()
-            {
-                continue;
-            }
-            let Some(label) = labels.get(&query_index) else {
-                continue;
-            };
-            let listed: Vec<String> = matches
-                .iter()
-                .take(WIDEN_LISTED_MATCHES)
-                .map(|m| format!("{}:{}", m.path, m.line))
-                .collect();
-            let more = total_matches.saturating_sub(listed.len());
-            let mut text = format!(
-                "[q#{query_index}: 0 matches under {label}; elsewhere: {}",
-                listed.join(", ")
-            );
-            if more > 0 {
-                text.push_str(&format!(" (+{more} more)"));
-            }
-            text.push(']');
-            if total_matches <= WIDEN_MAX_RESULTS {
-                for m in matches.iter().take(WIDEN_MAX_RESULTS) {
-                    let snippet = redact_secrets(m.text.trim()).0;
-                    let scope_tag = match m.scope.as_ref() {
-                        Some(sc) if sc.start_line == m.line && sc.end_line > m.line => {
-                            format!(" [→L{}]", sc.end_line)
-                        }
-                        Some(sc) if sc.start_line != m.line => {
-                            format!(
-                                " [in {} def L{}, L{}-{}]",
-                                sc.name, sc.start_line, sc.start_line, sc.end_line
-                            )
-                        }
-                        _ => String::new(),
-                    };
-                    text.push_str(&format!(
-                        "\n  {}:{}{}: {}",
-                        m.path, m.line, scope_tag, snippet
-                    ));
-                }
-            }
-            notes.push((query_index, text));
-        }
-        notes
-    }
+    Some((query_index, ExploreResultItem::Note { text }))
 }

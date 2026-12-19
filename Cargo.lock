@@ -592,7 +592,6 @@ version = "0.1.12"
 dependencies = [
  "anyhow",
  "blake3",
- "memchr",
  "olem-edit",
  "olem-firewall",
  "olem-graph",

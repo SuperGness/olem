@@ -26,32 +26,40 @@ fn parse_op_rec(op_id: &str, raw: Option<&str>) -> Result<Option<PersistedOpReco
     Ok(Some(record))
 }
 
-fn prefer_db_record(db: &PersistedOpRecord, seed: &PersistedOpRecord) -> bool {
-    is_record_newer(db, seed)
-        || (!seed.receipt_persisted
-            && (db.verify_attempt, db.state_seq) >= (seed.verify_attempt, seed.state_seq))
-}
-
-fn merge_seed_and_db(
-    op_id: &str,
-    seed: Option<PersistedOpRecord>,
-    current_raw: Option<&str>,
-) -> Result<Option<PersistedOpRecord>> {
-    let database = parse_op_rec(op_id, current_raw)?;
-    Ok(match (seed, database) {
-        (Some(local), Some(stored)) if prefer_db_record(&stored, &local) => Some(stored),
+fn newest_receipt(
+    local: Option<PersistedOpRecord>,
+    stored: Option<PersistedOpRecord>,
+) -> Option<PersistedOpRecord> {
+    match (local, stored) {
+        (Some(local), Some(stored)) if stored.preferred_over(&local) => Some(stored),
         (local, stored) => local.or(stored),
-    })
+    }
 }
 
-fn is_terminal_verify_status(status: VerifyStatus) -> bool {
-    matches!(
-        status,
-        VerifyStatus::Passed
-            | VerifyStatus::Failed
-            | VerifyStatus::UncoveredZeroTests
-            | VerifyStatus::TaintedByConcurrentEdit
-    )
+impl PersistedOpRecord {
+    fn replay_conflict(&self, root: &Path, fingerprint: &str) -> Option<String> {
+        let id = &self.op_id;
+        let same_edits = self.edits_fingerprint == fingerprint;
+        if olem_proto::normalize_canon_path(&self.worktree_root) != root {
+            let reason = if same_edits {
+                format!("(requested '{}')", root.display())
+            } else {
+                "with a different edits payload".to_owned()
+            };
+            return Some(format!(
+                "op_id '{id}' is already bound to worktree '{}' {reason}; use a distinct op_id",
+                self.worktree_root.display()
+            ));
+        }
+        if !same_edits {
+            return Some(format!(
+                "op_id '{id}' is already bound to a different edits payload; use a distinct op_id for new edits"
+            ));
+        }
+        (self.response.wrote_files() && !disk_matches_post_apply_hashes(root, &self.post_apply_hashes)).then(|| format!(
+            "op_id '{id}' already committed, but the files changed or are unreadable. Check `olem status --op {id}` and re-read the files before submitting new edits"
+        ))
+    }
 }
 
 fn clear_active_verify_owner(rec: &mut PersistedOpRecord) {
@@ -84,28 +92,17 @@ fn apply_verify_result_to_record(
     rec.updated_at_secs = now_secs();
 }
 
-fn serialize_op_with_fp(
-    rec: &PersistedOpRecord,
-    db_missing: bool,
-    main_wt_root: &Path,
-    main_wt_id: &str,
-) -> Result<(String, Vec<(String, String)>)> {
-    let extra = if db_missing && !rec.edits_fingerprint.is_empty() {
-        let wt_id = if rec.worktree_root == main_wt_root {
-            main_wt_id.to_string()
-        } else {
-            discover_repo_fast(&rec.worktree_root).worktree_id
-        };
-        vec![(
-            format!("op_fp:{wt_id}:{}", rec.edits_fingerprint),
-            rec.op_id.clone(),
-        )]
-    } else {
-        vec![]
-    };
-    let json = serde_json::to_string(rec)
-        .map_err(|e| anyhow::anyhow!("failed to serialize operation recovery record: {e}"))?;
-    Ok((json, extra))
+enum VerifyWrite {
+    Missing,
+    Unchanged(PersistedOpRecord),
+    Saved(PersistedOpRecord),
+    Failed(anyhow::Error, Option<PersistedOpRecord>),
+}
+
+fn receipt_write_warning(op_id: &str, err: &anyhow::Error) -> String {
+    format!(
+        "edits committed durably on disk (op_id={op_id}), but failed to persist recovery receipt in SQLite: {err:#}; file changes are already applied"
+    )
 }
 
 fn check_apply_not_cancelled(cs: Option<&AtomicU8>) -> Result<()> {
@@ -130,13 +127,94 @@ fn enter_apply_commit_phase(cs: Option<&AtomicU8>, phase: &str) -> Result<()> {
     Ok(())
 }
 
+struct LockedJournals {
+    legacy: Option<(PathBuf, TxLock)>,
+    dir: PathBuf,
+    _lock: TxLock,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl LockedJournals {
+    fn dirs(&self) -> impl DoubleEndedIterator<Item = &Path> {
+        self.legacy
+            .iter()
+            .map(|(dir, _)| dir.as_path())
+            .chain(std::iter::once(self.dir.as_path()))
+    }
+}
+
 impl OlemEngine {
+    async fn lock_and_recover(
+        &self,
+        repo: &RepoIdentity,
+        cancel: Option<Arc<AtomicU8>>,
+    ) -> Result<(LockedJournals, Vec<String>)> {
+        let guard = Arc::clone(&self.tx_mutex).lock_owned().await;
+        check_apply_not_cancelled(cancel.as_deref())?;
+        let (lock_path, dir) = (repo.tx_lock_path(), repo.tx_dir());
+        let legacy = repo.existing_legacy_in_tree_olem_data_dir();
+        let (locked, notes) = olem_proto::spawn_blocking_with_disk_io(move || -> Result<_> {
+            let acquire = |path| -> Result<_> {
+                let lock = TxLock::acquire_cancellable(path, TX_LOCK_TIMEOUT, cancel.as_deref())?;
+                check_apply_not_cancelled(cancel.as_deref())?;
+                Ok(lock)
+            };
+            let current = acquire(lock_path)?;
+            let legacy = match legacy {
+                Some(base) => Some((base.join("tx"), acquire(base.join("tx.lock"))?)),
+                None => None,
+            };
+            let journals = LockedJournals {
+                legacy,
+                dir,
+                _lock: current,
+                _guard: guard,
+            };
+            let mut notes = Vec::new();
+            for dir in journals.dirs() {
+                notes.extend(recover_pending_journals(dir)?);
+            }
+            Ok((journals, notes))
+        })
+        .await??;
+        if locked.legacy.is_some() {
+            self.ensure_legacy_sqlite_ops_migrated(true).await?;
+        }
+        Ok((locked, notes))
+    }
+
+    pub async fn recover_journals_locked(&self) -> Result<Vec<String>> {
+        let (locked, notes) = self.lock_and_recover(&self.repo, None).await?;
+        for dir in locked.dirs() {
+            self.flush_committed_records(dir).await?;
+        }
+        Ok(notes)
+    }
+
     fn worktree_id_for(&self, wt_root: &Path) -> String {
         if wt_root == self.repo.worktree_root {
             self.repo.worktree_id.clone()
         } else {
             discover_repo_fast(wt_root).worktree_id
         }
+    }
+
+    fn serialize_op_with_fp(
+        &self,
+        rec: &PersistedOpRecord,
+        db_missing: bool,
+    ) -> Result<(String, Vec<(String, String)>)> {
+        let mut extra = Vec::new();
+        if db_missing && !rec.edits_fingerprint.is_empty() {
+            let wt = self.worktree_id_for(&rec.worktree_root);
+            extra.push((
+                format!("op_fp:{wt}:{}", rec.edits_fingerprint),
+                rec.op_id.clone(),
+            ));
+        }
+        let json = serde_json::to_string(rec)
+            .map_err(|e| anyhow::anyhow!("failed to serialize operation recovery record: {e}"))?;
+        Ok((json, extra))
     }
 
     async fn load_latest_op_locked(&self, op_id: &str) -> Result<Option<PersistedOpRecord>> {
@@ -167,17 +245,18 @@ impl OlemEngine {
     }
 
     pub(super) fn apply_orphaned_op_interruption(rec: &mut PersistedOpRecord) {
-        rec.state_seq = rec.state_seq.saturating_add(1);
-        clear_active_verify_owner(rec);
-        rec.verified_by_instance.clear();
-        rec.verified_env_fingerprint.clear();
-        rec.response.verify_status = VerifyStatus::InfraError;
-        rec.response.verify_report = None;
-        rec.response.error = Some(format!(
+        let error = format!(
             "verification for op_id={} was interrupted because the executing process stopped before completion; committed edits remain on disk",
             rec.op_id
-        ));
-        rec.updated_at_secs = now_secs();
+        );
+        apply_verify_result_to_record(
+            rec,
+            VerifyStatus::InfraError,
+            None,
+            Some(error),
+            String::new(),
+            String::new(),
+        );
     }
 
     pub(super) fn reconcile_orphaned_op_record(&self, rec: &mut PersistedOpRecord) -> bool {
@@ -188,17 +267,21 @@ impl OlemEngine {
         true
     }
 
-    pub(super) fn load_local_seed_op_record(
-        &self,
-        op_id: &str,
-    ) -> Result<Option<PersistedOpRecord>> {
-        let mem_rec = self.recent_ops.lock().by_id.get(op_id).cloned();
-        let tx_rec = read_tx_committed_record(&self.repo.tx_dir(), op_id)?;
-        Ok(match (mem_rec, tx_rec) {
-            (Some(m), Some(t)) => Some(if is_record_newer(&t, &m) { t } else { m }),
-            (Some(m), None) => Some(m),
-            (None, Some(t)) => Some(t),
-            (None, None) => None,
+    fn load_local_seed_op_record(&self, op_id: &str) -> Result<Option<PersistedOpRecord>> {
+        let local = self.recent_ops.lock().get(op_id);
+        let mut disk = read_tx_committed_record(&self.repo.tx_dir(), op_id)?;
+        if let Some((_, legacy)) = self.repo.existing_legacy_in_tree_tx_paths()
+            && let Some(record) = read_tx_committed_record(&legacy, op_id)?
+            && disk
+                .as_ref()
+                .is_none_or(|current| record.newer_than(current))
+        {
+            disk = Some(record);
+        }
+        Ok(match (local, disk) {
+            (Some(local), Some(disk)) if disk.newer_than(&local) => Some(disk),
+            (Some(local), _) => Some(Arc::unwrap_or_clone(local)),
+            (None, disk) => disk,
         })
     }
 
@@ -222,56 +305,37 @@ impl OlemEngine {
     }
 
     async fn load_latest_op_record(&self, op_id: &str) -> Result<Option<PersistedOpRecord>> {
-        self.ensure_legacy_sqlite_ops_migrated(false).await;
-        let mem_rec = self.recent_ops.lock().by_id.get(op_id).cloned();
-        // Backfill may unlink the journal after storing its receipt in SQLite.
-        let mut tx_rec = read_tx_committed_record(&self.repo.tx_dir(), op_id)?;
-        if let Some((_, legacy_tx_dir)) = self.repo.existing_legacy_in_tree_tx_paths()
-            && let Some(leg) = read_tx_committed_record(&legacy_tx_dir, op_id)?
-            && tx_rec.as_ref().is_none_or(|curr| is_record_newer(&leg, curr))
-        {
-            tx_rec = Some(leg);
-        }
-        let db_rec = self.read_sqlite_op_record(op_id).await?;
-
-        let mut from_external = false;
-        let mut best = mem_rec;
-        if let Some(t) = tx_rec
-            && best.as_ref().is_none_or(|curr| is_record_newer(&t, curr))
-        {
-            best = Some(t);
-            from_external = true;
-        }
-        if let Some(d) = db_rec
-            && best.as_ref().is_none_or(|curr| prefer_db_record(&d, curr))
-        {
-            best = Some(d);
-            from_external = true;
-        }
-        if from_external && let Some(ref chosen) = best {
-            self.recent_ops.lock().upsert(chosen.clone());
+        self.ensure_legacy_sqlite_ops_migrated(false).await?;
+        // Read journals before SQLite. Backfill unlinks them only after the commit.
+        let local = self.load_local_seed_op_record(op_id)?;
+        let stored = self.read_sqlite_op_record(op_id).await?;
+        let best = newest_receipt(local, stored);
+        if let Some(record) = &best {
+            let mut recent = self.recent_ops.lock();
+            if recent
+                .get(op_id)
+                .is_none_or(|old| record.preferred_over(&old))
+            {
+                recent.upsert(record.clone());
+            }
         }
         Ok(best)
     }
 
     async fn write_op_record_to_sqlite(
         &self,
-        rec: &PersistedOpRecord,
+        rec: &mut PersistedOpRecord,
         fp_key: Option<&str>,
     ) -> Result<KvWriteOutcome> {
-        let mut to_store = rec.clone();
-        to_store.receipt_persisted = true;
-        to_store.pending_persist_warning = None;
-        let json_s = serde_json::to_string(&to_store)
+        let json_s = serde_json::to_string(rec)
             .map_err(|e| anyhow::anyhow!("failed to serialize operation recovery record: {e}"))?;
-        let (rec_attempt, rec_seq, op_id) =
-            (to_store.verify_attempt, to_store.state_seq, to_store.op_id);
+        let (version, op_id) = (rec.version(), rec.op_id.clone());
         let fp_owned = fp_key.map(ToOwned::to_owned);
         let outcome = self
             .store
             .kv_mutate_immediate_try(format!("op:{op_id}"), move |current_raw| {
                 if let Some(existing) = parse_op_rec(&op_id, current_raw.as_deref())?
-                    && (existing.verify_attempt, existing.state_seq) >= (rec_attempt, rec_seq)
+                    && existing.version() >= version
                 {
                     return Ok(None);
                 }
@@ -279,15 +343,28 @@ impl OlemEngine {
                 Ok(Some((json_s, extra)))
             })
             .await?;
-        Ok(match outcome {
-            KvMutateTryOutcome::Committed(_) => KvWriteOutcome::Written,
-            KvMutateTryOutcome::DeferredBusy => KvWriteOutcome::DeferredBusy,
-        })
+        match outcome {
+            KvMutateTryOutcome::DeferredBusy => return Ok(KvWriteOutcome::DeferredBusy),
+            KvMutateTryOutcome::Committed(None) => {
+                // A concurrent writer already advanced this operation.
+                *rec = self
+                    .read_sqlite_op_record(&rec.op_id)
+                    .await?
+                    .with_context(|| {
+                        format!("receipt missing after write for op_id={}", rec.op_id)
+                    })?;
+            }
+            KvMutateTryOutcome::Committed(Some(_)) => {
+                rec.receipt_persisted = true;
+                rec.pending_persist_warning = None;
+            }
+        }
+        Ok(KvWriteOutcome::Written)
     }
 
     async fn write_op_record_preserving_newer_fp(
         &self,
-        rec: &PersistedOpRecord,
+        rec: &mut PersistedOpRecord,
         wt_worktree_id: &str,
     ) -> Result<KvWriteOutcome> {
         let fp_key = if rec.edits_fingerprint.is_empty() {
@@ -302,11 +379,10 @@ impl OlemEngine {
                 && let Some(other) = self.read_sqlite_op_record(&other_oid).await?
             {
                 let canon_rec = olem_proto::normalize_canon_path(&rec.worktree_root);
-                let rec_matches =
-                    disk_matches_post_apply_hashes(&canon_rec, &rec.post_apply_hashes);
-                let other_matches =
-                    disk_matches_post_apply_hashes(&canon_rec, &other.post_apply_hashes);
-                if !rec_matches && (other_matches || other.updated_at_secs > rec.updated_at_secs) {
+                if !disk_matches_post_apply_hashes(&canon_rec, &rec.post_apply_hashes)
+                    && (other.updated_at_secs > rec.updated_at_secs
+                        || disk_matches_post_apply_hashes(&canon_rec, &other.post_apply_hashes))
+                {
                     write_fp = false;
                 }
             }
@@ -339,24 +415,17 @@ impl OlemEngine {
                 }
                 let op_lock = eng.op_lock_for(&op_id);
                 let _op_guard = op_lock.lock().await;
-                let seed = match eng.load_local_seed_op_record(&op_id) {
+                let mut seed = match eng.load_local_seed_op_record(&op_id) {
                     Ok(Some(seed)) if !seed.receipt_persisted => seed,
                     Ok(_) => return,
                     Err(err) => return report(err),
                 };
                 match eng
-                    .write_op_record_preserving_newer_fp(&seed, &wt_worktree_id)
+                    .write_op_record_preserving_newer_fp(&mut seed, &wt_worktree_id)
                     .await
                 {
                     Ok(KvWriteOutcome::Written) => {
-                        let stored = match eng.read_sqlite_op_record(&op_id).await {
-                            Ok(Some(record)) => record,
-                            Ok(None) => {
-                                return report(anyhow::anyhow!("receipt missing after write"));
-                            }
-                            Err(err) => return report(err),
-                        };
-                        eng.recent_ops.lock().upsert(stored);
+                        eng.recent_ops.lock().upsert(seed);
                         drop(_op_guard);
                         remove_tx_committed_artifacts_locked(&eng.repo, &op_id);
                         return;
@@ -369,22 +438,23 @@ impl OlemEngine {
         });
     }
 
-    pub(super) async fn flush_committed_records(&self, tx_dir: &Path) -> Result<()> {
+    async fn flush_committed_records(&self, tx_dir: &Path) -> Result<()> {
         for (path, mut rec) in list_tx_committed_records(tx_dir)? {
             let op_lock = self.op_lock_for(&rec.op_id);
             let _op_guard = op_lock.lock().await;
             if let Some(d) = self.read_sqlite_op_record(&rec.op_id).await?
-                && (d.verify_attempt, d.state_seq) >= (rec.verify_attempt, rec.state_seq)
+                && d.version() >= rec.version()
             {
                 remove_committed_receipt(&path, &rec.op_id);
                 continue;
             }
             let wt_id = self.worktree_id_for(&rec.worktree_root);
-            match self.write_op_record_preserving_newer_fp(&rec, &wt_id).await {
+            match self
+                .write_op_record_preserving_newer_fp(&mut rec, &wt_id)
+                .await
+            {
                 Ok(KvWriteOutcome::Written) => {
                     remove_committed_receipt(&path, &rec.op_id);
-                    rec.receipt_persisted = true;
-                    rec.pending_persist_warning = None;
                     self.recent_ops.lock().upsert(rec);
                 }
                 Ok(KvWriteOutcome::DeferredBusy) => break,
@@ -398,54 +468,30 @@ impl OlemEngine {
         Ok(())
     }
 
-    pub(super) async fn backfill_unpersisted_op_record(
+    async fn backfill_unpersisted_op_record(
         &self,
         rec: &mut PersistedOpRecord,
         wt_worktree_id: &str,
     ) {
-        if rec.receipt_persisted {
-            remove_tx_committed_artifacts(&self.repo.tx_dir(), &rec.op_id);
-            if let Some((_, legacy_tx_dir)) = self.repo.existing_legacy_in_tree_tx_paths() {
-                remove_tx_committed_artifacts(&legacy_tx_dir, &rec.op_id);
-            }
-            return;
-        }
         let op_lock = self.op_lock_for(&rec.op_id);
         let _op_guard = op_lock.lock().await;
-        match self
+        if let Err(err) = self
             .write_op_record_preserving_newer_fp(rec, wt_worktree_id)
             .await
         {
-            Ok(KvWriteOutcome::Written) => {
-                remove_tx_committed_artifacts(&self.repo.tx_dir(), &rec.op_id);
-                if let Some((_, legacy_tx_dir)) = self.repo.existing_legacy_in_tree_tx_paths() {
-                    remove_tx_committed_artifacts(&legacy_tx_dir, &rec.op_id);
-                }
-                rec.receipt_persisted = true;
-                rec.pending_persist_warning = None;
-            }
-            Ok(KvWriteOutcome::DeferredBusy) => {
-                rec.receipt_persisted = false;
-                rec.pending_persist_warning = None;
-            }
-            Err(err) => {
-                rec.receipt_persisted = false;
-                rec.pending_persist_warning = Some(format!(
-                    "edits committed durably on disk (op_id={}), but failed to persist recovery receipt in SQLite: {err}; file changes are already applied",
-                    rec.op_id
-                ));
-            }
+            rec.pending_persist_warning = Some(receipt_write_warning(&rec.op_id, &err));
         }
         self.recent_ops.lock().upsert(rec.clone());
     }
 
-    pub(super) fn prepare_replayed_response(
+    fn prepare_replayed_response(
         &self,
         mut rec: PersistedOpRecord,
         verify_requested: bool,
     ) -> (String, ApplyResponse, BTreeMap<String, String>, bool) {
         let _ = self.reconcile_orphaned_op_record(&mut rec);
-        let mut resp = response_with_persist_warning(&rec);
+        let mut resp = rec.response;
+        resp.error = merge_optional_errors(resp.error, rec.pending_persist_warning.clone());
         if verify_requested {
             let same_instance = !rec.verified_by_instance.is_empty()
                 && rec.verified_by_instance == self.runtime_instance_id.as_ref();
@@ -454,7 +500,7 @@ impl OlemEngine {
             if !same_instance || !same_env {
                 resp.verify_status = VerifyStatus::NotRequested;
                 resp.verify_report = None;
-                resp.error = rec.pending_persist_warning.clone();
+                resp.error = rec.pending_persist_warning;
             }
         }
         (rec.op_id, resp, rec.post_apply_hashes, true)
@@ -487,7 +533,81 @@ impl OlemEngine {
             .1)
     }
 
-    pub(super) async fn apply_commit_only_inner(
+    async fn find_recent_edit(
+        &self,
+        journals: &LockedJournals,
+        repo: &RepoIdentity,
+        op_id: &str,
+        edits_fingerprint: &str,
+        scoped_fp_key: &str,
+        cancel: Option<&AtomicU8>,
+    ) -> Result<Option<PersistedOpRecord>> {
+        let now = now_secs();
+        let recent = |rec: &PersistedOpRecord| {
+            rec.edits_fingerprint == edits_fingerprint
+                && now.saturating_sub(rec.updated_at_secs) <= IDEMPOTENT_RETRY_WINDOW_SECS
+                && rec.response.wrote_files()
+        };
+        let root = &repo.worktree_root;
+        let same_root =
+            |rec: &PersistedOpRecord| olem_proto::normalize_canon_path(&rec.worktree_root) == *root;
+        let valid = |rec: &PersistedOpRecord| {
+            recent(rec)
+                && same_root(rec)
+                && disk_matches_post_apply_hashes(root, &rec.post_apply_hashes)
+        };
+        let candidates: Vec<_> = self
+            .recent_ops
+            .lock()
+            .records
+            .iter()
+            .rev()
+            .filter(|rec| recent(rec))
+            .cloned()
+            .collect();
+        for candidate in candidates {
+            if !same_root(&candidate) {
+                continue;
+            }
+            let rec = self
+                .load_latest_op_locked(&candidate.op_id)
+                .await?
+                .unwrap_or_else(|| Arc::unwrap_or_clone(candidate));
+            if valid(&rec) {
+                return Ok(Some(rec));
+            }
+        }
+        let mut last_id = None;
+        for key in [scoped_fp_key, &format!("op_fp:{edits_fingerprint}")] {
+            check_apply_not_cancelled(cancel)?;
+            if let Some(id) = self.read_sqlite_fingerprint(key, op_id).await?
+                && last_id.as_ref() != Some(&id)
+            {
+                if let Some(rec) = self.load_latest_op_locked(&id).await?.filter(&valid) {
+                    return Ok(Some(rec));
+                }
+                last_id = Some(id);
+            }
+        }
+        for dir in journals.dirs().rev() {
+            let mut best = None;
+            for (_, rec) in list_tx_committed_records(dir)? {
+                if best
+                    .as_ref()
+                    .is_none_or(|previous| rec.newer_than(previous))
+                    && valid(&rec)
+                {
+                    best = Some(rec);
+                }
+            }
+            if best.is_some() {
+                return Ok(best);
+            }
+        }
+        Ok(None)
+    }
+
+    async fn apply_commit_only_inner(
         &self,
         mut req: ApplyRequest,
         fault_boundary: Option<CommitFaultBoundary>,
@@ -502,7 +622,6 @@ impl OlemEngine {
         } else {
             discover_repo_fast(&canon_root)
         };
-        let (tx_dir, tx_lock_path) = (wt_repo.tx_dir(), wt_repo.tx_lock_path());
         let explicit_op_id = req.op_id.take().filter(|s| !s.trim().is_empty());
         let op_id = explicit_op_id.clone().unwrap_or_else(next_op_id);
         let edits_fingerprint = {
@@ -511,215 +630,64 @@ impl OlemEngine {
             hasher.finalize().to_hex().to_string()
         };
         let scoped_fp_key = format!("op_fp:{}:{edits_fingerprint}", wt_repo.worktree_id);
-        let legacy_fp_key = explicit_op_id
-            .is_none()
-            .then(|| format!("op_fp:{edits_fingerprint}"));
         let verify_requested = req.verify.is_some();
         let mut req_for_prepare = Some(req);
         let mut prepared = None;
 
         loop {
-            let _tx_guard = self.tx_mutex.lock().await;
-            check_apply_not_cancelled(cancel_state.as_deref())?;
-            let legacy_olem_dir = self.repo.existing_legacy_in_tree_olem_data_dir();
-            let has_legacy_olem = legacy_olem_dir.is_some();
-            let legacy_tx_dir_opt = legacy_olem_dir
-                .as_ref()
-                .map(|d| d.join("tx"))
-                .filter(|d| d.is_dir());
-            let (lock_path, tx_dir_rec, cancel_lock) =
-                (tx_lock_path.clone(), tx_dir.clone(), cancel_state.clone());
-            let os_tx_lock =
-                olem_proto::spawn_blocking_with_disk_io(move || -> Result<(TxLock, Option<TxLock>)> {
-                    let lock = TxLock::acquire_cancellable(
-                        &lock_path,
-                        TX_LOCK_TIMEOUT,
-                        cancel_lock.as_deref(),
-                    )?;
-                    check_apply_not_cancelled(cancel_lock.as_deref())?;
-                    let mut leg_lock_opt = None;
-                    if let Some(leg_olem) = legacy_olem_dir {
-                        let leg_lock = TxLock::acquire_cancellable(
-                            leg_olem.join("tx.lock"),
-                            TX_LOCK_TIMEOUT,
-                            cancel_lock.as_deref(),
-                        )?;
-                        check_apply_not_cancelled(cancel_lock.as_deref())?;
-                        let legacy_tx_dir = leg_olem.join("tx");
-                        if legacy_tx_dir.is_dir() {
-                            for note in recover_pending_journals(&legacy_tx_dir)? {
-                                olem_proto::log_daemon_event("warn", "apply_recovery", &note);
-                            }
-                        }
-                        leg_lock_opt = Some(leg_lock);
-                    }
-                    for note in recover_pending_journals(&tx_dir_rec)? {
-                        olem_proto::log_daemon_event("warn", "apply_recovery", &note);
-                    }
-                    Ok((lock, leg_lock_opt))
-                })
-                .await??;
-            if has_legacy_olem {
-                self.ensure_legacy_sqlite_ops_migrated(true).await;
+            let (journals, notes) = self
+                .lock_and_recover(&wt_repo, cancel_state.clone())
+                .await?;
+            for note in notes {
+                olem_proto::log_daemon_event("warn", "apply_recovery", &note);
             }
-            let now = now_secs();
-
-            // 1. Explicit `op_id` idempotency lookup inside the commit lock (bound to worktree + edits)
-            if let Some(ref req_oid) = explicit_op_id
-                && let Some(mut rec) = self.load_latest_op_locked(req_oid).await?
-            {
-                let rec_canon = olem_proto::normalize_canon_path(&rec.worktree_root);
-                let (same_wt, same_edits) = (
-                    rec_canon == canon_root,
-                    rec.edits_fingerprint == edits_fingerprint,
-                );
-                let conflict = match (same_wt, same_edits) {
-                    (false, false) => Some(format!(
-                        "op_id '{req_oid}' is already bound to worktree '{}' with a different edits payload; use a distinct op_id",
-                        rec.worktree_root.display()
-                    )),
-                    (false, true) => Some(format!(
-                        "op_id '{req_oid}' is already bound to worktree '{}' (requested '{}'); use a distinct op_id",
-                        rec.worktree_root.display(),
-                        canon_root.display()
-                    )),
-                    (true, false) => Some(format!(
-                        "op_id '{req_oid}' is already bound to a different edits payload; use a distinct op_id for new edits"
-                    )),
-                    (true, true)
-                        if matches!(
-                            rec.response.edit_status,
-                            EditStatus::Committed | EditStatus::PartiallyCommitted
-                        ) && !disk_matches_post_apply_hashes(
-                            &canon_root,
-                            &rec.post_apply_hashes,
-                        ) =>
-                    {
-                        Some(format!(
-                            "op_id '{req_oid}' already committed, but the files changed or are unreadable. Check `olem status --op {req_oid}` and re-read the files before submitting new edits"
-                        ))
-                    }
-                    _ => None,
-                };
-                if let Some(detail) = conflict {
-                    drop(os_tx_lock);
-                    drop(_tx_guard);
+            let replay = if let Some(id) = &explicit_op_id {
+                let existing = self.load_latest_op_locked(id).await?;
+                if let Some(detail) = existing
+                    .as_ref()
+                    .and_then(|rec| rec.replay_conflict(&canon_root, &edits_fingerprint))
+                {
                     olem_proto::log_daemon_event("warn", "apply_replay_conflict", &detail);
-                    let conflict_resp = ApplyResponse {
-                        op_id: Some(req_oid.clone()),
-                        edit_status: EditStatus::AbortedConflict,
-                        verify_status: if verify_requested {
-                            VerifyStatus::SkippedEditAborted
-                        } else {
-                            VerifyStatus::NotRequested
-                        },
-                        files: vec![],
-                        failed_files: vec![],
-                        ast_diagnostics: vec![],
-                        error: Some(detail),
-                        verify_report: None,
-                    };
-                    return Ok((req_oid.clone(), conflict_resp, BTreeMap::new(), false));
+                    let response = ApplyResponse::aborted(
+                        Some(id.clone()),
+                        verify_requested,
+                        EditStatus::AbortedConflict,
+                        detail,
+                    );
+                    return Ok((op_id, response, BTreeMap::new(), false));
                 }
+                existing
+            } else {
+                self.find_recent_edit(
+                    &journals,
+                    &wt_repo,
+                    &op_id,
+                    &edits_fingerprint,
+                    &scoped_fp_key,
+                    cancel_state.as_deref(),
+                )
+                .await?
+            };
+            if let Some(mut rec) = replay {
                 check_apply_not_cancelled(cancel_state.as_deref())?;
                 enter_apply_commit_phase(cancel_state.as_deref(), "replay")?;
-                self.backfill_unpersisted_op_record(&mut rec, &wt_repo.worktree_id)
-                    .await;
-                drop(os_tx_lock);
-                drop(_tx_guard);
-                return Ok(self.prepare_replayed_response(rec, verify_requested));
-            }
-
-            // 2. Implicit fingerprint idempotency lookup across memory, scoped/legacy SQLite fp, and tx_dir
-            if explicit_op_id.is_none() {
-                let candidate_valid = |rec: &PersistedOpRecord| -> bool {
-                    let rec_canon = olem_proto::normalize_canon_path(&rec.worktree_root);
-                    rec_canon == canon_root
-                        && rec.edits_fingerprint == edits_fingerprint
-                        && now.saturating_sub(rec.updated_at_secs) <= IDEMPOTENT_RETRY_WINDOW_SECS
-                        && matches!(
-                            rec.response.edit_status,
-                            EditStatus::Committed | EditStatus::PartiallyCommitted
-                        )
-                        && disk_matches_post_apply_hashes(&canon_root, &rec.post_apply_hashes)
-                };
-
-                let mut matched_rec: Option<PersistedOpRecord> = None;
-                let mem_match = {
-                    let g = self.recent_ops.lock();
-                    g.order
-                        .iter()
-                        .rev()
-                        .filter_map(|id| g.by_id.get(id))
-                        .find(|rec| candidate_valid(rec))
-                        .cloned()
-                };
-                if let Some(mem_cand) = mem_match {
-                    let refreshed = self
-                        .load_latest_op_locked(&mem_cand.op_id)
-                        .await?
-                        .unwrap_or(mem_cand);
-                    if candidate_valid(&refreshed) {
-                        matched_rec = Some(refreshed);
-                    }
-                }
-
-                let mut last_oid: Option<String> = None;
-                for fp_key in [
-                    scoped_fp_key.as_str(),
-                    legacy_fp_key.as_deref().unwrap_or(scoped_fp_key.as_str()),
-                ] {
-                    if matched_rec.is_some() {
-                        break;
-                    }
-                    check_apply_not_cancelled(cancel_state.as_deref())?;
-                    if let Some(oid) = self.read_sqlite_fingerprint(fp_key, &op_id).await?
-                        && last_oid.as_deref() != Some(oid.as_str())
-                    {
-                        if let Some(rec) = self.load_latest_op_locked(&oid).await?
-                            && candidate_valid(&rec)
-                        {
-                            matched_rec = Some(rec);
-                        }
-                        last_oid = Some(oid);
-                    }
-                }
-
-                if matched_rec.is_none() {
-                    matched_rec = find_tx_committed_record_by_fingerprint(
-                        &tx_dir,
-                        &canon_root,
-                        &edits_fingerprint,
-                        now,
-                    )?;
-                }
-                if matched_rec.is_none()
-                    && let Some(ref legacy_tx_dir) = legacy_tx_dir_opt
-                {
-                    matched_rec = find_tx_committed_record_by_fingerprint(
-                        legacy_tx_dir,
-                        &canon_root,
-                        &edits_fingerprint,
-                        now,
-                    )?;
-                }
-
-                if let Some(mut rec) = matched_rec {
-                    check_apply_not_cancelled(cancel_state.as_deref())?;
-                    enter_apply_commit_phase(cancel_state.as_deref(), "replay")?;
+                if !rec.receipt_persisted {
                     self.backfill_unpersisted_op_record(&mut rec, &wt_repo.worktree_id)
                         .await;
-                    drop(os_tx_lock);
-                    drop(_tx_guard);
-                    return Ok(self.prepare_replayed_response(rec, verify_requested));
                 }
+                if rec.receipt_persisted {
+                    for dir in journals.dirs() {
+                        remove_tx_committed_artifacts(dir, &rec.op_id);
+                    }
+                }
+                drop(journals);
+                return Ok(self.prepare_replayed_response(rec, verify_requested));
             }
 
             check_apply_not_cancelled(cancel_state.as_deref())?;
 
             if prepared.is_none() {
-                drop(os_tx_lock);
-                drop(_tx_guard);
+                drop(journals);
                 let root_for_prepare = canon_root.clone();
                 let mut prepare_req = req_for_prepare
                     .take()
@@ -735,90 +703,68 @@ impl OlemEngine {
                 continue;
             }
             let prepared = prepared.take().unwrap();
-            let tx_dir_for_edit = tx_dir.clone();
-            let commit_ts = now_secs();
             let commit_meta = TxCommitMeta {
                 op_id: op_id.clone(),
                 edits_fingerprint: edits_fingerprint.clone(),
                 active_verify_instance: self.runtime_instance_id.to_string(),
                 active_verify_pid: std::process::id(),
-                updated_at_secs: commit_ts,
+                updated_at_secs: now_secs(),
             };
             let cancel_for_edit = cancel_state.clone();
-            let (outcome, os_tx_lock) = olem_proto::spawn_blocking_with_disk_io(move || -> Result<_> {
-                enter_apply_commit_phase(cancel_for_edit.as_deref(), "disk write")?;
-                let rename_fault = |_: usize, rel: &str| -> Result<()> {
-                    anyhow::bail!(
-                        "injected interruption after file write '{rel}' before journal commit"
-                    )
-                };
-                let commit_fault = |jpath: &Path| -> Result<()> {
-                    anyhow::bail!(
-                        "injected interruption after journal commit '{}' before SQLite write",
-                        jpath.display()
-                    )
-                };
-                let post_rename_hook: olem_edit::PostRenameHook<'_> = (fault_boundary
-                    == Some(CommitFaultBoundary::AfterFileWriteBeforeJournalCommit))
-                .then_some(&rename_fault as _);
-                let post_commit_hook: olem_edit::PostCommitJournalHook<'_> = (fault_boundary
-                    == Some(CommitFaultBoundary::AfterJournalCommitBeforeSqlite))
-                .then_some(&commit_fault as _);
-                let out = olem_edit::commit_prepared_edits_with_hooks(
-                    prepared,
-                    Some(&tx_dir_for_edit),
-                    Some(&commit_meta),
-                    post_rename_hook,
-                    post_commit_hook,
-                )?;
-                Ok((out, os_tx_lock))
-            })
-            .await??;
+            let (outcome, journals, commit_meta) =
+                olem_proto::spawn_blocking_with_disk_io(move || -> Result<_> {
+                    enter_apply_commit_phase(cancel_for_edit.as_deref(), "disk write")?;
+                    let rename_fault = |_: usize, rel: &str| -> Result<()> {
+                        anyhow::bail!(
+                            "injected interruption after file write '{rel}' before journal commit"
+                        )
+                    };
+                    let commit_fault = |jpath: &Path| -> Result<()> {
+                        anyhow::bail!(
+                            "injected interruption after journal commit '{}' before SQLite write",
+                            jpath.display()
+                        )
+                    };
+                    let post_rename_hook: olem_edit::PostRenameHook<'_> = (fault_boundary
+                        == Some(CommitFaultBoundary::AfterFileWriteBeforeJournalCommit))
+                    .then_some(&rename_fault as _);
+                    let post_commit_hook: olem_edit::PostCommitJournalHook<'_> = (fault_boundary
+                        == Some(CommitFaultBoundary::AfterJournalCommitBeforeSqlite))
+                    .then_some(&commit_fault as _);
+                    let out = olem_edit::commit_prepared_edits_with_hooks(
+                        prepared,
+                        Some(&journals.dir),
+                        Some(&commit_meta),
+                        post_rename_hook,
+                        post_commit_hook,
+                    )?;
+                    Ok((out, journals, commit_meta))
+                })
+                .await??;
 
             let mut resp = outcome.response;
             resp.op_id = Some(op_id.clone());
             let post_hashes = outcome.post_apply_hashes;
 
-            if matches!(
-                resp.edit_status,
-                EditStatus::Committed | EditStatus::PartiallyCommitted
-            ) {
+            if resp.wrote_files() {
                 let _ = fs::remove_file(wt_repo.l0_cache_path());
                 let _ = fs::remove_file(wt_repo.l0_stamp_path());
                 invalidate_walk_cache_for_root(&canon_root);
                 // Read history stays keyed by its original content hash. Explore
                 // verifies unchanged lines before referring to a previous revision.
 
-                let in_progress = resp.edit_status == EditStatus::Committed && verify_requested;
-                let mut rec = PersistedOpRecord {
-                    op_id: op_id.clone(),
-                    worktree_root: canon_root.clone(),
-                    edits_fingerprint: edits_fingerprint.clone(),
-                    post_apply_hashes: post_hashes.clone(),
-                    in_progress,
-                    verify_attempt: 0,
-                    latest_verify_req_ns: 0,
-                    state_seq: 1,
-                    active_verify_instance: if in_progress {
-                        self.runtime_instance_id.to_string()
-                    } else {
-                        String::new()
-                    },
-                    active_verify_pid: if in_progress { std::process::id() } else { 0 },
-                    active_verify_proc_start: in_progress.then(current_proc_start_token).flatten(),
-                    verified_by_instance: String::new(),
-                    verified_env_fingerprint: String::new(),
-                    response: resp.clone(),
-                    updated_at_secs: commit_ts,
-                    receipt_persisted: true,
-                    pending_persist_warning: None,
-                };
+                let receipt =
+                    commit_meta.into_receipt(&canon_root, &resp, &post_hashes, verify_requested);
+                let mut rec = persisted_record_from_tx_receipt(receipt);
+                if rec.in_progress {
+                    rec.active_verify_proc_start = current_proc_start_token();
+                }
                 let mut spawn_backfill = false;
                 let persisted = {
                     let op_lock = self.op_lock_for(&op_id);
                     let _op_guard = op_lock.lock().await;
                     match self
-                        .write_op_record_to_sqlite(&rec, Some(&scoped_fp_key))
+                        .write_op_record_to_sqlite(&mut rec, Some(&scoped_fp_key))
                         .await
                     {
                         Ok(KvWriteOutcome::Written) => {
@@ -829,18 +775,13 @@ impl OlemEngine {
                                     "injected interruption after SQLite write before unlinking committed journal for op_id={op_id}"
                                 );
                             }
-                            remove_tx_committed_artifacts(&tx_dir, &op_id);
+                            remove_tx_committed_artifacts(&journals.dir, &op_id);
                         }
                         Ok(KvWriteOutcome::DeferredBusy) => {
-                            rec.receipt_persisted = false;
-                            rec.pending_persist_warning = None;
                             spawn_backfill = true;
                         }
                         Err(persist_err) => {
-                            let msg = format!(
-                                "edits committed durably on disk (op_id={op_id}), but failed to persist recovery receipt in SQLite: {persist_err}; file changes are already applied"
-                            );
-                            rec.receipt_persisted = false;
+                            let msg = receipt_write_warning(&op_id, &persist_err);
                             rec.pending_persist_warning = Some(msg.clone());
                             resp.error = merge_optional_errors(resp.error.take(), Some(msg));
                         }
@@ -850,24 +791,20 @@ impl OlemEngine {
                     persisted
                 };
                 if persisted {
-                    if let Some(ref legacy_tx_dir) = legacy_tx_dir_opt
-                        && let Err(err) = self.flush_committed_records(legacy_tx_dir).await
-                    {
-                        let warning =
-                            format!("failed to backfill legacy pending operation receipts: {err:#}");
-                        resp.error = merge_optional_errors(resp.error.take(), Some(warning));
-                    }
-                    if let Err(err) = self.flush_committed_records(&tx_dir).await {
-                        let warning =
-                            format!("failed to backfill pending operation receipts: {err:#}");
-                        resp.error = merge_optional_errors(resp.error.take(), Some(warning));
+                    for dir in journals.dirs() {
+                        if let Err(err) = self.flush_committed_records(dir).await {
+                            let warning = format!(
+                                "failed to backfill pending operation receipts at {}: {err:#}",
+                                dir.display()
+                            );
+                            resp.error = merge_optional_errors(resp.error.take(), Some(warning));
+                        }
                     }
                 }
 
                 // Release both cross-process TxLock and tx_mutex before spawning background
                 // receipt backfill or semantic warmup tasks.
-                drop(os_tx_lock);
-                drop(_tx_guard);
+                drop(journals);
 
                 let warm_root = canon_root;
                 if spawn_backfill {
@@ -898,50 +835,67 @@ impl OlemEngine {
                         eng.semantic_warm_inflight.lock().remove(&warm_root);
                     });
                 }
-            } else {
-                drop(os_tx_lock);
-                drop(_tx_guard);
             }
 
             return Ok((op_id, resp, post_hashes, false));
         }
     }
 
-    pub async fn begin_op_verify(&self, op_id: &str) -> VerifyStartOutcome {
-        let req_ns = next_verify_req_ns();
-        let (eng_seed, oid_seed) = (self.clone(), op_id.to_string());
-        let (instance_id, pid) = (self.runtime_instance_id.to_string(), std::process::id());
-        let (main_wt_root, main_wt_id) = (
-            self.repo.worktree_root.clone(),
-            self.repo.worktree_id.clone(),
-        );
-        let outcome_slot: Arc<Mutex<Option<(PersistedOpRecord, u64, bool)>>> =
-            Arc::new(Mutex::new(None));
-        let slot_for_tx = Arc::clone(&outcome_slot);
-
-        let tx_res = self
+    async fn change_verify_record(
+        &self,
+        op_id: &str,
+        seed: Option<PersistedOpRecord>,
+        change: impl FnOnce(&mut PersistedOpRecord) -> bool + Send + 'static,
+    ) -> VerifyWrite {
+        // Keep the proposed receipt available even if SQLite fails after the callback.
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let engine = self.clone();
+        let id = op_id.to_owned();
+        let result = self
             .store
-            .kv_mutate_immediate(format!("op:{op_id}"), move |current_raw| {
-                let db_missing = current_raw.is_none();
-                let Some(mut rec) = merge_seed_and_db(
-                    &oid_seed,
-                    eng_seed.load_local_seed_op_record(&oid_seed)?,
-                    current_raw.as_deref(),
-                )?
+            .kv_mutate_immediate(format!("op:{id}"), move |raw| {
+                let local = match seed {
+                    Some(rec) => Some(rec),
+                    None => engine.load_local_seed_op_record(&id)?,
+                };
+                let Some(mut rec) = newest_receipt(local, parse_op_rec(&id, raw.as_deref())?)
                 else {
                     return Ok(None);
                 };
+                let payload = change(&mut rec)
+                    .then(|| engine.serialize_op_with_fp(&rec, raw.is_none()))
+                    .transpose();
+                let _ = tx.send(rec);
+                payload
+            })
+            .await;
+        let captured = rx.try_recv().ok();
+        match result {
+            Err(err) => VerifyWrite::Failed(err, captured),
+            Ok(None) => captured.map_or(VerifyWrite::Missing, VerifyWrite::Unchanged),
+            Ok(Some(_)) => {
+                let mut rec = captured.expect("a write always supplies its receipt");
+                rec.receipt_persisted = true;
+                rec.pending_persist_warning = None;
+                VerifyWrite::Saved(rec)
+            }
+        }
+    }
+
+    pub async fn begin_op_verify(&self, op_id: &str) -> VerifyStartOutcome {
+        let req_ns = next_verify_req_ns();
+        let instance_id = self.runtime_instance_id.to_string();
+        let result = self
+            .change_verify_record(op_id, None, move |rec| {
                 if rec.verify_attempt > 0 && req_ns < rec.latest_verify_req_ns {
-                    *slot_for_tx.lock() = Some((rec, 0, true));
-                    return Ok(None);
+                    return false;
                 }
                 rec.verify_attempt = rec.verify_attempt.saturating_add(1);
                 rec.latest_verify_req_ns = req_ns;
                 rec.state_seq = rec.state_seq.saturating_add(1);
-                let attempt = rec.verify_attempt;
                 rec.in_progress = true;
                 rec.active_verify_instance = instance_id;
-                rec.active_verify_pid = pid;
+                rec.active_verify_pid = std::process::id();
                 rec.active_verify_proc_start = current_proc_start_token();
                 rec.verified_by_instance.clear();
                 rec.verified_env_fingerprint.clear();
@@ -949,33 +903,23 @@ impl OlemEngine {
                 rec.response.verify_report = None;
                 rec.response.error = None;
                 rec.updated_at_secs = now_secs();
-                let payload = serialize_op_with_fp(&rec, db_missing, &main_wt_root, &main_wt_id)?;
-                *slot_for_tx.lock() = Some((rec, attempt, false));
-                Ok(Some(payload))
+                true
             })
             .await;
 
-        let captured = outcome_slot.lock().take();
-        match tx_res {
-            Ok(Some(_)) => {
-                let Some((mut rec, attempt, _)) = captured else {
-                    return VerifyStartOutcome::NotFound;
-                };
+        match result {
+            VerifyWrite::Saved(rec) => {
                 remove_tx_committed_artifacts_locked(&self.repo, op_id);
-                rec.receipt_persisted = true;
-                rec.pending_persist_warning = None;
+                let attempt = rec.verify_attempt;
                 self.recent_ops.lock().upsert(rec);
                 VerifyStartOutcome::Allocated(attempt)
             }
-            Ok(None) => {
-                if let Some((rec, 0, true)) = captured {
-                    self.recent_ops.lock().upsert(rec);
-                    VerifyStartOutcome::Superseded
-                } else {
-                    VerifyStartOutcome::NotFound
-                }
+            VerifyWrite::Unchanged(rec) => {
+                self.recent_ops.lock().upsert(rec);
+                VerifyStartOutcome::Superseded
             }
-            Err(err) => VerifyStartOutcome::Unpersisted(format!(
+            VerifyWrite::Missing => VerifyStartOutcome::NotFound,
+            VerifyWrite::Failed(err, _) => VerifyStartOutcome::Unpersisted(format!(
                 "failed to persist verification start state for op_id={op_id}: {err:#}; verification result returned to caller only and excluded from `olem status --op`"
             )),
         }
@@ -1022,58 +966,45 @@ impl OlemEngine {
             cleared_seed = Some(rec);
         }
 
-        let (main_wt_root, main_wt_id) = (
-            self.repo.worktree_root.clone(),
-            self.repo.worktree_id.clone(),
-        );
-        let seed_for_tx = cleared_seed.clone();
+        let engine = self.clone();
         let receipt_id = op_id.to_owned();
-        let updated_slot: Arc<Mutex<Option<PersistedOpRecord>>> = Arc::new(Mutex::new(None));
-        let slot_for_tx = Arc::clone(&updated_slot);
-
+        let backfill = cleared_seed.as_ref().map(|rec| rec.worktree_root.clone());
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
         let tx_res = self
             .store
-            .kv_mutate_immediate_try(format!("op:{op_id}"), move |current_raw| {
-                let db_missing = current_raw.is_none();
-                let mut target = match parse_op_rec(&receipt_id, current_raw.as_deref())? {
-                    Some(mut d) => {
-                        if !clear_if_initial(&mut d) {
-                            *slot_for_tx.lock() = Some(d);
+            .kv_mutate_immediate_try(format!("op:{op_id}"), move |raw| {
+                let target = match parse_op_rec(&receipt_id, raw.as_deref())? {
+                    Some(mut rec) => {
+                        if !clear_if_initial(&mut rec) {
+                            let _ = tx.send(rec);
                             return Ok(None);
                         }
-                        d
+                        rec
                     }
-                    None => match seed_for_tx {
-                        Some(s) => s,
-                        None => return Ok(None),
-                    },
+                    None => {
+                        let Some(rec) = cleared_seed else {
+                            return Ok(None);
+                        };
+                        rec
+                    }
                 };
-                target.receipt_persisted = true;
-                target.pending_persist_warning = None;
-                let payload =
-                    serialize_op_with_fp(&target, db_missing, &main_wt_root, &main_wt_id)?;
-                *slot_for_tx.lock() = Some(target);
+                let payload = engine.serialize_op_with_fp(&target, raw.is_none())?;
+                let _ = tx.send(target);
                 Ok(Some(payload))
             })
             .await;
-
-        let captured = updated_slot.lock().take();
         match tx_res {
-            Ok(KvMutateTryOutcome::Committed(Some(_))) => {
-                remove_tx_committed_artifacts_locked(&self.repo, op_id);
-                if let Some(persisted) = captured {
-                    self.recent_ops.lock().upsert(persisted);
-                }
-            }
-            Ok(KvMutateTryOutcome::Committed(None)) => {
-                if let Some(existing_db) = captured {
+            Ok(KvMutateTryOutcome::Committed(_)) => {
+                if let Ok(mut rec) = rx.try_recv() {
                     remove_tx_committed_artifacts_locked(&self.repo, op_id);
-                    self.recent_ops.lock().upsert(existing_db);
+                    rec.receipt_persisted = true;
+                    rec.pending_persist_warning = None;
+                    self.recent_ops.lock().upsert(rec);
                 }
             }
             Ok(KvMutateTryOutcome::DeferredBusy) => {
-                if let Some(ref rec) = cleared_seed {
-                    let wt_id = self.worktree_id_for(&rec.worktree_root);
+                if let Some(root) = backfill {
+                    let wt_id = self.worktree_id_for(&root);
                     self.spawn_deferred_receipt_backfill(op_id.to_string(), wt_id);
                 }
             }
@@ -1082,6 +1013,37 @@ impl OlemEngine {
                 "verify_clear_failed",
                 &format!("op_id={op_id} stage=write error={err:#}"),
             ),
+        }
+    }
+
+    pub(crate) async fn finish_op_verify(
+        &self,
+        id: &str,
+        start: VerifyStartOutcome,
+        report: Option<&VerifyResponse>,
+        error: Option<String>,
+    ) -> Option<String> {
+        match start {
+            VerifyStartOutcome::Allocated(n) => {
+                self.record_op_verify_attempt(
+                    id,
+                    Some(n),
+                    report.map_or(VerifyStatus::InfraError, VerifyResponse::status),
+                    report.cloned(),
+                    error,
+                )
+                .await
+            }
+            VerifyStartOutcome::Unpersisted(warning) => {
+                self.clear_unallocated_verify_in_progress(id).await;
+                Some(warning)
+            }
+            VerifyStartOutcome::Superseded => Some(format!(
+                "op_id={id} has a newer verification attempt. This result is returned to the caller only"
+            )),
+            VerifyStartOutcome::NotFound => {
+                Some(format!("verification receipt missing for op_id={id}"))
+            }
         }
     }
 
@@ -1101,151 +1063,95 @@ impl OlemEngine {
             );
             return None;
         };
-        let (persist_warn, fix_clue_ctx) = {
-            let seed_rec = match self.load_local_seed_op_record(op_id) {
-                Ok(seed) => seed,
-                Err(err) => {
-                    return Some(format!(
-                        "failed to load operation receipt for op_id={op_id} before persisting verification: {err:#}"
-                    ));
+        let instance_id = self.runtime_instance_id.to_string();
+        let env_fp = current_verify_env_fingerprint();
+        let finish = move |rec: &mut PersistedOpRecord, report: Option<VerifyResponse>, error| {
+            let already_saved = !rec.in_progress
+                && rec.receipt_persisted
+                && rec.response.verify_status == verify_status
+                && rec
+                    .response
+                    .verify_report
+                    .as_ref()
+                    .zip(report.as_ref())
+                    .is_some_and(|(old, new)| {
+                        old.input_snapshot_id == new.input_snapshot_id && old.plan_id == new.plan_id
+                    });
+            if rec.verify_attempt != attempt_num
+                || already_saved
+                || (is_terminal_verify_status(rec.response.verify_status)
+                    && verify_status == VerifyStatus::InfraError)
+            {
+                return false;
+            }
+            apply_verify_result_to_record(rec, verify_status, report, error, instance_id, env_fp);
+            true
+        };
+        let save = finish.clone();
+        let report_for_tx = verify_report.clone();
+        let error_for_tx = error.clone();
+        let result = self
+            .change_verify_record(op_id, None, move |rec| {
+                save(rec, report_for_tx, error_for_tx)
+            })
+            .await;
+        let rec = match result {
+            VerifyWrite::Missing => {
+                return Some(format!(
+                    "verification receipt missing for op_id={op_id} attempt={attempt_num}"
+                ));
+            }
+            VerifyWrite::Unchanged(latest) => {
+                if latest.receipt_persisted {
+                    self.recent_ops.lock().upsert(latest);
                 }
-            };
-            let (eng_seed, oid_seed) = (self.clone(), op_id.to_string());
-            let (instance_id, env_fp) = (
-                self.runtime_instance_id.to_string(),
-                current_verify_env_fingerprint(),
-            );
-            let (main_wt_root, main_wt_id) = (
-                self.repo.worktree_root.clone(),
-                self.repo.worktree_id.clone(),
-            );
-            let (report_for_tx, error_for_tx) = (verify_report.clone(), error.clone());
-            type OutcomeSlotValue = (PersistedOpRecord, Vec<String>, PathBuf, bool);
-            let outcome_slot: Arc<Mutex<Option<OutcomeSlotValue>>> = Arc::new(Mutex::new(None));
-            let slot_for_tx = Arc::clone(&outcome_slot);
-
-            let tx_res = self
-                .store
-                .kv_mutate_immediate(format!("op:{op_id}"), move |current_raw| {
-                    let db_missing = current_raw.is_none();
-                    let Some(mut rec) = merge_seed_and_db(
-                        &oid_seed,
-                        eng_seed.load_local_seed_op_record(&oid_seed)?,
-                        current_raw.as_deref(),
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    let same_done = !rec.in_progress
-                        && rec.receipt_persisted
-                        && rec.response.verify_status == verify_status
-                        && rec.response.verify_report.is_some()
-                        && rec
-                            .response
-                            .verify_report
-                            .as_ref()
-                            .map(|r| (&r.input_snapshot_id, &r.plan_id))
-                            == report_for_tx
-                                .as_ref()
-                                .map(|r| (&r.input_snapshot_id, &r.plan_id));
-                    if rec.verify_attempt != attempt_num
-                        || same_done
-                        || (is_terminal_verify_status(rec.response.verify_status)
-                            && verify_status == VerifyStatus::InfraError)
-                    {
-                        *slot_for_tx.lock() = Some((rec, vec![], PathBuf::new(), false));
-                        return Ok(None);
-                    }
-                    let changed_files = rec.response.files.iter().map(|f| f.path.clone()).collect();
-                    let wt_root = rec.worktree_root.clone();
-                    apply_verify_result_to_record(
-                        &mut rec,
-                        verify_status,
-                        report_for_tx,
-                        error_for_tx,
-                        instance_id,
-                        env_fp,
-                    );
-                    let payload =
-                        serialize_op_with_fp(&rec, db_missing, &main_wt_root, &main_wt_id)?;
-                    *slot_for_tx.lock() = Some((rec, changed_files, wt_root, true));
-                    Ok(Some(payload))
-                })
-                .await;
-
-            let captured = outcome_slot.lock().take();
-            match tx_res {
-                Ok(Some(_)) => {
-                    let Some((mut rec, changed_files, wt_root, true)) = captured else {
-                        return None;
-                    };
-                    remove_tx_committed_artifacts_locked(&self.repo, op_id);
-                    rec.receipt_persisted = true;
-                    rec.pending_persist_warning = None;
-                    self.recent_ops.lock().upsert(rec);
-                    (None, verify_report.map(|v| (wt_root, changed_files, v)))
-                }
-                Ok(None) => {
-                    if captured.is_none() {
-                        return Some(format!(
-                            "verification receipt missing for op_id={op_id} attempt={attempt_num}"
-                        ));
-                    }
-                    if let Some((latest_rec, _, _, false)) = captured
-                        && latest_rec.receipt_persisted
-                    {
-                        self.recent_ops.lock().upsert(latest_rec);
-                    }
-                    return None;
-                }
-                Err(persist_err) => {
-                    let fallback = match captured {
-                        Some((rec, changed_files, wt_root, true)) => {
-                            Some((rec, changed_files, wt_root))
+                return None;
+            }
+            VerifyWrite::Saved(rec) => {
+                remove_tx_committed_artifacts_locked(&self.repo, op_id);
+                rec
+            }
+            VerifyWrite::Failed(err, proposed) => {
+                let fallback = match proposed {
+                    Some(rec) => Ok(Some(rec)),
+                    None => self.load_local_seed_op_record(op_id).map(|local| {
+                        local.and_then(|mut rec| {
+                            finish(&mut rec, verify_report.clone(), error).then_some(rec)
+                        })
+                    }),
+                };
+                let mut rec = match fallback {
+                    Ok(Some(rec)) => rec,
+                    failed => {
+                        let mut warning = format!(
+                            "failed to persist verification for op_id={op_id} attempt={attempt_num}: {err:#}"
+                        );
+                        if let Err(read_err) = failed {
+                            warning
+                                .push_str(&format!("; failed to load local receipt: {read_err:#}"));
                         }
-                        None => seed_rec.and_then(|mut rec| {
-                            if rec.verify_attempt != attempt_num {
-                                return None;
-                            }
-                            let changed_files =
-                                rec.response.files.iter().map(|f| f.path.clone()).collect();
-                            let wt_root = rec.worktree_root.clone();
-                            apply_verify_result_to_record(
-                                &mut rec,
-                                verify_status,
-                                verify_report.clone(),
-                                error,
-                                self.runtime_instance_id.to_string(),
-                                current_verify_env_fingerprint(),
-                            );
-                            Some((rec, changed_files, wt_root))
-                        }),
-                        _ => None,
-                    };
-                    let Some((mut rec, changed_files, wt_root)) = fallback else {
-                        return Some(format!(
-                            "failed to persist verification for op_id={op_id} attempt={attempt_num}: {persist_err:#}"
-                        ));
-                    };
-                    let warn = format!(
-                        "verification completed (verify_status={}) for op_id={op_id}, but failed to persist final verification status in SQLite: {persist_err}; verification result will not survive daemon restart",
-                        verify_status_label(verify_status)
-                    );
-                    rec.receipt_persisted = false;
-                    rec.pending_persist_warning = Some(warn.clone());
-                    self.recent_ops.lock().upsert(rec);
-                    (
-                        Some(warn),
-                        verify_report.map(|v| (wt_root, changed_files, v)),
-                    )
-                }
+                        return Some(warning);
+                    }
+                };
+                rec.receipt_persisted = false;
+                rec.pending_persist_warning = Some(format!(
+                    "verification completed (verify_status={}) for op_id={op_id}, but failed to persist final verification status in SQLite: {err:#}; verification result will not survive daemon restart",
+                    verify_status_label(verify_status)
+                ));
+                rec
             }
         };
-        if let Some((wt_root, changed_files, vresp)) = fix_clue_ctx {
-            self.record_verify_outcome_for_fix_clues(&wt_root, &changed_files, &vresp)
+        let warning = rec.pending_persist_warning.clone();
+        let clues = verify_report.map(|report| {
+            let paths: Vec<_> = rec.response.files.iter().map(|f| f.path.clone()).collect();
+            (rec.worktree_root.clone(), paths, report)
+        });
+        self.recent_ops.lock().upsert(rec);
+        if let Some((root, files, report)) = clues {
+            self.record_verify_outcome_for_fix_clues(&root, &files, &report)
                 .await;
         }
-        persist_warn
+        warning
     }
 
     #[deprecated(note = "Use begin_op_verify and pass its attempt to record_op_verify_attempt")]
@@ -1271,82 +1177,46 @@ impl OlemEngine {
                 && !rec.in_progress
                 && rec.response.verify_status == VerifyStatus::NotRequested
             {
-                let op_lock = self.op_lock_for(op_id);
-                let _op_guard = op_lock.lock().await;
                 let wt_id = self.worktree_id_for(&rec.worktree_root);
-                if matches!(
-                    self.write_op_record_preserving_newer_fp(&rec, &wt_id).await,
-                    Ok(KvWriteOutcome::Written)
-                ) {
+                self.backfill_unpersisted_op_record(&mut rec, &wt_id).await;
+                if rec.receipt_persisted {
                     remove_tx_committed_artifacts_locked(&self.repo, op_id);
-                    rec.receipt_persisted = true;
-                    rec.pending_persist_warning = None;
-                    if let Some(db_rec) = self.read_sqlite_op_record(op_id).await? {
-                        rec = db_rec;
-                    }
-                    self.recent_ops.lock().upsert(rec.clone());
                 }
             }
-            return Ok(Some((rec.in_progress, response_with_persist_warning(&rec))));
+            return Ok(Some(rec.into_status()));
         }
 
         let (expected_attempt, expected_instance) =
             (rec.verify_attempt, rec.active_verify_instance.clone());
-        let seed_for_tx = rec.clone();
-        let receipt_id = op_id.to_owned();
-        let (main_wt_root, main_wt_id) = (
-            self.repo.worktree_root.clone(),
-            self.repo.worktree_id.clone(),
-        );
-        let outcome_slot: Arc<Mutex<Option<(PersistedOpRecord, bool)>>> =
-            Arc::new(Mutex::new(None));
-        let slot_for_tx = Arc::clone(&outcome_slot);
-
-        let tx_res = self
-            .store
-            .kv_mutate_immediate(format!("op:{op_id}"), move |current_raw| {
-                let db_missing = current_raw.is_none();
-                let mut cur =
-                    merge_seed_and_db(&receipt_id, Some(seed_for_tx), current_raw.as_deref())?
-                        .expect("seed_for_tx is Some");
+        let result = self
+            .change_verify_record(op_id, Some(rec.clone()), move |cur| {
                 if !cur.in_progress
                     || cur.verify_attempt != expected_attempt
                     || cur.active_verify_instance != expected_instance
                 {
-                    *slot_for_tx.lock() = Some((cur, false));
-                    return Ok(None);
+                    return false;
                 }
-                Self::apply_orphaned_op_interruption(&mut cur);
-                let payload = serialize_op_with_fp(&cur, db_missing, &main_wt_root, &main_wt_id)?;
-                *slot_for_tx.lock() = Some((cur, true));
-                Ok(Some(payload))
+                Self::apply_orphaned_op_interruption(cur);
+                true
             })
             .await;
-
-        let captured = outcome_slot.lock().take();
-        match tx_res {
-            Ok(Some(_)) => {
-                if let Some((mut updated, true)) = captured {
-                    updated.receipt_persisted = true;
-                    updated.pending_persist_warning = None;
-                    rec = updated;
-                }
-            }
-            Ok(None) => {
-                if let Some((latest, false)) = captured {
-                    rec = latest;
-                }
-            }
-            Err(err) => {
-                Self::apply_orphaned_op_interruption(&mut rec);
-                rec.receipt_persisted = false;
-                rec.pending_persist_warning = Some(format!(
-                    "verification for op_id={op_id} was marked interrupted, but failed to persist status in SQLite: {err}"
+        rec = match result {
+            VerifyWrite::Saved(updated) | VerifyWrite::Unchanged(updated) => updated,
+            VerifyWrite::Missing => unreachable!("the operation supplied the seed receipt"),
+            VerifyWrite::Failed(err, proposed) => {
+                let mut interrupted = proposed.unwrap_or_else(|| {
+                    Self::apply_orphaned_op_interruption(&mut rec);
+                    rec
+                });
+                interrupted.receipt_persisted = false;
+                interrupted.pending_persist_warning = Some(format!(
+                    "verification for op_id={op_id} was marked interrupted, but failed to persist status in SQLite: {err:#}"
                 ));
+                interrupted
             }
-        }
+        };
         self.recent_ops.lock().upsert(rec.clone());
-        Ok(Some((rec.in_progress, response_with_persist_warning(&rec))))
+        Ok(Some(rec.into_status()))
     }
 
     pub async fn apply(&self, req: ApplyRequest) -> Result<ApplyResponse> {
@@ -1361,89 +1231,16 @@ impl OlemEngine {
         let root = self.resolve_root(req.worktree_root.as_ref())?;
         let verify_scope = req.verify;
 
-        let (op_id, mut resp, post_apply_hashes, was_reused) = self
+        let (op_id, mut resp, hashes, _) = self
             .apply_commit_only_cancellable(req, cancel_state)
             .await?;
-        let commit_warning = resp.error.clone();
-
-        let (current_input_snapshot_id, current_plan_id) = if resp.edit_status
-            == EditStatus::Committed
-            && was_reused
-            && verify_scope.is_some_and(|scope| {
-                verify_status_and_scope_reusable(
-                    resp.verify_status,
-                    resp.verify_report.as_ref(),
-                    scope,
-                )
-            }) {
-            let scope = verify_scope.unwrap();
-            let prev_snap_id = resp
-                .verify_report
-                .as_ref()
-                .map(|r| r.input_snapshot_id.clone())
-                .unwrap_or_default();
-            let snap_root = root.clone();
-            let expected_keys: Vec<String> = post_apply_hashes.keys().cloned().collect();
-            let changed_files: Vec<String> = resp.files.iter().map(|f| f.path.clone()).collect();
-            tokio::task::spawn_blocking(move || {
-                let snap = olem_verify::compute_input_snapshot_id(&snap_root, &expected_keys).ok();
-                let plan_id = (snap.as_deref() == Some(prev_snap_id.as_str()))
-                    .then(|| {
-                        let plan_req = VerifyRequest {
-                            worktree_root: Some(snap_root.clone()),
-                            scope,
-                            changed_files,
-                            ..Default::default()
-                        };
-                        olem_verify::compute_verify_plan_id(&snap_root, &snap_root, &plan_req)
-                    })
-                    .flatten();
-                (snap, plan_id)
-            })
-            .await
-            .unwrap_or((None, None))
-        } else {
-            (None, None)
-        };
-
-        let should_run_verify = resp.edit_status == EditStatus::Committed
-            && verify_scope.is_some_and(|scope| {
-                !was_reused
-                    || !verify_satisfies_requested_scope(
-                        resp.verify_status,
-                        resp.verify_report.as_ref(),
-                        scope,
-                        current_input_snapshot_id.as_deref(),
-                        current_plan_id.as_deref(),
-                    )
-            });
-
-        if should_run_verify {
-            let (verify_attempt, start_warn) = match self.begin_op_verify(&op_id).await {
-                VerifyStartOutcome::Allocated(n) => (Some(n), None),
-                VerifyStartOutcome::Unpersisted(w) => (None, Some(w)),
-                VerifyStartOutcome::Superseded | VerifyStartOutcome::NotFound => (None, None),
-            };
-            let vreq = VerifyRequest {
-                worktree_root: Some(root.clone()),
-                scope: verify_scope.unwrap(),
-                changed_files: resp.files.iter().map(|f| f.path.clone()).collect(),
-                expected_post_apply_hashes: post_apply_hashes,
-                ..Default::default()
-            };
+        if let Some(vreq) = verification_after_commit(&root, verify_scope, &resp, hashes).await {
+            let start = self.begin_op_verify(&op_id).await;
             let pure_verify_error = match olem_verify::run_verify(&root, &vreq, Some(&self.store))
                 .await
             {
                 Ok(vresp) => {
-                    resp.verify_status = if vresp.tainted_by_concurrent_edit {
-                        VerifyStatus::TaintedByConcurrentEdit
-                    } else if vresp.passed {
-                        VerifyStatus::Passed
-                    } else if vresp.zero_tests_executed {
-                        VerifyStatus::UncoveredZeroTests
-                    } else {
-                        VerifyStatus::Failed
-                    };
+                    resp.verify_status = vresp.status();
                     resp.verify_report = Some(vresp);
                     None
                 }
@@ -1455,24 +1252,17 @@ impl OlemEngine {
                     ))
                 }
             };
-            let persist_warn = if let Some(att) = verify_attempt {
-                self.record_op_verify_attempt(
+            let persist_warn = self
+                .finish_op_verify(
                     &op_id,
-                    Some(att),
-                    resp.verify_status,
-                    resp.verify_report.clone(),
+                    start,
+                    resp.verify_report.as_ref(),
                     pure_verify_error.clone(),
                 )
-                .await
-            } else {
-                if start_warn.is_some() {
-                    self.clear_unallocated_verify_in_progress(&op_id).await;
-                }
-                start_warn
-            };
+                .await;
             resp.error = merge_optional_errors(
                 pure_verify_error,
-                merge_optional_errors(commit_warning, persist_warn),
+                merge_optional_errors(resp.error.take(), persist_warn),
             );
         }
 

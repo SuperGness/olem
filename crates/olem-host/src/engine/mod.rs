@@ -13,37 +13,35 @@ use olem_edit::{
 };
 use olem_firewall::{is_sensitive_path, redact_secrets};
 use olem_graph::{
-    analyze_impact_shared_with_csr, build_l0_map, build_warpgrep_prompt,
-    compute_all_semantic_stamps, compute_worktree_l0_stamp, execute_explore_indexed_cancellable,
-    extract_outline, index_cpp_worktree, index_external_scip_worktree, index_gdscript_worktree,
-    index_go_worktree, index_java_worktree, index_php_worktree, index_python_worktree,
-    index_rust_worktree,
+    AllSemanticStamps, analyze_impact_shared_with_csr, build_l0_map, build_warpgrep_prompt,
+    compute_worktree_l0_stamp, execute_explore_indexed_cancellable, extract_outline,
+    index_cpp_worktree, index_external_scip_worktree, index_gdscript_worktree, index_go_worktree,
+    index_java_worktree, index_php_worktree, index_python_worktree, index_rust_worktree,
     index_typescript_worktree, invalidate_walk_cache_for_root, parse_warpgrep_kept_indices,
     prune_matches_by_indices,
 };
 use olem_proto::Lock as Mutex;
+use olem_proto::encoding::truncate_chars;
 use olem_proto::{
     ApplyRequest, ApplyResponse, CodeModeRequest, CodeModeResponse, CsrSemanticGraph,
     DEFAULT_SLICE_INLINE_CAP_BYTES, DEFAULT_TOTAL_INLINE_CAP_BYTES, DecodedFile, EditStatus,
     ExploreQuery, ExploreRequest, ExploreResponse, ExploreResultItem, ExportedSymbolSig,
     FIREWALL_SPILL_THRESHOLD_BYTES, FileOutline, FileSliceResult, GrammarId, HistoricalFixHint,
-    ImpactRequest, ImpactResponse, MAX_EXPLORE_OUTLINES, MAX_EXPLORE_QUERIES, MAX_EXPLORE_SLICES,
-    RepoIdentity, SearchMatch, SemanticIndexSnapshot, SliceRequest, TxLock, VerifyRequest,
-    VerifyResponse, VerifyScope, VerifyStatus, WorktreeIndexStats, discover_repo,
-    discover_repo_fast,
+    ImpactRequest, ImpactResponse, MAX_EXPLORE_OUTLINES, RepoIdentity, SearchMatch,
+    SemanticIndexSnapshot, SliceRequest, TxLock, VerifyRequest, VerifyResponse, VerifyScope,
+    VerifyStatus, WorktreeIndexStats, discover_repo, discover_repo_fast,
 };
 use olem_store::{KvMutateTryOutcome, KvWriteOutcome, OverlayFileEntry, StoreHandle};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEDUP_SLIDING_WINDOW_CALLS: u64 = 10;
-const DEFAULT_SESSION_ID: &str = "__default__";
+pub(super) const DEFAULT_SESSION_ID: &str = "__default__";
 const MAX_ACTIVE_DEDUP_SESSIONS: usize = 64;
 const DEDUP_SESSION_TTL_SECS: u64 = 1800;
 const TX_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -55,23 +53,28 @@ pub const APPLY_CANCEL_ARMED: u8 = 0;
 pub const APPLY_CANCELLED: u8 = 1;
 pub const APPLY_COMMIT_STARTED: u8 = 2;
 
-pub fn verify_status_and_scope_reusable(
-    status: VerifyStatus,
-    report: Option<&VerifyResponse>,
-    requested: VerifyScope,
-) -> bool {
+fn is_terminal_verify_status(status: VerifyStatus) -> bool {
     matches!(
         status,
         VerifyStatus::Passed
             | VerifyStatus::Failed
             | VerifyStatus::UncoveredZeroTests
             | VerifyStatus::TaintedByConcurrentEdit
-    ) && report.is_some_and(|r| {
-        r.snapshot_isolated
-            && !r.input_snapshot_id.is_empty()
-            && !r.plan_id.is_empty()
-            && r.scope == requested
-    })
+    )
+}
+
+pub fn verify_status_and_scope_reusable(
+    status: VerifyStatus,
+    report: Option<&VerifyResponse>,
+    requested: VerifyScope,
+) -> bool {
+    is_terminal_verify_status(status)
+        && report.is_some_and(|r| {
+            r.snapshot_isolated
+                && !r.input_snapshot_id.is_empty()
+                && !r.plan_id.is_empty()
+                && r.scope == requested
+        })
 }
 
 pub fn verify_satisfies_requested_scope(
@@ -87,6 +90,65 @@ pub fn verify_satisfies_requested_scope(
             (Some(r), Some(snap), Some(plan))
                 if r.input_snapshot_id == snap && r.plan_id == plan
         )
+}
+
+/// Only a replay can carry a previous report. Freshly committed edits always need a new run.
+pub(crate) async fn verification_after_commit(
+    root: &Path,
+    scope: Option<VerifyScope>,
+    response: &ApplyResponse,
+    hashes: BTreeMap<String, String>,
+) -> Option<VerifyRequest> {
+    let scope = scope.filter(|_| response.edit_status == EditStatus::Committed)?;
+    let mut request = VerifyRequest {
+        worktree_root: Some(root.to_owned()),
+        scope,
+        changed_files: response.files.iter().map(|f| f.path.clone()).collect(),
+        ..Default::default()
+    };
+    let report = response.verify_report.as_ref();
+    if let Some(previous) = report
+        && verify_status_and_scope_reusable(response.verify_status, report, scope)
+    {
+        let snapshot = previous.input_snapshot_id.clone();
+        let paths: Vec<_> = hashes.keys().cloned().collect();
+        let plan = request.clone();
+        let root = root.to_owned();
+        let check = tokio::task::spawn_blocking(move || -> Result<_> {
+            let current = olem_verify::compute_input_snapshot_id(&root, &paths)?;
+            let plan_id = (current == snapshot)
+                .then(|| olem_verify::compute_verify_plan_id(&root, &root, &plan))
+                .flatten();
+            Ok((current, plan_id))
+        })
+        .await
+        .context("verification reuse worker failed")
+        .and_then(|result| result);
+        match check {
+            Ok((current, plan_id))
+                if verify_satisfies_requested_scope(
+                    response.verify_status,
+                    report,
+                    scope,
+                    Some(&current),
+                    plan_id.as_deref(),
+                ) =>
+            {
+                return None;
+            }
+            Ok(_) => {}
+            Err(err) => olem_proto::log_daemon_event(
+                "warn",
+                "verify_reuse_skipped",
+                &format!(
+                    "op_id={} stage=snapshot error={err:#}",
+                    response.op_id.as_deref().unwrap_or("-")
+                ),
+            ),
+        }
+    }
+    request.expected_post_apply_hashes = hashes;
+    Some(request)
 }
 
 fn next_op_id() -> String {
@@ -149,7 +211,7 @@ fn is_live_engine_instance(id: &str) -> bool {
     live_engine_instances().lock().contains(id)
 }
 
-fn merge_optional_errors(a: Option<String>, b: Option<String>) -> Option<String> {
+pub(crate) fn merge_optional_errors(a: Option<String>, b: Option<String>) -> Option<String> {
     match (a, b) {
         (Some(x), Some(y)) if !x.is_empty() && !y.is_empty() => Some(format!("{x}; {y}")),
         (Some(x), _) if !x.is_empty() => Some(x),
@@ -253,6 +315,24 @@ fn remove_committed_receipt(path: &Path, op_id: &str) {
 fn remove_tx_committed_artifacts(tx_dir: &Path, op_id: &str) {
     remove_committed_receipt(&committed_journal_path_for_op(tx_dir, op_id), op_id);
     remove_committed_receipt(&legacy_tx_committed_receipt_path(tx_dir, op_id), op_id);
+}
+
+// Acquire in commit order. A busy v0.1.10 process keeps exclusive access
+// to the in-tree journal until it releases its own lock.
+fn try_legacy_locks(repo: &RepoIdentity, timeout: Duration) -> Option<(TxLock, TxLock)> {
+    let path = repo.legacy_in_tree_olem_data_dir()?.join("tx.lock");
+    if TxLock::is_held(&path).unwrap_or(true) {
+        return None;
+    }
+    let current = TxLock::acquire(repo.tx_lock_path(), timeout).ok()?;
+    let legacy = TxLock::acquire(path, timeout).ok()?;
+    Some((current, legacy))
+}
+
+fn legacy_database(repo: &RepoIdentity, db: &Path) -> Option<PathBuf> {
+    repo.existing_legacy_in_tree_db_path().filter(|legacy| {
+        olem_proto::normalize_canon_path(legacy) != olem_proto::normalize_canon_path(db)
+    })
 }
 
 fn remove_tx_committed_artifacts_locked(repo: &RepoIdentity, op_id: &str) {
@@ -371,15 +451,9 @@ fn list_tx_committed_records(tx_dir: &Path) -> Result<Vec<(PathBuf, PersistedOpR
 }
 
 fn regular_file_matches_blake3(path: &Path, expected_hex: &str) -> bool {
-    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
-        return false;
-    }
-    let Ok(mut file) = fs::File::open(path) else {
+    let Ok((mut file, _)) = olem_proto::encoding::open_regular_file(path) else {
         return false;
     };
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return false;
-    }
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(&mut file).is_ok() && hasher.finalize().to_hex().as_str() == expected_hex
 }
@@ -394,75 +468,57 @@ fn disk_matches_post_apply_hashes(
             .all(|(rel, expected)| regular_file_matches_blake3(&canon_root.join(rel), expected))
 }
 
-fn find_tx_committed_record_by_fingerprint(
-    tx_dir: &Path,
-    canon_root: &Path,
-    edits_fingerprint: &str,
-    now: u64,
-) -> Result<Option<PersistedOpRecord>> {
-    let mut best: Option<PersistedOpRecord> = None;
-    for (_, rec) in list_tx_committed_records(tx_dir)? {
-        let rec_canon = olem_proto::normalize_canon_path(&rec.worktree_root);
-        if rec_canon == canon_root
-            && rec.edits_fingerprint == edits_fingerprint
-            && now.saturating_sub(rec.updated_at_secs) <= IDEMPOTENT_RETRY_WINDOW_SECS
-            && matches!(
-                rec.response.edit_status,
-                EditStatus::Committed | EditStatus::PartiallyCommitted
-            )
-            && disk_matches_post_apply_hashes(canon_root, &rec.post_apply_hashes)
-            && best.as_ref().is_none_or(|curr| is_record_newer(&rec, curr))
-        {
-            best = Some(rec);
-        }
+impl PersistedOpRecord {
+    fn version(&self) -> (u64, u64) {
+        (self.verify_attempt, self.state_seq)
     }
-    Ok(best)
+
+    fn newer_than(&self, current: &Self) -> bool {
+        (self.version(), !self.in_progress, self.updated_at_secs)
+            > (
+                current.version(),
+                !current.in_progress,
+                current.updated_at_secs,
+            )
+    }
+
+    fn preferred_over(&self, current: &Self) -> bool {
+        self.newer_than(current)
+            || (self.receipt_persisted
+                && !current.receipt_persisted
+                && self.version() == current.version())
+    }
+
+    fn into_status(mut self) -> (bool, ApplyResponse) {
+        self.response.error =
+            merge_optional_errors(self.response.error, self.pending_persist_warning);
+        (self.in_progress, self.response)
+    }
 }
 
-fn is_record_newer(candidate: &PersistedOpRecord, current: &PersistedOpRecord) -> bool {
-    let key = |r: &PersistedOpRecord| {
-        (
-            r.verify_attempt,
-            r.state_seq,
-            u8::from(!r.in_progress),
-            r.updated_at_secs,
-        )
-    };
-    key(candidate) > key(current)
-}
-
-fn response_with_persist_warning(rec: &PersistedOpRecord) -> ApplyResponse {
-    let mut resp = rec.response.clone();
-    resp.error = merge_optional_errors(resp.error.take(), rec.pending_persist_warning.clone());
-    resp
-}
-
+// Bounded to 128 receipts. Snapshot references, not verification output,
+// before releasing the lock to check files or SQLite.
 #[derive(Default)]
 struct OpRegistry {
-    order: Vec<String>,
-    by_id: HashMap<String, PersistedOpRecord>,
+    records: VecDeque<Arc<PersistedOpRecord>>,
 }
 
 impl OpRegistry {
-    pub(super) fn upsert(&mut self, rec: PersistedOpRecord) {
-        let id = rec.op_id.clone();
-        if let Some(existing) = self.by_id.get(&id) {
-            if is_record_newer(existing, &rec)
-                || ((existing.verify_attempt, existing.state_seq)
-                    == (rec.verify_attempt, rec.state_seq)
-                    && existing.receipt_persisted
-                    && !rec.receipt_persisted)
-            {
-                return;
+    fn get(&self, id: &str) -> Option<Arc<PersistedOpRecord>> {
+        self.records.iter().rev().find(|r| r.op_id == id).cloned()
+    }
+
+    fn upsert(&mut self, rec: PersistedOpRecord) {
+        if let Some(old) = self.records.iter_mut().rev().find(|r| r.op_id == rec.op_id) {
+            if !old.preferred_over(&rec) {
+                *old = Arc::new(rec);
             }
-        } else {
-            self.order.push(id.clone());
+            return;
         }
-        self.by_id.insert(id, rec);
-        while self.order.len() > MAX_RECENT_OPS {
-            let oldest = self.order.remove(0);
-            self.by_id.remove(&oldest);
+        if self.records.len() == MAX_RECENT_OPS {
+            self.records.pop_front();
         }
+        self.records.push_back(Arc::new(rec));
     }
 }
 
@@ -498,12 +554,18 @@ struct SessionReadState {
     call_seq: u64,
     clear_epoch: u64,
     last_active_secs: u64,
-    worktree_root: Option<PathBuf>,
     entries: ReadHistory,
     last_hits: ReadRanges,
 }
 
 impl SessionReadState {
+    fn shared(now: u64) -> SessionShard {
+        Arc::new(Mutex::new(Self {
+            last_active_secs: now,
+            ..Default::default()
+        }))
+    }
+
     fn clear_reads(&mut self, root: Option<&Path>) {
         self.clear_epoch = self.clear_epoch.wrapping_add(1);
         if let Some(root) = root {
@@ -524,27 +586,8 @@ impl SessionReadState {
     }
 }
 
-struct SessionShard {
-    last_active_secs: AtomicU64,
-    state: Mutex<SessionReadState>,
-}
-
-impl SessionShard {
-    fn new(now: u64) -> Self {
-        Self {
-            last_active_secs: AtomicU64::new(now),
-            state: Mutex::new(SessionReadState {
-                last_active_secs: now,
-                ..Default::default()
-            }),
-        }
-    }
-}
-
-#[derive(Default)]
-struct SessionReadRegistry {
-    sessions: HashMap<String, Arc<SessionShard>>,
-}
+type SessionShard = Arc<Mutex<SessionReadState>>;
+type SessionReadRegistry = VecDeque<(String, SessionShard)>;
 
 struct WholeFileShortcut {
     document: Arc<explore::ExploreDocument>,
@@ -552,7 +595,7 @@ struct WholeFileShortcut {
 }
 
 struct SessionReadPlan {
-    shard: Arc<SessionShard>,
+    shard: SessionShard,
     observed_clear_epoch: u64,
     single_request: Option<(usize, usize, bool)>,
     whole_file_shortcuts: HashMap<usize, WholeFileShortcut>,
@@ -561,7 +604,7 @@ struct SessionReadPlan {
 
 /// Owned by a single response. No source files or session locks are retained while waiting for IPC.
 pub(crate) struct PendingSliceCommit {
-    shard: Arc<SessionShard>,
+    shard: SessionShard,
     observed_clear_epoch: u64,
     loaded: Vec<(String, ReadKey, ReadSpanRecord)>,
     hits: ReadRanges,
@@ -576,23 +619,25 @@ struct ExploreTelemetry {
     redacted_paths: usize,
 }
 
-type KeyedAsyncLocks = Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
+pub(crate) type KeyedAsyncLocks<K = String> = HashMap<K, Weak<tokio::sync::Mutex<()>>>;
 
-fn weak_async_lock(
-    map: &KeyedAsyncLocks,
-    key: &str,
+pub(crate) fn weak_async_lock<K: Eq + std::hash::Hash + ToOwned + ?Sized>(
+    locks: &mut KeyedAsyncLocks<K::Owned>,
+    key: &K,
     prune_cap: usize,
-) -> Arc<tokio::sync::Mutex<()>> {
-    let mut g = map.lock();
-    if let Some(existing) = g.get(key).and_then(Weak::upgrade) {
+) -> Arc<tokio::sync::Mutex<()>>
+where
+    K::Owned: Eq + std::hash::Hash,
+{
+    if let Some(existing) = locks.get(key).and_then(Weak::upgrade) {
         return existing;
     }
-    if g.len() > prune_cap {
-        g.retain(|_, w| w.strong_count() > 0);
+    if locks.len() > prune_cap {
+        locks.retain(|_, w| w.strong_count() > 0);
     }
-    let m = Arc::new(tokio::sync::Mutex::new(()));
-    g.insert(key.to_string(), Arc::downgrade(&m));
-    m
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key.to_owned(), Arc::downgrade(&lock));
+    lock
 }
 
 const MAX_SPAN_CACHE_ENTRIES: usize = 256;
@@ -608,183 +653,101 @@ pub(super) struct CachedDocCore {
     pub outline: OnceLock<FileOutline>,
 }
 
-struct DocCacheEntry {
-    core: Arc<CachedDocCore>,
-    approx_bytes: usize,
-    last_access_seq: u64,
+struct CacheEntry<V> {
+    value: Arc<V>,
+    bytes: usize,
+    last_used: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ExploreFileStamp {
-    len: u64,
-    modified_ns: u128,
-    created_ns: Option<u128>,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(unix)]
-    ctime_sec: i64,
-    #[cfg(unix)]
-    ctime_nsec: i64,
+struct ByteLru<K, V> {
+    entries: HashMap<K, CacheEntry<V>>,
+    bytes: usize,
+    clock: u64,
 }
 
-pub(super) fn explore_file_stamp(meta: &fs::Metadata) -> Option<ExploreFileStamp> {
-    let modified_ns = meta
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
-    let created_ns = meta
-        .created()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos());
-    Some(ExploreFileStamp {
-        len: meta.len(),
-        modified_ns,
-        created_ns,
-        #[cfg(unix)]
-        ino: {
-            use std::os::unix::fs::MetadataExt;
-            meta.ino()
-        },
-        #[cfg(unix)]
-        ctime_sec: {
-            use std::os::unix::fs::MetadataExt;
-            meta.ctime()
-        },
-        #[cfg(unix)]
-        ctime_nsec: {
-            use std::os::unix::fs::MetadataExt;
-            meta.ctime_nsec()
-        },
-    })
+impl<K, V> Default for ByteLru<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            clock: 0,
+        }
+    }
 }
 
-#[derive(Default)]
-pub(super) struct DocDecodeCache {
-    access_seq: u64,
-    digest_bytes: usize,
-    stamp_bytes: usize,
-    entries: HashMap<(PathBuf, [u8; 32]), DocCacheEntry>,
-    stamp_entries: HashMap<(PathBuf, ExploreFileStamp), DocCacheEntry>,
-}
-
-impl DocDecodeCache {
-    fn estimate_core_bytes(path: &Path, core: &CachedDocCore) -> usize {
-        path.as_os_str()
-            .len()
-            .saturating_add(96)
-            .saturating_add(core.text.len())
-            .saturating_add(core.hash.len())
-            .saturating_add(
-                core.line_offsets
-                    .len()
-                    .saturating_mul(std::mem::size_of::<usize>()),
-            )
+impl<K: Eq + std::hash::Hash + Clone, V> ByteLru<K, V> {
+    fn get_if(&mut self, key: &K, accept: impl FnOnce(&V) -> bool) -> Option<Arc<V>> {
+        let entry = self.entries.get_mut(key)?;
+        if !accept(&entry.value) {
+            return None;
+        }
+        self.clock += 1;
+        entry.last_used = self.clock;
+        Some(Arc::clone(&entry.value))
     }
 
-    pub(super) fn get(&mut self, canon: &Path, digest: [u8; 32]) -> Option<Arc<CachedDocCore>> {
-        self.access_seq = self.access_seq.wrapping_add(1);
-        let seq = self.access_seq;
-        let key = (canon.to_path_buf(), digest);
-        let entry = self.entries.get_mut(&key)?;
-        entry.last_access_seq = seq;
-        Some(Arc::clone(&entry.core))
+    fn remove(&mut self, key: &K) {
+        if let Some(old) = self.entries.remove(key) {
+            self.bytes -= old.bytes;
+        }
     }
 
-    pub(super) fn get_by_stamp(
+    fn insert(
         &mut self,
-        canon: &Path,
-        stamp: ExploreFileStamp,
-    ) -> Option<Arc<CachedDocCore>> {
-        self.access_seq = self.access_seq.wrapping_add(1);
-        let seq = self.access_seq;
-        let key = (canon.to_path_buf(), stamp);
-        let entry = self.stamp_entries.get_mut(&key)?;
-        entry.last_access_seq = seq;
-        Some(Arc::clone(&entry.core))
-    }
-
-    pub(super) fn insert(&mut self, canon: PathBuf, digest: [u8; 32], core: Arc<CachedDocCore>) {
-        let approx_bytes = Self::estimate_core_bytes(&canon, &core);
-        if approx_bytes > MAX_DOC_CACHE_BYTES / 2 {
-            return;
+        key: K,
+        value: Arc<V>,
+        bytes: usize,
+        max_entries: usize,
+        budget: usize,
+    ) -> bool {
+        self.remove(&key);
+        if bytes > budget {
+            return false;
         }
-        self.access_seq = self.access_seq.wrapping_add(1);
-        let seq = self.access_seq;
-        let key = (canon, digest);
-        if let Some(prev) = self.entries.remove(&key) {
-            self.digest_bytes = self.digest_bytes.saturating_sub(prev.approx_bytes);
-        }
-        while !self.entries.is_empty()
-            && (self.entries.len() >= MAX_DOC_CACHE_ENTRIES
-                || self.digest_bytes.saturating_add(approx_bytes) > MAX_DOC_CACHE_BYTES)
-        {
-            let Some(oldest_key) = self
+        while self.entries.len() >= max_entries || self.bytes > budget - bytes {
+            let (oldest, _) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, v)| v.last_access_seq)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&oldest_key) {
-                self.digest_bytes = self.digest_bytes.saturating_sub(removed.approx_bytes);
-            }
+                .min_by_key(|(_, entry)| entry.last_used)
+                .unwrap();
+            self.remove(&oldest.clone());
         }
-        self.digest_bytes = self.digest_bytes.saturating_add(approx_bytes);
+        self.clock += 1;
+        self.bytes += bytes;
         self.entries.insert(
             key,
-            DocCacheEntry {
-                core,
-                approx_bytes,
-                last_access_seq: seq,
+            CacheEntry {
+                value,
+                bytes,
+                last_used: self.clock,
             },
         );
+        true
+    }
+}
+
+type DocDecodeCache<Version> = ByteLru<(PathBuf, Version), CachedDocCore>;
+
+impl<Version: Eq + std::hash::Hash + Clone> DocDecodeCache<Version> {
+    fn get_doc(&mut self, path: &Path, version: Version) -> Option<Arc<CachedDocCore>> {
+        self.get_if(&(path.to_owned(), version), |_| true)
     }
 
-    pub(super) fn insert_stamp(
-        &mut self,
-        canon: PathBuf,
-        stamp: ExploreFileStamp,
-        core: Arc<CachedDocCore>,
-    ) {
-        let approx_bytes = Self::estimate_core_bytes(&canon, &core);
-        if approx_bytes > MAX_DOC_CACHE_BYTES / 2 {
-            return;
+    fn insert_doc(&mut self, path: &Path, version: Version, core: &Arc<CachedDocCore>) {
+        let bytes = path.as_os_str().len()
+            + 96
+            + core.text.len()
+            + core.hash.len()
+            + std::mem::size_of_val(core.line_offsets.as_slice());
+        if bytes <= MAX_DOC_CACHE_BYTES / 2 {
+            self.insert(
+                (path.to_owned(), version),
+                Arc::clone(core),
+                bytes,
+                MAX_DOC_CACHE_ENTRIES,
+                MAX_DOC_CACHE_BYTES,
+            );
         }
-        self.access_seq = self.access_seq.wrapping_add(1);
-        let seq = self.access_seq;
-        let key = (canon, stamp);
-        if let Some(prev) = self.stamp_entries.remove(&key) {
-            self.stamp_bytes = self.stamp_bytes.saturating_sub(prev.approx_bytes);
-        }
-        while !self.stamp_entries.is_empty()
-            && (self.stamp_entries.len() >= MAX_DOC_CACHE_ENTRIES
-                || self.stamp_bytes.saturating_add(approx_bytes) > MAX_DOC_CACHE_BYTES)
-        {
-            let Some(oldest_key) = self
-                .stamp_entries
-                .iter()
-                .min_by_key(|(_, v)| v.last_access_seq)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some(removed) = self.stamp_entries.remove(&oldest_key) {
-                self.stamp_bytes = self.stamp_bytes.saturating_sub(removed.approx_bytes);
-            }
-        }
-        self.stamp_bytes = self.stamp_bytes.saturating_add(approx_bytes);
-        self.stamp_entries.insert(
-            key,
-            DocCacheEntry {
-                core,
-                approx_bytes,
-                last_access_seq: seq,
-            },
-        );
     }
 }
 
@@ -803,101 +766,44 @@ pub struct ExploreIoParseStats {
     pub stamp_cache_bytes: usize,
 }
 
-struct SpanCacheEntry {
-    spans: Arc<Vec<olem_graph::outline::SymbolSpan>>,
-    approx_bytes: usize,
-    last_access_seq: u64,
-}
-
-#[derive(Default)]
-pub(super) struct SpanParseCache {
-    access_seq: u64,
-    total_bytes: usize,
-    entries: HashMap<(String, GrammarId), SpanCacheEntry>,
-}
+type SpanParseCache = ByteLru<(String, GrammarId), Vec<olem_graph::outline::SymbolSpan>>;
 
 impl SpanParseCache {
-    fn estimate_spans_bytes(hash: &str, spans: &[olem_graph::outline::SymbolSpan]) -> usize {
+    fn insert_spans(
+        &mut self,
+        hash: &str,
+        grammar: GrammarId,
+        spans: &Arc<Vec<olem_graph::outline::SymbolSpan>>,
+    ) {
         let strings: usize = spans
             .iter()
             .map(|s| s.name.len() + s.qualified_name.len() + s.kind.len() + s.signature.len())
             .sum();
-        hash.len()
-            .saturating_add(32)
-            .saturating_add(
-                spans
-                    .len()
-                    .saturating_mul(std::mem::size_of::<olem_graph::outline::SymbolSpan>()),
-            )
-            .saturating_add(strings)
-    }
-
-    pub(super) fn get(
-        &mut self,
-        hash: &str,
-        grammar: GrammarId,
-    ) -> Option<Arc<Vec<olem_graph::outline::SymbolSpan>>> {
-        self.access_seq = self.access_seq.wrapping_add(1);
-        let seq = self.access_seq;
-        let key = (hash.to_string(), grammar);
-        let entry = self.entries.get_mut(&key)?;
-        entry.last_access_seq = seq;
-        Some(Arc::clone(&entry.spans))
-    }
-
-    pub(super) fn insert(
-        &mut self,
-        hash: String,
-        grammar: GrammarId,
-        spans: Arc<Vec<olem_graph::outline::SymbolSpan>>,
-    ) {
-        let approx_bytes = Self::estimate_spans_bytes(&hash, &spans);
-        if approx_bytes > MAX_SPAN_CACHE_BYTES / 2 {
-            return;
+        let bytes = hash.len() + 32 + std::mem::size_of_val(spans.as_slice()) + strings;
+        if bytes <= MAX_SPAN_CACHE_BYTES / 2 {
+            self.insert(
+                (hash.to_owned(), grammar),
+                Arc::clone(spans),
+                bytes,
+                MAX_SPAN_CACHE_ENTRIES,
+                MAX_SPAN_CACHE_BYTES,
+            );
         }
-        self.access_seq = self.access_seq.wrapping_add(1);
-        let seq = self.access_seq;
-        let key = (hash, grammar);
-        if let Some(prev) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
-        }
-        while !self.entries.is_empty()
-            && (self.entries.len() >= MAX_SPAN_CACHE_ENTRIES
-                || self.total_bytes.saturating_add(approx_bytes) > MAX_SPAN_CACHE_BYTES)
-        {
-            let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, v)| v.last_access_seq)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&oldest_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
-            }
-        }
-        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
-        self.entries.insert(
-            key,
-            SpanCacheEntry {
-                spans,
-                approx_bytes,
-                last_access_seq: seq,
-            },
-        );
     }
 }
 
 #[derive(Default)]
 pub(super) struct ExploreRuntimeMetrics {
+    cancelled_scans: AtomicU64,
+    active_scans: AtomicUsize,
     pub(super) files_read: AtomicU64,
     pub(super) bytes_read: AtomicU64,
     pub(super) files_decoded: AtomicU64,
     pub(super) tree_parses: AtomicU64,
     pub(super) span_cache_hits: AtomicU64,
-    pub(super) span_cache: Mutex<SpanParseCache>,
-    pub(super) doc_cache: Mutex<DocDecodeCache>,
+    span_cache: Mutex<SpanParseCache>,
+    doc_cache: Mutex<DocDecodeCache<[u8; 32]>>,
+    stamp_cache: Mutex<DocDecodeCache<olem_proto::file_meta::FileMetaIdentity>>,
 }
 
 fn explore_compute_concurrency() -> usize {
@@ -913,16 +819,14 @@ pub struct OlemEngine {
     runtime_instance_id: Arc<str>,
     read_dedup: Arc<Mutex<SessionReadRegistry>>,
     total_dedup_saved_bytes: Arc<AtomicUsize>,
-    session_read_locks: Arc<KeyedAsyncLocks>,
+    session_read_locks: Arc<Mutex<KeyedAsyncLocks>>,
     explore_compute_permits: Arc<tokio::sync::Semaphore>,
     tx_mutex: Arc<tokio::sync::Mutex<()>>,
-    op_locks: Arc<KeyedAsyncLocks>,
+    op_locks: Arc<Mutex<KeyedAsyncLocks>>,
     recent_ops: Arc<Mutex<OpRegistry>>,
     semantic_mem_cache: Arc<Mutex<impact_verify::SemanticMemoryCache>>,
-    impact_csr_cache: Arc<Mutex<Option<(u64, Arc<CsrSemanticGraph>)>>>,
+    impact_csr_cache: Arc<Mutex<Option<impact_verify::ImpactGraph>>>,
     semantic_warm_inflight: Arc<Mutex<HashSet<PathBuf>>>,
-    active_explore_scans: Arc<AtomicUsize>,
-    cancelled_explore_scans: Arc<AtomicU64>,
     l0_rebuild_count: Arc<AtomicU64>,
     explore_metrics: Arc<ExploreRuntimeMetrics>,
     legacy_db_migrated: Arc<AtomicBool>,
@@ -945,26 +849,28 @@ impl OlemEngine {
     }
 
     fn init_with_repo(repo: RepoIdentity, db_path: PathBuf) -> Result<Self> {
-        let legacy_db_opt = repo.existing_legacy_in_tree_db_path().filter(|leg| {
-            olem_proto::normalize_canon_path(leg) != olem_proto::normalize_canon_path(&db_path)
-        });
-        let (store, legacy_db_migrated) = if let Some(ref legacy_db) = legacy_db_opt {
-            let legacy_lock_path = repo.worktree_root.join(".olem-data/olem/tx.lock");
-            if !TxLock::is_held(&legacy_lock_path).unwrap_or(true)
-                && let Ok(_new_lock) =
-                    TxLock::acquire(repo.tx_lock_path(), Duration::from_millis(50))
-                && let Ok(_leg_lock) = TxLock::acquire(&legacy_lock_path, Duration::from_millis(50))
-            {
-                let store = StoreHandle::open_with_legacy_op_db(
-                    &db_path,
-                    Some((legacy_db.as_path(), true)),
-                )?;
-                (store, true)
-            } else {
-                (StoreHandle::open(&db_path)?, false)
+        let legacy = legacy_database(&repo, &db_path);
+        let mut migrated = legacy.is_none();
+        let store = if let Some(path) = legacy.as_deref()
+            && let Some(_locks) = try_legacy_locks(&repo, Duration::from_millis(50))
+        {
+            match StoreHandle::open_with_legacy_op_db(&db_path, Some((path, true))) {
+                Ok(store) => {
+                    migrated = true;
+                    store
+                }
+                Err(error) => {
+                    // Reads may proceed. Operation lookup and edits must retry the import.
+                    olem_proto::log_daemon_event(
+                        "warn",
+                        "legacy_db_op_migration_failed",
+                        &format!("{error:#}"),
+                    );
+                    StoreHandle::open(&db_path)?
+                }
             }
         } else {
-            (StoreHandle::open(&db_path)?, true)
+            StoreHandle::open(&db_path)?
         };
         let runtime_instance_id: Arc<str> = Arc::from(next_op_id());
         register_live_engine_instance(&runtime_instance_id);
@@ -984,11 +890,9 @@ impl OlemEngine {
             semantic_mem_cache: Arc::new(Mutex::new(impact_verify::SemanticMemoryCache::default())),
             impact_csr_cache: Arc::new(Mutex::new(None)),
             semantic_warm_inflight: Arc::new(Mutex::new(HashSet::new())),
-            active_explore_scans: Arc::new(AtomicUsize::new(0)),
-            cancelled_explore_scans: Arc::new(AtomicU64::new(0)),
             l0_rebuild_count: Arc::new(AtomicU64::new(0)),
             explore_metrics: Arc::new(ExploreRuntimeMetrics::default()),
-            legacy_db_migrated: Arc::new(AtomicBool::new(legacy_db_migrated)),
+            legacy_db_migrated: Arc::new(AtomicBool::new(migrated)),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
         };
         engine.try_recover_legacy_in_tree_journals_on_open();
@@ -996,52 +900,40 @@ impl OlemEngine {
         Ok(engine)
     }
 
-    pub(super) async fn ensure_legacy_sqlite_ops_migrated(&self, locks_already_held: bool) {
+    async fn ensure_legacy_sqlite_ops_migrated(&self, locked: bool) -> Result<()> {
         if self.legacy_db_migrated.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
-        let Some(legacy_db) = self.repo.existing_legacy_in_tree_db_path().filter(|leg| {
-            olem_proto::normalize_canon_path(leg)
-                != olem_proto::normalize_canon_path(self.store.db_path())
-        }) else {
+        let Some(db) = legacy_database(&self.repo, self.store.db_path()) else {
             self.legacy_db_migrated.store(true, Ordering::Release);
-            return;
+            return Ok(());
         };
-        if locks_already_held {
-            if self.store.import_legacy_op_kv(legacy_db, true).await.is_ok() {
-                self.legacy_db_migrated.store(true, Ordering::Release);
-            }
-            return;
-        }
-        let legacy_lock_path = self.repo.worktree_root.join(".olem-data/olem/tx.lock");
-        if TxLock::is_held(&legacy_lock_path).unwrap_or(true) {
-            let _ = self.store.import_legacy_op_kv(legacy_db, false).await;
-            return;
-        }
-        let locked = TxLock::acquire(self.repo.tx_lock_path(), Duration::from_millis(25))
-            .ok()
-            .zip(TxLock::acquire(&legacy_lock_path, Duration::from_millis(25)).ok());
-        let mark = locked.is_some();
-        if self.store.import_legacy_op_kv(legacy_db, mark).await.is_ok() && mark {
+        let locks = if locked {
+            None
+        } else {
+            try_legacy_locks(&self.repo, Duration::from_millis(25))
+        };
+        let complete = locked || locks.is_some();
+        self.store
+            .import_legacy_op_kv(db.clone(), complete)
+            .await
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "stage=legacy_receipts failed to import {}: {err:#}",
+                    db.display()
+                )
+            })?;
+        if complete {
             self.legacy_db_migrated.store(true, Ordering::Release);
         }
-        drop(locked);
+        Ok(())
     }
 
     fn try_recover_legacy_in_tree_journals_on_open(&self) {
-        let Some((legacy_lock_path, legacy_tx_dir)) = self.repo.existing_legacy_in_tree_tx_paths()
-        else {
+        let Some((_, legacy_tx_dir)) = self.repo.existing_legacy_in_tree_tx_paths() else {
             return;
         };
-        // Never touch an in-flight legacy v0.1.10 transaction while another process holds its lock.
-        if TxLock::is_held(&legacy_lock_path).unwrap_or(true) {
-            return;
-        }
-        let Ok(_new_lock) = TxLock::acquire(self.repo.tx_lock_path(), Duration::from_millis(50))
-        else {
-            return;
-        };
-        let Ok(_legacy_lock) = TxLock::acquire(&legacy_lock_path, Duration::from_millis(50)) else {
+        let Some(_locks) = try_legacy_locks(&self.repo, Duration::from_millis(50)) else {
             return;
         };
         match recover_pending_journals(&legacy_tx_dir) {
@@ -1081,51 +973,42 @@ impl OlemEngine {
         }
     }
 
-    fn session_shard_get(&self, session_key: &str) -> Option<Arc<SessionShard>> {
-        self.read_dedup.lock().sessions.get(session_key).cloned()
+    fn session_shard_get(&self, key: &str) -> Option<SessionShard> {
+        self.read_dedup
+            .lock()
+            .iter()
+            .find(|(id, _)| id == key)
+            .map(|(_, shard)| Arc::clone(shard))
     }
 
-    fn session_shard_get_or_create(
-        &self,
-        session_key: &str,
-        now: u64,
-        enforce_cap: bool,
-    ) -> Arc<SessionShard> {
-        let mut guard = self.read_dedup.lock();
-        if enforce_cap {
-            guard.sessions.retain(|k, s| {
-                k == session_key
-                    || now.saturating_sub(s.last_active_secs.load(Ordering::Relaxed))
-                        < DEDUP_SESSION_TTL_SECS
+    fn session_shard_get_or_create(&self, key: &str, now: u64) -> SessionShard {
+        // At most 64 sessions. Queue order resolves ties between accesses in one second.
+        let mut sessions = self.read_dedup.lock();
+        let entry = if let Some(i) = sessions.iter().rposition(|(id, _)| id == key) {
+            sessions.remove(i).unwrap()
+        } else {
+            sessions.retain(|(_, shard)| {
+                shard
+                    .try_lock()
+                    .is_none_or(|s| now.saturating_sub(s.last_active_secs) < DEDUP_SESSION_TTL_SECS)
             });
-            if !guard.sessions.contains_key(session_key)
-                && guard.sessions.len() >= MAX_ACTIVE_DEDUP_SESSIONS
-                && let Some(oldest_key) = guard
-                    .sessions
-                    .iter()
-                    .min_by_key(|(_, s)| s.last_active_secs.load(Ordering::Relaxed))
-                    .map(|(k, _)| k.clone())
-            {
-                guard.sessions.remove(&oldest_key);
+            if sessions.len() == MAX_ACTIVE_DEDUP_SESSIONS {
+                sessions.pop_front();
             }
-        }
-        if let Some(existing) = guard.sessions.get(session_key) {
-            return Arc::clone(existing);
-        }
-        let shard = Arc::new(SessionShard::new(now));
-        guard
-            .sessions
-            .insert(session_key.to_string(), Arc::clone(&shard));
+            (key.to_owned(), SessionReadState::shared(now))
+        };
+        let shard = Arc::clone(&entry.1);
+        sessions.push_back(entry);
         shard
     }
 
     pub(super) fn op_lock_for(&self, op_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        weak_async_lock(&self.op_locks, op_id, MAX_RECENT_OPS * 2)
+        weak_async_lock(&mut self.op_locks.lock(), op_id, MAX_RECENT_OPS * 2)
     }
 
     pub(super) fn session_read_lock_for(&self, session_key: &str) -> Arc<tokio::sync::Mutex<()>> {
         weak_async_lock(
-            &self.session_read_locks,
+            &mut self.session_read_locks.lock(),
             session_key,
             MAX_ACTIVE_DEDUP_SESSIONS * 2,
         )
@@ -1136,27 +1019,21 @@ impl OlemEngine {
     }
 
     pub fn active_explore_scans(&self) -> usize {
-        self.active_explore_scans.load(Ordering::Relaxed)
+        self.explore_metrics.active_scans.load(Ordering::Relaxed)
     }
 
     pub fn cancelled_explore_scans(&self) -> u64 {
-        self.cancelled_explore_scans.load(Ordering::Relaxed)
+        self.explore_metrics.cancelled_scans.load(Ordering::Relaxed)
     }
 
     pub fn explore_io_parse_stats(&self) -> ExploreIoParseStats {
-        let (span_cache_entries, span_cache_bytes) = {
-            let guard = self.explore_metrics.span_cache.lock();
-            (guard.entries.len(), guard.total_bytes)
-        };
-        let (doc_cache_entries, doc_cache_bytes, stamp_cache_entries, stamp_cache_bytes) = {
-            let guard = self.explore_metrics.doc_cache.lock();
-            (
-                guard.entries.len(),
-                guard.digest_bytes,
-                guard.stamp_entries.len(),
-                guard.stamp_bytes,
-            )
-        };
+        fn usage<K, V>(cache: &Mutex<ByteLru<K, V>>) -> (usize, usize) {
+            let guard = cache.lock();
+            (guard.entries.len(), guard.bytes)
+        }
+        let (span_cache_entries, span_cache_bytes) = usage(&self.explore_metrics.span_cache);
+        let (doc_cache_entries, doc_cache_bytes) = usage(&self.explore_metrics.doc_cache);
+        let (stamp_cache_entries, stamp_cache_bytes) = usage(&self.explore_metrics.stamp_cache);
         ExploreIoParseStats {
             files_read: self.explore_metrics.files_read.load(Ordering::Relaxed),
             bytes_read: self.explore_metrics.bytes_read.load(Ordering::Relaxed),
@@ -1170,46 +1047,6 @@ impl OlemEngine {
             stamp_cache_entries,
             stamp_cache_bytes,
         }
-    }
-
-    pub async fn recover_journals_locked(&self) -> Result<Vec<String>> {
-        let _guard = self.tx_mutex.lock().await;
-        let (lock_path, tx_dir) = (self.repo.tx_lock_path(), self.repo.tx_dir());
-        let legacy_olem_dir = self.repo.existing_legacy_in_tree_olem_data_dir();
-        let legacy_tx_flush = legacy_olem_dir
-            .as_ref()
-            .map(|d| d.join("tx"))
-            .filter(|d| d.is_dir());
-        let has_legacy_olem = legacy_olem_dir.is_some();
-        let tx_dir_flush = tx_dir.clone();
-        let (notes, os_tx_lock, legacy_os_tx_lock) =
-            tokio::task::spawn_blocking(move || -> Result<_> {
-                let tx_lock = TxLock::acquire(&lock_path, TX_LOCK_TIMEOUT)?;
-                let mut notes = Vec::new();
-                let mut leg_lock_opt = None;
-                if let Some(leg_olem) = legacy_olem_dir {
-                    let leg_lock = TxLock::acquire(leg_olem.join("tx.lock"), TX_LOCK_TIMEOUT)?;
-                    let leg_tx_dir = leg_olem.join("tx");
-                    if leg_tx_dir.is_dir() {
-                        notes.extend(recover_pending_journals(&leg_tx_dir)?);
-                    }
-                    leg_lock_opt = Some(leg_lock);
-                }
-                notes.extend(recover_pending_journals(&tx_dir)?);
-                Ok((notes, tx_lock, leg_lock_opt))
-            })
-            .await??;
-
-        if has_legacy_olem {
-            self.ensure_legacy_sqlite_ops_migrated(true).await;
-        }
-        if let Some(ref legacy_dir) = legacy_tx_flush {
-            self.flush_committed_records(legacy_dir).await?;
-        }
-        self.flush_committed_records(&tx_dir_flush).await?;
-        drop(legacy_os_tx_lock);
-        drop(os_tx_lock);
-        Ok(notes)
     }
 
     pub fn validate_worktree_root(&self, candidate: &Path) -> Result<PathBuf> {
@@ -1249,32 +1086,28 @@ impl OlemEngine {
         }
     }
 
-    pub fn register_session_meta(&self, session_id: &str, worktree_root: &Path) {
-        let canon_wt =
-            fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
+    pub fn register_session_meta(&self, session_id: &str, _worktree_root: &Path) {
         let now = now_secs();
-        let shard = self.session_shard_get_or_create(session_id, now, false);
-        shard.last_active_secs.store(now, Ordering::Relaxed);
-        let mut sess = shard.state.lock();
+        let shard = self.session_shard_get_or_create(session_id, now);
+        let mut sess = shard.lock();
         sess.expire_reads(now);
         sess.last_active_secs = now;
-        sess.worktree_root = Some(canon_wt);
     }
 
     pub fn remove_session(&self, session_id: &str) {
-        self.read_dedup.lock().sessions.remove(session_id);
+        self.read_dedup.lock().retain(|(id, _)| id != session_id);
     }
 
     /// Explicit administrative reset, never used to resolve host hooks.
     pub fn clear_session_reads(&self, worktree_root: Option<&Path>) {
-        for shard in self.read_dedup.lock().sessions.values() {
-            shard.state.lock().clear_reads(worktree_root);
+        for (_, shard) in self.read_dedup.lock().iter() {
+            shard.lock().clear_reads(worktree_root);
         }
     }
 
     pub fn clear_session_reads_scoped(&self, session_id: &str, worktree_root: Option<&Path>) {
         if let Some(shard) = self.session_shard_get(session_id) {
-            shard.state.lock().clear_reads(worktree_root);
+            shard.lock().clear_reads(worktree_root);
         }
     }
 
@@ -1289,146 +1122,9 @@ impl OlemEngine {
     }
 }
 
-fn strip_copied_range_affixes(mut cur: &str) -> &str {
-    for prefix in ["start-", "lines-", "line-", "s-"] {
-        if cur.len() > prefix.len()
-            && cur[..prefix.len()].eq_ignore_ascii_case(prefix)
-            && cur[prefix.len()..].contains('-')
-        {
-            cur = &cur[prefix.len()..];
-            break;
-        }
-    }
-    for suffix in ["-end", "-e"] {
-        if cur.len() > suffix.len()
-            && cur[cur.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-            && cur[..cur.len() - suffix.len()].contains('-')
-        {
-            cur = &cur[..cur.len() - suffix.len()];
-            break;
-        }
-    }
-    cur
-}
-
-fn parse_range_side(side: &str, placeholders: &[&str], default: usize) -> Option<usize> {
-    let lower = side.to_ascii_lowercase();
-    if lower.is_empty() || placeholders.contains(&lower.as_str()) {
-        return Some(default);
-    }
-    let num = side.strip_prefix(['L', 'l']).unwrap_or(side);
-    match num.parse::<usize>() {
-        Ok(n) => Some(n),
-        Err(_) if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) => Some(usize::MAX),
-        Err(_) => None,
-    }
-}
-
-fn parse_line_range_token(token: &str) -> Option<(usize, usize)> {
-    let normalized = strip_copied_range_affixes(token);
-    if let Some((s, e)) = normalized.split_once('-') {
-        if s.is_empty() && e.is_empty() {
-            return None;
-        }
-        return Some((
-            parse_range_side(s, &["s", "start"], 1)?,
-            parse_range_side(e, &["e", "end", "$"], usize::MAX)?,
-        ));
-    }
-    normalized
-        .trim_start_matches(['L', 'l'])
-        .parse::<usize>()
-        .ok()
-        .map(|n| (n, n))
-}
-
-fn strip_read_file_query_flags(spec: &str) -> (&str, bool, bool) {
-    let Some((base, query)) = spec.rsplit_once('?') else {
-        return (spec, false, false);
-    };
-    if base.is_empty() || query.is_empty() {
-        return (spec, false, false);
-    }
-    let (mut fresh, mut full) = (false, false);
-    for token in query.split('&') {
-        match token {
-            "fresh" => fresh = true,
-            "full" => full = true,
-            _ => return (spec, false, false),
-        }
-    }
-    (base, fresh, full)
-}
-
-pub(crate) fn parse_read_file_spec(spec: &str) -> SliceRequest {
-    let (spec_clean, fresh, full) = strip_read_file_query_flags(spec);
-    if let Some((path, frag)) = spec_clean.rsplit_once('#')
-        && !path.is_empty()
-        && !frag.is_empty()
-    {
-        return match parse_line_range_token(frag) {
-            Some((s, e)) => SliceRequest {
-                path: path.into(),
-                start_line: Some(s),
-                end_line: Some(e),
-                symbol: None,
-                fresh,
-                full,
-                ..Default::default()
-            },
-            None => SliceRequest {
-                path: path.into(),
-                start_line: None,
-                end_line: None,
-                symbol: Some(frag.into()),
-                fresh,
-                full,
-                ..Default::default()
-            },
-        };
-    }
-    if let Some((path, range)) = spec_clean.rsplit_once(':')
-        && let Some((s, e)) = parse_line_range_token(range)
-    {
-        return SliceRequest {
-            path: path.into(),
-            start_line: Some(s),
-            end_line: Some(e),
-            symbol: None,
-            fresh,
-            full,
-            ..Default::default()
-        };
-    }
-    SliceRequest {
-        path: spec_clean.into(),
-        start_line: None,
-        end_line: None,
-        symbol: None,
-        fresh,
-        full,
-        ..Default::default()
-    }
-}
-
 fn git_head_commit(root: &Path) -> Option<String> {
-    let mut cmd = Command::new("git");
-    cmd.args(["rev-parse", "HEAD"]).current_dir(root);
-    olem_proto::configure_no_window_std(&mut cmd, false);
-    let out = cmd.output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn truncate_chars_engine(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    let out = olem_proto::git_readonly(root, &["rev-parse", "--verify", "HEAD"], None)?;
+    Some(String::from_utf8(out).ok()?.trim().to_owned())
 }
 
 fn extract_redacted_error_signature(output: &str) -> String {
@@ -1450,7 +1146,7 @@ fn extract_redacted_error_signature(output: &str) -> String {
         })
         .or_else(|| output.lines().map(str::trim).find(|l| !l.is_empty()))
         .unwrap_or("verify_failed");
-    truncate_chars_engine(&redact_secrets(picked).0, 80)
+    truncate_chars(&redact_secrets(picked).0, 80, "…")
 }
 
 fn extract_failure_symbols(

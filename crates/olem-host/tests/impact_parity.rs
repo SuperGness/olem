@@ -18,20 +18,18 @@ async fn persisted_candidates_preserve_full_graph_results() {
     ]
     .into_iter()
     .enumerate()
-    .map(|(i, (ff, fs, tf, ts))| SemanticEdge {
-        from_file: ff.into(),
-        from_symbol: fs.into(),
-        from_line: i + 1,
-        to_file: tf.into(),
-        to_symbol: ts.into(),
-        to_line: 1,
-        kind: if ff == "impl.rs" {
-            EdgeKind::ImplementsTrait
-        } else {
-            EdgeKind::Calls
-        },
-        source: EdgeSource::SyntaxInferred,
-        detail: String::new(),
+    .map(|(i, (ff, fs, tf, ts))| {
+        SemanticEdge::new(
+            (ff, fs, i + 1),
+            (tf, ts, 1),
+            if ff == "impl.rs" {
+                EdgeKind::ImplementsTrait
+            } else {
+                EdgeKind::Calls
+            },
+            EdgeSource::SyntaxInferred,
+            "",
+        )
     })
     .collect();
     let full = Arc::new(SemanticIndexSnapshot {

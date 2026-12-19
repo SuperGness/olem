@@ -1,42 +1,94 @@
-use olem_host::{DaemonClient, DaemonServer, OlemEngine};
+#[path = "../../test-support/process.rs"]
+mod isolated;
+use isolated::rerun_with_env;
+
+#[path = "../../test-support/project.rs"]
+mod test_project;
+use test_project::write_file;
+
+mod common;
+
+use common::{git, start_daemon, stop_daemon};
+use olem_host::{DaemonClient, OlemEngine};
 use olem_proto::{
-    CodeModeRequest, CodeModeStatus, DaemonRequest, DaemonResponse, ExploreQuery, ExploreRequest,
-    IpcStream,
+    CodeModeRequest, CodeModeResponse, CodeModeStatus, DaemonRequest, DaemonResponse, ExploreQuery,
+    ExploreRequest, IpcStream,
 };
 use std::fs;
-use std::process::Command;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
+fn deadlines(cooperative_ms: u64, kill_ms: u64) -> CodeModeRequest {
+    CodeModeRequest {
+        coop_timeout_ms: Some(cooperative_ms),
+        kill_timeout_ms: Some(kill_ms),
+        ..Default::default()
+    }
+}
+
+async fn local_worker(root: &Path, code: &str, options: CodeModeRequest) -> CodeModeResponse {
+    let request = CodeModeRequest {
+        worktree_root: Some(root.to_owned()),
+        code: code.to_owned(),
+        ..options
+    };
+    olem_sandbox::run_code_mode(root, None, None, request)
+        .await
+        .unwrap()
+}
+
+async fn search(socket: &Path, root: &Path, pattern: &str) -> DaemonResponse {
+    let query = ExploreQuery::Lexical {
+        pattern: pattern.into(),
+        path: None,
+        glob: None,
+        case_sensitive: Some(true),
+        word: None,
+        output_mode: None,
+        max_results: Some(5),
+    };
+    let request = ExploreRequest {
+        worktree_root: Some(root.to_owned()),
+        queries: vec![query],
+        ..Default::default()
+    };
+    DaemonClient::send(socket, &DaemonRequest::Explore(request))
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn dual_tier_quotas_js_64mb_and_combined_128mb_with_separate_rss() {
+    if rerun_with_env(
+        dual_tier_quotas_js_64mb_and_combined_128mb_with_separate_rss,
+        &[("OLEM_SANDBOX_TEST_HOOKS", Some("1"))],
+    )
+    .await
+    {
+        return;
+    }
     let dir = tempdir().unwrap();
     let root = dir.path();
 
     // 1. JS-only hits 64 MB sub-quota cleanly (separate from 128 MB combined managed quota!)
-    let js_oom = olem_sandbox::run_code_mode(
+    let quotas = CodeModeRequest {
+        js_quota_bytes: Some(64 * 1024 * 1024),
+        managed_quota_bytes: Some(128 * 1024 * 1024),
+        ..deadlines(3000, 3500)
+    };
+    let js_oom = local_worker(
         root,
-        None,
-        None,
-        CodeModeRequest {
-            worktree_root: Some(root.to_path_buf()),
-            code: r#"
+        r#"
                 const chunks: Uint8Array[] = [];
                 for (let i = 0; i < 200; i++) {
                     chunks.push(new Uint8Array(1024 * 1024));
                 }
                 return chunks.length;
-            "#
-            .to_string(),
-            js_quota_bytes: Some(64 * 1024 * 1024),
-            managed_quota_bytes: Some(128 * 1024 * 1024),
-            coop_timeout_ms: Some(3000),
-            kill_timeout_ms: Some(3500),
-            ..Default::default()
-        },
+            "#,
+        quotas.clone(),
     )
-    .await
-    .unwrap();
+    .await;
 
     assert_eq!(
         js_oom.status,
@@ -55,16 +107,7 @@ async fn dual_tier_quotas_js_64mb_and_combined_128mb_with_separate_rss() {
     );
 
     // 2. Combined JS (~32 MB, under 64 MB JS sub-quota!) + native parse (~105 MB) hits 128 MB managed cap!
-    unsafe {
-        std::env::set_var("OLEM_SANDBOX_TEST_HOOKS", "1");
-    }
-    let combined_oom = olem_sandbox::run_code_mode(
-        root,
-        None,
-        None,
-        CodeModeRequest {
-            worktree_root: Some(root.to_path_buf()),
-            code: r#"
+    let combined_oom = local_worker(root, r#"
                 const jsChunks: Uint8Array[] = [];
                 for (let i = 0; i < 32; i++) {
                     jsChunks.push(new Uint8Array(1024 * 1024));
@@ -72,17 +115,7 @@ async fn dual_tier_quotas_js_64mb_and_combined_128mb_with_separate_rss() {
                 // Retain native parses in Rust heap until combined JS + native exceeds 128 MB
                 olem.retainNativeParse("export function demo(x: number): number { return x + 1; }", 110);
                 return jsChunks.length;
-            "#
-            .to_string(),
-            js_quota_bytes: Some(64 * 1024 * 1024),
-            managed_quota_bytes: Some(128 * 1024 * 1024),
-            coop_timeout_ms: Some(3000),
-            kill_timeout_ms: Some(3500),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+            "#, quotas).await;
 
     assert_eq!(
         combined_oom.status,
@@ -100,44 +133,31 @@ async fn dual_tier_quotas_js_64mb_and_combined_128mb_with_separate_rss() {
     assert!(combined_oom.rss_bytes > 0);
 
     // 3. Fresh context isolation + read-only SDK verification
-    let r1 = olem_sandbox::run_code_mode(
+    let r1 = local_worker(
         root,
-        None,
-        None,
-        CodeModeRequest {
-            worktree_root: Some(root.to_path_buf()),
-            code: r#"
+        r#"
                 (globalThis as any).leakedSecret = 42;
                 return {
                     hasEval: typeof (globalThis as any).eval !== "undefined",
                     hasProcess: typeof (globalThis as any).process !== "undefined",
                     olemFrozen: Object.isFrozen(olem),
                 };
-            "#
-            .to_string(),
-            ..Default::default()
-        },
+            "#,
+        CodeModeRequest::default(),
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(r1.status, CodeModeStatus::Ok, "{r1:?}");
     let v1: serde_json::Value = serde_json::from_str(&r1.output).unwrap();
     assert_eq!(v1["hasEval"], false);
     assert_eq!(v1["hasProcess"], false);
     assert_eq!(v1["olemFrozen"], true);
 
-    let r2 = olem_sandbox::run_code_mode(
+    let r2 = local_worker(
         root,
-        None,
-        None,
-        CodeModeRequest {
-            worktree_root: Some(root.to_path_buf()),
-            code: "return typeof (globalThis as any).leakedSecret;".to_string(),
-            ..Default::default()
-        },
+        "return typeof (globalThis as any).leakedSecret;",
+        CodeModeRequest::default(),
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(r2.status, CodeModeStatus::Ok);
     assert_eq!(r2.output, "undefined");
 }
@@ -149,54 +169,31 @@ async fn multistep_ts_sdk_and_output_budget() {
     fs::create_dir_all(root.join("src")).unwrap();
     fs::create_dir_all(root.join("migrations")).unwrap();
 
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
-    Command::new("git")
-        .args(["config", "user.name", "T"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
-    Command::new("git")
-        .args(["config", "user.email", "t@t"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
+    assert!(git(&root, &["init", "-q"]).success());
+    assert!(git(&root, &["config", "user.name", "T"]).success());
+    assert!(git(&root, &["config", "user.email", "t@t"]).success());
 
-    fs::write(
+    write_file(
         root.join("Cargo.toml"),
         "[package]\nname = \"cm_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .unwrap();
-    fs::write(root.join("src/lib.rs"), "pub mod dto;\npub mod svc;\n").unwrap();
-    fs::write(
+    );
+    write_file(root.join("src/lib.rs"), "pub mod dto;\npub mod svc;\n");
+    write_file(
         root.join("src/dto.rs"),
         "pub fn price(x: i64) -> i64 {\n    if x < 0 { return 0; }\n    let out = x * 3;\n    out\n}\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("src/svc.rs"),
         "use crate::dto::price;\npub fn quote(x: i64) -> i64 { price(x) + 1 }\n",
-    )
-    .unwrap();
+    );
 
     for i in 1..=3 {
         fs::write(root.join("migrations/prices.sql"), format!("-- v{i}\n")).unwrap();
         let mut s = fs::read_to_string(root.join("src/dto.rs")).unwrap();
         s.push_str(&format!("// rev {i}\n"));
         fs::write(root.join("src/dto.rs"), s).unwrap();
-        Command::new("git")
-            .args(["add", "."])
-            .current_dir(&root)
-            .status()
-            .unwrap();
-        Command::new("git")
-            .args(["commit", "-q", "-m", &format!("v{i}")])
-            .current_dir(&root)
-            .status()
-            .unwrap();
+        assert!(git(&root, &["add", "."]).success());
+        assert!(git(&root, &["commit", "-q", "-m", &format!("v{i}")]).success());
     }
 
     let engine = OlemEngine::open(&root).unwrap();
@@ -211,59 +208,22 @@ async fn multistep_ts_sdk_and_output_budget() {
         .unwrap();
 
     let sock = dir.path().join("cm-daemon.sock");
-    let srv = DaemonServer::new(engine.clone(), sock.clone());
-    let srv_handle = tokio::spawn(async move { srv.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let srv_handle = start_daemon(engine.clone(), &sock, 10).await;
 
     // Warm child worker binary + parent daemon Explore/Impact code pages on freshly linked debug builds
     // before starting the timed 4000ms 7-step SDK execution budget.
-    let warm = olem_sandbox::run_code_mode(
-        &root,
-        None,
-        None,
-        CodeModeRequest {
-            worktree_root: Some(root.clone()),
-            code: "return 1;".to_string(),
-            coop_timeout_ms: Some(15_000),
-            kill_timeout_ms: Some(16_000),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    let warm = local_worker(&root, "return 1;", deadlines(15_000, 16_000)).await;
     assert_eq!(warm.status, CodeModeStatus::Ok);
-    let _ = engine
+    engine
         .impact(olem_proto::ImpactRequest {
             worktree_root: Some(root.clone()),
             symbols: vec!["price".into()],
             ..Default::default()
         })
-        .await;
-    let _ = DaemonClient::send(
-        &sock,
-        &DaemonRequest::Explore(ExploreRequest {
-            worktree_root: Some(root.clone()),
-            queries: vec![ExploreQuery::Lexical {
-                pattern: "price".into(),
-                path: None,
-                glob: None,
-                case_sensitive: Some(true),
-                word: None,
-                output_mode: None,
-                max_results: Some(5),
-            }],
-            ..Default::default()
-        }),
-    )
-    .await;
+        .await
+        .unwrap();
+    let warmup = search(&sock, &root, "price").await;
+    assert!(matches!(warmup, DaemonResponse::Explore(_)), "{warmup:?}");
 
     let script = format!(
         r#"
@@ -365,12 +325,19 @@ async fn multistep_ts_sdk_and_output_budget() {
     assert!(capped.truncated);
     assert!(capped.output.len() <= 128);
 
-    let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
-    let _ = srv_handle.await.unwrap();
+    stop_daemon(&sock, srv_handle).await;
 }
 
 #[tokio::test]
 async fn timeouts_500ms_coop_650ms_sigkill_under_700ms_and_daemon_scan_cancel() {
+    if rerun_with_env(
+        timeouts_500ms_coop_650ms_sigkill_under_700ms_and_daemon_scan_cancel,
+        &[("OLEM_SANDBOX_TEST_HOOKS", Some("1"))],
+    )
+    .await
+    {
+        return;
+    }
     let dir = tempdir().unwrap();
     let root = dir.path().join("cancel-repo");
     fs::create_dir_all(root.join("src")).unwrap();
@@ -386,38 +353,17 @@ async fn timeouts_500ms_coop_650ms_sigkill_under_700ms_and_daemon_scan_cancel() 
     }
 
     // Warm OS dyld / binary signature pages once so timing measures worker execution cleanly
-    let warm = olem_sandbox::run_code_mode(
-        &root,
-        None,
-        None,
-        CodeModeRequest {
-            worktree_root: Some(root.clone()),
-            code: "return 1;".to_string(),
-            coop_timeout_ms: Some(3000),
-            kill_timeout_ms: Some(3500),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    let warm = local_worker(&root, "return 1;", deadlines(3000, 3500)).await;
     assert_eq!(warm.status, CodeModeStatus::Ok);
 
     // 1. 500 ms cooperative cancellation of infinite JS loop -> returns < 700 ms!
     let t_coop = Instant::now();
-    let coop = olem_sandbox::run_code_mode(
+    let coop = local_worker(
         &root,
-        None,
-        None,
-        CodeModeRequest {
-            worktree_root: Some(root.clone()),
-            code: "let n = 0; while (true) { n++; }".to_string(),
-            coop_timeout_ms: Some(500),
-            kill_timeout_ms: Some(650),
-            ..Default::default()
-        },
+        "let n = 0; while (true) { n++; }",
+        deadlines(500, 650),
     )
-    .await
-    .unwrap();
+    .await;
     let coop_wall_ms = t_coop.elapsed().as_millis();
     assert_eq!(
         coop.status,
@@ -431,24 +377,13 @@ async fn timeouts_500ms_coop_650ms_sigkill_under_700ms_and_daemon_scan_cancel() 
     );
 
     // 2. 650 ms hard SIGKILL on non-cooperative native stall -> caller receives result < 700 ms!
-    unsafe {
-        std::env::set_var("OLEM_SANDBOX_TEST_HOOKS", "1");
-    }
     let t_kill = Instant::now();
-    let killed = olem_sandbox::run_code_mode(
+    let killed = local_worker(
         &root,
-        None,
-        None,
-        CodeModeRequest {
-            worktree_root: Some(root.clone()),
-            code: "(olem as any).__testNativeBlock(5000); return 1;".to_string(),
-            coop_timeout_ms: Some(500),
-            kill_timeout_ms: Some(650),
-            ..Default::default()
-        },
+        "(olem as any).__testNativeBlock(5000); return 1;",
+        deadlines(500, 650),
     )
-    .await
-    .unwrap();
+    .await;
     let kill_wall_ms = t_kill.elapsed().as_millis();
     assert_eq!(
         killed.status,
@@ -463,17 +398,7 @@ async fn timeouts_500ms_coop_650ms_sigkill_under_700ms_and_daemon_scan_cancel() 
     // 3. Daemon in-flight scan cancellation on worker/client UDS disconnect + immediate next-query recovery!
     let sock = dir.path().join("cancel-daemon.sock");
     let engine = OlemEngine::open(&root).unwrap();
-    let srv = DaemonServer::new(engine.clone(), sock.clone());
-    let srv_handle = tokio::spawn(async move { srv.serve().await });
-    for _ in 0..50 {
-        if DaemonClient::send(&sock, &DaemonRequest::Ping)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let srv_handle = start_daemon(engine.clone(), &sock, 10).await;
 
     // Fire a heavy 20-query batch over raw UDS and immediately drop the socket (simulating SIGKILLed worker!)
     {
@@ -519,24 +444,7 @@ async fn timeouts_500ms_coop_650ms_sigkill_under_700ms_and_daemon_scan_cancel() 
     );
 
     // Immediately execute next daemon query and verify clean normal response!
-    let next_resp = DaemonClient::send(
-        &sock,
-        &DaemonRequest::Explore(ExploreRequest {
-            worktree_root: Some(root.clone()),
-            queries: vec![ExploreQuery::Lexical {
-                pattern: "scan_fn_123".into(),
-                path: None,
-                glob: None,
-                case_sensitive: Some(true),
-                word: None,
-                output_mode: None,
-                max_results: Some(5),
-            }],
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
+    let next_resp = search(&sock, &root, "scan_fn_123").await;
     match next_resp {
         DaemonResponse::Explore(er) => {
             assert_eq!(er.results.len(), 1);
@@ -544,6 +452,5 @@ async fn timeouts_500ms_coop_650ms_sigkill_under_700ms_and_daemon_scan_cancel() 
         other => panic!("expected clean next Explore response after cancel, got {other:?}"),
     }
 
-    let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
-    let _ = srv_handle.await.unwrap();
+    stop_daemon(&sock, srv_handle).await;
 }

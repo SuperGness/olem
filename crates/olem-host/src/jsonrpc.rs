@@ -1,17 +1,22 @@
 use anyhow::{Context, Result};
+use olem_proto::json_frame::{Framing, encode_jsonrpc_frame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
+#[cfg(test)]
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::sync::{Notify, mpsc};
+use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 
-use crate::mcp::OlemMcpServer;
+use crate::mcp::{ClientRoots, OlemMcpServer};
 
 const MAX_STDIO_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ACTIVE_CALLS: usize = 64;
+const MAX_ACTIVE_BYTES: usize = 2 * MAX_STDIO_FRAME_BYTES;
+const STDIO_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// MCP protocol versions supported by the lightweight stdio JSON-RPC server, newest first.
 pub const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] =
@@ -71,130 +76,10 @@ pub enum McpCallOutcome {
     InvalidParams(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Framing {
-    Newline,
-    ContentLength,
-}
-
 async fn read_jsonrpc_message<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
-) -> std::io::Result<Option<(String, Framing)>> {
-    let mut first_line = String::new();
-    loop {
-        first_line.clear();
-        let n = (&mut *reader)
-            .take(MAX_STDIO_FRAME_BYTES as u64 + 1)
-            .read_line(&mut first_line)
-            .await?;
-        if n > MAX_STDIO_FRAME_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "stdio JSON-RPC line exceeds maximum frame bytes",
-            ));
-        }
-        if n == 0 {
-            return Ok(None);
-        }
-        let trimmed = first_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let is_header = trimmed.split_once(':').is_some_and(|(key, _)| {
-            !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        });
-        if !is_header {
-            return Ok(Some((first_line, Framing::Newline)));
-        }
-        let mut content_len = None;
-        let mut header_bytes = 0usize;
-        loop {
-            header_bytes += first_line.len();
-            if header_bytes > MAX_STDIO_FRAME_BYTES {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "stdio JSON-RPC headers exceed maximum frame bytes",
-                ));
-            }
-            let header = first_line.trim();
-            if header.is_empty() {
-                break;
-            }
-            if let Some((key, value)) = header.split_once(':')
-                && key.trim().eq_ignore_ascii_case("content-length")
-            {
-                if content_len.is_some() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "duplicate JSON-RPC Content-Length header",
-                    ));
-                }
-                content_len = Some(value.trim().parse::<usize>().map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "invalid JSON-RPC Content-Length",
-                    )
-                })?);
-            }
-            first_line.clear();
-            if (&mut *reader)
-                .take((MAX_STDIO_FRAME_BYTES - header_bytes) as u64 + 1)
-                .read_line(&mut first_line)
-                .await?
-                == 0
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "EOF while reading JSON-RPC headers",
-                ));
-            }
-        }
-        let len = content_len.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "missing Content-Length header in JSON-RPC frame",
-            )
-        })?;
-        if len == 0 || len > MAX_STDIO_FRAME_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("JSON-RPC Content-Length {len} out of bounds"),
-            ));
-        }
-        let mut body = vec![0u8; len];
-        reader.read_exact(&mut body).await?;
-        let text = String::from_utf8(body)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        return Ok(Some((text, Framing::ContentLength)));
-    }
-}
-
-fn encode_jsonrpc_frame(msg: &Value, framing: Framing) -> std::io::Result<Vec<u8>> {
-    match framing {
-        Framing::Newline => {
-            let mut buf = Vec::with_capacity(256);
-            serde_json::to_writer(&mut buf, msg)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            buf.push(b'\n');
-            Ok(buf)
-        }
-        Framing::ContentLength => {
-            use std::io::Write as _;
-            let body = serde_json::to_vec(msg)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let mut buf = Vec::with_capacity(32 + body.len());
-            write!(&mut buf, "Content-Length: {}\r\n\r\n", body.len())?;
-            buf.extend_from_slice(&body);
-            Ok(buf)
-        }
-    }
-}
-
-async fn send_encoded_jsonrpc(tx: &mpsc::Sender<Vec<u8>>, msg: &Value, framing: Framing) -> bool {
-    match encode_jsonrpc_frame(msg, framing) {
-        Ok(frame) => tx.send(frame).await.is_ok(),
-        Err(_) => false,
-    }
+) -> Result<Option<(String, Framing)>> {
+    olem_proto::json_frame::read(reader, MAX_STDIO_FRAME_BYTES).await
 }
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {
@@ -214,6 +99,83 @@ fn jsonrpc_err(id: Value, code: i64, message: impl Into<String>) -> Value {
             "message": message.into()
         }
     })
+}
+
+struct ActiveCall {
+    id: Value,
+    task: AbortHandle,
+    framing: Framing,
+    bytes: usize,
+    _until_queued: crate::mcp::InFlightGuard,
+}
+
+async fn finish_call(
+    done: Result<(Id, McpCallOutcome), JoinError>,
+    calls: &mut Vec<ActiveCall>,
+    tx: &mpsc::Sender<(Value, Framing)>,
+) -> bool {
+    // A cancelled request's JSON-RPC id may already belong to a newer call.
+    let task_id = match &done {
+        Ok((id, _)) => *id,
+        Err(err) => err.id(),
+    };
+    let Some(pos) = calls.iter().position(|c| c.task.id() == task_id) else {
+        return true;
+    };
+    let call = calls.swap_remove(pos);
+    let result = |id, text: String, is_error: bool| {
+        jsonrpc_ok(
+            id,
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": is_error
+            }),
+        )
+    };
+    let response = match done {
+        Ok((_, McpCallOutcome::InvalidParams(msg))) => jsonrpc_err(call.id, -32602, msg),
+        Ok((_, McpCallOutcome::Ok(text))) => result(call.id, text, false),
+        Ok((_, McpCallOutcome::ToolError(text))) => result(call.id, text, true),
+        Err(err) => {
+            eprintln!(
+                "[olem] stage=tool_call task={task_id} panic={}",
+                err.is_panic()
+            );
+            jsonrpc_err(
+                call.id,
+                -32603,
+                format!(
+                    "stage=tool_call task={task_id} stopped unexpectedly. Check operation status before retrying writes."
+                ),
+            )
+        }
+    };
+    tx.send((response, call.framing)).await.is_ok()
+}
+
+fn reported_roots(message: &Map<String, Value>) -> ClientRoots {
+    let Some(items) = message
+        .get("result")
+        .and_then(|r| r.get("roots"))
+        .and_then(Value::as_array)
+    else {
+        return ClientRoots::Unavailable;
+    };
+    let mut paths = Vec::new();
+    for item in items {
+        if let Some(path) = item
+            .get("uri")
+            .and_then(Value::as_str)
+            .and_then(olem_proto::parse_file_uri_or_path)
+            && !paths.contains(&path)
+        {
+            paths.push(path);
+        }
+    }
+    if !items.is_empty() && paths.is_empty() {
+        return ClientRoots::Unavailable;
+    }
+    ClientRoots::Ready(paths.into())
 }
 
 /// Pure-std/tokio MCP stdio JSON-RPC 2.0 server loop (zero `rmcp` dependency).
@@ -246,332 +208,292 @@ where
 {
     let mut reader = BufReader::new(input);
 
-    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (out_tx, mut out_rx) = mpsc::channel::<(Value, Framing)>(MAX_ACTIVE_CALLS);
     let mut writer_task = tokio::spawn(async move {
         let mut out = output;
-        while let Some(first_frame) = out_rx.recv().await {
-            out.write_all(&first_frame)
+        while let Some((message, framing)) = out_rx.recv().await {
+            let frame = encode_jsonrpc_frame(&message, framing).context("stage=stdio_encode")?;
+            drop(message);
+            let write = async {
+                out.write_all(&frame).await?;
+                if out_rx.is_empty() {
+                    out.flush().await?;
+                }
+                std::io::Result::Ok(())
+            };
+            tokio::time::timeout(STDIO_WRITE_TIMEOUT, write)
                 .await
-                .context("write MCP stdio response")?;
-            while let Ok(next_frame) = out_rx.try_recv() {
-                out.write_all(&next_frame)
-                    .await
-                    .context("write MCP stdio response")?;
-            }
-            out.flush().await.context("flush MCP stdio response")?;
+                .context("stage=stdio_write peer did not drain a response within 30s")?
+                .with_context(|| format!("stage=stdio_write bytes={}", frame.len()))?;
         }
         anyhow::Ok(())
     });
 
-    let active_tasks: Arc<AsyncMutex<HashMap<String, tokio::task::AbortHandle>>> =
-        Arc::new(AsyncMutex::new(HashMap::new()));
-    let pending_client_reqs: Arc<olem_proto::Lock<HashMap<String, oneshot::Sender<Value>>>> =
-        Arc::new(olem_proto::Lock::new(HashMap::new()));
-    let client_supports_roots = Arc::new(AtomicBool::new(false));
-    let needs_initial_roots_fetch = Arc::new(AtomicBool::new(false));
-    let srv_req_seq = Arc::new(AtomicU64::new(1));
-
-    let trigger_roots_refresh = |framing: Framing| {
-        if !server.is_dynamic() || !client_supports_roots.load(Ordering::Acquire) {
-            return;
+    let mut calls = Vec::<ActiveCall>::new();
+    let mut jobs = JoinSet::new();
+    // The reader owns the latest roots/list request. A newer notification
+    // invalidates both the previous paths and any outstanding reply.
+    let mut supports_roots = false;
+    let mut initial_roots = false;
+    let mut pending_roots: Option<String> = None;
+    let mut generation = 0u64;
+    let mut refresh_roots = async |framing| {
+        let updates = server.client_roots()?;
+        generation += 1;
+        let id = format!("olem-roots-{generation}");
+        updates.send_replace(ClientRoots::Waiting(
+            tokio::time::Instant::now() + Duration::from_millis(400),
+        ));
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": "roots/list"});
+        if out_tx.send((request, framing)).await.is_ok() {
+            Some(id)
+        } else {
+            updates.send_replace(ClientRoots::Unavailable);
+            None
         }
-        let Some(generation) = server.begin_roots_refresh() else {
-            return;
-        };
-        let req_id = format!("olem-roots-{}", srv_req_seq.fetch_add(1, Ordering::Relaxed));
-        let (tx, rx) = oneshot::channel::<Value>();
-        pending_client_reqs.lock().insert(req_id.clone(), tx);
-        let out_tx_c = out_tx.clone();
-        let pending_c = Arc::clone(&pending_client_reqs);
-        let srv_c = Arc::clone(&server);
-        tokio::spawn(async move {
-            let req = json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "roots/list"
-            });
-            let sent = send_encoded_jsonrpc(&out_tx_c, &req, framing).await;
-            drop(out_tx_c);
-            if !sent {
-                pending_c.lock().remove(&req_id);
-                srv_c.complete_roots_refresh(generation, None);
-                return;
-            }
-            match tokio::time::timeout(Duration::from_millis(400), rx).await {
-                Ok(Ok(msg)) => {
-                    let roots_opt = msg
-                        .get("result")
-                        .and_then(|r| r.get("roots"))
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            let mut parsed: Vec<PathBuf> = Vec::new();
-                            for item in arr {
-                                if let Some(uri) = item.get("uri").and_then(Value::as_str)
-                                    && let Some(p) = olem_proto::parse_file_uri_or_path(uri)
-                                    && p.exists()
-                                    && !parsed.contains(&p)
-                                {
-                                    parsed.push(p);
-                                }
-                            }
-                            parsed
-                        });
-                    srv_c.complete_roots_refresh(generation, roots_opt);
-                }
-                _ => {
-                    pending_c.lock().remove(&req_id);
-                    srv_c.complete_roots_refresh(generation, None);
-                }
-            }
-        });
     };
 
     let mut writer_exit = None;
-    let mut clean_eof = false;
-    let read_result = loop {
+    let read_result = 'accept: loop {
         if shutdown_flag.load(Ordering::Acquire) {
             break Ok(());
         }
-        let next_msg = tokio::select! {
-            biased;
-            res = &mut writer_task => {
-                writer_exit = Some(res);
-                break Ok(());
+        // Keep the same read future while calls finish. Dropping read_line or
+        // read_to_string after consuming a fragment would lose part of the frame.
+        let next_msg = {
+            let pending = read_jsonrpc_message(&mut reader);
+            tokio::pin!(pending);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut writer_task => {
+                        writer_exit = Some(res);
+                        break 'accept Ok(());
+                    }
+                    _ = shutdown_notify.notified() => break 'accept Ok(()),
+                    Some(done) = jobs.join_next_with_id() => {
+                        if !finish_call(done, &mut calls, &out_tx).await {
+                            break 'accept Ok(());
+                        }
+                    }
+                    res = &mut pending => break res,
+                }
             }
-            _ = shutdown_notify.notified() => break Ok(()),
-            res = read_jsonrpc_message(&mut reader) => res,
         };
         let (raw, framing) = match next_msg {
             Ok(Some(v)) => v,
-            Ok(None) => {
-                clean_eof = true;
-                pending_client_reqs.lock().clear();
-                server.abort_pending_roots_refresh();
-                break Ok(());
-            }
-            Err(err) => break Err(err).context("read MCP stdio request"),
+            Ok(None) => break Ok(()),
+            Err(err) => break Err(err).context("stage=stdio_read failed to read MCP request"),
         };
-        let parsed: Value = match serde_json::from_str(&raw) {
-            Ok(v) => v,
-            Err(err) => {
-                let err_msg = jsonrpc_err(Value::Null, -32700, format!("parse error: {err}"));
-                let _ = send_encoded_jsonrpc(&out_tx, &err_msg, framing).await;
-                continue;
-            }
-        };
-        let Value::Object(mut obj) = parsed else {
-            let err_msg = jsonrpc_err(Value::Null, -32600, "invalid JSON-RPC request object");
-            let _ = send_encoded_jsonrpc(&out_tx, &err_msg, framing).await;
-            continue;
-        };
-        if obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
-            && !obj.contains_key("method")
-            && (obj.contains_key("result") || obj.contains_key("error"))
-        {
-            if let Some(id_val) = obj.get("id") {
-                let key = id_val
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| id_val.to_string());
-                if let Some(tx) = pending_client_reqs.lock().remove(&key) {
-                    let _ = tx.send(Value::Object(obj));
+        let reply = 'reply: {
+            let parsed: Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(err) => {
+                    break 'reply jsonrpc_err(Value::Null, -32700, format!("parse error: {err}"));
                 }
-            }
-            continue;
-        }
-        let is_v2 = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
-        let method = match obj.remove("method") {
-            Some(Value::String(m)) => m,
-            _ => String::new(),
-        };
-        let id_opt = obj.remove("id");
-
-        if !is_v2
-            || method.is_empty()
-            || id_opt
-                .as_ref()
-                .is_some_and(|v| !(v.is_string() || v.is_i64() || v.is_u64()))
-        {
-            let err_msg = jsonrpc_err(
-                Value::Null,
-                -32600,
-                "expected jsonrpc 2.0, a nonempty method, and an optional string or integer id",
-            );
-            let _ = send_encoded_jsonrpc(&out_tx, &err_msg, framing).await;
-            continue;
-        }
-        let params = obj.remove("params").unwrap_or(Value::Null);
-        // Notifications have no `id` and MUST NOT produce a response.
-        let Some(id) = id_opt else {
-            if method == "notifications/cancelled"
-                && let Some(req_id) = params.get("requestId")
+            };
+            let Value::Object(mut obj) = parsed else {
+                break 'reply jsonrpc_err(Value::Null, -32600, "invalid JSON-RPC request object");
+            };
+            let is_v2 = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+            if is_v2
+                && !obj.contains_key("method")
+                && (obj.contains_key("result") || obj.contains_key("error"))
             {
-                let key = req_id.to_string();
-                if let Some(handle) = active_tasks.lock().await.remove(&key) {
-                    handle.abort();
+                if let Some(id) = obj.get("id").and_then(Value::as_str)
+                    && pending_roots.as_deref() == Some(id)
+                    && let Some(updates) = server.client_roots()
+                {
+                    pending_roots = None;
+                    updates.send_replace(reported_roots(&obj));
                 }
-            } else if method == "notifications/initialized" {
-                if needs_initial_roots_fetch.swap(false, Ordering::AcqRel) {
-                    trigger_roots_refresh(framing);
-                }
-            } else if method == "notifications/roots/list_changed" {
-                needs_initial_roots_fetch.store(false, Ordering::Release);
-                trigger_roots_refresh(framing);
+                continue 'accept;
             }
-            continue;
-        };
+            let method = match obj.remove("method") {
+                Some(Value::String(m)) => m,
+                _ => String::new(),
+            };
+            let id_opt = obj.remove("id");
 
-        let id_key = id.to_string();
-        if active_tasks.lock().await.contains_key(&id_key) {
-            let err_msg = jsonrpc_err(id, -32600, "request id is already in use");
-            let _ = send_encoded_jsonrpc(&out_tx, &err_msg, framing).await;
-            continue;
-        }
-        match method.as_str() {
-            "initialize" => {
-                let requested_ver = params.get("protocolVersion").and_then(Value::as_str);
-                let negotiated_ver = negotiate_protocol_version(requested_ver);
-                let supports_roots = params
-                    .get("capabilities")
-                    .and_then(|c| c.get("roots"))
-                    .is_some_and(Value::is_object);
-                client_supports_roots.store(supports_roots, Ordering::Release);
-                needs_initial_roots_fetch
-                    .store(supports_roots && server.is_dynamic(), Ordering::Release);
-                let srv_clone = Arc::clone(&server);
-                let instructions =
-                    tokio::task::spawn_blocking(move || srv_clone.build_instructions())
-                        .await
-                        .unwrap_or_else(|_| server.base_instructions().to_string());
-                let resp = jsonrpc_ok(
-                    id,
-                    json!({
-                        "protocolVersion": negotiated_ver,
-                        "capabilities": { "tools": {} },
-                        "serverInfo": {
-                            "name": "olem",
-                            "version": env!("CARGO_PKG_VERSION")
-                        },
-                        "instructions": instructions
-                    }),
+            if !is_v2
+                || method.is_empty()
+                || id_opt
+                    .as_ref()
+                    .is_some_and(|v| !(v.is_string() || v.is_i64() || v.is_u64()))
+            {
+                break 'reply jsonrpc_err(
+                    Value::Null,
+                    -32600,
+                    "expected jsonrpc 2.0, a nonempty method, and an optional string or integer id",
                 );
-                let _ = send_encoded_jsonrpc(&out_tx, &resp, framing).await;
             }
-            "ping" => {
-                let resp = jsonrpc_ok(id, json!({}));
-                let _ = send_encoded_jsonrpc(&out_tx, &resp, framing).await;
+            let params = obj.remove("params").unwrap_or(Value::Null);
+            // Notifications have no `id` and MUST NOT produce a response.
+            let Some(id) = id_opt else {
+                if method == "notifications/cancelled"
+                    && let Some(req_id) = params.get("requestId")
+                {
+                    if let Some(pos) = calls.iter().position(|c| c.id == *req_id) {
+                        calls.swap_remove(pos).task.abort();
+                    }
+                } else if supports_roots
+                    && (method == "notifications/roots/list_changed"
+                        || (method == "notifications/initialized" && initial_roots))
+                {
+                    initial_roots = false;
+                    pending_roots = refresh_roots(framing).await;
+                }
+                continue 'accept;
+            };
+
+            if calls.iter().any(|c| c.id == id) {
+                break 'reply jsonrpc_err(id, -32600, "request id is already in use");
             }
-            "tools/list" => {
-                let resp = jsonrpc_ok(id, json!({ "tools": server.tools() }));
-                let _ = send_encoded_jsonrpc(&out_tx, &resp, framing).await;
-            }
-            "tools/call" => {
-                let mut params_map = match params {
-                    Value::Object(m) => m,
-                    _ => Map::new(),
-                };
-                let Some(tool_name) = params_map.remove("name").and_then(|v| match v {
-                    Value::String(s) if !s.trim().is_empty() => Some(s),
-                    _ => None,
-                }) else {
-                    let err_msg = jsonrpc_err(
+            match method.as_str() {
+                "initialize" => {
+                    let requested_ver = params.get("protocolVersion").and_then(Value::as_str);
+                    let negotiated_ver = negotiate_protocol_version(requested_ver);
+                    supports_roots = server.is_dynamic()
+                        && params
+                            .get("capabilities")
+                            .and_then(|c| c.get("roots"))
+                            .is_some_and(Value::is_object);
+                    initial_roots = supports_roots;
+                    let srv_clone = Arc::clone(&server);
+                    let instructions =
+                        match tokio::task::spawn_blocking(move || srv_clone.build_instructions())
+                            .await
+                        {
+                            Ok(instructions) => instructions,
+                            Err(err) => {
+                                break 'reply jsonrpc_err(
+                                    id,
+                                    -32603,
+                                    format!("stage=initialize task={} failed", err.id()),
+                                );
+                            }
+                        };
+                    jsonrpc_ok(
                         id,
-                        -32602,
-                        "tools/call params.name must be a nonempty string",
-                    );
-                    let _ = send_encoded_jsonrpc(&out_tx, &err_msg, framing).await;
-                    continue;
-                };
-                let args: Map<String, Value> = match params_map.remove("arguments") {
-                    Some(Value::Object(map)) => map,
-                    Some(Value::Null) | None => Map::new(),
-                    Some(_) => {
-                        let err_msg = jsonrpc_err(
+                        json!({
+                            "protocolVersion": negotiated_ver,
+                            "capabilities": { "tools": {} },
+                            "serverInfo": {
+                                "name": "olem",
+                                "version": env!("CARGO_PKG_VERSION")
+                            },
+                            "instructions": instructions
+                        }),
+                    )
+                }
+                "ping" => jsonrpc_ok(id, json!({})),
+                "tools/list" => jsonrpc_ok(id, json!({ "tools": server.tools() })),
+                "tools/call" => {
+                    let mut params_map = match params {
+                        Value::Object(m) => m,
+                        _ => Map::new(),
+                    };
+                    let Some(tool_name) = params_map.remove("name").and_then(|v| match v {
+                        Value::String(s) if !s.trim().is_empty() => Some(s),
+                        _ => None,
+                    }) else {
+                        break 'reply jsonrpc_err(
                             id,
                             -32602,
-                            "tools/call params.arguments must be a JSON object",
+                            "tools/call params.name must be a nonempty string",
                         );
-                        let _ = send_encoded_jsonrpc(&out_tx, &err_msg, framing).await;
-                        continue;
-                    }
-                };
-                let meta = params_map.remove("_meta").unwrap_or(Value::Null);
-                if needs_initial_roots_fetch.swap(false, Ordering::AcqRel) {
-                    trigger_roots_refresh(framing);
-                }
-                let srv = Arc::clone(&server);
-                let outer_in_flight = server.acquire_in_flight();
-                let tx = out_tx.clone();
-                let tasks_ref = Arc::clone(&active_tasks);
-                let id_for_cleanup = id_key.clone();
-                let mut tasks = active_tasks.lock().await;
-                let join = tokio::spawn(async move {
-                    let _in_flight_until_queued = outer_in_flight;
-                    let outcome = srv
-                        .handle_tool_call_with_meta(&tool_name, args, &meta)
-                        .await;
-                    let resp = match outcome {
-                        McpCallOutcome::Ok(text) => jsonrpc_ok(
-                            id,
-                            json!({
-                                "content": [{ "type": "text", "text": text }],
-                                "isError": false
-                            }),
-                        ),
-                        McpCallOutcome::ToolError(text) => jsonrpc_ok(
-                            id,
-                            json!({
-                                "content": [{ "type": "text", "text": text }],
-                                "isError": true
-                            }),
-                        ),
-                        McpCallOutcome::InvalidParams(msg) => jsonrpc_err(id, -32602, msg),
                     };
-                    let Ok(encoded_frame) = encode_jsonrpc_frame(&resp, framing) else {
-                        tasks_ref.lock().await.remove(&id_for_cleanup);
-                        return;
-                    };
-                    let permit = tx.reserve().await;
-                    let mut tasks = tasks_ref.lock().await;
-                    if tasks
-                        .get(&id_for_cleanup)
-                        .is_some_and(|h| h.id() == tokio::task::id())
-                    {
-                        tasks.remove(&id_for_cleanup);
-                        if let Ok(permit) = permit {
-                            permit.send(encoded_frame);
+                    let args: Map<String, Value> = match params_map.remove("arguments") {
+                        Some(Value::Object(map)) => map,
+                        None => Map::new(),
+                        Some(_) => {
+                            break 'reply jsonrpc_err(
+                                id,
+                                -32602,
+                                "tools/call params.arguments must be a JSON object",
+                            );
                         }
+                    };
+                    let meta = params_map.remove("_meta").unwrap_or(Value::Null);
+                    if let Some(key) = params_map
+                        .keys()
+                        .next()
+                        .or_else(|| obj.get_key_value("arguments").map(|(key, _)| key))
+                    {
+                        break 'reply jsonrpc_err(
+                            id,
+                            -32602,
+                            format!(
+                                "unexpected tools/call field '{key}'. Use params.name, params.arguments and optional params._meta"
+                            ),
+                        );
                     }
-                });
-                tasks.insert(id_key, join.abort_handle());
+                    let active_bytes: usize = calls.iter().map(|c| c.bytes).sum();
+                    if calls.len() == MAX_ACTIVE_CALLS
+                        || active_bytes + raw.len() > MAX_ACTIVE_BYTES
+                    {
+                        break 'reply jsonrpc_err(
+                            id,
+                            -32000,
+                            format!(
+                                "stage=admission busy active={} bytes={active_bytes}. Request not started. Wait for in-flight calls to finish before retrying.",
+                                calls.len()
+                            ),
+                        );
+                    }
+                    if initial_roots {
+                        initial_roots = false;
+                        pending_roots = refresh_roots(framing).await;
+                    }
+                    let srv = Arc::clone(&server);
+                    let guard = server.acquire_in_flight();
+                    let task = jobs
+                        .spawn(async move { srv.call_tool(&tool_name, args, Some(&meta)).await });
+                    calls.push(ActiveCall {
+                        id,
+                        task,
+                        framing,
+                        bytes: raw.len(),
+                        _until_queued: guard,
+                    });
+                    continue 'accept;
+                }
+                other => jsonrpc_err(id, -32601, format!("method not found: {other}")),
             }
-            other => {
-                let err_msg = jsonrpc_err(id, -32601, format!("method not found: {other}"));
-                let _ = send_encoded_jsonrpc(&out_tx, &err_msg, framing).await;
-            }
+        };
+        // A closed queue means the writer has exited. Join it below to report its error.
+        if out_tx.send((reply, framing)).await.is_err() {
+            break Ok(());
         }
     };
 
-    pending_client_reqs.lock().clear();
-    server.abort_pending_roots_refresh();
-    drop(out_tx);
-    let shutdown_signaled = shutdown_flag.load(Ordering::Acquire);
-    if (clean_eof || shutdown_signaled) && writer_exit.is_none() {
-        const EOF_DRAIN_GRACE: Duration = Duration::from_secs(30);
-        tokio::select! {
-            res = &mut writer_task => writer_exit = Some(res),
-            _ = tokio::time::sleep(EOF_DRAIN_GRACE) => {}
-            _ = shutdown_notify.notified(), if !shutdown_signaled => {}
+    if pending_roots.is_some()
+        && let Some(updates) = server.client_roots()
+    {
+        updates.send_replace(ClientRoots::Unavailable);
+    }
+    if let Some(exit) = writer_exit {
+        return exit.context("MCP stdio writer task failed")?;
+    }
+    let drain = async {
+        while let Some(done) = jobs.join_next_with_id().await {
+            if !finish_call(done, &mut calls, &out_tx).await {
+                break;
+            }
+        }
+        drop(out_tx);
+        (&mut writer_task).await
+    };
+    match tokio::time::timeout(STDIO_WRITE_TIMEOUT, drain).await {
+        Ok(exit) => exit.context("MCP stdio writer task failed")??,
+        Err(_) => {
+            writer_task.abort();
+            anyhow::bail!(
+                "stage=stdio_drain timed out after 30s active={}",
+                calls.len()
+            )
         }
     }
-    for (_, handle) in active_tasks.lock().await.drain() {
-        handle.abort();
-    }
-    let write_result = match writer_exit {
-        Some(result) => result,
-        None => writer_task.await,
-    };
-    write_result.context("MCP stdio writer task failed")??;
     read_result
 }
 
@@ -580,6 +502,198 @@ mod tests {
     use super::*;
     use crate::engine::OlemEngine;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn fragmented_request_survives_concurrent_unicode_limits_and_invalid_ranges() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.rs"),
+            "pub fn 处理订单() {}\npub fn tail() {}\n",
+        )
+        .unwrap();
+        let server = Arc::new(OlemMcpServer::direct(OlemEngine::open(dir.path()).unwrap()));
+        let (mut client, io) = tokio::io::duplex(8192);
+        let (rx, tx) = tokio::io::split(io);
+        let task = tokio::spawn(serve_io_jsonrpc(
+            server,
+            rx,
+            tx,
+            Arc::default(),
+            Arc::default(),
+        ));
+        let args = [
+            json!({"read_files":["a.rs#处理订单"]}),
+            json!({"queries":[{"kind":"regex","pattern":"","path":"a.rs","max_results":usize::MAX}]}),
+            json!({"queries":[{"kind":"read_files","paths":["a.rs", 37]}]}),
+            json!({"queries":[{"kind":"read_files","paths":["a.rs","b.rs"],"start_line":1}]}),
+            json!({"read_slices":[{"path":"a.rs","start_line":0}]}),
+            json!({"read_files":["a.rs:2-1"]}),
+            json!({"read_slices":[{"path":"a.rs","symbol":"tail","start_line":1}]}),
+        ];
+        let mut batch = Vec::new();
+        for (i, arguments) in args.iter().enumerate() {
+            batch.extend(
+                encode_jsonrpc_frame(
+                    &json!({"jsonrpc":"2.0","method":"tools/call",
+                "id":i,"params":{"name":"olem_explore","arguments":arguments}}),
+                    Framing::Newline,
+                )
+                .unwrap(),
+            );
+        }
+        let ping = encode_jsonrpc_frame(
+            &json!({"jsonrpc":"2.0","method":"ping","id":"订单"}),
+            Framing::ContentLength,
+        )
+        .unwrap();
+        let split = ping.iter().position(|&b| !b.is_ascii()).unwrap() + 1;
+        batch.extend(&ping[..split]);
+        client.write_all(&batch).await.unwrap();
+        let mut reader = BufReader::new(client);
+        let mut seen = [false; 7];
+        let exchange = async {
+            for _ in &args {
+                let (raw, _) = read_jsonrpc_message(&mut reader).await.unwrap().unwrap();
+                let msg: Value = serde_json::from_str(&raw).unwrap();
+                let i = msg["id"].as_u64().unwrap() as usize;
+                assert!(!std::mem::replace(&mut seen[i], true), "duplicate {msg}");
+                assert_eq!(msg["result"]["isError"], i >= 2, "{msg}");
+                if i == 0 {
+                    assert!(raw.contains("处理订单"), "{raw}");
+                }
+            }
+            reader.get_mut().write_all(&ping[split..]).await.unwrap();
+            reader.get_mut().shutdown().await.unwrap();
+            let (raw, framing) = read_jsonrpc_message(&mut reader).await.unwrap().unwrap();
+            assert!(framing == Framing::ContentLength);
+            assert_eq!(
+                serde_json::from_str::<Value>(&raw).unwrap(),
+                jsonrpc_ok(json!("订单"), json!({}))
+            );
+            assert!(read_jsonrpc_message(&mut reader).await.unwrap().is_none());
+            task.await.unwrap().unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(10), exchange)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_conflicting_content_length_never_delivers_a_request() {
+        let header = "Content-Type: application/json\r\nContent-Length: 5\r\n\r\n";
+        let frame = format!("{header}[123]");
+        for end in "Content-Type:".len()..frame.len() {
+            let mut reader = &frame.as_bytes()[..end];
+            assert!(
+                read_jsonrpc_message(&mut reader).await.is_err(),
+                "end={end}"
+            );
+        }
+        for wire in [
+            "Content-Length: 2\r\ncontent-length: 2\r\n\r\n{}",
+            "Content-Length: 33554433\r\n\r\n",
+            "Content-Length: -1\r\n\r\n",
+            "Content-Type: application/json\r\n\r\n{}",
+        ] {
+            let error = read_jsonrpc_message(&mut wire.as_bytes())
+                .await
+                .expect_err("invalid Content-Length accepted");
+            assert!(
+                error.to_string().contains("Content-Length"),
+                "{wire:?} {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_output_reports_the_writer_failure_instead_of_graceful_eof() {
+        let dir = tempdir().unwrap();
+        let server = Arc::new(OlemMcpServer::direct(OlemEngine::open(dir.path()).unwrap()));
+        let (output, peer) = tokio::io::duplex(16);
+        drop(peer);
+        let wire = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+        let error = serve_io_jsonrpc(server, &wire[..], output, Arc::default(), Arc::default())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("stage=stdio_write"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn malformed_call_cannot_replace_requested_checks_with_default_verification() {
+        let dir = tempdir().unwrap();
+        let server = Arc::new(OlemMcpServer::direct(OlemEngine::open(dir.path()).unwrap()));
+        let mut batch = Vec::new();
+        for (i, params) in [
+            json!({"name":"olem_verify","argumens":{"commands":["exit 27"]}}),
+            json!({"name":"olem_verify","arguments":null}),
+            json!({"name":"olem_verify"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut request = json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":params});
+            if i == 2 {
+                request["arguments"] = json!({"commands":["exit 27"]});
+            }
+            batch.extend(encode_jsonrpc_frame(&request, Framing::Newline).unwrap());
+        }
+        let (tx, mut rx) = tokio::io::duplex(8192);
+        serve_io_jsonrpc(server, &batch[..], tx, Arc::default(), Arc::default())
+            .await
+            .unwrap();
+        let mut wire = String::new();
+        rx.read_to_string(&mut wire).await.unwrap();
+        assert_eq!(wire.lines().count(), 3);
+        for (i, line) in wire.lines().enumerate() {
+            let response: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(response["id"], i);
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+            assert!(line.contains("params.arguments"), "{response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn overload_is_rejected_before_dispatch_and_cancelled_ids_can_be_reused() {
+        let dir = tempdir().unwrap();
+        let server = Arc::new(OlemMcpServer::direct(OlemEngine::open(dir.path()).unwrap()));
+        let mut batch = Vec::new();
+        for i in 0..=MAX_ACTIVE_CALLS {
+            batch.extend(
+                encode_jsonrpc_frame(
+                    &json!({"jsonrpc":"2.0","id":i,
+                "method":"tools/call","params":{"name":"unknown"}}),
+                    Framing::Newline,
+                )
+                .unwrap(),
+            );
+        }
+        batch.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":0}}\n");
+        batch.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"ping\"}\n");
+        let (tx, mut rx) = tokio::io::duplex(64 * 1024);
+        serve_io_jsonrpc(server, &batch[..], tx, Arc::default(), Arc::default())
+            .await
+            .unwrap();
+        let mut wire = String::new();
+        rx.read_to_string(&mut wire).await.unwrap();
+        let mut replies: Vec<Value> = wire
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        replies.sort_by_key(|r| r["id"].as_u64().unwrap());
+        assert_eq!(replies.len(), MAX_ACTIVE_CALLS + 1);
+        assert_eq!(replies[0], jsonrpc_ok(json!(0), json!({})));
+        for (i, reply) in replies.iter().enumerate().skip(1) {
+            assert_eq!(reply["id"], i);
+            assert_eq!(
+                reply["error"]["code"],
+                if i == MAX_ACTIVE_CALLS {
+                    -32000
+                } else {
+                    -32602
+                }
+            );
+        }
+    }
 
     #[test]
     fn protocol_version_negotiation_supports_2025_11_25_and_falls_back_to_latest() {
@@ -591,8 +705,7 @@ mod tests {
         assert_eq!(negotiate_protocol_version(None), "2025-11-25");
     }
 
-    #[tokio::test]
-    async fn io_jsonrpc_roundtrip_under_2025_11_25_initialize_list_and_call() {
+    fn probe_server() -> (tempfile::TempDir, Arc<OlemMcpServer>) {
         let dir = tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -603,67 +716,102 @@ mod tests {
         .unwrap();
 
         let server = Arc::new(OlemMcpServer::direct(OlemEngine::open(&root).unwrap()));
-        let (client_tx, server_rx) = tokio::io::duplex(64 * 1024);
-        let (server_tx, client_rx) = tokio::io::duplex(64 * 1024);
-        let shutdown_flag = Arc::new(AtomicBool::new(false));
-        let shutdown_notify = Arc::new(Notify::new());
+        (dir, server)
+    }
 
-        let srv_task = tokio::spawn(serve_io_jsonrpc(
-            Arc::clone(&server),
-            server_rx,
-            server_tx,
-            Arc::clone(&shutdown_flag),
-            Arc::clone(&shutdown_notify),
+    fn explore(id: u64, arguments: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "olem_explore", "arguments": arguments}
+        })
+    }
+
+    fn start_client(
+        server: Arc<OlemMcpServer>,
+    ) -> (
+        tokio::io::DuplexStream,
+        BufReader<tokio::io::DuplexStream>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let (writer, input) = tokio::io::duplex(64 * 1024);
+        let (output, reader) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(serve_io_jsonrpc(
+            server,
+            input,
+            output,
+            Arc::default(),
+            Arc::default(),
         ));
+        (writer, BufReader::new(reader), task)
+    }
 
-        let mut writer = client_tx;
-        let mut reader = BufReader::new(client_rx);
+    async fn send(writer: &mut tokio::io::DuplexStream, message: Value) {
+        let mut frame = serde_json::to_vec(&message).unwrap();
+        frame.push(b'\n');
+        writer.write_all(&frame).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+
+    async fn receive(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+            .await
+            .expect("timed out waiting for JSON-RPC response")
+            .unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid response {line:?}: {e}"))
+    }
+
+    #[tokio::test]
+    async fn io_jsonrpc_roundtrip_under_2025_11_25_initialize_list_and_call() {
+        let (_dir, server) = probe_server();
+        let (mut writer, mut reader, srv_task) = start_client(server);
 
         // 1. initialize with 2025-11-25
-        writer
-            .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1.0\"}}}\n",
-            )
-            .await
-            .unwrap();
-        writer.flush().await.unwrap();
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
-        let init_resp: Value = serde_json::from_str(&line).unwrap();
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1.0"}
+                }
+            }),
+        )
+        .await;
+        let init_resp = receive(&mut reader).await;
         assert_eq!(init_resp["id"], 1);
         assert_eq!(init_resp["result"]["protocolVersion"], "2025-11-25");
         assert_eq!(init_resp["result"]["capabilities"], json!({ "tools": {} }));
 
         // 2. notifications/initialized must produce no response
-        writer
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-            .await
-            .unwrap();
+        send(
+            &mut writer,
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
 
         // 3. tools/list
-        writer
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
-            .await
-            .unwrap();
-        writer.flush().await.unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        let list_resp: Value = serde_json::from_str(&line).unwrap();
+        send(
+            &mut writer,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        )
+        .await;
+        let list_resp = receive(&mut reader).await;
         assert_eq!(list_resp["id"], 2);
         let tools = list_resp["result"]["tools"].as_array().unwrap();
         assert!(tools.iter().any(|t| t["name"] == "olem_explore"));
 
         // 4. tools/call (olem_explore)
-        writer
-            .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"olem_explore\",\"arguments\":{\"queries\":[{\"kind\":\"lexical\",\"pattern\":\"mcp_probe_marker\"}]}}}\n",
-            )
-            .await
-            .unwrap();
-        writer.flush().await.unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        let call_resp: Value = serde_json::from_str(&line).unwrap();
+        send(
+            &mut writer,
+            explore(
+                3,
+                json!({"queries": [{"kind": "lexical", "pattern": "mcp_probe_marker"}]}),
+            ),
+        )
+        .await;
+        let call_resp = receive(&mut reader).await;
         assert_eq!(call_resp["id"], 3);
         assert_eq!(call_resp["result"]["isError"], false, "{call_resp}");
         let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
@@ -673,16 +821,17 @@ mod tests {
         );
 
         // 5. Unknown future protocol version falls back to latest supported (2025-11-25)
-        writer
-            .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}\n",
-            )
-            .await
-            .unwrap();
-        writer.flush().await.unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        let unknown_resp: Value = serde_json::from_str(&line).unwrap();
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2099-01-01"
+                }
+            }),
+        )
+        .await;
+        let unknown_resp = receive(&mut reader).await;
         assert_eq!(unknown_resp["result"]["protocolVersion"], "2025-11-25");
 
         drop(writer);
@@ -691,27 +840,8 @@ mod tests {
 
     #[tokio::test]
     async fn stdin_eof_drains_in_flight_tool_calls() {
-        let dir = tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(
-            root.join("src/lib.rs"),
-            "pub fn mcp_probe_marker() -> u32 { 42 }\n",
-        )
-        .unwrap();
-
-        let server = Arc::new(OlemMcpServer::direct(OlemEngine::open(&root).unwrap()));
-        let (client_tx, server_rx) = tokio::io::duplex(64 * 1024);
-        let (server_tx, client_rx) = tokio::io::duplex(64 * 1024);
-        let srv_task = tokio::spawn(serve_io_jsonrpc(
-            Arc::clone(&server),
-            server_rx,
-            server_tx,
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(Notify::new()),
-        ));
-
-        let mut writer = client_tx;
+        let (_dir, server) = probe_server();
+        let (mut writer, mut reader, srv_task) = start_client(server);
         writer
             .write_all(
                 concat!(
@@ -727,10 +857,7 @@ mod tests {
         drop(writer);
 
         let mut out = String::new();
-        BufReader::new(client_rx)
-            .read_to_string(&mut out)
-            .await
-            .unwrap();
+        reader.read_to_string(&mut out).await.unwrap();
         srv_task.await.unwrap().unwrap();
 
         let call_resp = out
@@ -785,45 +912,31 @@ mod tests {
             .with_home_dir_override(fake_home.clone()),
         );
 
-        let (client_tx, server_rx) = tokio::io::duplex(64 * 1024);
-        let (server_tx, client_rx) = tokio::io::duplex(64 * 1024);
-        let srv_task = tokio::spawn(serve_io_jsonrpc(
-            Arc::clone(&server),
-            server_rx,
-            server_tx,
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(Notify::new()),
-        ));
-
-        let mut writer = client_tx;
-        let mut reader = BufReader::new(client_rx);
-        let mut line = String::new();
+        let (mut writer, mut reader, srv_task) = start_client(server);
 
         // 1. initialize advertising `capabilities.roots`
-        writer
-            .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"roots\":{\"listChanged\":true}},\"clientInfo\":{\"name\":\"orca-agy\",\"version\":\"1.0\"}}}\n",
-            )
-            .await
-            .unwrap();
-        writer.flush().await.unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        let init_resp: Value = serde_json::from_str(&line).unwrap();
+        send(
+            &mut writer,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"roots": {"listChanged": true}},
+                    "clientInfo": {"name": "orca-agy", "version": "1.0"}
+                }
+            }),
+        )
+        .await;
+        let init_resp = receive(&mut reader).await;
         assert_eq!(init_resp["id"], 1);
 
         // 2. notifications/initialized triggers server -> client `roots/list`
-        writer
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-            .await
-            .unwrap();
-        writer.flush().await.unwrap();
-        line.clear();
-        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
-            .await
-            .expect("expected roots/list request after notifications/initialized")
-            .unwrap();
-        let roots_req: Value = serde_json::from_str(&line).unwrap();
+        send(
+            &mut writer,
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+        let roots_req = receive(&mut reader).await;
         assert_eq!(roots_req["method"], "roots/list");
         let roots_req_id = roots_req["id"].clone();
 
@@ -833,23 +946,18 @@ mod tests {
             "id": roots_req_id,
             "result": { "roots": [{ "uri": path_to_file_uri(&repo_a), "name": "repo-a" }] }
         });
-        writer
-            .write_all(format!("{}\n", serde_json::to_string(&roots_resp).unwrap()).as_bytes())
-            .await
-            .unwrap();
-        writer.flush().await.unwrap();
+        send(&mut writer, roots_resp).await;
 
         // 3. tools/call WITHOUT `cwd` routes automatically to repo_a!
-        writer
-            .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"olem_explore\",\"arguments\":{\"queries\":[{\"kind\":\"lexical\",\"pattern\":\"only_in_repo_a\"}]}}}\n",
-            )
-            .await
-            .unwrap();
-        writer.flush().await.unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        let call_a: Value = serde_json::from_str(&line).unwrap();
+        send(
+            &mut writer,
+            explore(
+                2,
+                json!({"queries": [{"kind": "lexical", "pattern": "only_in_repo_a"}]}),
+            ),
+        )
+        .await;
+        let call_a = receive(&mut reader).await;
         assert_eq!(call_a["id"], 2);
         assert_eq!(call_a["result"]["isError"], false, "{call_a}");
         assert!(
@@ -860,17 +968,12 @@ mod tests {
         );
 
         // 4. Client notifies roots changed -> server requests fresh roots/list -> client returns 2 roots
-        writer
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}\n")
-            .await
-            .unwrap();
-        writer.flush().await.unwrap();
-        line.clear();
-        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
-            .await
-            .expect("expected second roots/list request after list_changed")
-            .unwrap();
-        let roots_req2: Value = serde_json::from_str(&line).unwrap();
+        send(
+            &mut writer,
+            json!({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}),
+        )
+        .await;
+        let roots_req2 = receive(&mut reader).await;
         assert_eq!(roots_req2["method"], "roots/list");
         let roots_resp2 = json!({
             "jsonrpc": "2.0",
@@ -882,23 +985,18 @@ mod tests {
                 ]
             }
         });
-        writer
-            .write_all(format!("{}\n", serde_json::to_string(&roots_resp2).unwrap()).as_bytes())
-            .await
-            .unwrap();
-        writer.flush().await.unwrap();
+        send(&mut writer, roots_resp2).await;
 
         // 5. Ambiguous query across 2 roots without `cwd` fails fast with `[E_WORKSPACE_ROOT_REQUIRED]`
-        writer
-            .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"olem_explore\",\"arguments\":{\"queries\":[{\"kind\":\"lexical\",\"pattern\":\"only_in_repo_b\"}]}}}\n",
-            )
-            .await
-            .unwrap();
-        writer.flush().await.unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        let ambig: Value = serde_json::from_str(&line).unwrap();
+        send(
+            &mut writer,
+            explore(
+                3,
+                json!({"queries": [{"kind": "lexical", "pattern": "only_in_repo_b"}]}),
+            ),
+        )
+        .await;
+        let ambig = receive(&mut reader).await;
         assert_eq!(ambig["id"], 3);
         assert_eq!(ambig["result"]["isError"], true);
         let ambig_txt = ambig["result"]["content"][0]["text"].as_str().unwrap();
@@ -908,26 +1006,15 @@ mod tests {
         );
 
         // 6. Explicit `"cwd": repo_b` resolves cleanly to repo_b!
-        let call_b_req = json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "olem_explore",
-                "arguments": {
-                    "cwd": repo_b.to_string_lossy(),
-                    "queries": [{ "kind": "lexical", "pattern": "only_in_repo_b" }]
-                }
-            }
-        });
-        writer
-            .write_all(format!("{}\n", serde_json::to_string(&call_b_req).unwrap()).as_bytes())
-            .await
-            .unwrap();
-        writer.flush().await.unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        let call_b: Value = serde_json::from_str(&line).unwrap();
+        let call_b_req = explore(
+            4,
+            json!({
+                "cwd": repo_b.to_string_lossy(),
+                "queries": [{ "kind": "lexical", "pattern": "only_in_repo_b" }]
+            }),
+        );
+        send(&mut writer, call_b_req).await;
+        let call_b = receive(&mut reader).await;
         assert_eq!(call_b["id"], 4);
         assert_eq!(call_b["result"]["isError"], false, "{call_b}");
         assert!(
@@ -938,16 +1025,8 @@ mod tests {
         );
 
         // 7. Relative path uniquely present in repo_b also disambiguates without `cwd`
-        writer
-            .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"olem_explore\",\"arguments\":{\"read_files\":[\"src/b.rs\"]}}}\n",
-            )
-            .await
-            .unwrap();
-        writer.flush().await.unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        let rel_b: Value = serde_json::from_str(&line).unwrap();
+        send(&mut writer, explore(5, json!({"read_files": ["src/b.rs"]}))).await;
+        let rel_b = receive(&mut reader).await;
         assert_eq!(rel_b["id"], 5);
         assert_eq!(rel_b["result"]["isError"], false, "{rel_b}");
         assert!(
@@ -955,6 +1034,97 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("only_in_repo_b")
+        );
+
+        // A failed refresh and an out-of-order reply must not send an edit to the previous workspace.
+        let change = json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"});
+        send(&mut writer, change.clone()).await;
+        let older = receive(&mut reader).await;
+        send(&mut writer, change.clone()).await;
+        let newer = receive(&mut reader).await;
+        assert_ne!(older["id"], newer["id"]);
+        send(
+            &mut writer,
+            jsonrpc_err(newer["id"].clone(), -32000, "roots changed"),
+        )
+        .await;
+        send(
+            &mut writer,
+            jsonrpc_ok(
+                older["id"].clone(),
+                json!({
+                    "roots": [{"uri": path_to_file_uri(&repo_a)}]
+                }),
+            ),
+        )
+        .await;
+        let original = std::fs::read_to_string(repo_a.join("src/a.rs")).unwrap();
+        send(&mut writer, json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {"name": "olem_apply", "arguments": {
+                "edits": [{"path":"src/a.rs", "target":"only_in_repo_a", "replacement":"wrong_workspace"}]
+            }}
+        })).await;
+        let denied = receive(&mut reader).await;
+        assert_eq!(
+            std::fs::read_to_string(repo_a.join("src/a.rs")).unwrap(),
+            original
+        );
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+        assert!(
+            denied.to_string().contains("E_WORKSPACE_ROOT_REQUIRED"),
+            "{denied}"
+        );
+
+        send(&mut writer, change).await;
+        let retry = receive(&mut reader).await;
+        send(
+            &mut writer,
+            jsonrpc_ok(
+                retry["id"].clone(),
+                json!({
+                    "roots": [{"uri": path_to_file_uri(&repo_b)}]
+                }),
+            ),
+        )
+        .await;
+        send(
+            &mut writer,
+            explore(7, json!({"read_files":["src/b.rs?fresh"]})),
+        )
+        .await;
+        let recovered = receive(&mut reader).await;
+        assert_eq!(recovered["result"]["isError"], false, "{recovered}");
+        assert!(
+            recovered.to_string().contains("only_in_repo_b"),
+            "{recovered}"
+        );
+
+        // A peer that stops replying cannot silently select its last reported root.
+        send(
+            &mut writer,
+            json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}),
+        )
+        .await;
+        let ignored = receive(&mut reader).await;
+        assert_eq!(ignored["method"], "roots/list");
+        send(&mut writer, explore(8, json!({"read_files":["src/b.rs"]}))).await;
+        let timed_out = receive(&mut reader).await;
+        assert_eq!(timed_out["result"]["isError"], true, "{timed_out}");
+        assert!(
+            timed_out.to_string().contains("stage=roots_list timed out"),
+            "{timed_out}"
+        );
+        send(
+            &mut writer,
+            explore(9, json!({"cwd":repo_a, "read_files":["src/a.rs?fresh"]})),
+        )
+        .await;
+        let explicit = receive(&mut reader).await;
+        assert_eq!(explicit["result"]["isError"], false, "{explicit}");
+        assert!(
+            explicit.to_string().contains("only_in_repo_a"),
+            "{explicit}"
         );
 
         drop(writer);

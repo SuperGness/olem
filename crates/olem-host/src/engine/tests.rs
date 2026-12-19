@@ -1,6 +1,26 @@
 use super::*;
+use crate::test_project::write_file;
 use olem_proto::{FileEdit, SliceRequest};
 use tempfile::tempdir;
+
+#[tokio::test]
+async fn session_limit_evicts_the_least_recently_used_even_with_same_second_attaches() {
+    let dir = tempdir().unwrap();
+    let engine = OlemEngine::open(dir.path()).unwrap();
+    for i in 0..MAX_ACTIVE_DEDUP_SESSIONS {
+        engine.register_session_meta(&format!("session-{i}"), dir.path());
+    }
+    let active = engine.session_shard_get("session-0").unwrap();
+    engine.register_session_meta("session-0", dir.path());
+    engine.register_session_meta("incoming", dir.path());
+    assert!(engine.session_shard_get("session-1").is_none());
+    assert!(Arc::ptr_eq(
+        &active,
+        &engine.session_shard_get("session-0").unwrap()
+    ));
+    assert!(engine.session_shard_get("incoming").is_some());
+    engine.shutdown().await;
+}
 
 #[tokio::test]
 async fn expired_read_history_is_not_reused_when_the_same_session_returns() {
@@ -21,8 +41,7 @@ async fn expired_read_history_is_not_reused_when_the_same_session_returns() {
             .unwrap();
         let old = now_secs() - DEDUP_SESSION_TTL_SECS;
         let shard = engine.session_shard_get(sid).unwrap();
-        shard.last_active_secs.store(old, Ordering::Relaxed);
-        shard.state.lock().last_active_secs = old;
+        shard.lock().last_active_secs = old;
         if sid == "reattach" {
             engine.register_session_meta(sid, root);
             fs::write(&file, format!("{body}append\n")).unwrap();
@@ -43,17 +62,14 @@ async fn expired_read_history_is_not_reused_when_the_same_session_returns() {
 async fn explore_redacts_secrets_dedups_slices_and_respects_budget_with_dotenv_keys() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::write(
+    write_file(
         root.join("src/app.rs"),
         "pub fn greet(name: &str) -> String {\n    let key = \"sk-proj-1234567890abcdefghijklmnopqrstuvwxyzABCD\";\n    format!(\"{name}:{key}\")\n}\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join(".env"),
         "DATABASE_URL=postgres://user:pass@host/db\nAPI_KEY=secret123\n",
-    )
-    .unwrap();
+    );
 
     let engine = OlemEngine::open(root).unwrap();
     let first = engine
@@ -172,6 +188,168 @@ async fn zero_hit_lexical_never_rewrites_matches_and_emits_readonly_note_only() 
 }
 
 #[tokio::test]
+async fn widening_a_search_redacts_multiline_credentials_in_the_note() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("config.yaml"),
+        "db:\n  secret: |\n    shared-password-value\n",
+    )
+    .unwrap();
+    fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+    let engine = OlemEngine::open(root).unwrap();
+    let response = engine
+        .explore(
+            serde_json::from_value(serde_json::json!({
+                "queries": [{"kind":"lexical","pattern":"shared","glob":"*.rs"}]
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let note = response
+        .results
+        .iter()
+        .find_map(|item| match item {
+            ExploreResultItem::Note { text } if text.contains("config.yaml:3") => Some(text),
+            _ => None,
+        })
+        .expect("the suggestion should still locate the matching line");
+    assert!(!note.contains("shared-password-value"), "{note}");
+}
+
+#[tokio::test]
+async fn long_search_matches_do_not_lose_the_credential_key_when_clipped() {
+    let dir = tempdir().unwrap();
+    let assignment = format!("password = \"{}tail-of-value\"\n", "x".repeat(800));
+    write_file(dir.path().join("config.toml"), &assignment);
+    let engine = OlemEngine::open(dir.path()).unwrap();
+    let response = engine
+        .explore(
+            serde_json::from_value(serde_json::json!({
+                "queries": [{"kind":"lexical","pattern":"tail-of"}]
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ExploreResultItem::Matches { matches, .. } = &response.results[0] else {
+        panic!("{response:?}")
+    };
+    assert_eq!(matches[0].line, 1);
+    assert!(!matches[0].text.contains("tail-of-value"), "{matches:?}");
+}
+
+#[tokio::test]
+async fn outline_conversions_and_long_deferred_paths_share_the_response_budget() {
+    let dir = tempdir().unwrap();
+    let engine = OlemEngine::open(dir.path()).unwrap();
+    let code: String = (0..160)
+        .map(|i| format!("pub fn calculate_{i}() -> u32 {{ {i} }}\n"))
+        .collect();
+    for (ext, content) in [("txt", "data\n".repeat(900)), ("rs", code)] {
+        let files: Vec<_> = (0..18)
+            .map(|i| {
+                let path = format!("{}-{i}.{ext}", "project".repeat(17));
+                write_file(dir.path().join(&path), &content);
+                path
+            })
+            .collect();
+        let response = engine
+            .explore(ExploreRequest {
+                read_files: files.clone(),
+                max_inline_bytes: Some(2048),
+                economic_budget: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let text = crate::mcp::render_explore_mcp_text(&response);
+        assert!(text.len() <= 2048, "{} bytes for {ext}: {text}", text.len());
+        assert!(text.contains("deferred (budget)"), "{text}");
+        let reread = engine
+            .explore(ExploreRequest {
+                read_files: vec![files.last().unwrap().clone()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(reread.results.iter().any(|item| matches!(item,
+            ExploreResultItem::Slices {slices} if !slices[0].cache_hit && slices[0].content.starts_with("1|"))));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn continuation_with_quotes_and_tabs_is_a_usable_read_files_request() {
+    let dir = tempdir().unwrap();
+    let path = "one\t\"part.txt";
+    write_file(dir.path().join(path), &"some source text\n".repeat(640));
+    let engine = OlemEngine::open(dir.path()).unwrap();
+    let response = engine
+        .explore(ExploreRequest {
+            read_files: vec![path.into()],
+            max_inline_bytes: Some(2048),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let text = crate::mcp::render_explore_mcp_text(&response);
+    let (_, hint) = text
+        .split_once("continue with read_files=")
+        .expect("missing continuation");
+    let files: Vec<String> =
+        serde_json::from_str(hint.trim_end().strip_suffix(']').unwrap()).unwrap();
+    let continued = engine
+        .explore(ExploreRequest {
+            read_files: files,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ExploreResultItem::Slices { slices } = &continued.results[0] else {
+        panic!("{continued:?}")
+    };
+    assert_eq!(slices[0].path, path);
+    assert!(!slices[0].cache_hit);
+    assert_eq!(slices[0].end_line, 640);
+}
+
+#[tokio::test]
+async fn oversized_errors_stay_errors_and_a_maximum_budget_does_not_wrap() {
+    let dir = tempdir().unwrap();
+    let engine = OlemEngine::open(dir.path()).unwrap();
+    let response = engine
+        .explore(
+            serde_json::from_value(serde_json::json!({
+                "max_inline_bytes": 2048,
+                "queries": [{"kind":"regex","pattern":format!("[{}", "无效".repeat(900))}]
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let text = crate::mcp::render_explore_mcp_text(&response);
+    assert!(response.all_failed());
+    assert!(
+        text.contains("invalid search pattern") && text.contains("budget"),
+        "{text}"
+    );
+    assert!(text.len() <= 2048);
+
+    write_file(dir.path().join("a.txt"), "first line\nsecond line\n");
+    let full = engine
+        .explore(ExploreRequest {
+            read_files: vec!["a.txt".into()],
+            max_inline_bytes: Some(usize::MAX),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(crate::mcp::render_explore_mcp_text(&full).contains("2|second line"));
+}
+
+#[tokio::test]
 async fn apply_commit_persists_op_and_reconciles_orphaned_pid_identity() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -226,6 +404,42 @@ async fn apply_commit_persists_op_and_reconciles_orphaned_pid_identity() {
     assert!(engine.reconcile_orphaned_op_record(&mut rec));
     assert!(!rec.in_progress);
     assert_eq!(rec.response.verify_status, VerifyStatus::InfraError);
+}
+
+#[tokio::test]
+async fn unreadable_receipt_does_not_turn_a_completed_attempt_into_an_infra_error() {
+    let dir = tempdir().unwrap();
+    let engine = OlemEngine::open(dir.path()).unwrap();
+    let req = ApplyRequest {
+        edits: vec![FileEdit::CreateFile {
+            path: "value.txt".into(),
+            create: "ok".into(),
+            overwrite: false,
+        }],
+        ..Default::default()
+    };
+    let (id, _, _, _) = engine.apply_commit_only(req).await.unwrap();
+    let attempt = engine.mark_op_verify_started(&id).await.unwrap();
+    assert!(attempt > 0);
+    assert_eq!(
+        engine
+            .record_op_verify_attempt(&id, Some(attempt), VerifyStatus::Passed, None, None)
+            .await,
+        None
+    );
+    let key = format!("op:{id}");
+    let saved = engine.store.kv_get(&key).await.unwrap().unwrap();
+    engine.store.kv_put(&key, "{").await.unwrap();
+    let warning = engine
+        .record_op_verify_attempt(&id, Some(attempt), VerifyStatus::InfraError, None, None)
+        .await
+        .unwrap();
+    assert!(warning.contains(&id));
+    engine.store.kv_put(&key, saved).await.unwrap();
+    let (running, response) = engine.get_operation(&id).await.unwrap().unwrap();
+    assert!(!running);
+    assert_eq!(response.verify_status, VerifyStatus::Passed);
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -299,13 +513,11 @@ async fn retry_with_unreadable_receipt_does_not_repeat_edit() {
 async fn p0_explore_files_and_multiword_token_fallback_work() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    fs::create_dir_all(root.join("src/billing")).unwrap();
-    fs::write(
+    write_file(
         root.join("src/billing/settlement_batch.rs"),
         "pub fn settle_batch_rounding(amount: i64) -> i64 {\n    // 中文 rounding overflow protection\n    amount.saturating_add(1)\n}\n",
-    )
-    .unwrap();
-    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    );
+    write_file(root.join("src/main.rs"), "fn main() {}\n");
 
     let engine = OlemEngine::open(root).unwrap();
     let resp = engine
@@ -394,22 +606,7 @@ async fn p0_explore_files_and_multiword_token_fallback_work() {
 async fn p0_impact_attaches_rev_and_editable_caller_slices() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/lib.rs"),
-        "pub mod calc;\npub fn entry(v: i32) -> i32 {\n    calc::compute(v)\n}\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/calc.rs"),
-        "pub fn compute(v: i32) -> i32 {\n    let doubled = v * 2;\n    doubled + 1\n}\n",
-    )
-    .unwrap();
+    crate::write_calc_fixture(root);
 
     let engine = OlemEngine::open(root).unwrap();
     let resp = engine
@@ -439,27 +636,22 @@ async fn p0_impact_attaches_rev_and_editable_caller_slices() {
 async fn explore_skips_host_config_dirs_and_never_displaces_source_definitions() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    fs::create_dir_all(root.join(".codex")).unwrap();
-    fs::write(
+    write_file(
         root.join(".codex/hooks.json"),
         "{\"hooks\":{\"SessionStart\":[{\"command\":\"olem hook session-start --host codex\"}]}}\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("AGENTS.md"),
         "<!-- OLEM_MANAGED_START -->\nUse start_line and end_line for edits.\n<!-- OLEM_MANAGED_END -->\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("app.py"),
         "from settings import resolve_port\n\ndef start(args):\n    return resolve_port(args.port)\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("settings.py"),
         "import os\n\nDEFAULT_PORT = 8040\n\ndef resolve_port(cli_port):\n    if cli_port is not None:\n        return cli_port\n    raw = os.environ.get(\"APP_PORT\")\n    if raw is not None:\n        return int(raw)\n    return DEFAULT_PORT\n",
-    )
-    .unwrap();
+    );
 
     let engine = OlemEngine::open(root).unwrap();
     let resp = engine
@@ -539,12 +731,12 @@ fn single_pass_bounded_line_offsets_matches_std_lines_and_enforces_cap() {
     for text in cases {
         let base = text.as_ptr() as usize;
         let expected: Vec<usize> = text.lines().map(|l| l.as_ptr() as usize - base).collect();
-        let actual = super::explore::build_bounded_line_offsets(text, 1024 * 1024).unwrap();
+        let actual = olem_graph::outline::build_bounded_line_offsets(text, 1024 * 1024).unwrap();
         assert_eq!(actual, expected, "mismatch on input {text:?}");
     }
     // Tight budget allowing text (10 bytes) + at most 2 usize entries (16 bytes) = 26 bytes:
     // 3-line input ("a\nb\nc\n", len 6, 3 * 8 = 24, 6 + 24 = 30 > 26) must bail immediately.
-    let err = super::explore::build_bounded_line_offsets("a\nb\nc\n", 26).unwrap_err();
+    let err = olem_graph::outline::build_bounded_line_offsets("a\nb\nc\n", 26).unwrap_err();
     assert!(
         err.to_string()
             .contains("exceeds explore execution byte limit")
@@ -555,22 +747,18 @@ fn single_pass_bounded_line_offsets_matches_std_lines_and_enforces_cap() {
 async fn span_parse_cache_reuses_content_hash_and_deferred_followup_slices_read_once() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::write(
+    write_file(
         root.join("Cargo.toml"),
         "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("src/lib.rs"),
         "pub mod calc;\npub mod tall;\npub fn entry(v: i32) -> i32 {\n    calc::compute(v) + tall::helper(v)\n}\n",
-    )
-    .unwrap();
-    fs::write(
+    );
+    write_file(
         root.join("src/calc.rs"),
         "pub fn compute(v: i32) -> i32 {\n    v * 2 + 1\n}\n",
-    )
-    .unwrap();
+    );
     // Small byte size (< 3600 B) but > 90 lines so deferred max_whole_file_lines falls back to fallback_ranges
     let mut tall_src = String::new();
     for i in 1..=95 {
@@ -996,7 +1184,10 @@ async fn small_wrapper_definition_emits_same_file_delegation_chain_note() {
         })
         .flatten()
         .collect();
-    let entry_match = matches.iter().find(|m| m.line == 1).expect("entry_defs at L1");
+    let entry_match = matches
+        .iter()
+        .find(|m| m.line == 1)
+        .expect("entry_defs at L1");
     assert_eq!(
         entry_match.text,
         "pub fn entry_defs(flag: bool) -> Vec<&'static str> {\n    entry_defs_with_sidecar(flag, false)\n}",
@@ -1041,7 +1232,9 @@ async fn wrapper_to_large_target_emits_param_branch_anchor_and_decisive_slice() 
          \x20   let mut out = vec![\"base\"];\n",
     );
     for i in 0..65 {
-        src.push_str(&format!("    let _pad_{i} = ({i}usize, extra, dyn_root);\n"));
+        src.push_str(&format!(
+            "    let _pad_{i} = ({i}usize, extra, dyn_root);\n"
+        ));
     }
     src.push_str(
         "    if mode != 0 {\n\
@@ -1107,14 +1300,192 @@ async fn wrapper_to_large_target_emits_param_branch_anchor_and_decisive_slice() 
         .flatten()
         .collect();
     assert!(
-        slices
-            .iter()
-            .any(|s| s.path == "src/api.rs" && s.start_line == 80 && s.content.contains("code_mode")),
+        slices.iter().any(|s| s.path == "src/api.rs"
+            && s.start_line == 80
+            && s.content.contains("code_mode")),
         "expected decisive parameter-branch slice auto-attached, got: {slices:?}"
     );
     assert!(
-        !slices.iter().any(|s| s.content.contains("pub fn mode(&self)")),
+        !slices
+            .iter()
+            .any(|s| s.content.contains("pub fn mode(&self)")),
         "slice footer must not attach unrelated Holder::mode method: {slices:?}"
+    );
+    engine.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn index_worktree_preserves_distinct_unix_filenames() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let names = [r"src\data.rs", "src/data.rs"];
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join(names[0]), "fn literal() {}\n").unwrap();
+    fs::write(root.join(names[1]), "fn nested() {}\n").unwrap();
+    let engine = OlemEngine::open(root).unwrap();
+    engine.index_worktree(root).await.unwrap();
+    let files = engine.visible_indexed_files(root).await.unwrap();
+    let map = fs::read_to_string(engine.repo.l0_cache_path()).unwrap();
+    for name in names {
+        assert!(files.iter().any(|file| file == name), "{files:?}");
+        assert!(map.contains(name), "{map}");
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn index_worktree_does_not_certify_an_unwritten_map() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("a.rs"), "pub fn ready() {}\n").unwrap();
+    let engine = OlemEngine::open(root).unwrap();
+    let map = engine.repo.l0_cache_path();
+    let stamp = engine.repo.l0_stamp_path();
+    fs::create_dir_all(&map).unwrap();
+    engine.index_worktree(root).await.unwrap();
+    assert!(!stamp.exists(), "failed map publication left a valid stamp");
+    fs::remove_dir(&map).unwrap();
+    engine.index_worktree(root).await.unwrap();
+    assert!(map.is_file());
+    assert!(stamp.is_file());
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn racing_indexers_publish_a_worktree_change_once() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("lib.go");
+    fs::write(&file, "package p\nfunc Before() {}\n").unwrap();
+    let open = || OlemEngine::open_with_db(root, root.join("semantic.sqlite")).unwrap();
+    let engines = [open(), open()];
+    engines[0].ensure_semantic_snapshots(root).await.unwrap();
+    fs::write(file, "package p\nfunc After() {}\n").unwrap();
+    invalidate_walk_cache_for_root(root);
+
+    let start = Arc::new(tokio::sync::Barrier::new(12));
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..12 {
+        let start = Arc::clone(&start);
+        let engine = engines[i % engines.len()].clone();
+        tasks.spawn(async move {
+            start.wait().await;
+            engine
+                .ensure_semantic_snapshots_arc(&engine.repo.worktree_root)
+                .await
+                .unwrap()
+        });
+    }
+    let mut removed = Vec::new();
+    while let Some(done) = tasks.join_next().await {
+        let (current, previous) = done.unwrap();
+        let symbols = current
+            .iter()
+            .flat_map(|s| &s.exports)
+            .map(|e| e.symbol.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(symbols, ["After"]);
+        removed.extend(previous.into_iter().map(|e| e.symbol));
+    }
+    assert_eq!(removed, ["Before"]);
+    for engine in engines {
+        engine.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn incomplete_semantic_scan_does_not_publish_an_empty_graph() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let src = root.join("src");
+    let file = src.join("lib.go");
+    fs::create_dir(&src).unwrap();
+    fs::write(&file, "package p\nfunc Exported() {}\n").unwrap();
+    let engine = OlemEngine::open(root).unwrap();
+    let id = &engine.repo.worktree_id;
+    engine.ensure_semantic_snapshots(root).await.unwrap();
+    let exports = || engine.store.load_latest_semantic_exports(id, "go");
+    let header = || engine.store.semantic_snapshot_header(id, "go");
+    let published = header().await.unwrap().unwrap();
+    assert!(
+        exports()
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.symbol == "Exported")
+    );
+
+    for path in [&file, &src] {
+        let saved = fs::metadata(path).unwrap().permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = fs::read(&file).is_err();
+        invalidate_walk_cache_for_root(root);
+        let result = engine.ensure_semantic_snapshots(root).await;
+        fs::set_permissions(path, saved).unwrap();
+        if denied {
+            let error = result.expect_err("an unreadable source is still part of the project");
+            assert!(format!("{error:#}").contains("src"), "{error:#}");
+        }
+        assert_eq!(header().await.unwrap().unwrap(), published);
+        assert!(
+            exports()
+                .await
+                .unwrap()
+                .iter()
+                .any(|e| e.symbol == "Exported")
+        );
+    }
+
+    fs::remove_file(file).unwrap();
+    invalidate_walk_cache_for_root(root);
+    let (_, previous) = engine.ensure_semantic_snapshots(root).await.unwrap();
+    assert!(previous.iter().any(|e| e.symbol == "Exported"));
+    assert!(exports().await.unwrap().is_empty());
+    engine.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn index_worktree_preserves_published_files_on_unreadable_inputs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let src = root.join("src");
+    let file = src.join("lib.rs");
+    fs::create_dir(&src).unwrap();
+    fs::write(&file, "pub fn ready() {}\n").unwrap();
+    let engine = OlemEngine::open(root).unwrap();
+    engine.index_worktree(root).await.unwrap();
+    let published = engine.visible_indexed_files(root).await.unwrap();
+    assert!(published.iter().any(|name| name == "src/lib.rs"));
+
+    for path in [&file, &src] {
+        let saved = fs::metadata(path).unwrap().permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        // Privileged runners may still be able to read a mode-000 file.
+        let denied = fs::read(&file).is_err();
+        let result = engine.index_worktree(root).await;
+        fs::set_permissions(path, saved).unwrap();
+        if denied {
+            let error = result.expect_err("an incomplete scan must not publish deletions");
+            assert!(format!("{error:#}").contains("src"), "{error:#}");
+        }
+        assert_eq!(engine.visible_indexed_files(root).await.unwrap(), published);
+    }
+
+    fs::remove_file(file).unwrap();
+    assert_eq!(engine.index_worktree(root).await.unwrap().deleted_masked, 1);
+    assert!(
+        !engine
+            .visible_indexed_files(root)
+            .await
+            .unwrap()
+            .contains(&"src/lib.rs".into())
     );
     engine.shutdown().await;
 }

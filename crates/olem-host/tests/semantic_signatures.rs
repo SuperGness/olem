@@ -18,16 +18,14 @@ async fn rebuilding_a_large_index_keeps_changes_and_omits_unrelated_exports() {
     let mut prior = olem_graph::index_rust_worktree(&root, "initial").unwrap();
     prior.config_hash = "older-analyzer".into();
     prior.edges = (1..=200_000)
-        .map(|line| olem_proto::SemanticEdge {
-            from_file: "client.rs".into(),
-            from_symbol: "client".into(),
-            from_line: line,
-            to_file: "unrelated.rs".into(),
-            to_symbol: "unrelated".into(),
-            to_line: 1,
-            kind: olem_proto::EdgeKind::Calls,
-            source: olem_proto::EdgeSource::SyntaxInferred,
-            detail: String::new(),
+        .map(|line| {
+            olem_proto::SemanticEdge::new(
+                ("client.rs", "client", line),
+                ("unrelated.rs", "unrelated", 1),
+                olem_proto::EdgeKind::Calls,
+                olem_proto::EdgeSource::SyntaxInferred,
+                "",
+            )
         })
         .collect();
     fs::write(

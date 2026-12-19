@@ -298,6 +298,75 @@ async fn clearing_or_detaching_invalidates_pending_source() {
 }
 
 #[tokio::test]
+async fn implicit_clear_resets_plain_explore_without_touching_named_sessions() {
+    let server = Server::start().await;
+    let plain = DaemonRequest::Explore(ExploreRequest {
+        read_files: vec!["sample.rs:1-10".into()],
+        ..Default::default()
+    });
+    let named = read("named", 1);
+    assert!(!source(server.send(&named).await).cache_hit);
+    assert!(!source(server.send(&plain).await).cache_hit);
+    let clear = DaemonRequest::ClearSessionReads {
+        session_id: None,
+        worktree_root: None,
+        drop_spans: Vec::new(),
+    };
+    assert!(matches!(
+        server.send(&clear).await,
+        DaemonResponse::ReadsCleared
+    ));
+    assert!(!source(server.send(&plain).await).cache_hit);
+    assert!(source(server.send(&named).await).cache_hit);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn detached_connection_cannot_implicitly_clear_a_reused_session_id() {
+    let server = Server::start().await;
+    let mut stream = IpcStream::connect(&server.endpoint).await.unwrap();
+    let attach = DaemonRequest::AttachSession {
+        session_id: "reused".into(),
+        worktree_root: server.root.clone(),
+        client_pid: None,
+    };
+    let detach = DaemonRequest::DetachSession {
+        session_id: "reused".into(),
+    };
+    let clear = DaemonRequest::ClearSessionReads {
+        session_id: None,
+        worktree_root: None,
+        drop_spans: vec![("sample.rs".into(), 1, 10)],
+    };
+    let request = read("reused", 1);
+    assert!(matches!(
+        exchange(&mut stream, &attach).await,
+        DaemonResponse::SessionAck { .. }
+    ));
+    assert!(!source(server.send(&request).await).cache_hit);
+    assert!(matches!(
+        exchange(&mut stream, &clear).await,
+        DaemonResponse::ReadsCleared
+    ));
+    assert!(!source(server.send(&request).await).cache_hit);
+    assert!(matches!(
+        exchange(&mut stream, &detach).await,
+        DaemonResponse::SessionAck { .. }
+    ));
+    assert!(matches!(
+        server.send(&attach).await,
+        DaemonResponse::SessionAck { .. }
+    ));
+    assert!(!source(server.send(&request).await).cache_hit);
+    assert!(matches!(
+        exchange(&mut stream, &clear).await,
+        DaemonResponse::ReadsCleared
+    ));
+    assert!(source(server.send(&request).await).cache_hit);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn pooled_and_synchronous_clients_consume_receipts_and_plain_explore_needs_none() {
     let server = Server::start().await;
     let client = DaemonSessionClient::new(
