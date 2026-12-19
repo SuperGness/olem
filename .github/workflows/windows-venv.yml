@@ -16,6 +16,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-python@v6
+        id: python313
         with:
           python-version: "3.13"
       - uses: dtolnay/rust-toolchain@stable
@@ -28,14 +29,21 @@ jobs:
         run: cargo test --locked -p olem-verify --test python -- --skip real_venv
       - name: Test Windows pytest.exe, qrcode and Telethon in two different projects
         if: always()
-        run: cargo test --locked -p olem-verify --test windows_packages -- --nocapture
+        run: cargo test --locked -p olem-verify --test windows_packages -- account_identity_and_pytest --nocapture
       - name: Run Windows verifier unit tests
         if: always()
         run: cargo test --locked -p olem-verify --lib
       - uses: actions/setup-python@v6
+        id: python311
         if: always()
         with:
           python-version: "3.11"
       - name: Check real virtual environments again on Python 3.11
         if: always()
         run: cargo test --locked -p olem-verify --test python -- real_venv windows_python_chain repeated_runner_totals
+      - name: Alternate Python 3.11 and 3.13 in the same cmd.exe chain
+        if: always()
+        env:
+          PYTHON311: ${{ steps.python311.outputs.python-path }}
+          PYTHON313: ${{ steps.python313.outputs.python-path }}
+        run: cargo test --locked -p olem-verify --test windows_packages -- mixed_python_versions --nocapture

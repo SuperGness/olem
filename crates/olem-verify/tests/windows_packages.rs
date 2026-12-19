@@ -155,3 +155,90 @@ class TestAccountIdentity(unittest.TestCase):
         assert_eq!(result.executed_test_count, Some(2), "{}", result.output);
     }
 }
+
+#[tokio::test]
+async fn mixed_python_versions_match_native_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let other = root.join("worker 313");
+    let probe = r#"import json, os, shutil, subprocess, sys
+from pathlib import Path
+imported = Path(sys.prefix)
+child = 'import sys; print(sys.prefix)'
+def prefix(args):
+    return subprocess.check_output(args, text=True).strip()
+def version():
+    return '.'.join(map(str, sys.version_info[:2]))
+assert version() == sys.argv[1], (version(), sys.argv[1])
+assert imported.samefile(os.environ['VIRTUAL_ENV'])
+assert (imported / 'version.txt').read_text() == version()
+assert imported.samefile(prefix([shutil.which("python"), "-c", child]))
+assert imported.samefile(prefix([sys.executable, "-c", child]))
+assert imported.samefile(prefix(['cmd.exe','/d','/c','python','-c',child]))
+# Windows may search the parent executable directory before PATH. Compare
+# a bare CreateProcess lookup against the same interpreter activated natively.
+bare = prefix(["python", "-c", child])
+if sys.argv[2] == 'native':
+    print(bare)
+else:
+    assert not Path('.venv').exists()
+    assert os.path.samefile(bare, (imported / 'bare.txt').read_text())
+    print('checked ' + version())
+"#;
+    for (folder, variable, ver) in [(root, "PYTHON311", "3.11"), (&other, "PYTHON313", "3.13")] {
+        fs::create_dir_all(folder).unwrap();
+        let base = std::env::var_os(variable).expect("setup-python output");
+        assert!(
+            Command::new(base)
+                .args(["-m", "venv", "--without-pip", ".venv"])
+                .current_dir(folder)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let env = folder.join(".venv").canonicalize().unwrap();
+        let env = olem_proto::strip_windows_verbatim_prefix(env);
+        let bin = env.join("Scripts");
+        fs::write(folder.join("check.py"), probe).unwrap();
+        fs::write(env.join("version.txt"), ver).unwrap();
+        let ambient = std::env::var_os("PATH").unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(bin.clone()).chain(std::env::split_paths(&ambient)),
+        )
+        .unwrap();
+        let local = Command::new(bin.join("python.exe"))
+            .env("VIRTUAL_ENV", &env)
+            .env("PATH", path)
+            .args(["check.py", ver, "native"])
+            .current_dir(folder)
+            .output()
+            .unwrap();
+        assert!(
+            local.status.success(),
+            "{}",
+            String::from_utf8_lossy(&local.stderr)
+        );
+        let raw_child = String::from_utf8(local.stdout).unwrap();
+        println!(
+            "native {ver} bare subprocess in venv: {}",
+            Path::new(raw_child.trim()).canonicalize().unwrap() == env.canonicalize().unwrap()
+        );
+        fs::write(env.join("bare.txt"), raw_child.trim()).unwrap();
+    }
+    for command in [
+        r#"python check.py 3.11 test && cd "worker 313" && python check.py 3.13 test && cd .. && python check.py 3.11 test"#,
+        r#""worker 313\.venv\Scripts\python.exe" check.py 3.13 test && .venv\Scripts\python.exe check.py 3.11 test"#,
+    ] {
+        let request = VerifyRequest {
+            commands: vec![command.to_owned()],
+            ..Default::default()
+        };
+        let result = run_verify(root, &request, None).await.unwrap();
+        println!("mixed versions {command} passed={}", result.passed);
+        assert!(
+            result.passed && result.snapshot_isolated,
+            "{}",
+            result.output
+        );
+    }
+}
