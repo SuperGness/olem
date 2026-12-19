@@ -1,10 +1,16 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use olem_proto::discover_repo;
-use olem_store::{LogWatermark, StoreHandle, TelemetryEvent};
+use olem_proto::protobuf::{
+    Field::{Bytes, Number},
+    read_field,
+};
+#[cfg(test)]
+use olem_store::TelemetryEvent;
+use olem_store::{LogWatermark, StoreHandle, ToolTelemetryTotals};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -36,16 +42,6 @@ pub enum MetricProvenance {
     Measured,
     Estimated,
     Missing,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ToolTelemetryTotals {
-    pub events: usize,
-    pub saved_read_bytes: u64,
-    pub raw_bytes: u64,
-    pub folded_bytes: u64,
-    pub saved_log_bytes: u64,
-    pub redaction_count: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -170,17 +166,34 @@ pub async fn run_gain(opts: &GainOptions) -> Result<GainReport> {
     let repo = discover_repo(&canon_root);
     let db_path = repo.db_path();
 
-    let store = if db_path.exists() {
-        StoreHandle::open(&db_path).ok()
-    } else {
-        None
+    let store = match db_path.try_exists() {
+        Ok(true) => StoreHandle::open(&db_path).map(Some),
+        Ok(false) => Ok(None),
+        Err(error) => Err(error.into()),
     };
-
-    let report = compute_gain_report(&canon_root, opts, store.as_ref()).await?;
-    if let Some(s) = store {
+    let handle = store.as_ref().ok().and_then(Option::as_ref);
+    let report = compute_gain_report(&canon_root, opts, handle).await;
+    if let Some(s) = handle {
         s.shutdown().await;
     }
+    let mut report = report?;
+    if let Err(error) = store {
+        report.missing.push(missing_telemetry(&db_path, &error));
+    }
     Ok(report)
+}
+
+fn missing_telemetry(db: &Path, error: &anyhow::Error) -> MissingUsageReport {
+    MissingUsageReport {
+        host: "olem".into(),
+        provenance: MetricProvenance::Missing,
+        files_without_usage: 1,
+        entries_missing_cache_fields: 0,
+        reason: format!(
+            "telemetry_events unavailable in {}: {error:#}",
+            db.display()
+        ),
+    }
 }
 
 pub async fn compute_gain_report(
@@ -190,15 +203,17 @@ pub async fn compute_gain_report(
 ) -> Result<GainReport> {
     // 1. Local Olem telemetry (100% traceable to `telemetry_events` rows in SQLite, scoped to this worktree)
     let worktree_id = discover_repo(canon_root).worktree_id;
-    let local_olem = if let Some(s) = store {
-        match load_local_telemetry(s.db_path(), Some(&worktree_id)) {
+    let mut missing = Vec::new();
+    let local_olem = if let Some(store) = store {
+        match load_local_telemetry(store, Some(&worktree_id)).await {
             Ok(totals) => totals,
-            Err(_) => {
-                let events = s
-                    .load_telemetry_events(Some(worktree_id.clone()), 50_000)
-                    .await
-                    .unwrap_or_default();
-                aggregate_local_telemetry(Some(s.db_path().to_string_lossy().to_string()), &events)
+            Err(error) => {
+                let path = store.db_path();
+                missing.push(missing_telemetry(path, &error));
+                LocalOlemGain {
+                    db_path: Some(path.to_string_lossy().into_owned()),
+                    ..Default::default()
+                }
             }
         }
     } else {
@@ -235,6 +250,7 @@ pub async fn compute_gain_report(
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     };
+    let home_path = |suffix: &str| home.as_ref().map(|base| base.join(suffix));
     let claude_dir = opts
         .claude_dir
         .clone()
@@ -243,125 +259,67 @@ pub async fn compute_gain_report(
                 .map(|d| d.join("projects"))
                 .filter(|p| p.exists())
         })
-        .or_else(|| {
-            home.as_ref()
-                .map(|h| h.join(".claude").join("projects"))
-                .filter(|p| p.exists())
-        });
+        .or_else(|| home_path(".claude/projects").filter(|p| p.exists()));
+    let sessions = |dir: PathBuf| {
+        let sub = dir.join("sessions");
+        if sub.exists() {
+            Some(sub)
+        } else {
+            dir.exists().then_some(dir)
+        }
+    };
     let codex_dir = opts
         .codex_dir
         .clone()
-        .or_else(|| {
-            env_dir("CODEX_HOME").and_then(|d| {
-                let sessions = d.join("sessions");
-                if sessions.exists() {
-                    Some(sessions)
-                } else if d.exists() {
-                    Some(d)
-                } else {
-                    None
-                }
-            })
-        })
-        .or_else(|| {
-            home.as_ref()
-                .map(|h| h.join(".codex").join("sessions"))
-                .filter(|p| p.exists())
-                .or_else(|| {
-                    home.as_ref()
-                        .map(|h| h.join(".codex"))
-                        .filter(|p| p.exists())
-                })
-        });
-    let agy_dirs: Vec<PathBuf> = if let Some(ref dir) = opts.agy_dir {
+        .or_else(|| env_dir("CODEX_HOME").and_then(sessions))
+        .or_else(|| home_path(".codex").and_then(sessions));
+    let dsh_dir = opts
+        .dsh_dir
+        .clone()
+        .or_else(|| env_dir("DSH_HOME").filter(|p| p.exists()))
+        .or_else(|| home_path(".dsh").filter(|p| p.exists()));
+    let pi_dir = opts
+        .pi_dir
+        .clone()
+        .or_else(|| env_dir("PI_CODING_AGENT_DIR").filter(|p| p.exists()))
+        .or_else(|| home_path(".pi/agent").filter(|p| p.exists()));
+
+    let mut measured = Vec::new();
+    let mut record = |(usage, gap): (MeasuredHostUsage, MissingUsageReport)| {
+        if usage.entries_measured > 0 || usage.files_scanned > 0 {
+            measured.push(usage);
+        }
+        if gap.files_without_usage > 0 || gap.entries_missing_cache_fields > 0 {
+            missing.push(gap);
+        }
+    };
+    if let Some(dir) = claude_dir {
+        record(parse_jsonl_logs(&dir, JsonlHost::Claude, store).await?);
+    }
+    if let Some(dir) = codex_dir {
+        record(parse_jsonl_logs(&dir, JsonlHost::Codex, store).await?);
+    }
+    if let Some(dir) = dsh_dir {
+        record(parse_dsh_logs_cached(&dir, store).await?);
+    }
+    if let Some(dir) = pi_dir {
+        let sessions = dir.join("sessions");
+        let root = if sessions.is_dir() { &sessions } else { &dir };
+        record(parse_jsonl_logs(root, JsonlHost::Pi, store).await?);
+    }
+    let agy_dirs = if let Some(dir) = &opts.agy_dir {
         vec![dir.clone()]
-    } else if let Some(gemini_root) = env_dir("GEMINI_HOME") {
+    } else if let Some(base) = env_dir("GEMINI_HOME").or_else(|| home_path(".gemini")) {
         ["antigravity", "antigravity-cli", "antigravity-ide"]
+            .map(|sub| base.join(sub))
             .into_iter()
-            .map(|sub| gemini_root.join(sub))
-            .filter(|p| p.exists())
-            .collect()
-    } else if let Some(ref h) = home {
-        ["antigravity", "antigravity-cli", "antigravity-ide"]
-            .into_iter()
-            .map(|sub| h.join(".gemini").join(sub))
             .filter(|p| p.exists())
             .collect()
     } else {
         Vec::new()
     };
-
-    let dsh_dir = opts
-        .dsh_dir
-        .clone()
-        .or_else(|| env_dir("DSH_HOME").filter(|p| p.exists()))
-        .or_else(|| home.as_ref().map(|h| h.join(".dsh")).filter(|p| p.exists()));
-
-    let pi_dir = opts
-        .pi_dir
-        .clone()
-        .or_else(|| env_dir("PI_CODING_AGENT_DIR").filter(|p| p.exists()))
-        .or_else(|| {
-            home.as_ref()
-                .map(|h| h.join(".pi").join("agent"))
-                .filter(|p| p.exists())
-        });
-
-    let mut measured = Vec::new();
-    let mut missing = Vec::new();
-
-    if let Some(dir) = claude_dir {
-        let (m, miss) = parse_claude_logs(&dir, store).await;
-        if m.entries_measured > 0 || m.files_scanned > 0 {
-            measured.push(m);
-        }
-        if miss.files_without_usage > 0 || miss.entries_missing_cache_fields > 0 {
-            missing.push(miss);
-        }
-    }
-
-    if let Some(dir) = codex_dir {
-        let (m, miss) = parse_codex_logs(&dir, store).await;
-        if m.entries_measured > 0 || m.files_scanned > 0 {
-            measured.push(m);
-        }
-        if miss.files_without_usage > 0 || miss.entries_missing_cache_fields > 0 {
-            missing.push(miss);
-        }
-    }
-
-    if let Some(dir) = dsh_dir {
-        let (m, miss) = parse_dsh_logs_cached(&dir, store).await;
-        if m.entries_measured > 0 || m.files_scanned > 0 {
-            measured.push(m);
-        }
-        if miss.files_without_usage > 0 || miss.entries_missing_cache_fields > 0 {
-            missing.push(miss);
-        }
-    }
-
-    if let Some(dir) = pi_dir {
-        let (m, miss) = parse_pi_logs(&dir, store).await;
-        if m.entries_measured > 0 || m.files_scanned > 0 {
-            measured.push(m);
-        }
-        if miss.files_without_usage > 0 || miss.entries_missing_cache_fields > 0 {
-            missing.push(miss);
-        }
-    }
-
-    let agy_report = if !agy_dirs.is_empty() {
-        let (m, miss, dual) = parse_antigravity_dual_layer(&agy_dirs, store).await;
-        if m.entries_measured > 0 || m.files_scanned > 0 {
-            measured.push(m);
-        }
-        if miss.files_without_usage > 0 || miss.entries_missing_cache_fields > 0 {
-            missing.push(miss);
-        }
-        dual
-    } else {
-        AgyDualLayerReport::default()
-    };
+    let (agy_usage, agy_report) = parse_antigravity_dual_layer(&agy_dirs, store).await?;
+    record(agy_usage);
 
     Ok(GainReport {
         worktree_root: canon_root.to_string_lossy().to_string(),
@@ -373,71 +331,34 @@ pub async fn compute_gain_report(
     })
 }
 
-fn load_local_telemetry(db_path: &Path, worktree_id: Option<&str>) -> Result<LocalOlemGain> {
-    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    conn.busy_timeout(std::time::Duration::from_secs(2))?;
-    let mut out = LocalOlemGain {
-        db_path: Some(db_path.to_string_lossy().into_owned()),
-        ..Default::default()
-    };
-    let mut process_rows = |mut rows: rusqlite::Rows<'_>| -> Result<()> {
-        while let Some(row) = rows.next()? {
-            anyhow::ensure!(row.get::<_, i64>(7)? == 0, "malformed telemetry row");
-            let entry = ToolTelemetryTotals {
-                events: row.get::<_, i64>(1)? as usize,
-                saved_read_bytes: row.get::<_, i64>(2)? as u64,
-                raw_bytes: row.get::<_, i64>(3)? as u64,
-                folded_bytes: row.get::<_, i64>(4)? as u64,
-                saved_log_bytes: row.get::<_, i64>(5)? as u64,
-                redaction_count: row.get::<_, i64>(6)? as u64,
-            };
-            out.event_count += entry.events;
-            out.duplicate_read_saved_bytes += entry.saved_read_bytes;
-            out.raw_log_bytes += entry.raw_bytes;
-            out.folded_log_bytes += entry.folded_bytes;
-            out.log_saved_bytes += entry.saved_log_bytes;
-            out.redaction_count += entry.redaction_count;
-            out.by_tool.insert(row.get(0)?, entry);
-        }
-        Ok(())
-    };
-    if let Some(wt_id) = worktree_id {
-        let mut stmt = conn.prepare(
-            "SELECT tool, COUNT(*), SUM(MAX(saved_read_bytes, 0)), SUM(MAX(raw_bytes, 0)),
-                    SUM(MAX(folded_bytes, 0)), SUM(MAX(MAX(raw_bytes, 0) - MAX(folded_bytes, 0), 0)),
-                    SUM(MAX(redaction_count, 0)), SUM(malformed)
-             FROM (SELECT tool, saved_read_bytes, raw_bytes, folded_bytes, redaction_count,
-                          typeof(ts_ms) != 'integer' OR typeof(worktree_id) != 'text'
-                          OR typeof(tool) != 'text' OR typeof(detail) != 'text'
-                          OR typeof(saved_read_bytes) != 'integer' OR typeof(raw_bytes) != 'integer'
-                          OR typeof(folded_bytes) != 'integer'
-                          OR typeof(redaction_count) != 'integer' AS malformed
-                   FROM telemetry_events
-                   WHERE worktree_id = ?1
-                   ORDER BY ts_ms DESC, id DESC LIMIT 50000)
-             GROUP BY tool",
-        )?;
-        process_rows(stmt.query([wt_id])?)?;
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT tool, COUNT(*), SUM(MAX(saved_read_bytes, 0)), SUM(MAX(raw_bytes, 0)),
-                    SUM(MAX(folded_bytes, 0)), SUM(MAX(MAX(raw_bytes, 0) - MAX(folded_bytes, 0), 0)),
-                    SUM(MAX(redaction_count, 0)), SUM(malformed)
-             FROM (SELECT tool, saved_read_bytes, raw_bytes, folded_bytes, redaction_count,
-                          typeof(ts_ms) != 'integer' OR typeof(worktree_id) != 'text'
-                          OR typeof(tool) != 'text' OR typeof(detail) != 'text'
-                          OR typeof(saved_read_bytes) != 'integer' OR typeof(raw_bytes) != 'integer'
-                          OR typeof(folded_bytes) != 'integer'
-                          OR typeof(redaction_count) != 'integer' AS malformed
-                   FROM telemetry_events ORDER BY ts_ms DESC, id DESC LIMIT 50000)
-             GROUP BY tool",
-        )?;
-        process_rows(stmt.query([])?)?;
+async fn load_local_telemetry(
+    store: &StoreHandle,
+    worktree_id: Option<&str>,
+) -> Result<LocalOlemGain> {
+    let by_tool = store
+        .load_telemetry_totals(worktree_id.map(str::to_owned), 50_000)
+        .await?;
+    let mut total = ToolTelemetryTotals::default();
+    for tool in by_tool.values() {
+        total.add(tool)?;
     }
-    out.total_saved_bytes = out.duplicate_read_saved_bytes + out.log_saved_bytes;
-    Ok(out)
+    Ok(LocalOlemGain {
+        db_path: Some(store.db_path().to_string_lossy().into_owned()),
+        event_count: total.events,
+        duplicate_read_saved_bytes: total.saved_read_bytes,
+        raw_log_bytes: total.raw_bytes,
+        folded_log_bytes: total.folded_bytes,
+        log_saved_bytes: total.saved_log_bytes,
+        redaction_count: total.redaction_count,
+        total_saved_bytes: total
+            .saved_read_bytes
+            .checked_add(total.saved_log_bytes)
+            .context("telemetry_events total saved bytes overflow")?,
+        by_tool,
+    })
 }
 
+#[cfg(test)]
 fn aggregate_local_telemetry(db_path: Option<String>, events: &[TelemetryEvent]) -> LocalOlemGain {
     let mut out = LocalOlemGain {
         db_path,
@@ -495,7 +416,7 @@ fn collect_files_matching(
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct JsonlUsage {
+struct TokenUsage {
     entries: usize,
     missing: usize,
     input: u64,
@@ -504,17 +425,47 @@ struct JsonlUsage {
     output: u64,
 }
 
-impl JsonlUsage {
-    fn add(&mut self, other: &Self) {
+#[derive(Clone, Copy)]
+enum JsonlHost {
+    Claude,
+    Codex,
+    Pi,
+}
+
+impl JsonlHost {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+        }
+    }
+}
+
+impl TokenUsage {
+    fn add(&mut self, other: &Self) -> Result<()> {
         self.entries += other.entries;
         self.missing += other.missing;
-        self.input += other.input;
-        self.cache_read += other.cache_read;
-        self.cache_create += other.cache_create;
-        self.output += other.output;
+        self.input = self
+            .input
+            .checked_add(other.input)
+            .context("input token total overflow")?;
+        self.cache_read = self
+            .cache_read
+            .checked_add(other.cache_read)
+            .context("cache read token total overflow")?;
+        self.cache_create = self
+            .cache_create
+            .checked_add(other.cache_create)
+            .context("cache write token total overflow")?;
+        self.output = self
+            .output
+            .checked_add(other.output)
+            .context("output token total overflow")?;
+        Ok(())
     }
 
-    fn record(&mut self, bytes: &[u8], host: &str) -> Result<()> {
+    fn record(&mut self, bytes: &[u8], host: JsonlHost) -> Result<()> {
         let line = std::str::from_utf8(bytes)?.trim();
         if !line.starts_with('{') {
             return Ok(());
@@ -522,74 +473,76 @@ impl JsonlUsage {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return Ok(());
         };
-        if host == "pi" {
-            if v.get("type").and_then(Value::as_str) != Some("message")
-                || v.pointer("/message/role").and_then(Value::as_str) != Some("assistant")
-            {
-                return Ok(());
+        let event = v.get("type").and_then(Value::as_str);
+        let (usage, expected) = match host {
+            JsonlHost::Pi => {
+                if event != Some("message")
+                    || v.pointer("/message/role").and_then(Value::as_str) != Some("assistant")
+                {
+                    return Ok(());
+                }
+                (v.pointer("/message/usage"), true)
             }
-            let Some(u) = v.pointer("/message/usage") else {
-                self.missing += 1;
-                return Ok(());
-            };
-            if u.get("cacheRead").is_none() && u.get("cacheWrite").is_none() {
-                self.missing += 1;
-                return Ok(());
-            }
-            let number = |key: &str| u.get(key).and_then(Value::as_u64).unwrap_or(0);
-            // Pi normalizes `usage.input` to non-cached input tokens (totalTokens = input + output + cacheRead + cacheWrite).
-            self.input += number("input");
-            self.cache_read += number("cacheRead");
-            self.cache_create += number("cacheWrite");
-            self.output += number("output");
-            self.entries += 1;
-            return Ok(());
-        }
-        let usage = if host == "claude" {
-            v.pointer("/message/usage").or_else(|| v.get("usage"))
-        } else {
-            v.pointer("/payload/info/last_token_usage")
-                .or_else(|| v.get("usage"))
+            JsonlHost::Claude => (
+                v.pointer("/message/usage").or_else(|| v.get("usage")),
+                event == Some("assistant"),
+            ),
+            JsonlHost::Codex => (
+                v.pointer("/payload/info/last_token_usage")
+                    .or_else(|| v.get("usage")),
+                event == Some("token_count"),
+            ),
         };
         let Some(u) = usage else {
-            if v.get("type").and_then(Value::as_str)
-                == Some(if host == "claude" {
-                    "assistant"
-                } else {
-                    "token_count"
-                })
-            {
-                self.missing += 1;
-            }
+            self.missing += usize::from(expected);
             return Ok(());
         };
         let number = |key: &str| u.get(key).and_then(Value::as_u64).unwrap_or(0);
-        if host == "claude" {
-            if u.get("cache_read_input_tokens").is_none()
-                && u.get("cache_creation_input_tokens").is_none()
-            {
-                self.missing += 1;
-                return Ok(());
+        let (input, cache_read, cache_create, output) = match host {
+            JsonlHost::Codex => {
+                let Some(cached) = u
+                    .get("cached_input_tokens")
+                    .or_else(|| u.get("cached_tokens"))
+                    .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
+                    .and_then(Value::as_u64)
+                else {
+                    self.missing += 1;
+                    return Ok(());
+                };
+                // Codex includes cached input in its input total. Claude and Pi already exclude it.
+                (
+                    number("input_tokens").saturating_sub(cached),
+                    cached,
+                    0,
+                    number("output_tokens"),
+                )
             }
-            self.input += number("input_tokens");
-            self.cache_read += number("cache_read_input_tokens");
-            self.cache_create += number("cache_creation_input_tokens");
-        } else {
-            let cached = u
-                .get("cached_input_tokens")
-                .or_else(|| u.get("cached_tokens"))
-                .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
-                .and_then(Value::as_u64);
-            let Some(cached) = cached else {
-                self.missing += 1;
-                return Ok(());
-            };
-            self.input += number("input_tokens").saturating_sub(cached);
-            self.cache_read += cached;
-        }
-        self.entries += 1;
-        self.output += number("output_tokens");
-        Ok(())
+            JsonlHost::Claude | JsonlHost::Pi => {
+                let (input, read, write, output) = if matches!(host, JsonlHost::Pi) {
+                    ("input", "cacheRead", "cacheWrite", "output")
+                } else {
+                    (
+                        "input_tokens",
+                        "cache_read_input_tokens",
+                        "cache_creation_input_tokens",
+                        "output_tokens",
+                    )
+                };
+                if u.get(read).is_none() && u.get(write).is_none() {
+                    self.missing += 1;
+                    return Ok(());
+                }
+                (number(input), number(read), number(write), number(output))
+            }
+        };
+        self.add(&Self {
+            entries: 1,
+            missing: 0,
+            input,
+            cache_read,
+            cache_create,
+            output,
+        })
     }
 }
 
@@ -609,7 +562,8 @@ fn jsonl_stamp(path: &Path, meta: &fs::Metadata) -> JsonlStamp {
     };
     #[cfg(windows)]
     let identity = {
-        if let Some((dev, ino, ctime_secs, ctime_nanos)) = olem_proto::query_file_os_identity(path) {
+        if let Some((dev, ino, ctime_secs, ctime_nanos)) = olem_proto::query_file_os_identity(path)
+        {
             format!("{dev}:{ino}:{ctime_secs}:{ctime_nanos}")
         } else {
             format!("{:?}", meta.created().ok())
@@ -632,6 +586,63 @@ fn jsonl_stamp(path: &Path, meta: &fs::Metadata) -> JsonlStamp {
     }
 }
 
+async fn load_usage_state<T: serde::de::DeserializeOwned>(
+    store: Option<&StoreHandle>,
+    key: &str,
+) -> Option<(u64, T)> {
+    let saved = match store?.load_log_watermark(key).await {
+        Ok(mark) => mark?,
+        Err(error) => {
+            olem_proto::log_daemon_event(
+                "warn",
+                "gain_watermark_read_failed",
+                &format!("source={key} error={error:#}"),
+            );
+            return None;
+        }
+    };
+    match serde_json::from_str(&saved.state_json) {
+        Ok(state) => Some((saved.byte_offset, state)),
+        Err(error) => {
+            olem_proto::log_daemon_event(
+                "warn",
+                "gain_watermark_invalid",
+                &format!("source={key} error={error}"),
+            );
+            None
+        }
+    }
+}
+
+async fn save_usage_state(
+    store: &StoreHandle,
+    key: String,
+    stamp: &JsonlStamp,
+    byte_offset: u64,
+    state: &impl Serialize,
+) {
+    let result = async {
+        store
+            .save_log_watermark(LogWatermark {
+                source_path: key.clone(),
+                byte_offset,
+                file_size: stamp.size,
+                mtime_ms: (stamp.modified_ns / 1_000_000) as i64,
+                state_json: serde_json::to_string(state)?,
+                updated_at: 0,
+            })
+            .await
+    }
+    .await;
+    if let Err(error) = result {
+        olem_proto::log_daemon_event(
+            "warn",
+            "gain_watermark_write_failed",
+            &format!("source={key} error={error:#}"),
+        );
+    }
+}
+
 fn file_content_guards(path: &Path, size: u64) -> Option<[String; 2]> {
     let mut file = File::open(path).ok()?;
     jsonl_guards(&mut file, size).ok()
@@ -641,8 +652,8 @@ fn file_content_guards(path: &Path, size: u64) -> Option<[String; 2]> {
 struct JsonlCache {
     stamp: JsonlStamp,
     guards: [String; 2],
-    committed: JsonlUsage,
-    terminal: JsonlUsage,
+    committed: TokenUsage,
+    terminal: TokenUsage,
 }
 
 fn jsonl_guards(file: &mut File, size: u64) -> std::io::Result<[String; 2]> {
@@ -668,40 +679,35 @@ fn read_head_blake3(path: &Path, len: usize) -> Option<String> {
 
 async fn cached_jsonl_usage(
     path: &Path,
-    host: &str,
+    host: JsonlHost,
     store: Option<&StoreHandle>,
-) -> Result<JsonlUsage> {
+) -> Result<TokenUsage> {
     let path = olem_proto::try_normalize_canon_path(path)?;
-    let source_key = format!("gain-jsonl-v2:{host}:{}", path.to_string_lossy());
-    let previous = match store {
-        Some(store) => store.load_log_watermark(&source_key).await.ok().flatten(),
-        None => None,
-    };
+    let source_key = format!("gain-jsonl-v2:{}:{}", host.name(), path.to_string_lossy());
     let mut file = File::open(&path)?;
     let stamp = jsonl_stamp(&path, &file.metadata()?);
     let mut offset = 0;
-    let mut committed = JsonlUsage::default();
-    if let Some(wm) = previous
-        && let Ok(cache) = serde_json::from_str::<JsonlCache>(&wm.state_json)
+    let mut committed = TokenUsage::default();
+    if let Some((saved_offset, cache)) = load_usage_state::<JsonlCache>(store, &source_key).await
         && cache.stamp.identity == stamp.identity
-        && wm.byte_offset <= cache.stamp.size
+        && saved_offset <= cache.stamp.size
         && cache.stamp.size <= stamp.size
         && jsonl_guards(&mut file, cache.stamp.size)? == cache.guards
     {
         if cache.stamp == stamp {
             let mut totals = cache.committed;
-            totals.add(&cache.terminal);
+            totals.add(&cache.terminal)?;
             return Ok(totals);
         }
         if stamp.size > cache.stamp.size {
-            offset = wm.byte_offset;
+            offset = saved_offset;
             committed = cache.committed;
         }
     }
     file.seek(SeekFrom::Start(offset))?;
     let mut reader = BufReader::new((&mut file).take(stamp.size - offset));
     let mut line = Vec::new();
-    let mut terminal = JsonlUsage::default();
+    let mut terminal = TokenUsage::default();
     loop {
         line.clear();
         let n = reader.read_until(b'\n', &mut line)?;
@@ -718,7 +724,7 @@ async fn cached_jsonl_usage(
     }
     drop(reader);
     let mut totals = committed.clone();
-    totals.add(&terminal);
+    totals.add(&terminal)?;
     if let Some(store) = store
         && jsonl_stamp(&path, &file.metadata()?) == stamp
     {
@@ -730,193 +736,89 @@ async fn cached_jsonl_usage(
                 committed,
                 terminal,
             };
-            let _ = store
-                .save_log_watermark(LogWatermark {
-                    source_path: source_key,
-                    byte_offset: offset,
-                    file_size: stamp.size,
-                    mtime_ms: (stamp.modified_ns / 1_000_000) as i64,
-                    state_json: serde_json::to_string(&cache)?,
-                    updated_at: 0,
-                })
-                .await;
+            save_usage_state(store, source_key, &cache.stamp, offset, &cache).await;
         }
     }
     Ok(totals)
 }
 
-async fn parse_claude_logs(
-    dir: &Path,
-    store: Option<&StoreHandle>,
-) -> (MeasuredHostUsage, MissingUsageReport) {
-    let files = collect_files_matching(dir, 4, &|p| {
-        p.extension().and_then(|s| s.to_str()) == Some("jsonl")
-    });
-    let mut input_tokens = 0u64;
-    let mut cache_read_tokens = 0u64;
-    let mut cache_creation_tokens = 0u64;
-    let mut output_tokens = 0u64;
-    let mut entries_measured = 0usize;
-    let mut entries_missing = 0usize;
-    let mut files_without_usage = 0usize;
-    let mut sample_files = Vec::new();
-
-    for path in &files {
-        let Ok(totals) = cached_jsonl_usage(path, "claude", store).await else {
-            continue;
-        };
-        entries_missing += totals.missing;
-        entries_measured += totals.entries;
-        input_tokens += totals.input;
-        cache_read_tokens += totals.cache_read;
-        cache_creation_tokens += totals.cache_create;
-        output_tokens += totals.output;
-        if totals.entries > 0 {
-            if sample_files.len() < 10 {
-                sample_files.push(path.to_string_lossy().to_string());
-            }
-        } else {
-            files_without_usage += 1;
-        }
-    }
-
-    (
-        build_measured_host_usage(
-            "claude",
-            files.len(),
-            entries_measured,
-            input_tokens,
-            cache_read_tokens,
-            cache_creation_tokens,
-            output_tokens,
-            sample_files,
-        ),
-        MissingUsageReport {
-            host: "claude".to_string(),
-            provenance: MetricProvenance::Missing,
-            files_without_usage,
-            entries_missing_cache_fields: entries_missing,
-            reason:
-                "JSONL entries without provider cache_read_input_tokens/cache_creation_input_tokens"
-                    .to_string(),
-        },
-    )
+#[derive(Default)]
+struct UsageScan {
+    totals: TokenUsage,
+    files_without_usage: usize,
+    samples: Vec<String>,
 }
 
-async fn parse_codex_logs(
-    dir: &Path,
-    store: Option<&StoreHandle>,
-) -> (MeasuredHostUsage, MissingUsageReport) {
-    let files = collect_files_matching(dir, 5, &|p| {
-        p.extension().and_then(|s| s.to_str()) == Some("jsonl")
-    });
-    let mut input_tokens = 0u64;
-    let mut cache_read_tokens = 0u64;
-    let mut output_tokens = 0u64;
-    let mut entries_measured = 0usize;
-    let mut entries_missing = 0usize;
-    let mut files_without_usage = 0usize;
-    let mut sample_files = Vec::new();
-
-    for path in &files {
-        let Ok(totals) = cached_jsonl_usage(path, "codex", store).await else {
-            continue;
-        };
-        entries_missing += totals.missing;
-        entries_measured += totals.entries;
-        input_tokens += totals.input;
-        cache_read_tokens += totals.cache_read;
-        output_tokens += totals.output;
-        if totals.entries > 0 {
-            if sample_files.len() < 10 {
-                sample_files.push(path.to_string_lossy().to_string());
-            }
-        } else {
-            files_without_usage += 1;
+impl UsageScan {
+    fn add_file(&mut self, path: &Path, usage: &TokenUsage) -> Result<()> {
+        self.totals
+            .add(usage)
+            .with_context(|| format!("aggregating {}", path.display()))?;
+        if usage.entries == 0 {
+            self.files_without_usage += 1;
+        } else if self.samples.len() < 10 {
+            self.samples.push(path.to_string_lossy().into_owned());
         }
+        Ok(())
     }
 
-    (
-        build_measured_host_usage(
-            "codex",
-            files.len(),
-            entries_measured,
-            input_tokens,
-            cache_read_tokens,
-            0,
-            output_tokens,
-            sample_files,
-        ),
-        MissingUsageReport {
-            host: "codex".to_string(),
+    fn finish(
+        self,
+        host: &str,
+        files_scanned: usize,
+        reason: &str,
+    ) -> (MeasuredHostUsage, MissingUsageReport) {
+        let missing = MissingUsageReport {
+            host: host.into(),
             provenance: MetricProvenance::Missing,
-            files_without_usage,
-            entries_missing_cache_fields: entries_missing,
-            reason: "Codex JSONL entries without cached_input_tokens/cached_tokens".to_string(),
-        },
-    )
+            files_without_usage: self.files_without_usage,
+            entries_missing_cache_fields: self.totals.missing,
+            reason: reason.into(),
+        };
+        (
+            build_measured_host_usage(host, files_scanned, self.totals, self.samples),
+            missing,
+        )
+    }
 }
 
-async fn parse_pi_logs(
+async fn parse_jsonl_logs(
     dir: &Path,
+    host: JsonlHost,
     store: Option<&StoreHandle>,
-) -> (MeasuredHostUsage, MissingUsageReport) {
-    let sessions_root = dir.join("sessions");
-    let scan_root = if sessions_root.is_dir() {
-        sessions_root.as_path()
-    } else {
-        dir
+) -> Result<(MeasuredHostUsage, MissingUsageReport)> {
+    let (depth, reason) = match host {
+        JsonlHost::Claude => (
+            4,
+            "JSONL entries without provider cache_read_input_tokens/cache_creation_input_tokens",
+        ),
+        JsonlHost::Codex => (
+            5,
+            "Codex JSONL entries without cached_input_tokens/cached_tokens",
+        ),
+        JsonlHost::Pi => (
+            5,
+            "Pi JSONL assistant entries without usage.cacheRead/cacheWrite",
+        ),
     };
-    let files = collect_files_matching(scan_root, 5, &|p| {
-        p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+    let files = collect_files_matching(dir, depth, &|p| {
+        p.extension().is_some_and(|ext| ext == "jsonl")
     });
-    let mut input_tokens = 0u64;
-    let mut cache_read_tokens = 0u64;
-    let mut cache_creation_tokens = 0u64;
-    let mut output_tokens = 0u64;
-    let mut entries_measured = 0usize;
-    let mut entries_missing = 0usize;
-    let mut files_without_usage = 0usize;
-    let mut sample_files = Vec::new();
-
+    let mut scan = UsageScan::default();
     for path in &files {
-        let Ok(totals) = cached_jsonl_usage(path, "pi", store).await else {
-            continue;
-        };
-        entries_missing += totals.missing;
-        entries_measured += totals.entries;
-        input_tokens += totals.input;
-        cache_read_tokens += totals.cache_read;
-        cache_creation_tokens += totals.cache_create;
-        output_tokens += totals.output;
-        if totals.entries > 0 {
-            if sample_files.len() < 10 {
-                sample_files.push(path.to_string_lossy().to_string());
+        match cached_jsonl_usage(path, host, store).await {
+            Ok(usage) => scan.add_file(path, &usage)?,
+            Err(error) if error.is::<std::io::Error>() || error.is::<std::str::Utf8Error>() => {
+                olem_proto::log_daemon_event(
+                    "warn",
+                    "gain_log_skipped",
+                    &format!("path={} error={error:#}", path.display()),
+                );
             }
-        } else {
-            files_without_usage += 1;
+            Err(error) => return Err(error.context(format!("reading {}", path.display()))),
         }
     }
-
-    (
-        build_measured_host_usage(
-            "pi",
-            files.len(),
-            entries_measured,
-            input_tokens,
-            cache_read_tokens,
-            cache_creation_tokens,
-            output_tokens,
-            sample_files,
-        ),
-        MissingUsageReport {
-            host: "pi".to_string(),
-            provenance: MetricProvenance::Missing,
-            files_without_usage,
-            entries_missing_cache_fields: entries_missing,
-            reason: "Pi JSONL assistant entries without usage.cacheRead/cacheWrite".to_string(),
-        },
-    )
+    Ok(scan.finish(host.name(), files.len(), reason))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -963,13 +865,13 @@ fn parse_dsh_file(path: &Path) -> DshFileOutcome {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let Some(cache_read) = totals.get("cacheReadTokens").and_then(Value::as_u64) else {
-        return if uncached + out_tok > 0 {
+        return if uncached != 0 || out_tok != 0 {
             DshFileOutcome::MissingCacheField
         } else {
             DshFileOutcome::WithoutUsage
         };
     };
-    if uncached + cache_read + cache_write + out_tok == 0 {
+    if [uncached, cache_read, cache_write, out_tok] == [0; 4] {
         return DshFileOutcome::WithoutUsage;
     }
     DshFileOutcome::Measured {
@@ -998,82 +900,8 @@ fn collect_dsh_session_files(dsh_dir: &Path) -> Vec<PathBuf> {
     })
 }
 
-#[cfg(test)]
-fn parse_dsh_logs(dsh_dir: &Path) -> (MeasuredHostUsage, MissingUsageReport) {
-    let files = collect_dsh_session_files(dsh_dir);
-    let outcomes: Vec<(&PathBuf, DshFileOutcome)> =
-        files.iter().map(|p| (p, parse_dsh_file(p))).collect();
-    aggregate_dsh_outcomes(files.len(), outcomes)
-}
-
-async fn parse_dsh_logs_cached(
-    dsh_dir: &Path,
-    store: Option<&StoreHandle>,
-) -> (MeasuredHostUsage, MissingUsageReport) {
-    let files = collect_dsh_session_files(dsh_dir);
-    let mut outcomes: Vec<(&PathBuf, DshFileOutcome)> = Vec::with_capacity(files.len());
-
-    for path in &files {
-        let canon = olem_proto::normalize_canon_path(path);
-        let stamp_opt = fs::metadata(&canon)
-            .ok()
-            .map(|m| jsonl_stamp(&canon, &m));
-        let guards_opt = stamp_opt
-            .as_ref()
-            .and_then(|s| file_content_guards(&canon, s.size));
-        let wm_key = format!("gain-dsh-v1:{}", canon.to_string_lossy());
-        if let (Some(store), Some(stamp)) = (store, stamp_opt.as_ref())
-            && let Some(wm) = store.load_log_watermark(&wm_key).await.ok().flatten()
-            && let Ok(cached) = serde_json::from_str::<DshFileCache>(&wm.state_json)
-            && &cached.stamp == stamp
-            && cached.guards == guards_opt
-        {
-            outcomes.push((path, cached.outcome));
-            continue;
-        }
-        let outcome = parse_dsh_file(&canon);
-        if let (Some(store), Some(stamp)) = (store, stamp_opt)
-            && fs::metadata(&canon)
-                .ok()
-                .is_some_and(|m| jsonl_stamp(&canon, &m) == stamp)
-            && file_content_guards(&canon, stamp.size) == guards_opt
-            && let Ok(state_json) = serde_json::to_string(&DshFileCache {
-                stamp: stamp.clone(),
-                guards: guards_opt,
-                outcome: outcome.clone(),
-            })
-        {
-            let _ = store
-                .save_log_watermark(LogWatermark {
-                    source_path: wm_key,
-                    byte_offset: stamp.size,
-                    file_size: stamp.size,
-                    mtime_ms: (stamp.modified_ns / 1_000_000) as i64,
-                    state_json,
-                    updated_at: 0,
-                })
-                .await;
-        }
-        outcomes.push((path, outcome));
-    }
-
-    aggregate_dsh_outcomes(files.len(), outcomes)
-}
-
-fn aggregate_dsh_outcomes(
-    files_scanned: usize,
-    outcomes: Vec<(&PathBuf, DshFileOutcome)>,
-) -> (MeasuredHostUsage, MissingUsageReport) {
-    let mut input_tokens = 0u64;
-    let mut cache_read_tokens = 0u64;
-    let mut cache_create_tokens = 0u64;
-    let mut output_tokens = 0u64;
-    let mut entries_measured = 0usize;
-    let mut entries_missing = 0usize;
-    let mut files_without_usage = 0usize;
-    let mut sample_files = Vec::new();
-
-    for (path, outcome) in outcomes {
+impl UsageScan {
+    fn add_dsh(&mut self, path: &Path, outcome: DshFileOutcome) -> Result<()> {
         match outcome {
             DshFileOutcome::Measured {
                 input,
@@ -1081,40 +909,78 @@ fn aggregate_dsh_outcomes(
                 cache_create,
                 output,
             } => {
-                entries_measured += 1;
-                input_tokens += input;
-                cache_read_tokens += cache_read;
-                cache_create_tokens += cache_create;
-                output_tokens += output;
-                if sample_files.len() < 10 {
-                    sample_files.push(path.to_string_lossy().to_string());
-                }
+                self.add_file(
+                    path,
+                    &TokenUsage {
+                        entries: 1,
+                        missing: 0,
+                        input,
+                        cache_read,
+                        cache_create,
+                        output,
+                    },
+                )?;
             }
-            DshFileOutcome::MissingCacheField => entries_missing += 1,
-            DshFileOutcome::WithoutUsage => files_without_usage += 1,
+            DshFileOutcome::MissingCacheField => self.totals.missing += 1,
+            DshFileOutcome::WithoutUsage => self.files_without_usage += 1,
             DshFileOutcome::Skipped => {}
         }
+        Ok(())
     }
+}
 
-    (
-        build_measured_host_usage(
-            "dsh",
-            files_scanned,
-            entries_measured,
-            input_tokens,
-            cache_read_tokens,
-            cache_create_tokens,
-            output_tokens,
-            sample_files,
-        ),
-        MissingUsageReport {
-            host: "dsh".to_string(),
-            provenance: MetricProvenance::Missing,
-            files_without_usage,
-            entries_missing_cache_fields: entries_missing,
-            reason: "DSH session projection JSON files without tokenUsage totals".to_string(),
-        },
-    )
+const DSH_MISSING: &str = "DSH session projection JSON files without tokenUsage totals";
+
+#[cfg(test)]
+fn parse_dsh_logs(dsh_dir: &Path) -> (MeasuredHostUsage, MissingUsageReport) {
+    let files = collect_dsh_session_files(dsh_dir);
+    let mut scan = UsageScan::default();
+    for path in &files {
+        scan.add_dsh(path, parse_dsh_file(path)).unwrap();
+    }
+    scan.finish("dsh", files.len(), DSH_MISSING)
+}
+
+async fn parse_dsh_logs_cached(
+    dsh_dir: &Path,
+    store: Option<&StoreHandle>,
+) -> Result<(MeasuredHostUsage, MissingUsageReport)> {
+    let files = collect_dsh_session_files(dsh_dir);
+    let mut scan = UsageScan::default();
+    for path in &files {
+        let canon = olem_proto::normalize_canon_path(path);
+        let Some(store) = store else {
+            scan.add_dsh(path, parse_dsh_file(&canon))?;
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&canon) else {
+            continue;
+        };
+        let stamp = jsonl_stamp(&canon, &meta);
+        let guards = file_content_guards(&canon, stamp.size);
+        let key = format!("gain-dsh-v1:{}", canon.to_string_lossy());
+        if let Some((_, cached)) = load_usage_state::<DshFileCache>(Some(store), &key).await
+            && cached.stamp == stamp
+            && guards.is_some()
+            && cached.guards == guards
+        {
+            scan.add_dsh(path, cached.outcome)?;
+            continue;
+        }
+        let state = DshFileCache {
+            stamp,
+            guards,
+            outcome: parse_dsh_file(&canon),
+        };
+        if state.guards.is_some()
+            && fs::metadata(&canon).is_ok_and(|m| jsonl_stamp(&canon, &m) == state.stamp)
+            && file_content_guards(&canon, state.stamp.size) == state.guards
+        {
+            save_usage_state(store, key, &state.stamp, state.stamp.size, &state).await;
+        }
+        scan.add_dsh(path, state.outcome)?;
+    }
+    Ok(scan.finish("dsh", files.len(), DSH_MISSING))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1196,42 +1062,33 @@ async fn enrich_agy_conversation_db_cached(
         return None;
     }
     let canon = olem_proto::normalize_canon_path(db_path);
-    let stamp_opt = agy_layer2_stamp(&canon);
-    let wm_key = format!("gain-agy-l2-v2:{}", canon.to_string_lossy());
-    if let (Some(store), Some(stamp)) = (store, stamp_opt.as_ref())
-        && let Some(wm) = store.load_log_watermark(&wm_key).await.ok().flatten()
-        && let Ok(cached) = serde_json::from_str::<AgyLayer2Cache>(&wm.state_json)
-        && &cached.stamp == stamp
+    let Some(store) = store else {
+        return enrich_agy_conversation_db_readonly(&canon);
+    };
+    let stamp = agy_layer2_stamp(&canon)?;
+    let key = format!("gain-agy-l2-v2:{}", canon.to_string_lossy());
+    if let Some((_, state)) = load_usage_state::<AgyLayer2Cache>(Some(store), &key).await
+        && state.stamp == stamp
+        && state.enrichment.is_some()
     {
-        return cached.enrichment;
+        return state.enrichment;
     }
-
-    let enrichment = enrich_agy_conversation_db_readonly(&canon);
-    if let (Some(store), Some(stamp)) = (store, stamp_opt)
-        && agy_layer2_stamp(&canon).as_ref() == Some(&stamp)
-        && let Ok(state_json) = serde_json::to_string(&AgyLayer2Cache {
-            stamp: stamp.clone(),
-            enrichment: enrichment.clone(),
-        })
-    {
-        let _ = store
-            .save_log_watermark(LogWatermark {
-                source_path: wm_key,
-                byte_offset: stamp.db_stamp.size,
-                file_size: stamp.db_stamp.size,
-                mtime_ms: (stamp.db_stamp.modified_ns / 1_000_000) as i64,
-                state_json,
-                updated_at: 0,
-            })
-            .await;
+    let enrichment = enrich_agy_conversation_db_readonly(&canon)?;
+    let state = AgyLayer2Cache {
+        stamp,
+        enrichment: Some(enrichment),
+    };
+    if agy_layer2_stamp(&canon).as_ref() == Some(&state.stamp) {
+        let db = &state.stamp.db_stamp;
+        save_usage_state(store, key, db, db.size, &state).await;
     }
-    enrichment
+    state.enrichment
 }
 
 async fn parse_antigravity_dual_layer(
     agy_dirs: &[PathBuf],
     store: Option<&StoreHandle>,
-) -> (MeasuredHostUsage, MissingUsageReport, AgyDualLayerReport) {
+) -> Result<((MeasuredHostUsage, MissingUsageReport), AgyDualLayerReport)> {
     let mut seen_canon = std::collections::HashSet::new();
     let mut transcripts: Vec<(PathBuf, PathBuf)> = Vec::new();
     for agy_dir in agy_dirs {
@@ -1250,128 +1107,88 @@ async fn parse_antigravity_dual_layer(
         ..Default::default()
     };
 
-    let mut total_input = 0u64;
-    let mut total_cache_read = 0u64;
-    let mut total_cache_create = 0u64;
-    let mut total_output = 0u64;
-    let mut entries_measured = 0usize;
-    let mut entries_missing = 0usize;
-    let mut files_without_usage = 0usize;
-    let mut sample_files = Vec::new();
+    let mut scan = UsageScan::default();
     let mut all_ttft_ms: Vec<u64> = Vec::new();
 
     for (agy_dir, path) in &transcripts {
-        let display_path = path.to_string_lossy().to_string();
         let canon = olem_proto::normalize_canon_path(path);
         let wm_key = format!("gain-agy-l1-v2:{}", canon.to_string_lossy());
         let Ok(meta) = fs::metadata(&canon) else {
             continue;
         };
         let stamp = jsonl_stamp(&canon, &meta);
-        let file_size = stamp.size;
-        let mtime_ms = (stamp.modified_ns / 1_000_000) as i64;
-
-        let prev_wm = match store {
-            Some(s) => s.load_log_watermark(&wm_key).await.ok().flatten(),
-            None => None,
-        };
-
-        let (mut state, new_offset, bytes_read, was_hit) = if let Some(ref wm) = prev_wm
-            && let Ok(prev) = serde_json::from_str::<AgyTranscriptWatermark>(&wm.state_json)
-            && prev.stamp.identity == stamp.identity
-            && wm.byte_offset <= prev.stamp.size
-            && prev.stamp.size <= file_size
-            && prev.head_len <= prev.stamp.size as usize
-            && read_head_blake3(&canon, prev.head_len).as_deref() == Some(prev.head_hash.as_str())
-        {
-            if prev.stamp == stamp {
-                (prev.state, wm.byte_offset, 0u64, true)
-            } else {
-                scan_agy_transcript_incremental(&canon, wm.byte_offset, prev.state)
-            }
-        } else {
-            // Missing watermark, inode/dev rotation, truncation, or rewritten head -> full rescan from 0.
-            scan_agy_transcript_incremental(&canon, 0, AgyTranscriptState::default())
-        };
-
-        if was_hit {
-            dual.incremental_watermark_hits += 1;
-        }
-        dual.incremental_bytes_read += bytes_read;
-
-        if let Some(s) = store
-            && !was_hit
-            && fs::metadata(&canon)
-                .ok()
-                .is_some_and(|m| jsonl_stamp(&canon, &m) == stamp)
-        {
-            let head_len = file_size.min(4096) as usize;
-            if let Some(head_hash) = read_head_blake3(&canon, head_len)
-                && fs::metadata(&canon)
-                    .ok()
-                    .is_some_and(|m| jsonl_stamp(&canon, &m) == stamp)
-                && let Ok(state_json) = serde_json::to_string(&AgyTranscriptWatermark {
-                    stamp: stamp.clone(),
-                    head_len,
-                    head_hash,
-                    state: state.clone(),
-                })
+        let saved = load_usage_state::<AgyTranscriptWatermark>(store, &wm_key).await;
+        let (offset, mut state, hit) = match saved {
+            Some((offset, prev))
+                if prev.stamp.identity == stamp.identity
+                    && offset <= prev.stamp.size
+                    && (prev.stamp == stamp || prev.stamp.size < stamp.size)
+                    && prev.head_len <= prev.stamp.size as usize
+                    && read_head_blake3(&canon, prev.head_len).as_deref()
+                        == Some(&prev.head_hash) =>
             {
-                let _ = s
-                    .save_log_watermark(LogWatermark {
-                        source_path: wm_key,
-                        byte_offset: new_offset,
-                        file_size,
-                        mtime_ms,
-                        state_json,
-                        updated_at: 0,
-                    })
-                    .await;
+                (offset, prev.state, prev.stamp == stamp)
             }
-        }
+            _ => (0, AgyTranscriptState::default(), false),
+        };
+        let consumed = if hit {
+            dual.incremental_watermark_hits += 1;
+            0
+        } else {
+            scan_agy_transcript_incremental(&canon, offset, stamp.size, &mut state)
+                .with_context(|| format!("reading transcript {}", canon.display()))?
+        };
+        dual.incremental_bytes_read += consumed;
 
         // Aggregate Layer 1 metrics over active (non-rewound) steps!
         dual.rewound_steps_pruned += state.rewound_steps_pruned;
         dual.active_steps_kept += state.active_steps.len();
-        entries_missing += state.entries_missing_cache;
+        let mut usage = TokenUsage::default();
 
         let conv_id = extract_agy_conversation_id(path);
-        let mut file_had_usage = false;
         let mut prev_model_step: Option<&AgyActiveStep> = None;
 
-        // Sort sanity not needed since monotonic stack guarantees strictly increasing step_index
-        let _ = &mut state;
         for step in &state.active_steps {
             if step.is_checkpoint {
                 dual.checkpoint_events += 1;
                 // Exclude CHECKPOINT summarizer's cache_read_tokens spike from live context!
-                dual.checkpoint_spike_tokens_excluded += step.cache_read_tokens;
-                dual.post_checkpoint_effective_context_tokens
-                    .push(step.output_tokens + CHECKPOINT_CONTEXT_OVERHEAD_TOKENS);
+                dual.checkpoint_spike_tokens_excluded = dual
+                    .checkpoint_spike_tokens_excluded
+                    .checked_add(step.cache_read_tokens)
+                    .context("checkpoint token total overflow")?;
+                dual.post_checkpoint_effective_context_tokens.push(
+                    step.output_tokens
+                        .checked_add(CHECKPOINT_CONTEXT_OVERHEAD_TOKENS)
+                        .context("checkpoint context overflow")?,
+                );
                 // Reset previous model step across compaction checkpoint (expected context reset)
                 prev_model_step = None;
                 continue;
             }
-            if step.has_measured_cache {
-                file_had_usage = true;
-                entries_measured += 1;
-                total_input += step.input_tokens;
-                total_cache_read += step.cache_read_tokens;
-                total_cache_create += step.cache_creation_tokens;
-                total_output += step.output_tokens;
+            if !step.has_measured_cache {
+                usage.missing += usize::from(step.source.eq_ignore_ascii_case("MODEL"));
+                continue;
+            }
+            usage.add(&TokenUsage {
+                entries: 1,
+                missing: 0,
+                input: step.input_tokens,
+                cache_read: step.cache_read_tokens,
+                cache_create: step.cache_creation_tokens,
+                output: step.output_tokens,
+            })?;
 
-                if step.source.eq_ignore_ascii_case("MODEL") {
-                    if let Some(prev) = prev_model_step
-                        && prev.cache_read_tokens >= CACHE_DROP_MIN_PREV_TOKENS
-                        && step.cache_read_tokens * 2 < prev.cache_read_tokens
-                    {
-                        let gap_secs = prev
-                            .created_at_epoch_secs
-                            .zip(step.created_at_epoch_secs)
-                            .map(|(a, b)| b - a);
-                        let cause = if prev.model.is_some()
-                            && step.model.is_some()
-                            && prev.model != step.model
+            if step.source.eq_ignore_ascii_case("MODEL") {
+                if let Some(prev) = prev_model_step
+                    && prev.cache_read_tokens >= CACHE_DROP_MIN_PREV_TOKENS
+                    && step.cache_read_tokens < prev.cache_read_tokens.div_ceil(2)
+                {
+                    let gap_secs = prev
+                        .created_at_epoch_secs
+                        .zip(step.created_at_epoch_secs)
+                        .map(|(a, b)| b - a);
+                    let cause =
+                        if prev.model.is_some() && step.model.is_some() && prev.model != step.model
                         {
                             dual.cache_drops.model_switch += 1;
                             CacheDropCause::ModelSwitch
@@ -1382,30 +1199,40 @@ async fn parse_antigravity_dual_layer(
                             dual.cache_drops.prefix_break += 1;
                             CacheDropCause::PrefixBreak
                         };
-                        if dual.cache_drops.events.len() < 32 {
-                            dual.cache_drops.events.push(CacheDropEvent {
-                                conversation_id: conv_id.clone(),
-                                step_index: step.step_index,
-                                cause,
-                                prev_cache_tokens: prev.cache_read_tokens,
-                                curr_cache_tokens: step.cache_read_tokens,
-                                prev_model: prev.model.clone(),
-                                curr_model: step.model.clone(),
-                                gap_secs,
-                            });
-                        }
+                    if dual.cache_drops.events.len() < 32 {
+                        dual.cache_drops.events.push(CacheDropEvent {
+                            conversation_id: conv_id.clone(),
+                            step_index: step.step_index,
+                            cause,
+                            prev_cache_tokens: prev.cache_read_tokens,
+                            curr_cache_tokens: step.cache_read_tokens,
+                            prev_model: prev.model.clone(),
+                            curr_model: step.model.clone(),
+                            gap_secs,
+                        });
                     }
-                    prev_model_step = Some(step);
                 }
+                prev_model_step = Some(step);
             }
         }
 
-        if file_had_usage {
-            if sample_files.len() < 10 {
-                sample_files.push(display_path);
+        scan.add_file(path, &usage)?;
+        if let Some(store) = store
+            && !hit
+        {
+            let head_len = stamp.size.min(4096) as usize;
+            if let Some(head_hash) = read_head_blake3(&canon, head_len)
+                && fs::metadata(&canon).is_ok_and(|m| jsonl_stamp(&canon, &m) == stamp)
+            {
+                state.entries_missing_cache = usage.missing;
+                let mark = AgyTranscriptWatermark {
+                    stamp,
+                    head_len,
+                    head_hash,
+                    state,
+                };
+                save_usage_state(store, wm_key, &mark.stamp, offset + consumed, &mark).await;
             }
-        } else {
-            files_without_usage += 1;
         }
 
         // Layer 2: Fault-tolerant read-only `conversations/<id>.db` Protobuf enricher (watermark-cached)
@@ -1439,52 +1266,33 @@ async fn parse_antigravity_dual_layer(
         dual.layer2_enrichment.p95_ttft_ms = Some(all_ttft_ms[p95_idx]);
     }
 
-    (
-        build_measured_host_usage(
-            "antigravity",
-            transcripts.len(),
-            entries_measured,
-            total_input,
-            total_cache_read,
-            total_cache_create,
-            total_output,
-            sample_files,
-        ),
-        MissingUsageReport {
-            host: "antigravity".to_string(),
-            provenance: MetricProvenance::Missing,
-            files_without_usage,
-            entries_missing_cache_fields: entries_missing,
-            reason: "transcript.jsonl MODEL steps without provider cache_read_tokens".to_string(),
-        },
-        dual,
-    )
+    let reports = scan.finish(
+        "antigravity",
+        transcripts.len(),
+        "transcript.jsonl MODEL steps without provider cache_read_tokens",
+    );
+    Ok((reports, dual))
 }
 
 fn scan_agy_transcript_incremental(
     path: &Path,
     start_offset: u64,
-    mut state: AgyTranscriptState,
-) -> (AgyTranscriptState, u64, u64, bool) {
-    let Ok(mut file) = File::open(path) else {
-        return (state, start_offset, 0, false);
-    };
-    if file.seek(SeekFrom::Start(start_offset)).is_err() {
-        return (state, start_offset, 0, false);
-    }
+    size: u64,
+    state: &mut AgyTranscriptState,
+) -> Result<u64> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(start_offset))?;
+    let mut reader = BufReader::new(file.take(size - start_offset));
     let mut raw = Vec::new();
-    if file.read_to_end(&mut raw).is_err() {
-        return (state, start_offset, 0, false);
-    }
-    // Only consume up to the last complete newline so partial concurrent writes wait for next scan!
-    let Some(last_nl) = raw.iter().rposition(|&b| b == b'\n') else {
-        return (state, start_offset, 0, false);
-    };
-    let complete_slice = &raw[..=last_nl];
-    let consumed = complete_slice.len() as u64;
-    let text = String::from_utf8_lossy(complete_slice);
-
-    for line in text.lines() {
+    let mut consumed = 0;
+    loop {
+        raw.clear();
+        reader.read_until(b'\n', &mut raw)?;
+        if !raw.ends_with(b"\n") {
+            break;
+        }
+        consumed += raw.len() as u64;
+        let line = String::from_utf8_lossy(&raw);
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
             continue;
@@ -1494,11 +1302,13 @@ fn scan_agy_transcript_incremental(
         };
         let step_index = match v.get("step_index").and_then(Value::as_u64) {
             Some(idx) => idx,
-            None => state
-                .active_steps
-                .last()
-                .map(|s| s.step_index + 1)
-                .unwrap_or(0),
+            None => match state.active_steps.last() {
+                Some(step) => step
+                    .step_index
+                    .checked_add(1)
+                    .context("step index overflow")?,
+                None => 0,
+            },
         };
         let source = v
             .get("source")
@@ -1523,9 +1333,6 @@ fn scan_agy_transcript_incremental(
 
         let cache_read_opt = v.get("cache_read_tokens").and_then(Value::as_u64);
         let has_measured_cache = cache_read_opt.is_some();
-        if !has_measured_cache && source.eq_ignore_ascii_case("MODEL") && !is_checkpoint {
-            state.entries_missing_cache += 1;
-        }
 
         // Monotonic step_index stack: prune any rewound dead-branch steps (`top.step_index >= step_index`)!
         while state
@@ -1555,19 +1362,16 @@ fn scan_agy_transcript_incremental(
         });
     }
 
-    (state, start_offset + consumed, consumed, false)
+    Ok(consumed)
 }
 
 fn extract_agy_conversation_id(transcript_path: &Path) -> String {
     // Expected: `<agy_dir>/brain/<id>/.system_generated/logs/transcript.jsonl`
-    let comps: Vec<String> = transcript_path
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_string())
-        .collect();
-    for i in 0..comps.len() {
-        if comps[i] == "brain" && i + 1 < comps.len() {
-            return comps[i + 1].clone();
-        }
+    let mut components = transcript_path.iter();
+    if components.any(|part| part == "brain")
+        && let Some(id) = components.next()
+    {
+        return id.to_string_lossy().into_owned();
     }
     transcript_path
         .parent()
@@ -1585,90 +1389,75 @@ struct SingleConvEnrichment {
     upstream_models: BTreeMap<String, usize>,
 }
 
-/// Layer 2 fault-tolerant read-only SQLite + zero-dep Protobuf wire decoder for
-/// Antigravity `conversations/<id>.db`. Any error returns `None` silently.
+// A damaged optional database cannot supply a partial total. The transcript
+// is still usable independently, and no failed read is saved as a watermark.
 fn enrich_agy_conversation_db_readonly(db_path: &Path) -> Option<SingleConvEnrichment> {
-    if !db_path.is_file() {
-        return None;
+    match read_conversation_db(db_path) {
+        Ok(enrichment) => enrichment,
+        Err(error) => {
+            olem_proto::log_daemon_event(
+                "warn",
+                "gain_conversation_read_failed",
+                &format!("path={} error={error:#}", db_path.display()),
+            );
+            None
+        }
     }
+}
+
+fn read_conversation_db(db_path: &Path) -> Result<Option<SingleConvEnrichment>> {
     let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    let _ = conn.execute_batch(
+    )?;
+    conn.execute_batch(
         "PRAGMA query_only = ON; PRAGMA cache_size = -1000; PRAGMA busy_timeout = 200;",
-    );
+    )?;
 
-    let mut model_by_step: HashMap<i64, String> = HashMap::new();
-    let mut model_by_gen: HashMap<i64, String> = HashMap::new();
-    let mut upstream_models: BTreeMap<String, usize> = BTreeMap::new();
-
-    if let Ok(mut stmt) = conn.prepare("SELECT idx, data FROM gen_metadata")
-        && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
-    {
-        for row in rows.flatten() {
-            let (gen_idx, blob) = row;
-            let parsed = decode_gen_metadata_proto(&blob);
-            if let Some(model) = parsed.upstream_model {
-                if !agy_model_name_plausible(&model) {
-                    return None;
-                }
-                model_by_gen.insert(gen_idx, model.clone());
-                for sid in parsed.step_indices {
-                    model_by_step.insert(sid, model.clone());
-                }
+    let mut upstream_models = BTreeMap::new();
+    if conn.table_exists(None, "gen_metadata")? {
+        let mut stmt = conn.prepare("SELECT data FROM gen_metadata WHERE data IS NOT NULL")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if let Some(model) = decode_gen_model(row.get_ref(0)?.as_blob()?)? {
+                anyhow::ensure!(
+                    agy_model_name_plausible(&model),
+                    "invalid upstream model name"
+                );
                 *upstream_models.entry(model).or_insert(0) += 1;
             }
         }
     }
 
     let mut ttft_ms_samples = Vec::new();
-    let mut thinking_tokens = 0u64;
-    let mut visible_output_tokens = 0u64;
-    let mut steps_seen = 0usize;
-
-    let mut stmt = conn.prepare("SELECT idx, metadata FROM steps").ok()?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
-        .ok()?;
-    for row in rows.flatten() {
-        steps_seen += 1;
-        let (step_idx, blob) = row;
-        let meta = decode_step_metadata_proto(&blob);
-        if !agy_step_meta_plausible(&meta) {
-            return None;
-        }
+    let mut thinking_tokens = 0;
+    let mut visible_output_tokens = 0;
+    let mut steps_seen = false;
+    let mut stmt = conn.prepare("SELECT metadata FROM steps WHERE metadata IS NOT NULL")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let meta = decode_step_metadata_proto(row.get_ref(0)?.as_blob()?)?;
+        anyhow::ensure!(
+            agy_step_meta_plausible(&meta),
+            "invalid step timestamp or token count"
+        );
+        steps_seen = true;
         thinking_tokens += meta.thinking_tokens;
         visible_output_tokens += meta.visible_output_tokens;
-        if let (Some(created), Some(first_tok)) = (meta.created_ms, meta.first_token_ms)
-            && first_tok > created
+        if let (Some(created), Some(first)) = (meta.created_ms, meta.first_token_ms)
+            && (1..=600_000).contains(&(first - created))
         {
-            let delta = (first_tok - created) as u64;
-            if delta <= 600_000 {
-                ttft_ms_samples.push(delta);
-            }
-        }
-        // Cross-check gen_idx mapping if upstream_models didn't already count via gen_metadata
-        if !model_by_step.contains_key(&step_idx)
-            && let Some(gidx) = meta.gen_idx
-            && let Some(m) = model_by_gen.get(&gidx)
-            && !upstream_models.contains_key(m)
-        {
-            *upstream_models.entry(m.clone()).or_insert(0) += 1;
+            ttft_ms_samples.push((first - created) as u64);
         }
     }
-
-    if steps_seen == 0 && upstream_models.is_empty() {
-        return None;
-    }
-
-    Some(SingleConvEnrichment {
-        ttft_ms_samples,
-        thinking_tokens,
-        visible_output_tokens,
-        upstream_models,
-    })
+    Ok(
+        (steps_seen || !upstream_models.is_empty()).then_some(SingleConvEnrichment {
+            ttft_ms_samples,
+            thinking_tokens,
+            visible_output_tokens,
+            upstream_models,
+        }),
+    )
 }
 
 const AGY_MIN_PLAUSIBLE_MS: i64 = 1_577_836_800_000;
@@ -1690,226 +1479,119 @@ fn agy_step_meta_plausible(meta: &ProtoStepMeta) -> bool {
         && meta.visible_output_tokens <= AGY_MAX_PLAUSIBLE_TOKENS
 }
 
-// --- Zero-dependency Protobuf wire decoder for Antigravity conversations/<id>.db ---
-
+#[derive(Default)]
 struct ProtoStepMeta {
     created_ms: Option<i64>,
     first_token_ms: Option<i64>,
     thinking_tokens: u64,
     visible_output_tokens: u64,
-    gen_idx: Option<i64>,
 }
 
-struct ProtoGenMeta {
-    step_indices: Vec<i64>,
-    upstream_model: Option<String>,
-}
-
-fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
-    let mut result = 0u64;
-    let mut shift = 0u32;
-    while *pos < buf.len() && shift < 64 {
-        let byte = buf[*pos];
-        *pos += 1;
-        result |= ((byte & 0x7f) as u64) << shift;
-        if byte & 0x80 == 0 {
-            return Some(result);
+fn decode_timestamp_ms(mut buf: &[u8]) -> Result<Option<i64>> {
+    let mut sec = None;
+    let mut nanos = 0;
+    while !buf.is_empty() {
+        match read_field(&mut buf)? {
+            (1, Number(s)) => sec = Some(s as i64),
+            (2, Number(n)) => nanos = n,
+            _ => {}
         }
-        shift += 7;
     }
-    None
+    anyhow::ensure!(nanos < 1_000_000_000, "invalid timestamp nanoseconds");
+    sec.map(|s| {
+        s.checked_mul(1000)
+            .and_then(|ms| ms.checked_add((nanos / 1_000_000) as i64))
+            .context("timestamp is outside the millisecond range")
+    })
+    .transpose()
 }
 
-enum WireVal<'a> {
-    Varint(u64),
-    Bytes(&'a [u8]),
-    Fixed64,
-    Fixed32,
-}
-
-fn decode_proto_fields(buf: &[u8]) -> Vec<(u32, WireVal<'_>)> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
-            break;
+fn first_token_transition(mut buf: &[u8]) -> Result<Option<i64>> {
+    let mut last = None;
+    while !buf.is_empty() {
+        let (1, Bytes(mut record)) = read_field(&mut buf)? else {
+            continue;
         };
-        let field_num = (tag >> 3) as u32;
-        let wire_type = (tag & 0x7) as u8;
-        if field_num == 0 {
-            break;
+        let mut code = None;
+        let mut timestamp = None;
+        while !record.is_empty() {
+            match read_field(&mut record)? {
+                (1, Number(v)) => code = Some(v),
+                (2, Bytes(ts)) => timestamp = decode_timestamp_ms(ts)?,
+                _ => {}
+            }
         }
-        match wire_type {
-            0 => {
-                let Some(v) = read_varint(buf, &mut pos) else {
-                    break;
-                };
-                out.push((field_num, WireVal::Varint(v)));
-            }
-            1 => {
-                if pos + 8 > buf.len() {
-                    break;
-                }
-                pos += 8;
-                out.push((field_num, WireVal::Fixed64));
-            }
-            2 => {
-                let Some(len) = read_varint(buf, &mut pos) else {
-                    break;
-                };
-                let len = len as usize;
-                if pos + len > buf.len() {
-                    break;
-                }
-                let slice = &buf[pos..pos + len];
-                pos += len;
-                out.push((field_num, WireVal::Bytes(slice)));
-            }
-            5 => {
-                if pos + 4 > buf.len() {
-                    break;
-                }
-                pos += 4;
-                out.push((field_num, WireVal::Fixed32));
-            }
-            _ => break,
+        if code == Some(8) && timestamp.is_some() {
+            last = timestamp;
         }
     }
-    out
+    Ok(last)
 }
 
-fn decode_timestamp_ms(buf: &[u8]) -> Option<i64> {
-    let mut sec: Option<i64> = None;
-    let mut nanos: i64 = 0;
-    for (f, v) in decode_proto_fields(buf) {
-        match (f, v) {
-            (1, WireVal::Varint(s)) => sec = Some(s as i64),
-            (2, WireVal::Varint(n)) => nanos = n as i64,
-            _ => {}
-        }
-    }
-    sec.map(|s| s * 1000 + nanos / 1_000_000)
-}
-
-fn decode_step_metadata_proto(buf: &[u8]) -> ProtoStepMeta {
-    let mut meta = ProtoStepMeta {
-        created_ms: None,
-        first_token_ms: None,
-        thinking_tokens: 0,
-        visible_output_tokens: 0,
-        gen_idx: None,
-    };
-    let mut status8_ms: Option<i64> = None;
-
-    for (f, v) in decode_proto_fields(buf) {
-        match (f, v) {
-            (1, WireVal::Bytes(b)) => meta.created_ms = decode_timestamp_ms(b),
-            (6, WireVal::Bytes(b)) => meta.first_token_ms = decode_timestamp_ms(b),
-            (9, WireVal::Bytes(b)) => {
-                for (uf, uv) in decode_proto_fields(b) {
-                    match (uf, uv) {
-                        (9, WireVal::Varint(t)) => meta.thinking_tokens = t,
-                        (10, WireVal::Varint(vo)) => meta.visible_output_tokens = vo,
+fn decode_step_metadata_proto(mut buf: &[u8]) -> Result<ProtoStepMeta> {
+    let mut meta = ProtoStepMeta::default();
+    let mut transition = None;
+    while !buf.is_empty() {
+        match read_field(&mut buf)? {
+            (1, Bytes(ts)) => meta.created_ms = decode_timestamp_ms(ts)?,
+            (6, Bytes(ts)) => meta.first_token_ms = decode_timestamp_ms(ts)?,
+            (9, Bytes(mut usage)) => {
+                while !usage.is_empty() {
+                    match read_field(&mut usage)? {
+                        (9, Number(t)) => meta.thinking_tokens = t,
+                        (10, Number(t)) => meta.visible_output_tokens = t,
                         _ => {}
                     }
                 }
             }
-            (20, WireVal::Bytes(b)) => {
-                for (gf, gv) in decode_proto_fields(b) {
-                    if let (3, WireVal::Varint(idx)) = (gf, gv) {
-                        meta.gen_idx = Some(idx as i64);
-                    }
-                }
-            }
-            (26, WireVal::Bytes(b)) => {
-                // Status transition wrapper `#26 -> #1 -> { #1 statusCode (8 = first_token), #2 Timestamp }`
-                for (tf, tv) in decode_proto_fields(b) {
-                    if let (1, WireVal::Bytes(inner)) = (tf, tv) {
-                        let mut code = None;
-                        let mut ts = None;
-                        for (sf, sv) in decode_proto_fields(inner) {
-                            match (sf, sv) {
-                                (1, WireVal::Varint(c)) => code = Some(c),
-                                (2, WireVal::Bytes(tb)) => ts = decode_timestamp_ms(tb),
-                                _ => {}
-                            }
-                        }
-                        if code == Some(8) && ts.is_some() {
-                            status8_ms = ts;
-                        }
-                    }
-                }
-            }
+            (26, Bytes(data)) => transition = first_token_transition(data)?.or(transition),
             _ => {}
         }
     }
-    if meta.first_token_ms.is_none() {
-        meta.first_token_ms = status8_ms;
-    }
-    meta
+    meta.first_token_ms = meta.first_token_ms.or(transition);
+    Ok(meta)
 }
 
-fn decode_gen_metadata_proto(buf: &[u8]) -> ProtoGenMeta {
-    let mut step_indices = Vec::new();
-    let mut response_model: Option<String> = None;
-    let mut display_label: Option<String> = None;
-
-    for (f, v) in decode_proto_fields(buf) {
-        match (f, v) {
-            (2, WireVal::Varint(idx)) => step_indices.push(idx as i64),
-            (2, WireVal::Bytes(packed)) => {
-                let mut pos = 0;
-                while pos < packed.len() {
-                    if let Some(idx) = read_varint(packed, &mut pos) {
-                        step_indices.push(idx as i64);
-                    } else {
-                        break;
-                    }
+fn decode_gen_model(mut buf: &[u8]) -> Result<Option<String>> {
+    let (mut response, mut label) = (None, None);
+    while !buf.is_empty() {
+        let (1, Bytes(mut model)) = read_field(&mut buf)? else {
+            continue;
+        };
+        while !model.is_empty() {
+            let (field @ (19 | 21), Bytes(raw)) = read_field(&mut model)? else {
+                continue;
+            };
+            let name = std::str::from_utf8(raw)?.trim();
+            if !name.is_empty() {
+                if field == 19 {
+                    response = Some(name)
+                } else {
+                    label = Some(name)
                 }
             }
-            (1, WireVal::Bytes(chat_model)) => {
-                for (cf, cv) in decode_proto_fields(chat_model) {
-                    match (cf, cv) {
-                        (19, WireVal::Bytes(s)) => {
-                            if let Ok(txt) = std::str::from_utf8(s)
-                                && !txt.trim().is_empty()
-                            {
-                                response_model = Some(txt.trim().to_string());
-                            }
-                        }
-                        (21, WireVal::Bytes(s)) => {
-                            if let Ok(txt) = std::str::from_utf8(s)
-                                && !txt.trim().is_empty()
-                            {
-                                display_label = Some(txt.trim().to_string());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
         }
     }
-
-    ProtoGenMeta {
-        step_indices,
-        upstream_model: response_model.or(display_label),
-    }
+    Ok(response.or(label).map(str::to_owned))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_measured_host_usage(
     host: &str,
     files_scanned: usize,
-    entries_measured: usize,
-    input_tokens: u64,
-    cache_read_tokens: u64,
-    cache_creation_tokens: u64,
-    output_tokens: u64,
+    totals: TokenUsage,
     sample_source_files: Vec<String>,
 ) -> MeasuredHostUsage {
-    let total_in_all = input_tokens + cache_read_tokens + cache_creation_tokens;
+    let TokenUsage {
+        entries: entries_measured,
+        input: input_tokens,
+        cache_read: cache_read_tokens,
+        cache_create: cache_creation_tokens,
+        output: output_tokens,
+        ..
+    } = totals;
+    let total_in_all = u128::from(input_tokens)
+        + u128::from(cache_read_tokens)
+        + u128::from(cache_creation_tokens);
     let cache_hit_ratio = if total_in_all > 0 {
         ((cache_read_tokens as f64 / total_in_all as f64) * 10_000.0).round() / 10_000.0
     } else {
@@ -2271,6 +1953,18 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_usage_record_does_not_publish_a_partial_conversation_total() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("partial.db");
+        write_agy_l2_db(&db, 1_700_000_000, 777, b"gemini");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("INSERT INTO steps(idx,metadata) VALUES(2, x'4a0380')", [])
+            .unwrap();
+        assert!(enrich_agy_conversation_db_readonly(&db).is_none());
+        assert!(decode_timestamp_ms(&encode_timestamp(i64::MAX as u64, 0)).is_err());
+    }
+
+    #[test]
     fn agy_plausibility_predicates_enforce_bounds() {
         assert!(agy_model_name_plausible("gemini-3.5-pro"));
         assert!(agy_model_name_plausible("Gemini 3.5 Pro (高速)"));
@@ -2281,7 +1975,6 @@ mod tests {
             first_token_ms: None,
             thinking_tokens,
             visible_output_tokens: 0,
-            gen_idx: None,
         };
         assert!(agy_step_meta_plausible(&meta(None, 10_000_000)));
         assert!(!agy_step_meta_plausible(&meta(None, 10_000_001)));
@@ -2507,13 +2200,18 @@ mod tests {
         };
         let events = store.load_telemetry_events(None, 50_000).await.unwrap();
         assert_eq!(events.len(), 4);
-        let sql = load_local_telemetry(store.db_path(), None).unwrap();
+        let sql = load_local_telemetry(&store, None).await.unwrap();
         assert_eq!(sql.by_tool["olem_explore"].saved_log_bytes, 16_000);
+        assert_eq!(sql.duplicate_read_saved_bytes, 8_005);
+        assert_eq!(sql.raw_log_bytes, 32_100);
+        assert_eq!(sql.folded_log_bytes, 6_940);
+        assert_eq!(sql.redaction_count, 4);
+        assert_eq!(sql.total_saved_bytes, 34_005);
         assert_eq!(serde_json::to_value(&sql).unwrap(), expected(&events));
 
-        let wt1_sql = load_local_telemetry(store.db_path(), Some("wt1")).unwrap();
+        let wt1_sql = load_local_telemetry(&store, Some("wt1")).await.unwrap();
         assert_eq!(wt1_sql.event_count, 4);
-        let wt2_sql = load_local_telemetry(store.db_path(), Some("wt2")).unwrap();
+        let wt2_sql = load_local_telemetry(&store, Some("wt2")).await.unwrap();
         assert_eq!(wt2_sql.event_count, 0);
 
         let root = dir.path().join("repo");
@@ -2530,8 +2228,8 @@ mod tests {
         )
         .unwrap();
         assert!(store.load_telemetry_events(None, 50_000).await.is_err());
-        assert!(load_local_telemetry(store.db_path(), None).is_err());
-        assert!(load_local_telemetry(store.db_path(), Some(&root_wt)).is_err());
+        assert!(load_local_telemetry(&store, None).await.is_err());
+        assert!(load_local_telemetry(&store, Some(&root_wt)).await.is_err());
         let opts = GainOptions {
             root: root.clone(),
             claude_dir: Some(root.clone()),
@@ -2548,7 +2246,57 @@ mod tests {
             serde_json::to_value(&report.local_olem).unwrap(),
             expected(&[])
         );
+        assert!(
+            report
+                .missing
+                .iter()
+                .any(|entry| entry.host == "olem" && entry.reason.contains("telemetry_events"))
+        );
         store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn telemetry_totals_preserve_the_unsigned_range_across_tools() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("olem.db");
+        let store = StoreHandle::open(&db_path).unwrap();
+        let max = i64::MAX as u64;
+        for tool in ["a", "b"] {
+            store
+                .record_telemetry("wt", tool, max, 0, 0, 0, "")
+                .await
+                .unwrap();
+        }
+        let gain = load_local_telemetry(&store, Some("wt")).await.unwrap();
+        assert_eq!(gain.total_saved_bytes, max * 2);
+        store
+            .record_telemetry("wt", "c", 2, 0, 0, 0, "")
+            .await
+            .unwrap();
+        let err = load_local_telemetry(&store, Some("wt")).await.unwrap_err();
+        assert!(format!("{err:#}").contains("overflow"));
+        let tools = store
+            .load_telemetry_totals(Some("wt".into()), 3)
+            .await
+            .unwrap();
+        let mut total = ToolTelemetryTotals::default();
+        total.add(&tools["a"]).unwrap();
+        total.add(&tools["b"]).unwrap();
+        assert!(total.add(&tools["c"]).is_err());
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn token_totals_never_wrap_when_combining_valid_log_files() {
+        let logs = tempdir().unwrap();
+        for (name, count) in [("a.jsonl", u64::MAX), ("b.jsonl", 1)] {
+            let usage = serde_json::json!({"usage":{"cache_read_input_tokens":count}});
+            fs::write(logs.path().join(name), usage.to_string()).unwrap();
+        }
+        let error = parse_jsonl_logs(logs.path(), JsonlHost::Claude, None)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("cache read token total overflow"));
     }
 
     #[tokio::test]
@@ -2577,7 +2325,9 @@ mod tests {
         .unwrap();
 
         async fn scan(dir: &Path, store: Option<&StoreHandle>) -> [u64; 8] {
-            let (m, miss) = parse_claude_logs(dir, store).await;
+            let (m, miss) = parse_jsonl_logs(dir, JsonlHost::Claude, store)
+                .await
+                .unwrap();
             [
                 m.files_scanned as u64,
                 m.entries_measured as u64,
@@ -2737,7 +2487,7 @@ mod tests {
         )
         .unwrap();
 
-        let (m1, _) = parse_dsh_logs_cached(&dsh_dir, Some(&store)).await;
+        let (m1, _) = parse_dsh_logs_cached(&dsh_dir, Some(&store)).await.unwrap();
         assert_eq!((m1.input_tokens, m1.cache_read_tokens), (100, 900));
         let canon_sess = olem_proto::normalize_canon_path(&sess_path);
         let dsh_wm_key = format!("gain-dsh-v1:{}", canon_sess.to_string_lossy());
@@ -2749,7 +2499,7 @@ mod tests {
                 .is_some(),
             "DSH session watermark must be persisted in log_watermarks"
         );
-        let (m2, _) = parse_dsh_logs_cached(&dsh_dir, Some(&store)).await;
+        let (m2, _) = parse_dsh_logs_cached(&dsh_dir, Some(&store)).await.unwrap();
         assert_eq!((m2.input_tokens, m2.cache_read_tokens), (100, 900));
 
         // Update DSH file -> watermark invalidates and picks up new totals.
@@ -2758,7 +2508,7 @@ mod tests {
             r#"{"version":1,"record":{"rows":{"tokenUsage":{"val":{"totals":{"uncachedInputTokens":250,"outputTokens":40,"cacheReadTokens":1800,"cacheWriteTokens":15}}}}}}"#,
         )
         .unwrap();
-        let (m3, _) = parse_dsh_logs_cached(&dsh_dir, Some(&store)).await;
+        let (m3, _) = parse_dsh_logs_cached(&dsh_dir, Some(&store)).await.unwrap();
         assert_eq!((m3.input_tokens, m3.cache_read_tokens), (250, 1_800));
 
         // 2. Antigravity Layer-2 `.db` + `-wal` watermark caching & WAL-write invalidation
