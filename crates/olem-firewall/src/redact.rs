@@ -11,6 +11,7 @@ struct Patterns {
     url_credentials: Regex,
     direct_token_prefilter: Regex,
     direct_tokens: Vec<Regex>,
+    bearer: Regex,
     auth_prefilter: Regex,
     auth_header: Regex,
     auth_digest: Regex,
@@ -63,7 +64,6 @@ fn patterns() -> &'static Patterns {
             Regex::new(r"(?-u:\b)xox[baprs]-[A-Za-z0-9-]{10,}(?-u:\b)").unwrap(),
             Regex::new(r"(?-u:\b)eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?-u:\b)")
                 .unwrap(),
-            Regex::new(r"(?i)(?-u:\b)Bearer\s+[A-Za-z0-9._~+/=-]{16,}").unwrap(),
             Regex::new(r"(?-u:\b)[sr]k_(?:live|test)_[A-Za-z0-9]{16,}(?-u:\b)").unwrap(),
             Regex::new(r"(?-u:\b)AIza[0-9A-Za-z_-]{35,}").unwrap(),
             Regex::new(r"(?-u:\b)glpat-[A-Za-z0-9_-]{20,}(?-u:\b)").unwrap(),
@@ -71,6 +71,7 @@ fn patterns() -> &'static Patterns {
             Regex::new(r"(?-u:\b)SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}").unwrap(),
             Regex::new(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+").unwrap(),
         ],
+        bearer: Regex::new(r"(?i)(?-u:\b)Bearer\s+([A-Za-z0-9._~+/=-]{16,})").unwrap(),
         auth_prefilter: Regex::new(r"(?i-u)authorization").unwrap(),
         auth_header: Regex::new(
             r#"(?i)(authorization["']?[ \t]*[:=][ \t]*["']?(?:Basic|Token)[ \t]+)([A-Za-z0-9+/=._~-]{6,})"#,
@@ -807,6 +808,17 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
                 marker_with_lines(&caps[0], keep_lines)
             });
         }
+        cur = replace_regex_lazy(&pats.bearer, cur, |caps| {
+            // Compare the entire credential, including any suffix or signature.
+            if matches!(
+                &caps[1],
+                "YOUR_ACCESS_TOKEN" | "YOUR_BEARER_TOKEN" | "YOUR_ACCESS_TOKEN_HERE"
+            ) {
+                return None;
+            }
+            count += 1;
+            Some(marker_with_lines(&caps[0], keep_lines))
+        });
     }
     if pats.auth_prefilter.is_match(&cur) {
         cur = replace_regex(&pats.auth_header, cur, |caps| {
@@ -1001,6 +1013,31 @@ pub fn redact_line_in_context<S: AsRef<str>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_bearer_examples_do_not_exempt_lookalike_credentials() {
+        let config = r#"const headers = { Authorization: "Bearer YOUR_ACCESS_TOKEN" };
+headers.Authorization = `Bearer ${token}`;
+headers.Authorization = "Bearer " + getToken();
+headers.Authorization = process.env.AUTH_HEADER;
+headers.Authorization = f"Bearer {token}";"#;
+        assert_eq!(redact_secrets(config), (config.to_owned(), 0));
+        for value in [
+            "YOUR_ACCESS_TOKEN_SUFFIX",
+            "YOUR_ACCESS_TOKEN.signature",
+            "YOUR_ACCESS_TOKEN=",
+            "OTHER_ACCESS_TOKEN",
+            "fixture_45678_abcdef123456789",
+        ] {
+            let input =
+                format!("{config}\nAuthorization: Bearer {value}\nauthorization: bearer\n{value}");
+            let (output, count) = redact_secrets_keep_lines(&input);
+            assert_eq!(count, 2, "{output}");
+            assert!(output.starts_with(config), "{output}");
+            assert!(!output.contains(value), "{output}");
+            assert_eq!(output.lines().count(), input.lines().count());
+        }
+    }
+
     #[test]
     fn dollar_values_with_multibyte_text_are_handled_without_slicing_a_character() {
         let (safe, count) = redact_secrets("password=$中文变量");
