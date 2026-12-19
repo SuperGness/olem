@@ -57,7 +57,7 @@ class TestAccountIdentity(unittest.TestCase):
             self.assertIsNone(importlib.util.find_spec('telethon'))
         child = subprocess.check_output([shutil.which('python'),'-c','import sys,qrcode; print(sys.prefix)'],text=True).strip()
         self.assertTrue(env.samefile(child))
-        nested = subprocess.check_output(['cmd.exe','/d','/c','python -c "import sys,qrcode; print(sys.prefix)"'],text=True).strip()
+        nested = subprocess.check_output(['cmd.exe','/d','/c','python','-c','import sys,qrcode; print(sys.prefix)'],text=True).strip()
         self.assertTrue(env.samefile(nested))
     def test_qrcode(self):
         qr = qrcode.QRCode()
