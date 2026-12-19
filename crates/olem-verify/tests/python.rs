@@ -604,3 +604,42 @@ echo '1 passed in 0.01s'
         }
     }
 }
+
+#[tokio::test]
+async fn repeated_runner_totals_do_not_hide_an_empty_project() {
+    let dir = project(&[
+        ("test_first.py", GOOD),
+        ("sub/test_second.py", GOOD),
+        (
+            "sub/test_inactive.py",
+            "import unittest\nclass Inactive(unittest.TestCase):\n    @unittest.skip('disabled')\n    def test_idle(self): pass\n",
+        ),
+    ]);
+    create_venvs(dir.path(), &[".venv", "sub/.venv"]);
+    for (command, tests, uncovered) in [
+        (
+            "python -m unittest test_first.py && cd sub && python -m unittest test_second.py",
+            2,
+            false,
+        ),
+        (
+            "cd sub && python -m unittest test_inactive.py && cd .. && python -m unittest test_first.py",
+            1,
+            true,
+        ),
+        (
+            "python -m unittest test_first.py && cd sub && python -m unittest test_inactive.py",
+            1,
+            true,
+        ),
+    ] {
+        let req = VerifyRequest {
+            commands: vec![command.to_owned()],
+            ..Default::default()
+        };
+        let report = run_verify(dir.path(), &req, None).await.unwrap();
+        assert_eq!(report.executed_test_count, Some(tests), "{}", report.output);
+        assert_eq!(report.zero_tests_executed, uncovered, "{}", report.output);
+        assert_eq!(report.passed, !uncovered, "{}", report.output);
+    }
+}

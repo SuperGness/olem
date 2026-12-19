@@ -63,6 +63,21 @@ class TestAccountIdentity(unittest.TestCase):
         qr.make(fit=True)
         self.assertGreater(len(qr.get_matrix()),1)
 "#).unwrap();
+        if role == "root" {
+            let result = run_verify(&root, &VerifyRequest::default(), None)
+                .await
+                .unwrap();
+            println!(
+                "default verify passed={} actual={:?}",
+                result.passed, result.executed_test_count
+            );
+            assert!(
+                result.passed && result.snapshot_isolated,
+                "{}",
+                result.output
+            );
+            assert_eq!(result.executed_test_count, Some(2), "{}", result.output);
+        }
     }
     for (command, count) in [
         (r"python.exe -m unittest test_account_identity.py", 2),
@@ -99,5 +114,33 @@ class TestAccountIdentity(unittest.TestCase):
             result.output
         );
         assert_eq!(result.executed_test_count, Some(count), "{}", result.output);
+    }
+
+    fs::write(
+        api.join("test_inactive.py"),
+        "import pytest\n@pytest.mark.skip(reason='disabled')\ndef test_ignored(): pass\n",
+    )
+    .unwrap();
+    for command in [
+        r#"pytest -q test_account_identity.py && cd "sub project" && pytest -q test_inactive.py"#,
+        r#"cd "sub project" && pytest -q test_inactive.py && cd .. && pytest -q test_account_identity.py"#,
+        r#"python -m unittest test_account_identity.py && cd "sub project" && pytest -q test_inactive.py"#,
+        r#"pytest -q test_account_identity.py && cd "sub project" && pytest -q -k does_not_exist test_account_identity.py"#,
+    ] {
+        let req = VerifyRequest {
+            commands: vec![command.to_owned()],
+            ..Default::default()
+        };
+        let result = run_verify(&root, &req, None).await.unwrap();
+        println!(
+            "empty stage={command} passed={} actual={:?} empty={}",
+            result.passed, result.executed_test_count, result.zero_tests_executed
+        );
+        assert!(
+            !result.passed && result.zero_tests_executed,
+            "{}",
+            result.output
+        );
+        assert_eq!(result.executed_test_count, Some(2), "{}", result.output);
     }
 }

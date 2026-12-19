@@ -200,24 +200,26 @@ impl VerifyRun<'_> {
             self.clean_ns += clean_start.elapsed().as_nanos() as u64;
             if explicit {
                 let output = &self.output[body];
-                let runners = infer_toolchains_in_command(&cmd);
-                let count = runners
-                    .iter()
-                    .filter_map(|tc| parse_executed_test_count(tc, output))
-                    .reduce(usize::saturating_add);
-                if let Some(n) = count {
-                    tests = Some(tests.unwrap_or(0).saturating_add(n));
-                    if n == 0 {
-                        empty_command.get_or_insert(i);
+                let mut empty_python = false;
+                for runner in infer_toolchains_in_command(&cmd) {
+                    let mut record = |n: usize| {
+                        tests = Some(tests.unwrap_or(0).saturating_add(n));
+                        if n == 0 {
+                            empty_command.get_or_insert((i, runner));
+                            empty_python |= matches!(runner, "pytest" | "unittest");
+                        }
+                    };
+                    if matches!(runner, "pytest" | "unittest") {
+                        let clean = olem_proto::encoding::strip_ansi_sequences(output);
+                        let limit = python::test_invocations(&cmd, runner);
+                        python_test_counts(runner, &clean)
+                            .take(limit)
+                            .for_each(record);
+                    } else if let Some(n) = parse_executed_test_count(runner, output) {
+                        record(n);
                     }
                 }
-                if exit != 0
-                    && !(exit == 5
-                        && count == Some(0)
-                        && runners
-                            .iter()
-                            .any(|tc| matches!(*tc, "pytest" | "unittest")))
-                {
+                if exit != 0 && !(exit == 5 && empty_python) {
                     empty_command = None;
                 }
             }
@@ -227,12 +229,12 @@ impl VerifyRun<'_> {
             }
         }
         let empty = if explicit {
-            if let Some(i) = empty_command {
-                sub.uncovered_scope
-                    .push(format!("commands[{i}] executed 0 tests"));
+            if let Some((i, runner)) = empty_command {
+                let reason = format!("{runner} in commands[{i}] executed 0 tests");
                 self.output.push_str(&format!(
-                    "\n[olem_verify] commands[{i}] executed 0 tests. Check its filters and skipped cases.\n"
+                    "\n[olem_verify] {reason}. Check its filters and skipped cases.\n"
                 ));
+                sub.uncovered_scope.push(reason);
             } else {
                 sub.uncovered_scope.push(
                     "only explicit commands were executed; automatic workspace test suite was not run".into(),
@@ -2953,16 +2955,6 @@ fn parse_node_test_count(raw_output: &str) -> Option<usize> {
     }
 }
 
-fn parse_pytest_test_count(raw_output: &str) -> Option<usize> {
-    raw_output.lines().rev().find_map(|line| {
-        if line.contains("no tests ran") || line.contains("collected 0 items") {
-            Some(0)
-        } else {
-            test_result_counts(line, "pytest")
-        }
-    })
-}
-
 fn summary_number(line: &str, label: &str) -> Option<usize> {
     line.split_once(label)?
         .1
@@ -2973,22 +2965,30 @@ fn summary_number(line: &str, label: &str) -> Option<usize> {
         .ok()
 }
 
-fn parse_unittest_test_count(raw_output: &str) -> Option<usize> {
+// A command can run the same framework in several projects. Read summaries
+// backwards so skipped counts belong to the immediately preceding unittest run.
+fn python_test_counts<'a>(runner: &'a str, output: &'a str) -> impl Iterator<Item = usize> + 'a {
     let mut skipped = 0;
-    for t in raw_output.lines().rev().map(str::trim) {
-        if t.starts_with("OK (") || t.starts_with("FAILED (") {
-            skipped = summary_number(t, "skipped=").unwrap_or(0);
-        } else if let Some(rest) = t.strip_prefix("Ran ") {
-            let mut toks = rest.split_whitespace();
-            if let (Some(num), Some(unit)) = (toks.next(), toks.next())
-                && matches!(unit, "test" | "tests")
-                && let Ok(n) = num.parse::<usize>()
-            {
-                return Some(n.saturating_sub(skipped));
+    let mut empty_pytest = false;
+    output.lines().rev().map(str::trim).filter_map(move |line| {
+        if runner == "pytest" {
+            if line.contains("no tests ran") {
+                empty_pytest = true;
+                return Some(0);
             }
+            if line.contains("collected 0 items") {
+                return (!std::mem::take(&mut empty_pytest)).then_some(0);
+            }
+            return test_result_counts(line, "pytest");
         }
-    }
-    None
+        if line.starts_with("OK (") || line.starts_with("FAILED (") {
+            skipped = summary_number(line, "skipped=").unwrap_or(0);
+        }
+        let mut words = line.strip_prefix("Ran ")?.split_whitespace();
+        let n = words.next()?.parse::<usize>().ok()?;
+        matches!(words.next()?, "test" | "tests")
+            .then(|| n.saturating_sub(std::mem::take(&mut skipped)))
+    })
 }
 
 fn infer_toolchains_in_command(cmd: &str) -> Vec<&'static str> {
@@ -3062,8 +3062,7 @@ fn parse_executed_test_count(toolchain: &str, raw_output: &str) -> Option<usize>
             })
             .reduce(usize::saturating_add),
         "node" => parse_node_test_count(raw_output),
-        "pytest" => parse_pytest_test_count(raw_output),
-        "unittest" => parse_unittest_test_count(raw_output),
+        "pytest" | "unittest" => python_test_counts(toolchain, raw_output).next(),
         "go" => parse_go_test_count(raw_output),
         "maven" => parse_maven_test_count(raw_output),
         "gradle" => parse_gradle_test_count(raw_output),

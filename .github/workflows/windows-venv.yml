@@ -29,6 +29,6 @@ jobs:
       - name: Test Windows pytest.exe, qrcode and Telethon in two different projects
         if: always()
         run: cargo test --locked -p olem-verify --test windows_packages -- --nocapture
-      - name: Check Windows program parsing and command syntax
+      - name: Run Windows verifier unit tests
         if: always()
-        run: cargo test --locked -p olem-verify --lib -- python::tests windows_cmd shell_precheck
+        run: cargo test --locked -p olem-verify --lib

@@ -218,6 +218,34 @@ fn shell_programs(command: &str) -> Vec<std::ops::Range<usize>> {
     ranges
 }
 
+// Limit how many summaries can be credited. A name in a path, argument or
+// printed test output does not imply a second invocation. For custom wrappers
+// keep the existing single-summary behavior.
+pub(super) fn test_invocations(command: &str, runner: &str) -> usize {
+    let mut count = 0;
+    for range in shell_programs(command) {
+        let path = literal_path(&command[range.clone()]);
+        let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if runner == "pytest" && name.eq_ignore_ascii_case("pytest") {
+            count += 1;
+        } else if name.eq_ignore_ascii_case("python") || name.eq_ignore_ascii_case("python3") {
+            let mut args = command[range.end..].split_whitespace();
+            for arg in args.by_ref() {
+                if arg == "-m" {
+                    count += usize::from(args.next() == Some(runner));
+                    break;
+                }
+                if !arg.starts_with('-') || matches!(arg, "-c" | "--" | "-") {
+                    break;
+                }
+            }
+        }
+    }
+    count.max(1)
+}
+
 // Follow literal "cd dir && ..." chains inside the workspace. A computed
 // directory or an unsuccessful cd cannot safely select an interpreter.
 fn visit_programs(
