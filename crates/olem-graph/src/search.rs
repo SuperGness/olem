@@ -4228,6 +4228,82 @@ mod tests {
     }
 
     #[test]
+    fn python_headers_and_anonymous_variadics_match_definitions_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = "account_identity.py";
+        let source = r#"class AccountIdentity:
+    def __init__(self, value):
+        self.value = value
+
+    def display(self):
+        return self.value
+
+class OtherAccount(AccountIdentity):
+    pass
+
+def telegram_display_name(user):
+    return user.first_name or "Anonymous"
+
+def normalize_name(a: str, b: str) -> str:
+    return a + b
+
+def empty(): pass
+async def read_name(user, fallback=""): return fallback
+telegram_display_name("test")
+example = "class NotAClass: def bogus(x)"
+print("$$$")
+print("ordinary")
+print("$NAME")
+"#;
+        std::fs::write(dir.path().join(file), source).unwrap();
+        let cases: &[(&str, &[usize])] = &[
+            ("class $NAME:", &[1, 8]),
+            ("class AccountIdentity:", &[1]),
+            ("class $NAME($$$):", &[8]),
+            ("def $NAME($$$)", &[2, 5, 11, 14, 17, 18]),
+            ("def $NAME($$$):  \n", &[2, 5, 11, 14, 17, 18]),
+            ("def telegram_display_name($$$)", &[11]),
+            ("def $NAME($$$ARGS)", &[2, 5, 11, 14, 17, 18]),
+            ("async def $NAME($$$):", &[18]),
+            ("def $NAME($$$) -> $RET:\n    $$$BODY", &[14]),
+            ("class $NAME:\n    $$$", &[1]),
+            ("def empty(): pass", &[17]),
+            ("print(\"$$$\")", &[21]),
+            ("print(\"$NAME\")", &[23]),
+            ("telegram_display_name($$$)", &[19]),
+        ];
+        for lang in [Some("python"), None] {
+            let queries = cases
+                .iter()
+                .map(|(pattern, _)| ExploreQuery::Ast {
+                    pattern: pattern.to_string(),
+                    lang: lang.map(String::from),
+                    path: Some(file.to_owned()),
+                    glob: None,
+                    max_results: None,
+                })
+                .collect();
+            let response = execute_explore(
+                dir.path(),
+                &ExploreRequest {
+                    queries,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(response.results.len(), cases.len());
+            for (item, (pattern, expected)) in response.results.iter().zip(cases) {
+                let ExploreResultItem::Matches { matches, .. } = item else {
+                    panic!("{item:?}")
+                };
+                let mut lines: Vec<_> = matches.iter().map(|m| m.line).collect();
+                lines.sort_unstable();
+                assert_eq!(lines, *expected, "pattern={pattern:?} lang={lang:?}");
+            }
+        }
+    }
+
+    #[test]
     fn ast_literal_identifiers_do_not_turn_into_captures() {
         let dir = tempfile::tempdir().unwrap();
         for (lang, path, source, name) in [

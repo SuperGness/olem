@@ -696,6 +696,19 @@ fn extract_expando_meta_var(src: &str, meta_char: char) -> Option<MetaVariable> 
 
 impl Language for AstLang {
     fn pre_process_pattern<'q>(&self, query: &'q str) -> Cow<'q, str> {
+        // A trailing colon in a Python header creates an empty block. Searching
+        // just the header should accept any body, including a one-line suite.
+        let python = self.0 == GrammarId::Python;
+        let query = if python
+            && let Some(head) = query.trim().strip_suffix(':')
+            && !head.contains('\n')
+            && (matches!(head.split_whitespace().next(), Some("class" | "def"))
+                || head.starts_with("async def "))
+        {
+            head.trim_end()
+        } else {
+            query
+        };
         let expando = self.expando_char();
         if expando == '$' || !query.contains('$') {
             return Cow::Borrowed(query);
@@ -704,20 +717,41 @@ impl Language for AstLang {
             return Cow::Owned(preprocess_php_pattern(query, expando));
         }
         // Replace `$IDENT` / `$$$IDENT` metavariables with expando char so non-JS parsers accept them.
+        let literals = if python && query.contains(['\'', '"', '#']) {
+            parse_tree(self.0, query)
+        } else {
+            None
+        };
         let mut out = String::with_capacity(query.len());
         let mut remaining = query;
         while let Some((before, suffix)) = remaining.split_once('$') {
             out.push_str(before);
             remaining = suffix.trim_start_matches('$');
             let dollars = 1 + suffix.len() - remaining.len();
-            let is_meta = matches!(dollars, 1 | 3)
+            let start = query.len() - suffix.len() - 1;
+            let literal = literals.as_ref().is_some_and(|tree| {
+                tree.root_node()
+                    .named_descendant_for_byte_range(start, start + dollars)
+                    .is_some_and(|node| {
+                        matches!(node.kind(), "string_content" | "string" | "comment")
+                    })
+            });
+            let anonymous = python
+                && dollars == 3
+                && remaining.chars().next().is_none_or(identifier_separator)
+                && !query[..start].ends_with(|c| !identifier_separator(c));
+            let named = matches!(dollars, 1 | 3)
                 && meta_identifier(remaining).is_some_and(|name| {
                     self.0 != GrammarId::Gdscript
                         || (!name.bytes().any(|b| b.is_ascii_lowercase())
                             && !remaining[name.len()..].starts_with('/'))
                 });
             out.extend(std::iter::repeat_n(
-                if is_meta { expando } else { '$' },
+                if !literal && (anonymous || named) {
+                    expando
+                } else {
+                    '$'
+                },
                 dollars,
             ));
         }
