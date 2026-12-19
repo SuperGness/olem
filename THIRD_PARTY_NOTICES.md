@@ -4,7 +4,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 
 ## Summary
 
-- **External runtime & build crates audited**: 121
+- **External runtime & build crates audited**: 118
 - **Cargo legacy `/` separator crates parsed as SPDX `OR`**: 6
 - **Multi-license crates with copyleft branch excluded via permissive `OR` selection**: 0
 - **`uluru` (MPL-2.0) present in dependency graph**: No (verified absent)
@@ -76,7 +76,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `crossbeam-utils` | `0.8.23` | `MIT OR Apache-2.0` | `MIT` |
 | `either` | `1.19.0` | `MIT OR Apache-2.0` | `MIT` |
 | `encoding_rs` | `0.8.44` | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | `MIT AND BSD-3-Clause` |
-| `encoding_rs_io` | `0.1.8` | `MIT OR Apache-2.0` | `MIT` |
 | `equivalent` | `1.0.3` | `Apache-2.0 OR MIT` | `MIT` |
 | `errno` | `0.3.15` | `MIT OR Apache-2.0` | `MIT` |
 | `fallible-iterator` | `0.3.0` | `MIT/Apache-2.0` | `MIT` |
@@ -86,7 +85,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `globset` | `0.4.22` | `Unlicense OR MIT` | `MIT` |
 | `grep-matcher` | `0.1.10` | `Unlicense OR MIT` | `MIT` |
 | `grep-regex` | `0.1.15` | `Unlicense OR MIT` | `MIT` |
-| `grep-searcher` | `0.1.18` | `Unlicense OR MIT` | `MIT` |
 | `hashbrown` | `0.17.2` | `MIT OR Apache-2.0` | `MIT` |
 | `heck` | `0.5.0` | `MIT OR Apache-2.0` | `MIT` |
 | `ignore` | `0.4.35` | `Unlicense OR MIT` | `MIT` |
@@ -97,7 +95,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `libsqlite3-sys` | `0.40.0` | `MIT` | `MIT` |
 | `log` | `0.4.35` | `MIT OR Apache-2.0` | `MIT` |
 | `memchr` | `2.8.3` | `Unlicense OR MIT` | `MIT` |
-| `memmap2` | `0.9.12` | `MIT OR Apache-2.0` | `MIT` |
 | `mio` | `1.2.5` | `MIT` | `MIT` |
 | `multiversion_no_op` | `1.0.0` | `Apache-2.0 OR MIT` | `MIT` |
 | `once_cell` | `1.21.4` | `MIT OR Apache-2.0` | `MIT` |

@@ -9,6 +9,8 @@ use crate::search::{FileStamp, now_monotonic_ms};
 
 const MAX_WATCHED_ROOTS: usize = 8;
 const MAX_EVENT_RING_LEN: usize = 4096;
+#[cfg(any(target_os = "linux", windows))]
+const MAX_DRAIN_ITERATIONS: usize = 256;
 
 #[derive(Debug, Clone)]
 pub(crate) struct WatchEventRecord {
@@ -20,7 +22,7 @@ pub(crate) struct WatchEventRecord {
 
 #[derive(Debug)]
 pub(crate) enum WatchDelta {
-    /// Platform watcher not active or incomplete for this root; caller must fall back to stat/lease.
+    /// Platform watcher not active or incomplete for this root; caller must check metadata.
     Unsupported,
     /// Caller's `since_seq` fell behind the ring buffer or kernel queue overflowed; full reconcile required.
     Overflow(u64),
@@ -31,15 +33,30 @@ pub(crate) enum WatchDelta {
     },
 }
 
+impl WatchDelta {
+    pub(crate) fn sequence(&self) -> Option<u64> {
+        match *self {
+            Self::Events { latest_seq, .. } | Self::Overflow(latest_seq) => Some(latest_seq),
+            Self::Unsupported => None,
+        }
+    }
+}
+
+// A root can be evicted and watched again. Its new ring must reject every
+// cursor from the old ring, even if neither has recorded an event yet.
+fn next_watch_sequence() -> u64 {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    SEQUENCE.fetch_add(1, Ordering::Relaxed)
+}
+
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux", windows)),
     allow(dead_code)
 )]
 struct WatchRing {
-    base_seq: u64,
-    next_seq: u64,
-    overflow_floor_seq: u64,
-    max_observed_seq: u64,
+    latest_seq: u64,
+    oldest_cursor: u64,
+    observed: bool,
     overflows: u64,
     records: VecDeque<WatchEventRecord>,
 }
@@ -50,11 +67,11 @@ struct WatchRing {
 )]
 impl WatchRing {
     fn new() -> Self {
+        let latest_seq = next_watch_sequence();
         Self {
-            base_seq: 2,
-            next_seq: 2,
-            overflow_floor_seq: 0,
-            max_observed_seq: 0,
+            latest_seq,
+            oldest_cursor: latest_seq,
+            observed: false,
             overflows: 0,
             records: VecDeque::with_capacity(256),
         }
@@ -63,20 +80,19 @@ impl WatchRing {
     fn push_event(&mut self, abs_path: PathBuf, is_structural: bool, is_ignore_file: bool) {
         if let Some(back) = self.records.back_mut()
             && back.abs_path == abs_path
-            && back.seq > self.max_observed_seq
+            && !self.observed
         {
             back.is_structural |= is_structural;
             back.is_ignore_file |= is_ignore_file;
             return;
         }
-        let seq = self.next_seq;
-        self.next_seq += 1;
+        self.latest_seq = next_watch_sequence();
+        self.observed = false;
         if self.records.len() >= MAX_EVENT_RING_LEN {
-            self.records.pop_front();
-            self.base_seq = self.records.front().map(|r| r.seq).unwrap_or(self.next_seq);
+            self.oldest_cursor = self.records.pop_front().unwrap().seq;
         }
         self.records.push_back(WatchEventRecord {
-            seq,
+            seq: self.latest_seq,
             abs_path,
             is_structural,
             is_ignore_file,
@@ -84,18 +100,29 @@ impl WatchRing {
     }
 
     fn observe_latest_seq(&mut self) -> u64 {
-        let latest = self.next_seq.saturating_sub(1);
-        self.max_observed_seq = self.max_observed_seq.max(latest);
-        latest
+        self.observed = true;
+        self.latest_seq
+    }
+
+    fn delta(&mut self, since: u64) -> WatchDelta {
+        let latest_seq = self.observe_latest_seq();
+        if !(self.oldest_cursor..=latest_seq).contains(&since) {
+            return WatchDelta::Overflow(latest_seq);
+        }
+        let start = self.records.partition_point(|record| record.seq <= since);
+        let events = self.records.range(start..).cloned().collect();
+        WatchDelta::Events { latest_seq, events }
     }
 
     fn mark_overflow(&mut self) {
         self.overflows += 1;
-        let seq = self.next_seq;
-        self.next_seq += 1;
+        self.reset();
+    }
+
+    fn reset(&mut self) {
         self.records.clear();
-        self.base_seq = self.next_seq;
-        self.overflow_floor_seq = seq;
+        self.latest_seq = next_watch_sequence();
+        self.oldest_cursor = self.latest_seq;
     }
 }
 
@@ -131,9 +158,12 @@ struct DirFilter {
     allow(dead_code)
 )]
 impl DirFilter {
-    fn set_known<'a>(&mut self, dirs: impl Iterator<Item = &'a Path>) {
-        self.known_dirs = Some(dirs.map(Path::to_path_buf).collect());
+    fn set_known<'a>(&mut self, dirs: impl Iterator<Item = &'a Path>) -> bool {
+        let next = dirs.map(Path::to_owned).collect();
+        let changed = self.known_dirs.as_ref() != Some(&next);
+        self.known_dirs = Some(next);
         self.pending_dir_prefixes.clear();
+        changed
     }
 
     fn judge(
@@ -146,15 +176,20 @@ impl DirFilter {
         let Some(known) = self.known_dirs.as_ref() else {
             return WatchVerdict::Accept;
         };
-        let parent_known = abs_path.parent().is_some_and(|p| known.contains(p));
-        if parent_known || known.contains(abs_path) {
-            if is_dir_create && !known.contains(abs_path) {
+        if known.contains(abs_path)
+            || self
+                .pending_dir_prefixes
+                .iter()
+                .any(|prefix| abs_path.starts_with(prefix))
+        {
+            return WatchVerdict::Accept;
+        }
+        if abs_path.parent().is_some_and(|p| known.contains(p)) {
+            if is_dir_create {
                 if self.pending_dir_prefixes.len() >= MAX_PENDING_DIR_PREFIXES {
                     return WatchVerdict::Overflow;
                 }
-                if !self.pending_dir_prefixes.iter().any(|p| p == abs_path) {
-                    self.pending_dir_prefixes.push(abs_path.to_path_buf());
-                }
+                self.pending_dir_prefixes.push(abs_path.to_owned());
             }
             return WatchVerdict::Accept;
         }
@@ -163,21 +198,6 @@ impl DirFilter {
                 || is_olem_config_path(canon_root, abs_path)
                 || abs_path.file_name().is_some_and(|n| n == "CACHEDIR.TAG"))
         {
-            return WatchVerdict::Accept;
-        }
-        if self
-            .pending_dir_prefixes
-            .iter()
-            .any(|prefix| abs_path.starts_with(prefix))
-        {
-            if is_dir_create {
-                if self.pending_dir_prefixes.len() >= MAX_PENDING_DIR_PREFIXES {
-                    return WatchVerdict::Overflow;
-                }
-                if !self.pending_dir_prefixes.iter().any(|p| p == abs_path) {
-                    self.pending_dir_prefixes.push(abs_path.to_path_buf());
-                }
-            }
             return WatchVerdict::Accept;
         }
         WatchVerdict::Drop
@@ -243,7 +263,12 @@ impl WatchSharedState {
         {
             return pruned;
         }
-        let pruned = is_pruned_watch_ancestor_dir(&self.canon_root, dir, name, has_root_gi);
+        let pruned = olem_proto::workspace_filter::is_generated_dir(
+            &self.canon_root,
+            dir,
+            name,
+            has_root_gi,
+        );
         let mut cache = self.ancestor_verdicts.lock();
         if cache.len() >= MAX_ENTRIES {
             cache.clear();
@@ -270,29 +295,35 @@ impl WatchSharedState {
         (ignore, is_ign)
     }
 
-    fn filter_event(
-        &self,
-        abs_path: &Path,
-        is_dir_create: bool,
-        is_ignore_file: bool,
-    ) -> WatchVerdict {
+    fn record_event(&self, path: PathBuf, structural: bool, new_dir: bool) -> WatchVerdict {
+        let (ignore, is_ignore_file) = self.classify_path(&path);
+        if ignore {
+            return WatchVerdict::Drop;
+        }
         let verdict =
             self.dir_filter
                 .lock()
-                .judge(&self.canon_root, abs_path, is_dir_create, is_ignore_file);
+                .judge(&self.canon_root, &path, new_dir, is_ignore_file);
         match verdict {
-            WatchVerdict::Accept => self.accepted.fetch_add(1, Ordering::Relaxed),
-            WatchVerdict::Drop => self.dropped.fetch_add(1, Ordering::Relaxed),
-            WatchVerdict::Overflow => 0,
-        };
+            WatchVerdict::Accept => {
+                self.accepted.fetch_add(1, Ordering::Relaxed);
+                self.ring
+                    .lock()
+                    .push_event(path, structural, is_ignore_file);
+            }
+            WatchVerdict::Drop => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            WatchVerdict::Overflow => {}
+        }
         verdict
     }
 
-    fn set_known_dirs(&self, dirs: &[(PathBuf, FileStamp)]) {
+    fn set_known_dirs(&self, dirs: &[(PathBuf, FileStamp)]) -> bool {
         self.refresh_ignore_config();
         self.dir_filter
             .lock()
-            .set_known(dirs.iter().map(|(p, _)| p.as_path()));
+            .set_known(dirs.iter().map(|(p, _)| p.as_path()))
     }
 }
 
@@ -301,17 +332,9 @@ impl WatchSharedState {
     allow(dead_code)
 )]
 fn is_git_info_exclude_path(canon_root: &Path, abs_path: &Path) -> bool {
-    let Ok(rel) = abs_path.strip_prefix(canon_root) else {
-        return false;
-    };
-    let comps: Vec<_> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect();
-    comps.len() >= 3
-        && comps[comps.len() - 3] == ".git"
-        && comps[comps.len() - 2] == "info"
-        && comps[comps.len() - 1] == "exclude"
+    abs_path
+        .strip_prefix(canon_root)
+        .is_ok_and(|rel| rel.ends_with(".git/info/exclude"))
 }
 
 #[cfg_attr(
@@ -319,40 +342,9 @@ fn is_git_info_exclude_path(canon_root: &Path, abs_path: &Path) -> bool {
     allow(dead_code)
 )]
 fn is_olem_config_path(canon_root: &Path, abs_path: &Path) -> bool {
-    let Ok(rel) = abs_path.strip_prefix(canon_root) else {
-        return false;
-    };
-    let mut comps = rel.components();
-    matches!(
-        (comps.next(), comps.next(), comps.next()),
-        (
-            Some(std::path::Component::Normal(a)),
-            Some(std::path::Component::Normal(b)),
-            None
-        ) if a == ".olem" && b == "config.toml"
-    )
-}
-
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", windows)),
-    allow(dead_code)
-)]
-fn is_pruned_watch_ancestor_dir(
-    canon_root: &Path,
-    dir: &Path,
-    name: &str,
-    has_root_gi: bool,
-) -> bool {
-    if olem_proto::has_cachedir_tag(dir) {
-        return true;
-    }
-    olem_proto::is_fingerprint_candidate_dir_name(name) && {
-        let has_gi = has_root_gi
-            || dir
-                .parent()
-                .is_some_and(|p| olem_proto::subtree_has_gitignore_coverage(p, canon_root));
-        olem_proto::is_fingerprint_noise_dir(dir, name, has_gi)
-    }
+    abs_path
+        .strip_prefix(canon_root)
+        .is_ok_and(|rel| rel == Path::new(".olem/config.toml"))
 }
 
 #[cfg_attr(
@@ -369,38 +361,28 @@ fn should_ignore_watched_path_with_config(
     let Ok(rel) = abs_path.strip_prefix(canon_root) else {
         return (true, false);
     };
-    let comps: Vec<_> = rel
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => Some(s),
-            _ => None,
-        })
-        .collect();
-    let comp_strs: Vec<_> = comps.iter().map(|c| c.to_string_lossy()).collect();
-    if comp_strs.len() == 2 && comp_strs[0] == ".olem" && comp_strs[1] == "config.toml" {
+    if rel == Path::new(".olem/config.toml") {
         return (false, true);
     }
     let fname = abs_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let is_cachedir_tag_event = fname == "CACHEDIR.TAG";
-
-    let mut cur = canon_root.to_path_buf();
-    for (idx, (os_comp, comp_str)) in comps.iter().zip(comp_strs.iter()).enumerate() {
-        let s = comp_str.as_ref();
-        cur.push(os_comp);
-        let is_leaf = idx + 1 == comps.len();
-
-        if s == ".git" {
-            let tail = &comp_strs[idx + 1..];
-            if tail.len() == 2 && tail[0] == "info" && tail[1] == "exclude" {
-                return (false, true);
-            }
-            return (true, false);
+    let mut cur = canon_root.to_owned();
+    let mut parts = rel.components();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            continue;
+        };
+        cur.push(name);
+        let name = name.to_string_lossy();
+        let s = name.as_ref();
+        let remaining = parts.as_path();
+        let is_leaf = remaining.as_os_str().is_empty();
+        if s == ".git" && remaining == Path::new("info/exclude") {
+            return (false, true);
         }
         if olem_proto::is_vcs_metadata_dir_name(s)
             || olem_proto::is_olem_internal_dir_name(s)
-            || s == "node_modules"
-            || olem_proto::is_agent_host_dir_name(s)
-            || olem_proto::is_unambiguous_noise_dir_name(s)
+            || olem_proto::workspace_filter::is_default_ignored_dir_name(s)
         {
             return (true, false);
         }
@@ -413,23 +395,16 @@ fn should_ignore_watched_path_with_config(
         // Keep `<dir>/CACHEDIR.TAG` creation/deletion events as ignore-file invalidations so
         // tagging/untagging a directory invalidates walk caches immediately, while still pruning
         // all regular events inside a `CACHEDIR.TAG` or fingerprinted build/cache directory.
-        let is_tagged_dir_self_event = is_cachedir_tag_event && idx + 2 == comps.len();
-        if !is_tagged_dir_self_event && !is_leaf {
-            if ancestor_is_pruned(&cur, s) {
-                return (true, false);
-            }
-        } else if is_leaf
-            && !is_cachedir_tag_event
+        let tagged_parent = is_cachedir_tag_event && remaining == Path::new("CACHEDIR.TAG");
+        if !is_leaf && !tagged_parent && ancestor_is_pruned(&cur, s) {
+            return (true, false);
+        }
+        if is_leaf
             && olem_proto::is_fingerprint_candidate_dir_name(s)
             && cur.is_dir()
+            && olem_proto::workspace_filter::is_generated_dir(canon_root, &cur, s, has_root_gi)
         {
-            let has_gi = has_root_gi
-                || cur
-                    .parent()
-                    .is_some_and(|p| olem_proto::subtree_has_gitignore_coverage(p, canon_root));
-            if olem_proto::is_fingerprint_noise_dir(&cur, s, has_gi) {
-                return (true, false);
-            }
+            return (true, false);
         }
     }
     if fname.starts_with(".olem-tmp-")
@@ -451,7 +426,9 @@ fn should_ignore_watched_path(canon_root: &Path, abs_path: &Path) -> (bool, bool
         abs_path,
         has_root_gi,
         None,
-        &mut |dir, name| is_pruned_watch_ancestor_dir(canon_root, dir, name, has_root_gi),
+        &mut |dir, name| {
+            olem_proto::workspace_filter::is_generated_dir(canon_root, dir, name, has_root_gi)
+        },
     )
 }
 
@@ -568,7 +545,6 @@ mod platform {
         let state = unsafe { &*(client_callback_info as *const WatchSharedState) };
         let paths_ptr = event_paths as *const *const c_char;
 
-        let mut pending: Vec<(PathBuf, bool, bool)> = Vec::new();
         let mut saw_overflow = false;
 
         for i in 0..num_events {
@@ -589,10 +565,6 @@ mod platform {
             };
             let trimmed = raw_str.trim_end_matches('/');
             let ev_path = PathBuf::from(trimmed);
-            let (ignore, is_ign_file) = state.classify_path(&ev_path);
-            if ignore {
-                continue;
-            }
             let is_structural = (flags
                 & (K_FS_EVENT_FLAG_ITEM_CREATED
                     | K_FS_EVENT_FLAG_ITEM_REMOVED
@@ -601,27 +573,13 @@ mod platform {
                 != 0;
             let is_dir_create = (flags & K_FS_EVENT_FLAG_ITEM_IS_DIR) != 0
                 && (flags & (K_FS_EVENT_FLAG_ITEM_CREATED | K_FS_EVENT_FLAG_ITEM_RENAMED)) != 0;
-            match state.filter_event(&ev_path, is_dir_create, is_ign_file) {
-                WatchVerdict::Accept => pending.push((ev_path, is_structural, is_ign_file)),
-                WatchVerdict::Drop => {}
-                WatchVerdict::Overflow => {
-                    saw_overflow = true;
-                    break;
-                }
+            if state.record_event(ev_path, is_structural, is_dir_create) == WatchVerdict::Overflow {
+                saw_overflow = true;
+                break;
             }
         }
-
-        if !saw_overflow && pending.is_empty() {
-            return;
-        }
-
-        let mut guard = state.ring.lock();
         if saw_overflow {
-            guard.mark_overflow();
-        } else {
-            for (p, st, ign) in pending {
-                guard.push_event(p, st, ign);
-            }
+            state.ring.lock().mark_overflow();
         }
     }
 
@@ -629,10 +587,10 @@ mod platform {
         pub shared: Arc<WatchSharedState>,
         stream: FSEventStreamRef,
         queue: DispatchQueueT,
-        flush_lock: Mutex<()>,
     }
 
-    // SAFETY: `FSEventStreamRef` and serial `dispatch_queue_t` are thread-safe under `flush_lock`.
+    // SAFETY: only Drop accesses the stream and serial queue after startup.
+    // The callback owns a separate Arc to the synchronized shared state.
     unsafe impl Send for PlatformWatcher {}
     unsafe impl Sync for PlatformWatcher {}
 
@@ -727,7 +685,6 @@ mod platform {
                     shared,
                     stream,
                     queue,
-                    flush_lock: Mutex::new(()),
                 })
             }
         }
@@ -745,7 +702,6 @@ mod platform {
     impl Drop for PlatformWatcher {
         fn drop(&mut self) {
             self.shared.healthy.store(false, Ordering::Relaxed);
-            let _guard = self.flush_lock.lock();
             unsafe {
                 FSEventStreamStop(self.stream);
                 FSEventStreamSetDispatchQueue(self.stream, std::ptr::null_mut());
@@ -760,18 +716,20 @@ mod platform {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
-    use std::ffi::{CStr, CString};
+    use std::ffi::{CString, OsStr};
+    use std::fs::File;
+    use std::io::{self, Read};
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
 
-    struct LinuxInotifyInner {
-        fd: i32,
-        wd_to_dir: HashMap<i32, PathBuf>,
-        dir_to_wd: HashMap<PathBuf, i32>,
+    struct Inotify {
+        file: File,
+        dirs: HashMap<i32, PathBuf>,
     }
 
     pub(super) struct PlatformWatcher {
         pub shared: Arc<WatchSharedState>,
-        inner: Mutex<LinuxInotifyInner>,
+        inner: Mutex<Option<Inotify>>,
     }
 
     pub(super) fn fs_magic_distrusts_events(magic: i64) -> bool {
@@ -801,188 +759,138 @@ mod platform {
         fs_magic_distrusts_events((st.f_type as i64) & 0xFFFF_FFFF)
     }
 
-    impl PlatformWatcher {
-        pub fn start(canon_root: &Path, dirs: Option<&[(PathBuf, FileStamp)]>) -> Option<Self> {
-            if root_on_untrusted_fs(canon_root) {
-                return None;
-            }
+    const STRUCTURAL: u32 = libc::IN_CREATE
+        | libc::IN_DELETE
+        | libc::IN_MOVED_FROM
+        | libc::IN_MOVED_TO
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
+    const INTEREST: u32 = STRUCTURAL | libc::IN_MODIFY | libc::IN_CLOSE_WRITE | libc::IN_ATTRIB;
+
+    impl Inotify {
+        fn subscribe(dirs: &[(PathBuf, FileStamp)]) -> io::Result<Self> {
             let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
             if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the successful call returned a fresh descriptor owned by this watcher.
+            let file = unsafe { File::from_raw_fd(fd) };
+            let mut paths = HashMap::with_capacity(dirs.len());
+            for (path, _) in dirs {
+                let name = CString::new(path.as_os_str().as_bytes())?;
+                let wd =
+                    unsafe { libc::inotify_add_watch(file.as_raw_fd(), name.as_ptr(), INTEREST) };
+                if wd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                paths.insert(wd, path.clone());
+            }
+            Ok(Self { file, dirs: paths })
+        }
+
+        fn drain(&mut self, shared: &WatchSharedState) -> io::Result<bool> {
+            let mut buf = [0u8; 16 * 1024];
+            for _ in 0..MAX_DRAIN_ITERATIONS {
+                let mut bytes = match self.file.read(&mut buf) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(true),
+                    Err(e) => return Err(e),
+                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    Ok(n) => &buf[..n],
+                };
+                while !bytes.is_empty() {
+                    // Linux returns complete inotify records. A byte array does not
+                    // guarantee the alignment of the native header.
+                    let (header, rest) = bytes.split_at(size_of::<libc::inotify_event>());
+                    let ev = unsafe {
+                        header
+                            .as_ptr()
+                            .cast::<libc::inotify_event>()
+                            .read_unaligned()
+                    };
+                    let (name, tail) = rest.split_at(ev.len as usize);
+                    bytes = tail;
+                    if ev.mask & (libc::IN_Q_OVERFLOW | libc::IN_IGNORED | libc::IN_UNMOUNT) != 0 {
+                        return Ok(false);
+                    }
+                    let dir = &self.dirs[&ev.wd];
+                    let name = name.split(|b| *b == 0).next().unwrap();
+                    let path = dir.join(OsStr::from_bytes(name));
+                    let directory = ev.mask & libc::IN_ISDIR != 0;
+                    let added = directory && ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0;
+                    let structural = directory || ev.mask & STRUCTURAL != 0;
+                    match shared.record_event(path, structural, added) {
+                        WatchVerdict::Overflow => return Ok(false),
+                        // A moved-in subtree may already contain files. Require a
+                        // full directory walk before declaring a clean window.
+                        WatchVerdict::Accept
+                            if added
+                                || ev.mask & (libc::IN_MOVE_SELF | libc::IN_DELETE_SELF) != 0 =>
+                        {
+                            shared.healthy.store(false, Ordering::Release);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // Continuous writes must not hold up the caller indefinitely.
+            Ok(false)
+        }
+    }
+
+    impl PlatformWatcher {
+        pub fn start(root: &Path, dirs: Option<&[(PathBuf, FileStamp)]>) -> Option<Self> {
+            let dirs = dirs?;
+            if root_on_untrusted_fs(root) {
                 return None;
             }
-            let shared = Arc::new(WatchSharedState::new(
-                canon_root.to_path_buf(),
-                dirs.is_some(),
-            ));
             let watcher = Self {
-                shared,
-                inner: Mutex::new(LinuxInotifyInner {
-                    fd,
-                    wd_to_dir: HashMap::new(),
-                    dir_to_wd: HashMap::new(),
-                }),
+                shared: Arc::new(WatchSharedState::new(root.to_owned(), false)),
+                inner: Mutex::new(None),
             };
-            if let Some(d) = dirs {
-                watcher.update_dirs(d);
-            }
+            watcher.update_dirs(dirs);
             Some(watcher)
         }
 
         pub fn update_dirs(&self, dirs: &[(PathBuf, FileStamp)]) {
-            self.shared.set_known_dirs(dirs);
-            let mut guard = self.inner.lock();
-            let mask: u32 = libc::IN_CREATE
-                | libc::IN_DELETE
-                | libc::IN_MOVED_FROM
-                | libc::IN_MOVED_TO
-                | libc::IN_MODIFY
-                | libc::IN_CLOSE_WRITE
-                | libc::IN_ATTRIB
-                | libc::IN_DELETE_SELF
-                | libc::IN_MOVE_SELF;
-            let mut all_ok = true;
-            for (dir_p, _) in dirs {
-                if guard.dir_to_wd.contains_key(dir_p) {
-                    continue;
-                }
-                let Ok(c_path) = CString::new(dir_p.as_os_str().as_bytes()) else {
-                    all_ok = false;
-                    break;
-                };
-                let wd = unsafe { libc::inotify_add_watch(guard.fd, c_path.as_ptr(), mask) };
-                if wd < 0 {
-                    all_ok = false;
-                    break;
-                }
-                guard.wd_to_dir.insert(wd, dir_p.clone());
-                guard.dir_to_wd.insert(dir_p.clone(), wd);
+            // inotify subscribes to inodes. Drain renames before deciding whether
+            // the same path set still covers the current directory tree.
+            self.sync_pending();
+            let mut inner = self.inner.lock();
+            let changed = self.shared.set_known_dirs(dirs);
+            if !changed && self.shared.healthy.load(Ordering::Acquire) {
+                return;
             }
-            self.shared.healthy.store(all_ok, Ordering::Release);
+            if inner.take().is_some() {
+                self.shared.ring.lock().reset();
+            }
+            match Inotify::subscribe(dirs) {
+                Ok(watch) => *inner = Some(watch),
+                Err(error) => olem_proto::log_daemon_event(
+                    "warn",
+                    "inotify_subscribe_failed",
+                    &format!("root={} error={error}", self.shared.canon_root.display()),
+                ),
+            }
+            self.shared
+                .healthy
+                .store(inner.is_some(), Ordering::Release);
         }
 
         pub fn sync_pending(&self) {
-            if !self.shared.healthy.load(Ordering::Acquire) {
-                return;
+            let mut inner = self.inner.lock();
+            let Some(watch) = inner.as_mut() else { return };
+            match watch.drain(&self.shared) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => olem_proto::log_daemon_event(
+                    "warn",
+                    "inotify_read_failed",
+                    &format!("root={} error={error}", self.shared.canon_root.display()),
+                ),
             }
-            let mut pending: Vec<(PathBuf, bool, bool)> = Vec::new();
-            let mut saw_overflow = false;
-            {
-                let mut guard = self.inner.lock();
-                let mut buf = [0u8; 16 * 1024];
-                loop {
-                    let n = unsafe {
-                        libc::read(guard.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-                    };
-                    if n <= 0 {
-                        break;
-                    }
-                    let n = n as usize;
-                    let mut off = 0usize;
-                    while off + std::mem::size_of::<libc::inotify_event>() <= n {
-                        let ev = unsafe { &*(buf.as_ptr().add(off) as *const libc::inotify_event) };
-                        let name_len = ev.len as usize;
-                        let step = std::mem::size_of::<libc::inotify_event>() + name_len;
-                        if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
-                            saw_overflow = true;
-                            break;
-                        }
-                        if let Some(dir_p) = guard.wd_to_dir.get(&ev.wd).cloned() {
-                            let (full_p, named_child) = if name_len > 0 && off + step <= n {
-                                let name_slice = &buf
-                                    [off + std::mem::size_of::<libc::inotify_event>()..off + step];
-                                let nul_pos = name_slice
-                                    .iter()
-                                    .position(|&b| b == 0)
-                                    .unwrap_or(name_slice.len());
-                                if nul_pos > 0
-                                    && let Ok(c_name) = CStr::from_bytes_with_nul(
-                                        &name_slice[..=nul_pos.min(name_slice.len() - 1)],
-                                    )
-                                {
-                                    (
-                                        dir_p.join(std::ffi::OsStr::from_bytes(c_name.to_bytes())),
-                                        true,
-                                    )
-                                } else {
-                                    (dir_p, false)
-                                }
-                            } else {
-                                (dir_p, false)
-                            };
-                            let (ignore, is_ign) = self.shared.classify_path(&full_p);
-                            let is_dir_create = (ev.mask & libc::IN_ISDIR) != 0
-                                && (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0;
-                            if !ignore
-                                && named_child
-                                && is_dir_create
-                                && let Ok(cp) = CString::new(full_p.as_os_str().as_bytes())
-                            {
-                                let mask = libc::IN_CREATE
-                                    | libc::IN_DELETE
-                                    | libc::IN_MOVED_FROM
-                                    | libc::IN_MOVED_TO
-                                    | libc::IN_MODIFY
-                                    | libc::IN_CLOSE_WRITE
-                                    | libc::IN_ATTRIB;
-                                let wd = unsafe {
-                                    libc::inotify_add_watch(guard.fd, cp.as_ptr(), mask)
-                                };
-                                if wd >= 0 {
-                                    guard.wd_to_dir.insert(wd, full_p.clone());
-                                    guard.dir_to_wd.insert(full_p.clone(), wd);
-                                }
-                            }
-                            let verdict = if ignore {
-                                WatchVerdict::Drop
-                            } else {
-                                self.shared.filter_event(&full_p, is_dir_create, is_ign)
-                            };
-                            if verdict == WatchVerdict::Overflow {
-                                saw_overflow = true;
-                                break;
-                            }
-                            if !ignore && verdict == WatchVerdict::Accept {
-                                let is_struct = (ev.mask
-                                    & (libc::IN_CREATE
-                                        | libc::IN_DELETE
-                                        | libc::IN_MOVED_FROM
-                                        | libc::IN_MOVED_TO
-                                        | libc::IN_ISDIR
-                                        | libc::IN_DELETE_SELF
-                                        | libc::IN_MOVE_SELF))
-                                    != 0;
-                                pending.push((full_p, is_struct, is_ign));
-                            }
-                        }
-                        off += step;
-                    }
-                    if saw_overflow {
-                        break;
-                    }
-                }
-            }
-
-            if !saw_overflow && pending.is_empty() {
-                return;
-            }
-            let mut rguard = self.shared.ring.lock();
-            if saw_overflow {
-                rguard.mark_overflow();
-            } else {
-                for (p, st, ign) in pending {
-                    rguard.push_event(p, st, ign);
-                }
-            }
-        }
-    }
-
-    impl Drop for PlatformWatcher {
-        fn drop(&mut self) {
-            self.shared.healthy.store(false, Ordering::Relaxed);
-            let guard = self.inner.lock();
-            unsafe {
-                let _ = libc::close(guard.fd);
-            }
+            self.shared.healthy.store(false, Ordering::Release);
+            self.shared.ring.lock().mark_overflow();
         }
     }
 }
@@ -1045,7 +953,6 @@ mod platform {
     const DRIVE_REMOTE: u32 = 4;
     const NOTIFY_BUF_WORDS: usize = 16 * 1024;
     const NOTIFY_BUF_BYTES: usize = NOTIFY_BUF_WORDS * 4;
-    const MAX_DRAIN_ITERATIONS: usize = 256;
 
     struct WinInner {
         dir: HANDLE,
@@ -1181,7 +1088,6 @@ mod platform {
                 return;
             }
             let root = &self.shared.canon_root;
-            let mut pending: Vec<(PathBuf, bool, bool)> = Vec::new();
             let mut overflow = false;
             {
                 let mut g = self.inner.lock();
@@ -1223,24 +1129,16 @@ mod platform {
                             Some(known) => known.join(leaf),
                             None => root.join(&rel),
                         };
-                        let (ignore, is_ign) = self.shared.classify_path(&abs);
-                        if ignore {
-                            continue;
-                        }
                         let created =
                             matches!(action, FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME);
                         let is_structural = created
                             || matches!(action, FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME);
-                        match self
-                            .shared
-                            .filter_event(&abs, created && abs.is_dir(), is_ign)
+                        let added_dir = created && abs.is_dir();
+                        if self.shared.record_event(abs, is_structural, added_dir)
+                            == WatchVerdict::Overflow
                         {
-                            WatchVerdict::Accept => pending.push((abs, is_structural, is_ign)),
-                            WatchVerdict::Drop => {}
-                            WatchVerdict::Overflow => {
-                                overflow = true;
-                                break;
-                            }
+                            overflow = true;
+                            break;
                         }
                     }
                     if !g.arm() {
@@ -1249,17 +1147,8 @@ mod platform {
                         break;
                     }
                 }
-            }
-
-            if !overflow && pending.is_empty() {
-                return;
-            }
-            let mut rguard = self.shared.ring.lock();
-            if overflow {
-                rguard.mark_overflow();
-            } else {
-                for (p, st, ign) in pending {
-                    rguard.push_event(p, st, ign);
+                if overflow {
+                    self.shared.ring.lock().mark_overflow();
                 }
             }
         }
@@ -1342,6 +1231,9 @@ pub(crate) fn ensure_root_watcher(
             return None;
         }
         w.sync_pending();
+        if !w.shared.healthy.load(Ordering::Acquire) {
+            return None;
+        }
         let mut rguard = w.shared.ring.lock();
         return Some(rguard.observe_latest_seq());
     }
@@ -1375,12 +1267,12 @@ pub fn ensure_verify_watch_seq(canon_root: &Path) -> Option<u64> {
     ensure_root_watcher(canon_root, None)
 }
 
-/// Synchronously flushes pending OS filesystem events for `canon_root` and reports whether zero
-/// filesystem mutations occurred since `since_seq` (`Some(true)` = provably clean window,
-/// `Some(false)` = events or overflow observed, `None` = native watcher unavailable).
+/// Only a synchronously drained inotify queue can prove a clean verification
+/// window. Asynchronous or incomplete coverage requires a metadata check.
 pub fn verify_watch_window_clean(canon_root: &Path, since_seq: u64) -> Option<bool> {
     match query_watch_delta(canon_root, since_seq) {
-        WatchDelta::Events { events, .. } => Some(events.is_empty()),
+        WatchDelta::Events { events, .. } if !events.is_empty() => Some(false),
+        WatchDelta::Events { .. } => cfg!(target_os = "linux").then_some(true),
         WatchDelta::Overflow(_) => Some(false),
         WatchDelta::Unsupported => None,
     }
@@ -1401,8 +1293,8 @@ pub fn watch_event_counters(canon_root: &Path) -> Option<(u64, u64, u64)> {
     ))
 }
 
-/// Synchronously flushes/drains pending OS filesystem events for `canon_root` and returns all
-/// events strictly newer than `since_seq`.
+/// Returns events delivered since the cursor. Native callbacks can lag behind
+/// external writes. Edits through the engine also invalidate the walk directly.
 pub(crate) fn query_watch_delta(canon_root: &Path, since_seq: u64) -> WatchDelta {
     let watcher = {
         let guard = watcher_registry().lock();
@@ -1419,34 +1311,35 @@ pub(crate) fn query_watch_delta(canon_root: &Path, since_seq: u64) -> WatchDelta
         .store(now_monotonic_ms(), Ordering::Relaxed);
     w.sync_pending();
 
-    let mut rguard = w.shared.ring.lock();
-    if since_seq == 0 {
-        // Peek latest sequence without mutating `max_observed_seq`, preserving ring coalescing
-        // for concurrent consumers.
-        return WatchDelta::Overflow(rguard.next_seq.saturating_sub(1));
-    }
-    let latest_seq = rguard.observe_latest_seq();
-    if rguard.overflow_floor_seq > since_seq || since_seq.saturating_add(1) < rguard.base_seq {
-        return WatchDelta::Overflow(latest_seq);
-    }
-    if latest_seq <= since_seq {
-        return WatchDelta::Events {
-            latest_seq,
-            events: Vec::new(),
-        };
-    }
-    let events: Vec<WatchEventRecord> = rguard
-        .records
-        .iter()
-        .filter(|r| r.seq > since_seq)
-        .cloned()
-        .collect();
-    WatchDelta::Events { latest_seq, events }
+    w.shared.ring.lock().delta(since_seq)
 }
 
 #[cfg(test)]
 mod notify_parser_tests {
     use super::parse_notify_records;
+
+    #[test]
+    fn new_watcher_must_not_reuse_the_previous_watchers_cursor() {
+        use super::{WatchDelta, WatchRing};
+        let mut old = WatchRing::new();
+        let last = old.observe_latest_seq();
+        let mut next = WatchRing::new();
+        assert!(
+            next.observe_latest_seq() > last,
+            "old observations cannot prove a new watch window clean"
+        );
+        assert!(matches!(next.delta(last), WatchDelta::Overflow(_)));
+
+        // Initial reconciliation must establish a boundary for consecutive writes to the same file.
+        next.push_event("a.rs".into(), false, false);
+        let cursor = next.delta(0).sequence().unwrap();
+        next.push_event("a.rs".into(), false, false);
+        assert!(
+            matches!(next.delta(cursor), WatchDelta::Events { events, .. } if events.len() == 1)
+        );
+        next.mark_overflow();
+        assert!(matches!(next.delta(cursor), WatchDelta::Overflow(_)));
+    }
 
     fn record(next: u32, action: u32, name: &str) -> Vec<u8> {
         let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -1495,6 +1388,31 @@ mod notify_parser_tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod linux_fs_magic_tests {
+    #[test]
+    fn replacing_a_directory_keeps_its_new_descendants_under_watch() {
+        use super::{ensure_root_watcher, query_watch_delta, verify_watch_window_clean};
+        use crate::search::path_stamp;
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let src = root.join("src");
+        let nested = src.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(dir.path().join("next/nested")).unwrap();
+        let watch = || {
+            let dirs = [&root, &src, &nested].map(|p| (p.clone(), path_stamp(p).unwrap()));
+            ensure_root_watcher(&root, Some(&dirs)).unwrap()
+        };
+        let before = watch();
+        fs::rename(&src, dir.path().join("previous")).unwrap();
+        fs::rename(dir.path().join("next"), &src).unwrap();
+        let _ = query_watch_delta(&root, before);
+        let after = watch();
+        fs::write(nested.join("lib.rs"), "fn changed() {}").unwrap();
+        assert_eq!(verify_watch_window_clean(&root, after), Some(false));
+    }
+
     #[test]
     fn network_and_fuse_filesystems_are_distrusted() {
         for magic in [
@@ -1617,27 +1535,18 @@ mod tests {
         let known = [root.clone(), root.join("backend")];
         filter.set_known(known.iter().map(PathBuf::as_path));
         assert_eq!(
-            filter.judge(
-                &root,
-                &root.join("backend/.git/info/exclude"),
-                false,
-                true
-            ),
+            filter.judge(&root, &root.join("backend/.git/info/exclude"), false, true),
             WatchVerdict::Accept
         );
         assert_eq!(
-            filter.judge(
-                &root,
-                &root.join("backend/.git/index.lock"),
-                false,
-                false
-            ),
+            filter.judge(&root, &root.join("backend/.git/index.lock"), false, false),
             WatchVerdict::Drop
         );
     }
 
     #[test]
-    fn watcher_filter_prunes_fingerprints_cachedir_tag_and_extra_dirs_while_keeping_tag_invalidation() {
+    fn watcher_filter_prunes_fingerprints_cachedir_tag_and_extra_dirs_while_keeping_tag_invalidation()
+     {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::create_dir_all(root.join("src/target")).unwrap();

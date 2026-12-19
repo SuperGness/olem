@@ -101,80 +101,60 @@ pub fn match_line_rank(text: &str) -> u8 {
     1
 }
 
-fn is_doc_or_prose_path(path: &str) -> bool {
-    let norm = path.replace('\\', "/");
-    if norm.starts_with("docs/") || norm.starts_with("doc/") || norm.starts_with("site/") {
-        return true;
+fn file_band(path: &str) -> u8 {
+    // Examples and benches are also auxiliary directories.
+    if crate::map::is_aux_or_archive_rel(path)
+        || crate::map::is_agent_host_config_rel(path)
+        || path
+            .split_once(['/', '\\'])
+            .is_some_and(|(first, _)| matches!(first, "docs" | "doc" | "site"))
+    {
+        return 2;
     }
-    let fname = norm
-        .rsplit('/')
-        .next()
-        .unwrap_or(&norm)
-        .to_ascii_lowercase();
-    matches!(
-        fname.as_str(),
+    let name = path.rsplit(['/', '\\']).next().unwrap();
+    let lower = crate::map::lowercase(name);
+    if matches!(
+        lower.as_ref(),
         "readme" | "changelog" | "license" | "contributing"
-    ) || fname.starts_with("readme.")
-        || fname.starts_with("changelog.")
-        || fname.starts_with("license.")
-        || fname.ends_with(".md")
-        || fname.ends_with(".mdx")
-        || fname.ends_with(".rst")
-        || fname.ends_with(".txt")
-        || fname.ends_with(".adoc")
-}
-
-fn is_test_scope_name(name: &str) -> bool {
-    name.split("::").any(|seg| matches!(seg, "tests" | "test"))
-}
-
-fn is_test_or_bench_match(m: &SearchMatch) -> bool {
-    if m.scope
-        .as_ref()
-        .is_some_and(|sc| is_test_scope_name(&sc.name))
-    {
-        return true;
-    }
-    let norm = m.path.replace('\\', "/");
-    if norm.starts_with("tests/")
-        || norm.starts_with("test/")
-        || norm.starts_with("benches/")
-        || norm.starts_with("examples/")
-        || norm.contains("/tests/")
-        || norm.contains("/__tests__/")
-        || norm.contains("/benches/")
-        || norm.contains("/examples/")
-    {
-        return true;
-    }
-    let fname = norm.rsplit('/').next().unwrap_or(&norm);
-    matches!(fname, "tests.rs" | "test.rs")
-        || fname.starts_with("test_")
-        || fname.ends_with("_test.rs")
-        || fname.ends_with("_tests.rs")
-        || fname.ends_with("_test.go")
-        || fname.ends_with("_test.py")
-        || fname.ends_with(".test.ts")
-        || fname.ends_with(".test.tsx")
-        || fname.ends_with(".test.js")
-        || fname.ends_with(".spec.ts")
-        || fname.ends_with(".spec.tsx")
-        || fname.ends_with(".spec.js")
-}
-
-/// Locality band for match prioritization:
-/// 0 = production code, 1 = test/bench/example code or test scope, 2 = docs/prose/archive.
-pub fn match_locality_band(m: &SearchMatch) -> u8 {
-    if crate::map::is_aux_or_archive_rel(&m.path)
-        || crate::map::is_agent_host_config_rel(&m.path)
-        || is_doc_or_prose_path(&m.path)
+    ) || ["readme.", "changelog.", "license."]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        || [".md", ".mdx", ".rst", ".txt", ".adoc"]
+            .iter()
+            .any(|s| lower.ends_with(s))
     {
         2
-    } else if is_test_or_bench_match(m) {
+    } else if crate::map::is_test_like_rel_path(path)
+        || matches!(name, "tests.rs" | "test.rs")
+        || ["_test.go", "_test.py", ".spec.tsx"]
+            .iter()
+            .any(|s| name.ends_with(s))
+    {
         1
     } else {
         0
     }
+}
+
+fn match_band(file_band: u8, m: &SearchMatch, inline: bool) -> u8 {
+    if file_band == 0
+        && (inline
+            || m.scope.as_ref().is_some_and(|s| {
+                s.name
+                    .split("::")
+                    .any(|part| matches!(part, "test" | "tests"))
+            }))
+    {
+        1
+    } else {
+        file_band
+    }
+}
+
+/// Locality band for match prioritization:
+/// 0 = production code, 1 = test code or test scope, 2 = docs/prose/archive.
+pub fn match_locality_band(m: &SearchMatch) -> u8 {
+    match_band(file_band(&m.path), m, false)
 }
 
 pub fn ranked_match_indices(pool: &[SearchMatch]) -> Vec<usize> {
@@ -208,14 +188,12 @@ fn ranked_match_prefix_with_inline_tests(
     // Split each file's links by tier and enqueue its first match in each tier.
     let mut tiers: [VecDeque<usize>; TIER_COUNT] = Default::default();
     for mut index in file_heads {
+        let base = file_band(&pool[index].path);
         let mut tier_tails = [end; TIER_COUNT];
         let mut seen_code_lines: HashSet<&str> = HashSet::new();
         while index != end {
             let m = &pool[index];
-            let band = match match_locality_band(m) {
-                0 if is_inline_test.get(index).copied().unwrap_or(false) => 1,
-                b => b,
-            };
+            let band = match_band(base, m, is_inline_test.get(index).copied().unwrap_or(false));
             let line_rank = match_line_rank(&m.text);
             let is_dup_code = line_rank == 1 && {
                 let t = m.text.trim();

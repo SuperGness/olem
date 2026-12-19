@@ -277,7 +277,7 @@ olem verify --root . --scope affected --changed crates/olem-edit/src/lib.rs
 - **macOS 调试器栈帧采集**：`olem_verify` 附加 DAP 采集失败栈帧（目前仅 cargo 工具链）需系统已启用开发者调试权限（`sudo DevToolsSecurity -enable`），这是系统安全策略，Olem 不会绕过；未启用时自动降级为静态日志诊断，`olem doctor` 会在 Rust 仓库中给出提示，启用后一分钟内生效，无需重启守护进程。
 - **推理侧车传输协议**：仓库级 `.olem/config.toml` 中的端点限定为本机回环明文 HTTP/1.1，避免仓库配置把源码发往外部；远程端点必须是 `https://` 并写在用户级配置或 `OLEM_SIDECAR_URL` 中，依赖系统 `curl`，不跟随重定向。
 - **Antigravity 遥测解析**：`olem gain` 的 Antigravity L2 精细解析依赖宿主内部日志结构；解析失败或解码值明显不合理（时间戳、Token 数、模型名越界）时回退至 L1 通用统计，量级相近的字段错位无法识别。
-- **绕过引擎的外部修改**：IDE 或手工直接改盘依赖 macOS FSEvents / Linux inotify / Windows ReadDirectoryChangesW 触发增量索引刷新；网络盘、FUSE、9p 等事件不可靠的挂载，以及其他不支持文件事件的环境，自动回退至 `250 ms` 元数据租约校验。
+- **外部文件修改** 经由编辑器或其他进程保存的文件，通常在系统通知到达后反映到搜索结果中。macOS 使用 FSEvents，Linux 使用 inotify，Windows 使用 ReadDirectoryChangesW。通知可能有短暂延迟。监听不可用或设置了 `OLEM_DISABLE_FSWATCH=1` 时，每次查询都会核对相关目录和文件的元数据，大项目上的重复查询会稍慢。
 
 ---
 

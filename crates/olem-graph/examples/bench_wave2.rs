@@ -302,17 +302,17 @@ fn main() -> anyhow::Result<()> {
     // 5. Impact analysis with multi-project TS/Rust edges + backward slice
     let mut edges = Vec::new();
     for i in 0..40 {
-        edges.push(SemanticEdge {
-            from_file: format!("web/pkg_{}/src/comp_{i}.ts", i / 30),
-            from_symbol: format!("renderWidget_{i}_0"),
-            from_line: 1,
-            to_file: outline_paths[0].clone(),
-            to_symbol: "compute_item_0_0".into(),
-            to_line: 6,
-            kind: EdgeKind::Calls,
-            source: EdgeSource::SyntaxInferred,
-            detail: String::new(),
-        });
+        edges.push(SemanticEdge::new(
+            (
+                format!("web/pkg_{}/src/comp_{i}.ts", i / 30),
+                format!("renderWidget_{i}_0"),
+                1,
+            ),
+            (outline_paths[0].clone(), "compute_item_0_0", 6),
+            EdgeKind::Calls,
+            EdgeSource::SyntaxInferred,
+            "",
+        ));
     }
     let snap = SemanticIndexSnapshot {
         worktree_id: "wt".into(),

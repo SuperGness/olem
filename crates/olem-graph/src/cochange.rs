@@ -1,5 +1,7 @@
 use anyhow::Result;
-use olem_proto::{CoChangeExample, CoChangeMatch, RepoIdentity, git_readonly};
+use olem_proto::{
+    CoChangeExample, CoChangeMatch, RepoIdentity, git_readonly, norm_rel_path, norm_rel_path_cow,
+};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -46,24 +48,6 @@ fn cache_cochanges(key: String, matches: &[CoChangeMatch]) {
     cache.truncate(COCHANGE_CACHE_MAX_ENTRIES);
 }
 
-#[inline]
-fn normalize_rel_cow(p: &str) -> Cow<'_, str> {
-    if p.contains('\\') {
-        let mut s = p.replace('\\', "/");
-        let trimmed_len = s.trim_start_matches("./").len();
-        if trimmed_len < s.len() {
-            s.drain(..s.len() - trimmed_len);
-        }
-        Cow::Owned(s)
-    } else {
-        Cow::Borrowed(p.trim_start_matches("./"))
-    }
-}
-
-fn normalize_rel(p: &str) -> String {
-    normalize_rel_cow(p).into_owned()
-}
-
 /// Computes Git historical co-change coupling for `target_files` with three `git` calls:
 /// - `rev-list` bounds the window to `COCHANGE_MAX_COMMITS` (1,000) commits from `HEAD`.
 /// - `log --full-diff -- <targets>` lists every file of only the window commits touching a target.
@@ -77,7 +61,7 @@ pub fn compute_cochanges(root: &Path, target_files: &[String]) -> Result<Vec<CoC
     let mut target_list: Vec<String> = Vec::new();
     let mut target_set: HashSet<String> = HashSet::new();
     for s in target_files {
-        let norm = normalize_rel(s);
+        let norm = norm_rel_path(s);
         if !norm.is_empty() && target_set.insert(norm.clone()) {
             target_list.push(norm);
         }
@@ -230,7 +214,7 @@ fn compute_cochanges_in_repo(
             continue;
         }
         let touched: BTreeSet<Cow<str>> = fields
-            .map(|f| normalize_rel_cow(f.trim_start_matches('\n')))
+            .map(|f| norm_rel_path_cow(f.trim_start_matches('\n')))
             .filter(|f| !f.is_empty())
             .collect();
         if touched.is_empty() || touched.len() > COCHANGE_MAX_FILES_PER_COMMIT {

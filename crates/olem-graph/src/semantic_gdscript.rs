@@ -1,18 +1,19 @@
 use anyhow::Result;
-use olem_proto::{EdgeKind, EdgeSource, GrammarId, SemanticEdge, SemanticIndexSnapshot};
+use olem_proto::{EdgeKind, EdgeSource, GrammarId, SemanticIndexSnapshot};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
 use crate::grammars::parse_tree;
+use crate::outline::{declaration_line, gdscript_symbol_kind, gdscript_symbol_name};
+use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
-    SemanticParsedFileCache, StampLookupMode, dedup_edges, dedup_exports, first_line_header,
-    get_or_compute_lang_stamps, load_or_parse_sources, make_export_sig,
+    SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, first_line_header, join_source_path,
+    read_config, relative_source_path, walk_method_body,
 };
 
-pub const GDSCRIPT_SEMANTIC_ANALYZER_VERSION: &str = "gd-sem-v2";
+pub const GDSCRIPT_SEMANTIC_ANALYZER_VERSION: &str = "gd-sem-v3";
 
 pub(crate) fn is_gdscript_source(rel: &str) -> bool {
     rel.ends_with(".gd") || rel.ends_with(".tscn")
@@ -22,17 +23,15 @@ pub(crate) fn is_gdscript_config(rel: &str) -> bool {
     rel == "project.godot" || rel.ends_with("/project.godot")
 }
 
+pub(crate) const LANGUAGE: SyntaxLanguage = SyntaxLanguage {
+    name: "gdscript",
+    version: GDSCRIPT_SEMANTIC_ANALYZER_VERSION,
+    is_source: is_gdscript_source,
+    is_config: is_gdscript_config,
+};
+
 pub fn compute_gdscript_stamps(root: &Path) -> (String, String) {
-    crate::semantic_rust::run_on_semantic_pool(|| {
-        let (_, _, cfg, tree) = get_or_compute_lang_stamps(
-            root,
-            GDSCRIPT_SEMANTIC_ANALYZER_VERSION,
-            StampLookupMode::ComputeStamps,
-            is_gdscript_source,
-            is_gdscript_config,
-        );
-        (cfg, tree)
-    })
+    LANGUAGE.stamps(root)
 }
 
 #[derive(Debug, Clone)]
@@ -76,7 +75,6 @@ struct ParsedGdScript {
     rel: String,
     is_test: bool,
     global_class_name: Option<(String, usize)>,
-    file_extends: Option<(String, usize)>,
     preloads: Vec<GdPreload>,
     defs: Vec<GdDef>,
     classes: Vec<GdClassInfo>,
@@ -126,32 +124,10 @@ fn unquote_gd_string(raw: &str) -> Option<String> {
     let inner = t
         .strip_prefix("\"\"\"")
         .and_then(|s| s.strip_suffix("\"\"\""))
-        .or_else(|| {
-            t.strip_prefix("'''")
-                .and_then(|s| s.strip_suffix("'''"))
-        })
+        .or_else(|| t.strip_prefix("'''").and_then(|s| s.strip_suffix("'''")))
         .or_else(|| t.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
         .or_else(|| t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))?;
     (!inner.is_empty()).then(|| inner.to_string())
-}
-
-fn extract_node_ident(node: Node<'_>, source: &str) -> Option<String> {
-    if let Some(n) = node.child_by_field_name("name") {
-        let s = source[n.byte_range()].trim();
-        if !s.is_empty() {
-            return Some(s.to_string());
-        }
-    }
-    let mut c = node.walk();
-    for ch in node.named_children(&mut c) {
-        if matches!(ch.kind(), "name" | "identifier") {
-            let s = source[ch.byte_range()].trim();
-            if !s.is_empty() {
-                return Some(s.to_string());
-            }
-        }
-    }
-    None
 }
 
 fn extract_preload_path_from_expr(node: Node<'_>, source: &str) -> Option<String> {
@@ -161,12 +137,11 @@ fn extract_preload_path_from_expr(node: Node<'_>, source: &str) -> Option<String
             .or_else(|| node.named_child(0))?;
         let fn_name = source[callee.byte_range()].trim();
         if matches!(fn_name, "preload" | "load")
-            && let Some(args) = node
-                .child_by_field_name("arguments")
-                .or_else(|| {
-                    let mut c = node.walk();
-                    node.named_children(&mut c).find(|n| n.kind() == "arguments")
-                })
+            && let Some(args) = node.child_by_field_name("arguments").or_else(|| {
+                let mut c = node.walk();
+                node.named_children(&mut c)
+                    .find(|n| n.kind() == "arguments")
+            })
             && let Some(first_arg) = args.named_child(0)
         {
             return unquote_gd_string(&source[first_arg.byte_range()]);
@@ -190,8 +165,8 @@ fn extract_inferred_expr_type(node: Node<'_>, source: &str) -> Option<String> {
         let tail = node.named_child(1)?;
         if base.kind() == "identifier" && tail.kind() == "attribute_call" {
             let base_name = source[base.byte_range()].trim();
-            let call_name = extract_node_ident(tail, source)?;
-            if matches!(call_name.as_str(), "new" | "instantiate") && !base_name.is_empty() {
+            let call_name = gdscript_symbol_name(tail, source)?;
+            if matches!(call_name, "new" | "instantiate") && !base_name.is_empty() {
                 return Some(base_name.to_string());
             }
         }
@@ -232,154 +207,114 @@ fn extract_explicit_or_inferred_type(node: Node<'_>, source: &str) -> Option<Str
         .and_then(|v| extract_inferred_expr_type(v, source))
 }
 
-fn gd_decl_header(node: Node<'_>, source: &str) -> String {
-    let decl_start = node
-        .named_child(0)
-        .filter(|c| c.kind() == "annotations")
-        .and_then(|ann| {
-            let after = source.get(ann.end_byte()..node.end_byte())?;
-            after.starts_with(['\r', '\n']).then(|| {
-                let trimmed = after.trim_start_matches(['\r', '\n']);
-                node.end_byte() - trimmed.len()
-            })
-        })
-        .unwrap_or_else(|| node.start_byte());
-    let slice = &source[decl_start..node.end_byte()];
-    let first = slice.lines().next().unwrap_or("").trim();
-    if first.is_empty() {
-        first_line_header(node, source)
-    } else {
-        first.trim_end_matches(':').trim().to_string()
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_gd_body_calls(
+fn declared_type(
     node: Node<'_>,
     source: &str,
-    from_symbol: &str,
-    enclosing_class: Option<&str>,
-    local_types: &mut HashMap<String, String>,
-    member_types: &HashMap<String, String>,
+    name: &str,
     preloads: &mut Vec<GdPreload>,
-    calls: &mut Vec<GdCallSite>,
+) -> Option<String> {
+    if let Some(value) = node.child_by_field_name("value")
+        && let Some(path) = extract_preload_path_from_expr(value, source)
+    {
+        preloads.push(GdPreload {
+            alias: Some(name.into()),
+            raw_path: path.clone(),
+            line: node.start_position().row + 1,
+        });
+        return Some(path);
+    }
+    extract_explicit_or_inferred_type(node, source)
+}
+
+fn collect_gd_body_calls(
+    function: Node<'_>,
+    source: &str,
+    def: &GdDef,
+    members: &HashMap<String, String>,
+    parsed: &mut ParsedGdScript,
 ) {
-    match node.kind() {
-        "function_definition" | "constructor_definition" | "class_definition" => return,
-        "variable_statement" | "const_statement" => {
-            if let Some(name) = extract_node_ident(node, source) {
-                if let Some(val) = node.child_by_field_name("value")
-                    && let Some(raw_path) = extract_preload_path_from_expr(val, source)
-                {
-                    preloads.push(GdPreload {
-                        alias: Some(name.clone()),
-                        raw_path: raw_path.clone(),
-                        line: node.start_position().row + 1,
-                    });
-                    local_types.insert(name, raw_path);
-                } else if let Some(ty) = extract_explicit_or_inferred_type(node, source) {
-                    local_types.insert(name, ty);
-                }
+    let Some(body) = function.child_by_field_name("body") else {
+        return;
+    };
+    let mut params = HashMap::new();
+    if let Some(list) = function.child_by_field_name("parameters") {
+        for param in list.named_children(&mut list.walk()) {
+            if matches!(param.kind(), "typed_parameter" | "typed_default_parameter")
+                && let Some(name) = gdscript_symbol_name(param, source)
+                && let Some(ty) = extract_explicit_or_inferred_type(param, source)
+            {
+                params.insert(name.into(), ty);
             }
         }
-        "call" => {
-            if let Some(callee) = node
-                .child_by_field_name("function")
-                .or_else(|| node.named_child(0))
-            {
-                let callee_text = source[callee.byte_range()].trim();
-                if matches!(callee_text, "preload" | "load") {
+    }
+    walk_method_body(body, members, params, |node, types| {
+        let (site, receiver, method, local_type) = match node.kind() {
+            "variable_statement" | "const_statement" => {
+                if let Some(name) = gdscript_symbol_name(node, source)
+                    && let Some(ty) = declared_type(node, source, name, &mut parsed.preloads)
+                {
+                    types.locals().insert(name.into(), ty);
+                }
+                return;
+            }
+            "call" => {
+                let Some(callee) = node
+                    .child_by_field_name("function")
+                    .or_else(|| node.named_child(0))
+                else {
+                    return;
+                };
+                let name = source[callee.byte_range()].trim();
+                if matches!(name, "preload" | "load") {
                     if let Some(raw_path) = extract_preload_path_from_expr(node, source) {
-                        preloads.push(GdPreload {
+                        parsed.preloads.push(GdPreload {
                             alias: None,
                             raw_path,
                             line: node.start_position().row + 1,
                         });
                     }
-                } else if matches!(callee.kind(), "identifier" | "name")
-                    && !callee_text.is_empty()
-                {
-                    calls.push(GdCallSite {
-                        from_symbol: from_symbol.to_string(),
-                        enclosing_class: enclosing_class.map(str::to_string),
-                        line: node.start_position().row + 1,
-                        receiver: None,
-                        method: callee_text.to_string(),
-                        local_type: None,
-                    });
+                    return;
                 }
-            }
-        }
-        "attribute" => {
-            let mut c = node.walk();
-            let children: Vec<Node<'_>> = node.named_children(&mut c).collect();
-            for idx in 1..children.len() {
-                if children[idx].kind() == "attribute_call"
-                    && let Some(method) = extract_node_ident(children[idx], source)
-                {
-                    let recv = if idx == 1
-                        && (children[0].kind() == "identifier"
-                            || matches!(source[children[0].byte_range()].trim(), "self" | "super"))
-                    {
-                        Some(source[children[0].byte_range()].trim().to_string())
-                    } else if idx == 2
-                        && source[children[0].byte_range()].trim() == "self"
-                        && children[1].kind() == "identifier"
-                    {
-                        Some(source[children[1].byte_range()].trim().to_string())
-                    } else {
-                        None
-                    };
-                    if let Some(r) = recv.filter(|s| !s.is_empty()) {
-                        let local_ty = local_types
-                            .get(&r)
-                            .or_else(|| member_types.get(&r))
-                            .cloned();
-                        calls.push(GdCallSite {
-                            from_symbol: from_symbol.to_string(),
-                            enclosing_class: enclosing_class.map(str::to_string),
-                            line: children[idx].start_position().row + 1,
-                            receiver: Some(r),
-                            method,
-                            local_type: local_ty,
-                        });
-                    }
+                if !matches!(callee.kind(), "identifier" | "name") || name.is_empty() {
+                    return;
                 }
+                (node, None, name, None)
             }
-        }
-        _ => {}
-    }
-
-    let mut c = node.walk();
-    for ch in node.named_children(&mut c) {
-        collect_gd_body_calls(
-            ch,
-            source,
-            from_symbol,
-            enclosing_class,
-            local_types,
-            member_types,
-            preloads,
-            calls,
-        );
-    }
-}
-
-fn collect_param_types(func_node: Node<'_>, source: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let Some(params) = func_node.child_by_field_name("parameters") else {
-        return out;
-    };
-    let mut c = params.walk();
-    for ch in params.named_children(&mut c) {
-        if matches!(ch.kind(), "typed_parameter" | "typed_default_parameter")
-            && let Some(name) = extract_node_ident(ch, source)
-            && let Some(ty) = extract_explicit_or_inferred_type(ch, source)
-        {
-            out.insert(name, ty);
-        }
-    }
-    out
+            "attribute" => {
+                let mut cursor = node.walk();
+                let mut parts = node.named_children(&mut cursor);
+                let (Some(base), Some(second)) = (parts.next(), parts.next()) else {
+                    return;
+                };
+                let raw = source[base.byte_range()].trim();
+                let (site, name, ty) = if raw == "self" && second.kind() == "identifier" {
+                    let Some(site) = parts.next() else { return };
+                    let field = source[second.byte_range()].trim();
+                    (site, field, members.get(field).cloned())
+                } else if base.kind() == "identifier" || matches!(raw, "self" | "super") {
+                    (second, raw, types.receiver_type(raw))
+                } else {
+                    return;
+                };
+                if site.kind() != "attribute_call" || name.is_empty() {
+                    return;
+                }
+                let Some(method) = gdscript_symbol_name(site, source) else {
+                    return;
+                };
+                (site, Some(name.into()), method, ty)
+            }
+            _ => return,
+        };
+        parsed.calls.push(GdCallSite {
+            from_symbol: def.symbol.clone(),
+            enclosing_class: def.owner_class.clone(),
+            line: site.start_position().row + 1,
+            receiver,
+            method: method.into(),
+            local_type,
+        });
+    });
 }
 
 fn extract_extends_target(node: Node<'_>, source: &str) -> Option<String> {
@@ -405,242 +340,116 @@ fn extract_extends_target(node: Node<'_>, source: &str) -> Option<String> {
 
 fn walk_gd_class_items(
     container: Node<'_>,
-    rel: &str,
     source: &str,
-    owner_class: Option<&str>,
-    file_class_label: &str,
+    owner: Option<&str>,
     parsed: &mut ParsedGdScript,
-    member_types: &mut HashMap<String, String>,
 ) {
-    let mut c = container.walk();
-    let children: Vec<Node<'_>> = container.named_children(&mut c).collect();
-
-    // Pass 1: collect member types and preloads first so methods in the same class see them.
-    for &ch in &children {
-        let line = ch.start_position().row + 1;
-        match ch.kind() {
-            "class_name_statement" if owner_class.is_none() => {
-                if let Some(name) = extract_node_ident(ch, source) {
-                    parsed.global_class_name = Some((name.clone(), line));
-                    parsed.defs.push(GdDef {
-                        file: rel.to_string(),
-                        symbol: name.clone(),
-                        bare_name: name,
-                        owner_class: None,
-                        kind: "class_name".into(),
-                        line,
-                        signature: gd_decl_header(ch, source),
-                    });
-                }
-            }
-            "extends_statement" if owner_class.is_none() => {
-                if let Some(target) = extract_extends_target(ch, source) {
-                    parsed.file_extends = Some((target, line));
-                }
-            }
-            "const_statement" | "variable_statement" => {
-                if let Some(name) = extract_node_ident(ch, source) {
-                    if let Some(val) = ch.child_by_field_name("value")
-                        && let Some(raw_path) = extract_preload_path_from_expr(val, source)
-                    {
-                        parsed.preloads.push(GdPreload {
-                            alias: Some(name.clone()),
-                            raw_path: raw_path.clone(),
-                            line,
-                        });
-                        member_types.insert(name.clone(), raw_path);
-                    } else if let Some(ty) = extract_explicit_or_inferred_type(ch, source) {
-                        member_types.insert(name.clone(), ty);
-                    }
-                    let sym = match owner_class {
-                        Some(cls) => format!("{cls}::{name}"),
-                        None => name.clone(),
-                    };
-                    let kind = if ch.kind() == "const_statement" {
-                        "const"
-                    } else {
-                        "var"
-                    };
-                    parsed.defs.push(GdDef {
-                        file: rel.to_string(),
-                        symbol: sym,
-                        bare_name: name,
-                        owner_class: owner_class.map(str::to_string),
-                        kind: kind.into(),
-                        line,
-                        signature: gd_decl_header(ch, source),
-                    });
-                }
-            }
-            "signal_statement" | "enum_definition" => {
-                if let Some(name) = extract_node_ident(ch, source) {
-                    let sym = match owner_class {
-                        Some(cls) => format!("{cls}::{name}"),
-                        None => name.clone(),
-                    };
-                    let kind = if ch.kind() == "signal_statement" {
-                        "signal"
-                    } else {
-                        "enum"
-                    };
-                    parsed.defs.push(GdDef {
-                        file: rel.to_string(),
-                        symbol: sym,
-                        bare_name: name,
-                        owner_class: owner_class.map(str::to_string),
-                        kind: kind.into(),
-                        line,
-                        signature: gd_decl_header(ch, source),
-                    });
+    let mut members = HashMap::new();
+    let mut bodies = Vec::new();
+    let mut extends = None;
+    for node in container.named_children(&mut container.walk()) {
+        let line = node.start_position().row + 1;
+        if node.kind() == "extends_statement" && owner.is_none() {
+            extends = extract_extends_target(node, source).map(|name| (name, line));
+            continue;
+        }
+        let Some(kind) = gdscript_symbol_kind(node) else {
+            continue;
+        };
+        let Some(name) = gdscript_symbol_name(node, source) else {
+            continue;
+        };
+        match kind {
+            "class_name" if owner.is_some() => continue,
+            "class_name" => parsed.global_class_name = Some((name.into(), line)),
+            "const" | "var" => {
+                if let Some(ty) = declared_type(node, source, name, &mut parsed.preloads) {
+                    members.insert(name.into(), ty);
                 }
             }
             _ => {}
+        }
+        let header = declaration_line(source, node);
+        let def = GdDef {
+            file: parsed.rel.clone(),
+            symbol: owner.map_or_else(|| name.into(), |cls| format!("{cls}::{name}")),
+            bare_name: name.into(),
+            owner_class: owner.map(str::to_owned),
+            kind: kind.into(),
+            line,
+            signature: if header.is_empty() {
+                first_line_header(node, source)
+            } else {
+                header.trim_end_matches(':').trim().into()
+            },
+        };
+        if matches!(kind, "func" | "class") {
+            bodies.push((node, def));
+        } else {
+            parsed.defs.push(def);
         }
     }
 
-    let effective_owner: Option<String> = owner_class.map(str::to_string).or_else(|| {
-        parsed
-            .global_class_name
-            .as_ref()
-            .map(|(n, _)| n.clone())
-            .or_else(|| Some(file_class_label.to_string()))
+    // Methods can refer to fields declared below them.
+    let (label, class_line) = parsed.global_class_name.clone().unwrap_or_else(|| {
+        let stem = Path::new(&parsed.rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&parsed.rel);
+        (stem.into(), 1)
     });
-
-    // Pass 2: functions, constructors, and nested classes.
-    for ch in children {
-        let line = ch.start_position().row + 1;
-        match ch.kind() {
-            "function_definition" | "constructor_definition" => {
-                let bare = if ch.kind() == "constructor_definition" {
-                    "_init".to_string()
-                } else {
-                    let Some(n) = extract_node_ident(ch, source) else {
-                        continue;
-                    };
-                    n
-                };
-                let sym = match owner_class {
-                    Some(cls) => format!("{cls}::{bare}"),
-                    None => bare.clone(),
-                };
-                parsed.defs.push(GdDef {
-                    file: rel.to_string(),
-                    symbol: sym.clone(),
-                    bare_name: bare,
-                    owner_class: effective_owner.clone(),
-                    kind: "func".into(),
-                    line,
-                    signature: gd_decl_header(ch, source),
-                });
-                let mut local_types = collect_param_types(ch, source);
-                if let Some(body) = ch.child_by_field_name("body") {
-                    collect_gd_body_calls(
-                        body,
-                        source,
-                        &sym,
-                        effective_owner.as_deref(),
-                        &mut local_types,
-                        member_types,
-                        &mut parsed.preloads,
-                        &mut parsed.calls,
-                    );
-                }
+    for (node, mut def) in bodies {
+        if def.kind == "func" {
+            if def.owner_class.is_none() {
+                def.owner_class = Some(label.clone());
             }
-            "class_definition" => {
-                let Some(inner_name) = extract_node_ident(ch, source) else {
-                    continue;
-                };
-                let qualified_cls = match owner_class {
-                    Some(cls) => format!("{cls}::{inner_name}"),
-                    None => inner_name.clone(),
-                };
-                parsed.defs.push(GdDef {
-                    file: rel.to_string(),
-                    symbol: qualified_cls.clone(),
-                    bare_name: inner_name,
-                    owner_class: owner_class.map(str::to_string),
-                    kind: "class".into(),
-                    line,
-                    signature: gd_decl_header(ch, source),
-                });
-                let mut inner_extends = None;
-                let mut inner_body = ch.child_by_field_name("body");
-                let mut ic = ch.walk();
-                for sub in ch.named_children(&mut ic) {
-                    if sub.kind() == "extends_statement" {
-                        inner_extends = extract_extends_target(sub, source);
-                    } else if matches!(sub.kind(), "body" | "class_body") && inner_body.is_none() {
-                        inner_body = Some(sub);
-                    }
-                }
-                let mut inner_members = HashMap::new();
-                if let Some(b) = inner_body {
-                    walk_gd_class_items(
-                        b,
-                        rel,
-                        source,
-                        Some(&qualified_cls),
-                        file_class_label,
-                        parsed,
-                        &mut inner_members,
-                    );
-                }
-                parsed.classes.push(GdClassInfo {
-                    file: rel.to_string(),
-                    name: qualified_cls,
-                    line,
-                    extends_ref: inner_extends,
-                });
-            }
-            _ => {}
+            collect_gd_body_calls(node, source, &def, &members, parsed);
+            parsed.defs.push(def);
+            continue;
         }
+        let mut class = GdClassInfo {
+            file: parsed.rel.clone(),
+            name: def.symbol.clone(),
+            line: def.line,
+            extends_ref: None,
+        };
+        parsed.defs.push(def);
+        let mut body = node.child_by_field_name("body");
+        for child in node.named_children(&mut node.walk()) {
+            match child.kind() {
+                "extends_statement" => class.extends_ref = extract_extends_target(child, source),
+                "body" | "class_body" if body.is_none() => body = Some(child),
+                _ => {}
+            }
+        }
+        if let Some(body) = body {
+            walk_gd_class_items(body, source, Some(&class.name), parsed);
+        }
+        parsed.classes.push(class);
+    }
+    if owner.is_none() {
+        parsed.classes.push(GdClassInfo {
+            file: parsed.rel.clone(),
+            name: label,
+            line: extends.as_ref().map_or(class_line, |(_, line)| *line),
+            extends_ref: extends.map(|(base, _)| base),
+        });
     }
 }
 
 fn parse_gd_script(rel: &str, source: &str) -> ParsedGdScript {
-    let file_stem = Path::new(rel)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(rel);
     let mut parsed = ParsedGdScript {
         rel: rel.to_string(),
         is_test: is_gd_test_rel(rel),
         global_class_name: None,
-        file_extends: None,
         preloads: Vec::new(),
         defs: Vec::new(),
         classes: Vec::new(),
         calls: Vec::new(),
     };
-    let Some(tree) = parse_tree(GrammarId::Gdscript, source) else {
-        return parsed;
-    };
-    let mut top_members = HashMap::new();
-    walk_gd_class_items(
-        tree.root_node(),
-        rel,
-        source,
-        None,
-        file_stem,
-        &mut parsed,
-        &mut top_members,
-    );
-    let (cls_name, cls_line) = parsed
-        .global_class_name
-        .clone()
-        .unwrap_or_else(|| (file_stem.to_string(), 1));
-    let ext_ref = parsed.file_extends.as_ref().map(|(e, _)| e.clone());
-    let ext_line = parsed
-        .file_extends
-        .as_ref()
-        .map(|(_, l)| *l)
-        .unwrap_or(cls_line);
-    parsed.classes.push(GdClassInfo {
-        file: rel.to_string(),
-        name: cls_name,
-        line: ext_line,
-        extends_ref: ext_ref,
-    });
+    if let Some(tree) = parse_tree(GrammarId::Gdscript, source) {
+        walk_gd_class_items(tree.root_node(), source, None, &mut parsed);
+    }
     parsed
 }
 
@@ -769,9 +578,7 @@ fn parse_project_godot_autoloads(content: &str) -> Vec<(String, String)> {
             in_autoload = line[1..line.len() - 1].trim() == "autoload";
             continue;
         }
-        if in_autoload
-            && let Some((k, v)) = line.split_once('=')
-        {
+        if in_autoload && let Some((k, v)) = line.split_once('=') {
             let name = k.trim();
             if let Some(unquoted) = unquote_gd_string(v.trim()) {
                 let clean_path = unquoted.strip_prefix('*').unwrap_or(&unquoted);
@@ -784,602 +591,325 @@ fn parse_project_godot_autoloads(content: &str) -> Vec<(String, String)> {
     out
 }
 
-fn nearest_project_dir<'a>(rel: &str, project_dirs: &'a [String]) -> &'a str {
-    for dir in project_dirs {
-        if dir.is_empty() {
-            return "";
+fn nearest_project_dir<'a>(mut rel: &'a str, projects: &HashSet<&str>) -> &'a str {
+    while let Some((parent, _)) = rel.rsplit_once('/') {
+        if projects.contains(parent) {
+            return parent;
         }
-        if rel.starts_with(dir) && rel.as_bytes().get(dir.len()) == Some(&b'/') {
-            return dir.as_str();
-        }
+        rel = parent;
     }
     ""
 }
 
-fn resolve_godot_path(
+fn resolve_godot_path<'a>(
     from_rel: &str,
     raw_path: &str,
-    project_dirs: &[String],
-    known_files: &HashSet<String>,
-) -> Option<String> {
+    project_dirs: &HashSet<&str>,
+    known_files: &HashSet<&'a str>,
+) -> Option<&'a str> {
     let cand = if let Some(sub) = raw_path.strip_prefix("res://") {
-        let proj_dir = nearest_project_dir(from_rel, project_dirs);
-        if proj_dir.is_empty() {
-            sub.trim_start_matches('/').to_string()
-        } else {
-            format!("{proj_dir}/{}", sub.trim_start_matches('/'))
-        }
+        join_source_path(
+            nearest_project_dir(from_rel, project_dirs),
+            sub.trim_start_matches('/'),
+        )?
     } else {
-        let parent = Path::new(from_rel)
-            .parent()
-            .and_then(|p| p.to_str())
-            .unwrap_or("");
-        let joined = if parent.is_empty() {
-            raw_path.to_string()
-        } else {
-            format!("{parent}/{raw_path}")
-        };
-        let mut parts = Vec::new();
-        for seg in joined.split('/') {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    parts.pop();
-                }
-                other => parts.push(other),
-            }
-        }
-        parts.join("/")
+        relative_source_path(from_rel, raw_path)?
     };
-    known_files.contains(&cand).then_some(cand)
+    known_files.get(cand.as_str()).copied()
 }
 
 pub fn index_gdscript_worktree(root: &Path, worktree_id: &str) -> Result<SemanticIndexSnapshot> {
-    crate::semantic_rust::run_on_semantic_pool(|| index_gdscript_worktree_inner(root, worktree_id))
+    static CACHE: LazyLock<SemanticParsedFileCache<ParsedGdAsset>> =
+        LazyLock::new(SemanticParsedFileCache::default);
+    LANGUAGE.index(root, worktree_id, &CACHE, parse_gd_asset, resolve)
 }
 
-fn gd_parsed_file_cache() -> &'static SemanticParsedFileCache<ParsedGdAsset> {
-    static CACHE: OnceLock<SemanticParsedFileCache<ParsedGdAsset>> = OnceLock::new();
-    CACHE.get_or_init(SemanticParsedFileCache::default)
-}
-
-fn index_gdscript_worktree_inner(root: &Path, worktree_id: &str) -> Result<SemanticIndexSnapshot> {
-    let (canon_root, walked, config_hash, tree_stamp) = get_or_compute_lang_stamps(
-        root,
-        GDSCRIPT_SEMANTIC_ANALYZER_VERSION,
-        StampLookupMode::FullIndex,
-        is_gdscript_source,
-        is_gdscript_config,
-    );
-    let parsed_assets = load_or_parse_sources(
-        gd_parsed_file_cache(),
-        &canon_root,
-        &walked,
-        is_gdscript_source,
-        parse_gd_asset,
-    );
-    if parsed_assets.is_empty() {
-        return Ok(SemanticIndexSnapshot {
-            worktree_id: worktree_id.into(),
-            lang: "gdscript".into(),
-            config_hash,
-            tree_stamp,
-            edges: vec![],
-            exports: vec![],
-        });
+impl GdDef {
+    fn site(&self) -> (&str, &str, usize) {
+        (&self.file, &self.symbol, self.line)
     }
+}
 
-    let mut project_dirs: Vec<String> = walked
+fn resolve<'a>(
+    canon_root: &Path,
+    walked: &'a [WalkedFileEntry],
+    parsed_assets: &'a [Arc<ParsedGdAsset>],
+) -> Result<SyntaxGraph> {
+    type Site<'s> = (&'s str, &'s str, usize);
+    let mut graph = SyntaxGraph::default();
+    let files: HashSet<_> = walked.iter().map(|e| e.rel_path.as_str()).collect();
+    let projects: HashSet<_> = files
         .iter()
-        .filter_map(|e| {
-            let r = e.rel_path.replace('\\', "/");
-            if r == "project.godot" {
-                Some(String::new())
+        .filter_map(|path| {
+            if *path == "project.godot" {
+                Some("")
             } else {
-                r.strip_suffix("/project.godot").map(str::to_string)
+                path.strip_suffix("/project.godot")
             }
         })
         .collect();
-    // Longest prefix first so nested Godot subprojects bind to their nearest `project.godot`.
-    project_dirs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    project_dirs.dedup();
-
-    let mut known_files: HashSet<String> = walked
-        .iter()
-        .map(|e| e.rel_path.replace('\\', "/"))
-        .collect();
-    for a in &parsed_assets {
-        match a.as_ref() {
-            ParsedGdAsset::Script(s) => {
-                known_files.insert(s.rel.clone());
-            }
-            ParsedGdAsset::Scene(sc) => {
-                known_files.insert(sc.rel.clone());
-            }
-        }
-    }
-
-    // Autoload singletons from `project.godot`: `(proj_dir, singleton_name) -> target_gd_rel`.
-    let mut autoloads: HashMap<(String, String), String> = HashMap::new();
-    for dir in &project_dirs {
-        let cfg_rel = if dir.is_empty() {
-            "project.godot".to_string()
+    let path_for = |from: &str, raw: &str| resolve_godot_path(from, raw, &projects, &files);
+    let mut autoloads = HashMap::new();
+    for &dir in &projects {
+        let config = if dir.is_empty() {
+            "project.godot".to_owned()
         } else {
             format!("{dir}/project.godot")
         };
-        if let Ok(text) = fs::read_to_string(canon_root.join(&cfg_rel)) {
-            for (name, raw_target) in parse_project_godot_autoloads(&text) {
-                if let Some(target_rel) =
-                    resolve_godot_path(&cfg_rel, &raw_target, &project_dirs, &known_files)
-                {
-                    autoloads.insert((dir.clone(), name), target_rel);
-                }
-            }
-        }
+        let text = read_config(&canon_root.join(&config))?;
+        let entries: HashMap<_, _> = parse_project_godot_autoloads(&text)
+            .into_iter()
+            .filter_map(|(name, raw)| Some((name, path_for(&config, &raw)?)))
+            .collect();
+        autoloads.insert(dir, entries);
     }
 
-    let mut global_classes: HashMap<String, (String, String, usize)> = HashMap::new();
-    let mut file_primary_class: HashMap<String, (String, usize)> = HashMap::new();
-    let mut file_defs: HashMap<(String, String), &GdDef> = HashMap::new();
-    let mut class_methods: HashMap<(String, String), Vec<&GdDef>> = HashMap::new();
-    let mut scripts: Vec<&ParsedGdScript> = Vec::new();
-    let mut scenes: Vec<&ParsedTscnScene> = Vec::new();
-    let mut exports = Vec::new();
-
-    for asset in &parsed_assets {
-        match asset.as_ref() {
-            ParsedGdAsset::Script(s) => {
-                scripts.push(s);
-                let stem = Path::new(&s.rel)
+    let mut scripts = Vec::new();
+    let mut scenes = Vec::new();
+    let mut primary = HashMap::new();
+    let mut globals = HashMap::new();
+    let mut file_defs = HashMap::new();
+    let mut methods: HashMap<_, HashMap<_, &GdDef>> = HashMap::new();
+    for asset in parsed_assets {
+        let script = match asset.as_ref() {
+            ParsedGdAsset::Script(s) => s,
+            ParsedGdAsset::Scene(scene) => {
+                scenes.push(scene);
+                continue;
+            }
+        };
+        let file = script.rel.as_str();
+        scripts.push(script);
+        let class = if let Some((name, line)) = &script.global_class_name {
+            globals.insert(name.as_str(), (file, name.as_str(), *line));
+            (name.as_str(), *line)
+        } else {
+            (
+                Path::new(file)
                     .file_stem()
-                    .and_then(|st| st.to_str())
-                    .unwrap_or(&s.rel)
-                    .to_string();
-                if let Some((ref cname, cline)) = s.global_class_name {
-                    global_classes
-                        .insert(cname.clone(), (s.rel.clone(), cname.clone(), cline));
-                    file_primary_class.insert(s.rel.clone(), (cname.clone(), cline));
-                } else {
-                    file_primary_class.insert(s.rel.clone(), (stem, 1));
-                }
-                for d in &s.defs {
-                    file_defs.insert((s.rel.clone(), d.symbol.clone()), d);
-                    if d.kind == "func"
-                        && let Some(ref owner) = d.owner_class
-                    {
-                        class_methods
-                            .entry((s.rel.clone(), owner.clone()))
-                            .or_default()
-                            .push(d);
-                    }
-                    if !s.is_test {
-                        exports.push(make_export_sig(
-                            &d.file,
-                            &d.symbol,
-                            &d.kind,
-                            d.signature.clone(),
-                            d.line,
-                        ));
-                    }
-                }
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(file),
+                1,
+            )
+        };
+        primary.insert(file, class);
+        for d in &script.defs {
+            file_defs.insert((file, d.symbol.as_str()), d);
+            if d.kind == "func"
+                && let Some(owner) = d.owner_class.as_deref()
+            {
+                methods
+                    .entry((file, owner))
+                    .or_default()
+                    .insert(d.bare_name.as_str(), d);
             }
-            ParsedGdAsset::Scene(sc) => scenes.push(sc),
+            if !script.is_test {
+                graph.export(file, &d.symbol, &d.kind, &d.signature, d.line);
+            }
         }
     }
 
-    let resolve_type_or_path = |from_rel: &str,
-                                raw_ref: &str,
-                                local_preloads: &HashMap<String, String>|
-     -> Option<(String, String, usize)> {
-        if raw_ref.contains('/') || raw_ref.ends_with(".gd") || raw_ref.ends_with(".tscn") {
-            let tf = resolve_godot_path(from_rel, raw_ref, &project_dirs, &known_files)?;
-            let (sym, line) = file_primary_class
-                .get(&tf)
-                .cloned()
-                .unwrap_or_else(|| (tf.clone(), 1));
-            return Some((tf, sym, line));
+    let file_site = |file: &'a str, fallback: &'a str| {
+        let (symbol, line) = primary.get(file).copied().unwrap_or((fallback, 1));
+        (file, symbol, line)
+    };
+    let resolve_type =
+        |from: &str, raw: &'a str, aliases: &HashMap<&str, &'a str>| -> Option<Site<'a>> {
+            if raw.contains('/') || raw.ends_with(".gd") || raw.ends_with(".tscn") {
+                let file = path_for(from, raw)?;
+                return Some(file_site(file, file));
+            }
+            if let Some(&file) = aliases.get(raw) {
+                return Some(file_site(file, file));
+            }
+            if let Some(&site) = globals.get(raw) {
+                return Some(site);
+            }
+            let project = nearest_project_dir(from, &projects);
+            let file = autoloads.get(project)?.get(raw)?;
+            Some(file_site(file, raw))
+        };
+
+    // Resolve imports and inheritance before any calls, including forward references.
+    let mut bases = HashMap::new();
+    let mut script_aliases = Vec::with_capacity(scripts.len());
+    for script in &scripts {
+        let file = script.rel.as_str();
+        let mut aliases = HashMap::new();
+        for p in &script.preloads {
+            let Some(target) = path_for(file, &p.raw_path) else {
+                continue;
+            };
+            if let Some(alias) = p.alias.as_deref() {
+                aliases.insert(alias, target);
+            }
+            graph.link(
+                (file, p.alias.as_deref().unwrap_or(primary[file].0), p.line),
+                file_site(target, target),
+                EdgeKind::Imports,
+                EdgeSource::SyntaxInferred,
+                format!("gd_preload:{}", p.raw_path),
+            );
         }
-        if let Some(tf) = local_preloads.get(raw_ref) {
-            let (sym, line) = file_primary_class
-                .get(tf)
-                .cloned()
-                .unwrap_or_else(|| (tf.clone(), 1));
-            return Some((tf.clone(), sym, line));
+        for class in &script.classes {
+            let Some(raw) = class.extends_ref.as_deref() else {
+                continue;
+            };
+            let base = file_defs
+                .get(&(file, raw))
+                .filter(|d| d.kind == "class" && d.symbol != class.name)
+                .map(|d| d.site())
+                .or_else(|| resolve_type(file, raw, &aliases));
+            let Some((parent_file, parent, line)) = base else {
+                continue;
+            };
+            let key = (file, class.name.as_str());
+            bases.insert(key, (parent_file, parent));
+            graph.link(
+                (&class.file, &class.name, class.line),
+                (parent_file, parent, line),
+                EdgeKind::ImplementsTrait,
+                EdgeSource::DynamicCandidate,
+                format!("gd_extends:{}->{parent}", class.name),
+            );
+            if let (Some(children), Some(parents)) =
+                (methods.get(&key), methods.get(&(parent_file, parent)))
+            {
+                for (name, child) in children {
+                    if let Some(overridden) = parents.get(name) {
+                        graph.link(
+                            child.site(),
+                            overridden.site(),
+                            EdgeKind::ImplementsTrait,
+                            EdgeSource::DynamicCandidate,
+                            format!("gd_override:{}->{}", child.symbol, overridden.symbol),
+                        );
+                    }
+                }
+            }
         }
-        if let Some(hit) = global_classes.get(raw_ref) {
-            return Some(hit.clone());
-        }
-        let proj_dir = nearest_project_dir(from_rel, &project_dirs).to_string();
-        if let Some(tf) = autoloads.get(&(proj_dir, raw_ref.to_string())) {
-            let (sym, line) = file_primary_class
-                .get(tf)
-                .cloned()
-                .unwrap_or_else(|| (raw_ref.to_string(), 1));
-            return Some((tf.clone(), sym, line));
+        script_aliases.push(aliases);
+    }
+
+    let top_level = |file: &str, name: &str| {
+        file_defs
+            .get(&(file, name))
+            .copied()
+            .filter(|d| d.kind == "func")
+    };
+    let own_method =
+        |file: &str, class: &str, name: &str| methods.get(&(file, class))?.get(name).copied();
+    let method_in_file = |file: &str, class: &str, name: &str| {
+        own_method(file, class, name).or_else(|| top_level(file, name))
+    };
+    let inherited = |file: &str, class: &str, name: &str| {
+        let mut next = bases.get(&(file, class));
+        let mut seen = HashSet::new();
+        while let Some(&(path, owner)) = next {
+            if !seen.insert((path, owner)) {
+                break;
+            }
+            if let Some(method) = method_in_file(path, owner, name) {
+                return Some((owner, method));
+            }
+            next = bases.get(&(path, owner));
         }
         None
     };
-
-    let lookup_method_in_file = |target_file: &str,
-                                 target_class: &str,
-                                 method: &str|
-     -> Option<&GdDef> {
-        file_defs
-            .get(&(target_file.to_string(), format!("{target_class}::{method}")))
-            .copied()
-            .filter(|d| d.kind == "func")
-            .or_else(|| {
-                file_defs
-                    .get(&(target_file.to_string(), method.to_string()))
-                    .copied()
-                    .filter(|d| d.kind == "func")
-            })
-    };
-
-    let lookup_class_own_method = |target_file: &str,
-                                   target_class: &str,
-                                   file_cls_name: &str,
-                                   method: &str|
-     -> Option<&GdDef> {
-        file_defs
-            .get(&(target_file.to_string(), format!("{target_class}::{method}")))
-            .copied()
-            .filter(|d| d.kind == "func")
-            .or_else(|| {
-                (target_class == file_cls_name)
-                    .then(|| {
-                        file_defs
-                            .get(&(target_file.to_string(), method.to_string()))
-                            .copied()
-                            .filter(|d| d.kind == "func")
-                    })
-                    .flatten()
-            })
-    };
-
-    let mut edges: Vec<SemanticEdge> = Vec::new();
-    let mut push_edge = |from_file: &str,
-                         from_symbol: &str,
-                         from_line: usize,
-                         to_file: &str,
-                         to_symbol: &str,
-                         to_line: usize,
-                         kind: EdgeKind,
-                         source: EdgeSource,
-                         detail: String| {
-        if from_file == to_file && from_symbol == to_symbol {
-            return;
-        }
-        edges.push(SemanticEdge {
-            from_file: from_file.to_string(),
-            from_symbol: from_symbol.to_string(),
-            from_line,
-            to_file: to_file.to_string(),
-            to_symbol: to_symbol.to_string(),
-            to_line,
-            kind,
-            source,
-            detail,
-        });
-    };
-
-    let mut local_preloads_by_file: HashMap<String, HashMap<String, String>> = HashMap::new();
-    let mut all_resolved_bases: HashMap<(String, String), (String, String, usize)> = HashMap::new();
-
-    // Pass 1: resolve preloads, base classes, and overrides across all scripts before call resolution.
-    for s in &scripts {
-        let (file_cls, _) = file_primary_class
-            .get(&s.rel)
-            .cloned()
-            .unwrap_or_else(|| (s.rel.clone(), 1));
-        let mut local_preloads: HashMap<String, String> = HashMap::new();
-        for p in &s.preloads {
-            if let Some(tf) = resolve_godot_path(&s.rel, &p.raw_path, &project_dirs, &known_files) {
-                if let Some(ref alias) = p.alias {
-                    local_preloads.insert(alias.clone(), tf.clone());
-                }
-                let (tsym, tline) = file_primary_class
-                    .get(&tf)
-                    .cloned()
-                    .unwrap_or_else(|| (tf.clone(), 1));
-                push_edge(
-                    &s.rel,
-                    p.alias.as_deref().unwrap_or(&file_cls),
-                    p.line,
-                    &tf,
-                    &tsym,
-                    tline,
-                    EdgeKind::Imports,
-                    EdgeSource::SyntaxInferred,
-                    format!("gd_preload:{}", p.raw_path),
-                );
-            }
-        }
-
-        for ci in &s.classes {
-            let Some(ref ext_raw) = ci.extends_ref else {
-                continue;
-            };
-            let resolved_base = file_defs
-                .get(&(s.rel.clone(), ext_raw.clone()))
-                .copied()
-                .filter(|d| d.kind == "class" && d.symbol != ci.name)
-                .map(|d| (d.file.clone(), d.symbol.clone(), d.line))
-                .or_else(|| resolve_type_or_path(&s.rel, ext_raw, &local_preloads));
-            let Some((bf, bs, bl)) = resolved_base else {
-                continue;
-            };
-            all_resolved_bases.insert(
-                (ci.file.clone(), ci.name.clone()),
-                (bf.clone(), bs.clone(), bl),
-            );
-            push_edge(
-                &ci.file,
-                &ci.name,
-                ci.line,
-                &bf,
-                &bs,
-                bl,
-                EdgeKind::ImplementsTrait,
-                EdgeSource::DynamicCandidate,
-                format!("gd_extends:{}->{bs}", ci.name),
-            );
-            if let (Some(sub_ms), Some(base_ms)) = (
-                class_methods.get(&(ci.file.clone(), ci.name.clone())),
-                class_methods.get(&(bf.clone(), bs.clone())),
-            ) {
-                for sm in sub_ms {
-                    if let Some(bm) = base_ms.iter().find(|bm| bm.bare_name == sm.bare_name) {
-                        push_edge(
-                            &sm.file,
-                            &sm.symbol,
-                            sm.line,
-                            &bm.file,
-                            &bm.symbol,
-                            bm.line,
-                            EdgeKind::ImplementsTrait,
-                            EdgeSource::DynamicCandidate,
-                            format!("gd_override:{}->{}", sm.symbol, bm.symbol),
-                        );
-                    }
-                }
-            }
-        }
-
-        local_preloads_by_file.insert(s.rel.clone(), local_preloads);
-    }
-
-    let lookup_inherited_method =
-        |start_file: &str, start_class: &str, method: &str| -> Option<(String, &GdDef)> {
-            let mut cur_file = start_file.to_string();
-            let mut cur_class = start_class.to_string();
-            for _ in 0..8 {
-                let (bf, bs, _) = all_resolved_bases.get(&(cur_file, cur_class))?;
-                let base_file_cls = file_primary_class
-                    .get(bf)
-                    .map(|(c, _)| c.as_str())
-                    .unwrap_or(bf.as_str());
-                if let Some(md) = lookup_class_own_method(bf, bs, base_file_cls, method)
-                    .or_else(|| lookup_method_in_file(bf, bs, method))
-                {
-                    return Some((bs.clone(), md));
-                }
-                cur_file = bf.clone();
-                cur_class = bs.clone();
-            }
-            None
-        };
-
-    // Pass 2: resolve method/function calls using both same-script defs and cross-script inheritance.
-    let empty_preloads: HashMap<String, String> = HashMap::new();
-    for s in &scripts {
-        let (file_cls, _) = file_primary_class
-            .get(&s.rel)
-            .cloned()
-            .unwrap_or_else(|| (s.rel.clone(), 1));
-        let local_preloads = local_preloads_by_file
-            .get(&s.rel)
-            .unwrap_or(&empty_preloads);
-
-        for call in &s.calls {
-            match call.receiver.as_deref() {
-                Some("super") => {
-                    if let Some(ref enc) = call.enclosing_class
-                        && let Some((bs, md)) = lookup_inherited_method(&s.rel, enc, &call.method)
-                    {
-                        push_edge(
-                            &s.rel,
-                            &call.from_symbol,
-                            call.line,
-                            &md.file,
-                            &md.symbol,
-                            md.line,
-                            EdgeKind::Calls,
-                            EdgeSource::SyntaxInferred,
-                            format!("gd_super_call:{bs}.{}", call.method),
-                        );
-                    }
-                }
+    for (script, aliases) in scripts.into_iter().zip(script_aliases) {
+        let file = script.rel.as_str();
+        for call in &script.calls {
+            let name = call.method.as_str();
+            let class = call.enclosing_class.as_deref().unwrap_or(primary[file].0);
+            let resolved = match call.receiver.as_deref() {
+                Some("super") => inherited(file, class, name).map(|(owner, method)| {
+                    (method.site(), format!("gd_super_call:{owner}.{name}"))
+                }),
                 None | Some("self") => {
-                    // Resolve current class / script local method first, then inherited base methods,
-                    // then (for unqualified calls inside inner classes) outer script top-level funcs.
-                    let local_md = match call.enclosing_class.as_deref() {
-                        Some(enc) => lookup_class_own_method(&s.rel, enc, &file_cls, &call.method),
-                        None => file_defs
-                            .get(&(s.rel.clone(), call.method.clone()))
-                            .copied()
-                            .filter(|d| d.kind == "func"),
-                    };
-                    if let Some(md) = local_md {
-                        push_edge(
-                            &s.rel,
-                            &call.from_symbol,
-                            call.line,
-                            &md.file,
-                            &md.symbol,
-                            md.line,
-                            EdgeKind::Calls,
-                            EdgeSource::SyntaxInferred,
-                            format!("gd_local_call:{}", md.symbol),
-                        );
-                    } else if let Some(ref enc) = call.enclosing_class
-                        && let Some((bs, md)) = lookup_inherited_method(&s.rel, enc, &call.method)
-                    {
-                        push_edge(
-                            &s.rel,
-                            &call.from_symbol,
-                            call.line,
-                            &md.file,
-                            &md.symbol,
-                            md.line,
-                            EdgeKind::Calls,
-                            EdgeSource::SyntaxInferred,
-                            format!("gd_inherited_call:{bs}.{}", call.method),
-                        );
-                    } else if call.receiver.is_none()
-                        && let Some(md) = file_defs
-                            .get(&(s.rel.clone(), call.method.clone()))
-                            .copied()
-                            .filter(|d| d.kind == "func")
-                    {
-                        push_edge(
-                            &s.rel,
-                            &call.from_symbol,
-                            call.line,
-                            &md.file,
-                            &md.symbol,
-                            md.line,
-                            EdgeKind::Calls,
-                            EdgeSource::SyntaxInferred,
-                            format!("gd_local_call:{}", md.symbol),
-                        );
+                    let local = |d: &GdDef| format!("gd_local_call:{}", d.symbol);
+                    if let Some(d) = own_method(file, class, name) {
+                        Some((d.site(), local(d)))
+                    } else if let Some((owner, d)) = inherited(file, class, name) {
+                        Some((d.site(), format!("gd_inherited_call:{owner}.{name}")))
+                    } else if call.receiver.is_none() {
+                        top_level(file, name).map(|d| (d.site(), local(d)))
+                    } else {
+                        None
                     }
                 }
-                Some(recv) => {
-                    let target_cls = call
+                Some(receiver) => {
+                    let target = call
                         .local_type
                         .as_deref()
-                        .and_then(|ty| resolve_type_or_path(&s.rel, ty, local_preloads))
-                        .or_else(|| resolve_type_or_path(&s.rel, recv, local_preloads));
-                    if let Some((tf, tcls, tline)) = target_cls {
-                        if let Some(md) = lookup_method_in_file(&tf, &tcls, &call.method) {
-                            push_edge(
-                                &s.rel,
-                                &call.from_symbol,
-                                call.line,
-                                &md.file,
-                                &md.symbol,
-                                md.line,
-                                EdgeKind::Calls,
-                                EdgeSource::SyntaxInferred,
-                                format!("gd_method_call:{tcls}.{}", call.method),
-                            );
-                        } else if let Some((bs, md)) =
-                            lookup_inherited_method(&tf, &tcls, &call.method)
-                        {
-                            push_edge(
-                                &s.rel,
-                                &call.from_symbol,
-                                call.line,
-                                &md.file,
-                                &md.symbol,
-                                md.line,
-                                EdgeKind::Calls,
-                                EdgeSource::SyntaxInferred,
-                                format!("gd_method_call:{bs}.{}", call.method),
-                            );
-                        } else if matches!(call.method.as_str(), "new" | "instantiate") {
-                            push_edge(
-                                &s.rel,
-                                &call.from_symbol,
-                                call.line,
-                                &tf,
-                                &tcls,
-                                tline,
-                                EdgeKind::Calls,
-                                EdgeSource::SyntaxInferred,
-                                format!("gd_instantiate:{tcls}.{}", call.method),
-                            );
-                        }
+                        .and_then(|ty| resolve_type(file, ty, &aliases))
+                        .or_else(|| resolve_type(file, receiver, &aliases));
+                    let Some((path, ty, line)) = target else {
+                        continue;
+                    };
+                    if let Some((owner, method)) = method_in_file(path, ty, name)
+                        .map(|m| (ty, m))
+                        .or_else(|| inherited(path, ty, name))
+                    {
+                        Some((method.site(), format!("gd_method_call:{owner}.{name}")))
+                    } else if matches!(name, "new" | "instantiate") {
+                        Some(((path, ty, line), format!("gd_instantiate:{ty}.{name}")))
+                    } else {
+                        None
                     }
                 }
-            }
-        }
-    }
-
-    for sc in &scenes {
-        let scene_sym = Path::new(&sc.rel)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&sc.rel);
-        for sr in &sc.scripts {
-            if let Some(tf) = resolve_godot_path(&sc.rel, &sr.raw_path, &project_dirs, &known_files)
-            {
-                let (tsym, tline) = file_primary_class
-                    .get(&tf)
-                    .cloned()
-                    .unwrap_or_else(|| (tf.clone(), 1));
-                push_edge(
-                    &sc.rel,
-                    scene_sym,
-                    sr.line,
-                    &tf,
-                    &tsym,
-                    tline,
-                    EdgeKind::References,
+            };
+            if let Some((target, detail)) = resolved {
+                graph.link(
+                    (file, &call.from_symbol, call.line),
+                    target,
+                    EdgeKind::Calls,
                     EdgeSource::SyntaxInferred,
-                    format!("tscn_script:{}", sr.raw_path),
+                    detail,
                 );
             }
         }
-        for conn in &sc.connections {
-            let Some(ref raw_script) = conn.to_script_raw else {
-                continue;
-            };
-            let Some(tf) = resolve_godot_path(&sc.rel, raw_script, &project_dirs, &known_files)
+    }
+    for scene in scenes {
+        let scene_sym = Path::new(&scene.rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&scene.rel);
+        for script in &scene.scripts {
+            if let Some(file) = path_for(&scene.rel, &script.raw_path) {
+                graph.link(
+                    (&scene.rel, scene_sym, script.line),
+                    file_site(file, file),
+                    EdgeKind::References,
+                    EdgeSource::SyntaxInferred,
+                    format!("tscn_script:{}", script.raw_path),
+                );
+            }
+        }
+        for conn in &scene.connections {
+            let Some(file) = conn
+                .to_script_raw
+                .as_deref()
+                .and_then(|raw| path_for(&scene.rel, raw))
             else {
                 continue;
             };
-            let (tcls, tline) = file_primary_class
-                .get(&tf)
-                .cloned()
-                .unwrap_or_else(|| (tf.clone(), 1));
-            if let Some(md) = lookup_method_in_file(&tf, &tcls, &conn.method) {
-                push_edge(
-                    &sc.rel,
-                    scene_sym,
-                    conn.line,
-                    &md.file,
-                    &md.symbol,
-                    md.line,
-                    EdgeKind::Calls,
-                    EdgeSource::DynamicCandidate,
-                    format!("tscn_signal:{}->{}", conn.signal, conn.method),
-                );
-            } else {
-                push_edge(
-                    &sc.rel,
-                    scene_sym,
-                    conn.line,
-                    &tf,
-                    &conn.method,
-                    tline,
-                    EdgeKind::Calls,
-                    EdgeSource::DynamicCandidate,
-                    format!("tscn_signal:{}->{}", conn.signal, conn.method),
-                );
-            }
+            let (_, class, line) = file_site(file, file);
+            let target = method_in_file(file, class, &conn.method)
+                .map_or((file, conn.method.as_str(), line), GdDef::site);
+            graph.link(
+                (&scene.rel, scene_sym, conn.line),
+                target,
+                EdgeKind::Calls,
+                EdgeSource::DynamicCandidate,
+                format!("tscn_signal:{}->{}", conn.signal, conn.method),
+            );
         }
     }
 
-    Ok(SemanticIndexSnapshot {
-        worktree_id: worktree_id.into(),
-        lang: "gdscript".into(),
-        config_hash,
-        tree_stamp,
-        edges: dedup_edges(edges),
-        exports: dedup_exports(exports),
-    })
+    graph
+        .edges
+        .retain(|e| e.from_file != e.to_file || e.from_symbol != e.to_symbol);
+    Ok(graph)
 }
 
 #[cfg(test)]
@@ -1388,42 +918,69 @@ mod tests {
     use crate::impact::{ImpactInput, analyze_impact};
     use crate::search::execute_explore;
     use crate::slice::backward_slice;
-    use olem_proto::{ExploreQuery, ExploreRequest, ExploreResultItem};
+    use crate::test_project::write_file;
+    use olem_proto::{ExploreQuery, ExploreRequest, ExploreResultItem, SemanticEdge};
+    use std::fs;
+
+    #[test]
+    fn inherited_calls_cross_long_chains_without_following_cycles_forever() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("base.gd"), "class_name Root\nfunc ping(): pass\n").unwrap();
+        let mut owner = String::from("Root");
+        for i in 0..10 {
+            let code = format!("extends {owner}\nclass_name Level{i}\n");
+            fs::write(root.join(format!("level{i}.gd")), code).unwrap();
+            owner = format!("Level{i}");
+        }
+        write_file(
+            root.join("caller.gd"),
+            "extends Level9\nfunc start():\n    super.ping()\n",
+        );
+        write_file(
+            root.join("left.gd"),
+            "extends Right\nclass_name Left\nfunc broken():\n    absent()\n",
+        );
+        write_file(root.join("right.gd"), "extends Left\nclass_name Right\n");
+        let index = index_gdscript_worktree(root, "deep").unwrap();
+        let calls: Vec<_> = index
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::Calls)
+            .map(|edge| {
+                (
+                    edge.from_file.as_str(),
+                    edge.to_file.as_str(),
+                    edge.to_symbol.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(calls, [("caller.gd", "base.gd", "ping")]);
+    }
 
     #[test]
     fn gdscript_semantic_graph_autoload_extends_preload_and_tscn_signals_work() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
 
-        fs::write(
+        write_file(
             root.join("project.godot"),
             "[application]\nconfig/name=\"Demo\"\n\n[autoload]\nEvents=\"*res://autoload/events.gd\"\n",
-        )
-        .unwrap();
-        fs::create_dir_all(root.join("autoload")).unwrap();
-        fs::create_dir_all(root.join("actors")).unwrap();
-        fs::create_dir_all(root.join("items")).unwrap();
-        fs::create_dir_all(root.join("ui")).unwrap();
-        fs::create_dir_all(root.join("test")).unwrap();
-        fs::create_dir_all(root.join("addons/gut")).unwrap();
-        fs::write(root.join("addons/gut/gut_cmdln.gd"), "extends SceneTree\n").unwrap();
-
-        fs::write(
+        );
+        write_file(root.join("addons/gut/gut_cmdln.gd"), "extends SceneTree\n");
+        write_file(
             root.join("autoload/events.gd"),
             "extends Node\n\nfunc emit_score(points: int) -> void:\n\tpass\n",
-        )
-        .unwrap();
-        fs::write(
+        );
+        write_file(
             root.join("items/weapon.gd"),
             "class_name Weapon\nextends RefCounted\n\nfunc fire(power: int) -> int:\n\treturn power * 2\n",
-        )
-        .unwrap();
-        fs::write(
+        );
+        write_file(
             root.join("actors/base_actor.gd"),
             "class_name BaseActor\nextends Node2D\n\nfunc take_damage(amount: int) -> void:\n\tpass\n\nfunc heal(amount: int) -> void:\n\tpass\n",
-        )
-        .unwrap();
-        fs::write(
+        );
+        write_file(
             root.join("actors/player.gd"),
             r#"class_name Player
 extends BaseActor
@@ -1438,14 +995,12 @@ func take_damage(amount: int) -> void:
 	var extra := WeaponScript.new()
 	Events.emit_score(shots)
 "#,
-        )
-        .unwrap();
-        fs::write(
+        );
+        write_file(
             root.join("ui/menu.gd"),
             "extends Control\n\nfunc _on_start_pressed() -> void:\n\tEvents.emit_score(1)\n",
-        )
-        .unwrap();
-        fs::write(
+        );
+        write_file(
             root.join("ui/menu.tscn"),
             r#"[gd_scene load_steps=2 format=3]
 
@@ -1458,13 +1013,11 @@ script = ExtResource("1_menu")
 
 [connection signal="pressed" from="StartBtn" to="." method="_on_start_pressed"]
 "#,
-        )
-        .unwrap();
-        fs::write(
+        );
+        write_file(
             root.join("test/test_player.gd"),
             "extends Node\n\nfunc test_fire() -> void:\n\tvar w := Weapon.new()\n\tw.fire(5)\n",
-        )
-        .unwrap();
+        );
 
         let snap = index_gdscript_worktree(root, "wt-gd").unwrap();
         assert_eq!(snap.lang, "gdscript");
@@ -1537,7 +1090,9 @@ script = ExtResource("1_menu")
         })
         .unwrap();
         assert!(
-            impact.affected_tests.contains(&"test/test_player.gd".to_string()),
+            impact
+                .affected_tests
+                .contains(&"test/test_player.gd".to_string()),
             "expected GUT test in affected_tests, got {:?}",
             impact.affected_tests
         );
@@ -1585,7 +1140,11 @@ script = ExtResource("1_menu")
                 }
             )
         });
-        assert!(has_match, "expected AST match in {:?}", explore_resp.results);
+        assert!(
+            has_match,
+            "expected AST match in {:?}",
+            explore_resp.results
+        );
     }
 
     #[test]
@@ -1602,25 +1161,45 @@ func compute_damage(base_dmg: int = 10) -> int:
 "#;
         let sl = backward_slice("combat.gd", GrammarId::Gdscript, src, 9, Some("total")).unwrap();
         let kept_lines: Vec<usize> = sl.lines.iter().map(|l| l.line).collect();
-        assert!(kept_lines.contains(&3), "should include function signature: {kept_lines:?}");
-        assert!(kept_lines.contains(&4), "should include `var bonus := 5`: {kept_lines:?}");
+        assert!(
+            kept_lines.contains(&3),
+            "should include function signature: {kept_lines:?}"
+        );
+        assert!(
+            kept_lines.contains(&4),
+            "should include `var bonus := 5`: {kept_lines:?}"
+        );
         assert!(
             !kept_lines.contains(&5),
             "must exclude `var unrelated := 999`: {kept_lines:?}"
         );
-        assert!(kept_lines.contains(&6), "should include `var total`: {kept_lines:?}");
-        assert!(kept_lines.contains(&7), "should include `if total > 12`: {kept_lines:?}");
-        assert!(kept_lines.contains(&8), "should include `total += 3`: {kept_lines:?}");
-        assert!(kept_lines.contains(&9), "should include target `return total`: {kept_lines:?}");
+        assert!(
+            kept_lines.contains(&6),
+            "should include `var total`: {kept_lines:?}"
+        );
+        assert!(
+            kept_lines.contains(&7),
+            "should include `if total > 12`: {kept_lines:?}"
+        );
+        assert!(
+            kept_lines.contains(&8),
+            "should include `total += 3`: {kept_lines:?}"
+        );
+        assert!(
+            kept_lines.contains(&9),
+            "should include target `return total`: {kept_lines:?}"
+        );
     }
 
     #[test]
     fn gdscript_same_script_and_self_calls_populate_semantic_impact_chain() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        fs::write(root.join("project.godot"), "[application]\nconfig/name=\"LocalCalls\"\n")
-            .unwrap();
-        fs::write(
+        write_file(
+            root.join("project.godot"),
+            "[application]\nconfig/name=\"LocalCalls\"\n",
+        );
+        write_file(
             root.join("combat.gd"),
             r#"class_name Combat
 extends Node
@@ -1644,8 +1223,7 @@ class Inner:
 	func local_step() -> int:
 		return 3
 "#,
-        )
-        .unwrap();
+        );
 
         let snap = index_gdscript_worktree(root, "wt-gd-local").unwrap();
 
@@ -1723,15 +1301,15 @@ class Inner:
             .chain(impact.inferred_edges.iter())
             .collect();
         assert!(
-            all_sem_edges
-                .iter()
-                .any(|e| e.from_symbol == "caller" && e.to_symbol == "helper" && e.from_file == "combat.gd"),
+            all_sem_edges.iter().any(|e| e.from_symbol == "caller"
+                && e.to_symbol == "helper"
+                && e.from_file == "combat.gd"),
             "expected semantic 1-hop caller edge caller -> helper, got edges={all_sem_edges:?}"
         );
         assert!(
-            all_sem_edges
-                .iter()
-                .any(|e| e.from_symbol == "entry" && e.to_symbol == "caller" && e.from_file == "combat.gd"),
+            all_sem_edges.iter().any(|e| e.from_symbol == "entry"
+                && e.to_symbol == "caller"
+                && e.from_file == "combat.gd"),
             "expected semantic 2-hop upstream edge entry -> caller, got edges={all_sem_edges:?}"
         );
         assert!(

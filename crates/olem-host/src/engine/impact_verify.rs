@@ -1015,13 +1015,15 @@ impl OlemEngine {
                 built
             };
             analyze_impact_shared_with_csr(
-                &root_c,
-                &snapshots,
-                &prev_exports,
-                &symbols_c,
-                &paths_c,
-                line_opt,
-                var_opt.as_deref(),
+                olem_graph::ImpactInput {
+                    worktree_root: &root_c,
+                    snapshots: &snapshots,
+                    prev_exports: &prev_exports,
+                    symbols: &symbols_c,
+                    paths: &paths_c,
+                    line: line_opt,
+                    var: var_opt.as_deref(),
+                },
                 &csr,
             )
         })

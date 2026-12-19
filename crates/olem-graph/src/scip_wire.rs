@@ -1,3 +1,8 @@
+use anyhow::{Context, Result};
+use olem_proto::protobuf::{
+    Field::{Bytes, Number},
+    read_field, read_varint,
+};
 use olem_proto::{EdgeKind, EdgeSource, GrammarId, Lock, SemanticEdge};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -6,6 +11,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use crate::outline::extract_outline;
+use crate::semantic_common::{
+    empty_tree_stamp, optional_file, report_invalid_stamp, semantic_root,
+};
 
 pub const SCIP_ROLE_DEFINITION: i32 = 0x1;
 pub const SCIP_ROLE_IMPORT: i32 = 0x2;
@@ -58,319 +66,84 @@ pub struct ScipRelationship {
     pub is_type_definition: bool,
 }
 
-fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
-    let mut val = 0u64;
-    let mut shift = 0u32;
-    while *pos < buf.len() && shift < 64 {
-        let b = buf[*pos];
-        *pos += 1;
-        val |= ((b & 0x7f) as u64) << shift;
-        if (b & 0x80) == 0 {
-            return Some(val);
-        }
-        shift += 7;
-    }
-    None
-}
-
-fn skip_field(buf: &[u8], pos: &mut usize, wire: u64) -> bool {
-    match wire {
-        0 => read_varint(buf, pos).is_some(),
-        1 => {
-            if *pos + 8 <= buf.len() {
-                *pos += 8;
-                true
-            } else {
-                false
-            }
-        }
-        2 => {
-            let Some(len) = read_varint(buf, pos) else {
-                return false;
-            };
-            let len = len as usize;
-            if *pos + len <= buf.len() {
-                *pos += len;
-                true
-            } else {
-                false
-            }
-        }
-        5 if *pos + 4 <= buf.len() => {
-            *pos += 4;
-            true
-        }
-        _ => false,
-    }
-}
-
+// Direct callers can inspect complete documents before a broken record. On-disk
+// indexing uses decode_index_into directly and publishes only a complete index.
 pub fn decode_scip_index(buf: &[u8]) -> ScipIndex {
-    let mut out = ScipIndex::default();
-    let mut pos = 0;
-    while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
-            break;
-        };
-        let field = tag >> 3;
-        let wire = tag & 7;
-        if field == 2 && wire == 2 {
-            let Some(len) = read_varint(buf, &mut pos) else {
-                break;
-            };
-            let len = len as usize;
-            if pos + len > buf.len() {
-                break;
-            }
-            out.documents.push(decode_document(&buf[pos..pos + len]));
-            pos += len;
-        } else if !skip_field(buf, &mut pos, wire) {
-            break;
-        }
+    let mut index = ScipIndex::default();
+    if let Err(error) = decode_index_into(buf, &mut index) {
+        olem_proto::log_daemon_event("warn", "scip_decode_incomplete", &format!("{error:#}"));
     }
-    out
+    index
 }
 
-fn decode_document(buf: &[u8]) -> ScipDocument {
+fn decode_index_into(mut buf: &[u8], index: &mut ScipIndex) -> Result<()> {
+    while !buf.is_empty() {
+        if let (2, Bytes(doc)) = read_field(&mut buf)? {
+            index.documents.push(
+                decode_document(doc)
+                    .with_context(|| format!("document {}", index.documents.len() + 1))?,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn decode_document(mut buf: &[u8]) -> Result<ScipDocument> {
     let mut doc = ScipDocument::default();
-    let mut pos = 0;
-    while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
-            break;
-        };
-        let field = tag >> 3;
-        let wire = tag & 7;
-        match (field, wire) {
-            (1, 2) => {
-                if let Some(len) = read_varint(buf, &mut pos) {
-                    let len = len as usize;
-                    if pos + len <= buf.len() {
-                        doc.relative_path =
-                            String::from_utf8_lossy(&buf[pos..pos + len]).into_owned();
-                        pos += len;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            (2, 2) => {
-                if let Some(len) = read_varint(buf, &mut pos) {
-                    let len = len as usize;
-                    if pos + len <= buf.len() {
-                        doc.occurrences
-                            .push(decode_occurrence(&buf[pos..pos + len]));
-                        pos += len;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            (3, 2) => {
-                if let Some(len) = read_varint(buf, &mut pos) {
-                    let len = len as usize;
-                    if pos + len <= buf.len() {
-                        doc.symbols.push(decode_symbol_info(&buf[pos..pos + len]));
-                        pos += len;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            (4, 2) => {
-                if let Some(len) = read_varint(buf, &mut pos) {
-                    let len = len as usize;
-                    if pos + len <= buf.len() {
-                        doc.language = String::from_utf8_lossy(&buf[pos..pos + len]).into_owned();
-                        pos += len;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            _ => {
-                if !skip_field(buf, &mut pos, wire) {
-                    break;
-                }
-            }
+    while !buf.is_empty() {
+        match read_field(&mut buf)? {
+            (1, Bytes(path)) => doc.relative_path = std::str::from_utf8(path)?.to_owned(),
+            (2, Bytes(data)) => doc.occurrences.push(decode_occurrence(data)?),
+            (3, Bytes(data)) => doc.symbols.push(decode_symbol_info(data)?),
+            (4, Bytes(lang)) => doc.language = std::str::from_utf8(lang)?.to_owned(),
+            _ => {}
         }
     }
-    doc
+    Ok(doc)
 }
 
-fn decode_occurrence(buf: &[u8]) -> ScipOccurrence {
+fn decode_occurrence(mut buf: &[u8]) -> Result<ScipOccurrence> {
     let mut occ = ScipOccurrence::default();
-    let mut pos = 0;
-    while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
-            break;
-        };
-        let field = tag >> 3;
-        let wire = tag & 7;
-        match (field, wire) {
-            (1, 0) => {
-                if let Some(v) = read_varint(buf, &mut pos) {
-                    occ.range.push(v as i32);
-                } else {
-                    break;
+    while !buf.is_empty() {
+        match read_field(&mut buf)? {
+            (1, Number(value)) => occ.range.push(value as i32),
+            (1, Bytes(mut packed)) => {
+                while !packed.is_empty() {
+                    occ.range.push(read_varint(&mut packed)? as i32);
                 }
             }
-            (1, 2) => {
-                if let Some(len) = read_varint(buf, &mut pos) {
-                    let len = len as usize;
-                    if pos + len <= buf.len() {
-                        let sub = &buf[pos..pos + len];
-                        let mut sp = 0;
-                        while sp < sub.len() {
-                            if let Some(v) = read_varint(sub, &mut sp) {
-                                occ.range.push(v as i32);
-                            } else {
-                                break;
-                            }
-                        }
-                        pos += len;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            (2, 2) => {
-                if let Some(len) = read_varint(buf, &mut pos) {
-                    let len = len as usize;
-                    if pos + len <= buf.len() {
-                        occ.symbol = String::from_utf8_lossy(&buf[pos..pos + len]).into_owned();
-                        pos += len;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            (3, 0) => {
-                if let Some(v) = read_varint(buf, &mut pos) {
-                    occ.symbol_roles = v as i32;
-                } else {
-                    break;
-                }
-            }
-            _ => {
-                if !skip_field(buf, &mut pos, wire) {
-                    break;
-                }
-            }
+            (2, Bytes(name)) => occ.symbol = std::str::from_utf8(name)?.to_owned(),
+            (3, Number(roles)) => occ.symbol_roles = roles as i32,
+            _ => {}
         }
     }
-    occ
+    Ok(occ)
 }
 
-fn decode_symbol_info(buf: &[u8]) -> ScipSymbolInfo {
+fn decode_symbol_info(mut buf: &[u8]) -> Result<ScipSymbolInfo> {
     let mut info = ScipSymbolInfo::default();
-    let mut pos = 0;
-    while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
-            break;
-        };
-        let field = tag >> 3;
-        let wire = tag & 7;
-        match (field, wire) {
-            (1, 2) => {
-                if let Some(len) = read_varint(buf, &mut pos) {
-                    let len = len as usize;
-                    if pos + len <= buf.len() {
-                        info.symbol = String::from_utf8_lossy(&buf[pos..pos + len]).into_owned();
-                        pos += len;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            (4, 2) => {
-                if let Some(len) = read_varint(buf, &mut pos) {
-                    let len = len as usize;
-                    if pos + len <= buf.len() {
-                        info.relationships
-                            .push(decode_relationship(&buf[pos..pos + len]));
-                        pos += len;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            _ => {
-                if !skip_field(buf, &mut pos, wire) {
-                    break;
-                }
-            }
+    while !buf.is_empty() {
+        match read_field(&mut buf)? {
+            (1, Bytes(name)) => info.symbol = std::str::from_utf8(name)?.to_owned(),
+            (4, Bytes(data)) => info.relationships.push(decode_relationship(data)?),
+            _ => {}
         }
     }
-    info
+    Ok(info)
 }
 
-fn decode_relationship(buf: &[u8]) -> ScipRelationship {
+fn decode_relationship(mut buf: &[u8]) -> Result<ScipRelationship> {
     let mut rel = ScipRelationship::default();
-    let mut pos = 0;
-    while pos < buf.len() {
-        let Some(tag) = read_varint(buf, &mut pos) else {
-            break;
-        };
-        let field = tag >> 3;
-        let wire = tag & 7;
-        match (field, wire) {
-            (1, 2) => {
-                if let Some(len) = read_varint(buf, &mut pos) {
-                    let len = len as usize;
-                    if pos + len <= buf.len() {
-                        rel.symbol = String::from_utf8_lossy(&buf[pos..pos + len]).into_owned();
-                        pos += len;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            (2, 0) => {
-                if let Some(v) = read_varint(buf, &mut pos) {
-                    rel.is_reference = v != 0;
-                } else {
-                    break;
-                }
-            }
-            (3, 0) => {
-                if let Some(v) = read_varint(buf, &mut pos) {
-                    rel.is_implementation = v != 0;
-                } else {
-                    break;
-                }
-            }
-            (4, 0) => {
-                if let Some(v) = read_varint(buf, &mut pos) {
-                    rel.is_type_definition = v != 0;
-                } else {
-                    break;
-                }
-            }
-            _ => {
-                if !skip_field(buf, &mut pos, wire) {
-                    break;
-                }
-            }
+    while !buf.is_empty() {
+        match read_field(&mut buf)? {
+            (1, Bytes(name)) => rel.symbol = std::str::from_utf8(name)?.to_owned(),
+            (2, Number(v)) => rel.is_reference = v != 0,
+            (3, Number(v)) => rel.is_implementation = v != 0,
+            (4, Number(v)) => rel.is_type_definition = v != 0,
+            _ => {}
         }
     }
-    rel
+    Ok(rel)
 }
 
 fn write_varint(out: &mut Vec<u8>, mut val: u64) {
@@ -679,17 +452,13 @@ pub fn extract_edges_from_scip(
                 kind.as_str().to_string(),
             );
             if seen.insert(key) {
-                edges.push(SemanticEdge {
-                    from_file: rel.clone(),
-                    from_symbol: from_sym,
-                    from_line,
-                    to_file: to_file.clone(),
-                    to_symbol: to_sym.clone(),
-                    to_line: *to_line,
+                edges.push(SemanticEdge::new(
+                    (rel.clone(), from_sym, from_line),
+                    (to_file.clone(), to_sym.clone(), *to_line),
                     kind,
                     source,
-                    detail: format!("scip:{}", occ.symbol),
-                });
+                    format!("scip:{}", occ.symbol),
+                ));
             }
         }
 
@@ -720,17 +489,13 @@ pub fn extract_edges_from_scip(
                     kind.as_str().to_string(),
                 );
                 if seen.insert(key) {
-                    edges.push(SemanticEdge {
-                        from_file: from_file.clone(),
-                        from_symbol: from_sym.clone(),
-                        from_line: *from_line,
-                        to_file: to_file.clone(),
-                        to_symbol: to_sym.clone(),
-                        to_line: *to_line,
+                    edges.push(SemanticEdge::new(
+                        (from_file.clone(), from_sym.clone(), *from_line),
+                        (to_file.clone(), to_sym.clone(), *to_line),
                         kind,
                         source,
-                        detail: format!("scip_rel:{}->{}", sym_info.symbol, rel_item.symbol),
-                    });
+                        format!("scip_rel:{}->{}", sym_info.symbol, rel_item.symbol),
+                    ));
                 }
             }
         }
@@ -741,64 +506,60 @@ pub fn extract_edges_from_scip(
 
 pub const SCIP_OVERLAY_VERSION: &str = "scip-overlay-v2";
 
-fn resolve_scip_index_path(root: &Path) -> Option<std::path::PathBuf> {
-    if let Ok(env_path) = std::env::var("OLEM_SCIP_PATH")
-        && !env_path.trim().is_empty()
-    {
-        let p = std::path::PathBuf::from(env_path);
-        return p.is_file().then_some(p);
-    }
-    let default_p = root.join("index.scip");
-    default_p.is_file().then_some(default_p)
+pub(crate) struct ScipOverlay {
+    pub stamps: (String, String),
+    data: Option<(Arc<ScipIndex>, Option<SystemTime>)>,
 }
 
-/// Computes `(config_hash, tree_stamp)` for an external SCIP index (`OLEM_SCIP_PATH` or `<root>/index.scip`),
-/// returning `empty_hash` as `tree_stamp` when no SCIP file is present.
-pub fn compute_scip_stamps(root: &Path) -> (String, String) {
-    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+pub(crate) fn read_scip_overlay(root: &Path) -> Result<ScipOverlay> {
+    let path = std::env::var("OLEM_SCIP_PATH")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map_or_else(|| root.join("index.scip"), PathBuf::from);
     let mut cfg = blake3::Hasher::new();
     cfg.update(SCIP_OVERLAY_VERSION.as_bytes());
-    let Some(scip_path) = resolve_scip_index_path(&canon_root) else {
-        return (
+    if !optional_file(&path)? {
+        return Ok(ScipOverlay {
+            stamps: (cfg.finalize().to_hex().to_string(), empty_tree_stamp()),
+            data: None,
+        });
+    }
+    cfg.update(b"\0").update(path.to_string_lossy().as_bytes());
+    let (index, hash) = load_scip_index_memoized(&path)?;
+    let mtime = scip_index_mtime(&path);
+    let mut states: Vec<_> = index
+        .documents
+        .par_iter()
+        .map(|doc| {
+            let rel = doc.relative_path.replace('\\', "/");
+            let state = scip_doc_state(root, &rel, mtime);
+            (rel, state as u8)
+        })
+        .collect();
+    states.sort();
+    let mut tree = blake3::Hasher::new();
+    tree.update(blake3::Hash::from_bytes(hash).to_hex().as_bytes());
+    for (rel, state) in states {
+        tree.update(rel.as_bytes())
+            .update(b"\0")
+            .update(&[state])
+            .update(b"\n");
+    }
+    Ok(ScipOverlay {
+        stamps: (
             cfg.finalize().to_hex().to_string(),
-            crate::semantic_common::empty_tree_stamp(),
-        );
-    };
-    cfg.update(b"\0");
-    cfg.update(scip_path.to_string_lossy().as_bytes());
-    let Some(file_hash) = crate::search::cached_file_blake3(&scip_path) else {
-        return (
-            cfg.finalize().to_hex().to_string(),
-            crate::semantic_common::empty_tree_stamp(),
-        );
-    };
-    let file_hex = blake3::Hash::from_bytes(file_hash).to_hex().to_string();
-    let stamp = match load_scip_index_memoized(&scip_path) {
-        Some(idx) => {
-            let index_mtime = scip_index_mtime(&scip_path);
-            let mut states: Vec<(String, u8)> = idx
-                .documents
-                .par_iter()
-                .map(|doc| {
-                    let rel = doc.relative_path.replace('\\', "/");
-                    let state = scip_doc_state(&canon_root, &rel, index_mtime);
-                    (rel, state as u8)
-                })
-                .collect();
-            states.sort();
-            let mut tree = blake3::Hasher::new();
-            tree.update(file_hex.as_bytes());
-            for (rel, state) in &states {
-                tree.update(rel.as_bytes());
-                tree.update(b"\0");
-                tree.update(&[*state]);
-                tree.update(b"\n");
-            }
-            tree.finalize().to_hex().to_string()
-        }
-        None => file_hex,
-    };
-    (cfg.finalize().to_hex().to_string(), stamp)
+            tree.finalize().to_hex().to_string(),
+        ),
+        data: Some((index, mtime)),
+    })
+}
+
+/// Returns the empty-tree digest only if there is no external index.
+pub fn compute_scip_stamps(root: &Path) -> (String, String) {
+    semantic_root(root)
+        .and_then(|root| read_scip_overlay(&root))
+        .map(|overlay| overlay.stamps)
+        .unwrap_or_else(report_invalid_stamp)
 }
 
 pub(crate) fn scip_index_mtime(scip_path: &Path) -> Option<SystemTime> {
@@ -809,10 +570,11 @@ const SCIP_MEMO_CAP: usize = 4;
 
 /// Loads and protobuf-decodes `scip_path`, reusing a BLAKE3-validated in-memory `Arc<ScipIndex>`
 /// so Rust, TypeScript, and multi-language SCIP passes share one decode per index cycle.
-pub(crate) fn load_scip_index_memoized(scip_path: &Path) -> Option<Arc<ScipIndex>> {
+fn load_scip_index_memoized(scip_path: &Path) -> Result<(Arc<ScipIndex>, [u8; 32])> {
     type ScipMemoEntry = (PathBuf, [u8; 32], Arc<ScipIndex>);
     static MEMO: OnceLock<Lock<Vec<ScipMemoEntry>>> = OnceLock::new();
-    let hash = crate::search::cached_file_blake3(scip_path)?;
+    let hash = crate::search::cached_file_blake3(scip_path)
+        .with_context(|| format!("cannot hash SCIP index {}", scip_path.display()))?;
     let memo = MEMO.get_or_init(|| Lock::new(Vec::new()));
     {
         let mut guard = memo.lock();
@@ -823,11 +585,15 @@ pub(crate) fn load_scip_index_memoized(scip_path: &Path) -> Option<Arc<ScipIndex
             let entry = guard.remove(pos);
             let idx = Arc::clone(&entry.2);
             guard.push(entry);
-            return Some(idx);
+            return Ok((idx, hash));
         }
     }
-    let bytes = std::fs::read(scip_path).ok()?;
-    let decoded = Arc::new(decode_scip_index(&bytes));
+    let bytes = std::fs::read(scip_path)
+        .with_context(|| format!("cannot read SCIP index {}", scip_path.display()))?;
+    let mut index = ScipIndex::default();
+    decode_index_into(&bytes, &mut index)
+        .with_context(|| format!("invalid SCIP index {}", scip_path.display()))?;
+    let decoded = Arc::new(index);
     {
         let mut guard = memo.lock();
         guard.retain(|(p, _, _)| p != scip_path);
@@ -836,7 +602,29 @@ pub(crate) fn load_scip_index_memoized(scip_path: &Path) -> Option<Arc<ScipIndex
         }
         guard.push((scip_path.to_path_buf(), hash, Arc::clone(&decoded)));
     }
-    Some(decoded)
+    Ok((decoded, hash))
+}
+
+pub(crate) fn compiler_scip_path(root: &Path) -> PathBuf {
+    std::env::var("OLEM_SCIP_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.join("index.scip"))
+}
+
+pub(crate) fn compiler_scip_edges(root: &Path, language: &str) -> Result<Vec<SemanticEdge>> {
+    let path = compiler_scip_path(root);
+    if !optional_file(&path)? {
+        return Ok(Vec::new());
+    }
+    let (index, _) = load_scip_index_memoized(&path)?;
+    Ok(extract_edges_from_scip(
+        root,
+        &index,
+        language,
+        EdgeSource::Scip,
+        scip_index_mtime(&path),
+    )
+    .unwrap_or_default())
 }
 
 /// Loads `EdgeSource::Scip` exact edges from an external SCIP index across ALL languages in the worktree
@@ -845,24 +633,14 @@ pub fn index_external_scip_worktree(
     root: &Path,
     worktree_id: &str,
 ) -> anyhow::Result<Option<olem_proto::SemanticIndexSnapshot>> {
-    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let (config_hash, tree_stamp) = compute_scip_stamps(&canon_root);
-    if tree_stamp == crate::semantic_common::empty_tree_stamp() {
-        return Ok(None);
-    }
-    let Some(scip_path) = resolve_scip_index_path(&canon_root) else {
+    let canon_root = semantic_root(root)?;
+    let overlay = read_scip_overlay(&canon_root)?;
+    let (config_hash, tree_stamp) = overlay.stamps;
+    let Some((index, mtime)) = overlay.data else {
         return Ok(None);
     };
-    let Some(idx) = load_scip_index_memoized(&scip_path) else {
-        return Ok(None);
-    };
-    let Some(edges) = extract_edges_from_scip(
-        &canon_root,
-        &idx,
-        "all",
-        EdgeSource::Scip,
-        scip_index_mtime(&scip_path),
-    ) else {
+    let Some(edges) = extract_edges_from_scip(&canon_root, &index, "all", EdgeSource::Scip, mtime)
+    else {
         return Ok(None);
     };
     if edges.is_empty() {
@@ -879,61 +657,11 @@ pub fn index_external_scip_worktree(
 }
 
 #[cfg(test)]
-mod scip_memo_tests {
-    use super::*;
-
-    #[test]
-    fn scip_memo_reuses_arc_and_invalidates_when_index_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let scip_file = dir.path().join("index.scip");
-        let raw1 = encode_scip_index(&ScipIndex {
-            documents: vec![ScipDocument {
-                relative_path: "src/a.rs".into(),
-                language: "rust".into(),
-                occurrences: vec![],
-                symbols: vec![],
-            }],
-        });
-        std::fs::write(&scip_file, &raw1).unwrap();
-        let a1 = load_scip_index_memoized(&scip_file).unwrap();
-        let a2 = load_scip_index_memoized(&scip_file).unwrap();
-        assert!(
-            Arc::ptr_eq(&a1, &a2),
-            "unchanged index.scip must reuse memoized Arc"
-        );
-
-        let raw2 = encode_scip_index(&ScipIndex {
-            documents: vec![
-                ScipDocument {
-                    relative_path: "src/a.rs".into(),
-                    language: "rust".into(),
-                    occurrences: vec![],
-                    symbols: vec![],
-                },
-                ScipDocument {
-                    relative_path: "src/b.rs".into(),
-                    language: "rust".into(),
-                    occurrences: vec![],
-                    symbols: vec![],
-                },
-            ],
-        });
-        std::fs::write(&scip_file, &raw2).unwrap();
-        let a3 = load_scip_index_memoized(&scip_file).unwrap();
-        assert!(!Arc::ptr_eq(&a1, &a3));
-        assert_eq!(a3.documents.len(), 2);
-    }
-}
-
-#[cfg(test)]
-mod scip_freshness_tests {
+pub(crate) mod fixture {
     use super::*;
     use std::time::Duration;
 
-    const CALLEE_SYM: &str = "rust-analyzer cargo demo 0.1.0 callee().";
-    const CALLER_SYM: &str = "rust-analyzer cargo demo 0.1.0 caller().";
-
-    fn set_mtime(path: &Path, t: SystemTime) {
+    pub(crate) fn set_mtime(path: &Path, t: SystemTime) {
         std::fs::File::options()
             .write(true)
             .open(path)
@@ -941,6 +669,128 @@ mod scip_freshness_tests {
             .set_modified(t)
             .unwrap();
     }
+
+    pub(super) fn doc(language: &str, rel: &str, occurrences: Vec<ScipOccurrence>) -> ScipDocument {
+        ScipDocument {
+            relative_path: rel.into(),
+            language: language.into(),
+            occurrences,
+            symbols: vec![],
+        }
+    }
+
+    pub(crate) fn write_mixed_scip(
+        root: &Path,
+        language: &str,
+        symbol: &str,
+        [definition, fresh, stale]: [&str; 3],
+        call_line: i32,
+    ) -> SystemTime {
+        let occurrence = |path, line, roles| {
+            doc(
+                language,
+                path,
+                vec![ScipOccurrence {
+                    range: vec![line, 0, 6],
+                    symbol: symbol.into(),
+                    symbol_roles: roles,
+                }],
+            )
+        };
+        let index = ScipIndex {
+            documents: vec![
+                occurrence(definition, 0, SCIP_ROLE_DEFINITION),
+                occurrence(fresh, call_line, 0),
+                occurrence(stale, call_line, 0),
+            ],
+        };
+        let path = root.join("index.scip");
+        std::fs::write(&path, encode_scip_index(&index)).unwrap();
+        let indexed = SystemTime::now() - Duration::from_secs(3600);
+        let minute = Duration::from_secs(60);
+        set_mtime(&path, indexed);
+        set_mtime(&root.join(definition), indexed - minute);
+        set_mtime(&root.join(fresh), indexed - minute);
+        set_mtime(&root.join(stale), indexed + minute);
+        indexed - minute
+    }
+}
+
+#[cfg(test)]
+mod scip_memo_tests {
+    use super::fixture::doc;
+    use super::*;
+
+    #[test]
+    fn rejects_damaged_scip_data_before_publishing_a_partial_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.scip");
+        for suffix in [
+            vec![0x12, 0x03, 0x0a],
+            vec![0x12, 0x05, 0x12, 0x03, 0x0a, 0x01, 0x80],
+            vec![
+                0x12, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1,
+            ],
+            vec![
+                0x12, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2,
+            ],
+        ] {
+            let mut raw = vec![0x12, 0x03, 0x0a, 0x01, b'a'];
+            raw.extend(suffix);
+            std::fs::write(&path, raw).unwrap();
+            let err = load_scip_index_memoized(&path).unwrap_err();
+            assert!(err.to_string().contains("broken.scip"));
+        }
+    }
+
+    #[test]
+    fn scip_accepts_mixed_range_encodings_and_skips_unknown_fields() {
+        let mut bytes = vec![0x08, 3, 0x0a, 2, 4, 5];
+        write_varint_field(&mut bytes, 7, 42);
+        write_bytes_field(&mut bytes, 8, b"skip");
+        bytes.extend([0x49, 0, 0, 0, 0, 0, 0, 0, 0, 0x55, 0, 0, 0, 0]);
+        write_bytes_field(&mut bytes, 2, "符号".as_bytes());
+        let occurrence = decode_occurrence(&bytes).unwrap();
+        assert_eq!(occurrence.range, [3, 4, 5]);
+        assert_eq!(occurrence.symbol, "符号");
+    }
+
+    #[test]
+    fn scip_memo_reuses_arc_and_invalidates_when_index_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let scip_file = dir.path().join("index.scip");
+        let raw1 = encode_scip_index(&ScipIndex {
+            documents: vec![doc("rust", "src/a.rs", vec![])],
+        });
+        std::fs::write(&scip_file, &raw1).unwrap();
+        let (a1, _) = load_scip_index_memoized(&scip_file).unwrap();
+        let (a2, _) = load_scip_index_memoized(&scip_file).unwrap();
+        assert!(
+            Arc::ptr_eq(&a1, &a2),
+            "unchanged index.scip must reuse memoized Arc"
+        );
+
+        let raw2 = encode_scip_index(&ScipIndex {
+            documents: vec![
+                doc("rust", "src/a.rs", vec![]),
+                doc("rust", "src/b.rs", vec![]),
+            ],
+        });
+        std::fs::write(&scip_file, &raw2).unwrap();
+        let (a3, _) = load_scip_index_memoized(&scip_file).unwrap();
+        assert!(!Arc::ptr_eq(&a1, &a3));
+        assert_eq!(a3.documents.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod scip_freshness_tests {
+    use super::fixture::{doc, set_mtime};
+    use super::*;
+    use std::time::Duration;
+
+    const CALLEE_SYM: &str = "rust-analyzer cargo demo 0.1.0 callee().";
+    const CALLER_SYM: &str = "rust-analyzer cargo demo 0.1.0 caller().";
 
     fn occ(line: i32, symbol: &str, roles: i32) -> ScipOccurrence {
         ScipOccurrence {
@@ -950,26 +800,22 @@ mod scip_freshness_tests {
         }
     }
 
-    fn doc(rel: &str, occurrences: Vec<ScipOccurrence>) -> ScipDocument {
-        ScipDocument {
-            relative_path: rel.into(),
-            language: "rust".into(),
-            occurrences,
-            symbols: vec![],
-        }
-    }
-
     fn index() -> ScipIndex {
         ScipIndex {
             documents: vec![
                 doc(
+                    "rust",
                     "caller.rs",
                     vec![
                         occ(0, CALLER_SYM, SCIP_ROLE_DEFINITION),
                         occ(1, CALLEE_SYM, 0),
                     ],
                 ),
-                doc("callee.rs", vec![occ(0, CALLEE_SYM, SCIP_ROLE_DEFINITION)]),
+                doc(
+                    "rust",
+                    "callee.rs",
+                    vec![occ(0, CALLEE_SYM, SCIP_ROLE_DEFINITION)],
+                ),
             ],
         }
     }
@@ -1043,7 +889,7 @@ mod scip_freshness_tests {
         let (dir, t) = setup();
         std::fs::write(dir.path().join("extra.rs"), "fn x() {}\n").unwrap();
         let mut idx = index();
-        idx.documents.push(doc("gone.rs", vec![]));
+        idx.documents.push(doc("rust", "gone.rs", vec![]));
         let edges =
             extract_edges_from_scip(dir.path(), &idx, "rust", EdgeSource::Scip, Some(t)).unwrap();
         assert!(edges.iter().any(|e| e.kind == EdgeKind::Calls));

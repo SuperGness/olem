@@ -1,17 +1,18 @@
 use anyhow::Result;
-use olem_proto::{EdgeKind, EdgeSource, GrammarId, SemanticEdge, SemanticIndexSnapshot};
-use std::collections::{HashMap, HashSet};
+use olem_proto::{EdgeKind, EdgeSource, GrammarId, SemanticIndexSnapshot};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
 use crate::grammars::parse_tree;
+use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
-    SemanticParsedFileCache, StampLookupMode, dedup_edges, dedup_exports, first_line_header,
-    get_or_compute_lang_stamps, load_or_parse_sources, make_export_sig,
+    SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, field, find_in_hierarchy,
+    first_line_header, text, walk_method_body,
 };
 
-pub const JAVA_SEMANTIC_ANALYZER_VERSION: &str = "java-sem-v1";
+pub const JAVA_SEMANTIC_ANALYZER_VERSION: &str = "java-sem-v2";
 
 fn is_java_source(rel: &str) -> bool {
     rel.ends_with(".java")
@@ -23,17 +24,15 @@ fn is_java_config(rel: &str) -> bool {
             .any(|s| rel.ends_with(s))
 }
 
+pub(crate) const LANGUAGE: SyntaxLanguage = SyntaxLanguage {
+    name: "java",
+    version: JAVA_SEMANTIC_ANALYZER_VERSION,
+    is_source: is_java_source,
+    is_config: is_java_config,
+};
+
 pub fn compute_java_stamps(root: &Path) -> (String, String) {
-    crate::semantic_rust::run_on_semantic_pool(|| {
-        let (_, _, cfg, tree) = get_or_compute_lang_stamps(
-            root,
-            JAVA_SEMANTIC_ANALYZER_VERSION,
-            StampLookupMode::ComputeStamps,
-            is_java_source,
-            is_java_config,
-        );
-        (cfg, tree)
-    })
+    LANGUAGE.stamps(root)
 }
 
 #[derive(Debug, Clone)]
@@ -47,10 +46,9 @@ struct JavaMethodInfo {
 #[derive(Debug, Clone)]
 struct JavaTypeInfo {
     file: String,
-    package: String,
     simple_name: String,
     fqn: String,
-    kind: String,
+    kind: &'static str,
     line: usize,
     signature: String,
     supertypes: Vec<String>,
@@ -59,8 +57,8 @@ struct JavaTypeInfo {
 
 #[derive(Debug, Clone)]
 struct JavaCallSite {
-    enclosing_type_fqn: String,
-    from_symbol: String,
+    enclosing_type_fqn: Arc<str>,
+    from_symbol: Arc<str>,
     line: usize,
     receiver: Option<String>,
     resolved_receiver_type: Option<String>,
@@ -68,13 +66,13 @@ struct JavaCallSite {
     is_ctor: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct ParsedJavaFile {
     rel: String,
     package: String,
     explicit_imports: HashMap<String, String>,
     wildcard_imports: Vec<String>,
-    static_imports: HashMap<String, (String, String)>,
+    static_imports: HashMap<String, String>,
     static_wildcards: Vec<String>,
     import_lines: Vec<(String, usize)>,
     types: Vec<JavaTypeInfo>,
@@ -138,153 +136,143 @@ fn extract_java_supertypes(type_node: Node<'_>, source: &str) -> Vec<String> {
     out
 }
 
-fn extract_java_params(node: Node<'_>, source: &str, out: &mut HashMap<String, String>) {
+fn java_type(node: Node<'_>, source: &str) -> Option<String> {
+    field(node, "type", source).and_then(strip_java_type_name)
+}
+
+// A local whose type is unknown still shadows an identically named field.
+type JavaBindings = HashMap<String, Option<String>>;
+
+fn java_params(node: Node<'_>, source: &str, out: &mut JavaBindings) {
     let Some(params) = node.child_by_field_name("parameters") else {
         return;
     };
-    let mut c = params.walk();
-    for ch in params
-        .named_children(&mut c)
-        .filter(|n| matches!(n.kind(), "formal_parameter" | "spread_parameter"))
-    {
-        let ty = ch
-            .child_by_field_name("type")
-            .and_then(|t| strip_java_type_name(&source[t.byte_range()]));
-        let name = ch
-            .child_by_field_name("name")
-            .map(|n| source[n.byte_range()].trim().to_string())
-            .or_else(|| {
-                let mut sc = ch.walk();
-                ch.named_children(&mut sc)
-                    .find(|n| n.kind() == "variable_declarator")
-                    .and_then(|vd| vd.child_by_field_name("name"))
-                    .map(|n| source[n.byte_range()].trim().to_string())
-            });
-        if let (Some(t), Some(n)) = (ty, name)
-            && !n.is_empty()
-        {
-            out.insert(n, t);
+    for arg in params.named_children(&mut params.walk()) {
+        if let Some(name) = field(arg, "name", source) {
+            out.insert(name.into(), java_type(arg, source));
+        } else if arg.kind() == "spread_parameter" {
+            let mut cursor = arg.walk();
+            let mut children = arg
+                .named_children(&mut cursor)
+                .filter(|n| n.kind() != "modifiers");
+            if let Some(ty) = children.next()
+                && let Some(name) = children.find_map(|n| field(n, "name", source))
+            {
+                out.insert(name.into(), strip_java_type_name(text(ty, source)));
+            }
         }
     }
 }
 
-fn walk_java_method_body(
+fn java_variables<'a>(node: Node<'a>, source: &str, mut bind: impl FnMut(&str, Option<Node<'a>>)) {
+    for var in node.named_children(&mut node.walk()) {
+        if var.kind() == "variable_declarator"
+            && let Some(name) = field(var, "name", source)
+        {
+            bind(name, var.child_by_field_name("value"));
+        }
+    }
+}
+
+fn collect_java_calls(
     node: Node<'_>,
     source: &str,
     enclosing_type_fqn: &str,
     from_symbol: &str,
-    local_types: &mut HashMap<String, String>,
+    fields: &JavaBindings,
     calls: &mut Vec<JavaCallSite>,
+    anonymous_counts: &mut HashMap<Arc<str>, usize>,
 ) {
-    match node.kind() {
-        "local_variable_declaration" => {
-            let decl_ty = node
-                .child_by_field_name("type")
-                .and_then(|t| strip_java_type_name(&source[t.byte_range()]));
-            let mut vc = node.walk();
-            for ch in node
-                .named_children(&mut vc)
-                .filter(|n| n.kind() == "variable_declarator")
-            {
-                if let Some(nn) = ch.child_by_field_name("name") {
-                    let vn = source[nn.byte_range()].trim().to_string();
-                    if vn.is_empty() {
-                        continue;
-                    }
-                    let inferred = decl_ty.clone().or_else(|| {
-                        ch.child_by_field_name("value")
-                            .filter(|v| v.kind() == "object_creation_expression")
-                            .and_then(|v| v.child_by_field_name("type"))
-                            .and_then(|t| strip_java_type_name(&source[t.byte_range()]))
+    let Some(body) = node.child_by_field_name("body") else {
+        return;
+    };
+    let mut params = HashMap::new();
+    java_params(node, source, &mut params);
+    // Named types are indexed separately. Enter an anonymous class only after its constructor arguments.
+    let mut owners: Vec<(usize, Arc<str>, Arc<str>)> = vec![(
+        body.end_byte(),
+        enclosing_type_fqn.into(),
+        from_symbol.into(),
+    )];
+    walk_method_body(body, fields, params, |node, types| {
+        while owners.len() > 1 && owners.last().unwrap().0 <= node.start_byte() {
+            owners.pop();
+        }
+        let (_, owner, caller) = owners.last().unwrap();
+        match node.kind() {
+            "class_body" => {
+                let next_anonymous = anonymous_counts.entry(Arc::clone(owner)).or_default();
+                *next_anonymous += 1;
+                let id = format!("{owner}${next_anonymous}");
+                owners.push((node.end_byte(), id.into(), "<init>".into()));
+            }
+            "method_declaration" => {
+                if let Some(name) = field(node, "name", source) {
+                    let symbol = format!("{}::{name}", owner.rsplit('.').next().unwrap());
+                    owners.push((node.end_byte(), Arc::clone(owner), symbol.into()));
+                    java_params(node, source, types.locals());
+                }
+            }
+            "field_declaration" | "local_variable_declaration" => {
+                let declared = java_type(node, source);
+                java_variables(node, source, |name, value| {
+                    let ty = declared.clone().or_else(|| {
+                        let value = value?;
+                        match value.kind() {
+                            "object_creation_expression" => java_type(value, source),
+                            "identifier" | "field_access" => {
+                                types.receiver_type(text(value, source)).flatten()
+                            }
+                            _ => None,
+                        }
                     });
-                    if let Some(t) = inferred {
-                        local_types.insert(vn, t);
-                    }
-                }
-            }
-        }
-        "enhanced_for_statement" => {
-            if let (Some(tn), Some(nn)) = (
-                node.child_by_field_name("type"),
-                node.child_by_field_name("name"),
-            ) && let Some(ty) = strip_java_type_name(&source[tn.byte_range()])
-            {
-                let vn = source[nn.byte_range()].trim().to_string();
-                if !vn.is_empty() {
-                    local_types.insert(vn, ty);
-                }
-            }
-        }
-        "method_invocation" => {
-            if let Some(nn) = node.child_by_field_name("name") {
-                let mname = source[nn.byte_range()].trim().to_string();
-                if !mname.is_empty() {
-                    let receiver = node
-                        .child_by_field_name("object")
-                        .map(|o| {
-                            let r = source[o.byte_range()].trim();
-                            r.strip_prefix("this.").unwrap_or(r).to_string()
-                        })
-                        .filter(|s| !s.is_empty());
-                    let resolved = receiver
-                        .as_deref()
-                        .and_then(|r| local_types.get(r).cloned());
-                    calls.push(JavaCallSite {
-                        enclosing_type_fqn: enclosing_type_fqn.into(),
-                        from_symbol: from_symbol.into(),
-                        line: node.start_position().row + 1,
-                        receiver,
-                        resolved_receiver_type: resolved,
-                        method_name: mname,
-                        is_ctor: false,
-                    });
-                }
-            }
-        }
-        "object_creation_expression" => {
-            if let Some(ty) = node
-                .child_by_field_name("type")
-                .and_then(|t| strip_java_type_name(&source[t.byte_range()]))
-            {
-                let simple = ty.rsplit('.').next().unwrap_or(&ty).to_string();
-                calls.push(JavaCallSite {
-                    enclosing_type_fqn: enclosing_type_fqn.into(),
-                    from_symbol: from_symbol.into(),
-                    line: node.start_position().row + 1,
-                    receiver: Some(ty),
-                    resolved_receiver_type: None,
-                    method_name: simple,
-                    is_ctor: true,
+                    types.locals().insert(name.into(), ty);
                 });
             }
+            "enhanced_for_statement" => {
+                if let Some(name) = field(node, "name", source) {
+                    types.locals().insert(name.into(), java_type(node, source));
+                }
+            }
+            "method_invocation" | "object_creation_expression" => {
+                let is_ctor = node.kind() == "object_creation_expression";
+                let (receiver, resolved, method_name) = if is_ctor {
+                    let Some(ty) = java_type(node, source) else {
+                        return;
+                    };
+                    let simple = ty.rsplit('.').next().unwrap().to_string();
+                    (Some(ty), None, simple)
+                } else {
+                    let Some(name) = field(node, "name", source) else {
+                        return;
+                    };
+                    let object = node.child_by_field_name("object");
+                    let recv = object.map(|obj| text(obj, source));
+                    let binding = object.and_then(|obj| match obj.kind() {
+                        "array_access" => field(obj, "array", source),
+                        _ => recv,
+                    });
+                    let resolved = binding.and_then(|r| types.receiver_type(r)).flatten();
+                    let receiver = recv.map(|r| r.strip_prefix("this.").unwrap_or(r).to_owned());
+                    (receiver, resolved, name.into())
+                };
+                calls.push(JavaCallSite {
+                    enclosing_type_fqn: Arc::clone(owner),
+                    from_symbol: Arc::clone(caller),
+                    line: node.start_position().row + 1,
+                    receiver,
+                    resolved_receiver_type: resolved,
+                    method_name,
+                    is_ctor,
+                });
+            }
+            _ => {}
         }
-        _ => {}
-    }
-    let mut c = node.walk();
-    for ch in node.named_children(&mut c) {
-        if !matches!(
-            ch.kind(),
-            "class_declaration"
-                | "interface_declaration"
-                | "enum_declaration"
-                | "record_declaration"
-        ) {
-            walk_java_method_body(
-                ch,
-                source,
-                enclosing_type_fqn,
-                from_symbol,
-                local_types,
-                calls,
-            );
-        }
-    }
+    });
 }
 
 fn collect_java_type_decl(
     node: Node<'_>,
-    rel: &str,
-    package: &str,
     enclosing_prefix: Option<&str>,
     source: &str,
     parsed: &mut ParsedJavaFile,
@@ -296,108 +284,65 @@ fn collect_java_type_decl(
         "record_declaration" => "record",
         _ => return,
     };
-    let Some(simple) = node
-        .child_by_field_name("name")
-        .map(|n| source[n.byte_range()].trim().to_string())
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(simple) = field(node, "name", source).map(str::to_owned) else {
         return;
     };
-    let qualified_type =
-        enclosing_prefix.map_or_else(|| simple.clone(), |p| format!("{p}.{simple}"));
-    let fqn = if package.is_empty() {
-        qualified_type.clone()
+    let prefix = enclosing_prefix.unwrap_or(&parsed.package);
+    let fqn = if prefix.is_empty() {
+        simple.clone()
     } else {
-        format!("{package}.{qualified_type}")
+        format!("{prefix}.{simple}")
     };
     let mut fields = HashMap::new();
     if node.kind() == "record_declaration" {
-        extract_java_params(node, source, &mut fields);
+        java_params(node, source, &mut fields);
     }
-    let (mut methods, mut method_nodes, supertypes) = (
-        Vec::new(),
-        Vec::new(),
-        extract_java_supertypes(node, source),
-    );
+    let mut method_nodes = Vec::new();
+    let supertypes = extract_java_supertypes(node, source);
     if let Some(body) = node.child_by_field_name("body") {
         let mut bc = body.walk();
         for member in body.named_children(&mut bc) {
             match member.kind() {
                 "field_declaration" => {
-                    if let Some(ty) = member
-                        .child_by_field_name("type")
-                        .and_then(|t| strip_java_type_name(&source[t.byte_range()]))
-                    {
-                        let mut fc = member.walk();
-                        for sub in member
-                            .named_children(&mut fc)
-                            .filter(|n| n.kind() == "variable_declarator")
-                        {
-                            if let Some(vn) = sub.child_by_field_name("name") {
-                                let name = source[vn.byte_range()].trim();
-                                if !name.is_empty() {
-                                    fields.insert(name.into(), ty.clone());
-                                }
-                            }
-                        }
-                    }
+                    let ty = java_type(member, source);
+                    java_variables(member, source, |name, _| {
+                        fields.insert(name.into(), ty.clone());
+                    });
                 }
                 "method_declaration"
                 | "constructor_declaration"
-                | "compact_constructor_declaration" => {
-                    if let Some(mname) = member
-                        .child_by_field_name("name")
-                        .map(|n| source[n.byte_range()].trim().to_string())
-                        .filter(|s| !s.is_empty())
-                    {
-                        let qsym = format!("{simple}::{mname}");
-                        methods.push(JavaMethodInfo {
-                            name: mname,
-                            qualified_symbol: qsym.clone(),
-                            line: member.start_position().row + 1,
-                            signature: first_line_header(member, source),
-                        });
-                        method_nodes.push((member, qsym));
-                    }
-                }
-                "class_declaration"
-                | "interface_declaration"
-                | "enum_declaration"
-                | "record_declaration"
-                | "annotation_type_declaration" => {
-                    collect_java_type_decl(
-                        member,
-                        rel,
-                        package,
-                        Some(&qualified_type),
-                        source,
-                        parsed,
-                    );
-                }
-                _ => {}
+                | "compact_constructor_declaration" => method_nodes.push(member),
+                _ => collect_java_type_decl(member, Some(&fqn), source, parsed),
             }
         }
     }
-    for (mnode, qsym) in method_nodes {
-        let mut local_types = fields.clone();
-        extract_java_params(mnode, source, &mut local_types);
-        if let Some(mbody) = mnode.child_by_field_name("body") {
-            walk_java_method_body(
-                mbody,
+    let mut methods = Vec::with_capacity(method_nodes.len());
+    let mut anonymous_counts = HashMap::new();
+    for member in method_nodes {
+        if let Some(name) = field(member, "name", source) {
+            let symbol = format!("{simple}::{name}");
+            collect_java_calls(
+                member,
                 source,
                 &fqn,
-                &qsym,
-                &mut local_types,
+                &symbol,
+                &fields,
                 &mut parsed.calls,
+                &mut anonymous_counts,
             );
+            methods.push(JavaMethodInfo {
+                name: name.into(),
+                qualified_symbol: symbol,
+                line: member.start_position().row + 1,
+                signature: first_line_header(member, source),
+            });
         }
     }
     parsed.types.push(JavaTypeInfo {
-        file: rel.into(),
-        package: package.into(),
+        file: parsed.rel.clone(),
         simple_name: simple,
         fqn,
-        kind: kind.into(),
+        kind,
         line: node.start_position().row + 1,
         signature: first_line_header(node, source),
         supertypes,
@@ -408,14 +353,7 @@ fn collect_java_type_decl(
 fn parse_java_file(rel: &str, source: &str) -> ParsedJavaFile {
     let mut parsed = ParsedJavaFile {
         rel: rel.into(),
-        package: String::new(),
-        explicit_imports: HashMap::new(),
-        wildcard_imports: Vec::new(),
-        static_imports: HashMap::new(),
-        static_wildcards: Vec::new(),
-        import_lines: Vec::new(),
-        types: Vec::new(),
-        calls: Vec::new(),
+        ..Default::default()
     };
     let Some(tree) = parse_tree(GrammarId::Java, source) else {
         return parsed;
@@ -450,9 +388,7 @@ fn parse_java_file(rel: &str, source: &str) -> ParsedJavaFile {
                         parsed.static_wildcards.push(owner.into());
                         parsed.import_lines.push((owner.into(), line));
                     } else if let Some((owner, member)) = spec.rsplit_once('.') {
-                        parsed
-                            .static_imports
-                            .insert(member.into(), (owner.into(), member.into()));
+                        parsed.static_imports.insert(member.into(), owner.into());
                         parsed.import_lines.push((owner.into(), line));
                     }
                 } else if let Some(pkg) = spec.strip_suffix(".*") {
@@ -462,181 +398,103 @@ fn parse_java_file(rel: &str, source: &str) -> ParsedJavaFile {
                     parsed.import_lines.push((spec.into(), line));
                 }
             }
-            "class_declaration"
-            | "interface_declaration"
-            | "enum_declaration"
-            | "record_declaration"
-            | "annotation_type_declaration" => {
-                let pkg = parsed.package.clone();
-                collect_java_type_decl(child, rel, &pkg, None, source, &mut parsed);
-            }
-            _ => {}
+            _ => collect_java_type_decl(child, None, source, &mut parsed),
         }
     }
     parsed
 }
 
 pub fn index_java_worktree(root: &Path, worktree_id: &str) -> Result<SemanticIndexSnapshot> {
-    crate::semantic_rust::run_on_semantic_pool(|| index_java_worktree_inner(root, worktree_id))
+    static CACHE: LazyLock<SemanticParsedFileCache<ParsedJavaFile>> =
+        LazyLock::new(SemanticParsedFileCache::default);
+    LANGUAGE.index(root, worktree_id, &CACHE, parse_java_file, resolve)
 }
 
-fn java_parsed_file_cache() -> &'static SemanticParsedFileCache<ParsedJavaFile> {
-    static CACHE: OnceLock<SemanticParsedFileCache<ParsedJavaFile>> = OnceLock::new();
-    CACHE.get_or_init(SemanticParsedFileCache::default)
-}
-
-fn index_java_worktree_inner(root: &Path, worktree_id: &str) -> Result<SemanticIndexSnapshot> {
-    let (canon_root, walked, config_hash, tree_stamp) = get_or_compute_lang_stamps(
-        root,
-        JAVA_SEMANTIC_ANALYZER_VERSION,
-        StampLookupMode::FullIndex,
-        is_java_source,
-        is_java_config,
-    );
-    let parsed_files = load_or_parse_sources(
-        java_parsed_file_cache(),
-        &canon_root,
-        &walked,
-        is_java_source,
-        parse_java_file,
-    );
-    if parsed_files.is_empty() {
-        return Ok(SemanticIndexSnapshot {
-            worktree_id: worktree_id.into(),
-            lang: "java".into(),
-            config_hash,
-            tree_stamp,
-            edges: vec![],
-            exports: vec![],
-        });
-    }
-    let (mut by_fqn, mut by_pkg_simple, mut by_simple) = (
-        HashMap::<String, &JavaTypeInfo>::new(),
-        HashMap::<(String, String), String>::new(),
-        HashMap::<String, Vec<String>>::new(),
-    );
-    let mut exports = Vec::new();
-    for pf in &parsed_files {
+fn resolve(
+    _: &Path,
+    _: &[WalkedFileEntry],
+    parsed_files: &[Arc<ParsedJavaFile>],
+) -> Result<SyntaxGraph> {
+    let mut graph = SyntaxGraph::default();
+    let mut by_fqn = HashMap::new();
+    let mut by_pkg_simple = HashMap::new();
+    let mut by_simple = HashMap::new();
+    for pf in parsed_files {
         let is_test = pf.rel.contains("/src/test/")
             || pf.rel.starts_with("src/test/")
             || pf.rel.ends_with("Test.java")
             || pf.rel.ends_with("Tests.java");
         for ty in &pf.types {
-            by_fqn.insert(ty.fqn.clone(), ty);
-            by_pkg_simple.insert((ty.package.clone(), ty.simple_name.clone()), ty.fqn.clone());
+            let name = ty.simple_name.as_str();
+            by_fqn.insert(ty.fqn.as_str(), ty);
+            by_pkg_simple.insert((pf.package.as_str(), name), ty.fqn.as_str());
             by_simple
-                .entry(ty.simple_name.clone())
-                .or_default()
-                .push(ty.fqn.clone());
+                .entry(name)
+                .and_modify(|candidate| *candidate = None)
+                .or_insert(Some(ty.fqn.as_str()));
             if !is_test {
-                exports.push(make_export_sig(
-                    &ty.file,
-                    &ty.simple_name,
-                    &ty.kind,
-                    ty.signature.clone(),
-                    ty.line,
-                ));
+                graph.export(&ty.file, &ty.simple_name, ty.kind, &ty.signature, ty.line);
                 for m in &ty.methods {
-                    exports.push(make_export_sig(
+                    graph.export(
                         &ty.file,
                         &m.qualified_symbol,
                         "method",
-                        m.signature.clone(),
+                        &m.signature,
                         m.line,
-                    ));
+                    );
                 }
             }
         }
     }
-    let resolve_type_fqn = |pf: &ParsedJavaFile, raw_name: &str| -> Option<String> {
-        let name = raw_name.trim();
-        if name.is_empty() {
-            return None;
-        }
-        if by_fqn.contains_key(name) {
-            return Some(name.into());
-        }
-        if let Some(fqn) = pf
-            .explicit_imports
+    let resolve_type_fqn = |pf: &ParsedJavaFile, raw: &str| {
+        let name = raw.trim();
+        let in_package = |pkg: &str| by_pkg_simple.get(&(pkg, name)).copied();
+        by_fqn
             .get(name)
-            .filter(|f| by_fqn.contains_key(*f))
-        {
-            return Some(fqn.clone());
-        }
-        if let Some(fqn) = by_pkg_simple.get(&(pf.package.clone(), name.into())) {
-            return Some(fqn.clone());
-        }
-        if let Some(fqn) = pf
-            .wildcard_imports
-            .iter()
-            .find_map(|wp| by_pkg_simple.get(&(wp.clone(), name.into())))
-        {
-            return Some(fqn.clone());
-        }
-        by_simple
-            .get(name)
-            .filter(|c| c.len() == 1)
-            .map(|c| c[0].clone())
+            .or_else(|| {
+                pf.explicit_imports
+                    .get(name)
+                    .and_then(|fqn| by_fqn.get(fqn.as_str()))
+            })
+            .map(|ty| ty.fqn.as_str())
+            .or_else(|| in_package(&pf.package))
+            .or_else(|| pf.wildcard_imports.iter().find_map(|pkg| in_package(pkg)))
+            .or_else(|| by_simple.get(name).copied().flatten())
     };
-    let mut resolved_supers: HashMap<String, Vec<String>> = HashMap::new();
-    for pf in &parsed_files {
+    let mut methods = HashMap::new();
+    for (&name, &ty) in &by_fqn {
+        for method in &ty.methods {
+            methods
+                .entry((name, method.name.as_str()))
+                .or_insert((ty, method));
+        }
+    }
+    let mut resolved_supers = HashMap::new();
+    for pf in parsed_files {
         for ty in &pf.types {
-            let supers: Vec<String> = ty
+            let supers: Vec<_> = ty
                 .supertypes
                 .iter()
-                .filter_map(|s| resolve_type_fqn(pf, s))
+                .filter_map(|s| resolve_type_fqn(pf, s).map(str::to_owned))
                 .collect();
             if !supers.is_empty() {
-                resolved_supers.insert(ty.fqn.clone(), supers);
+                resolved_supers.insert(ty.fqn.as_str(), supers);
             }
         }
     }
-    let find_method_on_type =
-        |start_fqn: &str, mname: &str| -> Option<(&JavaTypeInfo, &JavaMethodInfo)> {
-            let (mut queue, mut visited) = (
-                std::collections::VecDeque::from([(start_fqn.to_string(), 0usize)]),
-                HashSet::new(),
-            );
-            while let Some((cur, depth)) = queue.pop_front() {
-                if depth > 5 || !visited.insert(cur.clone()) {
-                    continue;
-                }
-                if let Some(ty) = by_fqn.get(&cur)
-                    && let Some(m) = ty.methods.iter().find(|m| m.name == mname)
-                {
-                    return Some((*ty, m));
-                }
-                for s in resolved_supers.get(&cur).into_iter().flatten() {
-                    queue.push_back((s.clone(), depth + 1));
-                }
-            }
-            None
-        };
-
-    let mut edges = Vec::new();
-    let mut push_edge = |ff: &str, fs: &str, fl, tf: &str, ts: &str, tl, kind, source, detail| {
-        edges.push(SemanticEdge {
-            from_file: ff.into(),
-            from_symbol: fs.into(),
-            from_line: fl,
-            to_file: tf.into(),
-            to_symbol: ts.into(),
-            to_line: tl,
-            kind,
-            source,
-            detail,
-        });
+    let parents = |name: &str| resolved_supers.get(name).map(Vec::as_slice);
+    let find_method_on_type = |start: &str, method: &str| {
+        find_in_hierarchy(start, parents, |owner| {
+            methods.get(&(owner, method)).copied()
+        })
     };
-    for pf in &parsed_files {
+
+    for pf in parsed_files {
         for (fqn, line) in &pf.import_lines {
-            if let Some(t) = by_fqn.get(fqn) {
-                push_edge(
-                    &pf.rel,
-                    "<module>",
-                    *line,
-                    &t.file,
-                    &t.simple_name,
-                    t.line,
+            if let Some(t) = by_fqn.get(fqn.as_str()) {
+                graph.link(
+                    (&pf.rel, "<module>", *line),
+                    (&t.file, &t.simple_name, t.line),
                     EdgeKind::Imports,
                     EdgeSource::SyntaxInferred,
                     format!("java_import:{fqn}"),
@@ -644,30 +502,20 @@ fn index_java_worktree_inner(root: &Path, worktree_id: &str) -> Result<SemanticI
             }
         }
         for ty in &pf.types {
-            for sup_fqn in resolved_supers.get(&ty.fqn).into_iter().flatten() {
-                let Some(sup) = by_fqn.get(sup_fqn) else {
-                    continue;
-                };
-                push_edge(
-                    &ty.file,
-                    &ty.simple_name,
-                    ty.line,
-                    &sup.file,
-                    &sup.simple_name,
-                    sup.line,
+            for sup_fqn in parents(&ty.fqn).into_iter().flatten() {
+                let sup = by_fqn[sup_fqn.as_str()];
+                graph.link(
+                    (&ty.file, &ty.simple_name, ty.line),
+                    (&sup.file, &sup.simple_name, sup.line),
                     EdgeKind::ImplementsTrait,
                     EdgeSource::DynamicCandidate,
                     format!("java_impl:{}->{}", ty.simple_name, sup.simple_name),
                 );
                 for m in &ty.methods {
-                    if let Some(sm) = sup.methods.iter().find(|sm| sm.name == m.name) {
-                        push_edge(
-                            &ty.file,
-                            &m.qualified_symbol,
-                            m.line,
-                            &sup.file,
-                            &sm.qualified_symbol,
-                            sm.line,
+                    if let Some((_, sm)) = methods.get(&(sup.fqn.as_str(), m.name.as_str())) {
+                        graph.link(
+                            (&ty.file, &m.qualified_symbol, m.line),
+                            (&sup.file, &sm.qualified_symbol, sm.line),
                             EdgeKind::ImplementsTrait,
                             EdgeSource::DynamicCandidate,
                             format!(
@@ -680,24 +528,20 @@ fn index_java_worktree_inner(root: &Path, worktree_id: &str) -> Result<SemanticI
             }
         }
         for call in &pf.calls {
+            let caller: (&str, &str, usize) = (&pf.rel, &call.from_symbol, call.line);
             if call.is_ctor {
                 if let Some(ty_raw) = call.receiver.as_deref()
                     && let Some(tfqn) = resolve_type_fqn(pf, ty_raw)
-                    && let Some(tt) = by_fqn.get(&tfqn)
                 {
-                    let (ts, tl) = tt
-                        .methods
-                        .iter()
-                        .find(|m| m.name == tt.simple_name)
+                    let tt = by_fqn[tfqn];
+                    let (ts, tl) = methods
+                        .get(&(tfqn, tt.simple_name.as_str()))
+                        .map(|(_, m)| m)
                         .map(|m| (m.qualified_symbol.as_str(), m.line))
                         .unwrap_or((tt.simple_name.as_str(), tt.line));
-                    push_edge(
-                        &pf.rel,
-                        &call.from_symbol,
-                        call.line,
-                        &tt.file,
-                        ts,
-                        tl,
+                    graph.link(
+                        caller,
+                        (&tt.file, ts, tl),
                         EdgeKind::Calls,
                         EdgeSource::SyntaxInferred,
                         format!("java_new:{}", tt.simple_name),
@@ -710,10 +554,12 @@ fn index_java_worktree_inner(root: &Path, worktree_id: &str) -> Result<SemanticI
                     find_method_on_type(&call.enclosing_type_fqn, &call.method_name)
                         .map(|(t, m)| (t, m, format!("java_this_call:{}", m.qualified_symbol)))
                         .or_else(|| {
-                            if let Some((owner, mem)) = pf.static_imports.get(&call.method_name) {
-                                return find_method_on_type(owner, mem).map(|(t, m)| {
-                                    (t, m, format!("java_static_import:{}", m.qualified_symbol))
-                                });
+                            if let Some(owner) = pf.static_imports.get(&call.method_name) {
+                                return find_method_on_type(owner, &call.method_name).map(
+                                    |(t, m)| {
+                                        (t, m, format!("java_static_import:{}", m.qualified_symbol))
+                                    },
+                                );
                             }
                             pf.static_wildcards.iter().find_map(|o| {
                                 find_method_on_type(o, &call.method_name).map(|(t, m)| {
@@ -722,35 +568,28 @@ fn index_java_worktree_inner(root: &Path, worktree_id: &str) -> Result<SemanticI
                             })
                         })
                 }
-                Some("super") => resolved_supers
-                    .get(&call.enclosing_type_fqn)
-                    .and_then(|ss| {
-                        ss.iter().find_map(|sf| {
-                            find_method_on_type(sf, &call.method_name).map(|(t, m)| {
-                                (t, m, format!("java_super_call:{}", m.qualified_symbol))
-                            })
-                        })
-                    }),
+                Some("super") => parents(&call.enclosing_type_fqn).and_then(|ss| {
+                    ss.iter().find_map(|sf| {
+                        find_method_on_type(sf, &call.method_name)
+                            .map(|(t, m)| (t, m, format!("java_super_call:{}", m.qualified_symbol)))
+                    })
+                }),
                 Some(recv) => call
                     .resolved_receiver_type
                     .as_deref()
                     .and_then(|tn| resolve_type_fqn(pf, tn))
                     .or_else(|| resolve_type_fqn(pf, recv))
                     .and_then(|tfqn| {
-                        find_method_on_type(&tfqn, &call.method_name)
+                        find_method_on_type(tfqn, &call.method_name)
                             .map(|(t, m)| (t, m, format!("java_call:{recv}.{}", call.method_name)))
                     }),
             };
             if let Some((tt, tm, detail)) = target
-                && !(tt.file == pf.rel && tm.qualified_symbol == call.from_symbol)
+                && !(tt.file == pf.rel && tm.qualified_symbol == call.from_symbol.as_ref())
             {
-                push_edge(
-                    &pf.rel,
-                    &call.from_symbol,
-                    call.line,
-                    &tt.file,
-                    &tm.qualified_symbol,
-                    tm.line,
+                graph.link(
+                    caller,
+                    (&tt.file, &tm.qualified_symbol, tm.line),
                     EdgeKind::Calls,
                     EdgeSource::SyntaxInferred,
                     detail,
@@ -758,12 +597,5 @@ fn index_java_worktree_inner(root: &Path, worktree_id: &str) -> Result<SemanticI
             }
         }
     }
-    Ok(SemanticIndexSnapshot {
-        worktree_id: worktree_id.into(),
-        lang: "java".into(),
-        config_hash,
-        tree_stamp,
-        edges: dedup_edges(edges),
-        exports: dedup_exports(exports),
-    })
+    Ok(graph)
 }

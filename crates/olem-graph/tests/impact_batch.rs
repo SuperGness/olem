@@ -21,16 +21,14 @@ fn snapshot() -> Arc<SemanticIndexSnapshot> {
         ]
         .into_iter()
         .enumerate()
-        .map(|(i, (file, symbol))| SemanticEdge {
-            from_file: "client.rs".into(),
-            from_symbol: format!("caller{i}"),
-            from_line: i + 1,
-            to_file: file.into(),
-            to_symbol: symbol.into(),
-            to_line: 1,
-            kind: EdgeKind::Calls,
-            source: EdgeSource::SyntaxInferred,
-            detail: String::new(),
+        .map(|(i, (file, symbol))| {
+            SemanticEdge::new(
+                ("client.rs", format!("caller{i}"), i + 1),
+                (file, symbol, 1),
+                EdgeKind::Calls,
+                EdgeSource::SyntaxInferred,
+                "",
+            )
         })
         .collect(),
     })
@@ -242,4 +240,155 @@ fn suggested_commands_keep_each_test_name_in_one_argument() {
         r"gradle --no-daemon --offline test --tests '*Team'\''sTest'"
     };
     assert!(commands().contains(&expected_gradle.into()));
+}
+
+#[test]
+fn lexical_audit_keeps_an_unresolved_target_next_to_a_known_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut snap = snapshot();
+    let edges = &mut Arc::make_mut(&mut snap).edges;
+    edges.truncate(1);
+    edges[0].to_symbol = "confirmed".into();
+    std::fs::write(
+        dir.path().join("client.rs"),
+        "fn main() { confirmed(); unknown_call(); }\n",
+    )
+    .unwrap();
+    let result = analyze_impact_shared(
+        dir.path(),
+        &[snap],
+        &[],
+        &["confirmed".into(), "unknown_call".into()],
+        &[],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(result.inferred_edges.len(), 1);
+    assert_eq!(result.unresolved_lexical_hits.len(), 1);
+    assert!(result.unresolved_lexical_hits[0].contains("client.rs:L1:"));
+}
+
+#[test]
+fn lexical_audit_can_resume_after_a_quoted_unicode_name() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("client.rs"),
+        "let label = \"余额\"; 余额();\n",
+    )
+    .unwrap();
+    let result = analyze_impact_shared(
+        dir.path(),
+        &[],
+        &[],
+        &["余额".into()],
+        &["client.rs".into()],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(result.unresolved_lexical_hits.len(), 1);
+    assert!(!result.lexical_audit_incomplete);
+}
+
+#[cfg(unix)]
+#[test]
+fn lexical_audit_reports_an_unreadable_candidate_instead_of_claiming_coverage() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let hidden = dir.path().join("hidden.rs");
+    std::fs::write(dir.path().join("client.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(&hidden, "pub fn request() { update_account(); }\n").unwrap();
+    std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&hidden).is_ok() {
+        return; // A privileged test process can still read this file.
+    }
+    let result = analyze_impact_shared(
+        dir.path(),
+        &[],
+        &[],
+        &["update_account".into()],
+        &["client.rs".into()],
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(result.lexical_audit_incomplete);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("hidden.rs") && w.contains("lexical"))
+    );
+}
+
+#[test]
+fn gradle_kotlin_checks_name_the_manifest_that_will_run() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("build.gradle.kts"), "").unwrap();
+    let result =
+        analyze_impact_shared(dir.path(), &[], &[], &[], &["Main.java".into()], None, None)
+            .unwrap();
+    assert!(result.suggested_checks.iter().any(|c| {
+        c.target == "build.gradle.kts"
+            && c.command.as_deref() == Some("gradle --no-daemon --offline testClasses")
+    }));
+}
+
+#[test]
+fn invalid_package_manifest_does_not_silently_hide_test_runner_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("package.json"), "{bad json").unwrap();
+    let result = analyze_impact_shared(
+        dir.path(),
+        &[],
+        &[],
+        &[],
+        &["tests/widget.test.js".into()],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        result
+            .warnings
+            .iter()
+            .filter(|w| w.contains("package.json"))
+            .count(),
+        1
+    );
+    assert!(
+        result
+            .suggested_checks
+            .iter()
+            .any(|c| c.kind == "test" && c.command.is_none())
+    );
+}
+
+#[test]
+fn nested_eslint_config_does_not_narrow_the_root_lint_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    std::fs::write(root.join("node_modules/.bin/eslint"), "").unwrap();
+    std::fs::write(root.join("eslint.config.js"), "").unwrap();
+    let report = analyze_impact_shared(
+        root,
+        &[],
+        &[],
+        &[],
+        &["app/lib/eslint.config.js".into()],
+        None,
+        None,
+    )
+    .unwrap();
+    let root_check = report
+        .suggested_checks
+        .iter()
+        .find(|c| c.target == "eslint.config.js")
+        .unwrap();
+    assert_eq!(
+        root_check.command.as_deref(),
+        Some("./node_modules/.bin/eslint .")
+    );
 }

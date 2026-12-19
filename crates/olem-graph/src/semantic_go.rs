@@ -1,18 +1,19 @@
 use anyhow::Result;
-use olem_proto::{EdgeKind, EdgeSource, GrammarId, SemanticEdge, SemanticIndexSnapshot};
-use std::collections::{HashMap, HashSet};
+use olem_proto::{EdgeKind, EdgeSource, GrammarId, SemanticIndexSnapshot};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
 use crate::grammars::parse_tree;
-use crate::outline::extract_go_receiver_type;
+use crate::outline::{extract_go_receiver_type, walk_preorder};
+use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
-    SemanticParsedFileCache, StampLookupMode, dedup_edges, dedup_exports, first_line_header,
-    get_or_compute_lang_stamps, load_or_parse_sources, make_export_sig,
+    SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, first_line_header, join_source_path,
+    optional_file, read_config, selector_parts, walk_method_body,
 };
 
-pub const GO_SEMANTIC_ANALYZER_VERSION: &str = "go-sem-v1";
+pub const GO_SEMANTIC_ANALYZER_VERSION: &str = "go-sem-v2";
 const MAX_DYNAMIC_IMPLS_PER_IFACE: usize = 32;
 
 fn is_go_source(rel: &str) -> bool {
@@ -22,17 +23,15 @@ fn is_go_config(rel: &str) -> bool {
     matches!(rel, "go.mod" | "go.work") || rel.ends_with("/go.mod") || rel.ends_with("/go.work")
 }
 
+pub(crate) const LANGUAGE: SyntaxLanguage = SyntaxLanguage {
+    name: "go",
+    version: GO_SEMANTIC_ANALYZER_VERSION,
+    is_source: is_go_source,
+    is_config: is_go_config,
+};
+
 pub fn compute_go_stamps(root: &Path) -> (String, String) {
-    crate::semantic_rust::run_on_semantic_pool(|| {
-        let (_, _, cfg, tree) = get_or_compute_lang_stamps(
-            root,
-            GO_SEMANTIC_ANALYZER_VERSION,
-            StampLookupMode::ComputeStamps,
-            is_go_source,
-            is_go_config,
-        );
-        (cfg, tree)
-    })
+    LANGUAGE.stamps(root)
 }
 
 #[derive(Debug, Clone)]
@@ -59,11 +58,10 @@ struct GoCallSite {
     from_symbol: String,
     line: usize,
     segments: Vec<String>,
-    resolved_first_type: Option<(String, String)>,
-    resolved_first_ctor: Option<(String, String)>,
+    receiver: Option<GoBinding>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct ParsedGoFile {
     rel: String,
     pkg_dir: String,
@@ -140,7 +138,7 @@ fn extract_go_return_type(node: Node<'_>, source: &str) -> Option<(String, Strin
 fn collect_go_params_types(
     params_node: Node<'_>,
     source: &str,
-    out: &mut HashMap<String, (String, String)>,
+    out: &mut HashMap<String, GoBinding>,
 ) {
     let mut c = params_node.walk();
     for ch in params_node.named_children(&mut c).filter(|n| {
@@ -162,667 +160,490 @@ fn collect_go_params_types(
         {
             let name = source[sub.byte_range()].trim();
             if !name.is_empty() && name != "_" {
-                out.insert(name.into(), ty_ref.clone());
+                out.insert(name.into(), GoBinding::Type(ty_ref.clone()));
             }
         }
     }
 }
 
-fn split_selector_chain(mut cur: Node<'_>, source: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    for _ in 0..6 {
-        match cur.kind() {
-            "identifier" | "field_identifier" | "package_identifier" => {
-                let s = source[cur.byte_range()].trim();
-                if !s.is_empty() {
-                    parts.push(s.into());
-                }
-                break;
-            }
-            "selector_expression" => {
-                if let Some(f) = cur.child_by_field_name("field") {
-                    let s = source[f.byte_range()].trim();
-                    if !s.is_empty() {
-                        parts.push(s.into());
-                    }
-                }
-                let Some(op) = cur.child_by_field_name("operand") else {
-                    break;
-                };
-                cur = op;
-            }
-            "parenthesized_expression" => {
-                let Some(inner) = cur.named_child(0) else {
-                    break;
-                };
-                cur = inner;
-            }
-            _ => break,
-        }
-    }
-    parts.reverse();
-    parts
+#[derive(Debug, Clone)]
+enum GoBinding {
+    Type((String, String)),
+    Constructor(String, String),
+    Unknown,
 }
 
-type GoTypeOrCtor = (Option<(String, String)>, Option<(String, String)>);
-
-fn infer_rhs_type_or_ctor(rhs: Node<'_>, source: &str) -> GoTypeOrCtor {
-    match rhs.kind() {
-        "unary_expression" => rhs
-            .child_by_field_name("operand")
-            .map_or((None, None), |op| infer_rhs_type_or_ctor(op, source)),
-        "composite_literal" => (
-            rhs.child_by_field_name("type")
-                .and_then(|t| extract_go_type_ref(t, source)),
-            None,
-        ),
+fn infer_go_binding(mut rhs: Node<'_>, source: &str) -> Option<GoBinding> {
+    while rhs.kind() == "unary_expression" {
+        rhs = rhs.child_by_field_name("operand")?;
+    }
+    let ty = match rhs.kind() {
+        "composite_literal" => rhs.child_by_field_name("type")?,
         "call_expression" => {
-            if let Some(func) = rhs.child_by_field_name("function") {
-                let segs = split_selector_chain(func, source);
-                if segs.len() == 1 {
-                    if segs[0] == "new"
-                        && let Some(a0) = rhs
-                            .child_by_field_name("arguments")
-                            .and_then(|a| a.named_child(0))
-                    {
-                        return (extract_go_type_ref(a0, source), None);
-                    }
-                    return (None, Some((String::new(), segs[0].clone())));
-                } else if segs.len() == 2 {
-                    return (None, Some((segs[0].clone(), segs[1].clone())));
-                }
+            let parts = selector_parts(rhs.child_by_field_name("function")?, source);
+            match parts.as_slice() {
+                [name] if name == "new" => rhs.child_by_field_name("arguments")?.named_child(0)?,
+                [name] => return Some(GoBinding::Constructor(String::new(), name.clone())),
+                [pkg, name] => return Some(GoBinding::Constructor(pkg.clone(), name.clone())),
+                _ => return None,
             }
-            (None, None)
         }
-        _ => (None, None),
-    }
+        _ => return None,
+    };
+    extract_go_type_ref(ty, source).map(GoBinding::Type)
 }
 
 fn walk_go_body_calls(
-    node: Node<'_>,
+    function: Node<'_>,
     source: &str,
     from_symbol: &str,
-    local_types: &mut HashMap<String, (String, String)>,
-    local_ctors: &mut HashMap<String, (String, String)>,
     calls: &mut Vec<GoCallSite>,
 ) {
-    let mut record_rhs = |name: String, rnode: Node<'_>| {
-        if name.is_empty() || name == "_" {
-            return;
-        }
-        let (ty, ctor) = infer_rhs_type_or_ctor(rnode, source);
-        if let Some(t) = ty {
-            local_types.insert(name, t);
-        } else if let Some(c) = ctor {
-            local_ctors.insert(name, c);
-        }
+    let Some(body) = function.child_by_field_name("body") else {
+        return;
     };
-    match node.kind() {
-        "short_var_declaration" => {
-            if let (Some(left), Some(right)) = (
-                node.child_by_field_name("left"),
-                node.child_by_field_name("right"),
-            ) {
-                let (mut lc, mut rc) = (left.walk(), right.walk());
-                let lhs: Vec<String> = left
-                    .named_children(&mut lc)
-                    .filter(|n| n.kind() == "identifier")
-                    .map(|n| source[n.byte_range()].trim().into())
-                    .collect();
-                let rhs: Vec<Node<'_>> = right.named_children(&mut rc).collect();
-                if rhs.len() == 1 && !lhs.is_empty() {
-                    record_rhs(lhs[0].clone(), rhs[0]);
-                } else {
-                    for (n, rn) in lhs.into_iter().zip(rhs) {
-                        record_rhs(n, rn);
-                    }
-                }
-            }
+    let mut params = HashMap::new();
+    for field in ["receiver", "parameters"] {
+        if let Some(node) = function.child_by_field_name(field) {
+            collect_go_params_types(node, source, &mut params);
         }
-        "var_spec" => {
-            if let Some(ty_ref) = node
-                .child_by_field_name("type")
-                .and_then(|t| extract_go_type_ref(t, source))
-            {
-                let mut vc = node.walk();
-                for ch in node
-                    .named_children(&mut vc)
+    }
+    walk_method_body(body, &HashMap::new(), params, |node, bindings| {
+        match node.kind() {
+            "short_var_declaration" | "var_spec" => {
+                let left = node.child_by_field_name("left").unwrap_or(node);
+                let value = node
+                    .child_by_field_name("right")
+                    .or_else(|| node.child_by_field_name("value"))
+                    .unwrap_or(node);
+                let ty = node
+                    .child_by_field_name("type")
+                    .and_then(|n| extract_go_type_ref(n, source));
+                let mut cursor = left.walk();
+                let mut values = value.walk();
+                let mut rhs = value.named_children(&mut values);
+                for name in left
+                    .named_children(&mut cursor)
                     .filter(|n| n.kind() == "identifier")
                 {
-                    let name = source[ch.byte_range()].trim();
-                    if !name.is_empty() && name != "_" {
-                        local_types.insert(name.into(), ty_ref.clone());
+                    let ident = source[name.byte_range()].trim();
+                    let expr = rhs.next();
+                    if !ident.is_empty() && ident != "_" {
+                        let binding = ty
+                            .clone()
+                            .map(GoBinding::Type)
+                            .or_else(|| expr.and_then(|n| infer_go_binding(n, source)))
+                            .unwrap_or(GoBinding::Unknown);
+                        bindings.locals().insert(ident.into(), binding);
                     }
                 }
-            } else if let Some(val_n) = node.child_by_field_name("value") {
-                let name = node
-                    .child_by_field_name("name")
-                    .map(|n| source[n.byte_range()].trim().to_string())
-                    .unwrap_or_default();
-                if let Some(r) = if val_n.kind() == "expression_list" {
-                    val_n.named_child(0)
-                } else {
-                    Some(val_n)
-                } {
-                    record_rhs(name, r);
-                }
             }
-        }
-        "call_expression" => {
-            if let Some(func) = node.child_by_field_name("function") {
-                let segs = split_selector_chain(func, source);
-                if !segs.is_empty() {
-                    let first = segs.first().map(String::as_str);
+            "call_expression" => {
+                let Some(func) = node.child_by_field_name("function") else {
+                    return;
+                };
+                let segments = selector_parts(func, source);
+                if let Some(first) = segments.first() {
                     calls.push(GoCallSite {
                         from_symbol: from_symbol.into(),
                         line: node.start_position().row + 1,
-                        resolved_first_type: first.and_then(|k| local_types.get(k).cloned()),
-                        resolved_first_ctor: first.and_then(|k| local_ctors.get(k).cloned()),
-                        segments: segs,
+                        receiver: bindings.receiver_type(first),
+                        segments,
                     });
                 }
             }
+            _ => {}
         }
-        _ => {}
-    }
-    let mut c = node.walk();
-    for ch in node.named_children(&mut c) {
-        walk_go_body_calls(ch, source, from_symbol, local_types, local_ctors, calls);
-    }
+    });
 }
 
 fn parse_go_file(rel: &str, source: &str) -> ParsedGoFile {
     let mut parsed = ParsedGoFile {
         rel: rel.into(),
         pkg_dir: rel_parent_dir(rel),
-        pkg_name: String::new(),
         is_test: rel.ends_with("_test.go"),
-        imports: Vec::new(),
-        decls: Vec::new(),
-        struct_fields: HashMap::new(),
-        interfaces: HashMap::new(),
-        calls: Vec::new(),
+        ..Default::default()
     };
     let Some(tree) = parse_tree(GrammarId::Go, source) else {
         return parsed;
     };
-    let root = tree.root_node();
-    let mut cursor = root.walk();
-    for child in root.named_children(&mut cursor) {
-        match child.kind() {
+    let text = |node: Node<'_>| source[node.byte_range()].trim();
+    let name_of = |node: Node<'_>| {
+        node.child_by_field_name("name")
+            .map(text)
+            .filter(|s| !s.is_empty())
+    };
+    walk_preorder(tree.root_node(), |node, _| {
+        let line = node.start_position().row + 1;
+        match node.kind() {
+            "source_file" | "import_declaration" | "import_spec_list" | "type_declaration" => {
+                return true;
+            }
             "package_clause" => {
-                let mut pc = child.walk();
-                if let Some(sub) = child
-                    .named_children(&mut pc)
-                    .find(|s| s.kind() == "package_identifier")
-                {
-                    parsed.pkg_name = source[sub.byte_range()].trim().into();
+                if let Some(name) = node.named_child(0) {
+                    parsed.pkg_name = text(name).into();
                 }
             }
-            "import_declaration" => {
-                let mut stack = vec![child];
-                while let Some(n) = stack.pop() {
-                    if n.kind() == "import_spec" {
-                        let path = n
-                            .child_by_field_name("path")
-                            .map(|p| unquote_go_string(&source[p.byte_range()]))
-                            .unwrap_or_default();
-                        if !path.is_empty() {
-                            let alias = n
-                                .child_by_field_name("name")
-                                .map(|a| source[a.byte_range()].trim().to_string())
-                                .filter(|s| !s.is_empty());
-                            parsed.imports.push(GoImport {
-                                alias,
-                                path,
-                                line: n.start_position().row + 1,
-                            });
-                        }
-                    } else {
-                        let mut ic = n.walk();
-                        stack.extend(n.named_children(&mut ic));
-                    }
-                }
-            }
-            "type_declaration" => {
-                let mut tc = child.walk();
-                for spec in child
-                    .named_children(&mut tc)
-                    .filter(|s| s.kind() == "type_spec")
+            "import_spec" => {
+                if let Some(path) = node
+                    .child_by_field_name("path")
+                    .map(text)
+                    .map(unquote_go_string)
+                    && !path.is_empty()
                 {
-                    let Some(name) = spec
-                        .child_by_field_name("name")
-                        .map(|n| source[n.byte_range()].trim().to_string())
-                        .filter(|s| !s.is_empty())
-                    else {
-                        continue;
-                    };
-                    let (line, sig, mut kind) = (
-                        spec.start_position().row + 1,
-                        first_line_header(spec, source),
-                        "type".to_string(),
-                    );
-                    if let Some(ty_n) = spec.child_by_field_name("type") {
-                        match ty_n.kind() {
-                            "struct_type" => {
-                                kind = "struct".into();
-                                let (mut fields, mut stack) = (HashMap::new(), vec![ty_n]);
-                                while let Some(sn) = stack.pop() {
-                                    if sn.kind() == "field_declaration" {
-                                        if let Some(tr) = sn
-                                            .child_by_field_name("type")
-                                            .and_then(|ft| extract_go_type_ref(ft, source))
-                                        {
-                                            let (mut found, mut fc) = (false, sn.walk());
-                                            for sub in sn
-                                                .named_children(&mut fc)
-                                                .filter(|s| s.kind() == "field_identifier")
-                                            {
-                                                let fnm = source[sub.byte_range()].trim();
-                                                if !fnm.is_empty() {
-                                                    fields.insert(fnm.into(), tr.clone());
-                                                    found = true;
-                                                }
-                                            }
-                                            if !found {
-                                                fields.insert(tr.1.clone(), tr);
-                                            }
-                                        }
-                                    } else {
-                                        let mut sc = sn.walk();
-                                        stack.extend(sn.named_children(&mut sc));
-                                    }
-                                }
-                                parsed.struct_fields.insert(name.clone(), fields);
-                            }
-                            "interface_type" => {
-                                kind = "interface".into();
-                                let (mut methods, mut stack) = (HashSet::new(), vec![ty_n]);
-                                while let Some(in_n) = stack.pop() {
-                                    if matches!(in_n.kind(), "method_elem" | "method_spec") {
-                                        let mn = in_n.child_by_field_name("name").or_else(|| {
-                                            let mut mc = in_n.walk();
-                                            in_n.named_children(&mut mc)
-                                                .find(|c| c.kind() == "field_identifier")
-                                        });
-                                        if let Some(mname) = mn
-                                            .map(|n| source[n.byte_range()].trim())
-                                            .filter(|s| !s.is_empty())
-                                        {
-                                            methods.insert(mname.into());
-                                        }
-                                    } else {
-                                        let mut ic = in_n.walk();
-                                        stack.extend(in_n.named_children(&mut ic));
-                                    }
-                                }
-                                if !methods.is_empty() {
-                                    parsed.interfaces.insert(name.clone(), (line, methods));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    parsed.decls.push(GoDecl {
-                        file: rel.into(),
-                        symbol: name.clone(),
-                        bare_name: name,
-                        receiver: None,
-                        kind,
+                    parsed.imports.push(GoImport {
+                        alias: name_of(node).map(str::to_owned),
+                        path,
                         line,
-                        signature: sig,
-                        return_type: None,
                     });
                 }
             }
-            "function_declaration" | "method_declaration" => {
-                let Some(name) = child
-                    .child_by_field_name("name")
-                    .map(|n| source[n.byte_range()].trim().to_string())
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
+            "type_spec" | "function_declaration" | "method_declaration" => {
+                let Some(name) = name_of(node) else {
+                    return false;
                 };
-                let is_method = child.kind() == "method_declaration";
-                let recv = is_method
-                    .then(|| extract_go_receiver_type(child, source))
+                let receiver = (node.kind() == "method_declaration")
+                    .then(|| extract_go_receiver_type(node, source))
                     .flatten();
-                let symbol = recv
+                let symbol = receiver
                     .as_ref()
-                    .map_or_else(|| name.clone(), |r| format!("{r}::{name}"));
+                    .map_or_else(|| name.to_owned(), |r| format!("{r}::{name}"));
+                let kind = if node.kind() == "type_spec" {
+                    parse_go_members(node, name, source, &mut parsed)
+                } else {
+                    walk_go_body_calls(node, source, &symbol, &mut parsed.calls);
+                    if node.kind() == "method_declaration" {
+                        "method"
+                    } else {
+                        "func"
+                    }
+                };
                 parsed.decls.push(GoDecl {
                     file: rel.into(),
-                    symbol: symbol.clone(),
-                    bare_name: name,
-                    receiver: recv,
-                    kind: if is_method { "method" } else { "func" }.into(),
-                    line: child.start_position().row + 1,
-                    signature: first_line_header(child, source),
-                    return_type: extract_go_return_type(child, source),
+                    symbol,
+                    bare_name: name.into(),
+                    receiver,
+                    kind: kind.into(),
+                    line,
+                    signature: first_line_header(node, source),
+                    return_type: extract_go_return_type(node, source),
                 });
-                let (mut local_types, mut local_ctors) = (HashMap::new(), HashMap::new());
-                if let Some(r_node) = child.child_by_field_name("receiver") {
-                    collect_go_params_types(r_node, source, &mut local_types);
-                }
-                if let Some(params) = child.child_by_field_name("parameters") {
-                    collect_go_params_types(params, source, &mut local_types);
-                }
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk_go_body_calls(
-                        body,
-                        source,
-                        &symbol,
-                        &mut local_types,
-                        &mut local_ctors,
-                        &mut parsed.calls,
-                    );
-                }
             }
             _ => {}
         }
-    }
+        false
+    });
     parsed
 }
 
-fn parse_go_modules(
-    canon_root: &Path,
-    walked: &[crate::search::WalkedFileEntry],
-) -> Vec<(String, String)> {
-    let parse_mod_line = |txt: &str| {
-        txt.lines().find_map(|l| {
-            l.trim()
-                .strip_prefix("module ")
-                .and_then(|r| r.split_whitespace().next())
-                .map(|s| s.trim_matches('"').to_string())
-                .filter(|s| !s.is_empty())
-        })
+fn parse_go_members(
+    spec: Node<'_>,
+    name: &str,
+    source: &str,
+    file: &mut ParsedGoFile,
+) -> &'static str {
+    let Some(ty) = spec.child_by_field_name("type") else {
+        return "type";
     };
-    let mut mods: Vec<(String, String)> = walked
-        .iter()
-        .filter_map(|e| {
-            let rel = e.rel_path.replace('\\', "/");
-            (rel == "go.mod" || rel.ends_with("/go.mod"))
-                .then(|| {
-                    std::fs::read_to_string(&e.abs_path)
-                        .ok()
-                        .and_then(|t| parse_mod_line(&t))
-                        .map(|mp| (rel_parent_dir(&rel), mp))
-                })
-                .flatten()
-        })
-        .collect();
-    if let Ok(text) = std::fs::read_to_string(canon_root.join("go.work")) {
-        for t in text
-            .lines()
-            .map(|l| l.trim().trim_start_matches("use ").trim())
-        {
-            if t.is_empty() || t.starts_with("//") || t == "(" || t == ")" || t.starts_with("go ") {
-                continue;
-            }
-            let dir = t
-                .trim_matches('"')
-                .trim_start_matches("./")
-                .trim_end_matches('/');
-            if let Ok(mtxt) = std::fs::read_to_string(canon_root.join(dir).join("go.mod"))
-                && let Some(mp) = parse_mod_line(&mtxt)
-                && !mods.iter().any(|(_, m)| m == &mp)
-            {
-                mods.push((dir.into(), mp));
-            }
+    match ty.kind() {
+        "struct_type" => {
+            let mut fields = HashMap::new();
+            walk_preorder(ty, |node, _| {
+                if node.kind() != "field_declaration" {
+                    return true;
+                }
+                if let Some(ty) = node
+                    .child_by_field_name("type")
+                    .and_then(|n| extract_go_type_ref(n, source))
+                {
+                    let mut cursor = node.walk();
+                    let mut names = node
+                        .named_children(&mut cursor)
+                        .filter(|n| n.kind() == "field_identifier")
+                        .map(|n| source[n.byte_range()].trim())
+                        .filter(|s| !s.is_empty())
+                        .peekable();
+                    if names.peek().is_none() {
+                        fields.insert(ty.1.clone(), ty);
+                    } else {
+                        fields.extend(names.map(|s| (s.to_owned(), ty.clone())));
+                    }
+                }
+                false
+            });
+            file.struct_fields.insert(name.into(), fields);
+            "struct"
         }
+        "interface_type" => {
+            let mut methods = HashSet::new();
+            walk_preorder(ty, |node, _| {
+                if !matches!(node.kind(), "method_elem" | "method_spec") {
+                    return true;
+                }
+                if let Some(method) = node
+                    .child_by_field_name("name")
+                    .or_else(|| {
+                        node.named_child(0)
+                            .filter(|n| n.kind() == "field_identifier")
+                    })
+                    .map(|n| source[n.byte_range()].trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    methods.insert(method.to_owned());
+                }
+                false
+            });
+            if !methods.is_empty() {
+                file.interfaces
+                    .insert(name.into(), (spec.start_position().row + 1, methods));
+            }
+            "interface"
+        }
+        _ => "type",
     }
-    mods.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
-    mods
 }
 
-fn resolve_go_import_dir(
-    import_path: &str,
-    mods: &[(String, String)],
-    pkg_dirs: &HashSet<String>,
-) -> Option<String> {
-    for (mod_dir, mod_path) in mods {
-        if import_path == mod_path && pkg_dirs.contains(mod_dir) {
-            return Some(mod_dir.clone());
-        }
-        if let Some(sub) = import_path
-            .strip_prefix(mod_path)
-            .and_then(|s| s.strip_prefix('/'))
-        {
-            let td = if mod_dir.is_empty() {
-                sub.into()
+fn parse_go_modules(
+    root: &Path,
+    walked: &[WalkedFileEntry],
+) -> Result<HashMap<String, Vec<String>>> {
+    let mut manifests: BTreeSet<_> = walked
+        .iter()
+        .filter_map(|file| {
+            let path = file.rel_path.as_str();
+            (path == "go.mod" || path.ends_with("/go.mod")).then(|| path.to_owned())
+        })
+        .collect();
+    // go.work may explicitly select a manifest excluded by the directory walk.
+    let workspace = root.join("go.work");
+    if optional_file(&workspace)? {
+        let mut in_use = false;
+        for raw in read_config(&workspace)?.lines() {
+            let line = raw.split("//").next().unwrap().trim();
+            let entry = if let Some(("use", rest)) = line.split_once(char::is_whitespace) {
+                rest.trim()
+            } else if in_use {
+                line
             } else {
-                format!("{mod_dir}/{sub}")
+                continue;
             };
-            if pkg_dirs.contains(&td) {
-                return Some(td);
+            if matches!(entry, "(" | ")") {
+                in_use = entry == "(";
+                continue;
+            }
+            if entry.is_empty() {
+                continue;
+            }
+            let Some(rel) = join_source_path(entry.trim_matches('"'), "go.mod") else {
+                continue;
+            };
+            if !manifests.contains(&rel) && optional_file(&root.join(&rel))? {
+                manifests.insert(rel);
             }
         }
     }
-    None
+    let mut modules = HashMap::<String, Vec<String>>::new();
+    for rel in manifests {
+        let text = read_config(&root.join(&rel))?;
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            if fields.next() == Some("module")
+                && let Some(name) = fields.next()
+            {
+                modules
+                    .entry(name.trim_matches('"').to_owned())
+                    .or_default()
+                    .push(rel_parent_dir(&rel));
+                break;
+            }
+        }
+    }
+    for paths in modules.values_mut() {
+        paths.sort_unstable();
+    }
+    Ok(modules)
+}
+
+fn resolve_go_import_dir<'a>(
+    path: &str,
+    modules: &HashMap<String, Vec<String>>,
+    dirs: &HashSet<&'a str>,
+) -> Option<&'a str> {
+    let mut prefix = path;
+    loop {
+        if let Some(roots) = modules.get(prefix) {
+            let sub = path[prefix.len()..].trim_start_matches('/');
+            for root in roots {
+                let found = match (root.is_empty(), sub.is_empty()) {
+                    (true, _) => dirs.get(sub),
+                    (_, true) => dirs.get(root.as_str()),
+                    _ => dirs.get(format!("{root}/{sub}").as_str()),
+                };
+                if let Some(&dir) = found {
+                    return Some(dir);
+                }
+            }
+        }
+        prefix = prefix.rsplit_once('/')?.0;
+    }
 }
 
 pub fn index_go_worktree(root: &Path, worktree_id: &str) -> Result<SemanticIndexSnapshot> {
-    crate::semantic_rust::run_on_semantic_pool(|| index_go_worktree_inner(root, worktree_id))
+    static CACHE: LazyLock<SemanticParsedFileCache<ParsedGoFile>> =
+        LazyLock::new(SemanticParsedFileCache::default);
+    LANGUAGE.index(root, worktree_id, &CACHE, parse_go_file, resolve)
 }
 
-fn go_parsed_file_cache() -> &'static SemanticParsedFileCache<ParsedGoFile> {
-    static CACHE: OnceLock<SemanticParsedFileCache<ParsedGoFile>> = OnceLock::new();
-    CACHE.get_or_init(SemanticParsedFileCache::default)
+struct GoImports<'a> {
+    dir: &'a str,
+    aliases: HashMap<&'a str, &'a str>,
+    dots: Vec<&'a str>,
 }
 
-fn index_go_worktree_inner(root: &Path, worktree_id: &str) -> Result<SemanticIndexSnapshot> {
-    let (canon_root, walked, config_hash, tree_stamp) = get_or_compute_lang_stamps(
-        root,
-        GO_SEMANTIC_ANALYZER_VERSION,
-        StampLookupMode::FullIndex,
-        is_go_source,
-        is_go_config,
-    );
-    let parsed_files = load_or_parse_sources(
-        go_parsed_file_cache(),
-        &canon_root,
-        &walked,
-        is_go_source,
-        parse_go_file,
-    );
-    if parsed_files.is_empty() {
-        return Ok(SemanticIndexSnapshot {
-            worktree_id: worktree_id.into(),
-            lang: "go".into(),
-            config_hash,
-            tree_stamp,
-            edges: vec![],
-            exports: vec![],
-        });
-    }
-    let mods = parse_go_modules(&canon_root, &walked);
-
-    let (mut pkg_dirs, mut pkg_dir_name, mut pkg_rep_file) =
-        (HashSet::new(), HashMap::new(), HashMap::new());
-    type FieldMap = HashMap<String, (String, String)>;
-    let mut pkg_top_decls: HashMap<(String, String), &GoDecl> = HashMap::new();
-    let mut pkg_methods: HashMap<(String, String, String), &GoDecl> = HashMap::new();
-    let mut pkg_struct_fields: HashMap<(String, String), FieldMap> = HashMap::new();
-    let mut type_method_sets: HashMap<(String, String), HashMap<String, &GoDecl>> = HashMap::new();
-    let (mut all_interfaces, mut type_defs, mut exports) = (Vec::new(), HashMap::new(), Vec::new());
-
-    for pf in &parsed_files {
-        pkg_dirs.insert(pf.pkg_dir.clone());
-        if !pf.is_test {
-            pkg_rep_file
-                .entry(pf.pkg_dir.clone())
-                .or_insert_with(|| pf.rel.clone());
-            if !pf.pkg_name.is_empty() && !pf.pkg_name.ends_with("_test") {
-                pkg_dir_name
-                    .entry(pf.pkg_dir.clone())
-                    .or_insert_with(|| pf.pkg_name.clone());
-            }
-        }
-        for d in &pf.decls {
-            if !pf.is_test {
-                exports.push(make_export_sig(
-                    &d.file,
-                    &d.symbol,
-                    &d.kind,
-                    d.signature.clone(),
-                    d.line,
-                ));
-            }
-            if let Some(ref recv) = d.receiver {
-                pkg_methods
-                    .entry((pf.pkg_dir.clone(), recv.clone(), d.bare_name.clone()))
-                    .or_insert(d);
-                type_method_sets
-                    .entry((pf.pkg_dir.clone(), recv.clone()))
-                    .or_default()
-                    .insert(d.bare_name.clone(), d);
-            } else {
-                let key = (pf.pkg_dir.clone(), d.bare_name.clone());
-                if !pf.is_test || !pkg_top_decls.contains_key(&key) {
-                    pkg_top_decls.entry(key.clone()).or_insert(d);
-                }
-                if matches!(d.kind.as_str(), "struct" | "interface" | "type") {
-                    type_defs
-                        .entry(key)
-                        .or_insert_with(|| (d.file.clone(), d.line));
-                }
-            }
-        }
-        for (sname, fields) in &pf.struct_fields {
-            pkg_struct_fields
-                .entry((pf.pkg_dir.clone(), sname.clone()))
-                .or_default()
-                .extend(fields.clone());
-        }
-        for (iname, (line, methods)) in &pf.interfaces {
-            all_interfaces.push((
-                pf.pkg_dir.clone(),
-                pf.rel.clone(),
-                iname.clone(),
-                *line,
-                methods.clone(),
-            ));
+impl<'a> GoImports<'a> {
+    fn package(&self, alias: &str) -> Option<&'a str> {
+        if alias.is_empty() {
+            Some(self.dir)
+        } else {
+            self.aliases.get(alias).copied()
         }
     }
 
-    let mut edges = Vec::new();
-    let mut push_edge = |ff: &str, fs: &str, fl, tf: &str, ts: &str, tl, kind, source, detail| {
-        edges.push(SemanticEdge {
-            from_file: ff.into(),
-            from_symbol: fs.into(),
-            from_line: fl,
-            to_file: tf.into(),
-            to_symbol: ts.into(),
-            to_line: tl,
-            kind,
-            source,
-            detail,
-        });
-    };
-    let iface_by_key: HashMap<(&str, &str), usize> = all_interfaces
-        .iter()
-        .enumerate()
-        .map(|(i, (d, _, n, _, _))| ((d.as_str(), n.as_str()), i))
-        .collect();
-
-    // 1. Interface structural satisfaction via inverted method -> type BitSet
-    let type_vec: Vec<_> = type_method_sets.iter().collect();
-    let num_words = type_vec.len().div_ceil(64);
-    let mut method_to_type_bits: HashMap<&str, Vec<u64>> = HashMap::new();
-    for (tid, (_, m_map)) in type_vec.iter().enumerate() {
-        let (word, bit) = (tid >> 6, 1u64 << (tid & 63));
-        for mname in m_map.keys() {
-            method_to_type_bits
-                .entry(mname.as_str())
-                .or_insert_with(|| vec![0u64; num_words])[word] |= bit;
-        }
+    fn qualified<'b>(&self, (pkg, name): &'b (String, String)) -> Option<(&'a str, &'b str)> {
+        Some((self.package(pkg)?, name))
     }
-    let mut cand_bits = vec![0u64; num_words];
-    for (iface_dir, iface_file, iface_name, iface_line, iface_methods) in &all_interfaces {
-        if iface_methods.is_empty() || num_words == 0 {
-            continue;
-        }
-        let mut iter = iface_methods.iter();
-        let Some(first_bits) = iter
-            .next()
-            .and_then(|m| method_to_type_bits.get(m.as_str()))
-        else {
-            continue;
-        };
-        cand_bits.copy_from_slice(first_bits);
-        if !iter.all(|m| {
-            method_to_type_bits.get(m.as_str()).is_some_and(|mb| {
-                let mut nz = false;
-                for (dst, &src) in cand_bits.iter_mut().zip(mb) {
-                    *dst &= src;
-                    nz |= *dst != 0;
-                }
-                nz
-            })
-        }) {
-            continue;
-        }
-        let mut impl_count = 0usize;
-        'words: for (w_idx, &mut_word) in cand_bits.iter().enumerate() {
-            let mut w = mut_word;
-            while w != 0 {
-                let tid = (w_idx << 6) + w.trailing_zeros() as usize;
-                w &= w - 1;
-                let ((t_dir, t_name), m_map) = type_vec[tid];
-                if t_dir == iface_dir && t_name == iface_name {
-                    continue;
-                }
-                impl_count += 1;
-                if impl_count > MAX_DYNAMIC_IMPLS_PER_IFACE {
-                    break 'words;
-                }
-                if let Some((t_file, t_line)) = type_defs.get(&(t_dir.clone(), t_name.clone())) {
-                    push_edge(
-                        t_file,
-                        t_name,
-                        *t_line,
-                        iface_file,
-                        iface_name,
-                        *iface_line,
-                        EdgeKind::ImplementsTrait,
-                        EdgeSource::DynamicCandidate,
-                        format!("go_iface_impl:{t_name}->{iface_name}"),
-                    );
-                }
-                for m in iface_methods {
-                    if let Some(md) = m_map.get(m) {
-                        push_edge(
-                            &md.file,
-                            &md.symbol,
-                            md.line,
-                            iface_file,
-                            &format!("{iface_name}::{m}"),
-                            *iface_line,
-                            EdgeKind::ImplementsTrait,
-                            EdgeSource::DynamicCandidate,
-                            format!("go_iface_method:{}->{iface_name}::{m}", md.symbol),
-                        );
-                    }
-                }
-            }
-        }
-    }
+}
 
-    // 2. Per-file imports and calls
-    for pf in &parsed_files {
-        let (mut import_map, mut dot_imports) = (HashMap::new(), Vec::new());
-        for imp in &pf.imports {
-            let Some(target_dir) = resolve_go_import_dir(&imp.path, &mods, &pkg_dirs) else {
+type Receiver<'a> = (&'a str, &'a str);
+type GoMethods<'a> = HashMap<(&'a str, &'a str, &'a str), &'a GoDecl>;
+
+fn link_go_implementations(
+    files: &[Arc<ParsedGoFile>],
+    methods: &GoMethods<'_>,
+    declarations: &HashMap<Receiver<'_>, &GoDecl>,
+    graph: &mut SyntaxGraph,
+) {
+    if files.iter().all(|file| file.interfaces.is_empty()) {
+        return;
+    }
+    // Start with the rarest required method. Only store actual receivers and
+    // order them before the limit, so the same project yields the same edges.
+    let mut receivers: HashMap<&str, Vec<Receiver<'_>>> = HashMap::new();
+    for &(dir, name, method) in methods.keys() {
+        receivers.entry(method).or_default().push((dir, name));
+    }
+    for list in receivers.values_mut() {
+        list.sort_unstable();
+    }
+    for file in files {
+        for (iface, (line, required)) in &file.interfaces {
+            let Some(candidates) = required
+                .iter()
+                .map(|m| receivers.get(m.as_str()).map_or(&[][..], Vec::as_slice))
+                .min_by_key(|list| list.len())
+            else {
                 continue;
             };
-            if let Some(rep) = pkg_rep_file.get(&target_dir) {
-                push_edge(
-                    &pf.rel,
-                    "<module>",
-                    imp.line,
-                    rep,
-                    "*",
-                    1,
+            let matching = candidates.iter().copied().filter(|&(dir, name)| {
+                (dir != file.pkg_dir || name != iface)
+                    && required
+                        .iter()
+                        .all(|m| methods.contains_key(&(dir, name, m)))
+            });
+            for (dir, name) in matching.take(MAX_DYNAMIC_IMPLS_PER_IFACE) {
+                if let Some(decl) = declarations.get(&(dir, name)) {
+                    graph.link(
+                        (&decl.file, name, decl.line),
+                        (&file.rel, iface, *line),
+                        EdgeKind::ImplementsTrait,
+                        EdgeSource::DynamicCandidate,
+                        format!("go_iface_impl:{name}->{iface}"),
+                    );
+                }
+                for m in required {
+                    let method = methods[&(dir, name, m.as_str())];
+                    graph.link(
+                        (&method.file, &method.symbol, method.line),
+                        (&file.rel, &format!("{iface}::{m}"), *line),
+                        EdgeKind::ImplementsTrait,
+                        EdgeSource::DynamicCandidate,
+                        format!("go_iface_method:{}->{iface}::{m}", method.symbol),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn resolve(
+    canon_root: &Path,
+    walked: &[WalkedFileEntry],
+    files: &[Arc<ParsedGoFile>],
+) -> Result<SyntaxGraph> {
+    let mut graph = SyntaxGraph::default();
+    let mods = parse_go_modules(canon_root, walked)?;
+    let mut dirs = HashSet::new();
+    let mut packages = HashMap::new();
+    let mut declarations = HashMap::new();
+    let mut methods = GoMethods::new();
+    let mut fields = HashMap::new();
+    let mut interfaces = HashMap::new();
+
+    for file in files {
+        let dir = file.pkg_dir.as_str();
+        dirs.insert(dir);
+        if !file.is_test {
+            packages.entry(dir).or_insert(file);
+        }
+        for decl in &file.decls {
+            if !file.is_test {
+                graph.export(
+                    &decl.file,
+                    &decl.symbol,
+                    &decl.kind,
+                    &decl.signature,
+                    decl.line,
+                );
+            }
+            if let Some(recv) = decl.receiver.as_deref() {
+                methods.entry((dir, recv, &decl.bare_name)).or_insert(decl);
+            } else {
+                declarations
+                    .entry((dir, decl.bare_name.as_str()))
+                    .or_insert(decl);
+            }
+        }
+        for (name, members) in &file.struct_fields {
+            for (field, ty) in members {
+                fields.insert(
+                    (dir, name.as_str(), field.as_str()),
+                    (file.rel.as_str(), ty),
+                );
+            }
+        }
+        for (name, (line, methods)) in &file.interfaces {
+            interfaces.insert((dir, name.as_str()), (file.rel.as_str(), *line, methods));
+        }
+    }
+    link_go_implementations(files, &methods, &declarations, &mut graph);
+
+    // A type in a return value or field is relative to the file that declares it.
+    let mut imports = HashMap::new();
+    for file in files {
+        let mut local = GoImports {
+            dir: &file.pkg_dir,
+            aliases: HashMap::new(),
+            dots: Vec::new(),
+        };
+        for imp in &file.imports {
+            let Some(dir) = resolve_go_import_dir(&imp.path, &mods, &dirs) else {
+                continue;
+            };
+            let package = packages.get(dir);
+            if let Some(rep) = package {
+                graph.link(
+                    (&file.rel, "<module>", imp.line),
+                    (&rep.rel, "*", 1),
                     EdgeKind::Imports,
                     EdgeSource::SyntaxInferred,
                     format!("go_import:{}", imp.path),
@@ -830,180 +651,214 @@ fn index_go_worktree_inner(root: &Path, worktree_id: &str) -> Result<SemanticInd
             }
             match imp.alias.as_deref() {
                 Some("_") => {}
-                Some(".") => dot_imports.push(target_dir),
-                Some(a) => {
-                    import_map.insert(a.to_string(), target_dir);
-                }
-                None => {
-                    let alias = pkg_dir_name
-                        .get(&target_dir)
-                        .cloned()
-                        .unwrap_or_else(|| imp.path.rsplit('/').next().unwrap_or(&imp.path).into());
-                    import_map.insert(alias, target_dir);
+                Some(".") => local.dots.push(dir),
+                alias => {
+                    let name = alias
+                        .or_else(|| {
+                            package
+                                .map(|p| p.pkg_name.as_str())
+                                .filter(|s| !s.is_empty() && !s.ends_with("_test"))
+                        })
+                        .unwrap_or_else(|| imp.path.rsplit('/').next().unwrap());
+                    local.aliases.insert(name, dir);
                 }
             }
         }
-        let resolve_var_type = |call: &GoCallSite| -> Option<(String, String)> {
-            if let Some((pkg_a, ty_name)) = &call.resolved_first_type {
-                let td = if pkg_a.is_empty() {
-                    pf.pkg_dir.clone()
-                } else {
-                    import_map.get(pkg_a).cloned()?
-                };
-                return Some((td, ty_name.clone()));
-            }
-            let (pkg_a, fn_name) = call.resolved_first_ctor.as_ref()?;
-            let fn_dir = if pkg_a.is_empty() {
-                pf.pkg_dir.clone()
-            } else {
-                import_map.get(pkg_a).cloned()?
+        imports.insert(file.rel.as_str(), local);
+    }
+
+    for file in files {
+        let local = &imports[file.rel.as_str()];
+        for call in &file.calls {
+            let caller = (&*file.rel, &*call.from_symbol, call.line);
+            let mut link = |d: &GoDecl, detail: String| {
+                graph.link(
+                    caller,
+                    (&d.file, &d.symbol, d.line),
+                    EdgeKind::Calls,
+                    EdgeSource::SyntaxInferred,
+                    detail,
+                );
             };
-            let (ret_pkg, ret_ty) = pkg_top_decls
-                .get(&(fn_dir.clone(), fn_name.clone()))?
-                .return_type
-                .as_ref()?;
-            let ret_dir = if ret_pkg.is_empty() {
-                fn_dir
-            } else {
-                import_map.get(ret_pkg).cloned().unwrap_or(fn_dir)
-            };
-            Some((ret_dir, ret_ty.clone()))
-        };
-        for call in &pf.calls {
-            match call.segments.as_slice() {
+            let recursive = |d: &GoDecl| d.file == file.rel && d.symbol == call.from_symbol;
+            let (field, method) = match call.segments.as_slice() {
                 [bare] => {
-                    let target = pkg_top_decls
-                        .get(&(pf.pkg_dir.clone(), bare.clone()))
-                        .copied()
-                        .or_else(|| {
-                            dot_imports.iter().find_map(|d| {
-                                pkg_top_decls.get(&(d.clone(), bare.clone())).copied()
-                            })
-                        });
-                    if let Some(td) = target
-                        && !(td.file == pf.rel && td.symbol == call.from_symbol)
+                    if let Some(target) = std::iter::once(local.dir)
+                        .chain(local.dots.iter().copied())
+                        .find_map(|dir| declarations.get(&(dir, bare.as_str())))
+                        && !recursive(target)
                     {
-                        push_edge(
-                            &pf.rel,
-                            &call.from_symbol,
-                            call.line,
-                            &td.file,
-                            &td.symbol,
-                            td.line,
-                            EdgeKind::Calls,
-                            EdgeSource::SyntaxInferred,
-                            format!("go_call:{bare}"),
-                        );
+                        link(target, format!("go_call:{bare}"));
                     }
+                    continue;
                 }
                 [lhs, rhs] => {
-                    if let Some(td) = import_map
-                        .get(lhs)
-                        .and_then(|d| pkg_top_decls.get(&(d.clone(), rhs.clone())))
+                    if call.receiver.is_none()
+                        && let Some(dir) = local.package(lhs)
+                        && let Some(target) = declarations.get(&(dir, rhs.as_str()))
                     {
-                        push_edge(
-                            &pf.rel,
-                            &call.from_symbol,
-                            call.line,
-                            &td.file,
-                            &td.symbol,
-                            td.line,
-                            EdgeKind::Calls,
-                            EdgeSource::SyntaxInferred,
-                            format!("go_pkg_call:{lhs}.{rhs}"),
-                        );
-                    } else if let Some((ty_dir, ty_name)) = resolve_var_type(call) {
-                        if let Some(md) =
-                            pkg_methods.get(&(ty_dir.clone(), ty_name.clone(), rhs.clone()))
-                        {
-                            if !(md.file == pf.rel && md.symbol == call.from_symbol) {
-                                push_edge(
-                                    &pf.rel,
-                                    &call.from_symbol,
-                                    call.line,
-                                    &md.file,
-                                    &md.symbol,
-                                    md.line,
-                                    EdgeKind::Calls,
-                                    EdgeSource::SyntaxInferred,
-                                    format!("go_method_call:{ty_name}.{rhs}"),
-                                );
-                            }
-                        } else if let Some(&i_idx) =
-                            iface_by_key.get(&(ty_dir.as_str(), ty_name.as_str()))
-                        {
-                            let (_, ifile, iname, iline, imethods) = &all_interfaces[i_idx];
-                            if imethods.contains(rhs) {
-                                push_edge(
-                                    &pf.rel,
-                                    &call.from_symbol,
-                                    call.line,
-                                    ifile,
-                                    &format!("{iname}::{rhs}"),
-                                    *iline,
-                                    EdgeKind::Calls,
-                                    EdgeSource::SyntaxInferred,
-                                    format!("go_iface_call:{iname}.{rhs}"),
-                                );
-                            }
-                        }
+                        link(target, format!("go_pkg_call:{lhs}.{rhs}"));
+                        continue;
                     }
+                    (None, rhs)
                 }
-                [_recv, field, method] => {
-                    if let Some((ty_dir, ty_name)) = resolve_var_type(call)
-                        && let Some((f_pkg, f_ty)) = pkg_struct_fields
-                            .get(&(ty_dir.clone(), ty_name))
-                            .and_then(|fs| fs.get(field))
-                    {
-                        let f_dir = if f_pkg.is_empty() {
-                            ty_dir
-                        } else {
-                            import_map.get(f_pkg).cloned().unwrap_or(ty_dir)
-                        };
-                        if let Some(md) =
-                            pkg_methods.get(&(f_dir.clone(), f_ty.clone(), method.clone()))
-                        {
-                            push_edge(
-                                &pf.rel,
-                                &call.from_symbol,
-                                call.line,
-                                &md.file,
-                                &md.symbol,
-                                md.line,
-                                EdgeKind::Calls,
-                                EdgeSource::SyntaxInferred,
-                                format!("go_field_method:{f_ty}.{method}"),
-                            );
-                        } else if let Some(&i_idx) =
-                            iface_by_key.get(&(f_dir.as_str(), f_ty.as_str()))
-                        {
-                            let (_, ifile, iname, iline, imethods) = &all_interfaces[i_idx];
-                            if imethods.contains(method) {
-                                push_edge(
-                                    &pf.rel,
-                                    &call.from_symbol,
-                                    call.line,
-                                    ifile,
-                                    &format!("{iname}::{method}"),
-                                    *iline,
-                                    EdgeKind::Calls,
-                                    EdgeSource::SyntaxInferred,
-                                    format!("go_field_iface_call:{iname}.{method}"),
-                                );
-                            }
-                        }
-                    }
+                [_, field, method] => (Some(field), method),
+                _ => continue,
+            };
+            let receiver = match &call.receiver {
+                Some(GoBinding::Type(ty)) => local.qualified(ty),
+                Some(GoBinding::Constructor(alias, name)) => local
+                    .package(alias)
+                    .and_then(|dir| declarations.get(&(dir, name.as_str())))
+                    .and_then(|decl| {
+                        imports[decl.file.as_str()].qualified(decl.return_type.as_ref()?)
+                    }),
+                _ => None,
+            };
+            let Some((mut dir, mut name)) = receiver else {
+                continue;
+            };
+            if let Some(field) = field {
+                let Some(next) = fields
+                    .get(&(dir, name, field.as_str()))
+                    .and_then(|(file, ty)| imports[file].qualified(ty))
+                else {
+                    continue;
+                };
+                (dir, name) = next;
+            }
+            if let Some(target) = methods.get(&(dir, name, method.as_str())) {
+                if field.is_none() && recursive(target) {
+                    continue;
                 }
-                _ => {}
+                let kind = if field.is_some() {
+                    "go_field_method"
+                } else {
+                    "go_method_call"
+                };
+                link(target, format!("{kind}:{name}.{method}"));
+            } else if let Some(&(path, line, members)) = interfaces.get(&(dir, name))
+                && members.contains(method)
+            {
+                let kind = if field.is_some() {
+                    "go_field_iface_call"
+                } else {
+                    "go_iface_call"
+                };
+                graph.link(
+                    caller,
+                    (path, &format!("{name}::{method}"), line),
+                    EdgeKind::Calls,
+                    EdgeSource::SyntaxInferred,
+                    format!("{kind}:{name}.{method}"),
+                );
             }
         }
     }
-    Ok(SemanticIndexSnapshot {
-        worktree_id: worktree_id.into(),
-        lang: "go".into(),
-        config_hash,
-        tree_stamp,
-        edges: dedup_edges(edges),
-        exports: dedup_exports(exports),
-    })
+    Ok(graph)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inner_constructor_shadows_an_outer_receiver_only_inside_its_block() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.go"),
+            r#"package p
+type Outer struct{}
+func (Outer) Handle() {}
+type Inner struct{}
+func (Inner) Handle() {}
+func New() Inner { return Inner{} }
+func Dispatch(x Outer) {
+    {
+        x := New()
+        x.Handle()
+    }
+    x.Handle()
+}
+"#,
+        )
+        .unwrap();
+        let data = index_go_worktree(dir.path(), "go").unwrap();
+        let mut calls: Vec<_> = data
+            .edges
+            .iter()
+            .filter(|e| e.from_symbol == "Dispatch" && e.to_symbol.ends_with("::Handle"))
+            .map(|e| (e.from_line, e.to_symbol.as_str()))
+            .collect();
+        calls.sort();
+        assert_eq!(calls, [(10, "Inner::Handle"), (12, "Outer::Handle")]);
+    }
+
+    #[test]
+    fn constructor_and_field_types_use_imports_from_their_declaring_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (path, body) in [
+            ("go.mod", "module example.com/demo\n"),
+            (
+                "runner/run.go",
+                "package runner\ntype Task struct{}\nfunc (Task) Run() {}\n",
+            ),
+            (
+                "decoy/run.go",
+                "package decoy\ntype Task struct{}\nfunc (Task) Run() {}\n",
+            ),
+            (
+                "build/build.go",
+                "package build\nimport dep \"example.com/demo/runner\"\ntype Box struct { T dep.Task }\nfunc New() dep.Task { return dep.Task{} }\n",
+            ),
+            (
+                "use.go",
+                "package demo\nimport (\n \"example.com/demo/build\"\n dep \"example.com/demo/decoy\"\n)\nfunc Use(b build.Box, d dep.Task) {\n t := build.New()\n t.Run()\n b.T.Run()\n d.Run()\n}\n",
+            ),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let data = index_go_worktree(root, "go").unwrap();
+        let mut calls: Vec<_> = data
+            .edges
+            .iter()
+            .filter(|e| e.from_symbol == "Use" && e.to_symbol == "Task::Run")
+            .map(|e| (e.from_line, e.to_file.as_str()))
+            .collect();
+        calls.sort();
+        assert_eq!(
+            calls,
+            [
+                (8, "runner/run.go"),
+                (9, "runner/run.go"),
+                (10, "decoy/run.go")
+            ]
+        );
+    }
+
+    #[test]
+    fn interface_candidate_limit_selects_stable_receivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = String::from("package p\ntype Runner interface { Run() }\n");
+        for i in (0..60).rev() {
+            src.push_str(&format!(
+                "type Item{i:02} struct{{}}\nfunc (Item{i:02}) Run() {{}}\n"
+            ));
+        }
+        std::fs::write(dir.path().join("types.go"), src).unwrap();
+        let data = index_go_worktree(dir.path(), "go").unwrap();
+        let mut implementations: Vec<_> = data
+            .edges
+            .iter()
+            .filter(|e| e.to_symbol == "Runner")
+            .map(|e| &e.from_symbol)
+            .collect();
+        implementations.sort();
+        assert_eq!(implementations.len(), 32);
+        assert_eq!(implementations[0], "Item00");
+        assert_eq!(implementations[31], "Item31");
+    }
 }

@@ -13,7 +13,6 @@ ast-grep-core.workspace = true
 blake3.workspace = true
 grep-matcher.workspace = true
 grep-regex.workspace = true
-grep-searcher.workspace = true
 ignore.workspace = true
 memchr.workspace = true
 olem-proto.workspace = true

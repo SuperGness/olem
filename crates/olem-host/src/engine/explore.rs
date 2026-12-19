@@ -1526,6 +1526,7 @@ impl OlemEngine {
         documents.check_cancelled()?;
         let mut resp = ExploreResponse {
             results: indexed_results.into_iter().map(|(_, item)| item).collect(),
+            unavailable_outlines: 0,
             spill_id: None,
             summary: None,
             redacted_paths,

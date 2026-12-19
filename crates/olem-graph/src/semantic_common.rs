@@ -1,16 +1,19 @@
-use olem_proto::{ExportedSymbolSig, RwLock, SemanticEdge};
+use anyhow::{Context, Result};
+use olem_proto::{
+    EdgeKind, EdgeSource, ExportedSymbolSig, Lock, RwLock, SemanticEdge, SemanticIndexSnapshot,
+};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
 use crate::search::{
     WalkedFileEntry, cached_file_blake3, collect_walk_files_cached,
-    current_walk_invalidation_epoch, load_cached_search_text, now_monotonic_ms,
+    current_walk_invalidation_epoch, try_load_search_text,
 };
 
 const LANG_STAMP_MEMO_CAP: usize = 32;
@@ -25,7 +28,6 @@ fn norm_rel_cow(s: &str) -> Cow<'_, str> {
     }
 }
 const LANG_STAMP_FSWATCH_MIN_FILES: usize = 256;
-const LANG_STAMP_UNSUPPORTED_COHERENCE_MS: u64 = 1_500;
 
 static LANG_STAMP_TICK: AtomicU64 = AtomicU64::new(1);
 
@@ -40,324 +42,323 @@ struct LangStampMemoEntry {
     config_hash: String,
     tree_stamp: String,
     walked: Arc<Vec<WalkedFileEntry>>,
-    computed_at_ms: u64,
     last_access_tick: u64,
-    pending_index_handoff: bool,
 }
 
-fn lang_stamp_memo() -> &'static Mutex<HashMap<(PathBuf, &'static str), LangStampMemoEntry>> {
-    static MEMO: OnceLock<Mutex<HashMap<(PathBuf, &'static str), LangStampMemoEntry>>> =
-        OnceLock::new();
-    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn current_watch_seq(canon_root: &Path) -> Option<u64> {
-    match crate::fswatch::query_watch_delta(canon_root, 0) {
-        crate::fswatch::WatchDelta::Events { latest_seq, .. }
-        | crate::fswatch::WatchDelta::Overflow(latest_seq) => Some(latest_seq),
-        crate::fswatch::WatchDelta::Unsupported => None,
-    }
-}
+type StampMap = HashMap<(PathBuf, &'static str), LangStampMemoEntry>;
+static LANG_STAMPS: LazyLock<Lock<StampMap>> = LazyLock::new(Lock::default);
 
 pub(crate) fn empty_tree_stamp() -> String {
     blake3::hash(b"").to_hex().to_string()
 }
 
-pub(crate) enum StampLookupMode {
-    ComputeStamps,
-    FullIndex,
+#[derive(Clone, Copy)]
+pub(crate) struct SyntaxLanguage {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub is_source: fn(&str) -> bool,
+    pub is_config: fn(&str) -> bool,
 }
 
-pub(crate) fn get_or_compute_lang_stamps<FSrc, FCfg>(
-    root: &Path,
-    analyzer_version: &'static str,
-    mode: StampLookupMode,
-    is_source: FSrc,
-    is_config: FCfg,
-) -> (PathBuf, Arc<Vec<WalkedFileEntry>>, String, String)
-where
-    FSrc: Fn(&str) -> bool + Sync,
-    FCfg: Fn(&str) -> bool + Sync,
-{
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let cur_epoch = current_walk_invalidation_epoch();
-    let now_ms = now_monotonic_ms();
-    let memo_key = (canon_root.clone(), analyzer_version);
-
-    let candidate = lang_stamp_memo().lock().ok().and_then(|guard| {
-        let entry = guard.get(&memo_key)?;
-        if entry.walk_epoch != cur_epoch {
-            return None;
-        }
-        let eligible = match mode {
-            StampLookupMode::ComputeStamps => {
-                entry.watch_seq != 0 && entry.walked.len() >= LANG_STAMP_FSWATCH_MIN_FILES
-            }
-            StampLookupMode::FullIndex => {
-                entry.pending_index_handoff
-                    || (entry.watch_seq != 0 && entry.walked.len() >= LANG_STAMP_FSWATCH_MIN_FILES)
-            }
-        };
-        if !eligible {
-            return None;
-        }
-        Some((
-            entry.watch_seq,
-            entry.computed_at_ms,
-            entry.pending_index_handoff,
-            Arc::clone(&entry.walked),
-            entry.config_hash.clone(),
-            entry.tree_stamp.clone(),
-        ))
-    });
-
-    if let Some((saved_seq, computed_at_ms, pending_handoff, walked, config_hash, tree_stamp)) =
-        candidate
-    {
-        let watch_delta = if saved_seq != 0 {
-            crate::fswatch::query_watch_delta(&canon_root, saved_seq)
-        } else {
-            crate::fswatch::WatchDelta::Unsupported
-        };
-        let reuse_seq = match watch_delta {
-            crate::fswatch::WatchDelta::Events { latest_seq, events } if events.is_empty() => {
-                Some(latest_seq)
-            }
-            crate::fswatch::WatchDelta::Unsupported
-                if matches!(mode, StampLookupMode::FullIndex)
-                    && pending_handoff
-                    && now_ms.saturating_sub(computed_at_ms)
-                        <= LANG_STAMP_UNSUPPORTED_COHERENCE_MS =>
-            {
-                Some(0)
-            }
-            _ => None,
-        };
-        if let Some(next_seq) = reuse_seq {
-            if let Ok(mut guard) = lang_stamp_memo().lock()
-                && let Some(entry) = guard.get_mut(&memo_key)
-                && entry.walk_epoch == cur_epoch
-                && entry.config_hash == config_hash
-                && entry.tree_stamp == tree_stamp
-            {
-                if next_seq != 0 {
-                    entry.watch_seq = next_seq;
-                }
-                entry.last_access_tick = next_stamp_tick();
-                entry.pending_index_handoff = matches!(mode, StampLookupMode::ComputeStamps);
-            }
-            return (canon_root, walked, config_hash, tree_stamp);
-        }
-    }
-
-    let pre_epoch = current_walk_invalidation_epoch();
-    let pre_watch_seq = current_watch_seq(&canon_root);
-    let walked = collect_walk_files_cached(&canon_root).unwrap_or_default();
-    let watch_seq = pre_watch_seq
-        .or_else(|| current_watch_seq(&canon_root))
-        .or_else(|| crate::fswatch::ensure_root_watcher(&canon_root, None))
-        .unwrap_or(0);
-
-    let io_bucket = olem_proto::current_disk_io_bucket();
-    let classified: Vec<(String, [u8; 32], bool, bool)> = walked
-        .par_iter()
-        .filter_map(|e| {
-            let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
-            let rel = norm_rel_cow(&e.rel_path);
-            let cfg = is_config(rel.as_ref());
-            let src = is_source(rel.as_ref());
-            if !cfg && !src {
-                return None;
-            }
-            let h = cached_file_blake3(&e.abs_path)?;
-            Some((rel.into_owned(), h, cfg, src))
+impl SyntaxLanguage {
+    pub fn stamps(self, root: &Path) -> (String, String) {
+        crate::semantic_rust::run_on_semantic_pool(|| {
+            get_or_compute_lang_stamps(root, self)
+                .map(|(_, _, config, tree)| (config, tree))
+                .unwrap_or_else(report_invalid_stamp)
         })
-        .collect();
-
-    let mut cfg_entries: Vec<(&str, &[u8; 32])> = Vec::new();
-    let mut src_entries: Vec<(&str, &[u8; 32])> = Vec::new();
-    for (rel, h, cfg, src) in &classified {
-        if *cfg {
-            cfg_entries.push((rel.as_str(), h));
-        }
-        if *src {
-            src_entries.push((rel.as_str(), h));
-        }
     }
-    cfg_entries.sort_by(|a, b| a.0.cmp(b.0));
-    src_entries.sort_by(|a, b| a.0.cmp(b.0));
 
-    let mut cfg_hasher = blake3::Hasher::new();
-    cfg_hasher.update(analyzer_version.as_bytes());
-    cfg_hasher.update(b"\0");
-    for (rel, h) in &cfg_entries {
-        cfg_hasher.update(rel.as_bytes());
-        cfg_hasher.update(b"=");
-        cfg_hasher.update(*h);
-        cfg_hasher.update(b"\0");
+    pub fn index<T: Send + Sync + 'static>(
+        self,
+        root: &Path,
+        worktree_id: &str,
+        cache: &SemanticParsedFileCache<T>,
+        parse: fn(&str, &str) -> T,
+        resolve: impl for<'a> FnOnce(&Path, &'a [WalkedFileEntry], &'a [Arc<T>]) -> Result<SyntaxGraph>
+        + Send,
+    ) -> Result<SemanticIndexSnapshot> {
+        crate::semantic_rust::run_on_semantic_pool(|| {
+            let (root, walked, config_hash, tree_stamp) = get_or_compute_lang_stamps(root, self)?;
+            let files = load_or_parse_sources(cache, &root, &walked, self.is_source, parse)?;
+            let mut graph = if files.is_empty() {
+                SyntaxGraph::default()
+            } else {
+                resolve(&root, &walked, &files)?
+            };
+            graph.deduplicate();
+            Ok(SemanticIndexSnapshot {
+                worktree_id: worktree_id.into(),
+                lang: self.name.into(),
+                config_hash,
+                tree_stamp,
+                edges: graph.edges,
+                exports: graph.exports,
+            })
+        })
     }
-    let config_hash = cfg_hasher.finalize().to_hex().to_string();
+}
 
-    let tree_stamp = if src_entries.is_empty() {
-        empty_tree_stamp()
-    } else {
-        let mut tree_hasher = blake3::Hasher::new();
-        for (rel, h) in &src_entries {
-            tree_hasher.update(rel.as_bytes());
-            tree_hasher.update(b"=");
-            tree_hasher.update(*h);
-            tree_hasher.update(b"\0");
-        }
-        tree_hasher.finalize().to_hex().to_string()
-    };
-
-    if current_walk_invalidation_epoch() == pre_epoch
-        && let Ok(mut guard) = lang_stamp_memo().lock()
-    {
-        if !guard.contains_key(&memo_key)
-            && guard.len() >= LANG_STAMP_MEMO_CAP
-            && let Some(victim) = guard
-                .iter()
-                .min_by_key(|(_, e)| e.last_access_tick)
-                .map(|(k, _)| k.clone())
+// Worktree paths are relative. A parent above the root cannot refer to
+// a same-named file inside the project.
+pub(crate) fn join_source_path(dir: &str, path: &str) -> Option<String> {
+    let dir = norm_rel_cow(dir);
+    let path = norm_rel_cow(path);
+    let mut parts = Vec::new();
+    for input in [&*dir, &*path] {
+        if input.starts_with('/')
+            || Path::new(input)
+                .components()
+                .next()
+                .is_some_and(|c| matches!(c, std::path::Component::Prefix(_)))
         {
-            guard.remove(&victim);
+            return None;
         }
+        for part in input.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                name => parts.push(name),
+            }
+        }
+    }
+    Some(parts.join("/"))
+}
+
+pub(crate) fn relative_source_path(from: &str, path: &str) -> Option<String> {
+    let from = norm_rel_cow(from);
+    join_source_path(from.rsplit_once('/').map_or("", |(dir, _)| dir), path)
+}
+
+pub(crate) fn semantic_root(root: &Path) -> Result<PathBuf> {
+    fs::canonicalize(root).with_context(|| format!("stage=semantic_walk root={}", root.display()))
+}
+
+fn get_or_compute_lang_stamps(
+    root: &Path,
+    language: SyntaxLanguage,
+) -> Result<(PathBuf, Arc<Vec<WalkedFileEntry>>, String, String)> {
+    let root = semantic_root(root)?;
+    let epoch = current_walk_invalidation_epoch();
+    let key = (root.clone(), language.version);
+    let saved = LANG_STAMPS
+        .lock()
+        .get_mut(&key)
+        .filter(|entry| entry.walk_epoch == epoch)
+        .map(|entry| {
+            entry.last_access_tick = next_stamp_tick();
+            entry.clone()
+        });
+    let cursor = saved.as_ref().map_or(0, |entry| entry.watch_seq);
+    let changes = crate::fswatch::query_watch_delta(&root, cursor);
+    if let Some(entry) = saved
+        && matches!(&changes, crate::fswatch::WatchDelta::Events { events, .. } if events.is_empty())
+    {
+        return Ok((root, entry.walked, entry.config_hash, entry.tree_stamp));
+    }
+
+    let walked = collect_walk_files_cached(&root)?;
+    // Only large indexes benefit from sharing stamps. The first walk may start
+    // a watcher too late to cover a change during directory enumeration.
+    let watch_seq = if walked.len() < LANG_STAMP_FSWATCH_MIN_FILES {
+        None
+    } else if let Some(seq) = changes.sequence() {
+        Some(seq)
+    } else {
+        crate::fswatch::ensure_root_watcher(&root, None);
+        None
+    };
+    let [(config_hash, tree_stamp)] = stamp_languages(&walked, [language])?;
+    if let Some(watch_seq) = watch_seq
+        && current_walk_invalidation_epoch() == epoch
+    {
+        let mut guard = LANG_STAMPS.lock();
         guard.insert(
-            memo_key,
+            key,
             LangStampMemoEntry {
-                walk_epoch: pre_epoch,
+                walk_epoch: epoch,
                 watch_seq,
                 config_hash: config_hash.clone(),
                 tree_stamp: tree_stamp.clone(),
                 walked: Arc::clone(&walked),
-                computed_at_ms: now_monotonic_ms(),
                 last_access_tick: next_stamp_tick(),
-                pending_index_handoff: matches!(mode, StampLookupMode::ComputeStamps),
             },
         );
+        if guard.len() > LANG_STAMP_MEMO_CAP
+            && let Some((victim, _)) = guard.iter().min_by_key(|(_, entry)| entry.last_access_tick)
+        {
+            let victim = victim.clone();
+            guard.remove(&victim);
+        }
     }
-
-    (canon_root, walked, config_hash, tree_stamp)
-}
-
-#[allow(dead_code)]
-pub(crate) fn load_matching_sources<FSrc>(
-    walked: &[WalkedFileEntry],
-    is_source: FSrc,
-) -> Vec<(String, Arc<str>)>
-where
-    FSrc: Fn(&str) -> bool + Sync,
-{
-    let io_bucket = olem_proto::current_disk_io_bucket();
-    let mut out: Vec<(String, Arc<str>)> = walked
-        .par_iter()
-        .filter_map(|e| {
-            let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
-            let rel = norm_rel_cow(&e.rel_path);
-            if !is_source(rel.as_ref()) {
-                return None;
-            }
-            let text = load_cached_search_text(&e.abs_path)?;
-            Some((rel.into_owned(), text))
-        })
-        .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    Ok((root, walked, config_hash, tree_stamp))
 }
 
 struct CachedParsedFile<T> {
     blake3_hash: [u8; 32],
     parsed: Arc<T>,
+    bytes: usize,
     last_access_tick: AtomicU64,
 }
 
+type FileMap<T> = HashMap<String, CachedParsedFile<T>>;
+
 pub(crate) struct SemanticParsedFileCache<T> {
-    entries: RwLock<HashMap<(PathBuf, String), CachedParsedFile<T>>>,
+    entries: RwLock<HashMap<PathBuf, FileMap<T>>>,
+    file_limit: usize,
+    byte_limit: usize,
+    retain_percent: usize,
 }
 
 impl<T> Default for SemanticParsedFileCache<T> {
     fn default() -> Self {
         Self {
-            entries: RwLock::new(HashMap::new()),
+            entries: RwLock::default(),
+            file_limit: PARSED_FILE_CACHE_CAP,
+            byte_limit: usize::MAX,
+            retain_percent: 75,
         }
     }
 }
 
-pub(crate) fn load_or_parse_sources<T, FSrc, FParse>(
-    cache: &SemanticParsedFileCache<T>,
-    canon_root: &Path,
-    walked: &[WalkedFileEntry],
-    is_source: FSrc,
-    parse_fn: FParse,
-) -> Vec<Arc<T>>
-where
-    T: Send + Sync + 'static,
-    FSrc: Fn(&str) -> bool + Sync,
-    FParse: Fn(&str, &str) -> T + Sync,
-{
-    type FileParseResult<T> = (String, Arc<T>, Option<[u8; 32]>);
-    let io_bucket = olem_proto::current_disk_io_bucket();
-    let mut items: Vec<FileParseResult<T>> = walked
-        .par_iter()
-        .filter_map(|e| {
-            let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
-            let rel_cow = norm_rel_cow(&e.rel_path);
-            if !is_source(rel_cow.as_ref()) {
-                return None;
-            }
-            let rel = rel_cow.into_owned();
-            let file_hash = cached_file_blake3(&e.abs_path)?;
-            let key = (canon_root.to_path_buf(), rel.clone());
-            {
-                let guard = cache.entries.read();
-                if let Some(hit) = guard.get(&key)
-                    && hit.blake3_hash == file_hash
+impl<T: Send + Sync> SemanticParsedFileCache<T> {
+    pub fn compiler(retain_percent: usize) -> Self {
+        Self {
+            entries: RwLock::default(),
+            file_limit: 131_072,
+            byte_limit: 128 * 1024 * 1024,
+            retain_percent,
+        }
+    }
+
+    pub fn parse(
+        &self,
+        root: &Path,
+        walked: &[WalkedFileEntry],
+        is_source: impl Fn(&str) -> bool + Sync,
+        hashes: Option<&HashMap<String, [u8; 32]>>,
+        valid: impl Fn(&T, &WalkedFileEntry) -> bool + Sync,
+        parse: impl Fn(&WalkedFileEntry, &str, [u8; 32]) -> (T, usize) + Sync,
+    ) -> Result<Vec<(String, Arc<T>)>> {
+        let io_bucket = olem_proto::current_disk_io_bucket();
+        let items: Vec<_> = walked
+            .par_iter()
+            .filter(|file| is_source(&file.rel_path))
+            .map(|file| -> Result<_> {
+                let _guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
+                let rel = &file.rel_path;
+                let path = &file.abs_path;
+                let hash = match hashes {
+                    Some(digests) => digests[rel],
+                    None => cached_file_blake3(path)?,
+                };
+                if let Some(hit) = self
+                    .entries
+                    .read()
+                    .get(root)
+                    .and_then(|files| files.get(rel))
+                    && hit.blake3_hash == hash
+                    && valid(&hit.parsed, file)
                 {
                     hit.last_access_tick
                         .store(next_stamp_tick(), Ordering::Relaxed);
-                    return Some((rel, Arc::clone(&hit.parsed), None));
+                    return Ok(Some((rel.clone(), Arc::clone(&hit.parsed), None)));
+                }
+                let context = || format!("stage=semantic_read path={}", path.display());
+                let text = match try_load_search_text(path).with_context(context)? {
+                    Some(text) => text,
+                    // Rust and TS also parse inputs outside the search decoder's size or encoding limits.
+                    None if hashes.is_some() => Arc::from(olem_proto::DecodedFile::decode_text(
+                        &fs::read(path).with_context(context)?,
+                    )),
+                    None => return Ok(None),
+                };
+                let (data, bytes) = parse(file, &text, hash);
+                Ok(Some((rel.clone(), Arc::new(data), Some((hash, bytes)))))
+            })
+            .collect::<Result<_>>()?;
+
+        if items.iter().flatten().any(|(_, _, fresh)| fresh.is_some()) {
+            let mut guard = self.entries.write();
+            let files = guard.entry(root.to_owned()).or_default();
+            for (rel, parsed, fresh) in items.iter().flatten() {
+                if let Some((hash, bytes)) = fresh {
+                    files.insert(
+                        rel.clone(),
+                        CachedParsedFile {
+                            blake3_hash: *hash,
+                            parsed: Arc::clone(parsed),
+                            bytes: *bytes,
+                            last_access_tick: AtomicU64::new(next_stamp_tick()),
+                        },
+                    );
                 }
             }
-            let text = load_cached_search_text(&e.abs_path)?;
-            let parsed = Arc::new(parse_fn(&rel, &text));
-            Some((rel, parsed, Some(file_hash)))
-        })
-        .collect();
-
-    if items.iter().any(|(_, _, new_hash)| new_hash.is_some()) {
-        let mut guard = cache.entries.write();
-        for (rel, arc, new_hash) in &items {
-            if let Some(h) = new_hash {
-                guard.insert(
-                    (canon_root.to_path_buf(), rel.clone()),
-                    CachedParsedFile {
-                        blake3_hash: *h,
-                        parsed: Arc::clone(arc),
-                        last_access_tick: AtomicU64::new(next_stamp_tick()),
-                    },
-                );
-            }
+            self.trim(&mut guard);
         }
-        if guard.len() > PARSED_FILE_CACHE_CAP {
-            let target = PARSED_FILE_CACHE_CAP * 3 / 4;
-            let mut by_age: Vec<((PathBuf, String), u64)> = guard
-                .iter()
-                .map(|(k, v)| (k.clone(), v.last_access_tick.load(Ordering::Relaxed)))
-                .collect();
-            by_age.sort_unstable_by_key(|(_, tick)| *tick);
-            let evict_n = guard.len().saturating_sub(target);
-            for (k, _) in by_age.into_iter().take(evict_n) {
-                guard.remove(&k);
-            }
-        }
+        Ok(items
+            .into_iter()
+            .flatten()
+            .map(|(rel, value, _)| (rel, value))
+            .collect())
     }
 
-    items.sort_by(|a, b| a.0.cmp(&b.0));
-    items.into_iter().map(|(_, arc, _)| arc).collect()
+    fn trim(&self, roots: &mut HashMap<PathBuf, FileMap<T>>) {
+        let mut count: usize = roots.values().map(HashMap::len).sum();
+        let mut bytes: usize = roots
+            .values()
+            .flat_map(|m| m.values())
+            .map(|file| file.bytes)
+            .sum();
+        if count <= self.file_limit && bytes <= self.byte_limit {
+            return;
+        }
+        // Ticks are unique. Select an eviction boundary without copying every path.
+        let mut ages: Vec<_> = roots
+            .values()
+            .flat_map(|m| m.values())
+            .map(|f| (f.last_access_tick.load(Ordering::Relaxed), f.bytes))
+            .collect();
+        ages.sort_unstable_by_key(|&(tick, _)| tick);
+        let mut cutoff = 0;
+        for (tick, size) in ages {
+            if count <= self.file_limit * self.retain_percent / 100
+                && bytes <= self.byte_limit.saturating_mul(self.retain_percent) / 100
+            {
+                break;
+            }
+            count -= 1;
+            bytes -= size;
+            cutoff = tick;
+        }
+        roots.retain(|_, files| {
+            files.retain(|_, f| f.last_access_tick.load(Ordering::Relaxed) > cutoff);
+            !files.is_empty()
+        });
+    }
 }
 
-pub(crate) fn normalize_sig(raw: &str) -> String {
+fn load_or_parse_sources<T: Send + Sync>(
+    cache: &SemanticParsedFileCache<T>,
+    canon_root: &Path,
+    walked: &[WalkedFileEntry],
+    is_source: impl Fn(&str) -> bool + Sync,
+    parse: impl Fn(&str, &str) -> T + Sync,
+) -> Result<Vec<Arc<T>>> {
+    let files = cache.parse(
+        canon_root,
+        walked,
+        is_source,
+        None,
+        |_, _| true,
+        |entry, text, _| (parse(&entry.rel_path, text), 0),
+    )?;
+    Ok(files.into_iter().map(|(_, file)| file).collect())
+}
+
+pub(crate) fn normalize_sig(raw: &str, max_bytes: usize) -> String {
     let mut out = String::new();
     let mut prev_ws = false;
     for ch in raw.trim().chars() {
@@ -370,75 +371,300 @@ pub(crate) fn normalize_sig(raw: &str) -> String {
             out.push(ch);
             prev_ws = false;
         }
-        if out.len() >= 180 {
+        if out.len() >= max_bytes {
             break;
         }
     }
     out
 }
 
+/// Prefer direct members, then visit the nearest parents in declaration order.
+/// A cycle in an incomplete source tree must not prevent other branches from resolving.
+pub(crate) fn find_in_hierarchy<'a, T>(
+    start: &str,
+    parents: impl Fn(&str) -> Option<&'a [String]>,
+    find: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
+    if let Some(value) = find(start) {
+        return Some(value);
+    }
+    let mut queue = std::collections::VecDeque::from_iter(parents(start)?.iter());
+    let mut seen = HashSet::from([start]);
+    while let Some(name) = queue.pop_front() {
+        if !seen.insert(name.as_str()) {
+            continue;
+        }
+        if let Some(value) = find(name) {
+            return Some(value);
+        }
+        if let Some(bases) = parents(name) {
+            queue.extend(bases);
+        }
+    }
+    None
+}
+
+// Only parameters and locals vary by method. Nested blocks may shadow both.
+pub(crate) struct MethodBindings<'a, T> {
+    fields: &'a HashMap<String, T>,
+    scopes: Vec<(u32, HashMap<String, T>)>,
+}
+
+impl<T: Clone> MethodBindings<'_, T> {
+    pub fn locals(&mut self) -> &mut HashMap<String, T> {
+        &mut self.scopes.last_mut().unwrap().1
+    }
+
+    pub fn receiver_type(&self, receiver: &str) -> Option<T> {
+        if let Some(field) = receiver
+            .strip_prefix("this.")
+            .or_else(|| receiver.strip_prefix("this->"))
+        {
+            return self.fields.get(field.trim()).cloned();
+        }
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|(_, types)| types.get(receiver))
+            .or_else(|| self.fields.get(receiver))
+            .cloned()
+    }
+}
+
+pub(crate) fn walk_method_body<T>(
+    body: Node<'_>,
+    fields: &HashMap<String, T>,
+    params: HashMap<String, T>,
+    mut visit: impl FnMut(Node<'_>, &mut MethodBindings<'_, T>),
+) {
+    let mut bindings = MethodBindings {
+        fields,
+        scopes: vec![(0, params)],
+    };
+    crate::outline::walk_preorder(body, |node, depth| {
+        if !node.is_named() {
+            return false;
+        }
+        if depth != 0 {
+            while bindings
+                .scopes
+                .last()
+                .is_some_and(|(level, _)| *level >= depth)
+            {
+                bindings.scopes.pop();
+            }
+            match node.kind() {
+                "class_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "record_declaration"
+                | "class_specifier"
+                | "struct_specifier"
+                | "function_definition"
+                | "constructor_definition"
+                | "class_definition" => return false,
+                "block"
+                | "class_body"
+                | "method_declaration"
+                | "body"
+                | "compound_statement"
+                | "for_statement"
+                | "enhanced_for_statement"
+                | "for_range_loop"
+                | "if_statement"
+                | "catch_clause" => {
+                    bindings.scopes.push((depth, HashMap::new()));
+                }
+                _ => {}
+            }
+        }
+        visit(node, &mut bindings);
+        true
+    });
+}
+
+pub(crate) fn selector_parts(mut node: Node<'_>, source: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for _ in 0..6 {
+        let (name, base) = match node.kind() {
+            "identifier" | "field_identifier" | "package_identifier" => (Some(node), None),
+            "selector_expression" => (
+                node.child_by_field_name("field"),
+                node.child_by_field_name("operand"),
+            ),
+            "attribute" => (
+                node.child_by_field_name("attribute"),
+                node.child_by_field_name("object"),
+            ),
+            "parenthesized_expression" => (None, node.named_child(0)),
+            _ => break,
+        };
+        if let Some(name) = name
+            .map(|n| source[n.byte_range()].trim())
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(name.into());
+        }
+        let Some(next) = base else { break };
+        node = next;
+    }
+    parts.reverse();
+    parts
+}
+
+pub(crate) fn text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+    source[node.byte_range()].trim()
+}
+
+pub(crate) fn field<'a>(node: Node<'_>, name: &str, source: &'a str) -> Option<&'a str> {
+    node.child_by_field_name(name)
+        .map(|n| text(n, source))
+        .filter(|s| !s.is_empty())
+}
+
 pub(crate) fn first_line_header(node: Node<'_>, source: &str) -> String {
     let slice = &source[node.start_byte()..node.end_byte()];
     let before_brace = slice.split('{').next().unwrap_or(slice);
     let first = before_brace.lines().next().unwrap_or("").trim();
-    normalize_sig(first)
+    normalize_sig(first, 180)
 }
 
-pub(crate) fn make_export_sig(
-    file: &str,
-    symbol: &str,
-    kind: &str,
-    signature: String,
-    line: usize,
-) -> ExportedSymbolSig {
-    let sig = normalize_sig(&signature);
-    let sig_hash = blake3::hash(sig.as_bytes()).to_hex().to_string();
-    ExportedSymbolSig {
-        file: file.to_string(),
-        symbol: symbol.to_string(),
-        kind: kind.to_string(),
-        signature: sig,
-        sig_hash,
-        line,
+#[derive(Default)]
+pub(crate) struct SyntaxGraph {
+    pub edges: Vec<SemanticEdge>,
+    exports: Vec<ExportedSymbolSig>,
+}
+
+impl SyntaxGraph {
+    pub fn export(&mut self, file: &str, symbol: &str, kind: &str, signature: &str, line: usize) {
+        let signature = normalize_sig(signature, 180);
+        self.exports.push(ExportedSymbolSig {
+            file: file.into(),
+            symbol: symbol.into(),
+            kind: kind.into(),
+            sig_hash: blake3::hash(signature.as_bytes()).to_hex().to_string(),
+            signature,
+            line,
+        });
+    }
+
+    pub fn link(
+        &mut self,
+        from: (&str, &str, usize),
+        to: (&str, &str, usize),
+        kind: EdgeKind,
+        source: EdgeSource,
+        detail: String,
+    ) {
+        self.edges
+            .push(SemanticEdge::new(from, to, kind, source, detail));
+    }
+
+    fn deduplicate(&mut self) {
+        fn key(edge: &SemanticEdge) -> (&str, usize, &str, &str, &str, &str) {
+            (
+                &edge.from_file,
+                edge.from_line,
+                &edge.from_symbol,
+                &edge.to_file,
+                &edge.to_symbol,
+                edge.kind.as_str(),
+            )
+        }
+        // Keep the first evidence from each source in discovery order, even
+        // when records for the same source are interleaved within a group.
+        self.edges.sort_by(|a, b| key(a).cmp(&key(b)));
+        let mut sources = HashSet::new();
+        self.edges.dedup_by(|current, previous| {
+            if key(current) != key(previous) {
+                sources.clear();
+                return false;
+            }
+            sources.insert(previous.source);
+            !sources.insert(current.source)
+        });
+        self.exports
+            .sort_by(|a, b| (&a.file, a.line, &a.symbol).cmp(&(&b.file, b.line, &b.symbol)));
+        self.exports
+            .dedup_by(|a, b| a.file == b.file && a.line == b.line && a.symbol == b.symbol);
     }
 }
 
-pub(crate) fn dedup_edges(edges: Vec<SemanticEdge>) -> Vec<SemanticEdge> {
-    let mut seen = HashSet::with_capacity(edges.len());
-    let mut out = Vec::with_capacity(edges.len());
-    for edge in edges {
-        let key = (
-            edge.from_file.clone(),
-            edge.from_symbol.clone(),
-            edge.from_line,
-            edge.to_file.clone(),
-            edge.to_symbol.clone(),
-            edge.kind.as_str().to_string(),
-            edge.source.as_str().to_string(),
-        );
-        if seen.insert(key) {
-            out.push(edge);
+// Rust and TypeScript also need per-file hashes for incremental indexing.
+// Keep their persisted stamp framing independent of the syntax-only analyzers.
+pub(crate) fn analyzer_config(version: &str) -> blake3::Hasher {
+    let mut hasher = blake3::Hasher::new();
+    hasher
+        .update(b"analyzer:")
+        .update(version.as_bytes())
+        .update(b"\n");
+    hasher
+}
+
+// Published tuple-returning APIs cannot carry an I/O error. An invalid pair
+// never matches a saved digest, including the digest of a genuinely empty tree.
+pub(crate) fn report_invalid_stamp(error: anyhow::Error) -> (String, String) {
+    olem_proto::log_daemon_event("warn", "semantic_stamp_failed", &format!("{error:#}"));
+    (String::new(), String::new())
+}
+
+pub(crate) fn read_config(path: &Path) -> Result<String> {
+    fs::read_to_string(path)
+        .with_context(|| format!("stage=semantic_config path={}", path.display()))
+}
+
+pub(crate) fn optional_file(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => {
+            Err(err).with_context(|| format!("stage=semantic_stat path={}", path.display()))
         }
     }
-    out.sort_by(|a, b| {
-        (
-            &a.from_file,
-            a.from_line,
-            &a.from_symbol,
-            &a.to_file,
-            &a.to_symbol,
-            a.kind.as_str(),
-        )
-            .cmp(&(
-                &b.from_file,
-                b.from_line,
-                &b.from_symbol,
-                &b.to_file,
-                &b.to_symbol,
-                b.kind.as_str(),
-            ))
-    });
-    out
+}
+
+pub(crate) type CompilerStamps = (String, String, HashMap<String, [u8; 32]>);
+
+pub(crate) fn compiler_stamps<'a, P: AsRef<Path>>(
+    root: &Path,
+    mut config: blake3::Hasher,
+    config_files: impl IntoIterator<Item = (&'a str, P)>,
+    sources: &[(&str, &Path)],
+) -> Result<CompilerStamps> {
+    fn record(hasher: &mut blake3::Hasher, path: &str, hash: &[u8; 32]) {
+        hasher
+            .update(path.as_bytes())
+            .update(b"\0")
+            .update(hash)
+            .update(b"\n");
+    }
+    for (rel, path) in config_files {
+        record(&mut config, rel, &cached_file_blake3(path.as_ref())?);
+    }
+    let scip = crate::scip_wire::compiler_scip_path(root);
+    if optional_file(&scip)? {
+        config.update(b"scip:").update(&cached_file_blake3(&scip)?);
+    }
+
+    let io_bucket = olem_proto::current_disk_io_bucket();
+    let digests = sources
+        .par_iter()
+        .map(|&(_, path)| {
+            let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
+            cached_file_blake3(path)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut tree = blake3::Hasher::new();
+    let mut hashes = HashMap::with_capacity(sources.len());
+    for (&(rel, _), hash) in sources.iter().zip(digests) {
+        record(&mut tree, rel, &hash);
+        hashes.insert(rel.to_owned(), hash);
+    }
+    Ok((
+        config.finalize().to_hex().to_string(),
+        tree.finalize().to_hex().to_string(),
+        hashes,
+    ))
 }
 
 pub struct AllSemanticStamps {
@@ -453,241 +679,416 @@ pub struct AllSemanticStamps {
     pub scip: (String, String),
 }
 
-fn finalize_lang_pair(
-    analyzer_version: &'static str,
-    mut cfg_entries: Vec<(&str, &[u8; 32])>,
-    mut src_entries: Vec<(&str, &[u8; 32])>,
-) -> (String, String) {
-    cfg_entries.sort_by(|a, b| a.0.cmp(b.0));
-    src_entries.sort_by(|a, b| a.0.cmp(b.0));
-
-    let mut cfg_hasher = blake3::Hasher::new();
-    cfg_hasher.update(analyzer_version.as_bytes());
-    cfg_hasher.update(b"\0");
-    for (rel, h) in &cfg_entries {
-        cfg_hasher.update(rel.as_bytes());
-        cfg_hasher.update(b"=");
-        cfg_hasher.update(*h);
-        cfg_hasher.update(b"\0");
-    }
-    let config_hash = cfg_hasher.finalize().to_hex().to_string();
-
-    let tree_stamp = if src_entries.is_empty() {
-        empty_tree_stamp()
-    } else {
-        let mut tree_hasher = blake3::Hasher::new();
-        for (rel, h) in &src_entries {
-            tree_hasher.update(rel.as_bytes());
-            tree_hasher.update(b"=");
-            tree_hasher.update(*h);
-            tree_hasher.update(b"\0");
+// Sort once by normalized path. Each language consumes exactly the same file
+// stream whether a single index or the whole worktree was requested.
+fn stamp_languages<const N: usize>(
+    walked: &[WalkedFileEntry],
+    languages: [SyntaxLanguage; N],
+) -> Result<[(String, String); N]> {
+    let io_bucket = olem_proto::current_disk_io_bucket();
+    let mut files: Vec<_> = walked
+        .par_iter()
+        .filter_map(|entry| {
+            let path = norm_rel_cow(&entry.rel_path);
+            let roles = languages.map(|lang| ((lang.is_config)(&path), (lang.is_source)(&path)));
+            if !roles.iter().any(|&(cfg, src)| cfg || src) {
+                return None;
+            }
+            let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
+            Some(cached_file_blake3(&entry.abs_path).map(|hash| (path, hash, roles)))
+        })
+        .collect::<Result<_>>()?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(std::array::from_fn(|i| {
+        let mut cfg = blake3::Hasher::new();
+        cfg.update(languages[i].version.as_bytes()).update(b"\0");
+        let mut tree = blake3::Hasher::new();
+        for (path, hash, roles) in &files {
+            let (is_config, is_source) = roles[i];
+            for (applies, hasher) in [(is_config, &mut cfg), (is_source, &mut tree)] {
+                if applies {
+                    hasher
+                        .update(path.as_bytes())
+                        .update(b"=")
+                        .update(hash)
+                        .update(b"\0");
+                }
+            }
         }
-        tree_hasher.finalize().to_hex().to_string()
-    };
-    (config_hash, tree_stamp)
+        (
+            cfg.finalize().to_hex().to_string(),
+            tree.finalize().to_hex().to_string(),
+        )
+    }))
 }
 
-/// Computes config + tree stamps for all 7 semantic analyzers in ONE worktree walk and a single
-/// parallel classification pass across Go/Java/Python/C++ instead of 8 separate `par_iter` passes.
-pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
-    crate::semantic_rust::run_on_semantic_pool(|| {
-        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let walked = collect_walk_files_cached(&canon_root).unwrap_or_default();
-        let (rs_cfg, rs_tree, _) =
-            crate::semantic_rust::rust_stamps_from_walk(&canon_root, &walked);
-        let tsconfig = crate::semantic_ts::load_tsconfig_resolved(&canon_root);
-        let (ts_cfg, ts_tree, _) =
-            crate::semantic_ts::ts_stamps_from_walk(&canon_root, &tsconfig, &walked);
+impl AllSemanticStamps {
+    /// Reads all input digests before any stored index can be replaced.
+    pub fn load(root: &Path) -> Result<Self> {
+        crate::semantic_rust::run_on_semantic_pool(|| {
+            let canon_root = semantic_root(root)?;
+            let walked = collect_walk_files_cached(&canon_root)?;
+            let (rs_cfg, rs_tree, _) =
+                crate::semantic_rust::rust_stamps_from_walk(&canon_root, &walked)?;
+            let ((ts_cfg, ts_tree, _), _) =
+                crate::semantic_ts::ts_stamps_from_walk(&canon_root, &walked)?;
 
-        const GO_SRC: u16 = 1 << 0;
-        const GO_CFG: u16 = 1 << 1;
-        const JAVA_SRC: u16 = 1 << 2;
-        const JAVA_CFG: u16 = 1 << 3;
-        const PY_SRC: u16 = 1 << 4;
-        const PY_CFG: u16 = 1 << 5;
-        const CPP_SRC: u16 = 1 << 6;
-        const CPP_CFG: u16 = 1 << 7;
-        const GD_SRC: u16 = 1 << 8;
-        const GD_CFG: u16 = 1 << 9;
-        const PHP_SRC: u16 = 1 << 10;
-        const PHP_CFG: u16 = 1 << 11;
-
-        let io_bucket = olem_proto::current_disk_io_bucket();
-        let tagged: Vec<(String, [u8; 32], u16)> = walked
-            .par_iter()
-            .filter_map(|e| {
-                let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
-                let rel_cow = norm_rel_cow(&e.rel_path);
-                let r = rel_cow.as_ref();
-                let mut mask = 0u16;
-                if r.ends_with(".go") {
-                    mask |= GO_SRC;
-                }
-                if r == "go.mod"
-                    || r.ends_with("/go.mod")
-                    || r == "go.work"
-                    || r.ends_with("/go.work")
-                {
-                    mask |= GO_CFG;
-                }
-                if r.ends_with(".java") {
-                    mask |= JAVA_SRC;
-                }
-                if r == "pom.xml"
-                    || r.ends_with("/pom.xml")
-                    || r == "build.gradle"
-                    || r.ends_with("/build.gradle")
-                    || r == "build.gradle.kts"
-                    || r.ends_with("/build.gradle.kts")
-                {
-                    mask |= JAVA_CFG;
-                }
-                if r.ends_with(".py") || r.ends_with(".pyi") {
-                    mask |= PY_SRC;
-                }
-                if r == "pyproject.toml"
-                    || r == "setup.cfg"
-                    || r == "setup.py"
-                    || r.ends_with("/pyproject.toml")
-                {
-                    mask |= PY_CFG;
-                }
-                if matches!(
-                    e.grammar,
-                    olem_proto::GrammarId::C | olem_proto::GrammarId::Cpp
-                ) {
-                    mask |= CPP_SRC;
-                }
-                if r == "CMakeLists.txt"
-                    || r.ends_with("/CMakeLists.txt")
-                    || r == "Makefile"
-                    || r == "compile_commands.json"
-                {
-                    mask |= CPP_CFG;
-                }
-                if crate::semantic_gdscript::is_gdscript_source(r) {
-                    mask |= GD_SRC;
-                }
-                if crate::semantic_gdscript::is_gdscript_config(r) {
-                    mask |= GD_CFG;
-                }
-                if crate::semantic_php::is_php_source(r) {
-                    mask |= PHP_SRC;
-                }
-                if crate::semantic_php::is_php_config(r) {
-                    mask |= PHP_CFG;
-                }
-                if mask == 0 {
-                    return None;
-                }
-                Some((rel_cow.into_owned(), cached_file_blake3(&e.abs_path)?, mask))
+            let [go, java, python, cpp, gdscript, php] = stamp_languages(
+                &walked,
+                [
+                    crate::semantic_go::LANGUAGE,
+                    crate::semantic_java::LANGUAGE,
+                    crate::semantic_python::LANGUAGE,
+                    crate::semantic_cpp::LANGUAGE,
+                    crate::semantic_gdscript::LANGUAGE,
+                    crate::semantic_php::LANGUAGE,
+                ],
+            )?;
+            let scip = crate::scip_wire::read_scip_overlay(&canon_root)?.stamps;
+            Ok(Self {
+                rust: (rs_cfg, rs_tree),
+                ts: (ts_cfg, ts_tree),
+                go,
+                java,
+                python,
+                cpp,
+                gdscript,
+                php,
+                scip,
             })
-            .collect();
+        })
+    }
+}
 
-        let (mut go_c, mut go_s) = (Vec::new(), Vec::new());
-        let (mut jv_c, mut jv_s) = (Vec::new(), Vec::new());
-        let (mut py_c, mut py_s) = (Vec::new(), Vec::new());
-        let (mut cp_c, mut cp_s) = (Vec::new(), Vec::new());
-        let (mut gd_c, mut gd_s) = (Vec::new(), Vec::new());
-        let (mut ph_c, mut ph_s) = (Vec::new(), Vec::new());
-        for (rel, h, mask) in &tagged {
-            let r = rel.as_str();
-            if mask & GO_CFG != 0 {
-                go_c.push((r, h));
-            }
-            if mask & GO_SRC != 0 {
-                go_s.push((r, h));
-            }
-            if mask & JAVA_CFG != 0 {
-                jv_c.push((r, h));
-            }
-            if mask & JAVA_SRC != 0 {
-                jv_s.push((r, h));
-            }
-            if mask & PY_CFG != 0 {
-                py_c.push((r, h));
-            }
-            if mask & PY_SRC != 0 {
-                py_s.push((r, h));
-            }
-            if mask & CPP_CFG != 0 {
-                cp_c.push((r, h));
-            }
-            if mask & CPP_SRC != 0 {
-                cp_s.push((r, h));
-            }
-            if mask & GD_CFG != 0 {
-                gd_c.push((r, h));
-            }
-            if mask & GD_SRC != 0 {
-                gd_s.push((r, h));
-            }
-            if mask & PHP_CFG != 0 {
-                ph_c.push((r, h));
-            }
-            if mask & PHP_SRC != 0 {
-                ph_s.push((r, h));
-            }
-        }
-
-        let go = finalize_lang_pair(crate::semantic_go::GO_SEMANTIC_ANALYZER_VERSION, go_c, go_s);
-        let java = finalize_lang_pair(
-            crate::semantic_java::JAVA_SEMANTIC_ANALYZER_VERSION,
-            jv_c,
-            jv_s,
-        );
-        let python = finalize_lang_pair(
-            crate::semantic_python::PYTHON_SEMANTIC_ANALYZER_VERSION,
-            py_c,
-            py_s,
-        );
-        let cpp = finalize_lang_pair(
-            crate::semantic_cpp::CPP_SEMANTIC_ANALYZER_VERSION,
-            cp_c,
-            cp_s,
-        );
-        let gdscript = finalize_lang_pair(
-            crate::semantic_gdscript::GDSCRIPT_SEMANTIC_ANALYZER_VERSION,
-            gd_c,
-            gd_s,
-        );
-        let php = finalize_lang_pair(
-            crate::semantic_php::PHP_SEMANTIC_ANALYZER_VERSION,
-            ph_c,
-            ph_s,
-        );
-        let scip = crate::scip_wire::compute_scip_stamps(&canon_root);
+/// Best-effort inspection. A failed language returns two empty strings.
+/// Use AllSemanticStamps::load before updating an index.
+pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
+    AllSemanticStamps::load(root).unwrap_or_else(|error| {
+        olem_proto::log_daemon_event("warn", "semantic_batch_failed", &format!("{error:#}"));
         AllSemanticStamps {
-            rust: (rs_cfg, rs_tree),
-            ts: (ts_cfg, ts_tree),
-            go,
-            java,
-            python,
-            cpp,
-            gdscript,
-            php,
-            scip,
+            rust: crate::compute_rust_stamps(root),
+            ts: crate::compute_ts_stamps(root),
+            go: crate::compute_go_stamps(root),
+            java: crate::compute_java_stamps(root),
+            python: crate::compute_python_stamps(root),
+            cpp: crate::compute_cpp_stamps(root),
+            gdscript: crate::compute_gdscript_stamps(root),
+            php: crate::compute_php_stamps(root),
+            scip: crate::compute_scip_stamps(root),
         }
     })
-}
-
-pub(crate) fn dedup_exports(exports: Vec<ExportedSymbolSig>) -> Vec<ExportedSymbolSig> {
-    let mut seen = HashSet::with_capacity(exports.len());
-    let mut out = Vec::with_capacity(exports.len());
-    for exp in exports {
-        let key = (exp.file.clone(), exp.symbol.clone(), exp.line);
-        if seen.insert(key) {
-            out.push(exp);
-        }
-    }
-    out.sort_by(|a, b| (&a.file, a.line, &a.symbol).cmp(&(&b.file, b.line, &b.symbol)));
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_project::write_file;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn index_after_stamp_probe_includes_files_written_in_between() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(root.join("a.py"), "def first(): pass\n");
+        let before = crate::compute_python_stamps(root);
+        write_file(root.join("b.py"), "def later(): pass\n");
+        let index = crate::index_python_worktree(root, "handoff").unwrap();
+        assert!(index.exports.iter().any(|e| e.symbol == "later"));
+        let after = crate::compute_python_stamps(root);
+        assert_ne!(before, after);
+        assert_eq!((index.config_hash, index.tree_stamp), after);
+    }
+
+    #[test]
+    fn imports_outside_the_root_cannot_match_same_named_workspace_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("src")).unwrap();
+        write_file(root.join("lib.php"), "<?php function go() {}");
+        write_file(
+            root.join("src/use.php"),
+            "<?php require '../../lib.php';\nrequire '../lib.php';",
+        );
+        write_file(root.join("lib.ts"), "export function go() {}");
+        write_file(
+            root.join("src/use.ts"),
+            "import {go as wrong} from '../../lib';\nimport {go} from '../lib';",
+        );
+        for graph in [
+            crate::index_php_worktree(root, "paths").unwrap(),
+            crate::index_typescript_worktree(root, "paths").unwrap(),
+        ] {
+            let origins: Vec<_> = graph
+                .edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Imports)
+                .map(|e| e.from_line)
+                .collect();
+            assert_eq!(origins, [2], "{}", graph.lang);
+        }
+    }
+
+    #[test]
+    fn unreadable_configs_cannot_be_published_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        type Indexer = fn(&Path, &str) -> Result<SemanticIndexSnapshot>;
+        let fixtures: [(_, _, _, Indexer); 4] = [
+            (
+                "go.mod",
+                "main.go",
+                "package sample\n",
+                crate::index_go_worktree,
+            ),
+            (
+                "composer.json",
+                "main.php",
+                "<?php function go() {}",
+                crate::index_php_worktree,
+            ),
+            (
+                "project.godot",
+                "main.gd",
+                "func go(): pass",
+                crate::index_gdscript_worktree,
+            ),
+            (
+                "tsconfig.json",
+                "main.ts",
+                "function go() {}",
+                crate::index_typescript_worktree,
+            ),
+        ];
+        for (config, path, text, index) in fixtures {
+            fs::write(root.join(path), text).unwrap();
+            fs::write(root.join(config), [0xff, 0x80]).unwrap();
+            crate::invalidate_walk_cache_for_root(root);
+            let error = index(root, "bad-config").unwrap_err();
+            assert!(format!("{error:#}").contains(config), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn inherited_methods_beyond_five_levels_and_cyclic_inputs_terminate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("Deep.java"),
+            r#"class Base { void ping() {} }
+class A extends Base {}
+class B extends A {}
+class C extends B {}
+class D extends C {}
+class E extends D {}
+class Leaf extends E { void run() { ping(); } }
+class Broken extends Cycle { void unused() { missing(); } }
+class Cycle extends Broken {}
+"#,
+        )
+        .unwrap();
+        let graph = crate::index_java_worktree(root, "deep").unwrap();
+        let calls: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::Calls)
+            .map(|edge| (edge.from_symbol.as_str(), edge.to_symbol.as_str()))
+            .collect();
+        assert_eq!(calls, [("Leaf::run", "Base::ping")]);
+    }
+
+    #[test]
+    fn qualified_fields_do_not_resolve_to_shadowing_parameters() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Example.java"),
+            r#"class Member { void run(){} }
+class Parameter { void run(){} }
+class Example {
+    Member slot;
+    void example(Parameter slot) {
+        this.slot.run();
+        slot.run();
+    }
+    void branch(Parameter param) {
+        { Parameter slot = param; slot.run(); }
+        slot.run();
+    }
+}
+"#,
+        );
+        write_file(
+            root.join("Example.cpp"),
+            r#"struct Member { void run(){} };
+struct Parameter { void run(){} };
+struct Example {
+    Member slot;
+    void example(Parameter slot) {
+        this->slot.run();
+        slot.run();
+    }
+    void branch(Parameter param) {
+        { Parameter slot = param; slot.run(); }
+        slot.run();
+    }
+};
+"#,
+        );
+        for graph in [
+            crate::index_java_worktree(root, "shadow").unwrap(),
+            crate::index_cpp_worktree(root, "shadow").unwrap(),
+        ] {
+            let calls = graph
+                .edges
+                .iter()
+                .filter(|edge| edge.kind == EdgeKind::Calls)
+                .map(|edge| (edge.from_line, edge.to_symbol.as_str()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                calls,
+                [
+                    (6, "Member::run"),
+                    (7, "Parameter::run"),
+                    (10, "Parameter::run"),
+                    (11, "Member::run")
+                ],
+                "{}",
+                graph.lang
+            );
+        }
+    }
+
+    #[test]
+    fn cpp_grouped_fields_resolve_inside_and_outside_the_class() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path().join("grouped.cpp"),
+            r#"struct Worker { void run() {} };
+struct Team {
+    Worker one, two, *three = &one;
+    void inline_run() { two.run(); }
+    void external_run();
+};
+void Team::external_run() { three->run(); }
+struct Child : Team {
+    void invoke() { this->two.run(); inline_run(); }
+};
+"#,
+        );
+        let graph = crate::index_cpp_worktree(dir.path(), "grouped").unwrap();
+        let calls: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| (e.from_symbol.as_str(), e.to_symbol.as_str()))
+            .collect();
+        for edge in [
+            ("Team::inline_run", "Worker::run"),
+            ("Team::external_run", "Worker::run"),
+            ("Child::invoke", "Worker::run"),
+            ("Child::invoke", "Team::inline_run"),
+        ] {
+            assert!(calls.contains(&edge), "missing {edge:?} in {calls:?}");
+        }
+    }
+
+    #[test]
+    fn java_anonymous_methods_and_local_aliases_keep_their_own_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path().join("Example.java"),
+            r#"class Field { void invoke() {} }
+class Other { void invoke() {} }
+class Example {
+    Field first, second;
+    void outer(Other other) {
+        Runnable action = new Runnable() {
+            public void run() { first.invoke(); }
+        };
+        { var first = other; first.invoke(); }
+        first.invoke();
+    }
+}
+"#,
+        );
+        let graph = crate::index_java_worktree(dir.path(), "anonymous").unwrap();
+        let calls: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| {
+                (
+                    e.from_line,
+                    e.from_symbol.rsplit("::").next().unwrap(),
+                    e.to_symbol.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (7, "run", "Field::invoke"),
+                (9, "outer", "Other::invoke"),
+                (10, "outer", "Field::invoke")
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_sources_cannot_be_published_as_a_complete_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let missing = root.join("gone");
+        for result in [
+            crate::index_rust_worktree(&missing, "missing"),
+            crate::index_typescript_worktree(&missing, "missing"),
+            crate::index_go_worktree(&missing, "missing"),
+        ] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("stage=semantic_walk")
+            );
+        }
+        let path = root.join("vanished.go");
+        fs::write(&path, "package main").unwrap();
+        let walked = collect_walk_files_cached(&root).unwrap();
+        fs::remove_file(path).unwrap();
+        let cache = SemanticParsedFileCache::default();
+        let err = load_or_parse_sources(&cache, &root, &walked, |_| true, |_, _| ()).unwrap_err();
+        assert!(err.to_string().contains("vanished.go"));
+        assert!(cache.entries.read().is_empty());
+    }
+
+    #[test]
+    fn interleaved_sources_keep_the_first_detail_per_edge_and_source() {
+        let mut graph = SyntaxGraph::default();
+        for (line, source) in [
+            (8, EdgeSource::SyntaxInferred),
+            (9, EdgeSource::DynamicCandidate),
+            (10, EdgeSource::SyntaxInferred),
+        ] {
+            graph.link(
+                ("a.py", "run", 2),
+                ("b.py", "invoke", line),
+                EdgeKind::Calls,
+                source,
+                format!("line {line}"),
+            );
+        }
+        graph.export("a.py", "run", "function", "run(x)", 2);
+        graph.export("a.py", "run", "function", "run(y)", 2);
+        graph.deduplicate();
+        let details: Vec<_> = graph
+            .edges
+            .iter()
+            .map(|edge| edge.detail.as_str())
+            .collect();
+        assert_eq!(details, ["line 8", "line 9"]);
+        assert_eq!(graph.exports.len(), 1);
+        assert_eq!(graph.exports[0].signature, "run(x)");
+    }
 
     #[test]
     fn parsed_file_cache_skips_unchanged_files_and_reparses_only_modified() {
@@ -709,7 +1110,8 @@ mod tests {
                 parses.fetch_add(1, Ordering::Relaxed);
                 (rel.to_string(), src.len())
             },
-        );
+        )
+        .unwrap();
         assert_eq!(r1.len(), 2);
         assert_eq!(parses.load(Ordering::Relaxed), 2);
 
@@ -723,7 +1125,8 @@ mod tests {
                 parses.fetch_add(1, Ordering::Relaxed);
                 (rel.to_string(), src.len())
             },
-        );
+        )
+        .unwrap();
         assert_eq!(r2.len(), 2);
         assert_eq!(
             parses.load(Ordering::Relaxed),
@@ -744,7 +1147,8 @@ mod tests {
                 parses.fetch_add(1, Ordering::Relaxed);
                 (rel.to_string(), src.len())
             },
-        );
+        )
+        .unwrap();
         assert_eq!(r3.len(), 2);
         assert_eq!(
             parses.load(Ordering::Relaxed),

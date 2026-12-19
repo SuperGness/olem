@@ -1,136 +1,100 @@
 use anyhow::{Context, Result};
 use olem_proto::{GrammarId, ProgramSlice, SliceReason, SlicedLine, UncertaintyNote};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 use tree_sitter::Node;
 
 use crate::grammars::parse_tree;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct VarKey {
-    name: String,
-    epoch: usize,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct VarKey<'a> {
+    name: &'a str,
+    binding: usize,
 }
 
-#[derive(Debug, Clone)]
-struct StmtRecord {
-    id: usize,
+// Only the nearest control dependency is needed. It links to the rest of the
+// chain. Two statements can reach each other across iterations exactly when
+// they belong to the same outermost loop.
+#[derive(Clone, Copy, Default)]
+struct Flow {
+    control: Option<usize>,
+    outer_loop: Option<usize>,
+    try_owner: Option<usize>,
+}
+
+impl Flow {
+    fn under(self, parent: usize) -> Self {
+        Self {
+            control: Some(parent),
+            ..self
+        }
+    }
+}
+
+#[derive(Default)]
+struct StmtRecord<'a> {
     start_line: usize,
     end_line: usize,
-    /// Lines representing this statement's own header/tokens (for compound blocks like `if`, `try`, `catch`, `finally`, `for`, `while`, `match`, only the header lines; for leaf statements, start_line..=end_line).
-    own_lines: Vec<usize>,
-    control_parents: Vec<usize>,
-    loop_ancestors: Vec<usize>,
-    defs: Vec<VarKey>,
-    uses: Vec<VarKey>,
+    flow: Flow,
+    defs: Vec<VarKey<'a>>,
+    uses: Vec<VarKey<'a>>,
     uncertainties: Vec<UncertaintyNote>,
-    is_early_exit: bool,
-    is_throw: bool,
-    is_try_call: bool,
-    try_owner: Option<usize>,
-    /// For `if`/`match` guards that exit early, child statement IDs of the early-exit path.
+    may_throw: bool,
     guard_exit_stmts: Vec<usize>,
-    /// For `catch` clauses, the owning `try` statement ID so slicing into `catch` pulls throws/calls in `try`.
     catch_for_try: Option<usize>,
 }
 
-struct ScopeTracker {
-    next_epoch: HashMap<String, usize>,
-    current: HashMap<String, usize>,
-    undo_trail: Vec<(String, Option<usize>)>,
+#[derive(Default)]
+struct ScopeTracker<'a> {
+    next_binding: usize,
+    current: HashMap<&'a str, usize>,
+    undo: Vec<(&'a str, Option<usize>)>,
     marks: Vec<usize>,
-    /// Maps mutable alias `(alias_name, alias_epoch)` -> underlying target `(target_name, target_epoch)`.
-    mut_aliases: HashMap<VarKey, Vec<VarKey>>,
-    /// Parameters known to be `&mut` references (or mutable object refs).
-    mut_params: HashSet<String>,
+    mut_aliases: HashMap<VarKey<'a>, VarKey<'a>>,
+    mut_params: HashSet<VarKey<'a>>,
 }
 
-impl ScopeTracker {
-    fn new() -> Self {
-        Self {
-            next_epoch: HashMap::new(),
-            current: HashMap::new(),
-            undo_trail: Vec::new(),
-            marks: Vec::new(),
-            mut_aliases: HashMap::new(),
-            mut_params: HashSet::new(),
-        }
-    }
-
-    #[inline]
+impl<'a> ScopeTracker<'a> {
     fn push_scope(&mut self) {
-        self.marks.push(self.undo_trail.len());
+        self.marks.push(self.undo.len());
     }
 
-    #[inline]
     fn pop_scope(&mut self) {
-        if let Some(mark) = self.marks.pop() {
-            while self.undo_trail.len() > mark {
-                let (name, prev) = self.undo_trail.pop().unwrap();
-                match prev {
-                    Some(ep) => {
-                        self.current.insert(name, ep);
-                    }
-                    None => {
-                        self.current.remove(&name);
-                    }
-                }
+        let mark = self.marks.pop().expect("unbalanced slice scope");
+        for (name, previous) in self.undo.drain(mark..).rev() {
+            if let Some(binding) = previous {
+                self.current.insert(name, binding);
+            } else {
+                self.current.remove(name);
             }
         }
     }
 
-    /// Declares a brand-new binding (`let x = ...` or `const/let/var x = ...`), allocating a fresh shadowing epoch.
-    fn declare(&mut self, name: &str) -> VarKey {
-        let ep = self.next_epoch.entry(name.to_string()).or_insert(0);
-        *ep += 1;
-        let epoch = *ep;
-        let prev = self.current.insert(name.to_string(), epoch);
+    fn declare(&mut self, name: &'a str) -> VarKey<'a> {
+        self.next_binding += 1;
+        let binding = self.next_binding;
+        let previous = self.current.insert(name, binding);
         if !self.marks.is_empty() {
-            self.undo_trail.push((name.to_string(), prev));
+            self.undo.push((name, previous));
         }
+        VarKey { name, binding }
+    }
+
+    fn resolve(&self, name: &'a str) -> VarKey<'a> {
         VarKey {
-            name: name.to_string(),
-            epoch,
+            name,
+            binding: self.current.get(name).copied().unwrap_or(0),
         }
     }
 
-    /// Resolves a variable reference against the current lexical scope (or epoch 0 if free/parameter/global).
-    fn resolve(&self, name: &str) -> VarKey {
-        let epoch = self.current.get(name).copied().unwrap_or(0);
-        VarKey {
-            name: name.to_string(),
-            epoch,
-        }
-    }
-
-    fn record_mut_alias(&mut self, alias: VarKey, target: VarKey) {
-        let entry = self.mut_aliases.entry(alias).or_default();
-        if !entry.contains(&target) {
-            entry.push(target);
-        }
-    }
-
-    fn transitive_alias_targets(&self, start: &VarKey) -> Vec<VarKey> {
-        let mut out = Vec::new();
-        let mut visited = HashSet::new();
-        let mut q = VecDeque::new();
-        q.push_back(start.clone());
-        visited.insert(start.clone());
-        while let Some(cur) = q.pop_front() {
-            if let Some(targets) = self.mut_aliases.get(&cur) {
-                for t in targets {
-                    if visited.insert(t.clone()) {
-                        out.push(t.clone());
-                        q.push_back(t.clone());
-                    }
-                }
-            }
-        }
-        out
+    // A reference declaration points to one earlier binding. Walk this chain
+    // only when the reference is written or passed to a mutating call.
+    fn mutation_targets(&self, key: VarKey<'a>) -> impl Iterator<Item = VarKey<'a>> + '_ {
+        std::iter::successors(Some(key), |key| self.mut_aliases.get(key).copied())
     }
 }
 
-fn node_text<'a>(node: Node<'a>, src: &'a [u8]) -> &'a str {
+fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
     node.utf8_text(src).unwrap_or("")
 }
 
@@ -209,46 +173,15 @@ fn is_function_kind(kind: &str) -> bool {
     )
 }
 
-fn extract_cpp_fn_name(node: Node<'_>, src: &[u8]) -> Option<String> {
-    let mut cur = node.child_by_field_name("declarator")?;
-    for _ in 0..8 {
-        match cur.kind() {
-            "identifier" | "field_identifier" | "qualified_identifier" | "destructor_name" => {
-                let s = node_text(cur, src).trim();
-                return (!s.is_empty()).then(|| s.to_string());
-            }
-            _ => {
-                if let Some(next) = cur.child_by_field_name("declarator") {
-                    cur = next;
-                } else {
-                    let mut c = cur.walk();
-                    cur = cur.named_children(&mut c).find(|n| {
-                        matches!(
-                            n.kind(),
-                            "identifier"
-                                | "field_identifier"
-                                | "qualified_identifier"
-                                | "function_declarator"
-                                | "pointer_declarator"
-                                | "reference_declarator"
-                        )
-                    })?;
-                }
-            }
-        }
-    }
-    None
-}
-
-fn extract_function_name(node: Node<'_>, src: &[u8]) -> Option<String> {
+fn extract_function_name(node: Node<'_>, source: &str) -> Option<String> {
+    let src = source.as_bytes();
     if let Some(n) = node.child_by_field_name("name") {
         let name = node_text(n, src).trim().to_string();
         if !name.is_empty() {
             // Go `func (s *Server) Handle()` -> `Server::Handle`
             if node.kind() == "method_declaration"
                 && node.child_by_field_name("receiver").is_some()
-                && let Ok(src_str) = std::str::from_utf8(src)
-                && let Some(recv) = crate::outline::extract_go_receiver_type(node, src_str)
+                && let Some(recv) = crate::outline::extract_go_receiver_type(node, source)
             {
                 return Some(format!("{recv}::{name}"));
             }
@@ -305,9 +238,10 @@ fn extract_function_name(node: Node<'_>, src: &[u8]) -> Option<String> {
     }
     // C / C++ `function_definition` name lives inside `declarator`
     if node.kind() == "function_definition"
-        && let Some(cname) = extract_cpp_fn_name(node, src)
+        && let Some(decl) = node.child_by_field_name("declarator")
+        && let Some(cname) = crate::outline::c_declarator_name(decl, source)
     {
-        return Some(cname);
+        return Some(cname.to_owned());
     }
     // Arrow function assigned to `const foo = (...) => ...`
     if let Some(p) = node.parent()
@@ -324,271 +258,192 @@ fn extract_function_name(node: Node<'_>, src: &[u8]) -> Option<String> {
 
 fn find_enclosing_function<'a>(root: Node<'a>, target_row: usize) -> Option<Node<'a>> {
     let mut best: Option<Node<'a>> = None;
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let start = node.start_position().row;
-        let end = node.end_position().row;
-        if target_row < start || target_row > end {
-            continue;
+    crate::outline::walk_preorder(root, |node, _| {
+        if node.start_position().row > target_row || node.end_position().row < target_row {
+            return false;
         }
-        if is_function_kind(node.kind()) {
-            let take = match best {
-                None => true,
-                Some(prev) => {
-                    let prev_span = prev.end_byte().saturating_sub(prev.start_byte());
-                    let cur_span = node.end_byte().saturating_sub(node.start_byte());
-                    cur_span <= prev_span
-                }
-            };
-            if take {
-                best = Some(node);
-            }
+        if is_function_kind(node.kind())
+            && best.is_none_or(|current| node.byte_range().len() < current.byte_range().len())
+        {
+            best = Some(node);
         }
-        let mut cursor = node.walk();
-        for ch in node.children(&mut cursor) {
-            stack.push(ch);
-        }
-    }
+        node.is_named()
+    });
     best
 }
 
-/// Extracts bound variable names AND default-value expression reads from any Rust or TS/JS pattern
-/// (identifiers, tuples, structs, object/array destructuring, rest patterns, defaults).
-fn extract_pattern_bindings_and_defaults(
+fn is_type_node(kind: &str) -> bool {
+    matches!(
+        kind,
+        "type_identifier"
+            | "scoped_type_identifier"
+            | "primitive_type"
+            | "integral_type"
+            | "floating_point_type"
+            | "boolean_type"
+            | "generic_type"
+            | "type_annotation"
+            | "named_type"
+            | "optional_type"
+            | "union_type"
+            | "intersection_type"
+            | "disjunctive_normal_form_type"
+            | "type_list"
+    )
+}
+
+fn variable_name<'a>(node: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
+    let raw = node_text(node, src).trim();
+    let name = if node.kind() == "variable_name" {
+        raw.trim_start_matches('$')
+    } else {
+        raw
+    };
+    (!name.is_empty() && !is_keyword_or_primitive(name)).then_some(name)
+}
+
+fn receiver(node: Node<'_>) -> Option<Node<'_>> {
+    node.child_by_field_name("value")
+        .or_else(|| node.child_by_field_name("object"))
+        .or_else(|| node.child_by_field_name("operand"))
+        .or_else(|| node.child_by_field_name("argument"))
+        .or_else(|| {
+            (node.kind() == "attribute")
+                .then(|| node.named_child(0))
+                .flatten()
+        })
+}
+
+/// Follow the binding side of a pattern. Names in a default value are reads.
+fn collect_pattern<'a>(
     node: Node<'_>,
-    src: &[u8],
-    bindings: &mut Vec<String>,
-    default_reads: &mut Vec<String>,
+    src: &'a [u8],
+    bindings: &mut Vec<&'a str>,
+    defaults: &mut Vec<&'a str>,
 ) {
-    match node.kind() {
-        "identifier" | "shorthand_property_identifier_pattern" => {
-            let name = node_text(node, src).trim();
-            if !name.is_empty() && name != "_" && !is_keyword_or_primitive(name) {
-                bindings.push(name.to_string());
-            }
+    let kind = node.kind();
+    let field = |key| node.child_by_field_name(key);
+    let mut bind = |child| collect_pattern(child, src, bindings, defaults);
+    let mut cursor = node.walk();
+    match kind {
+        "identifier" | "shorthand_property_identifier_pattern" | "variable_name" | "name"
+            if kind != "name" || node.named_child_count() == 0 =>
+        {
+            bindings.extend(variable_name(node, src).filter(|&n| n != "_"));
         }
-        "variable_name" => {
-            let name = node_text(node, src).trim().trim_start_matches('$');
-            if !name.is_empty() && name != "_" && !is_keyword_or_primitive(name) {
-                bindings.push(name.to_string());
+        "simple_parameter"
+        | "property_promotion_parameter"
+        | "variadic_parameter"
+        | "object_assignment_pattern"
+        | "assignment_pattern" => {
+            let (left, right) =
+                if matches!(kind, "assignment_pattern" | "object_assignment_pattern") {
+                    ("left", "right")
+                } else {
+                    ("name", "default_value")
+                };
+            if let Some(name) = field(left) {
+                bind(name);
             }
-        }
-        "name" if node.named_child_count() == 0 => {
-            let name = node_text(node, src).trim();
-            if !name.is_empty() && name != "_" && !is_keyword_or_primitive(name) {
-                bindings.push(name.to_string());
-            }
-        }
-        "simple_parameter" | "property_promotion_parameter" | "variadic_parameter" => {
-            if let Some(name) = node.child_by_field_name("name") {
-                extract_pattern_bindings_and_defaults(name, src, bindings, default_reads);
-            }
-            if let Some(val) = node.child_by_field_name("default_value") {
-                collect_expr_reads(val, src, default_reads);
-            }
-        }
-        "list_literal" | "by_ref" => {
-            let mut c = node.walk();
-            for ch in node.named_children(&mut c) {
-                extract_pattern_bindings_and_defaults(ch, src, bindings, default_reads);
-            }
-        }
-        "mut_pattern" | "ref_pattern" | "rest_pattern" | "captured_pattern" => {
-            let mut c = node.walk();
-            for ch in node.named_children(&mut c) {
-                extract_pattern_bindings_and_defaults(ch, src, bindings, default_reads);
+            if let Some(value) = field(right) {
+                collect_expr_reads(value, src, defaults);
             }
         }
         "pair_pattern" => {
-            // `{ key: alias }` or `{ nested: { c } = def }` — ONLY `value` is bound, NOT `key`!
-            if let Some(val) = node.child_by_field_name("value") {
-                extract_pattern_bindings_and_defaults(val, src, bindings, default_reads);
-            }
-        }
-        "object_assignment_pattern" | "assignment_pattern" => {
-            // `{ a = fallback }` or `[x = def]` -> left is bound, right is read!
-            if let Some(left) = node.child_by_field_name("left") {
-                extract_pattern_bindings_and_defaults(left, src, bindings, default_reads);
-            }
-            if let Some(right) = node.child_by_field_name("right") {
-                collect_expr_reads(right, src, default_reads);
+            if let Some(value) = field("value") {
+                bind(value);
             }
         }
         "field_pattern" => {
-            // Rust `Foo { a, b: alias }`
-            if let Some(pat) = node.child_by_field_name("pattern") {
-                extract_pattern_bindings_and_defaults(pat, src, bindings, default_reads);
-            } else if let Some(name) = node.child_by_field_name("name") {
-                extract_pattern_bindings_and_defaults(name, src, bindings, default_reads);
-            }
-        }
-        "tuple_struct_pattern"
-        | "struct_pattern"
-        | "tuple_pattern"
-        | "slice_pattern"
-        | "object_pattern"
-        | "array_pattern" => {
-            let mut c = node.walk();
-            for ch in node.named_children(&mut c) {
-                // Skip type path name in Rust `Some(x)` / `Point { x, y }`
-                if matches!(
-                    ch.kind(),
-                    "type_identifier" | "scoped_type_identifier" | "scoped_identifier"
-                ) {
-                    continue;
-                }
-                if node.kind() == "tuple_struct_pattern"
-                    && node
-                        .child_by_field_name("type")
-                        .is_some_and(|t| t.id() == ch.id())
-                {
-                    continue;
-                }
-                extract_pattern_bindings_and_defaults(ch, src, bindings, default_reads);
+            if let Some(name) = field("pattern").or_else(|| field("name")) {
+                bind(name);
             }
         }
         "required_parameter" | "optional_parameter" | "parameter" => {
-            if let Some(pat) = node.child_by_field_name("pattern") {
-                extract_pattern_bindings_and_defaults(pat, src, bindings, default_reads);
-            } else {
-                let mut c = node.walk();
-                for ch in node.named_children(&mut c) {
-                    if !matches!(
-                        ch.kind(),
+            let pattern = field("pattern").or_else(|| {
+                node.named_children(&mut cursor).find(|child| {
+                    !matches!(
+                        child.kind(),
                         "type_annotation" | "type_identifier" | "reference_type"
-                    ) {
-                        extract_pattern_bindings_and_defaults(ch, src, bindings, default_reads);
-                        break;
-                    }
-                }
+                    )
+                })
+            });
+            if let Some(pattern) = pattern {
+                bind(pattern);
             }
-            if let Some(val) = node.child_by_field_name("value") {
-                collect_expr_reads(val, src, default_reads);
+            if let Some(value) = field("value") {
+                collect_expr_reads(value, src, defaults);
             }
         }
         "parameter_declaration" | "variadic_parameter_declaration" => {
-            // Covers Go (`a, b int`) and C/C++ (`const Foo* p`)
-            if let Some(decl) = node.child_by_field_name("declarator") {
-                extract_pattern_bindings_and_defaults(decl, src, bindings, default_reads);
+            if let Some(decl) = field("declarator") {
+                bind(decl);
             } else {
-                let ty_id = node.child_by_field_name("type").map(|t| t.id());
-                let mut c = node.walk();
-                for ch in node.named_children(&mut c) {
-                    if Some(ch.id()) == ty_id {
-                        continue;
-                    }
-                    if ch.kind() == "identifier" {
-                        extract_pattern_bindings_and_defaults(ch, src, bindings, default_reads);
-                    }
-                }
+                // Go can group several names before a shared type.
+                let ty = field("type");
+                node.named_children(&mut cursor)
+                    .filter(|ch| Some(*ch) != ty && ch.kind() == "identifier")
+                    .for_each(bind);
             }
         }
         "formal_parameter" | "spread_parameter" => {
-            // Java parameter (`final Order req`)
-            if let Some(name) = node.child_by_field_name("name") {
-                extract_pattern_bindings_and_defaults(name, src, bindings, default_reads);
+            if let Some(name) = field("name") {
+                bind(name);
             } else {
-                let mut c = node.walk();
-                for ch in node.named_children(&mut c) {
-                    if ch.kind() == "variable_declarator"
-                        && let Some(n) = ch.child_by_field_name("name")
-                    {
-                        extract_pattern_bindings_and_defaults(n, src, bindings, default_reads);
-                    }
-                }
+                node.named_children(&mut cursor)
+                    .filter(|ch| ch.kind() == "variable_declarator")
+                    .filter_map(|ch| ch.child_by_field_name("name"))
+                    .for_each(bind);
             }
         }
-        "typed_parameter" => {
-            // Python `x: int`
-            let ty_id = node.child_by_field_name("type").map(|t| t.id());
-            let mut c = node.walk();
-            for ch in node.named_children(&mut c) {
-                if Some(ch.id()) != ty_id {
-                    extract_pattern_bindings_and_defaults(ch, src, bindings, default_reads);
-                }
-            }
-        }
-        "default_parameter" | "typed_default_parameter" => {
-            // Python `x: int = expr` (`name` field) and GDScript `x: int = expr` (unnamed identifier child)
-            let val_opt = node.child_by_field_name("value");
-            if let Some(name) = node.child_by_field_name("name") {
-                extract_pattern_bindings_and_defaults(name, src, bindings, default_reads);
+        "typed_parameter" | "default_parameter" | "typed_default_parameter" => {
+            let has_default = kind != "typed_parameter";
+            let value = has_default.then(|| field("value")).flatten();
+            if has_default && let Some(name) = field("name") {
+                bind(name);
             } else {
-                let ty_id = node.child_by_field_name("type").map(|t| t.id());
-                let val_id = val_opt.map(|v| v.id());
-                let mut c = node.walk();
-                for ch in node.named_children(&mut c) {
-                    if Some(ch.id()) != ty_id && Some(ch.id()) != val_id {
-                        extract_pattern_bindings_and_defaults(ch, src, bindings, default_reads);
-                    }
-                }
+                let ty = field("type");
+                node.named_children(&mut cursor)
+                    .filter(|ch| Some(*ch) != ty && Some(*ch) != value)
+                    .for_each(bind);
             }
-            if let Some(val) = val_opt {
-                collect_expr_reads(val, src, default_reads);
+            if let Some(value) = value {
+                collect_expr_reads(value, src, defaults);
             }
         }
-        "list_splat_pattern"
-        | "dictionary_splat_pattern"
-        | "pattern_list"
-        | "expression_list"
-        | "structured_binding_declarator"
-        | "pointer_declarator"
-        | "reference_declarator" => {
-            let mut c = node.walk();
-            for ch in node.named_children(&mut c) {
-                extract_pattern_bindings_and_defaults(ch, src, bindings, default_reads);
-            }
-        }
-        "as_pattern_target" => {
-            let mut c = node.walk();
-            for ch in node.named_children(&mut c) {
-                extract_pattern_bindings_and_defaults(ch, src, bindings, default_reads);
-            }
-        }
-        "type_identifier"
-        | "scoped_type_identifier"
-        | "primitive_type"
-        | "integral_type"
-        | "floating_point_type"
-        | "boolean_type"
-        | "generic_type"
-        | "type_annotation"
-        | "named_type"
-        | "optional_type"
-        | "union_type"
-        | "intersection_type"
-        | "disjunctive_normal_form_type"
-        | "type_list"
-        | "type" => {}
+        "type" => {}
+        _ if is_type_node(kind) => {}
         _ => {
-            let mut c = node.walk();
-            for ch in node.named_children(&mut c) {
-                extract_pattern_bindings_and_defaults(ch, src, bindings, default_reads);
+            // In Some(x) and Point { x, y }, the type path is not a binding.
+            let tuple_type = (kind == "tuple_struct_pattern")
+                .then(|| field("type"))
+                .flatten();
+            let destructure = matches!(
+                kind,
+                "tuple_struct_pattern"
+                    | "struct_pattern"
+                    | "tuple_pattern"
+                    | "slice_pattern"
+                    | "object_pattern"
+                    | "array_pattern"
+            );
+            for child in node.named_children(&mut cursor) {
+                if Some(child) != tuple_type
+                    && !(destructure && child.kind() == "scoped_identifier")
+                {
+                    bind(child);
+                }
             }
         }
     }
 }
 
-/// Collects all identifier reads in an expression subtree (excluding field property names,
-/// type annotations, and call function identifiers unless they are local variables).
-fn collect_expr_reads(node: Node<'_>, src: &[u8], reads: &mut Vec<String>) {
-    match node.kind() {
-        "type_annotation"
-        | "type_arguments"
+fn collect_expr_reads<'a>(node: Node<'_>, src: &'a [u8], reads: &mut Vec<&'a str>) {
+    let kind = node.kind();
+    let mut read = |child| collect_expr_reads(child, src, reads);
+    match kind {
+        "type_arguments"
         | "type_parameters"
-        | "type_identifier"
-        | "scoped_type_identifier"
-        | "generic_type"
-        | "primitive_type"
-        | "integral_type"
-        | "floating_point_type"
-        | "boolean_type"
-        | "named_type"
-        | "optional_type"
-        | "union_type"
-        | "intersection_type"
-        | "disjunctive_normal_form_type"
-        | "type_list"
         | "property_identifier"
         | "field_identifier"
         | "string"
@@ -596,7 +451,6 @@ fn collect_expr_reads(node: Node<'_>, src: &[u8], reads: &mut Vec<String>) {
         | "interpreted_string_literal"
         | "raw_string_literal"
         | "nowdoc"
-        | "template_string"
         | "number"
         | "integer_literal"
         | "int_literal"
@@ -604,31 +458,20 @@ fn collect_expr_reads(node: Node<'_>, src: &[u8], reads: &mut Vec<String>) {
         | "float_literal"
         | "comment"
         | "line_comment"
-        | "block_comment" => {
-            // For template_string, still inspect template_substitution children!
-            if node.kind() == "template_string" {
-                let mut c = node.walk();
-                for ch in node.named_children(&mut c) {
-                    if ch.kind() == "template_substitution" {
-                        collect_expr_reads(ch, src, reads);
-                    }
-                }
-            }
-            return;
+        | "block_comment"
+        | "scoped_identifier" => {}
+        _ if is_type_node(kind) => {}
+        "template_string" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .filter(|child| child.kind() == "template_substitution")
+                .for_each(read);
         }
-        "variable_name" => {
-            let name = node_text(node, src).trim().trim_start_matches('$');
-            if !name.is_empty() && name != "_" && !is_keyword_or_primitive(name) {
-                reads.push(name.to_string());
-            }
-            return;
+        "variable_name" | "identifier" => {
+            reads.extend(variable_name(node, src).filter(|&n| n != "_"))
         }
-        "identifier" => {
-            let name = node_text(node, src).trim();
-            if !name.is_empty() && name != "_" && !is_keyword_or_primitive(name) {
-                reads.push(name.to_string());
-            }
-            return;
+        "shorthand_field_initializer" | "shorthand_property_identifier" => {
+            reads.extend(variable_name(node, src))
         }
         "field_expression"
         | "member_expression"
@@ -637,204 +480,122 @@ fn collect_expr_reads(node: Node<'_>, src: &[u8], reads: &mut Vec<String>) {
         | "selector_expression"
         | "attribute"
         | "field_access" => {
-            // Only the base object is a variable read (`order.items` / `$p->items` reads `order` / `p`, not `items`).
-            if let Some(obj) = node
-                .child_by_field_name("value")
-                .or_else(|| node.child_by_field_name("object"))
-                .or_else(|| node.child_by_field_name("operand"))
-                .or_else(|| node.child_by_field_name("argument"))
-                .or_else(|| (node.kind() == "attribute").then(|| node.named_child(0)).flatten())
-            {
-                collect_expr_reads(obj, src, reads);
+            if let Some(object) = receiver(node) {
+                read(object);
             }
-            // PHP dynamic property access `$obj->$prop` also reads `$prop`
+            // In PHP a dynamic property name is itself a variable read.
             if matches!(
-                node.kind(),
+                kind,
                 "member_access_expression" | "nullsafe_member_access_expression"
-            ) && let Some(prop) = node.child_by_field_name("name")
-                && matches!(prop.kind(), "variable_name" | "dynamic_variable_name")
+            ) && let Some(property) = node.child_by_field_name("name")
+                && matches!(property.kind(), "variable_name" | "dynamic_variable_name")
             {
-                collect_expr_reads(prop, src, reads);
+                read(property);
             }
-            return;
         }
-        "call_expression" | "call" | "function_call_expression" => {
-            if let Some(func) = node.child_by_field_name("function") {
-                // Collect receiver for method calls (`a.foo(...)`) AND callee reads for local
-                // closures (`f(v)` / `$fn($v)`), dispatch tables (`fns[idx](v)`), or dynamic expressions.
-                if !matches!(
-                    func.kind(),
-                    "scoped_identifier" | "qualified_name" | "relative_name" | "name"
-                ) {
-                    collect_expr_reads(func, src, reads);
+        "call_expression"
+        | "call"
+        | "function_call_expression"
+        | "method_invocation"
+        | "member_call_expression"
+        | "nullsafe_member_call_expression"
+        | "scoped_call_expression" => {
+            // Closures and dispatch tables are reads, unlike statically qualified callees.
+            let callee = match kind {
+                "scoped_call_expression" => node.child_by_field_name("scope").filter(|s| {
+                    !matches!(
+                        s.kind(),
+                        "name" | "qualified_name" | "relative_name" | "relative_scope"
+                    )
+                }),
+                "call_expression" | "call" | "function_call_expression" => {
+                    node.child_by_field_name("function").filter(|f| {
+                        !matches!(
+                            f.kind(),
+                            "scoped_identifier" | "qualified_name" | "relative_name" | "name"
+                        )
+                    })
                 }
+                _ => node.child_by_field_name("object"),
+            };
+            if let Some(callee) = callee {
+                read(callee);
             }
             if let Some(args) = node.child_by_field_name("arguments") {
-                collect_expr_reads(args, src, reads);
+                read(args);
             }
-            return;
         }
-        "method_invocation" | "member_call_expression" | "nullsafe_member_call_expression" => {
-            // Java `obj.method(a, b)` / PHP `$obj->method($a, $b)` / `$obj?->method($a)`
-            if let Some(obj) = node.child_by_field_name("object") {
-                collect_expr_reads(obj, src, reads);
+        "pair" | "field_initializer" => {
+            if let Some(value) = node.child_by_field_name("value") {
+                read(value);
             }
-            if let Some(args) = node.child_by_field_name("arguments") {
-                collect_expr_reads(args, src, reads);
-            }
-            return;
-        }
-        "scoped_call_expression" => {
-            // PHP `Foo::bar($x)` or `$cls::bar($x)`
-            if let Some(scope) = node.child_by_field_name("scope")
-                && !matches!(
-                    scope.kind(),
-                    "name" | "qualified_name" | "relative_name" | "relative_scope"
-                )
-            {
-                collect_expr_reads(scope, src, reads);
-            }
-            if let Some(args) = node.child_by_field_name("arguments") {
-                collect_expr_reads(args, src, reads);
-            }
-            return;
-        }
-        "scoped_identifier" => {
-            // `crate::foo::bar` or `Enum::Variant` -> skip static path items
-            return;
-        }
-        "pair" => {
-            // JS/TS object literal `{ key: val }` -> only `value` is read!
-            if let Some(v) = node.child_by_field_name("value") {
-                collect_expr_reads(v, src, reads);
-            }
-            return;
-        }
-        "shorthand_property_identifier" => {
-            let name = node_text(node, src).trim();
-            if !name.is_empty() && !is_keyword_or_primitive(name) {
-                reads.push(name.to_string());
-            }
-            return;
-        }
-        "field_initializer" => {
-            // Rust struct literal `Foo { field: expr }`
-            if let Some(v) = node.child_by_field_name("value") {
-                collect_expr_reads(v, src, reads);
-            }
-            return;
-        }
-        "shorthand_field_initializer" => {
-            let name = node_text(node, src).trim();
-            if !name.is_empty() && !is_keyword_or_primitive(name) {
-                reads.push(name.to_string());
-            }
-            return;
         }
         "macro_invocation" => {
-            if let Some(tt) = node.child_by_field_name("token_tree") {
-                collect_token_tree_idents(tt, src, reads);
+            let mut cursor = node.walk();
+            if let Some(tokens) = node
+                .named_children(&mut cursor)
+                .find(|n| n.kind() == "token_tree")
+            {
+                crate::outline::walk_preorder(tokens, |n, _| {
+                    if n.kind() == "identifier" {
+                        reads.extend(variable_name(n, src));
+                    }
+                    n.is_named()
+                });
             }
-            return;
         }
-        _ => {}
-    }
-
-    let mut c = node.walk();
-    for ch in node.named_children(&mut c) {
-        collect_expr_reads(ch, src, reads);
-    }
-}
-
-fn collect_token_tree_idents(node: Node<'_>, src: &[u8], reads: &mut Vec<String>) {
-    if node.kind() == "identifier" {
-        let name = node_text(node, src).trim();
-        if !name.is_empty() && !is_keyword_or_primitive(name) {
-            reads.push(name.to_string());
+        _ => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor).for_each(read);
         }
-        return;
-    }
-    let mut c = node.walk();
-    for ch in node.named_children(&mut c) {
-        collect_token_tree_idents(ch, src, reads);
     }
 }
 
 /// Extracts root variable name from an LHS assignment target (`x`, `*r`, `a.b`, `arr[i]`).
-fn extract_lhs_root_var(node: Node<'_>, src: &[u8]) -> (Option<String>, bool) {
-    match node.kind() {
-        "variable_name" => {
-            let name = node_text(node, src).trim().trim_start_matches('$');
-            if !name.is_empty() && !is_keyword_or_primitive(name) {
-                (Some(name.to_string()), false)
-            } else {
-                (None, false)
+fn extract_lhs_root_var<'a>(node: Node<'_>, src: &'a [u8]) -> (Option<&'a str>, bool) {
+    let mut current = node;
+    let mut indirect = false;
+    loop {
+        let next = match current.kind() {
+            "identifier" | "variable_name" => return (variable_name(current, src), indirect),
+            "unary_expression" | "pointer_expression" => {
+                indirect |= node_text(current, src).trim().starts_with('*');
+                current
+                    .child_by_field_name("value")
+                    .or_else(|| current.child_by_field_name("operand"))
+                    .or_else(|| current.child_by_field_name("argument"))
+                    .or_else(|| {
+                        current
+                            .named_children(&mut current.walk())
+                            .find(|n| !n.is_extra())
+                    })
             }
-        }
-        "identifier" => {
-            let name = node_text(node, src).trim();
-            if !name.is_empty() && !is_keyword_or_primitive(name) {
-                (Some(name.to_string()), false)
-            } else {
-                (None, false)
+            "field_expression"
+            | "member_expression"
+            | "member_access_expression"
+            | "nullsafe_member_access_expression"
+            | "selector_expression"
+            | "attribute"
+            | "field_access" => {
+                indirect = true;
+                receiver(current)
             }
-        }
-        "unary_expression" | "pointer_expression" => {
-            // Rust/Go/C++ `*r = ...`
-            let text = node_text(node, src).trim();
-            let is_deref = text.starts_with('*');
-            if let Some(val) = node
-                .child_by_field_name("value")
-                .or_else(|| node.child_by_field_name("operand"))
-                .or_else(|| node.child_by_field_name("argument"))
-            {
-                let (inner, inner_deref) = extract_lhs_root_var(val, src);
-                (inner, is_deref || inner_deref)
-            } else {
-                (None, is_deref)
+            "index_expression" | "subscript_expression" | "subscript" => {
+                indirect = true;
+                current.named_child(0)
             }
-        }
-        "field_expression"
-        | "member_expression"
-        | "member_access_expression"
-        | "nullsafe_member_access_expression"
-        | "selector_expression"
-        | "attribute"
-        | "field_access" => {
-            if let Some(obj) = node
-                .child_by_field_name("value")
-                .or_else(|| node.child_by_field_name("object"))
-                .or_else(|| node.child_by_field_name("operand"))
-                .or_else(|| node.child_by_field_name("argument"))
-                .or_else(|| (node.kind() == "attribute").then(|| node.named_child(0)).flatten())
-            {
-                let (inner, _) = extract_lhs_root_var(obj, src);
-                (inner, true) // field write mutates object/borrowed ref
-            } else {
-                (None, false)
-            }
-        }
-        "index_expression" | "subscript_expression" | "subscript" => {
-            if let Some(obj) = node.named_child(0) {
-                let (inner, _) = extract_lhs_root_var(obj, src);
-                (inner, true)
-            } else {
-                (None, false)
-            }
-        }
-        "parenthesized_expression" => {
-            if let Some(inner) = node.named_child(0) {
-                extract_lhs_root_var(inner, src)
-            } else {
-                (None, false)
-            }
-        }
-        _ => (None, false),
+            "parenthesized_expression" => current.named_child(0),
+            _ => None,
+        };
+        let Some(next) = next else {
+            return (None, false);
+        };
+        current = next;
     }
 }
 
 /// Checks if a Rust expression is `&mut target` (returning `Some("target")`) or a call returning a mutable alias.
-fn extract_mut_borrow_target(expr: Node<'_>, src: &[u8]) -> Option<String> {
+fn extract_mut_borrow_target<'a>(expr: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
     match expr.kind() {
         "reference_expression" => {
             let mut has_mut = false;
@@ -904,205 +665,65 @@ fn subtree_contains_early_exit(node: Node<'_>, src: &[u8]) -> bool {
     false
 }
 
-/// Inspects calls inside a statement for:
-/// 1) Mutable reference arguments (`&mut x`, or passing a known `&mut` alias / `&mut` parameter) -> marks target as mutated + records uncertainty note!
-/// 2) Method calls as expression statements (`x.mutate(...)`) -> marks receiver as mutated.
-/// 3) Calls inside a `try` block -> records potentially-throwing calls for exception-branch slicing & uncertainty notes.
-#[allow(clippy::too_many_arguments)]
-fn analyze_calls_in_node(
-    node: Node<'_>,
-    src: &[u8],
-    is_expr_stmt: bool,
-    in_try_block: bool,
-    tracker: &ScopeTracker,
-    mutated_vars: &mut Vec<VarKey>,
-    extra_reads: &mut Vec<VarKey>,
-    uncertainties: &mut Vec<UncertaintyNote>,
-    saw_try_call: &mut bool,
-) {
-    if matches!(
-        node.kind(),
-        "call_expression" | "call" | "method_invocation"
-    ) {
-        let line = node.start_position().row + 1;
-        let callee_text = if node.kind() == "method_invocation" {
-            node.child_by_field_name("name")
-                .map(|n| node_text(n, src).trim().to_string())
-                .unwrap_or_default()
-        } else {
-            node.child_by_field_name("function")
-                .map(|f| node_text(f, src).trim().to_string())
-                .unwrap_or_default()
-        };
-
-        if in_try_block && !callee_text.is_empty() {
-            *saw_try_call = true;
-            uncertainties.push(UncertaintyNote {
-                line,
-                symbol: callee_text.clone(),
-                reason: format!(
-                    "call `{callee_text}` inside try block may throw and transfer control to catch handler"
-                ),
-            });
-        }
-
-        // Check method call receiver on statement-level expression (`vec.push(v);`, `list.add(x);`, `items.append(x)`)
-        if is_expr_stmt {
-            let obj_opt = if node.kind() == "method_invocation" {
-                node.child_by_field_name("object")
-            } else {
-                node.child_by_field_name("function").and_then(|func| {
-                    matches!(
-                        func.kind(),
-                        "field_expression"
-                            | "member_expression"
-                            | "selector_expression"
-                            | "attribute"
-                    )
-                    .then(|| {
-                        func.child_by_field_name("value")
-                            .or_else(|| func.child_by_field_name("object"))
-                            .or_else(|| func.child_by_field_name("operand"))
-                            .or_else(|| func.child_by_field_name("argument"))
-                    })
-                    .flatten()
-                })
-            };
-            if let Some(obj) = obj_opt {
-                let (root_opt, _) = extract_lhs_root_var(obj, src);
-                if let Some(rname) = root_opt {
-                    let rk = tracker.resolve(&rname);
-                    mutated_vars.push(rk.clone());
-                    for t in tracker.transitive_alias_targets(&rk) {
-                        mutated_vars.push(t);
-                    }
-                }
-            }
-        }
-
-        // Check arguments for `&mut x`, known mutable alias `r`, or `&mut` function parameter
-        if let Some(args) = node.child_by_field_name("arguments") {
-            let mut ac = args.walk();
-            for arg in args.named_children(&mut ac) {
-                if let Some(mut_target) = extract_mut_borrow_target(arg, src) {
-                    let tk = tracker.resolve(&mut_target);
-                    extra_reads.push(tk.clone());
-                    mutated_vars.push(tk.clone());
-                    for t in tracker.transitive_alias_targets(&tk) {
-                        mutated_vars.push(t);
-                    }
-                    if !callee_text.is_empty() {
-                        uncertainties.push(UncertaintyNote {
-                            line,
-                            symbol: callee_text.clone(),
-                            reason: format!(
-                                "unresolved external call `{callee_text}` takes `&mut {mut_target}` and may mutate or retain an alias"
-                            ),
-                        });
-                    }
-                } else if arg.kind() == "identifier" {
-                    let aname = node_text(arg, src).trim();
-                    let ak = tracker.resolve(aname);
-                    let targets = tracker.transitive_alias_targets(&ak);
-                    if !targets.is_empty() || tracker.mut_params.contains(aname) {
-                        extra_reads.push(ak.clone());
-                        mutated_vars.push(ak);
-                        for t in targets {
-                            mutated_vars.push(t);
-                        }
-                        if !callee_text.is_empty() {
-                            uncertainties.push(UncertaintyNote {
-                                line,
-                                symbol: callee_text.clone(),
-                                reason: format!(
-                                    "unresolved external call `{callee_text}` receives mutable alias/ref `{aname}` and may mutate underlying state"
-                                ),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut c = node.walk();
-    for ch in node.named_children(&mut c) {
-        analyze_calls_in_node(
-            ch,
-            src,
-            false,
-            in_try_block,
-            tracker,
-            mutated_vars,
-            extra_reads,
-            uncertainties,
-            saw_try_call,
-        );
-    }
+fn declaration_sides(node: Node<'_>) -> (Option<Node<'_>>, Option<Node<'_>>) {
+    (
+        node.child_by_field_name("left")
+            .or_else(|| node.child_by_field_name("name")),
+        node.child_by_field_name("right")
+            .or_else(|| node.child_by_field_name("value")),
+    )
 }
 
 struct Builder<'a> {
+    grammar: GrammarId,
     src: &'a [u8],
-    stmts: Vec<StmtRecord>,
-    tracker: ScopeTracker,
+    stmts: Vec<StmtRecord<'a>>,
+    tracker: ScopeTracker<'a>,
+    target_line: usize,
+    target_var: Option<&'a str>,
+    seed: Option<(usize, Option<VarKey<'a>>)>,
 }
 
 impl<'a> Builder<'a> {
-    fn new(src: &'a [u8]) -> Self {
-        Self {
-            src,
-            stmts: Vec::new(),
-            tracker: ScopeTracker::new(),
-        }
-    }
-
-    fn alloc_stmt(&mut self, mut r: StmtRecord) -> usize {
+    fn alloc_stmt(&mut self, stmt: StmtRecord<'a>) -> usize {
         let id = self.stmts.len();
-        r.id = id;
-        self.stmts.push(r);
+        // Capture the binding while the innermost matching scope is active.
+        // Searching previous declarations by name can select a closed branch.
+        if (stmt.start_line..=stmt.end_line).contains(&self.target_line)
+            && self.seed.is_none_or(|(prev, _)| {
+                let prior = &self.stmts[prev];
+                stmt.end_line - stmt.start_line < prior.end_line - prior.start_line
+            })
+        {
+            self.seed = Some((id, self.target_var.map(|name| self.tracker.resolve(name))));
+        }
+        self.stmts.push(stmt);
         id
     }
 
     fn make_stmt(
+        flow: Flow,
         start_line: usize,
         end_line: usize,
-        control_parents: &[usize],
-        loop_ancestors: &[usize],
-        defs: Vec<VarKey>,
-        uses: Vec<VarKey>,
-        try_owner: Option<usize>,
-    ) -> StmtRecord {
+        defs: Vec<VarKey<'a>>,
+        uses: Vec<VarKey<'a>>,
+    ) -> StmtRecord<'a> {
         StmtRecord {
-            id: 0,
             start_line,
             end_line,
-            own_lines: (start_line..=end_line).collect(),
-            control_parents: control_parents.to_vec(),
-            loop_ancestors: loop_ancestors.to_vec(),
+            flow,
             defs,
             uses,
-            uncertainties: vec![],
-            is_early_exit: false,
-            is_throw: false,
-            is_try_call: false,
-            try_owner,
-            guard_exit_stmts: vec![],
-            catch_for_try: None,
+            ..Default::default()
         }
     }
 
-    fn resolve_names(&self, names: Vec<String>) -> Vec<VarKey> {
-        names
-            .into_iter()
-            .map(|n| self.tracker.resolve(&n))
-            .collect()
+    fn resolve_names(&self, names: Vec<&'a str>) -> Vec<VarKey<'a>> {
+        names.into_iter().map(|n| self.tracker.resolve(n)).collect()
     }
 
-    fn declare_names(&mut self, names: Vec<String>) -> Vec<VarKey> {
-        names
-            .into_iter()
-            .map(|n| self.tracker.declare(&n))
-            .collect()
+    fn declare_names(&mut self, names: Vec<&'a str>) -> Vec<VarKey<'a>> {
+        names.into_iter().map(|n| self.tracker.declare(n)).collect()
     }
 
     fn register_param_list(&mut self, params: Node<'_>) {
@@ -1111,12 +732,12 @@ impl<'a> Builder<'a> {
             let raw = node_text(ch, self.src);
             let mut binds = Vec::new();
             let mut defaults = Vec::new();
-            extract_pattern_bindings_and_defaults(ch, self.src, &mut binds, &mut defaults);
+            collect_pattern(ch, self.src, &mut binds, &mut defaults);
             let is_mut_ref = raw.contains("&mut ") || raw.contains("&mut\t");
             for b in binds {
-                self.tracker.declare(&b);
+                let key = self.tracker.declare(b);
                 if is_mut_ref {
-                    self.tracker.mut_params.insert(b);
+                    self.tracker.mut_params.insert(key);
                 }
             }
         }
@@ -1126,79 +747,39 @@ impl<'a> Builder<'a> {
         if let Some(recv) = func_node.child_by_field_name("receiver") {
             self.register_param_list(recv);
         }
-        if let Some(params) = func_node.child_by_field_name("parameters") {
+        if let Some(params) = func_node.child_by_field_name("parameters").or_else(|| {
+            func_node
+                .child_by_field_name("declarator")
+                .and_then(crate::outline::c_parameter_list)
+        }) {
             self.register_param_list(params);
-            return;
-        }
-        // C / C++ `function_definition` stores `parameter_list` inside `declarator`
-        if let Some(decl) = func_node.child_by_field_name("declarator") {
-            let mut stack = vec![decl];
-            while let Some(n) = stack.pop() {
-                if n.kind() == "parameter_list" {
-                    self.register_param_list(n);
-                    return;
-                }
-                let mut c = n.walk();
-                for ch in n.named_children(&mut c) {
-                    stack.push(ch);
-                }
-            }
         }
     }
 
-    fn walk_block(
-        &mut self,
-        block: Node<'_>,
-        control_parents: &[usize],
-        loop_ancestors: &[usize],
-        try_owner: Option<usize>,
-    ) -> Vec<usize> {
+    // Return the last early exit in the block. Each exit already depends on
+    // the preceding one, so even a long sequence of guards takes linear space.
+    fn walk_block(&mut self, block: Node<'_>, mut flow: Flow) -> Option<usize> {
         self.tracker.push_scope();
-        let mut active_controls: Vec<usize> = control_parents.to_vec();
-        let mut created_ids = Vec::new();
-
-        let mut c = block.walk();
-        for ch in block.named_children(&mut c) {
-            if matches!(ch.kind(), "line_comment" | "block_comment" | "comment") {
+        let mut exit = None;
+        let mut cursor = block.walk();
+        for child in block.named_children(&mut cursor) {
+            if matches!(child.kind(), "line_comment" | "block_comment" | "comment") {
                 continue;
             }
-            let stmt_ids = self.walk_stmt(ch, &active_controls, loop_ancestors, try_owner);
-            // If this statement is an early-exit guard (e.g. `if cond { return ...; }` or `let v = foo()?;`),
-            // all subsequent statements in this block are control-dependent on it!
-            for &sid in &stmt_ids {
-                if self.stmts[sid].is_early_exit && !active_controls.contains(&sid) {
-                    active_controls.push(sid);
-                }
+            if let Some(id) = self.walk_stmt(child, flow) {
+                exit = Some(id);
+                flow.control = exit;
             }
-            created_ids.extend(stmt_ids);
         }
-
         self.tracker.pop_scope();
-        created_ids
+        exit
     }
 
-    fn walk_stmt(
-        &mut self,
-        node: Node<'_>,
-        control_parents: &[usize],
-        loop_ancestors: &[usize],
-        try_owner: Option<usize>,
-    ) -> Vec<usize> {
-        let start_line = node.start_position().row + 1;
-        let end_line = node.end_position().row + 1;
-
+    fn walk_stmt(&mut self, node: Node<'_>, flow: Flow) -> Option<usize> {
         match node.kind() {
-            "block"
-            | "body"
-            | "match_body"
-            | "statement_block"
-            | "compound_statement"
-            | "colon_block"
-            | "constructor_body"
-            | "statement_list" => self.walk_block(node, control_parents, loop_ancestors, try_owner),
-            "if_expression" | "if_statement" => {
-                self.walk_if(node, control_parents, loop_ancestors, try_owner)
-            }
+            "block" | "body" | "match_body" | "statement_block" | "compound_statement"
+            | "colon_block" | "constructor_body" | "statement_list" => self.walk_block(node, flow),
+            "if_expression" | "if_statement" => self.walk_if(node, flow),
             "while_expression"
             | "while_statement"
             | "do_statement"
@@ -1208,19 +789,15 @@ impl<'a> Builder<'a> {
             | "for_in_statement"
             | "enhanced_for_statement"
             | "for_range_loop"
-            | "loop_expression" => self.walk_loop(node, control_parents, loop_ancestors, try_owner),
+            | "loop_expression" => self.walk_loop(node, flow),
             "match_expression"
             | "match_statement"
             | "switch_statement"
             | "switch_expression"
             | "expression_switch_statement"
-            | "type_switch_statement" => {
-                self.walk_match_or_switch(node, control_parents, loop_ancestors, try_owner)
-            }
-            "try_statement" | "try_with_resources_statement" => {
-                self.walk_try(node, control_parents, loop_ancestors)
-            }
-            "with_statement" => self.walk_with(node, control_parents, loop_ancestors, try_owner),
+            | "type_switch_statement" => self.walk_match_or_switch(node, flow),
+            "try_statement" | "try_with_resources_statement" => self.walk_try(node, flow),
+            "with_statement" => self.walk_with(node, flow),
             "let_declaration"
             | "lexical_declaration"
             | "variable_declaration"
@@ -1230,77 +807,26 @@ impl<'a> Builder<'a> {
             | "var_spec"
             | "declaration"
             | "variable_statement"
-            | "const_statement" => {
-                vec![self.record_var_decl(node, control_parents, loop_ancestors, try_owner)]
-            }
-            "expression_statement" => {
+            | "const_statement" => self.record_var_decl(node, flow),
+            "expression_statement"
                 if let Some(inner) = node.named_child(0)
                     && matches!(
                         inner.kind(),
-                        "if_expression"
+                        "block"
+                            | "if_expression"
                             | "match_expression"
                             | "while_expression"
                             | "for_expression"
                             | "loop_expression"
-                    )
-                {
-                    return self.walk_stmt(inner, control_parents, loop_ancestors, try_owner);
-                }
-                vec![self.record_expr_or_assign_stmt(
-                    node,
-                    control_parents,
-                    loop_ancestors,
-                    try_owner,
-                )]
+                    ) =>
+            {
+                self.walk_stmt(inner, flow)
             }
-            "return_statement" | "return_expression" | "throw_statement" | "raise_statement" => {
-                let mut raw_reads = Vec::new();
-                collect_expr_reads(node, self.src, &mut raw_reads);
-                let mut uses = self.resolve_names(raw_reads);
-                let (mut defs, mut uncertainties, mut saw_try_call) =
-                    (Vec::new(), Vec::new(), false);
-                analyze_calls_in_node(
-                    node,
-                    self.src,
-                    false,
-                    try_owner.is_some(),
-                    &self.tracker,
-                    &mut defs,
-                    &mut uses,
-                    &mut uncertainties,
-                    &mut saw_try_call,
-                );
-                let mut rec = Self::make_stmt(
-                    start_line,
-                    end_line,
-                    control_parents,
-                    loop_ancestors,
-                    defs,
-                    uses,
-                    try_owner,
-                );
-                rec.uncertainties = uncertainties;
-                rec.is_early_exit = true;
-                rec.is_throw = matches!(node.kind(), "throw_statement" | "raise_statement");
-                rec.is_try_call = saw_try_call;
-                vec![self.alloc_stmt(rec)]
-            }
-            _ => vec![self.record_expr_or_assign_stmt(
-                node,
-                control_parents,
-                loop_ancestors,
-                try_owner,
-            )],
+            _ => self.record_expr_or_assign_stmt(node, flow),
         }
     }
 
-    fn walk_if(
-        &mut self,
-        node: Node<'_>,
-        control_parents: &[usize],
-        loop_ancestors: &[usize],
-        try_owner: Option<usize>,
-    ) -> Vec<usize> {
+    fn walk_if(&mut self, node: Node<'_>, flow: Flow) -> Option<usize> {
         let start_line = node.start_position().row + 1;
         let cond_node = node.child_by_field_name("condition").or_else(|| {
             matches!(node.kind(), "if_statement" | "elif_clause")
@@ -1332,7 +858,7 @@ impl<'a> Builder<'a> {
             }
             if let Some(l) = init.child_by_field_name("left") {
                 let mut binds = Vec::new();
-                extract_pattern_bindings_and_defaults(l, self.src, &mut binds, &mut cond_reads);
+                collect_pattern(l, self.src, &mut binds, &mut cond_reads);
                 init_defs.extend(self.declare_names(binds));
             }
         }
@@ -1341,78 +867,48 @@ impl<'a> Builder<'a> {
         }
         let uses = self.resolve_names(cond_reads);
         let header_id = self.alloc_stmt(Self::make_stmt(
+            flow,
             start_line,
             cond_end_line,
-            control_parents,
-            loop_ancestors,
             init_defs,
             uses,
-            try_owner,
         ));
 
-        let mut nested_ctrl = control_parents.to_vec();
-        nested_ctrl.push(header_id);
-        let mut exit_children = Vec::new();
-        let collect_exits = |ids: Vec<usize>, stmts: &[StmtRecord], out: &mut Vec<usize>| {
-            out.extend(ids.into_iter().filter(|&sid| stmts[sid].is_early_exit));
-        };
-
-        if let Some(conseq) = node
+        let nested = flow.under(header_id);
+        let mut exits = Vec::new();
+        if let Some(body) = node
             .child_by_field_name("consequence")
             .or_else(|| node.child_by_field_name("body"))
         {
-            let ids = self.walk_stmt(conseq, &nested_ctrl, loop_ancestors, try_owner);
-            collect_exits(ids, &self.stmts, &mut exit_children);
+            exits.extend(self.walk_stmt(body, nested));
         }
 
-        let mut handled_alts = HashSet::new();
-        let mut nc = node.walk();
-        for ch in node.named_children(&mut nc) {
-            if matches!(ch.kind(), "elif_clause" | "else_if_clause") {
-                handled_alts.insert(ch.id());
-                let ids = self.walk_if(ch, &nested_ctrl, loop_ancestors, try_owner);
-                collect_exits(ids, &self.stmts, &mut exit_children);
-            } else if ch.kind() == "else_clause" {
-                handled_alts.insert(ch.id());
-                let mut ac = ch.walk();
-                for sub in ch.named_children(&mut ac) {
-                    let ids = self.walk_stmt(sub, &nested_ctrl, loop_ancestors, try_owner);
-                    collect_exits(ids, &self.stmts, &mut exit_children);
+        let alternative = node.child_by_field_name("alternative");
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "elif_clause" | "else_if_clause" => exits.extend(self.walk_if(child, nested)),
+                "else_clause" => {
+                    let mut children = child.walk();
+                    for sub in child.named_children(&mut children) {
+                        exits.extend(self.walk_stmt(sub, nested));
+                    }
                 }
+                _ if Some(child) == alternative => exits.extend(self.walk_stmt(child, nested)),
+                _ => {}
             }
         }
-        if let Some(alt) = node.child_by_field_name("alternative")
-            && !handled_alts.contains(&alt.id())
-        {
-            if alt.kind() == "else_clause" {
-                let mut ac = alt.walk();
-                for ch in alt.named_children(&mut ac) {
-                    let ids = self.walk_stmt(ch, &nested_ctrl, loop_ancestors, try_owner);
-                    collect_exits(ids, &self.stmts, &mut exit_children);
-                }
-            } else {
-                let ids = self.walk_stmt(alt, &nested_ctrl, loop_ancestors, try_owner);
-                collect_exits(ids, &self.stmts, &mut exit_children);
-            }
-        }
-
         if init_node.is_some() {
             self.tracker.pop_scope();
         }
-        if !exit_children.is_empty() {
-            self.stmts[header_id].is_early_exit = true;
-            self.stmts[header_id].guard_exit_stmts = exit_children;
+        if exits.is_empty() {
+            return None;
         }
-        vec![header_id]
+        self.stmts[header_id].guard_exit_stmts = exits;
+        Some(header_id)
     }
 
-    fn walk_loop(
-        &mut self,
-        node: Node<'_>,
-        control_parents: &[usize],
-        loop_ancestors: &[usize],
-        try_owner: Option<usize>,
-    ) -> Vec<usize> {
+    fn walk_loop(&mut self, node: Node<'_>, flow: Flow) -> Option<usize> {
         let start_line = node.start_position().row + 1;
         let body = node.child_by_field_name("body");
         let header_end = body
@@ -1437,7 +933,7 @@ impl<'a> Builder<'a> {
         }
         for field in ["pattern", "left", "name", "declarator"] {
             if let Some(p) = node.child_by_field_name(field) {
-                extract_pattern_bindings_and_defaults(p, self.src, &mut defs_names, &mut reads);
+                collect_pattern(p, self.src, &mut defs_names, &mut reads);
             }
         }
         if node.kind() == "foreach_statement" {
@@ -1454,15 +950,10 @@ impl<'a> Builder<'a> {
                 } else if ch.kind() == "pair" {
                     let mut pc = ch.walk();
                     for sub in ch.named_children(&mut pc) {
-                        extract_pattern_bindings_and_defaults(
-                            sub,
-                            self.src,
-                            &mut defs_names,
-                            &mut reads,
-                        );
+                        collect_pattern(sub, self.src, &mut defs_names, &mut reads);
                     }
                 } else {
-                    extract_pattern_bindings_and_defaults(ch, self.src, &mut defs_names, &mut reads);
+                    collect_pattern(ch, self.src, &mut defs_names, &mut reads);
                 }
             }
         }
@@ -1473,7 +964,7 @@ impl<'a> Builder<'a> {
                     collect_expr_reads(r, self.src, &mut reads);
                 }
                 if let Some(l) = ch.child_by_field_name("left") {
-                    extract_pattern_bindings_and_defaults(l, self.src, &mut defs_names, &mut reads);
+                    collect_pattern(l, self.src, &mut defs_names, &mut reads);
                 }
             } else if ch.kind() == "for_clause" {
                 for field in ["condition", "update"] {
@@ -1486,12 +977,7 @@ impl<'a> Builder<'a> {
                         collect_expr_reads(r, self.src, &mut reads);
                     }
                     if let Some(l) = init.child_by_field_name("left") {
-                        extract_pattern_bindings_and_defaults(
-                            l,
-                            self.src,
-                            &mut defs_names,
-                            &mut reads,
-                        );
+                        collect_pattern(l, self.src, &mut defs_names, &mut reads);
                     }
                 }
             }
@@ -1499,36 +985,39 @@ impl<'a> Builder<'a> {
 
         let uses = self.resolve_names(reads);
         self.tracker.push_scope();
-        let defs = self.declare_names(defs_names);
+        // Python and PHP assign the iteration variable in the surrounding scope.
+        // In JavaScript only let/const introduce a binding local to a for-in/of loop.
+        let local = match self.grammar {
+            GrammarId::Python | GrammarId::Php => false,
+            GrammarId::JavaScript | GrammarId::TypeScript | GrammarId::Tsx
+                if node.kind() == "for_in_statement" =>
+            {
+                node.children(&mut node.walk())
+                    .any(|token| matches!(token.kind(), "let" | "const"))
+            }
+            _ => true,
+        };
+        let defs = if local {
+            self.declare_names(defs_names)
+        } else {
+            self.resolve_names(defs_names)
+        };
 
-        let mut nested_loops = loop_ancestors.to_vec();
-        nested_loops.push(self.stmts.len());
-        let header_id = self.alloc_stmt(Self::make_stmt(
-            start_line,
-            header_end,
-            control_parents,
-            &nested_loops,
-            defs,
-            uses,
-            try_owner,
-        ));
+        let flow = Flow {
+            outer_loop: flow.outer_loop.or(Some(self.stmts.len())),
+            ..flow
+        };
+        let header_id = self.alloc_stmt(Self::make_stmt(flow, start_line, header_end, defs, uses));
 
-        let mut nested_ctrl = control_parents.to_vec();
-        nested_ctrl.push(header_id);
+        let nested = flow.under(header_id);
         if let Some(b) = body {
-            self.walk_stmt(b, &nested_ctrl, &nested_loops, try_owner);
+            self.walk_stmt(b, nested);
         }
         self.tracker.pop_scope();
-        vec![header_id]
+        None
     }
 
-    fn walk_match_or_switch(
-        &mut self,
-        node: Node<'_>,
-        control_parents: &[usize],
-        loop_ancestors: &[usize],
-        try_owner: Option<usize>,
-    ) -> Vec<usize> {
+    fn walk_match_or_switch(&mut self, node: Node<'_>, flow: Flow) -> Option<usize> {
         let start_line = node.start_position().row + 1;
         let mut reads = Vec::new();
         if let Some(v) = node
@@ -1538,18 +1027,10 @@ impl<'a> Builder<'a> {
             collect_expr_reads(v, self.src, &mut reads);
         }
         let uses = self.resolve_names(reads);
-        let header_id = self.alloc_stmt(Self::make_stmt(
-            start_line,
-            start_line,
-            control_parents,
-            loop_ancestors,
-            vec![],
-            uses,
-            try_owner,
-        ));
+        let header_id =
+            self.alloc_stmt(Self::make_stmt(flow, start_line, start_line, vec![], uses));
 
-        let mut nested_ctrl = control_parents.to_vec();
-        nested_ctrl.push(header_id);
+        let nested = flow.under(header_id);
         if let Some(body) = node.child_by_field_name("body") {
             let mut c = body.walk();
             for arm in body.named_children(&mut c) {
@@ -1557,48 +1038,35 @@ impl<'a> Builder<'a> {
                 self.tracker.push_scope();
                 let (mut arm_defs, mut arm_reads) = (Vec::new(), Vec::new());
                 if let Some(pat) = arm.child_by_field_name("pattern") {
-                    extract_pattern_bindings_and_defaults(
-                        pat,
-                        self.src,
-                        &mut arm_defs,
-                        &mut arm_reads,
-                    );
+                    collect_pattern(pat, self.src, &mut arm_defs, &mut arm_reads);
                 }
                 let arm_uses = self.resolve_names(arm_reads);
                 let arm_def_keys = self.declare_names(arm_defs);
                 let arm_id = self.alloc_stmt(Self::make_stmt(
+                    nested,
                     arm_line,
                     arm_line,
-                    &nested_ctrl,
-                    loop_ancestors,
                     arm_def_keys,
                     arm_uses,
-                    try_owner,
                 ));
-                let mut arm_ctrl = nested_ctrl.clone();
-                arm_ctrl.push(arm_id);
+                let arm_flow = nested.under(arm_id);
                 if let Some(val) = arm.child_by_field_name("value") {
-                    self.walk_stmt(val, &arm_ctrl, loop_ancestors, try_owner);
+                    self.walk_stmt(val, arm_flow);
                 } else {
                     let mut ac = arm.walk();
                     for ch in arm.named_children(&mut ac) {
                         if ch.kind() != "match_pattern" {
-                            self.walk_stmt(ch, &arm_ctrl, loop_ancestors, try_owner);
+                            self.walk_stmt(ch, arm_flow);
                         }
                     }
                 }
                 self.tracker.pop_scope();
             }
         }
-        vec![header_id]
+        None
     }
 
-    fn walk_try(
-        &mut self,
-        node: Node<'_>,
-        control_parents: &[usize],
-        loop_ancestors: &[usize],
-    ) -> Vec<usize> {
+    fn walk_try(&mut self, node: Node<'_>, flow: Flow) -> Option<usize> {
         let start_line = node.start_position().row + 1;
         let (mut try_defs, mut try_reads) = (Vec::new(), Vec::new());
         if let Some(res_spec) = node.child_by_field_name("resources") {
@@ -1611,12 +1079,7 @@ impl<'a> Builder<'a> {
                     collect_expr_reads(v, self.src, &mut try_reads);
                 }
                 if let Some(n) = res.child_by_field_name("name") {
-                    extract_pattern_bindings_and_defaults(
-                        n,
-                        self.src,
-                        &mut try_defs,
-                        &mut try_reads,
-                    );
+                    collect_pattern(n, self.src, &mut try_defs, &mut try_reads);
                 }
             }
         }
@@ -1627,36 +1090,34 @@ impl<'a> Builder<'a> {
         }
         let try_def_keys = self.declare_names(try_defs);
         let try_id = self.alloc_stmt(Self::make_stmt(
+            flow,
             start_line,
             start_line,
-            control_parents,
-            loop_ancestors,
             try_def_keys,
             try_use_keys,
-            None,
         ));
 
-        let mut try_ctrl = control_parents.to_vec();
-        try_ctrl.push(try_id);
+        let try_flow = Flow {
+            try_owner: None,
+            ..flow.under(try_id)
+        };
         if let Some(body) = node.child_by_field_name("body") {
-            self.walk_block(body, &try_ctrl, loop_ancestors, Some(try_id));
+            self.walk_block(
+                body,
+                Flow {
+                    try_owner: Some(try_id),
+                    ..try_flow
+                },
+            );
         }
 
-        let mut handlers = Vec::new();
-        let mut seen_handlers = HashSet::new();
-        if let Some(h) = node.child_by_field_name("handler")
-            && seen_handlers.insert(h.id())
-        {
-            handlers.push(h);
-        }
-        let mut hc = node.walk();
-        for ch in node.named_children(&mut hc) {
-            if matches!(ch.kind(), "catch_clause" | "except_clause")
-                && seen_handlers.insert(ch.id())
-            {
-                handlers.push(ch);
-            }
-        }
+        let first = node.child_by_field_name("handler");
+        let mut cursor = node.walk();
+        let handlers = first
+            .into_iter()
+            .chain(node.named_children(&mut cursor).filter(|child| {
+                matches!(child.kind(), "catch_clause" | "except_clause") && Some(*child) != first
+            }));
         for handler in handlers {
             let catch_line = handler.start_position().row + 1;
             self.tracker.push_scope();
@@ -1665,12 +1126,7 @@ impl<'a> Builder<'a> {
                 .child_by_field_name("parameter")
                 .or_else(|| handler.child_by_field_name("name"))
             {
-                extract_pattern_bindings_and_defaults(
-                    param,
-                    self.src,
-                    &mut param_defs,
-                    &mut param_reads,
-                );
+                collect_pattern(param, self.src, &mut param_defs, &mut param_reads);
             } else {
                 let mut pc = handler.walk();
                 for sub in handler.named_children(&mut pc) {
@@ -1681,36 +1137,25 @@ impl<'a> Builder<'a> {
                         })
                         .flatten()
                     {
-                        extract_pattern_bindings_and_defaults(
-                            p,
-                            self.src,
-                            &mut param_defs,
-                            &mut param_reads,
-                        );
+                        collect_pattern(p, self.src, &mut param_defs, &mut param_reads);
                     }
                 }
             }
-            let defs = self.declare_names(param_defs);
-            let mut rec = Self::make_stmt(
-                catch_line,
-                catch_line,
-                &try_ctrl,
-                loop_ancestors,
-                defs,
-                vec![],
-                None,
-            );
+            let defs = if self.grammar == GrammarId::Php {
+                self.resolve_names(param_defs)
+            } else {
+                self.declare_names(param_defs)
+            };
+            let mut rec = Self::make_stmt(try_flow, catch_line, catch_line, defs, vec![]);
             rec.catch_for_try = Some(try_id);
             let catch_id = self.alloc_stmt(rec);
-            let mut catch_ctrl = try_ctrl.clone();
-            catch_ctrl.push(catch_id);
             if let Some(cbody) = handler.child_by_field_name("body").or_else(|| {
                 let mut bc = handler.walk();
                 handler.named_children(&mut bc).find(|n| {
                     matches!(n.kind(), "block" | "statement_block" | "compound_statement")
                 })
             }) {
-                self.walk_block(cbody, &catch_ctrl, loop_ancestors, None);
+                self.walk_block(cbody, try_flow.under(catch_id));
             }
             self.tracker.pop_scope();
         }
@@ -1723,38 +1168,28 @@ impl<'a> Builder<'a> {
         if let Some(finalizer) = finalizer {
             let fin_line = finalizer.start_position().row + 1;
             let fin_id = self.alloc_stmt(Self::make_stmt(
+                try_flow,
                 fin_line,
                 fin_line,
-                &try_ctrl,
-                loop_ancestors,
                 vec![],
                 vec![],
-                None,
             ));
-            let mut fin_ctrl = try_ctrl;
-            fin_ctrl.push(fin_id);
             if let Some(fbody) = finalizer.child_by_field_name("body").or_else(|| {
                 let mut bc = finalizer.walk();
                 finalizer
                     .named_children(&mut bc)
                     .find(|n| matches!(n.kind(), "block" | "statement_block"))
             }) {
-                self.walk_block(fbody, &fin_ctrl, loop_ancestors, None);
+                self.walk_block(fbody, try_flow.under(fin_id));
             }
         }
         if has_res_scope {
             self.tracker.pop_scope();
         }
-        vec![try_id]
+        None
     }
 
-    fn walk_with(
-        &mut self,
-        node: Node<'_>,
-        control_parents: &[usize],
-        loop_ancestors: &[usize],
-        try_owner: Option<usize>,
-    ) -> Vec<usize> {
+    fn walk_with(&mut self, node: Node<'_>, flow: Flow) -> Option<usize> {
         let start_line = node.start_position().row + 1;
         let (mut raw_reads, mut raw_defs) = (Vec::new(), Vec::new());
         let mut c = node.walk();
@@ -1773,12 +1208,7 @@ impl<'a> Builder<'a> {
                             collect_expr_reads(expr, self.src, &mut raw_reads);
                         }
                         if let Some(alias) = val.child_by_field_name("alias") {
-                            extract_pattern_bindings_and_defaults(
-                                alias,
-                                self.src,
-                                &mut raw_defs,
-                                &mut raw_reads,
-                            );
+                            collect_pattern(alias, self.src, &mut raw_defs, &mut raw_reads);
                         }
                     } else {
                         collect_expr_reads(val, self.src, &mut raw_reads);
@@ -1787,177 +1217,204 @@ impl<'a> Builder<'a> {
             }
         }
         let uses = self.resolve_names(raw_reads);
-        let defs = self.declare_names(raw_defs);
-        let header_id = self.alloc_stmt(Self::make_stmt(
-            start_line,
-            start_line,
-            control_parents,
-            loop_ancestors,
-            defs,
-            uses,
-            try_owner,
-        ));
-        let mut nested_ctrl = control_parents.to_vec();
-        nested_ctrl.push(header_id);
+        let defs = self.resolve_names(raw_defs);
+        let header_id = self.alloc_stmt(Self::make_stmt(flow, start_line, start_line, defs, uses));
+        let nested = flow.under(header_id);
         if let Some(body) = node.child_by_field_name("body") {
-            self.walk_block(body, &nested_ctrl, loop_ancestors, try_owner);
+            self.walk_block(body, nested);
         }
-        vec![header_id]
+        None
     }
 
-    fn record_var_decl(
-        &mut self,
-        node: Node<'_>,
-        control_parents: &[usize],
-        loop_ancestors: &[usize],
-        try_owner: Option<usize>,
-    ) -> usize {
-        let start_line = node.start_position().row + 1;
-        let end_line = node.end_position().row + 1;
+    fn analyze_calls(&self, expr: Node<'_>, standalone: bool, stmt: &mut StmtRecord<'a>) {
+        crate::outline::walk_preorder(expr, |node, depth| {
+            if matches!(
+                node.kind(),
+                "call_expression" | "call" | "method_invocation"
+            ) {
+                self.record_call(node, standalone && depth == 0, stmt);
+            }
+            node.is_named()
+        });
+    }
+
+    fn record_call(&self, node: Node<'_>, standalone: bool, stmt: &mut StmtRecord<'a>) {
+        let method = node.kind() == "method_invocation";
+        let callee = node.child_by_field_name(if method { "name" } else { "function" });
+        let name = callee.map_or("", |n| node_text(n, self.src).trim());
+        let line = node.start_position().row + 1;
+        let mut note = |reason| {
+            stmt.uncertainties.push(UncertaintyNote {
+                line,
+                symbol: name.to_owned(),
+                reason,
+            })
+        };
+        if stmt.flow.try_owner.is_some() && !name.is_empty() {
+            stmt.may_throw = true;
+            note(format!(
+                "call `{name}` inside try block may throw and transfer control to catch handler"
+            ));
+        }
+
+        // A standalone method call can mutate its receiver.
+        if standalone {
+            let object = if method {
+                node.child_by_field_name("object")
+            } else {
+                callee
+                    .filter(|n| {
+                        matches!(
+                            n.kind(),
+                            "field_expression"
+                                | "member_expression"
+                                | "selector_expression"
+                                | "attribute"
+                        )
+                    })
+                    .and_then(receiver)
+            };
+            if let Some(root) = object.and_then(|obj| extract_lhs_root_var(obj, self.src).0) {
+                stmt.defs
+                    .extend(self.tracker.mutation_targets(self.tracker.resolve(root)));
+            }
+        }
+
+        let Some(args) = node.child_by_field_name("arguments") else {
+            return;
+        };
+        let mut cursor = args.walk();
+        for arg in args.named_children(&mut cursor) {
+            let borrowed = extract_mut_borrow_target(arg, self.src);
+            let key = if let Some(target) = borrowed {
+                self.tracker.resolve(target)
+            } else if arg.kind() == "identifier" {
+                let key = self.tracker.resolve(node_text(arg, self.src).trim());
+                if !self.tracker.mut_aliases.contains_key(&key)
+                    && !self.tracker.mut_params.contains(&key)
+                {
+                    continue;
+                }
+                key
+            } else {
+                continue;
+            };
+            stmt.uses.push(key);
+            stmt.defs.extend(self.tracker.mutation_targets(key));
+            if !name.is_empty() {
+                let variable = key.name;
+                note(if borrowed.is_some() {
+                    format!(
+                        "unresolved external call `{name}` takes `&mut {variable}` and may mutate or retain an alias"
+                    )
+                } else {
+                    format!(
+                        "unresolved external call `{name}` receives mutable alias/ref `{variable}` and may mutate underlying state"
+                    )
+                });
+            }
+        }
+    }
+
+    fn record_var_decl(&mut self, node: Node<'_>, flow: Flow) -> Option<usize> {
+        let mut stmt = Self::make_stmt(
+            flow,
+            node.start_position().row + 1,
+            node.end_position().row + 1,
+            Vec::new(),
+            Vec::new(),
+        );
         let mut uses = Vec::new();
         let mut defs = Vec::new();
-        let mut mutated_vars = Vec::new();
-        let mut extra_reads = Vec::new();
-        let mut uncertainties = Vec::new();
-        let mut saw_try_call = false;
-        let mut mut_borrow_target: Option<VarKey> = None;
+        let mut declare = |lhs: Option<Node<'_>>, rhs: Option<Node<'_>>| {
+            let mut reads = Vec::new();
+            let mut binds = Vec::new();
+            if let Some(rhs) = rhs {
+                collect_expr_reads(rhs, self.src, &mut reads);
+                self.analyze_calls(rhs, false, &mut stmt);
+            }
+            if let Some(lhs) = lhs {
+                collect_pattern(lhs, self.src, &mut binds, &mut reads);
+            }
+            // Resolve the initializer before installing any shadowing bindings.
+            uses.extend(self.resolve_names(reads));
+            let borrow = rhs
+                .filter(|_| node.kind() == "let_declaration")
+                .and_then(|expr| extract_mut_borrow_target(expr, self.src))
+                .map(|name| self.tracker.resolve(name));
+            let declared = if node.kind() == "variable_declaration"
+                && matches!(
+                    self.grammar,
+                    GrammarId::JavaScript | GrammarId::TypeScript | GrammarId::Tsx
+                ) {
+                self.resolve_names(binds)
+            } else {
+                self.declare_names(binds)
+            };
+            if let (Some(&alias), Some(target)) = (declared.first(), borrow) {
+                self.tracker.mut_aliases.insert(alias, target);
+            }
+            defs.extend(declared);
+        };
 
-        // Collect (lhs_node, rhs_node) declarator pairs uniformly across Rust, TS/JS/Java, Go, C/C++.
-        let mut pairs: Vec<(Option<Node<'_>>, Option<Node<'_>>)> = Vec::new();
+        let mut cursor = node.walk();
         match node.kind() {
-            "let_declaration" => {
-                pairs.push((
-                    node.child_by_field_name("pattern"),
-                    node.child_by_field_name("value"),
-                ));
-            }
-            "lexical_declaration" | "variable_declaration" | "local_variable_declaration" => {
-                let mut c = node.walk();
-                for decl in node
-                    .named_children(&mut c)
-                    .filter(|d| d.kind() == "variable_declarator")
-                {
-                    pairs.push((
-                        decl.child_by_field_name("name"),
-                        decl.child_by_field_name("value"),
-                    ));
-                }
-            }
-            "var_declaration" => {
-                let mut c = node.walk();
-                for ch in node
-                    .named_children(&mut c)
-                    .filter(|d| d.kind() == "var_spec")
-                {
-                    pairs.push((
-                        ch.child_by_field_name("left")
-                            .or_else(|| ch.child_by_field_name("name")),
-                        ch.child_by_field_name("right")
-                            .or_else(|| ch.child_by_field_name("value")),
-                    ));
-                }
-            }
-            "short_var_declaration" | "var_spec" | "variable_statement" | "const_statement" => {
-                pairs.push((
-                    node.child_by_field_name("left")
-                        .or_else(|| node.child_by_field_name("name")),
-                    node.child_by_field_name("right")
-                        .or_else(|| node.child_by_field_name("value")),
-                ));
-            }
+            "let_declaration" => declare(
+                node.child_by_field_name("pattern"),
+                node.child_by_field_name("value"),
+            ),
             "declaration" => {
-                let ty_id = node.child_by_field_name("type").map(|t| t.id());
-                let mut c = node.walk();
-                for ch in node.named_children(&mut c) {
-                    if Some(ch.id()) == ty_id {
-                        continue;
-                    }
-                    if ch.kind() == "init_declarator" {
-                        pairs.push((
-                            ch.child_by_field_name("declarator"),
-                            ch.child_by_field_name("value"),
-                        ));
-                    } else if matches!(
-                        ch.kind(),
+                let ty = node.child_by_field_name("type");
+                for child in node.named_children(&mut cursor).filter(|n| Some(*n) != ty) {
+                    match child.kind() {
+                        "init_declarator" => declare(
+                            child.child_by_field_name("declarator"),
+                            child.child_by_field_name("value"),
+                        ),
                         "identifier"
-                            | "pointer_declarator"
-                            | "reference_declarator"
-                            | "structured_binding_declarator"
-                    ) {
-                        pairs.push((Some(ch), None));
+                        | "pointer_declarator"
+                        | "reference_declarator"
+                        | "structured_binding_declarator" => declare(Some(child), None),
+                        _ => {}
                     }
                 }
             }
-            _ => {}
-        }
-
-        let is_rust_let = node.kind() == "let_declaration";
-        for (lhs_opt, rhs_opt) in pairs {
-            let mut raw_reads = Vec::new();
-            let mut raw_binds = Vec::new();
-            if let Some(rhs) = rhs_opt {
-                collect_expr_reads(rhs, self.src, &mut raw_reads);
-                if is_rust_let && let Some(tname) = extract_mut_borrow_target(rhs, self.src) {
-                    mut_borrow_target = Some(self.tracker.resolve(&tname));
+            "lexical_declaration"
+            | "variable_declaration"
+            | "local_variable_declaration"
+            | "var_declaration" => {
+                let kind = if node.kind() == "var_declaration" {
+                    "var_spec"
+                } else {
+                    "variable_declarator"
+                };
+                for child in node
+                    .named_children(&mut cursor)
+                    .filter(|n| n.kind() == kind)
+                {
+                    let (lhs, rhs) = declaration_sides(child);
+                    declare(lhs, rhs);
                 }
-                analyze_calls_in_node(
-                    rhs,
-                    self.src,
-                    false,
-                    try_owner.is_some(),
-                    &self.tracker,
-                    &mut mutated_vars,
-                    &mut extra_reads,
-                    &mut uncertainties,
-                    &mut saw_try_call,
-                );
             }
-            if let Some(lhs) = lhs_opt {
-                extract_pattern_bindings_and_defaults(
-                    lhs,
-                    self.src,
-                    &mut raw_binds,
-                    &mut raw_reads,
-                );
-            }
-            uses.extend(self.resolve_names(raw_reads));
-            defs.extend(self.declare_names(raw_binds));
-        }
-
-        if let Some(target_key) = mut_borrow_target
-            && let Some(alias_key) = defs.first()
-        {
-            self.tracker
-                .record_mut_alias(alias_key.clone(), target_key.clone());
-            for trans in self.tracker.transitive_alias_targets(&target_key) {
-                self.tracker.record_mut_alias(alias_key.clone(), trans);
+            _ => {
+                let (lhs, rhs) = declaration_sides(node);
+                declare(lhs, rhs);
             }
         }
-        uses.extend(extra_reads);
-        defs.extend(mutated_vars);
-
-        let mut rec = Self::make_stmt(
-            start_line,
-            end_line,
-            control_parents,
-            loop_ancestors,
-            defs,
-            uses,
-            try_owner,
-        );
-        rec.uncertainties = uncertainties;
-        rec.is_early_exit = subtree_contains_early_exit(node, self.src);
-        rec.is_try_call = saw_try_call;
-        self.alloc_stmt(rec)
+        // Keep explicit declarations and reads ahead of inferred call effects.
+        uses.append(&mut stmt.uses);
+        defs.append(&mut stmt.defs);
+        let id = self.alloc_stmt(StmtRecord { defs, uses, ..stmt });
+        subtree_contains_early_exit(node, self.src).then_some(id)
     }
 
-    fn record_expr_or_assign_stmt(
-        &mut self,
-        node: Node<'_>,
-        control_parents: &[usize],
-        loop_ancestors: &[usize],
-        try_owner: Option<usize>,
-    ) -> usize {
+    fn expression_reads(&self, node: Node<'_>) -> Vec<VarKey<'a>> {
+        let mut reads = Vec::new();
+        collect_expr_reads(node, self.src, &mut reads);
+        self.resolve_names(reads)
+    }
+
+    fn record_expr_or_assign_stmt(&mut self, node: Node<'_>, flow: Flow) -> Option<usize> {
         let start_line = node.start_position().row + 1;
         let end_line = node.end_position().row + 1;
         let inner = if node.kind() == "expression_statement" {
@@ -1965,8 +1422,7 @@ impl<'a> Builder<'a> {
         } else {
             node
         };
-        let (mut defs, mut uses, mut uncertainties, mut saw_try_call) =
-            (Vec::new(), Vec::new(), Vec::new(), false);
+        let mut stmt = Self::make_stmt(flow, start_line, end_line, Vec::new(), Vec::new());
 
         if matches!(
             inner.kind(),
@@ -1984,92 +1440,108 @@ impl<'a> Builder<'a> {
                     | "augmented_assignment"
             );
             if let Some(right) = inner.child_by_field_name("right") {
-                let mut rhs_reads = Vec::new();
-                collect_expr_reads(right, self.src, &mut rhs_reads);
-                uses.extend(self.resolve_names(rhs_reads));
-                analyze_calls_in_node(
-                    right,
-                    self.src,
-                    false,
-                    try_owner.is_some(),
-                    &self.tracker,
-                    &mut defs,
-                    &mut uses,
-                    &mut uncertainties,
-                    &mut saw_try_call,
-                );
+                stmt.uses = self.expression_reads(right);
+                self.analyze_calls(right, false, &mut stmt);
             }
             if let Some(left) = inner.child_by_field_name("left") {
                 let (root_opt, is_deref_or_field) = extract_lhs_root_var(left, self.src);
                 if let Some(root_name) = root_opt {
-                    let rk = self.tracker.resolve(&root_name);
-                    defs.push(rk.clone());
+                    let key = self.tracker.resolve(root_name);
                     if is_deref_or_field || is_compound {
-                        uses.push(rk.clone());
-                        defs.extend(self.tracker.transitive_alias_targets(&rk));
+                        stmt.uses.push(key);
+                        stmt.defs.extend(self.tracker.mutation_targets(key));
+                    } else {
+                        stmt.defs.push(key);
                     }
                     if matches!(
                         left.kind(),
                         "index_expression" | "subscript_expression" | "subscript"
                     ) && let Some(idx) = left.named_child(1)
                     {
-                        let mut idx_reads = Vec::new();
-                        collect_expr_reads(idx, self.src, &mut idx_reads);
-                        uses.extend(self.resolve_names(idx_reads));
+                        stmt.uses.extend(self.expression_reads(idx));
                     }
                 } else {
                     let (mut binds, mut default_r) = (Vec::new(), Vec::new());
-                    extract_pattern_bindings_and_defaults(
-                        left,
-                        self.src,
-                        &mut binds,
-                        &mut default_r,
-                    );
-                    defs.extend(self.resolve_names(binds));
-                    uses.extend(self.resolve_names(default_r));
+                    collect_pattern(left, self.src, &mut binds, &mut default_r);
+                    stmt.defs.extend(self.resolve_names(binds));
+                    stmt.uses.extend(self.resolve_names(default_r));
                 }
             }
-        } else if matches!(
-            inner.kind(),
-            "inc_statement" | "dec_statement" | "update_expression"
-        ) {
-            let mut raw_reads = Vec::new();
-            collect_expr_reads(inner, self.src, &mut raw_reads);
-            for k in self.resolve_names(raw_reads) {
-                uses.push(k.clone());
-                defs.push(k);
-            }
         } else {
-            let mut raw_reads = Vec::new();
-            collect_expr_reads(inner, self.src, &mut raw_reads);
-            uses.extend(self.resolve_names(raw_reads));
-            analyze_calls_in_node(
-                inner,
-                self.src,
-                true,
-                try_owner.is_some(),
-                &self.tracker,
-                &mut defs,
-                &mut uses,
-                &mut uncertainties,
-                &mut saw_try_call,
-            );
+            stmt.uses = self.expression_reads(inner);
+            if matches!(
+                inner.kind(),
+                "inc_statement" | "dec_statement" | "update_expression"
+            ) {
+                stmt.defs.extend_from_slice(&stmt.uses);
+            } else {
+                self.analyze_calls(inner, true, &mut stmt);
+            }
+        }
+        stmt.may_throw |= matches!(
+            inner.kind(),
+            "throw_statement" | "throw_expression" | "raise_statement"
+        );
+        let id = self.alloc_stmt(stmt);
+        subtree_contains_early_exit(inner, self.src).then_some(id)
+    }
+}
+
+fn trace_dependencies<'a>(
+    stmts: &[StmtRecord<'a>],
+    seed: usize,
+    selected: &[VarKey<'a>],
+    included: &mut [Option<SliceReason>],
+) {
+    let mut definitions: HashMap<&VarKey, VecDeque<usize>> = HashMap::new();
+    let mut throws: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (id, stmt) in stmts.iter().enumerate() {
+        for key in &stmt.defs {
+            definitions.entry(key).or_default().push_back(id);
+        }
+        if let Some(owner) = stmt.flow.try_owner
+            && stmt.may_throw
+        {
+            throws.entry(owner).or_default().push(id);
+        }
+    }
+
+    let mut pending = vec![(seed, SliceReason::Target)];
+    while let Some((id, reason)) = pending.pop() {
+        let previous = included[id];
+        included[id] = Some(merge_reason(previous, reason));
+        if previous.is_some() {
+            continue;
+        }
+        let stmt = &stmts[id];
+        let mut control = |&parent: &usize| pending.push((parent, SliceReason::ControlDep));
+        if let Some(parent) = stmt.flow.control {
+            control(&parent);
+        }
+        if id != seed {
+            stmt.guard_exit_stmts.iter().for_each(&mut control);
+            if let Some(raised) = stmt.catch_for_try.and_then(|owner| throws.remove(&owner)) {
+                raised.iter().for_each(control);
+            }
         }
 
-        let mut rec = Self::make_stmt(
-            start_line,
-            end_line,
-            control_parents,
-            loop_ancestors,
-            defs,
-            uses,
-            try_owner,
-        );
-        rec.uncertainties = uncertainties;
-        rec.is_early_exit = subtree_contains_early_exit(inner, self.src);
-        rec.is_throw = matches!(inner.kind(), "throw_statement" | "throw_expression");
-        rec.is_try_call = saw_try_call;
-        self.alloc_stmt(rec)
+        // Statements in one outer loop form a contiguous range. A read reaches
+        // all earlier writes and the remaining writes in that loop. Every
+        // reachable prefix can be consumed once, even for thousands of x += y.
+        let outer = stmt.flow.outer_loop;
+        let reads = if id == seed { selected } else { &stmt.uses };
+        for key in reads {
+            let Some(ids) = definitions.get_mut(key) else {
+                continue;
+            };
+            while let Some(&next) = ids.front() {
+                if next >= id && (outer.is_none() || stmts[next].flow.outer_loop != outer) {
+                    break;
+                }
+                ids.pop_front();
+                pending.push((next, SliceReason::DataDep));
+            }
+        }
     }
 }
 
@@ -2133,7 +1605,7 @@ pub fn backward_slice(
         });
     };
 
-    let enclosing_symbol = extract_function_name(func_node, src_bytes);
+    let enclosing_symbol = extract_function_name(func_node, source);
     let func_start_line = func_node.start_position().row + 1;
     let body_node = func_node.child_by_field_name("body");
     let sig_end_line = match body_node {
@@ -2144,231 +1616,86 @@ pub fn backward_slice(
         None => func_start_line,
     };
 
-    let mut builder = Builder::new(src_bytes);
+    let mut builder = Builder {
+        grammar,
+        src: src_bytes,
+        target_line,
+        target_var: target_var.map(|name| match grammar {
+            GrammarId::Php => name.strip_prefix('$').unwrap_or(name),
+            _ => name,
+        }),
+        tracker: ScopeTracker::default(),
+        stmts: Vec::new(),
+        seed: None,
+    };
     builder.register_params(func_node);
     if let Some(body) = body_node {
-        builder.walk_stmt(body, &[], &[], None);
+        builder.walk_stmt(body, Flow::default());
     }
 
     let stmts = builder.stmts;
-
-    // Locate seed statement(s) containing `target_line` (prefer innermost statement covering `target_line`)
-    let mut seed_ids: Vec<usize> = stmts
-        .iter()
-        .filter(|s| s.own_lines.contains(&target_line))
-        .map(|s| s.id)
-        .collect();
-    if seed_ids.is_empty() {
-        seed_ids = stmts
-            .iter()
-            .filter(|s| s.start_line <= target_line && target_line <= s.end_line)
-            .map(|s| s.id)
-            .collect();
-    }
-    if let Some(&deepest) = seed_ids
-        .iter()
-        .min_by_key(|&&id| stmts[id].end_line.saturating_sub(stmts[id].start_line))
-    {
-        seed_ids = vec![deepest];
-    }
-
-    let mut included_stmts: HashMap<usize, SliceReason> = HashMap::new();
-    let mut stmt_queue: VecDeque<usize> = VecDeque::new();
-    let mut var_queue: VecDeque<(usize, VarKey)> = VecDeque::new();
-    let mut seen_var_queries: HashSet<(usize, VarKey)> = HashSet::new();
-    let mut criterion_vars: Vec<String> = Vec::new();
-    let mut collected_uncertainties: Vec<UncertaintyNote> = Vec::new();
-
-    // Seed criterion variables and target statements
-    for &sid in &seed_ids {
-        included_stmts.insert(sid, SliceReason::Target);
-        let st = &stmts[sid];
-
-        // Control parents of the target statement ALWAYS enter the slice
-        for &cp in &st.control_parents {
-            if let std::collections::hash_map::Entry::Vacant(e) = included_stmts.entry(cp) {
-                e.insert(SliceReason::ControlDep);
-                stmt_queue.push_back(cp);
-            }
-        }
-        collected_uncertainties.extend(st.uncertainties.clone());
-
-        if let Some(req_var_raw) = target_var {
-            let req_var = if grammar == GrammarId::Php {
-                req_var_raw.strip_prefix('$').unwrap_or(req_var_raw)
-            } else {
-                req_var_raw
-            };
-            criterion_vars.push(req_var.to_string());
-            // Match exact epoch used or defined at the target statement, or latest prior def
-            let matched_keys: Vec<VarKey> = st
-                .uses
-                .iter()
-                .chain(st.defs.iter())
-                .filter(|k| k.name == req_var)
-                .cloned()
-                .collect();
-            if !matched_keys.is_empty() {
-                for k in matched_keys {
-                    if seen_var_queries.insert((sid, k.clone())) {
-                        var_queue.push_back((sid, k));
-                    }
-                }
-            } else {
-                // Find most recent prior statement defining `req_var`
-                if let Some(latest_key) = stmts[..sid]
+    let mut included = vec![None; stmts.len()];
+    let mut criterion_vars = Vec::new();
+    if let Some((seed, requested)) = builder.seed {
+        let target = &stmts[seed];
+        let mut matching = Vec::new();
+        let selected = if let Some(key) = requested {
+            matching.extend(
+                target
+                    .uses
                     .iter()
-                    .rev()
-                    .find_map(|p| p.defs.iter().find(|k| k.name == req_var).cloned())
-                    && seen_var_queries.insert((sid, latest_key.clone()))
-                {
-                    var_queue.push_back((sid, latest_key));
-                }
+                    .chain(&target.defs)
+                    .filter(|k| k.name == key.name)
+                    .copied(),
+            );
+            if matching.is_empty() {
+                matching.push(key);
             }
+            &matching
+        } else if target.uses.is_empty() {
+            &target.defs
         } else {
-            // Slice on all variables read (or defined, if no reads) by the target statement
-            let keys: Vec<VarKey> = if !st.uses.is_empty() {
-                st.uses.clone()
-            } else {
-                st.defs.clone()
-            };
-            for k in keys {
-                if !criterion_vars.contains(&k.name) {
-                    criterion_vars.push(k.name.clone());
-                }
-                if seen_var_queries.insert((sid, k.clone())) {
-                    var_queue.push_back((sid, k));
-                }
+            &target.uses
+        };
+        let mut seen = HashSet::new();
+        for key in selected {
+            if seen.insert(key.name) {
+                criterion_vars.push(key.name.to_owned());
             }
         }
+        trace_dependencies(&stmts, seed, selected, &mut included);
     }
 
-    // Pre-index variable definitions and try-block throws in O(S + D) so the worklist
-    // resolves reaching definitions in O(deg) instead of scanning all S statements every pop.
-    let mut defs_by_var: HashMap<VarKey, Vec<usize>> = HashMap::new();
-    let mut try_throws_by_owner: HashMap<usize, Vec<usize>> = HashMap::new();
-    for st in &stmts {
-        for d in &st.defs {
-            defs_by_var.entry(d.clone()).or_default().push(st.id);
-        }
-        if let Some(try_id) = st.try_owner
-            && (st.is_throw || st.is_try_call)
+    let mut reasons = vec![None; func_node.end_position().row + 2 - func_start_line];
+    reasons[..=sig_end_line - func_start_line].fill(Some(SliceReason::Signature));
+    reasons[target_line - func_start_line] = Some(SliceReason::Target);
+    let mut uncertainties = Vec::new();
+    for (stmt, reason) in stmts.into_iter().zip(included) {
+        let Some(reason) = reason else { continue };
+        uncertainties.extend(stmt.uncertainties);
+        for slot in
+            &mut reasons[stmt.start_line - func_start_line..=stmt.end_line - func_start_line]
         {
-            try_throws_by_owner.entry(try_id).or_default().push(st.id);
+            *slot = Some(merge_reason(*slot, reason));
         }
     }
 
-    // Worklist fixpoint: propagate data deps, control deps, guard early exits, and try/catch deps
-    let enqueue_stmt = |id: usize,
-                        reason: SliceReason,
-                        included: &mut HashMap<usize, SliceReason>,
-                        q: &mut VecDeque<usize>| {
-        let prev = included.get(&id).copied();
-        let next = merge_reason(prev, reason);
-        if prev != Some(next) {
-            included.insert(id, next);
-            q.push_back(id);
-        }
-    };
-    let mut uncertainty_recorded = vec![false; stmts.len()];
-    loop {
-        let mut progressed = false;
-        while let Some(sid) = stmt_queue.pop_front() {
-            progressed = true;
-            let st = &stmts[sid];
-            if !uncertainty_recorded[sid] {
-                uncertainty_recorded[sid] = true;
-                collected_uncertainties.extend(st.uncertainties.iter().cloned());
-            }
-            for u in &st.uses {
-                if seen_var_queries.insert((sid, u.clone())) {
-                    var_queue.push_back((sid, u.clone()));
-                }
-            }
-            for &id in st.control_parents.iter().chain(&st.guard_exit_stmts) {
-                enqueue_stmt(
-                    id,
-                    SliceReason::ControlDep,
-                    &mut included_stmts,
-                    &mut stmt_queue,
-                );
-            }
-            if let Some(try_id) = st.catch_for_try
-                && let Some(throw_ids) = try_throws_by_owner.get(&try_id)
-            {
-                for &cand_id in throw_ids {
-                    enqueue_stmt(
-                        cand_id,
-                        SliceReason::ControlDep,
-                        &mut included_stmts,
-                        &mut stmt_queue,
-                    );
-                }
-            }
-        }
-        while let Some((before_id, vkey)) = var_queue.pop_front() {
-            progressed = true;
-            let cur_loops = &stmts[before_id].loop_ancestors;
-            let Some(def_stmt_ids) = defs_by_var.get(&vkey) else {
-                continue;
-            };
-            for &cand_id in def_stmt_ids {
-                let is_loop_carried = cand_id >= before_id
-                    && !cur_loops.is_empty()
-                    && stmts[cand_id]
-                        .loop_ancestors
-                        .iter()
-                        .any(|l| cur_loops.contains(l));
-                if cand_id < before_id || is_loop_carried {
-                    enqueue_stmt(
-                        cand_id,
-                        SliceReason::DataDep,
-                        &mut included_stmts,
-                        &mut stmt_queue,
-                    );
-                }
-            }
-        }
-        if !progressed {
-            break;
-        }
-    }
-
-    // Assemble sorted unique lines with highest-priority SliceReason
-    let mut line_reasons: BTreeMap<usize, SliceReason> = BTreeMap::new();
-    for ln in func_start_line..=sig_end_line {
-        line_reasons.insert(ln, SliceReason::Signature);
-    }
-    line_reasons.insert(target_line, SliceReason::Target);
-
-    for (sid, reason) in included_stmts {
-        for &ln in &stmts[sid].own_lines {
-            let merged = merge_reason(line_reasons.get(&ln).copied(), reason);
-            line_reasons.insert(ln, merged);
-        }
-    }
-
-    let lines: Vec<SlicedLine> = line_reasons
+    let lines = reasons
         .into_iter()
-        .filter_map(|(ln, reason)| {
-            all_lines.get(ln - 1).map(|text| SlicedLine {
-                line: ln,
-                reason,
-                text: (*text).to_string(),
+        .zip(&all_lines[func_start_line - 1..])
+        .enumerate()
+        .filter_map(|(offset, (reason, &text))| {
+            Some(SlicedLine {
+                line: func_start_line + offset,
+                reason: reason?,
+                text: text.to_owned(),
             })
         })
         .collect();
-
-    // Deduplicate & sort uncertainty notes
-    let mut seen_unc = BTreeSet::new();
-    let mut uncertainties = Vec::new();
-    collected_uncertainties
-        .sort_by(|a, b| (a.line, &a.symbol, &a.reason).cmp(&(b.line, &b.symbol, &b.reason)));
-    for u in collected_uncertainties {
-        if seen_unc.insert((u.line, u.symbol.clone(), u.reason.clone())) {
-            uncertainties.push(u);
-        }
-    }
+    uncertainties.sort_unstable_by(|a, b| {
+        (a.line, &a.symbol, &a.reason).cmp(&(b.line, &b.symbol, &b.reason))
+    });
+    uncertainties.dedup();
 
     Ok(ProgramSlice {
         path: path.to_string(),
@@ -2386,6 +1713,101 @@ pub fn backward_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn loop_and_function_bindings_respect_language_scope() {
+        for (path, code) in [
+            (
+                "keep.py",
+                "def last(items):\n    for value in items:\n        use(value)\n    return value\n",
+            ),
+            (
+                "keep.php",
+                "<?php function last($items) {\n    foreach ($items as $value) {\n        use_value($value); }\n    return $value;\n}",
+            ),
+            (
+                "keep.js",
+                "function last(items) {\n    if (items) { var value = items[0];\n    }\n    return value;\n}",
+            ),
+        ] {
+            let grammar = GrammarId::from_path(std::path::Path::new(path));
+            let result = backward_slice(path, grammar, code, 4, Some("value")).unwrap();
+            assert!(
+                result
+                    .lines
+                    .iter()
+                    .any(|l| l.line == 2 && l.reason == SliceReason::DataDep),
+                "{path}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_rust_block_does_not_hide_its_local_definition() {
+        let code =
+            "fn choose() {\n    let x = 1;\n    {\n        let x = 2;\n        log(x);\n    }\n}";
+        let result = backward_slice("choose.rs", GrammarId::Rust, code, 5, Some("x")).unwrap();
+        assert_eq!(
+            result.lines.iter().map(|l| l.line).collect::<Vec<_>>(),
+            [1, 4, 5]
+        );
+    }
+
+    #[test]
+    fn criterion_at_an_unrelated_statement_uses_the_visible_binding() {
+        let source = "fn choose(flag: bool) -> i32 {\n    let x = 1;\n    if flag {\n        let x = 2;\n        inspect(x);\n    }\n    checkpoint();\n    x\n}\n";
+        let slice = backward_slice("choose.rs", GrammarId::Rust, source, 7, Some("x")).unwrap();
+        assert_eq!(
+            slice.lines.iter().map(|line| line.line).collect::<Vec<_>>(),
+            [1, 2, 7]
+        );
+    }
+
+    #[test]
+    fn writes_through_reborrowed_references_reach_the_original_binding() {
+        let source = "fn update() -> i32 {\n    let mut x = 1;\n    let a = &mut x;\n    let b = &mut *a;\n    *b += 2;\n    x\n}\n";
+        let slice = backward_slice("update.rs", GrammarId::Rust, source, 6, Some("x")).unwrap();
+        assert_eq!(
+            slice.lines.iter().map(|line| line.line).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    #[test]
+    fn macro_reads_include_nested_arguments_without_the_macro_name() {
+        let source =
+            "fn log(n: u32) {\n    let send = 0;\n    let x = n + 1;\n    send!(Some(x));\n}\n";
+        let slice = backward_slice("log.rs", GrammarId::Rust, source, 4, None).unwrap();
+        assert_eq!(
+            slice.lines.iter().map(|line| line.line).collect::<Vec<_>>(),
+            [1, 3, 4]
+        );
+        assert!(!slice.criterion_vars.iter().any(|name| name == "send"));
+    }
+
+    #[test]
+    fn shadowing_a_mutable_parameter_does_not_turn_value_reads_into_writes() {
+        let source = "fn choose(x: &mut i32) -> i32 {\n    let x = 2;\n    observe(x);\n    x\n}\n";
+        let slice = backward_slice("choose.rs", GrammarId::Rust, source, 4, Some("x")).unwrap();
+        assert_eq!(
+            slice.lines.iter().map(|line| line.line).collect::<Vec<_>>(),
+            [1, 2, 4]
+        );
+        assert!(slice.uncertainties.is_empty());
+    }
+
+    #[test]
+    fn loop_carried_definitions_stop_at_the_outer_loop_boundary() {
+        let source = "fn step(mut x: i32) {\n    for _ in 0..5 {\n        while x > 0 {\n            observe(x);\n        }\n        x += 2;\n    }\n    for _ in 0..2 {\n        x += 3;\n    }\n}\n";
+        let slice = backward_slice("step.rs", GrammarId::Rust, source, 4, Some("x")).unwrap();
+        assert!(
+            slice
+                .lines
+                .iter()
+                .any(|line| line.line == 6 && line.reason == SliceReason::DataDep)
+        );
+        assert!(!slice.lines.iter().any(|line| line.line >= 8));
+    }
+
     #[test]
     fn test_backward_slice_preserves_loop_termination_and_closure_callees() {
         // 1. Top-level loop: slicing `acc += items[i]` MUST retain `i += step;` and `step`!
@@ -2458,8 +1880,8 @@ class Invoice {
 }
 "#;
         // Both `$total` and `total` must resolve identically.
-        let sl = backward_slice("Invoice.php", GrammarId::Php, php_src, 13, Some("$total"))
-            .unwrap();
+        let sl =
+            backward_slice("Invoice.php", GrammarId::Php, php_src, 13, Some("$total")).unwrap();
         assert_eq!(sl.enclosing_symbol.as_deref(), Some("Invoice.computeTotal"));
         let kept: HashSet<usize> = sl.lines.iter().map(|l| l.line).collect();
         for req in [3, 5, 6, 8, 9, 10, 12, 13] {
@@ -2469,7 +1891,11 @@ class Invoice {
                 sl.lines
             );
         }
-        assert!(!kept.contains(&4), "dead line 4 should be excluded: {:?}", sl.lines);
+        assert!(
+            !kept.contains(&4),
+            "dead line 4 should be excluded: {:?}",
+            sl.lines
+        );
 
         let sl_bare =
             backward_slice("Invoice.php", GrammarId::Php, php_src, 13, Some("total")).unwrap();

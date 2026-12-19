@@ -5,7 +5,37 @@ pub use tree_sitter::Tree;
 
 use crate::grammars::parse_tree;
 
-#[derive(Debug, Clone)]
+pub fn build_bounded_line_offsets(text: &str, max_doc_bytes: usize) -> anyhow::Result<Vec<usize>> {
+    anyhow::ensure!(
+        text.len() <= max_doc_bytes,
+        "file line index exceeds explore execution byte limit"
+    );
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_lines = (max_doc_bytes - text.len()) / std::mem::size_of::<usize>();
+    anyhow::ensure!(
+        max_lines >= 1,
+        "file line index exceeds explore execution byte limit"
+    );
+    let bytes = text.as_bytes();
+    let init_cap = (bytes.len() / 40 + 1).clamp(1, 65_536).min(max_lines);
+    let mut offsets = Vec::with_capacity(init_cap);
+    offsets.push(0);
+    let scan_end = bytes.len() - 1;
+    for newline in memchr::memchr_iter(b'\n', bytes) {
+        if newline >= scan_end {
+            break;
+        }
+        if offsets.len() == max_lines {
+            anyhow::bail!("file line index exceeds explore execution byte limit");
+        }
+        offsets.push(newline + 1);
+    }
+    Ok(offsets)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymbolSpan {
     pub name: String,
     pub qualified_name: String,
@@ -27,76 +57,84 @@ pub struct EmbeddedScriptBlock {
     pub start_line_offset: usize,
 }
 
+struct SfcSection {
+    start: usize,
+    body_start: usize,
+    body_end: usize,
+    end: usize,
+}
+
+fn sfc_sections<'a>(lower: &'a str, tag: &str) -> impl Iterator<Item = SfcSection> + use<'a> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}");
+    let mut cursor = 0;
+    std::iter::from_fn(move || {
+        loop {
+            let start = cursor + lower[cursor..].find(&open)?;
+            cursor = start + open.len();
+            if !matches!(
+                lower.as_bytes().get(cursor),
+                Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')
+            ) {
+                continue;
+            }
+            cursor += lower[cursor..].find('>')? + 1;
+            if lower[start..cursor].ends_with("/>") {
+                continue;
+            }
+            let body_start = cursor;
+            let body_end = body_start + lower[body_start..].find(&close)?;
+            cursor = lower[body_end..]
+                .find('>')
+                .map_or(lower.len(), |off| body_end + off + 1);
+            return Some(SfcSection {
+                start,
+                body_start,
+                body_end,
+                end: cursor,
+            });
+        }
+    })
+}
+
+fn script_grammar(open_header: &str) -> GrammarId {
+    if open_header.contains("lang=\"tsx\"") || open_header.contains("lang='tsx'") {
+        GrammarId::Tsx
+    } else if open_header.contains("lang=\"ts\"")
+        || open_header.contains("lang='ts'")
+        || open_header.contains("lang=\"typescript\"")
+        || open_header.contains("lang='typescript'")
+    {
+        GrammarId::TypeScript
+    } else {
+        GrammarId::JavaScript
+    }
+}
+
 /// Extracts `<script>` blocks from Vue / Svelte files, mapping `lang="ts|tsx"` to TS/TSX grammars.
 pub fn extract_sfc_script_blocks(source: &str) -> Vec<EmbeddedScriptBlock> {
     let lower = source.to_ascii_lowercase();
-    let mut blocks = Vec::new();
-    let mut cursor = 0usize;
-    while let Some(rel_open) = lower[cursor..].find("<script") {
-        let open_pos = cursor + rel_open;
-        let after_tag = open_pos + "<script".len();
-        let next_ch = lower.as_bytes().get(after_tag).copied();
-        if !matches!(next_ch, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
-            cursor = after_tag;
-            continue;
-        }
-        let Some(rel_gt) = lower[after_tag..].find('>') else {
-            break;
-        };
-        let tag_end = after_tag + rel_gt;
-        let open_header = &lower[open_pos..=tag_end];
-        if open_header.ends_with("/>") {
-            cursor = tag_end + 1;
-            continue;
-        }
-        let body_start = tag_end + 1;
-        let Some(rel_close) = lower[body_start..].find("</script") else {
-            break;
-        };
-        let body_end = body_start + rel_close;
-        let grammar = if open_header.contains("lang=\"tsx\"") || open_header.contains("lang='tsx'")
-        {
-            GrammarId::Tsx
-        } else if open_header.contains("lang=\"ts\"")
-            || open_header.contains("lang='ts'")
-            || open_header.contains("lang=\"typescript\"")
-            || open_header.contains("lang='typescript'")
-        {
-            GrammarId::TypeScript
-        } else {
-            GrammarId::JavaScript
-        };
-        let start_line_offset = source[..body_start].bytes().filter(|&b| b == b'\n').count();
-        blocks.push(EmbeddedScriptBlock {
-            grammar,
-            body_start_byte: body_start,
-            body_end_byte: body_end,
-            start_line_offset,
-        });
-        cursor = body_end + "</script".len();
-    }
-    blocks
-}
-
-#[inline]
-fn count_source_lines(source: &str) -> usize {
-    let bytes = source.as_bytes();
-    if bytes.is_empty() {
-        return 0;
-    }
-    let nl = memchr::memchr_iter(b'\n', bytes).count();
-    if *bytes.last().unwrap() == b'\n' {
-        nl
-    } else {
-        nl + 1
-    }
+    let mut previous = 0;
+    let mut start_line_offset = 0;
+    sfc_sections(&lower, "script")
+        .map(|section| {
+            start_line_offset +=
+                memchr::memchr_iter(b'\n', &source.as_bytes()[previous..section.body_start])
+                    .count();
+            previous = section.body_start;
+            EmbeddedScriptBlock {
+                grammar: script_grammar(&lower[section.start..section.body_start]),
+                body_start_byte: section.body_start,
+                body_end_byte: section.body_end,
+                start_line_offset,
+            }
+        })
+        .collect()
 }
 
 /// Extracts a flat symbol outline for a source file using its language grammar.
 pub fn extract_outline(path: &str, grammar: GrammarId, source: &str) -> FileOutline {
-    let total_lines = count_source_lines(source);
-    let spans = collect_symbol_spans(grammar, source);
-    extract_outline_from_spans_owned(path, grammar, total_lines, spans)
+    extract_outline_with_tree(path, grammar, source, None)
 }
 
 /// Extracts a flat symbol outline reusing a pre-parsed Tree-sitter `Tree`.
@@ -106,20 +144,12 @@ pub fn extract_outline_with_tree(
     source: &str,
     tree: Option<&Tree>,
 ) -> FileOutline {
-    let total_lines = count_source_lines(source);
+    let total_lines = memchr::memchr_iter(b'\n', source.as_bytes()).count()
+        + usize::from(!source.is_empty() && !source.ends_with('\n'));
     let spans = match tree {
         Some(t) => collect_symbol_spans_with_tree(grammar, source, t),
         None => collect_symbol_spans(grammar, source),
     };
-    extract_outline_from_spans_owned(path, grammar, total_lines, spans)
-}
-
-fn extract_outline_from_spans_owned(
-    path: &str,
-    grammar: GrammarId,
-    total_lines: usize,
-    spans: Vec<SymbolSpan>,
-) -> FileOutline {
     let symbols = spans
         .into_iter()
         .map(|s| SymbolEntry {
@@ -171,21 +201,55 @@ pub fn collect_symbol_spans_with_tree(
     source: &str,
     tree: &Tree,
 ) -> Vec<SymbolSpan> {
+    collect_tree_symbols(grammar, source, tree, None)
+}
+
+fn collect_tree_symbols(
+    grammar: GrammarId,
+    source: &str,
+    tree: &Tree,
+    needle: Option<&str>,
+) -> Vec<SymbolSpan> {
     let mut out = Vec::new();
-    let mut scopes: Vec<(u32, String)> = Vec::new();
-    walk_preorder(tree.root_node(), |node, depth| {
+    let mut scopes: Vec<(u32, &str)> = Vec::new();
+    let mut visit = |node: Node<'_>, depth| {
         if !node.is_named() {
             return false;
         }
         while scopes.last().is_some_and(|(level, _)| *level >= depth) {
             scopes.pop();
         }
-        let scope = scopes.last().map(|(_, name)| name.as_str());
+        let scope = scopes.last().map(|&(_, name)| name);
         if let Some(name) = push_symbol(node, grammar, source, scope, &mut out) {
             scopes.push((depth, name));
         }
         true
-    });
+    };
+    if let Some(needle) = needle {
+        // Matches are in source order. Keep the common ancestors on the
+        // cursor so each enclosing declaration is visited at most once.
+        let mut cursor = tree.walk();
+        let mut skip_to = 0;
+        for (offset, _) in source.match_indices(needle) {
+            if offset < skip_to {
+                continue;
+            }
+            while cursor.node().end_byte() <= offset && cursor.goto_parent() {}
+            while cursor.goto_first_child_for_byte(offset).is_some() {
+                let node = cursor.node();
+                if node.start_byte() > offset {
+                    cursor.goto_parent();
+                    break;
+                }
+                if !visit(node, cursor.depth()) {
+                    skip_to = node.end_byte();
+                    break;
+                }
+            }
+        }
+    } else {
+        walk_preorder(tree.root_node(), visit);
+    }
     out
 }
 
@@ -300,8 +364,10 @@ pub fn find_symbol_spans_in(spans: &[SymbolSpan], symbol: &str) -> Vec<SymbolSpa
 
 /// Finds all symbol byte ranges matching `symbol` (either simple name or qualified `Parent::name`).
 pub fn find_symbol_spans(grammar: GrammarId, source: &str, symbol: &str) -> Vec<SymbolSpan> {
-    let spans = collect_symbol_spans(grammar, source);
-    find_symbol_spans_in(&spans, symbol)
+    match parse_tree(grammar, source) {
+        Some(tree) => find_symbol_spans_with_tree(grammar, source, &tree, symbol),
+        None => find_symbol_spans_in(&fallback_spans(grammar, source), symbol),
+    }
 }
 
 /// Finds all symbol byte ranges matching `symbol` reusing a pre-parsed Tree-sitter `Tree`.
@@ -311,8 +377,18 @@ pub fn find_symbol_spans_with_tree(
     tree: &Tree,
     symbol: &str,
 ) -> Vec<SymbolSpan> {
-    let spans = collect_symbol_spans_with_tree(grammar, source, tree);
-    find_symbol_spans_in(&spans, symbol)
+    let leaf = symbol.trim().rsplit(['.', ':']).next().unwrap();
+    // Generated names such as Rust trait impls need not appear verbatim.
+    let needle =
+        (leaf.len() >= 2 && leaf.chars().all(|c| c == '_' || c.is_alphanumeric())).then_some(leaf);
+    let spans = collect_tree_symbols(grammar, source, tree, needle);
+    let matches = find_symbol_spans_in(&spans, symbol);
+    #[cfg(debug_assertions)]
+    if needle.is_some() && source.len() <= 16_384 {
+        let all = collect_symbol_spans_with_tree(grammar, source, tree);
+        debug_assert_eq!(matches, find_symbol_spans_in(&all, symbol));
+    }
+    matches
 }
 
 /// Finds the contiguous top-of-file import block span for supported languages.
@@ -416,7 +492,8 @@ pub fn find_import_block_span_with_tree(
                 | "package_declaration"
         ) || (grammar == GrammarId::Php
             && (matches!(kind, "php_tag" | "declare_statement")
-                || (kind == "namespace_definition" && child.child_by_field_name("body").is_none())
+                || (kind == "namespace_definition"
+                    && child.child_by_field_name("body").is_none())
                 || (kind == "text" && source[child.byte_range()].trim().is_empty())));
         if is_trivially_skippable {
             continue;
@@ -525,9 +602,7 @@ pub fn leading_attributed_start_byte_with_offsets(
             continue;
         }
         if (prev.starts_with("#[") && !prev.starts_with("#!["))
-            || (prev.starts_with('@')
-                && !prev.starts_with("@tool")
-                && !prev.starts_with("@icon"))
+            || (prev.starts_with('@') && !prev.starts_with("@tool") && !prev.starts_with("@icon"))
             || prev.starts_with("///")
         {
             cur -= 1;
@@ -572,29 +647,76 @@ pub fn collect_symbol_spans(grammar: GrammarId, source: &str) -> Vec<SymbolSpan>
     if let Some(tree) = parse_tree(grammar, source) {
         return collect_symbol_spans_with_tree(grammar, source, &tree);
     }
+    fallback_spans(grammar, source)
+}
+
+fn fallback_spans(grammar: GrammarId, source: &str) -> Vec<SymbolSpan> {
     match grammar {
         GrammarId::Vue | GrammarId::Svelte => collect_sfc_spans(source),
-        GrammarId::CSharp | GrammarId::Kotlin | GrammarId::Swift | GrammarId::Ruby => {
-            collect_generic_code_spans(source)
-        }
         GrammarId::Markdown => collect_markdown_spans(source),
-        GrammarId::Json => collect_json_spans(source),
-        GrammarId::Toml => collect_toml_spans(source),
-        GrammarId::Yaml => collect_yaml_spans(source),
-        GrammarId::Sql => collect_sql_spans(source),
+        GrammarId::CSharp
+        | GrammarId::Kotlin
+        | GrammarId::Swift
+        | GrammarId::Ruby
+        | GrammarId::Json
+        | GrammarId::Toml
+        | GrammarId::Yaml
+        | GrammarId::Sql => collect_line_spans(grammar, source),
         _ => Vec::new(),
     }
 }
 
-/// Pure-Rust structural symbol extractor for dynamically-loaded languages (`C#`, `Kotlin`, `Swift`,
-/// `Ruby`) when no external Tree-sitter shared library is installed.
-fn collect_generic_code_spans(source: &str) -> Vec<SymbolSpan> {
-    let lines: Vec<&str> = source.lines().collect();
-    if lines.is_empty() {
-        return Vec::new();
+// These grammars start a new section at each recognized line. Track offsets
+// while scanning, so the line table and a second pass over declarations are unnecessary.
+fn collect_line_spans(grammar: GrammarId, source: &str) -> Vec<SymbolSpan> {
+    let mut out: Vec<SymbolSpan> = Vec::new();
+    let mut json = JsonDepth::default();
+    let mut open = false;
+    let mut offset = 0;
+    for (idx, raw) in source.split_inclusive('\n').enumerate() {
+        let start = offset;
+        offset += raw.len();
+        let line = raw.trim_end_matches(['\n', '\r']);
+        let trimmed = line.trim();
+        let item = match grammar {
+            GrammarId::Json => json.key(line).map(|key| ("key", key)),
+            GrammarId::Yaml => yaml_key(line).map(|key| ("key", key)),
+            GrammarId::Toml => toml_item(trimmed, out.is_empty()),
+            GrammarId::Sql if open => None,
+            GrammarId::Sql => sql_declaration(trimmed),
+            _ => code_declaration(trimmed),
+        };
+        if let Some((kind, name)) = item {
+            let bare = if grammar == GrammarId::Sql {
+                name.rsplit('.').next().unwrap_or(name)
+            } else {
+                name
+            };
+            out.push(SymbolSpan {
+                name: bare.into(),
+                qualified_name: name.into(),
+                kind: kind.into(),
+                start_byte: start,
+                end_byte: offset,
+                start_line: idx + 1,
+                end_line: idx + 1,
+                signature: clip_sig(trimmed),
+            });
+            open = grammar != GrammarId::Toml || kind != "key";
+        } else if open {
+            let last = out.last_mut().unwrap();
+            last.end_line = idx + 1;
+            last.end_byte = offset;
+        }
+        if grammar == GrammarId::Sql && line.contains(';') {
+            open = false;
+        }
     }
-    let starts = line_starts_table(source);
-    let mut decls: Vec<(usize, String, String, String)> = Vec::new();
+    out
+}
+
+/// Fallback for C#, Kotlin, Swift and Ruby without an installed grammar.
+fn code_declaration(trimmed: &str) -> Option<(&'static str, &str)> {
     const MODIFIERS: &[&str] = &[
         "public",
         "private",
@@ -616,66 +738,27 @@ fn collect_generic_code_spans(source: &str) -> Vec<SymbolSpan> {
         "readonly",
         "export",
     ];
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("//")
-            || trimmed.starts_with('#')
-            || trimmed.starts_with("/*")
-            || trimmed.starts_with('*')
-        {
-            continue;
-        }
-        let mut tokens = trimmed.split_whitespace().peekable();
-        while let Some(&tok) = tokens.peek() {
-            if MODIFIERS.contains(&tok) {
-                tokens.next();
-            } else {
-                break;
-            }
-        }
-        let Some(kw) = tokens.next() else { continue };
-        let kind = match kw {
-            "class" | "record" | "actor" => "class",
-            "interface" | "protocol" => "interface",
-            "struct" => "struct",
-            "enum" => "enum",
-            "trait" => "trait",
-            "module" | "namespace" => "module",
-            "object" => "object",
-            "func" | "fun" | "def" | "function" => "function",
-            _ => continue,
-        };
-        let Some(raw_name) = tokens.next() else {
-            continue;
-        };
-        let name: String = raw_name
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | ':'))
-            .collect();
-        let name = name.trim_matches(['.', ':']).to_string();
-        if !name.is_empty() {
-            decls.push((idx + 1, name, kind.to_string(), clip_sig(trimmed)));
-        }
-    }
-    let total = lines.len();
-    let mut out = Vec::with_capacity(decls.len());
-    for (i, (line_no, name, kind, sig)) in decls.iter().enumerate() {
-        let end_line = decls
-            .get(i + 1)
-            .map_or(total, |(nl, _, _, _)| nl.saturating_sub(1).max(*line_no));
-        out.push(SymbolSpan {
-            name: name.clone(),
-            qualified_name: name.clone(),
-            kind: kind.clone(),
-            start_byte: starts[line_no - 1],
-            end_byte: line_end_byte(source, &starts, end_line),
-            start_line: *line_no,
-            end_line,
-            signature: sig.clone(),
-        });
-    }
-    out
+    let mut tokens = trimmed
+        .split_whitespace()
+        .skip_while(|token| MODIFIERS.contains(token));
+    let kw = tokens.next()?;
+    let kind = match kw {
+        "class" | "record" | "actor" => "class",
+        "interface" | "protocol" => "interface",
+        "struct" => "struct",
+        "enum" => "enum",
+        "trait" => "trait",
+        "module" | "namespace" => "module",
+        "object" => "object",
+        "func" | "fun" | "def" | "function" => "function",
+        _ => return None,
+    };
+    let name = tokens
+        .next()?
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '$' | '.' | ':'))
+        .next()?
+        .trim_matches(['.', ':']);
+    (!name.is_empty()).then_some((kind, name))
 }
 
 fn line_starts_table(source: &str) -> Vec<usize> {
@@ -694,20 +777,12 @@ fn byte_to_line_1based(starts: &[usize], offset: usize) -> usize {
     starts.partition_point(|&s| s <= offset).max(1)
 }
 
-fn line_end_byte(source: &str, starts: &[usize], line_1based: usize) -> usize {
-    starts.get(line_1based).copied().unwrap_or(source.len())
-}
-
 fn clip_sig(s: &str) -> String {
     let t = s.trim();
     if t.len() <= 120 {
         return t.to_string();
     }
-    let mut cut = 120;
-    while cut > 0 && !t.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}...", &t[..cut])
+    format!("{}...", &t[..t.floor_char_boundary(120)])
 }
 
 fn collect_sfc_spans(source: &str) -> Vec<SymbolSpan> {
@@ -715,58 +790,37 @@ fn collect_sfc_spans(source: &str) -> Vec<SymbolSpan> {
     let lower = source.to_ascii_lowercase();
     let starts = line_starts_table(source);
     for tag in ["template", "script", "style"] {
-        let open_pat = format!("<{tag}");
-        let close_pat = format!("</{tag}");
-        let mut cursor = 0usize;
-        while let Some(rel) = lower[cursor..].find(&open_pat) {
-            let open_pos = cursor + rel;
-            let after = open_pos + open_pat.len();
-            if !matches!(
-                lower.as_bytes().get(after).copied(),
-                Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')
-            ) {
-                cursor = after;
-                continue;
-            }
-            let Some(gt) = lower[after..].find('>') else {
-                break;
-            };
-            let tag_end = after + gt;
-            if lower[open_pos..=tag_end].ends_with("/>") {
-                cursor = tag_end + 1;
-                continue;
-            }
-            let Some(cl_rel) = lower[tag_end + 1..].find(&close_pat) else {
-                break;
-            };
-            let close_pos = tag_end + 1 + cl_rel;
-            let end_byte = lower[close_pos..]
-                .find('>')
-                .map_or(source.len(), |off| close_pos + off + 1);
-            let start_line = byte_to_line_1based(&starts, open_pos);
-            let end_line = byte_to_line_1based(&starts, end_byte.saturating_sub(1));
+        for section in sfc_sections(&lower, tag) {
+            let SfcSection {
+                start,
+                body_start,
+                body_end,
+                end,
+            } = section;
             out.push(SymbolSpan {
-                name: tag.to_string(),
-                qualified_name: tag.to_string(),
-                kind: "section".to_string(),
-                start_byte: open_pos,
-                end_byte,
-                start_line,
-                end_line,
-                signature: clip_sig(&source[open_pos..=tag_end]),
+                name: tag.into(),
+                qualified_name: tag.into(),
+                kind: "section".into(),
+                start_byte: start,
+                end_byte: end,
+                start_line: byte_to_line_1based(&starts, start),
+                end_line: byte_to_line_1based(&starts, end - 1),
+                signature: clip_sig(&source[start..body_start]),
             });
-            cursor = end_byte;
-        }
-    }
-    for blk in extract_sfc_script_blocks(source) {
-        let body = &source[blk.body_start_byte..blk.body_end_byte];
-        if let Some(tree) = parse_tree(blk.grammar, body) {
-            for mut sp in collect_symbol_spans_with_tree(blk.grammar, body, &tree) {
-                sp.start_byte += blk.body_start_byte;
-                sp.end_byte += blk.body_start_byte;
-                sp.start_line += blk.start_line_offset;
-                sp.end_line += blk.start_line_offset;
-                out.push(sp);
+            if tag != "script" {
+                continue;
+            }
+            let grammar = script_grammar(&lower[start..body_start]);
+            let body = &source[body_start..body_end];
+            if let Some(tree) = parse_tree(grammar, body) {
+                let offset = byte_to_line_1based(&starts, body_start) - 1;
+                for mut symbol in collect_symbol_spans_with_tree(grammar, body, &tree) {
+                    symbol.start_byte += body_start;
+                    symbol.end_byte += body_start;
+                    symbol.start_line += offset;
+                    symbol.end_line += offset;
+                    out.push(symbol);
+                }
             }
         }
     }
@@ -775,340 +829,147 @@ fn collect_sfc_spans(source: &str) -> Vec<SymbolSpan> {
 }
 
 fn collect_markdown_spans(source: &str) -> Vec<SymbolSpan> {
-    let lines: Vec<&str> = source.lines().collect();
-    if lines.is_empty() {
-        return Vec::new();
-    }
-    let starts = line_starts_table(source);
-    let mut headings: Vec<(usize, usize, String, String)> = Vec::new();
-    let mut in_fence: Option<char> = None;
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_fence = if in_fence == Some('`') {
-                None
-            } else if in_fence.is_none() {
-                Some('`')
-            } else {
-                in_fence
-            };
-            continue;
-        }
-        if trimmed.starts_with("~~~") {
-            in_fence = if in_fence == Some('~') {
-                None
-            } else if in_fence.is_none() {
-                Some('~')
-            } else {
-                in_fence
-            };
-            continue;
-        }
-        if in_fence.is_some() {
-            continue;
-        }
-        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        if (1..=4).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
-            let title = trimmed[hashes + 1..].trim().trim_end_matches('#').trim();
-            if !title.is_empty() {
-                headings.push((idx + 1, hashes, title.to_string(), clip_sig(trimmed)));
+    let mut out: Vec<SymbolSpan> = Vec::new();
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut fence = None;
+    let mut offset = 0;
+    for (idx, raw) in source.split_inclusive('\n').enumerate() {
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with("~~~") || trimmed.starts_with("```") {
+            let mark = trimmed.as_bytes()[0];
+            if fence.is_none() {
+                fence = Some(mark);
+            } else if fence == Some(mark) {
+                fence = None;
+            }
+        } else if fence.is_none() {
+            let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+            if (1..=4).contains(&level) && trimmed.as_bytes().get(level) == Some(&b' ') {
+                let title = trimmed[level + 1..].trim().trim_end_matches('#').trim();
+                if !title.is_empty() {
+                    while open.last().is_some_and(|(prev, _)| *prev >= level) {
+                        open.pop();
+                    }
+                    open.push((level, out.len()));
+                    out.push(SymbolSpan {
+                        name: title.into(),
+                        qualified_name: title.into(),
+                        kind: format!("h{level}"),
+                        start_byte: offset,
+                        end_byte: offset + raw.len(),
+                        start_line: idx + 1,
+                        end_line: idx + 1,
+                        signature: clip_sig(trimmed),
+                    });
+                }
             }
         }
-    }
-    let total = lines.len();
-    let mut out = Vec::with_capacity(headings.len());
-    for (i, (line_no, level, title, sig)) in headings.iter().enumerate() {
-        let mut end_line = total;
-        for (next_line, next_level, _, _) in &headings[i + 1..] {
-            if next_level <= level {
-                end_line = next_line.saturating_sub(1).max(*line_no);
-                break;
-            }
+        offset += raw.len();
+        for &(_, index) in &open {
+            out[index].end_line = idx + 1;
+            out[index].end_byte = offset;
         }
-        let start_byte = starts[line_no - 1];
-        let end_byte = line_end_byte(source, &starts, end_line);
-        out.push(SymbolSpan {
-            name: title.clone(),
-            qualified_name: title.clone(),
-            kind: format!("h{level}"),
-            start_byte,
-            end_byte,
-            start_line: *line_no,
-            end_line,
-            signature: sig.clone(),
-        });
     }
     out
 }
 
-fn collect_json_spans(source: &str) -> Vec<SymbolSpan> {
-    let lines: Vec<&str> = source.lines().collect();
-    if lines.is_empty() {
-        return Vec::new();
-    }
-    let starts = line_starts_table(source);
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut esc = false;
-    let mut keys: Vec<(usize, String, String)> = Vec::new();
+#[derive(Default)]
+struct JsonDepth {
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+}
 
-    for (idx, line) in lines.iter().enumerate() {
-        let start_depth = depth;
-        let trimmed = line.trim();
-        if start_depth == 1
-            && let Some(after_q) = trimmed.strip_prefix('"')
-            && let Some(end_q) = after_q.find('"')
-            && after_q[end_q + 1..].trim_start().starts_with(':')
-        {
-            let key = &after_q[..end_q];
-            if !key.is_empty() {
-                keys.push((idx + 1, key.to_string(), clip_sig(trimmed)));
-            }
-        }
+impl JsonDepth {
+    fn key<'a>(&mut self, line: &'a str) -> Option<&'a str> {
+        let top_level = self.depth == 1;
         for b in line.bytes() {
-            if in_str {
-                if esc {
-                    esc = false;
-                } else if b == b'\\' {
-                    esc = true;
-                } else if b == b'"' {
-                    in_str = false;
-                }
-                continue;
-            }
             match b {
-                b'"' => in_str = true,
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => depth = (depth - 1).max(0),
+                _ if self.escaped => self.escaped = false,
+                b'\\' if self.quoted => self.escaped = true,
+                b'"' => self.quoted = !self.quoted,
+                b'{' | b'[' if !self.quoted => self.depth += 1,
+                b'}' | b']' if !self.quoted => self.depth = self.depth.saturating_sub(1),
                 _ => {}
             }
         }
+        if !top_level {
+            return None;
+        }
+        let (key, rest) = line.trim_start().strip_prefix('"')?.split_once('"')?;
+        (!key.is_empty() && rest.trim_start().starts_with(':')).then_some(key)
     }
-    let total = lines.len();
-    let mut out = Vec::with_capacity(keys.len());
-    for (i, (line_no, key, sig)) in keys.iter().enumerate() {
-        let end_line = keys
-            .get(i + 1)
-            .map_or(total, |(nl, _, _)| nl.saturating_sub(1).max(*line_no));
-        out.push(SymbolSpan {
-            name: key.clone(),
-            qualified_name: key.clone(),
-            kind: "key".to_string(),
-            start_byte: starts[line_no - 1],
-            end_byte: line_end_byte(source, &starts, end_line),
-            start_line: *line_no,
-            end_line,
-            signature: sig.clone(),
-        });
-    }
-    out
 }
 
-fn collect_toml_spans(source: &str) -> Vec<SymbolSpan> {
-    let lines: Vec<&str> = source.lines().collect();
-    if lines.is_empty() {
-        return Vec::new();
-    }
-    let starts = line_starts_table(source);
-    let mut sections: Vec<(usize, String, String, String)> = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("[[")
-            && let Some(end) = rest.find("]]")
-        {
-            let name = rest[..end].trim();
-            if !name.is_empty() {
-                sections.push((
-                    idx + 1,
-                    name.to_string(),
-                    "array_table".into(),
-                    clip_sig(trimmed),
-                ));
-            }
-        } else if let Some(rest) = trimmed.strip_prefix('[')
-            && let Some(end) = rest.find(']')
-        {
-            let name = rest[..end].trim();
-            if !name.is_empty() {
-                sections.push((idx + 1, name.to_string(), "table".into(), clip_sig(trimmed)));
-            }
-        } else if sections.is_empty()
-            && let Some((k, _)) = trimmed.split_once('=')
-        {
-            let key = k.trim().trim_matches(['"', '\'']);
-            if !key.is_empty() {
-                sections.push((idx + 1, key.to_string(), "key".into(), clip_sig(trimmed)));
-            }
-        }
-    }
-    let total = lines.len();
-    let mut out = Vec::with_capacity(sections.len());
-    for (i, (line_no, name, kind, sig)) in sections.iter().enumerate() {
-        let end_line = if kind == "key" {
-            *line_no
+fn toml_item(line: &str, first: bool) -> Option<(&'static str, &str)> {
+    let (kind, name) =
+        if let Some((name, _)) = line.strip_prefix("[[").and_then(|s| s.split_once("]]")) {
+            ("array_table", name.trim())
+        } else if let Some((name, _)) = line.strip_prefix('[').and_then(|s| s.split_once(']')) {
+            ("table", name.trim())
+        } else if first && !line.starts_with('#') {
+            (
+                "key",
+                line.split_once('=')?.0.trim().trim_matches(['"', '\'']),
+            )
         } else {
-            sections
-                .get(i + 1)
-                .map_or(total, |(nl, _, _, _)| nl.saturating_sub(1).max(*line_no))
+            return None;
         };
-        out.push(SymbolSpan {
-            name: name.clone(),
-            qualified_name: name.clone(),
-            kind: kind.clone(),
-            start_byte: starts[line_no - 1],
-            end_byte: line_end_byte(source, &starts, end_line),
-            start_line: *line_no,
-            end_line,
-            signature: sig.clone(),
-        });
-    }
-    out
+    (!name.is_empty()).then_some((kind, name))
 }
 
-fn collect_yaml_spans(source: &str) -> Vec<SymbolSpan> {
-    let lines: Vec<&str> = source.lines().collect();
-    if lines.is_empty() {
-        return Vec::new();
+fn yaml_key(line: &str) -> Option<&str> {
+    if line.starts_with([' ', '\t', '#', '-', '.']) {
+        return None;
     }
-    let starts = line_starts_table(source);
-    let mut keys: Vec<(usize, String, String)> = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if line.is_empty()
-            || line.starts_with([' ', '\t', '#', '-', '.'])
-            || line.starts_with("---")
-        {
-            continue;
-        }
-        if let Some((k, _)) = line.split_once(':') {
-            let key = k.trim().trim_matches(['"', '\'']);
-            if !key.is_empty() && !key.contains(' ') {
-                keys.push((idx + 1, key.to_string(), clip_sig(line)));
-            }
-        }
-    }
-    let total = lines.len();
-    let mut out = Vec::with_capacity(keys.len());
-    for (i, (line_no, key, sig)) in keys.iter().enumerate() {
-        let end_line = keys
-            .get(i + 1)
-            .map_or(total, |(nl, _, _)| nl.saturating_sub(1).max(*line_no));
-        out.push(SymbolSpan {
-            name: key.clone(),
-            qualified_name: key.clone(),
-            kind: "key".to_string(),
-            start_byte: starts[line_no - 1],
-            end_byte: line_end_byte(source, &starts, end_line),
-            start_line: *line_no,
-            end_line,
-            signature: sig.clone(),
-        });
-    }
-    out
+    let key = line.split_once(':')?.0.trim().trim_matches(['"', '\'']);
+    (!key.is_empty() && !key.contains(' ')).then_some(key)
 }
 
-fn collect_sql_spans(source: &str) -> Vec<SymbolSpan> {
-    let lines: Vec<&str> = source.lines().collect();
-    if lines.is_empty() {
-        return Vec::new();
+fn sql_declaration(line: &str) -> Option<(&'static str, &str)> {
+    if !line
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("CREATE "))
+        && !line
+            .get(..12)
+            .is_some_and(|s| s.eq_ignore_ascii_case("ALTER TABLE "))
+    {
+        return None;
     }
-    let starts = line_starts_table(source);
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let trimmed = lines[i].trim();
-        let upper = trimmed.to_ascii_uppercase();
-        if upper.starts_with("CREATE ") || upper.starts_with("ALTER TABLE ") {
-            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-            let mut kind_str = "stmt";
-            let mut name = None;
-            let mut ti = 1usize;
-            while ti < tokens.len() {
-                let tu = tokens[ti].to_ascii_uppercase();
-                if matches!(
-                    tu.as_str(),
-                    "OR" | "REPLACE"
-                        | "TEMP"
-                        | "TEMPORARY"
-                        | "UNIQUE"
-                        | "MATERIALIZED"
-                        | "RECURSIVE"
-                ) {
-                    ti += 1;
-                    continue;
-                }
-                if matches!(
-                    tu.as_str(),
-                    "TABLE" | "VIEW" | "FUNCTION" | "PROCEDURE" | "INDEX" | "TYPE" | "TRIGGER"
-                ) {
-                    kind_str = match tu.as_str() {
-                        "TABLE" => "table",
-                        "VIEW" => "view",
-                        "FUNCTION" => "function",
-                        "PROCEDURE" => "procedure",
-                        "INDEX" => "index",
-                        "TYPE" => "type",
-                        "TRIGGER" => "trigger",
-                        _ => "stmt",
-                    };
-                    ti += 1;
-                    if ti + 2 < tokens.len()
-                        && tokens[ti].eq_ignore_ascii_case("IF")
-                        && tokens[ti + 1].eq_ignore_ascii_case("NOT")
-                        && tokens[ti + 2].eq_ignore_ascii_case("EXISTS")
-                    {
-                        ti += 3;
-                    } else if ti < tokens.len() && tokens[ti].eq_ignore_ascii_case("CONCURRENTLY") {
-                        ti += 1;
-                    }
-                    if let Some(raw_name) = tokens.get(ti) {
-                        let cleaned = raw_name
-                            .split('(')
-                            .next()
-                            .unwrap_or(raw_name)
-                            .trim_matches(['"', '`', '[', ']', ';'])
-                            .to_string();
-                        if !cleaned.is_empty() {
-                            name = Some(cleaned);
-                        }
-                    }
-                    break;
-                }
-                break;
-            }
-            if let Some(sym_name) = name {
-                let start_line = i + 1;
-                let mut end_idx = i;
-                while end_idx < lines.len() {
-                    if lines[end_idx].contains(';') {
-                        break;
-                    }
-                    end_idx += 1;
-                }
-                let end_line = (end_idx + 1).min(lines.len());
-                let bare = sym_name.rsplit('.').next().unwrap_or(&sym_name).to_string();
-                out.push(SymbolSpan {
-                    name: bare,
-                    qualified_name: sym_name,
-                    kind: kind_str.to_string(),
-                    start_byte: starts[start_line - 1],
-                    end_byte: line_end_byte(source, &starts, end_line),
-                    start_line,
-                    end_line,
-                    signature: clip_sig(trimmed),
-                });
-                i = end_line;
+    let mut tokens = line.split_whitespace().skip(1);
+    let kind = loop {
+        match tokens.next()?.to_ascii_uppercase().as_str() {
+            "OR" | "REPLACE" | "TEMP" | "TEMPORARY" | "UNIQUE" | "MATERIALIZED" | "RECURSIVE" => {
                 continue;
             }
+            "TABLE" => break "table",
+            "VIEW" => break "view",
+            "FUNCTION" => break "function",
+            "PROCEDURE" => break "procedure",
+            "INDEX" => break "index",
+            "TYPE" => break "type",
+            "TRIGGER" => break "trigger",
+            _ => return None,
         }
-        i += 1;
+    };
+    let mut name = tokens.next()?;
+    if name.eq_ignore_ascii_case("CONCURRENTLY")
+        || (name.eq_ignore_ascii_case("IF")
+            && tokens.next().is_some_and(|t| t.eq_ignore_ascii_case("NOT"))
+            && tokens
+                .next()
+                .is_some_and(|t| t.eq_ignore_ascii_case("EXISTS")))
+    {
+        name = tokens.next()?;
     }
-    out
+    let name = name
+        .split('(')
+        .next()?
+        .trim_matches(['"', '`', '[', ']', ';']);
+    (!name.is_empty()).then_some((kind, name))
 }
 
-fn first_line_signature(source: &str, node: Node<'_>) -> String {
+pub(crate) fn declaration_line<'a>(source: &'a str, node: Node<'_>) -> &'a str {
     let decl_start = node
         .named_child(0)
         .filter(|c| matches!(c.kind(), "annotations" | "attribute_list"))
@@ -1128,420 +989,231 @@ fn first_line_signature(source: &str, node: Node<'_>) -> String {
         Some(nl) => &slice[..nl],
         None => slice,
     };
-    let first = raw_first.trim();
-    if first.len() > 120 {
-        let mut end = 120;
-        while end > 0 && !first.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &first[..end])
-    } else {
-        first.to_string()
-    }
+    raw_first.trim()
+}
+
+fn first_line_signature(source: &str, node: Node<'_>) -> String {
+    clip_sig(declaration_line(source, node))
 }
 
 fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     &source[node.start_byte()..node.end_byte()]
 }
 
-fn child_by_field_text(node: Node<'_>, field: &str, source: &str) -> Option<String> {
-    node.child_by_field_name(field)
-        .map(|n| node_text(n, source).trim().to_string())
+pub(crate) fn c_declarator_name<'a>(mut node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    loop {
+        if matches!(
+            node.kind(),
+            "identifier"
+                | "field_identifier"
+                | "type_identifier"
+                | "destructor_name"
+                | "qualified_identifier"
+        ) {
+            let name = node_text(node, source).trim();
+            return (!name.is_empty()).then_some(name);
+        }
+        node = node.child_by_field_name("declarator").or_else(|| {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor).find(|child| {
+                matches!(
+                    child.kind(),
+                    "identifier"
+                        | "field_identifier"
+                        | "qualified_identifier"
+                        | "function_declarator"
+                        | "pointer_declarator"
+                        | "reference_declarator"
+                )
+            })
+        })?;
+    }
 }
 
-fn find_first_child_kind<'a>(node: Node<'a>, kinds: &[&str]) -> Option<Node<'a>> {
+pub(crate) fn c_parameter_list(declarator: Node<'_>) -> Option<Node<'_>> {
+    let mut stack = vec![declarator];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "parameter_list" {
+            return Some(node);
+        }
+        stack.extend(node.named_children(&mut node.walk()));
+    }
+    None
+}
+
+pub(crate) fn gdscript_symbol_kind(node: Node<'_>) -> Option<&'static str> {
+    Some(match node.kind() {
+        "function_definition" | "constructor_definition" => "func",
+        "class_definition" => "class",
+        "class_name_statement" => "class_name",
+        "signal_statement" => "signal",
+        "enum_definition" => "enum",
+        "const_statement" => "const",
+        "variable_statement" => "var",
+        _ => return None,
+    })
+}
+
+pub(crate) fn gdscript_symbol_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    if node.kind() == "constructor_definition" {
+        return Some("_init");
+    }
     let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .find(|&child| kinds.contains(&child.kind()))
-}
-
-fn extract_c_declarator_name(node: Node<'_>, source: &str) -> Option<String> {
-    let mut cur = node;
-    for _ in 0..8 {
-        match cur.kind() {
-            "identifier" | "field_identifier" | "type_identifier" | "destructor_name" => {
-                return Some(node_text(cur, source).trim().to_string());
-            }
-            "qualified_identifier" => {
-                return Some(node_text(cur, source).trim().to_string());
-            }
-            _ => {
-                if let Some(next) = cur.child_by_field_name("declarator") {
-                    cur = next;
-                } else if let Some(next) = find_first_child_kind(
-                    cur,
-                    &[
-                        "identifier",
-                        "field_identifier",
-                        "qualified_identifier",
-                        "function_declarator",
-                        "pointer_declarator",
-                    ],
-                ) {
-                    cur = next;
-                } else {
-                    return None;
-                }
-            }
-        }
-    }
-    None
-}
-
-fn extract_gdscript_symbol_name(node: Node<'_>, source: &str) -> Option<String> {
-    if let Some(name) = child_by_field_text(node, "name", source)
-        && !name.is_empty()
-    {
-        return Some(name);
-    }
-    let mut c = node.walk();
-    for ch in node.named_children(&mut c) {
-        if matches!(ch.kind(), "name" | "identifier") {
-            let s = node_text(ch, source).trim();
-            if !s.is_empty() {
-                return Some(s.to_string());
-            }
-        }
-    }
-    None
+    node.child_by_field_name("name")
+        .into_iter()
+        .chain(
+            node.named_children(&mut cursor)
+                .filter(|ch| matches!(ch.kind(), "name" | "identifier")),
+        )
+        .map(|child| node_text(child, source).trim())
+        .find(|name| !name.is_empty())
 }
 
 fn is_gdscript_class_scope_member(node: Node<'_>) -> bool {
     node.parent().is_some_and(|p| {
         matches!(p.kind(), "source" | "class_body")
-            || (p.kind() == "body"
-                && p.parent().is_some_and(|gp| gp.kind() == "class_definition"))
+            || (p.kind() == "body" && p.parent().is_some_and(|gp| gp.kind() == "class_definition"))
     })
 }
 
-fn classify_symbol(
-    node: Node<'_>,
-    grammar: GrammarId,
-    source: &str,
-) -> Option<(String, String, Option<String>)> {
-    let kind = node.kind();
-    match grammar {
-        GrammarId::Rust => match kind {
-            "function_item" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "fn".into(), None))
-            }
-            "struct_item" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "struct".into(), None))
-            }
-            "enum_item" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "enum".into(), None))
-            }
-            "trait_item" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name.clone(), "trait".into(), Some(name)))
-            }
-            "impl_item" => {
-                let ty = child_by_field_text(node, "type", source)?;
-                let trait_prefix = child_by_field_text(node, "trait", source);
-                let label = match trait_prefix {
-                    Some(tr) => format!("{tr} for {ty}"),
-                    None => ty.clone(),
-                };
-                Some((label, "impl".into(), Some(ty)))
-            }
-            "mod_item" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name.clone(), "mod".into(), Some(name)))
-            }
-            "const_item" | "static_item" | "type_item" => {
-                let name = child_by_field_text(node, "name", source)?;
-                let k = kind.trim_end_matches("_item");
-                Some((name, k.into(), None))
-            }
-            _ => None,
-        },
-        GrammarId::TypeScript | GrammarId::Tsx | GrammarId::JavaScript => match kind {
-            "function_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "function".into(), None))
-            }
-            "class_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name.clone(), "class".into(), Some(name)))
-            }
-            "interface_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "interface".into(), None))
-            }
-            "type_alias_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "type".into(), None))
-            }
-            "enum_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "enum".into(), None))
-            }
-            "method_definition" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "method".into(), None))
-            }
-            "variable_declarator" => {
-                // Capture arrow functions / function expressions assigned to const/let/var
-                let val = node.child_by_field_name("value")?;
-                if matches!(
-                    val.kind(),
-                    "arrow_function" | "function_expression" | "function"
-                ) {
-                    let name = child_by_field_text(node, "name", source)?;
-                    Some((name, "function".into(), None))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        },
-        GrammarId::Python => match kind {
-            "function_definition" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "def".into(), None))
-            }
-            "class_definition" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name.clone(), "class".into(), Some(name)))
-            }
-            _ => None,
-        },
-        GrammarId::Go => match kind {
-            "function_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "func".into(), None))
-            }
-            "method_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "method".into(), None))
-            }
-            "type_spec" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "type".into(), None))
-            }
-            _ => None,
-        },
-        GrammarId::Java => match kind {
-            "class_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name.clone(), "class".into(), Some(name)))
-            }
-            "interface_declaration" | "annotation_type_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name.clone(), "interface".into(), Some(name)))
-            }
-            "enum_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name.clone(), "enum".into(), Some(name)))
-            }
-            "record_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name.clone(), "record".into(), Some(name)))
-            }
-            "method_declaration" | "constructor_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "method".into(), None))
-            }
-            _ => None,
-        },
-        GrammarId::C | GrammarId::Cpp => match kind {
-            "function_definition" => {
-                let decl = node.child_by_field_name("declarator")?;
-                let name = extract_c_declarator_name(decl, source)?;
-                Some((name, "function".into(), None))
-            }
-            "struct_specifier" | "class_specifier" => {
-                // Only record definitions with a body
-                node.child_by_field_name("body")?;
-                let name = child_by_field_text(node, "name", source)?;
-                let k = if kind.starts_with("class") {
-                    "class"
-                } else {
-                    "struct"
-                };
-                Some((name.clone(), k.into(), Some(name)))
-            }
-            _ => None,
-        },
-        GrammarId::Bash => match kind {
-            "function_definition" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "function".into(), None))
-            }
-            _ => None,
-        },
-        GrammarId::Gdscript => match kind {
-            "function_definition" => {
-                let name = extract_gdscript_symbol_name(node, source)?;
-                Some((name, "func".into(), None))
-            }
-            "constructor_definition" => Some(("_init".into(), "func".into(), None)),
-            "class_definition" => {
-                let name = extract_gdscript_symbol_name(node, source)?;
-                Some((name.clone(), "class".into(), Some(name)))
-            }
-            "class_name_statement" => {
-                let name = extract_gdscript_symbol_name(node, source)?;
-                Some((name, "class_name".into(), None))
-            }
-            "signal_statement" => {
-                let name = extract_gdscript_symbol_name(node, source)?;
-                Some((name, "signal".into(), None))
-            }
-            "enum_definition" => {
-                let name = extract_gdscript_symbol_name(node, source)?;
-                Some((name, "enum".into(), None))
-            }
-            "const_statement" => {
-                if !is_gdscript_class_scope_member(node) {
-                    return None;
-                }
-                let name = extract_gdscript_symbol_name(node, source)?;
-                Some((name, "const".into(), None))
-            }
-            "variable_statement" => {
-                if !is_gdscript_class_scope_member(node) {
-                    return None;
-                }
-                let name = extract_gdscript_symbol_name(node, source)?;
-                Some((name, "var".into(), None))
-            }
-            _ => None,
-        },
-        GrammarId::Php => match kind {
-            "class_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name.clone(), "class".into(), Some(name)))
-            }
-            "interface_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name.clone(), "interface".into(), Some(name)))
-            }
-            "trait_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name.clone(), "trait".into(), Some(name)))
-            }
-            "enum_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name.clone(), "enum".into(), Some(name)))
-            }
-            "function_definition" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "function".into(), None))
-            }
-            "method_declaration" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "method".into(), None))
-            }
-            "enum_case" => {
-                let name = child_by_field_text(node, "name", source)?;
-                Some((name, "case".into(), None))
-            }
-            "const_declaration" => {
-                let mut c = node.walk();
-                let mut elems = node
-                    .named_children(&mut c)
-                    .filter(|ch| ch.kind() == "const_element");
-                let first = elems.next()?;
-                if elems.next().is_some() {
-                    return None;
-                }
-                let mut ec = first.walk();
-                let name_node = first.named_children(&mut ec).find(|ch| ch.kind() == "name")?;
-                let name = node_text(name_node, source).trim();
-                (!name.is_empty()).then(|| (name.to_string(), "const".into(), None))
-            }
-            "const_element" => {
-                let parent = node.parent().filter(|p| p.kind() == "const_declaration")?;
-                let mut c = parent.walk();
-                let count = parent
-                    .named_children(&mut c)
-                    .filter(|ch| ch.kind() == "const_element")
-                    .count();
-                if count <= 1 {
-                    return None;
-                }
-                let mut ec = node.walk();
-                let name_node = node.named_children(&mut ec).find(|ch| ch.kind() == "name")?;
-                let name = node_text(name_node, source).trim();
-                (!name.is_empty()).then(|| (name.to_string(), "const".into(), None))
-            }
-            "property_declaration" => {
-                let mut c = node.walk();
-                let mut elems = node
-                    .named_children(&mut c)
-                    .filter(|ch| ch.kind() == "property_element");
-                let first = elems.next()?;
-                if elems.next().is_some() {
-                    return None;
-                }
-                let var = first.child_by_field_name("name")?;
-                let name = node_text(var, source).trim().trim_start_matches('$');
-                (!name.is_empty()).then(|| (name.to_string(), "property".into(), None))
-            }
-            "property_element" => {
-                let parent = node.parent().filter(|p| p.kind() == "property_declaration")?;
-                let mut c = parent.walk();
-                let count = parent
-                    .named_children(&mut c)
-                    .filter(|ch| ch.kind() == "property_element")
-                    .count();
-                if count <= 1 {
-                    return None;
-                }
-                let var = node.child_by_field_name("name")?;
-                let name = node_text(var, source).trim().trim_start_matches('$');
-                (!name.is_empty()).then(|| (name.to_string(), "property".into(), None))
-            }
-            _ => None,
-        },
-        GrammarId::Vue
-        | GrammarId::Svelte
-        | GrammarId::CSharp
-        | GrammarId::Kotlin
-        | GrammarId::Swift
-        | GrammarId::Ruby
-        | GrammarId::Markdown
-        | GrammarId::Json
-        | GrammarId::Yaml
-        | GrammarId::Toml
-        | GrammarId::Sql
-        | GrammarId::PlainText => None,
+// A single property or constant uses the entire declaration span. When the
+// declaration is shared, use the span of each element. Two elements suffice
+// to distinguish these cases, regardless of the total number of siblings.
+fn php_member_name<'a>(node: Node<'_>, source: &'a str, kind: &str) -> Option<&'a str> {
+    let (declaration, element) = if kind == "const" {
+        ("const_declaration", "const_element")
+    } else {
+        ("property_declaration", "property_element")
+    };
+    let whole = node.kind() == declaration;
+    let parent = if whole {
+        node
+    } else {
+        node.parent().filter(|p| p.kind() == declaration)?
+    };
+    let mut cursor = parent.walk();
+    let mut elements = parent
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == element);
+    let first = elements.next()?;
+    if whole != elements.next().is_none() {
+        return None;
     }
+    let item = if whole { first } else { node };
+    let name = if kind == "const" {
+        let ident = item
+            .named_children(&mut item.walk())
+            .find(|child| child.kind() == "name")?;
+        node_text(ident, source).trim()
+    } else {
+        node_text(item.child_by_field_name("name")?, source)
+            .trim()
+            .trim_start_matches('$')
+    };
+    (!name.is_empty()).then_some(name)
 }
 
-fn push_symbol(
+fn push_symbol<'a>(
     node: Node<'_>,
     grammar: GrammarId,
-    source: &str,
+    source: &'a str,
     scope: Option<&str>,
     out: &mut Vec<SymbolSpan>,
-) -> Option<String> {
-    let (name, kind, child_scope) = classify_symbol(node, grammar, source)?;
-    let explicit_parent = if grammar == GrammarId::Go && node.kind() == "method_declaration" {
+) -> Option<&'a str> {
+    use GrammarId::*;
+    let (kind, opens_scope) = match (grammar, node.kind()) {
+        (Rust, "function_item") => ("fn", false),
+        (Rust, "struct_item") => ("struct", false),
+        (Rust, "enum_item") => ("enum", false),
+        (Rust, "trait_item") | (Php, "trait_declaration") => ("trait", true),
+        (Rust, "impl_item") => ("impl", true),
+        (Rust, "mod_item") => ("mod", true),
+        (Rust, "const_item" | "static_item" | "type_item") => {
+            (node.kind().trim_end_matches("_item"), false)
+        }
+
+        (TypeScript | Tsx | JavaScript, "function_declaration") => ("function", false),
+        (TypeScript | Tsx | JavaScript, "variable_declarator")
+            if matches!(
+                node.child_by_field_name("value")?.kind(),
+                "arrow_function" | "function_expression" | "function"
+            ) =>
+        {
+            ("function", false)
+        }
+        (TypeScript | Tsx | JavaScript, "interface_declaration") => ("interface", false),
+        (TypeScript | Tsx | JavaScript, "type_alias_declaration") | (Go, "type_spec") => {
+            ("type", false)
+        }
+        (TypeScript | Tsx | JavaScript, "enum_declaration") => ("enum", false),
+        (TypeScript | Tsx | JavaScript, "method_definition")
+        | (Go | Java | Php, "method_declaration")
+        | (Java, "constructor_declaration") => ("method", false),
+
+        (TypeScript | Tsx | JavaScript | Java | Php, "class_declaration")
+        | (Python, "class_definition") => ("class", true),
+        (Java | Php, "interface_declaration") | (Java, "annotation_type_declaration") => {
+            ("interface", true)
+        }
+        (Java | Php, "enum_declaration") => ("enum", true),
+        (Java, "record_declaration") => ("record", true),
+        (Python, "function_definition") => ("def", false),
+        (Go, "function_declaration") => ("func", false),
+        (C | Cpp | Bash | Php, "function_definition") => ("function", false),
+        (C | Cpp, "struct_specifier" | "class_specifier") => {
+            node.child_by_field_name("body")?;
+            (node.kind().trim_end_matches("_specifier"), true)
+        }
+
+        (Gdscript, _) => {
+            let kind = gdscript_symbol_kind(node)?;
+            if matches!(kind, "const" | "var") && !is_gdscript_class_scope_member(node) {
+                return None;
+            }
+            (kind, kind == "class")
+        }
+
+        (Php, "enum_case") => ("case", false),
+        (Php, "const_declaration" | "const_element") => ("const", false),
+        (Php, "property_declaration" | "property_element") => ("property", false),
+        _ => return None,
+    };
+    let short = match (grammar, kind) {
+        (Rust, "impl") => node_text(node.child_by_field_name("type")?, source).trim(),
+        (C | Cpp, "function") => {
+            c_declarator_name(node.child_by_field_name("declarator")?, source)?
+        }
+        (Gdscript, _) => gdscript_symbol_name(node, source)?,
+        (Php, "property" | "const") => php_member_name(node, source, kind)?,
+        _ => node_text(node.child_by_field_name("name")?, source).trim(),
+    };
+    let name = if kind == "impl"
+        && let Some(tr) = node.child_by_field_name("trait")
+    {
+        format!("{} for {short}", node_text(tr, source).trim())
+    } else {
+        short.to_owned()
+    };
+    let receiver = if grammar == Go && kind == "method" {
         extract_go_receiver_type(node, source)
     } else {
         None
     };
-    let parent_scope = explicit_parent.as_deref().or(scope);
-    let qualified_name = match parent_scope {
+    let qualified_name = match receiver.as_deref().or(scope) {
         Some(parent) if kind != "impl" => format!("{parent}::{name}"),
         _ => name.clone(),
     };
     out.push(SymbolSpan {
         name,
         qualified_name,
-        kind,
+        kind: kind.into(),
         start_byte: node.start_byte(),
         end_byte: node.end_byte(),
         start_line: node.start_position().row + 1,
         end_line: node.end_position().row + 1,
         signature: first_line_signature(source, node),
     });
-    child_scope
+    opens_scope.then_some(short)
 }
 
 #[cfg(test)]
@@ -1687,7 +1359,10 @@ class Stats:
             .iter()
             .map(|s| (s.name.as_str(), s.kind.as_str()))
             .collect();
-        assert!(names.contains(&("PlayerController", "class_name")), "{names:?}");
+        assert!(
+            names.contains(&("PlayerController", "class_name")),
+            "{names:?}"
+        );
         assert!(names.contains(&("BulletScene", "const")), "{names:?}");
         assert!(names.contains(&("health_changed", "signal")), "{names:?}");
         assert!(names.contains(&("State", "enum")), "{names:?}");
@@ -1699,18 +1374,25 @@ class Stats:
         assert!(names.contains(&("Stats::level", "var")), "{names:?}");
         assert!(names.contains(&("Stats::next_xp", "func")), "{names:?}");
         assert!(
-            !out.symbols.iter().any(|s| s.name.contains("local_only") || s.name.contains("step") || s.name.contains("base")),
+            !out.symbols.iter().any(|s| s.name.contains("local_only")
+                || s.name.contains("step")
+                || s.name.contains("base")),
             "function-local vars must not pollute file outline: {names:?}"
         );
 
-        let sync_sym = out.symbols.iter().find(|s| s.name == "sync_motion").unwrap();
+        let sync_sym = out
+            .symbols
+            .iter()
+            .find(|s| s.name == "sync_motion")
+            .unwrap();
         assert!(
             sync_sym.signature.starts_with("func sync_motion("),
             "multiline @rpc annotation must not hide func signature, got: {}",
             sync_sym.signature
         );
 
-        let imp = find_import_block_span(GrammarId::Gdscript, gd_src).expect("gdscript header span");
+        let imp =
+            find_import_block_span(GrammarId::Gdscript, gd_src).expect("gdscript header span");
         assert_eq!(imp.start_line, 1);
         assert_eq!(imp.end_line, 5);
     }
@@ -1771,7 +1453,10 @@ function boot_http(): void {}
         assert!(names.contains(&("Auditable", "trait")), "{names:?}");
         assert!(names.contains(&("Auditable::audit", "method")), "{names:?}");
         assert!(names.contains(&("OrderStatus", "enum")), "{names:?}");
-        assert!(names.contains(&("OrderStatus::Pending", "case")), "{names:?}");
+        assert!(
+            names.contains(&("OrderStatus::Pending", "case")),
+            "{names:?}"
+        );
         assert!(names.contains(&("OrderStatus::Paid", "case")), "{names:?}");
         assert!(names.contains(&("OrderController", "class")), "{names:?}");
         assert!(
@@ -1803,7 +1488,8 @@ function boot_http(): void {}
         assert_eq!(imp.start_line, 7);
         assert_eq!(imp.end_line, 9);
 
-        let braced = "<?php\nnamespace App {\n    use Foo\\Bar;\n    use Foo\\Baz;\n    class X {}\n}\n";
+        let braced =
+            "<?php\nnamespace App {\n    use Foo\\Bar;\n    use Foo\\Baz;\n    class X {}\n}\n";
         let braced_imp =
             find_import_block_span(GrammarId::Php, braced).expect("braced namespace import block");
         assert_eq!(braced_imp.start_line, 3);

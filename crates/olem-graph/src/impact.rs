@@ -1,14 +1,17 @@
+use crate::semantic_ts::{TS_EXTENSIONS, is_ts_source_file};
 use anyhow::Result;
 use olem_proto::impact_query::{
-    SymbolQueries, first_hop, matching_trait_edges, normalized_targets, path_in_scope, second_hop_edges,
+    SymbolQueries, first_hop, matching_trait_edges, normalized_targets, path_in_scope,
+    second_hop_edges,
 };
+use olem_proto::proc_exec::{JavaRunner, quote_shell_arg};
 use olem_proto::{
     CsrSemanticGraph, DecodedFile, EdgeKind, EdgeSource, ExportedSymbolSig, GrammarId,
     ImpactResponse, SemanticEdge, SemanticIndexSnapshot, SuggestedCheck, norm_rel_path,
-    symbol_tail_name,
+    norm_rel_path_cow, symbol_tail_name,
 };
 use rayon::prelude::*;
-use std::borrow::{Borrow, Cow};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -16,13 +19,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::cochange::compute_cochanges;
-use crate::search::{collect_walk_files_cached, load_cached_search_text};
+use crate::search::{WalkedFileEntry, collect_walk_files_cached, try_load_search_text};
 use crate::semantic_rust::diff_exported_signatures_matching;
 use crate::slice::backward_slice;
 
-pub struct ImpactInput<'a> {
+pub struct ImpactInput<'a, S = SemanticIndexSnapshot> {
     pub worktree_root: &'a Path,
-    pub snapshots: &'a [SemanticIndexSnapshot],
+    pub snapshots: &'a [S],
     pub prev_exports: &'a [ExportedSymbolSig],
     pub symbols: &'a [String],
     pub paths: &'a [String],
@@ -30,109 +33,67 @@ pub struct ImpactInput<'a> {
     pub var: Option<&'a str>,
 }
 
-fn norm_path_cow(p: &str) -> Cow<'_, str> {
-    if !p.contains('\\') && !p.starts_with("./") {
-        Cow::Borrowed(p)
-    } else {
-        Cow::Owned(norm_rel_path(p))
-    }
-}
-
-#[inline]
-fn ends_with_ci(s: &str, suffix_lower: &str) -> bool {
-    s.len() >= suffix_lower.len()
-        && s.as_bytes()[s.len() - suffix_lower.len()..]
-            .eq_ignore_ascii_case(suffix_lower.as_bytes())
-}
-
-#[inline]
-fn starts_with_ci(s: &str, prefix_lower: &str) -> bool {
-    s.len() >= prefix_lower.len()
-        && s.as_bytes()[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower.as_bytes())
-}
-
-#[inline]
-fn contains_ci(s: &str, needle_lower: &str) -> bool {
-    let sb = s.as_bytes();
-    let nb = needle_lower.as_bytes();
-    if nb.is_empty() {
+fn is_test_path(rel: &str) -> bool {
+    let lower = crate::map::lowercase(rel);
+    if rel.ends_with("IT.java") || lower.ends_with(".spec.tsx") {
         return true;
     }
-    if sb.len() < nb.len() {
-        return false;
+    if !lower.contains("test") {
+        return crate::map::is_spec_file(&lower);
     }
-    sb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
-}
-
-fn is_test_path(rel: &str) -> bool {
-    let basename = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
-    let is_java_test = starts_with_ci(rel, "src/test/")
-        || contains_ci(rel, "/src/test/")
-        || basename.ends_with("Test.java")
-        || basename.ends_with("Tests.java")
-        || basename.ends_with("IT.java")
-        || (basename.starts_with("Test") && basename.ends_with(".java"));
-    let is_py_test = ends_with_ci(rel, "_test.py")
-        || (starts_with_ci(basename, "test_") && ends_with_ci(basename, ".py"));
-    let is_gd_test = ends_with_ci(rel, "_test.gd")
-        || ((starts_with_ci(basename, "test_")
-            || starts_with_ci(rel, "test/")
-            || contains_ci(rel, "/test/"))
-            && ends_with_ci(basename, ".gd"));
-    let is_cpp_test = ends_with_ci(rel, "_test.c")
-        || ends_with_ci(rel, "_test.cc")
-        || ends_with_ci(rel, "_test.cpp")
-        || ends_with_ci(rel, "_test.cxx")
-        || ends_with_ci(rel, "_unittest.cc")
-        || ends_with_ci(rel, "_unittest.cpp")
-        || (starts_with_ci(basename, "test_")
-            && (ends_with_ci(basename, ".c")
-                || ends_with_ci(basename, ".cc")
-                || ends_with_ci(basename, ".cpp")
-                || ends_with_ci(basename, ".cxx")));
-    starts_with_ci(rel, "tests/")
-        || contains_ci(rel, "/tests/")
-        || contains_ci(rel, "/__tests__/")
-        || ends_with_ci(rel, "_test.rs")
-        || ends_with_ci(rel, "_tests.rs")
-        || ends_with_ci(rel, ".test.ts")
-        || ends_with_ci(rel, ".test.tsx")
-        || ends_with_ci(rel, ".spec.ts")
-        || ends_with_ci(rel, ".spec.tsx")
-        || ends_with_ci(rel, ".test.js")
-        || ends_with_ci(rel, ".spec.js")
-        || ends_with_ci(rel, "_test.go")
-        || starts_with_ci(rel, "test_")
-        || is_java_test
-        || is_py_test
-        || is_gd_test
-        || is_cpp_test
+    if crate::map::has_test_marker(&lower)
+        || lower.starts_with("test_")
+        || lower.starts_with("src/test/")
+        || lower.contains("/src/test/")
+    {
+        return true;
+    }
+    let Some((stem, ext)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    let named_test = || {
+        stem.ends_with("_test")
+            || stem
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap()
+                .starts_with("test_")
+    };
+    match ext {
+        "java" => {
+            rel.ends_with("Test.java")
+                || rel.ends_with("Tests.java")
+                || (rel.ends_with(".java")
+                    && rel.rsplit(['/', '\\']).next().unwrap().starts_with("Test"))
+        }
+        "gd" => named_test() || lower.starts_with("test/") || lower.contains("/test/"),
+        "c" | "cxx" | "py" => named_test(),
+        "cc" | "cpp" => named_test() || stem.ends_with("_unittest"),
+        "go" => stem.ends_with("_test"),
+        _ => false,
+    }
 }
 
 fn is_schema_or_migration_path(rel: &str) -> bool {
-    ends_with_ci(rel, ".sql")
-        || ends_with_ci(rel, ".prisma")
-        || ends_with_ci(rel, ".proto")
-        || ends_with_ci(rel, ".graphql")
-        || contains_ci(rel, "migration")
-        || contains_ci(rel, "schema")
+    let path = crate::map::lowercase(rel);
+    [".sql", ".prisma", ".proto", ".graphql"]
+        .iter()
+        .any(|s| path.ends_with(s))
+        || path.contains("migration")
+        || path.contains("schema")
 }
 
 fn has_rust_inline_tests(abs_path: &Path) -> bool {
     olem_proto::read_regular_file(abs_path)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
-        .is_some_and(|text| {
-            text.contains("#[test]")
-                || text.contains("#[tokio::test]")
-                || text.contains("#[cfg(test)]")
-        })
+        .is_some_and(|text| !crate::search::rust_cfg_test_line_ranges(&text).is_empty())
 }
 
 fn discover_affected_tests(
     canon_root: &Path,
     touched_files: &BTreeSet<String>,
-    touched_symbols: &BTreeSet<String>,
+    touched_symbols: &BTreeSet<&str>,
     warnings: &mut Vec<String>,
 ) -> Vec<String> {
     let mut found: BTreeSet<String> = BTreeSet::new();
@@ -146,28 +107,18 @@ fn discover_affected_tests(
             rs_candidates.push(rel);
         }
     }
+    let inline = |&rel: &&String| {
+        has_rust_inline_tests(&canon_root.join(rel)).then(|| format!("{rel} (inline unit tests)"))
+    };
     if rs_candidates.len() >= 16 {
-        let inline_hits: Vec<String> = rs_candidates
-            .par_iter()
-            .filter_map(|rel| {
-                has_rust_inline_tests(&canon_root.join(rel))
-                    .then(|| format!("{rel} (inline unit tests)"))
-            })
-            .collect();
-        found.extend(inline_hits);
+        found.par_extend(rs_candidates.par_iter().filter_map(inline));
     } else {
-        for rel in rs_candidates {
-            if has_rust_inline_tests(&canon_root.join(rel)) {
-                found.insert(format!("{rel} (inline unit tests)"));
-            }
-        }
+        found.extend(rs_candidates.iter().filter_map(inline));
     }
 
-    // Build stems and search tokens for scanning test files
-    let mut needles: Vec<String> = touched_symbols
+    let mut needles: Vec<_> = touched_symbols
         .iter()
-        .filter(|s| s.len() >= 3)
-        .map(|s| symbol_tail_name(s).to_string())
+        .map(|s| symbol_tail_name(s))
         .filter(|s| s.len() >= 3)
         .collect();
     for f in touched_files {
@@ -175,7 +126,7 @@ fn discover_affected_tests(
             && stem.len() >= 3
             && !matches!(stem, "lib" | "mod" | "main" | "index")
         {
-            needles.push(stem.to_string());
+            needles.push(stem);
         }
     }
     needles.sort();
@@ -193,46 +144,38 @@ fn discover_affected_tests(
         }
     };
 
-    let trigram_cands: Option<Vec<(usize, u64)>> =
-        if walked.len() >= crate::trigram::TRIGRAM_MIN_FILES && needles.len() <= 64 {
-            let per_q: Vec<Vec<u32>> = needles
-                .iter()
-                .map(|n| {
-                    let mut out = Vec::new();
-                    crate::trigram::extract_literal_trigrams(n, true, &mut out);
-                    out
-                })
-                .collect();
-            if per_q.iter().all(|v| !v.is_empty()) {
-                crate::trigram::query_candidate_files(canon_root, &walked, &per_q, None)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-    let matching_test = |entry: &crate::search::WalkedFileEntry| {
-        let rel = norm_path_cow(&entry.rel_path);
+    let candidates =
+        crate::trigram::query_literal_files(canon_root, &walked, needles.iter().copied(), None);
+    let matching_test = |entry: &WalkedFileEntry| {
+        let rel = norm_rel_path_cow(&entry.rel_path);
         if !is_test_path(&rel) {
             return None;
         }
-        let text = load_cached_search_text(&entry.abs_path)?;
-        needles
-            .iter()
-            .any(|n| text.contains(n))
-            .then(|| rel.into_owned())
+        match try_load_search_text(&entry.abs_path) {
+            Ok(Some(text)) if needles.iter().any(|n| text.contains(n)) => {
+                Some(Ok(rel.into_owned()))
+            }
+            Err(err) => Some(Err(format!(
+                "affected test discovery incomplete: path={rel} error={err}"
+            ))),
+            _ => None,
+        }
     };
-    let matched_tests: Vec<_> = if let Some(cands) = trigram_cands {
-        cands
-            .par_iter()
-            .filter_map(|&(fi, _)| matching_test(&walked[fi]))
+    let matched: Vec<_> = if let Some(ids) = candidates {
+        ids.par_iter()
+            .filter_map(|&(idx, _)| matching_test(&walked[idx]))
             .collect()
     } else {
         walked.par_iter().filter_map(matching_test).collect()
     };
-    found.extend(matched_tests);
-
+    for result in matched {
+        match result {
+            Ok(path) => {
+                found.insert(path);
+            }
+            Err(err) => warnings.push(err),
+        }
+    }
     found.into_iter().collect()
 }
 
@@ -240,16 +183,7 @@ fn discover_affected_tests(
 /// candidates (trait/interface impls), Git historical co-change coupling, exported signature diffs,
 /// optional intra-procedural backward slice, affected tests, and structured `suggested_checks`.
 pub fn analyze_impact(input: ImpactInput<'_>) -> Result<ImpactResponse> {
-    analyze_impact_inner(
-        input.worktree_root,
-        input.snapshots,
-        input.prev_exports,
-        input.symbols,
-        input.paths,
-        input.line,
-        input.var,
-        None,
-    )
+    analyze_impact_inner(input, None)
 }
 
 /// Zero-copy shared-snapshot variant of `analyze_impact` for daemon in-memory semantic caches.
@@ -263,31 +197,32 @@ pub fn analyze_impact_shared(
     var: Option<&str>,
 ) -> Result<ImpactResponse> {
     analyze_impact_inner(
-        worktree_root,
-        snapshots,
-        prev_exports,
-        symbols,
-        paths,
-        line,
-        var,
+        ImpactInput {
+            worktree_root,
+            snapshots,
+            prev_exports,
+            symbols,
+            paths,
+            line,
+            var,
+        },
         None,
     )
 }
 
-/// Shared-snapshot variant that accepts a caller-owned CSR graph. Daemons can
-/// retain this graph between repeated impact requests and avoid rebuilding the
-/// integer arena and reverse indices on every call.
+/// Analyze a shared snapshot with the reverse indices built for that snapshot.
 pub fn analyze_impact_shared_with_csr(
-    worktree_root: &Path,
-    snapshots: &[Arc<SemanticIndexSnapshot>],
-    prev_exports: &[ExportedSymbolSig],
-    symbols: &[String],
-    paths: &[String],
-    line: Option<usize>,
-    var: Option<&str>,
+    input: ImpactInput<'_, Arc<SemanticIndexSnapshot>>,
     csr: &CsrSemanticGraph,
 ) -> Result<ImpactResponse> {
-    analyze_impact_inner(
+    analyze_impact_inner(input, Some(csr))
+}
+
+fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
+    input: ImpactInput<'_, S>,
+    cached_csr: Option<&CsrSemanticGraph>,
+) -> Result<ImpactResponse> {
+    let ImpactInput {
         worktree_root,
         snapshots,
         prev_exports,
@@ -295,37 +230,7 @@ pub fn analyze_impact_shared_with_csr(
         paths,
         line,
         var,
-        Some(csr),
-    )
-}
-
-struct BitSet(Vec<u64>);
-
-impl BitSet {
-    fn new(bits: usize) -> Self {
-        Self(vec![0u64; bits.div_ceil(64)])
-    }
-
-    #[inline]
-    fn insert(&mut self, idx: usize) -> bool {
-        let word = idx >> 6;
-        let mask = 1u64 << (idx & 63);
-        let prev = self.0[word] & mask;
-        self.0[word] |= mask;
-        prev == 0
-    }
-}
-
-fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
-    worktree_root: &Path,
-    snapshots: &[S],
-    prev_exports: &[ExportedSymbolSig],
-    symbols: &[String],
-    paths: &[String],
-    line: Option<usize>,
-    var: Option<&str>,
-    cached_csr: Option<&CsrSemanticGraph>,
-) -> Result<ImpactResponse> {
+    } = input;
     anyhow::ensure!(
         line != Some(0),
         "[E_INVALID_LINE] line starts at 1, or omit it to skip slicing"
@@ -356,270 +261,173 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         owned_csr = CsrSemanticGraph::from_snapshots(snapshots.iter().map(Borrow::borrow));
         &owned_csr
     };
-    let all_exports: Vec<&ExportedSymbolSig> = snapshots
-        .iter()
-        .flat_map(|s| s.borrow().exports.iter())
-        .collect();
-
-    struct ClassifiedEdges {
-        exact: Vec<SemanticEdge>,
-        inferred: Vec<SemanticEdge>,
-        dynamic: Vec<SemanticEdge>,
-        seen_csr: BitSet,
-        seen_synth: HashSet<(String, String, usize, String, String, u8)>,
-    }
-    impl ClassifiedEdges {
-        fn push_classified(&mut self, edge: SemanticEdge) {
-            if edge.source == EdgeSource::DynamicCandidate {
-                self.dynamic.push(edge);
-            } else if edge.source.is_exact() {
-                self.exact.push(edge);
-            } else {
-                self.inferred.push(edge);
-            }
+    let mut response = ImpactResponse::default();
+    let mut seen = vec![0u64; csr.edges.len().div_ceil(64)];
+    let mut add_edge = |out: &mut ImpactResponse, idx: usize, second_hop: bool| {
+        let mask = 1u64 << (idx % 64);
+        let word = &mut seen[idx / 64];
+        if *word & mask != 0 {
+            return;
         }
-        fn push_csr(
-            &mut self,
-            csr: &CsrSemanticGraph,
-            edge_idx: usize,
-            detail_override: Option<String>,
-        ) {
-            if !self.seen_csr.insert(edge_idx) {
-                return;
-            }
-            let mut edge = csr.materialize_edge(edge_idx);
-            if let Some(d) = detail_override {
-                edge.detail = d;
-            }
-            self.push_classified(edge);
+        *word |= mask;
+        let mut edge = csr.materialize_edge(idx);
+        if edge.detail.is_empty() {
+            edge.detail
+                .push_str(if second_hop { "hop2" } else { "hop1" });
+        } else if second_hop {
+            edge.detail.insert_str(0, "hop2|");
         }
-        fn push_synthetic(&mut self, edge: SemanticEdge) {
-            let key = (
-                edge.from_file.clone(),
-                edge.from_symbol.clone(),
-                edge.from_line,
-                edge.to_file.clone(),
-                edge.to_symbol.clone(),
-                edge.source as u8,
-            );
-            if !self.seen_synth.insert(key) {
-                return;
-            }
-            self.push_classified(edge);
+        if edge.source == EdgeSource::DynamicCandidate {
+            out.dynamic_candidates.push(edge);
+        } else if edge.source.is_exact() {
+            out.exact_edges.push(edge);
+        } else {
+            out.inferred_edges.push(edge);
         }
-    }
-
-    let mut classified = ClassifiedEdges {
-        exact: Vec::new(),
-        inferred: Vec::new(),
-        dynamic: Vec::new(),
-        seen_csr: BitSet::new(csr.edges.len()),
-        seen_synth: HashSet::new(),
+    };
+    let mut implementations = HashSet::new();
+    let mut add_implementation = |out: &mut ImpactResponse, idx: usize, direct: bool| {
+        let e = csr.edges[idx];
+        if !implementations.insert((e.from_file, e.from_sym, e.from_line, e.to_file, e.to_sym)) {
+            return;
+        }
+        let mut edge = csr.materialize_edge(idx);
+        edge.source = EdgeSource::DynamicCandidate;
+        edge.detail = if !direct {
+            format!(
+                "dynamic_dispatch_candidate:{} implements {}",
+                edge.from_symbol, edge.to_symbol
+            )
+        } else if edge.detail.is_empty() {
+            format!("dynamic_impl:{}->{}", edge.from_symbol, edge.to_symbol)
+        } else {
+            format!("dynamic_impl|{}", edge.detail)
+        };
+        out.dynamic_candidates.push(edge);
     };
 
     let first = first_hop(csr, &target_paths, &target_symbol_queries);
-    let seed_files: BTreeSet<_> = first.files.into_iter().map(str::to_owned).collect();
-    let seed_symbols: BTreeSet<_> = first.symbols.into_iter()
-        .chain(target_symbols.iter().copied())
-        .map(str::to_owned)
-        .collect();
-    let mut hop1_symbols = BTreeSet::new();
-    let mut hop1_files = BTreeSet::new();
-    let mut trait_queries = SymbolQueries::default();
-
+    let slice_path = target_paths
+        .first()
+        .map(String::as_str)
+        .or_else(|| first.files.first().copied());
+    let mut files = first.files;
+    let mut symbols = first.symbols;
+    symbols.extend(target_symbols.iter().copied());
+    let mut callers = BTreeSet::new();
+    let mut traits = SymbolQueries::default();
     for eid in first.edges {
         let idx = eid as usize;
-        let ce = csr.edges[idx];
-        let to_sym = csr.arena.sym_str(ce.to_sym);
-        let from_f = csr.arena.file_str(ce.from_file);
-        let from_sym = csr.arena.sym_str(ce.from_sym);
-        if ce.kind() == EdgeKind::ImplementsTrait {
-            trait_queries.insert(to_sym);
-            let mut dyn_edge = csr.materialize_edge(idx);
-            dyn_edge.source = EdgeSource::DynamicCandidate;
-            dyn_edge.detail = if dyn_edge.detail.is_empty() {
-                format!("dynamic_impl:{from_sym}->{to_sym}")
-            } else {
-                format!("dynamic_impl|{}", dyn_edge.detail)
-            };
-            classified.push_synthetic(dyn_edge);
+        let e = csr.edges[idx];
+        if e.kind() == EdgeKind::ImplementsTrait {
+            traits.insert(csr.arena.sym_str(e.to_sym));
+            add_implementation(&mut response, idx, true);
         }
-
-        let detail = csr.arena.detail_str(ce.detail_id);
-        let detail_override = detail.is_empty().then(|| "hop1".to_string());
-        hop1_symbols.insert((from_f.to_string(), from_sym.to_string()));
-        hop1_files.insert(from_f.to_string());
-        classified.push_csr(&csr, idx, detail_override);
+        let file = csr.arena.file_str(e.from_file);
+        callers.insert((file, csr.arena.sym_str(e.from_sym)));
+        files.insert(file);
+        add_edge(&mut response, idx, false);
     }
-
-    for symbol in &seed_symbols {
-        trait_queries.insert_trait_target(symbol);
+    for &symbol in &symbols {
+        traits.insert_trait_target(symbol);
     }
-    for eid in matching_trait_edges(&csr, &trait_queries) {
-        let mut dyn_edge = csr.materialize_edge(eid as usize);
-        dyn_edge.source = EdgeSource::DynamicCandidate;
-        dyn_edge.detail = format!(
-            "dynamic_dispatch_candidate:{} implements {}",
-            dyn_edge.from_symbol, dyn_edge.to_symbol
-        );
-        hop1_files.insert(dyn_edge.from_file.clone());
-        classified.push_synthetic(dyn_edge);
+    for eid in matching_trait_edges(csr, &traits) {
+        let idx = eid as usize;
+        files.insert(csr.arena.file_str(csr.edges[idx].from_file));
+        add_implementation(&mut response, idx, false);
     }
-
-    // 2-hop static callers via O(1) CSR slices
-    if !hop1_symbols.is_empty() {
-        let callers = hop1_symbols
-            .iter()
-            .map(|(file, sym)| (file.as_str(), sym.as_str()));
-        for eid in second_hop_edges(&csr, callers) {
-            let idx = eid as usize;
-            let ce = csr.edges[idx];
-            let raw_detail = csr.arena.detail_str(ce.detail_id);
-            let detail_override = Some(if raw_detail.is_empty() {
-                "hop2".to_string()
-            } else {
-                format!("hop2|{raw_detail}")
-            });
-            classified.push_csr(&csr, idx, detail_override);
-        }
+    for eid in second_hop_edges(csr, callers.iter().copied()) {
+        add_edge(&mut response, eid as usize, true);
     }
+    symbols.extend(callers.into_iter().map(|(_, symbol)| symbol));
 
-    // Git historical co-change coupling on target + 1-hop files
-    let cochange_targets: Vec<_> = seed_files.union(&hop1_files).cloned().collect();
-    let co_changes = compute_cochanges(worktree_root, &cochange_targets)?;
-
-    for cc in &co_changes {
-        classified.push_synthetic(SemanticEdge {
-            from_file: cc.co_file.clone(),
-            from_symbol: format!("co_change({})", cc.co_file),
-            from_line: 1,
-            to_file: cc.target_file.clone(),
-            to_symbol: cc.target_file.clone(),
-            to_line: 1,
-            kind: EdgeKind::References,
-            source: EdgeSource::GitCoChange,
-            detail: format!(
+    // Historical pairs include targets and direct callers, not second-hop files.
+    let cochange_targets: Vec<_> = files.into_iter().map(str::to_owned).collect();
+    response.co_changes = compute_cochanges(worktree_root, &cochange_targets)?;
+    for cc in &response.co_changes {
+        response.inferred_edges.push(SemanticEdge::new(
+            (cc.co_file.clone(), format!("co_change({})", cc.co_file), 1),
+            (cc.target_file.clone(), cc.target_file.clone(), 1),
+            EdgeKind::References,
+            EdgeSource::GitCoChange,
+            format!(
                 "support={}/{}, confidence={:.2}",
                 cc.support, cc.total_target_commits, cc.confidence
             ),
-        });
+        ));
     }
 
-    let exact_edges = classified.exact;
-    let inferred_edges = classified.inferred;
-    let dynamic_candidates = classified.dynamic;
-
-    // Exported signature changes relative to previous cached snapshot
-    let signature_changes = if prev_exports.is_empty() {
-        Vec::new()
-    } else {
-        diff_exported_signatures_matching(prev_exports, &all_exports, |file, symbol| {
-            in_scope(&norm_path_cow(file))
-                && (target_symbols.is_empty() || target_symbol_queries.matches(symbol))
-        })
-    };
-
-    // Optional intra-procedural backward slice when `line` is supplied:
-    // compute slice, total_lines, and raw-bytes BLAKE3 rev from a single disk read.
-    let mut warnings: Vec<String> = Vec::new();
-    let slice = if let Some(line_no) = line {
-        let slice_path = target_paths
-            .first()
-            .cloned()
-            .or_else(|| seed_files.iter().next().cloned());
-        if let Some(rel_p) = slice_path {
-            let cand = canon_root.join(&rel_p);
-            if let Ok(canon) = fs::canonicalize(&cand)
-                && canon.starts_with(&canon_root)
-                && !crate::search::is_sensitive_path(&canon)
-                && let Some(bytes) = match olem_proto::read_regular_file(&canon) {
-                    Ok(bytes) => Some(bytes),
-                    Err(err) => {
-                        warnings.push(format!("no backward slice for {rel_p}:{line_no}: {err}"));
-                        None
-                    }
-                }
-            {
-                let rev = blake3::hash(&bytes).to_hex()[..6].to_string();
-                let text = DecodedFile::decode_text(&bytes);
-                let grammar = GrammarId::from_path(&canon);
-                backward_slice(&rel_p, grammar, &text, line_no, var)
-                    .inspect_err(|err| {
-                        warnings.push(format!("no backward slice for {rel_p}:{line_no}: {err}"));
-                    })
-                    .ok()
-                    .map(|mut sl| {
-                        sl.rev = Some(rev);
-                        if sl.total_lines.is_none() {
-                            sl.total_lines = Some(text.lines().count());
-                        }
-                        sl
-                    })
-            } else {
-                None
-            }
-        } else {
-            None
+    if !prev_exports.is_empty() {
+        let exports: Vec<_> = snapshots
+            .iter()
+            .flat_map(|s| s.borrow().exports.iter())
+            .collect();
+        response.signature_changes =
+            diff_exported_signatures_matching(prev_exports, &exports, |file, symbol| {
+                in_scope(&norm_rel_path_cow(file))
+                    && (target_symbols.is_empty() || target_symbol_queries.matches(symbol))
+            });
+    }
+    if let Some(line) = line {
+        match slice_path {
+            Some(path) => match impact_slice(&canon_root, path, line, var) {
+                Ok(slice) => response.slice = Some(slice),
+                Err(err) => response
+                    .warnings
+                    .push(format!("no backward slice for {path}:{line}: {err:#}")),
+            },
+            None => response.warnings.push(format!(
+                "no backward slice for line {line}: specify a source path"
+            )),
         }
-    } else {
-        None
-    };
-
-    // Affected tests & structured suggested checks
-    let mut all_touched_files = seed_files;
-    all_touched_files.extend(hop1_files);
-    for e in exact_edges.iter().chain(inferred_edges.iter()) {
-        all_touched_files.insert(norm_rel_path(&e.from_file));
     }
-
-    let mut all_touched_symbols = seed_symbols;
-    for (_, sym) in hop1_symbols {
-        all_touched_symbols.insert(sym);
+    let mut touched: BTreeSet<_> = cochange_targets.into_iter().collect();
+    for edge in response.exact_edges.iter().chain(&response.inferred_edges) {
+        touched.insert(norm_rel_path(&edge.from_file));
     }
-
-    let affected_tests = discover_affected_tests(
-        &canon_root,
-        &all_touched_files,
-        &all_touched_symbols,
-        &mut warnings,
-    );
-
-    let mut suggested_checks = build_offline_suggested_checks(
+    response.affected_tests =
+        discover_affected_tests(&canon_root, &touched, &symbols, &mut response.warnings);
+    response.suggested_checks = build_offline_suggested_checks(
         worktree_root,
-        &all_touched_files,
-        &affected_tests,
-        &co_changes,
+        &touched,
+        &response.affected_tests,
+        &response.co_changes,
+        &mut response.warnings,
     );
-    suggested_checks = deduplicate_suggested_checks(suggested_checks);
-
-    let (unresolved_lexical_hits, lexical_audit_incomplete) = audit_unresolved_lexical_callsites(
+    if let Err(err) = audit_unresolved_lexical_callsites(
         &canon_root,
         &target_symbols,
-        &all_touched_files,
+        &touched,
         csr,
-        &all_exports,
-        &exact_edges,
-        &inferred_edges,
-        &dynamic_candidates,
-    );
+        &mut response,
+    ) {
+        response
+            .warnings
+            .push(format!("lexical audit incomplete: {err:#}"));
+    }
+    response.duration_ms = t0.elapsed().as_millis() as u64;
+    Ok(response)
+}
 
-    Ok(ImpactResponse {
-        exact_edges,
-        inferred_edges,
-        dynamic_candidates,
-        co_changes,
-        signature_changes,
-        slice,
-        caller_slices: vec![],
-        affected_tests,
-        suggested_checks,
-        historical_hints: vec![],
-        verify_report: None,
-        warnings,
-        unresolved_lexical_hits,
-        lexical_audit_incomplete,
-        duration_ms: t0.elapsed().as_millis() as u64,
-    })
+fn impact_slice(
+    root: &Path,
+    path: &str,
+    line: usize,
+    var: Option<&str>,
+) -> Result<olem_proto::ProgramSlice> {
+    let source = fs::canonicalize(root.join(path))?;
+    anyhow::ensure!(
+        source.starts_with(root) && !crate::search::is_sensitive_path(&source),
+        "source unavailable in this workspace"
+    );
+    let bytes = olem_proto::read_regular_file(&source)?;
+    let text = DecodedFile::decode_text(&bytes);
+    let mut slice = backward_slice(path, GrammarId::from_path(&source), &text, line, var)?;
+    slice.rev = Some(blake3::hash(&bytes).to_hex()[..6].to_string());
+    slice
+        .total_lines
+        .get_or_insert_with(|| text.lines().count());
+    Ok(slice)
 }
 
 const MAX_LEXICAL_AUDIT_FILES: usize = 32;
@@ -698,53 +506,30 @@ fn line_has_unresolved_call_token(line: &str, tail: &str) -> bool {
         return false;
     }
 
+    let mut cursor = 0;
+    let mut in_string = false;
     let bytes = trimmed.as_bytes();
-    let tbytes = tail.as_bytes();
-    if bytes.len() < tbytes.len() {
-        return false;
-    }
-
-    let mut pos = 0usize;
-    while let Some(rel_idx) = trimmed[pos..].find(tail) {
-        let idx = pos + rel_idx;
-        let end = idx + tbytes.len();
-        pos = idx + 1;
-
-        if (idx > 0 && is_ident_byte(bytes[idx - 1]))
-            || (end < bytes.len() && is_ident_byte(bytes[end]))
-        {
-            continue;
-        }
-
-        // Ignore occurrences inside simple double-quoted string literals or trailing `//` comments.
+    for (idx, _) in trimmed.match_indices(tail) {
+        let end = idx + tail.len();
         let before = &trimmed[..idx];
-        let mut in_str = false;
-        let mut escaped = false;
-        let mut in_line_comment = false;
-        let b_bytes = before.as_bytes();
-        let mut bi = 0usize;
-        while bi < b_bytes.len() {
-            let c = b_bytes[bi];
-            if in_str {
-                if escaped {
-                    escaped = false;
-                } else if c == b'\\' {
-                    escaped = true;
-                } else if c == b'"' {
-                    in_str = false;
-                }
-            } else if c == b'"' {
-                in_str = true;
-            } else if c == b'/' && bi + 1 < b_bytes.len() && b_bytes[bi + 1] == b'/' {
-                in_line_comment = true;
-                break;
-            }
-            bi += 1;
-        }
-        if in_str || in_line_comment {
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        if before.ends_with(ident) || trimmed[end..].starts_with(ident) {
             continue;
         }
-
+        // Visit each prefix once. A byte offset from match_indices always
+        // starts on a UTF-8 character boundary, including after a skipped hit.
+        while cursor < idx {
+            match bytes[cursor] {
+                b'\\' if in_string => cursor += 1,
+                b'"' => in_string = !in_string,
+                b'/' if !in_string && bytes.get(cursor + 1) == Some(&b'/') => return false,
+                _ => {}
+            }
+            cursor += 1;
+        }
+        if in_string {
+            continue;
+        }
         let before_trim = before.trim_end();
         let prev_word = before_trim
             .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -753,9 +538,7 @@ fn line_has_unresolved_call_token(line: &str, tail: &str) -> bool {
         if matches!(prev_word, "fn" | "def" | "function") {
             continue;
         }
-        if trimmed.starts_with("func ")
-            && !before_trim.contains('=')
-            && !before_trim.ends_with('.')
+        if trimmed.starts_with("func ") && !before_trim.contains('=') && !before_trim.ends_with('.')
         {
             continue;
         }
@@ -821,154 +604,128 @@ fn line_has_unresolved_call_token(line: &str, tail: &str) -> bool {
     false
 }
 
-#[allow(clippy::too_many_arguments)]
 fn audit_unresolved_lexical_callsites(
-    canon_root: &Path,
-    target_symbols: &BTreeSet<&str>,
-    touched_files: &BTreeSet<String>,
+    root: &Path,
+    targets: &BTreeSet<&str>,
+    files: &BTreeSet<String>,
     csr: &CsrSemanticGraph,
-    all_exports: &[&ExportedSymbolSig],
-    exact_edges: &[SemanticEdge],
-    inferred_edges: &[SemanticEdge],
-    dynamic_candidates: &[SemanticEdge],
-) -> (Vec<String>, bool) {
-    if target_symbols.is_empty()
-        || touched_files.is_empty()
-        || !touched_files.iter().any(|f| canon_root.join(f).is_file())
-    {
-        return (Vec::new(), false);
+    response: &mut ImpactResponse,
+) -> Result<()> {
+    if targets.is_empty() || !files.iter().any(|file| root.join(file).is_file()) {
+        return Ok(());
     }
-
-    if !exact_edges.is_empty()
-        && inferred_edges.is_empty()
-        && dynamic_candidates.is_empty()
-        && !csr.edges.is_empty()
+    if !response.exact_edges.is_empty()
+        && response.inferred_edges.is_empty()
+        && response.dynamic_candidates.is_empty()
         && csr.edges.iter().all(|e| e.source().is_exact())
     {
-        return (Vec::new(), false);
+        return Ok(());
     }
 
-    let mut tails: Vec<&str> = Vec::new();
-    for &sym in target_symbols {
-        let t = symbol_tail_name(sym).trim();
-        if !t.is_empty() && !tails.contains(&t) {
-            tails.push(t);
-        }
-    }
-    if tails.is_empty() {
-        return (Vec::new(), false);
-    }
-    if tails.iter().any(|t| is_high_frequency_symbol_tail(t)) {
-        return (Vec::new(), true);
-    }
-
-    let mut covered_lines: HashSet<(String, usize)> = HashSet::new();
-    for e in exact_edges
+    let tails: HashSet<_> = targets
         .iter()
-        .chain(inferred_edges.iter())
-        .chain(dynamic_candidates.iter())
+        .map(|name| symbol_tail_name(name).trim())
+        .filter(|tail| !tail.is_empty())
+        .collect();
+    if tails.is_empty() {
+        return Ok(());
+    }
+    response.lexical_audit_incomplete = true;
+    if tails.iter().any(|tail| is_high_frequency_symbol_tail(tail)) {
+        return Ok(());
+    }
+
+    let walked = collect_walk_files_cached(root)?;
+    let candidates =
+        crate::trigram::query_literal_files(root, &walked, tails.iter().copied(), None);
+    if candidates
+        .as_ref()
+        .is_some_and(|ids| ids.len() > MAX_LEXICAL_AUDIT_FILES * 2)
     {
-        if e.from_line > 0 {
-            covered_lines.insert((norm_rel_path(&e.from_file), e.from_line));
+        return Ok(());
+    }
+
+    // One source line can call multiple targets. A known call only rules
+    // out lexical candidates for that name, including calls on other types.
+    let mut known = HashMap::new();
+    let mut cover = |file, line, sym| {
+        if line != 0 {
+            let tail = symbol_tail_name(csr.arena.sym_str(sym));
+            known
+                .entry(csr.arena.file_str(file))
+                .or_insert_with(HashSet::new)
+                .insert((line as usize, tail));
         }
-        if e.to_line > 0 {
-            covered_lines.insert((norm_rel_path(&e.to_file), e.to_line));
+    };
+    for e in &csr.exports {
+        if tails.contains(symbol_tail_name(csr.arena.sym_str(e.sym))) {
+            cover(e.file, e.line, e.sym);
         }
     }
-    for exp in all_exports {
-        if tails.contains(&symbol_tail_name(&exp.symbol)) && exp.line > 0 {
-            covered_lines.insert((norm_rel_path(&exp.file), exp.line));
-        }
-    }
-    // Subtract call sites that static analysis positively resolved to a DIFFERENT type's same-named method.
     for &tail in &tails {
-        for &eid in csr.rev_tail_edges_by_name(tail) {
-            let ce = csr.edges[eid as usize];
-            if ce.from_line > 0 {
-                covered_lines.insert((
-                    norm_rel_path(csr.arena.file_str(ce.from_file)),
-                    ce.from_line as usize,
-                ));
-            }
-            if ce.to_line > 0 {
-                covered_lines.insert((
-                    norm_rel_path(csr.arena.file_str(ce.to_file)),
-                    ce.to_line as usize,
-                ));
-            }
+        for &id in csr.rev_tail_edges_by_name(tail) {
+            let e = csr.edges[id as usize];
+            cover(e.from_file, e.from_line, e.to_sym);
+            cover(e.to_file, e.to_line, e.to_sym);
         }
     }
 
-    let Ok(walk_files) = collect_walk_files_cached(canon_root) else {
-        return (Vec::new(), true);
-    };
-    let candidate_indices: Vec<usize> = if walk_files.len() >= crate::trigram::TRIGRAM_MIN_FILES {
-        let per_query: Vec<Vec<u32>> = tails
-            .iter()
-            .map(|t| {
-                let mut out = Vec::new();
-                crate::trigram::extract_literal_trigrams(t, true, &mut out);
-                out
-            })
-            .collect();
-        if let Some(hits) =
-            crate::trigram::query_candidate_files(canon_root, &walk_files, &per_query, None)
-        {
-            if hits.len() > MAX_LEXICAL_AUDIT_FILES * 2 {
-                return (Vec::new(), true);
-            }
-            hits.into_iter().map(|(idx, _)| idx).collect()
-        } else {
-            (0..walk_files.len()).collect()
-        }
-    } else {
-        (0..walk_files.len()).collect()
-    };
-
-    let mut matched_files = 0usize;
-    let mut unresolved = Vec::new();
-    for idx in candidate_indices {
-        let entry = &walk_files[idx];
+    let mut matched_files = 0;
+    let hits = &mut response.unresolved_lexical_hits;
+    let mut incomplete = false;
+    for idx in 0..candidates.as_ref().map_or(walked.len(), Vec::len) {
+        let entry = &walked[candidates.as_ref().map_or(idx, |ids| ids[idx].0)];
         if !is_code_grammar_for_lexical_audit(entry.grammar) {
             continue;
         }
-        let Some(text) = load_cached_search_text(&entry.abs_path) else {
-            continue;
+        let rel = norm_rel_path_cow(&entry.rel_path);
+        let text = match try_load_search_text(&entry.abs_path) {
+            Ok(Some(text)) => text,
+            other => {
+                if !incomplete {
+                    let reason = other
+                        .err()
+                        .map_or_else(|| "binary or oversized source".into(), |e| e.to_string());
+                    response.warnings.push(format!(
+                        "lexical audit incomplete: path={rel} error={reason}"
+                    ));
+                }
+                incomplete = true;
+                continue;
+            }
         };
-        if !tails.iter().any(|t| text.contains(t)) {
+        let present: Vec<_> = tails
+            .iter()
+            .copied()
+            .filter(|&t| text.contains(t))
+            .collect();
+        if present.is_empty() {
             continue;
         }
         matched_files += 1;
         if matched_files > MAX_LEXICAL_AUDIT_FILES {
-            return (Vec::new(), true);
+            hits.clear();
+            return Ok(());
         }
-        let rel = norm_rel_path(&entry.rel_path);
-        for (line_idx, line) in text.lines().enumerate() {
-            let line_no = line_idx + 1;
-            if !tails.iter().any(|t| line.contains(t)) {
-                continue;
-            }
-            if covered_lines.contains(&(rel.clone(), line_no)) {
-                continue;
-            }
-            if tails
-                .iter()
-                .any(|t| line_has_unresolved_call_token(line, t))
-            {
+        let covered = known.get(rel.as_ref());
+        for (i, line) in text.lines().enumerate() {
+            let n = i + 1;
+            if present.iter().any(|&tail| {
+                !covered.is_some_and(|set| set.contains(&(n, tail)))
+                    && line_has_unresolved_call_token(line, tail)
+            }) {
                 let snippet: String = line.trim().chars().take(96).collect();
-                unresolved.push(format!("{rel}:L{line_no}: {snippet}"));
-                if unresolved.len() >= MAX_UNRESOLVED_LEXICAL_HITS {
-                    return (unresolved, false);
+                hits.push(format!("{rel}:L{n}: {snippet}"));
+                if hits.len() == MAX_UNRESOLVED_LEXICAL_HITS {
+                    return Ok(());
                 }
             }
         }
     }
-
-    (unresolved, false)
+    response.lexical_audit_incomplete = incomplete;
+    Ok(())
 }
 
-const TS_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts"];
-const JS_TS_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 const ESLINT_CONFIG_FILES: &[&str] = &[
     "eslint.config.js",
     "eslint.config.mjs",
@@ -1007,171 +764,176 @@ fn is_dts_path(path: &str) -> bool {
     path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts")
 }
 
-fn shell_quote_simple(arg: &str) -> String {
-    if !arg.is_empty()
-        && arg
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'\\'))
-    {
-        arg.to_string()
-    } else if cfg!(windows) {
-        format!("\"{}\"", arg.replace('"', "\"\"").replace('%', "%%"))
-    } else {
-        format!("'{}'", arg.replace('\'', "'\\''"))
-    }
-}
-
 fn prefix_workdir(rel_dir: &str, cmd: &str) -> String {
     if rel_dir.is_empty() || rel_dir == "." {
         cmd.to_string()
     } else {
-        format!("cd {} && {cmd}", shell_quote_simple(rel_dir))
+        format!("cd {} && {cmd}", quote_shell_arg(rel_dir))
     }
 }
 
-fn ancestor_rel_dirs(rel_file: &str) -> Vec<String> {
-    let norm = norm_rel_path(rel_file);
-    let mut out = Vec::new();
-    let mut cur = Path::new(&norm).parent();
-    while let Some(p) = cur {
-        let s = p.to_string_lossy().replace('\\', "/");
-        if s.is_empty() || s == "." {
-            break;
-        }
-        out.push(s);
-        cur = p.parent();
-    }
-    out.push(String::new());
-    out
+fn project_file<'a>(path: &'a str, dir: &str) -> &'a str {
+    path.strip_prefix(dir)
+        .and_then(|p| p.strip_prefix('/'))
+        .unwrap_or(path)
 }
 
-#[derive(Default)]
-struct ProbeCache {
-    is_file: HashMap<std::path::PathBuf, bool>,
-    pkg_json: HashMap<String, Option<std::rc::Rc<serde_json::Value>>>,
-    node_bins: HashMap<(String, String), Option<String>>,
+struct ProjectTools<'a> {
+    root: &'a Path,
+    files: HashMap<std::path::PathBuf, bool>,
+    packages: HashMap<String, Option<serde_json::Value>>,
+    bins: HashMap<(String, String), Option<String>>,
+    warnings: &'a mut Vec<String>,
 }
 
-impl ProbeCache {
+impl ProjectTools<'_> {
     fn check_file(&mut self, path: std::path::PathBuf) -> bool {
-        if let Some(&hit) = self.is_file.get(&path) {
-            return hit;
-        }
-        let ok = path.is_file();
-        self.is_file.insert(path, ok);
-        ok
+        *self.files.entry(path).or_insert_with_key(|p| p.is_file())
     }
 
-    fn nearest_config(
-        &mut self,
-        worktree_root: &Path,
-        rel_file: &str,
-        candidates: &[&str],
-    ) -> Option<(String, String)> {
-        for dir in ancestor_rel_dirs(rel_file) {
-            let base = if dir.is_empty() {
-                worktree_root.to_path_buf()
-            } else {
-                worktree_root.join(&dir)
-            };
-            for cand in candidates {
-                if self.check_file(base.join(cand)) {
-                    let rel_cfg = if dir.is_empty() {
-                        (*cand).to_string()
-                    } else {
-                        format!("{dir}/{cand}")
-                    };
-                    return Some((dir, rel_cfg));
+    fn nearest_config(&mut self, file: &str, names: &[&str]) -> Option<(String, String)> {
+        let path = norm_rel_path_cow(file);
+        for dir in Path::new(path.as_ref()).ancestors().skip(1) {
+            let root = self.root.join(dir);
+            for &name in names {
+                if self.check_file(root.join(name)) {
+                    return Some((
+                        dir.to_string_lossy().into_owned(),
+                        norm_rel_path(&dir.join(name).to_string_lossy()),
+                    ));
                 }
             }
         }
         None
     }
 
-    fn local_node_bin(
+    fn projects<'a>(
         &mut self,
-        worktree_root: &Path,
-        proj_dir: &str,
-        bin_name: &str,
-    ) -> Option<String> {
-        let key = (proj_dir.to_string(), bin_name.to_string());
-        if let Some(hit) = self.node_bins.get(&key) {
-            return hit.clone();
-        }
-        let mut dirs = Vec::new();
-        if !proj_dir.is_empty() && proj_dir != "." {
-            let mut cur = Some(Path::new(proj_dir));
-            while let Some(p) = cur {
-                let lossy = p.to_string_lossy();
-                let s = if lossy.contains('\\') {
-                    lossy.replace('\\', "/")
-                } else {
-                    lossy.into_owned()
-                };
-                if s.is_empty() || s == "." {
-                    break;
-                }
-                dirs.push(s);
-                cur = p.parent();
-            }
-        }
-        dirs.push(String::new());
-
-        let mut found_bin = None;
-        for (up_hops, anc) in dirs.into_iter().enumerate() {
-            let bin_dir = if anc.is_empty() {
-                worktree_root.join("node_modules/.bin")
+        files: &'a BTreeSet<String>,
+        exts: &[&str],
+        configs: &[&str],
+    ) -> (BTreeSet<(String, String)>, Vec<&'a str>) {
+        let mut found = BTreeSet::new();
+        let mut missing = Vec::new();
+        for path in files.iter().filter(|p| has_any_ext(p, exts)) {
+            if let Some(project) = self.nearest_config(path, configs) {
+                found.insert(project);
             } else {
-                worktree_root.join(&anc).join("node_modules/.bin")
-            };
-            let has_cmd = cfg!(windows) && self.check_file(bin_dir.join(format!("{bin_name}.cmd")));
-            let has_bin = has_cmd || self.check_file(bin_dir.join(bin_name));
-            if has_bin {
-                found_bin = Some(if has_cmd {
-                    if up_hops == 0 {
-                        format!(r".\node_modules\.bin\{bin_name}.cmd")
-                    } else {
-                        let ups = std::iter::repeat_n("..", up_hops)
-                            .collect::<Vec<_>>()
-                            .join(r"\");
-                        format!(r"{ups}\node_modules\.bin\{bin_name}.cmd")
-                    }
-                } else if up_hops == 0 {
-                    format!("./node_modules/.bin/{bin_name}")
-                } else {
-                    let ups = std::iter::repeat_n("..", up_hops)
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    format!("{ups}/node_modules/.bin/{bin_name}")
-                });
-                break;
+                missing.push(path.as_str());
             }
         }
-        self.node_bins.insert(key, found_bin.clone());
-        found_bin
+        if files.is_empty() && self.check_file(self.root.join(configs[0])) {
+            found.insert((String::new(), configs[0].to_owned()));
+        }
+        (found, missing)
     }
 
-    fn package_json(
-        &mut self,
-        worktree_root: &Path,
-        proj_dir: &str,
-    ) -> Option<std::rc::Rc<serde_json::Value>> {
-        if let Some(cached) = self.pkg_json.get(proj_dir) {
+    fn local_node_bin(&mut self, dir: &str, bin: &str) -> Option<String> {
+        let key = (dir.to_owned(), bin.to_owned());
+        if let Some(cached) = self.bins.get(&key) {
             return cached.clone();
         }
-        let path = if proj_dir.is_empty() {
-            worktree_root.join("package.json")
+        let found = Path::new(dir)
+            .ancestors()
+            .enumerate()
+            .find_map(|(n, parent)| {
+                let bin_dir = self.root.join(parent).join("node_modules/.bin");
+                let cmd = cfg!(windows) && self.check_file(bin_dir.join(format!("{bin}.cmd")));
+                if !cmd && !self.check_file(bin_dir.join(bin)) {
+                    return None;
+                }
+                let prefix = if n == 0 {
+                    "./".to_owned()
+                } else {
+                    "../".repeat(n)
+                };
+                let rel = format!("{prefix}node_modules/.bin/{bin}");
+                Some(if cmd {
+                    format!("{}.cmd", rel.replace('/', "\\"))
+                } else {
+                    rel
+                })
+            });
+        self.bins.insert(key, found.clone());
+        found
+    }
+
+    fn package_json(&mut self, dir: &str) -> Option<&serde_json::Value> {
+        self.packages
+            .entry(dir.to_owned())
+            .or_insert_with(|| {
+                let path = self.root.join(dir).join("package.json");
+                let read = match olem_proto::read_regular_file(&path) {
+                    Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+                    Err(err) => Err(err),
+                };
+                match read {
+                    Ok(pkg) => Some(pkg),
+                    Err(err) => {
+                        self.warnings.push(format!(
+                            "stage=detect_test_runner path={} error={err}",
+                            path.display()
+                        ));
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    fn eslint_project(&mut self, path: &str) -> Option<(String, String)> {
+        self.nearest_config(path, ESLINT_CONFIG_FILES).or_else(|| {
+            let (dir, file) = self.nearest_config(path, &["package.json"])?;
+            let pkg = self.package_json(&dir)?;
+            (pkg.get("eslintConfig").is_some() || pkg_mentions_tool(pkg, "eslint"))
+                .then_some((dir, file))
+        })
+    }
+
+    fn js_test(&mut self, path: &str) -> Option<String> {
+        let jest = self.nearest_config(path, JEST_CONFIG_FILES);
+        let prefer_jest = jest.is_some();
+        let dir = self
+            .nearest_config(path, VITEST_CONFIG_FILES)
+            .or(jest)
+            .or_else(|| self.nearest_config(path, &["package.json", "tsconfig.json"]))
+            .map(|(dir, _)| dir)
+            .unwrap_or_default();
+        let arg = quote_shell_arg(project_file(path, &dir));
+        let pkg = self.package_json(&dir);
+        let prefer_jest = prefer_jest
+            || pkg.is_some_and(|p| pkg_mentions_tool(p, "jest") && !pkg_mentions_tool(p, "vitest"));
+        let node = !has_any_ext(path, TS_EXTENSIONS)
+            && pkg.is_some_and(|p| pkg_mentions_tool(p, "node --test"));
+        let command = if !prefer_jest && let Some(bin) = self.local_node_bin(&dir, "vitest") {
+            format!("{bin} run {arg}")
+        } else if let Some(bin) = self.local_node_bin(&dir, "jest") {
+            format!("{bin} --runTestsByPath {arg}")
+        } else if node {
+            format!("node --test {arg}")
         } else {
-            worktree_root.join(proj_dir).join("package.json")
+            return None;
         };
-        let parsed = self
-            .check_file(path.clone())
-            .then(|| fs::read_to_string(path).ok())
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .map(std::rc::Rc::new);
-        self.pkg_json.insert(proj_dir.to_string(), parsed.clone());
-        parsed
+        Some(prefix_workdir(&dir, &command))
+    }
+
+    fn godot_test(&mut self, path: &str) -> Option<String> {
+        let (dir, _) = self.nearest_config(path, &["project.godot"])?;
+        let base = self.root.join(&dir);
+        let rel = project_file(path, &dir);
+        let cmd = if self.check_file(base.join("addons/gut/gut_cmdln.gd")) {
+            let arg = quote_shell_arg(&format!("-gtest=res://{rel}"));
+            format!("godot --headless -s addons/gut/gut_cmdln.gd {arg} -gexit")
+        } else if self.check_file(base.join("addons/gdUnit4/bin/GdUnitCmdTool.gd")) {
+            let arg = quote_shell_arg(&format!("res://{rel}"));
+            format!(
+                "godot --headless -s addons/gdUnit4/bin/GdUnitCmdTool.gd -a {arg} --ignoreHeadlessMode"
+            )
+        } else {
+            return None;
+        };
+        Some(prefix_workdir(&dir, &cmd))
     }
 }
 
@@ -1192,584 +954,347 @@ fn pkg_mentions_tool(pkg: &serde_json::Value, tool: &str) -> bool {
     in_deps || in_scripts
 }
 
-fn strip_proj_prefix(rel_path: &str, proj_dir: &str) -> String {
-    if proj_dir.is_empty() || proj_dir == "." {
-        rel_path.to_string()
-    } else {
-        rel_path
-            .strip_prefix(&format!("{proj_dir}/"))
-            .unwrap_or(rel_path)
-            .to_string()
-    }
-}
-
 fn build_offline_suggested_checks(
-    worktree_root: &Path,
-    all_touched_files: &BTreeSet<String>,
+    root: &Path,
+    files: &BTreeSet<String>,
     affected_tests: &[String],
     co_changes: &[olem_proto::CoChangeMatch],
+    warnings: &mut Vec<String>,
 ) -> Vec<SuggestedCheck> {
+    let mut probe = ProjectTools {
+        root,
+        files: HashMap::new(),
+        packages: HashMap::new(),
+        bins: HashMap::new(),
+        warnings,
+    };
+    #[derive(Hash, Eq, PartialEq)]
+    enum CheckGroup {
+        Command(String),
+        Unavailable(String, String),
+    }
+
     let mut checks: Vec<SuggestedCheck> = Vec::new();
-    let mut probe = ProbeCache::default();
-    let fallback_root_probe = all_touched_files.is_empty();
-    let root_has_cargo = probe.check_file(worktree_root.join("Cargo.toml"));
-
-    // 1. Rust checks (root workspace or subdirectory Cargo manifests)
-    let touched_rs: Vec<&String> = all_touched_files
-        .iter()
-        .filter(|f| f.ends_with(".rs"))
-        .collect();
-    if !touched_rs.is_empty() || (fallback_root_probe && root_has_cargo) {
-        if root_has_cargo {
-            checks.push(SuggestedCheck {
-                kind: "typecheck".to_string(),
-                target: "workspace".to_string(),
-                command: Some("cargo check --tests".to_string()),
-                reason: "verify Rust types, traits, and cross-crate signatures".to_string(),
-            });
-            checks.push(SuggestedCheck {
-                kind: "lint".to_string(),
-                target: "workspace".to_string(),
-                command: Some("cargo clippy --tests".to_string()),
-                reason: "check Rust lints on modified and caller modules".to_string(),
-            });
-        } else {
-            let mut cargo_dirs: BTreeSet<(String, String)> = BTreeSet::new();
-            let mut unconfigured_rs: Vec<String> = Vec::new();
-            for f in &touched_rs {
-                if let Some(found) = probe.nearest_config(worktree_root, f, &["Cargo.toml"]) {
-                    cargo_dirs.insert(found);
-                } else {
-                    unconfigured_rs.push((*f).clone());
-                }
-            }
-            for (cdir, cmanifest) in cargo_dirs {
-                checks.push(SuggestedCheck {
-                    kind: "typecheck".to_string(),
-                    target: cmanifest.clone(),
-                    command: Some(prefix_workdir(&cdir, "cargo check --tests")),
-                    reason: "verify Rust types, traits, and signatures".to_string(),
-                });
-                checks.push(SuggestedCheck {
-                    kind: "lint".to_string(),
-                    target: cmanifest,
-                    command: Some(prefix_workdir(&cdir, "cargo clippy --tests")),
-                    reason: "check Rust lints on modified and caller modules".to_string(),
-                });
-            }
-            for f in unconfigured_rs {
-                checks.push(SuggestedCheck {
-                    kind: "typecheck".to_string(),
-                    target: f,
-                    command: None,
-                    reason: "not run: no Cargo.toml manifest found for impacted Rust file"
-                        .to_string(),
-                });
-            }
-        }
-    }
-
-    // 2. TypeScript typecheck (project-scoped tsconfig + offline local tsc only; never `npx tsc`)
-    let touched_ts: Vec<&String> = all_touched_files
-        .iter()
-        .filter(|f| has_any_ext(f, TS_EXTENSIONS))
-        .collect();
-    let mut ts_projects: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut unconfigured_ts: Vec<String> = Vec::new();
-    if !touched_ts.is_empty() {
-        for f in &touched_ts {
-            if let Some(found) = probe.nearest_config(
-                worktree_root,
-                f,
-                &["tsconfig.json", "tsconfig.app.json", "tsconfig.build.json"],
-            ) {
-                ts_projects.insert(found);
-            } else {
-                unconfigured_ts.push((*f).clone());
-            }
-        }
-    } else if fallback_root_probe && probe.check_file(worktree_root.join("tsconfig.json")) {
-        ts_projects.insert((String::new(), "tsconfig.json".to_string()));
-    }
-
-    for (proj_dir, tsconfig_rel) in &ts_projects {
-        let cfg_name = Path::new(tsconfig_rel)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("tsconfig.json");
-        if let Some(tsc_bin) = probe.local_node_bin(worktree_root, proj_dir, "tsc") {
-            let cmd = if cfg_name == "tsconfig.json" {
-                prefix_workdir(proj_dir, &format!("{tsc_bin} --noEmit"))
-            } else {
-                prefix_workdir(
-                    proj_dir,
-                    &format!("{tsc_bin} --noEmit -p {}", shell_quote_simple(cfg_name)),
-                )
-            };
-            checks.push(SuggestedCheck {
-                kind: "typecheck".to_string(),
-                target: tsconfig_rel.clone(),
-                command: Some(cmd),
-                reason: "verify TypeScript types offline with local tsc".to_string(),
-            });
-        } else {
-            checks.push(SuggestedCheck {
-                kind: "typecheck".to_string(),
-                target: tsconfig_rel.clone(),
-                command: None,
-                reason: "not run: TypeScript config found, but local node_modules/.bin/tsc is not installed"
-                    .to_string(),
-            });
-        }
-    }
-    if !unconfigured_ts.is_empty() {
-        let all_dts = unconfigured_ts.iter().all(|f| is_dts_path(f));
-        let reason = if all_dts {
-            "not run: standalone TypeScript declaration file(s) without tsconfig.json"
-        } else {
-            "not run: no tsconfig.json found for impacted TypeScript file(s)"
+    let mut groups = HashMap::new();
+    let mut seen = HashSet::new();
+    // Commands share one entry. When no command can run, group by cause instead.
+    let mut add = |kind: &str, target: &str, command: Option<String>, reason: &str| {
+        let group = match &command {
+            Some(cmd) => CheckGroup::Command(cmd.clone()),
+            None => CheckGroup::Unavailable(kind.to_owned(), reason.to_owned()),
         };
-        for f in unconfigured_ts {
+        let idx = *groups.entry(group).or_insert(checks.len());
+        if !seen.insert((idx, target.to_owned())) {
+            return;
+        }
+        if let Some(check) = checks.get_mut(idx) {
+            check.target.push_str(", ");
+            check.target.push_str(target);
+        } else {
             checks.push(SuggestedCheck {
-                kind: "typecheck".to_string(),
-                target: f,
-                command: None,
-                reason: reason.to_string(),
+                kind: kind.into(),
+                target: target.into(),
+                command,
+                reason: reason.into(),
             });
         }
-    }
-
-    // 3. ESLint checks (only when project explicitly configures ESLint; local binary only)
-    let touched_jsts: Vec<&String> = all_touched_files
-        .iter()
-        .filter(|f| has_any_ext(f, JS_TS_EXTENSIONS))
-        .collect();
-    let mut eslint_projects: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-    for f in &touched_jsts {
-        if let Some(found) = probe.nearest_config(worktree_root, f, ESLINT_CONFIG_FILES) {
-            eslint_projects
-                .entry(found)
-                .or_default()
-                .insert((*f).clone());
-        } else if let Some((pkg_dir, pkg_rel)) =
-            probe.nearest_config(worktree_root, f, &["package.json"])
-            && let Some(pkg) = probe.package_json(worktree_root, &pkg_dir)
-            && (pkg.get("eslintConfig").is_some() || pkg_mentions_tool(&pkg, "eslint"))
-        {
-            eslint_projects
-                .entry((pkg_dir, pkg_rel))
-                .or_default()
-                .insert((*f).clone());
-        }
-    }
-    for f in all_touched_files {
-        let base = Path::new(f.as_str())
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if ESLINT_CONFIG_FILES.contains(&base) {
-            let dir = Path::new(f.as_str())
-                .parent()
-                .and_then(|p| p.to_str())
-                .unwrap_or("")
-                .to_string();
-            eslint_projects.entry((dir, f.clone())).or_default();
-        }
-    }
-    if eslint_projects.is_empty() && fallback_root_probe {
-        for cand in ESLINT_CONFIG_FILES {
-            if probe.check_file(worktree_root.join(cand)) {
-                eslint_projects
-                    .entry((String::new(), (*cand).to_string()))
-                    .or_default();
-                break;
+    };
+    let touched = |ext: &str| files.is_empty() || files.iter().any(|f| f.ends_with(ext));
+    let root_cargo = root.join("Cargo.toml").is_file();
+    if touched(".rs") {
+        let mut cargo = |dir: &str, target: &str, reason: &str| {
+            add(
+                "typecheck",
+                target,
+                Some(prefix_workdir(dir, "cargo check --tests")),
+                reason,
+            );
+            add(
+                "lint",
+                target,
+                Some(prefix_workdir(dir, "cargo clippy --tests")),
+                "check Rust lints on modified and caller modules",
+            );
+        };
+        if root_cargo {
+            cargo(
+                "",
+                "workspace",
+                "verify Rust types, traits, and cross-crate signatures",
+            );
+        } else {
+            let (projects, missing) = probe.projects(files, &[".rs"], &["Cargo.toml"]);
+            for (dir, manifest) in projects {
+                cargo(&dir, &manifest, "verify Rust types, traits, and signatures");
+            }
+            for path in missing {
+                add(
+                    "typecheck",
+                    path,
+                    None,
+                    "not run: no Cargo.toml manifest found for impacted Rust file",
+                );
             }
         }
     }
-    for ((eslint_dir, cfg_target), proj_files) in eslint_projects {
-        if let Some(eslint_bin) = probe.local_node_bin(worktree_root, &eslint_dir, "eslint") {
-            let config_changed = all_touched_files.contains(&cfg_target)
-                || ESLINT_CONFIG_FILES.iter().any(|cfg| {
-                    let rel = if eslint_dir.is_empty() {
-                        (*cfg).to_string()
-                    } else {
-                        format!("{eslint_dir}/{cfg}")
-                    };
-                    all_touched_files.contains(&rel)
-                });
-            let pkg_requires_full = probe
-                .package_json(worktree_root, &eslint_dir)
-                .and_then(|pkg| {
-                    pkg.get("scripts")?
-                        .get("lint")?
-                        .as_str()
-                        .map(|s| s.contains("--ext") || s.contains("--project"))
-                })
-                .unwrap_or(false);
-            let rel_files: Vec<String> = proj_files
-                .iter()
-                .filter(|f| {
-                    let b = Path::new(f.as_str())
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    !ESLINT_CONFIG_FILES.contains(&b)
-                })
-                .map(|f| shell_quote_simple(&strip_proj_prefix(f, &eslint_dir)))
-                .collect();
-            let (eslint_args, reason) = if fallback_root_probe
-                || config_changed
-                || pkg_requires_full
-                || rel_files.is_empty()
-                || rel_files.len() > 8
-            {
-                (
-                    ".".to_string(),
-                    "run local ESLint offline on impacted project",
-                )
-            } else {
-                (
-                    rel_files.join(" "),
-                    "run local ESLint offline on impacted file(s)",
-                )
-            };
-            checks.push(SuggestedCheck {
-                kind: "lint".to_string(),
-                target: cfg_target,
-                command: Some(prefix_workdir(
-                    &eslint_dir,
-                    &format!("{eslint_bin} {eslint_args}"),
-                )),
-                reason: reason.to_string(),
-            });
+
+    let (projects, missing) = probe.projects(
+        files,
+        TS_EXTENSIONS,
+        &["tsconfig.json", "tsconfig.app.json", "tsconfig.build.json"],
+    );
+    for (dir, config) in projects {
+        let name = project_file(&config, &dir);
+        if let Some(tsc) = probe.local_node_bin(&dir, "tsc") {
+            let mut cmd = format!("{tsc} --noEmit");
+            if name != "tsconfig.json" {
+                cmd.push_str(&format!(" -p {}", quote_shell_arg(name)));
+            }
+            add(
+                "typecheck",
+                &config,
+                Some(prefix_workdir(&dir, &cmd)),
+                "verify TypeScript types offline with local tsc",
+            );
         } else {
-            checks.push(SuggestedCheck {
-                kind: "lint".to_string(),
-                target: cfg_target,
-                command: None,
-                reason: "not run: ESLint is configured, but local node_modules/.bin/eslint is not installed"
-                    .to_string(),
-            });
+            add(
+                "typecheck",
+                &config,
+                None,
+                "not run: TypeScript config found, but local node_modules/.bin/tsc is not installed",
+            );
         }
+    }
+    let reason = if missing.iter().all(|f| is_dts_path(f)) {
+        "not run: standalone TypeScript declaration file(s) without tsconfig.json"
+    } else {
+        "not run: no tsconfig.json found for impacted TypeScript file(s)"
+    };
+    for file in missing {
+        add("typecheck", file, None, reason);
     }
 
-    // 4. Go / Java / C++ build & static checks
-    let touched_go = all_touched_files.iter().any(|f| f.ends_with(".go"));
-    if (touched_go || fallback_root_probe) && worktree_root.join("go.mod").is_file() {
-        checks.push(SuggestedCheck {
-            kind: "lint".to_string(),
-            target: "go.mod".to_string(),
-            command: Some("go vet ./...".to_string()),
-            reason: "verify Go package types, signatures, and static vet checks".to_string(),
-        });
-    }
-    let has_maven = worktree_root.join("pom.xml").is_file();
-    let has_gradle = worktree_root.join("build.gradle").is_file()
-        || worktree_root.join("build.gradle.kts").is_file();
-    let touched_java = all_touched_files.iter().any(|f| f.ends_with(".java"));
-    let mvn_bin = if cfg!(windows) {
-        if worktree_root.join("mvnw.cmd").is_file() {
-            r".\mvnw.cmd"
-        } else {
-            "mvn"
+    let mut eslint_projects = BTreeMap::<_, Vec<&str>>::new();
+    for file in files {
+        let (dir, name) = file.rsplit_once('/').unwrap_or(("", file));
+        let config = ESLINT_CONFIG_FILES.contains(&name);
+        if is_ts_source_file(file)
+            && let Some(project) = probe.eslint_project(file)
+        {
+            let paths = eslint_projects.entry(project).or_default();
+            if !config {
+                paths.push(file);
+            }
         }
-    } else if worktree_root.join("mvnw").is_file() {
-        "./mvnw"
-    } else {
-        "mvn"
-    };
-    let gradle_bin = if cfg!(windows) {
-        if worktree_root.join("gradlew.bat").is_file() {
-            r".\gradlew.bat"
-        } else {
-            "gradle"
+        if config {
+            eslint_projects
+                .entry((dir.to_owned(), file.clone()))
+                .or_default();
         }
-    } else if worktree_root.join("gradlew").is_file() {
-        "./gradlew"
-    } else {
-        "gradle"
-    };
-    if (touched_java || fallback_root_probe) && has_maven {
-        checks.push(SuggestedCheck {
-            kind: "typecheck".to_string(),
-            target: "pom.xml".to_string(),
-            command: Some(format!("{mvn_bin} -B -o test-compile")),
-            reason: "compile Java main and test sources offline against modified classes"
-                .to_string(),
-        });
-    } else if (touched_java || fallback_root_probe) && has_gradle {
-        checks.push(SuggestedCheck {
-            kind: "typecheck".to_string(),
-            target: "build.gradle".to_string(),
-            command: Some(format!("{gradle_bin} --no-daemon --offline testClasses")),
-            reason: "compile Java main and test classes offline via Gradle".to_string(),
-        });
     }
-
-    let has_cmake = probe.check_file(worktree_root.join("CMakeLists.txt"));
-    let touched_gd: Vec<&String> = all_touched_files
-        .iter()
-        .filter(|f| f.ends_with(".gd") || f.ends_with(".tscn"))
-        .collect();
-    if !touched_gd.is_empty()
-        || (fallback_root_probe && probe.check_file(worktree_root.join("project.godot")))
+    if files.is_empty()
+        && let Some(&cfg) = ESLINT_CONFIG_FILES
+            .iter()
+            .find(|cfg| root.join(cfg).is_file())
     {
-        let mut godot_projects: BTreeSet<(String, String)> = BTreeSet::new();
-        for f in &touched_gd {
-            if let Some(found) = probe.nearest_config(worktree_root, f, &["project.godot"]) {
-                godot_projects.insert(found);
-            }
-        }
-        if godot_projects.is_empty() && probe.check_file(worktree_root.join("project.godot")) {
-            godot_projects.insert((String::new(), "project.godot".to_string()));
-        }
-        for (gdir, gcfg) in godot_projects {
-            checks.push(SuggestedCheck {
-                kind: "typecheck".to_string(),
-                target: gcfg,
-                command: Some(prefix_workdir(&gdir, "godot --headless --quit")),
-                reason: "validate Godot project scripts, class_name registry, and autoloads"
-                    .to_string(),
+        eslint_projects.insert((String::new(), cfg.to_owned()), Vec::new());
+    }
+    for ((dir, config), paths) in eslint_projects {
+        let Some(bin) = probe.local_node_bin(&dir, "eslint") else {
+            add(
+                "lint",
+                &config,
+                None,
+                "not run: ESLint is configured, but local node_modules/.bin/eslint is not installed",
+            );
+            continue;
+        };
+        let changed = files.contains(&config)
+            || ESLINT_CONFIG_FILES.iter().any(|&cfg| {
+                if dir.is_empty() {
+                    files.contains(cfg)
+                } else {
+                    files.contains(&format!("{dir}/{cfg}"))
+                }
             });
+        let whole_project = probe
+            .package_json(&dir)
+            .and_then(|pkg| pkg["scripts"]["lint"].as_str())
+            .is_some_and(|s| s.contains("--ext") || s.contains("--project"));
+        let (args, reason) = if changed || whole_project || paths.is_empty() || paths.len() > 8 {
+            (
+                ".".to_owned(),
+                "run local ESLint offline on impacted project",
+            )
+        } else {
+            let args = paths
+                .iter()
+                .map(|p| quote_shell_arg(project_file(p, &dir)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            (args, "run local ESLint offline on impacted file(s)")
+        };
+        add(
+            "lint",
+            &config,
+            Some(prefix_workdir(&dir, &format!("{bin} {args}"))),
+            reason,
+        );
+    }
+
+    if touched(".go") && root.join("go.mod").is_file() {
+        add(
+            "lint",
+            "go.mod",
+            Some("go vet ./...".into()),
+            "verify Go package types, signatures, and static vet checks",
+        );
+    }
+    let java = JavaRunner::detect(root);
+    if touched(".java") {
+        match java {
+            Some(JavaRunner::Maven(bin)) => add(
+                "typecheck",
+                "pom.xml",
+                Some(format!("{bin} -B -o test-compile")),
+                "compile Java main and test sources offline against modified classes",
+            ),
+            Some(JavaRunner::Gradle { command, manifest }) => add(
+                "typecheck",
+                manifest,
+                Some(format!("{command} --no-daemon --offline testClasses")),
+                "compile Java main and test classes offline via Gradle",
+            ),
+            None => {}
         }
     }
-    let pytest_bin = if cfg!(windows) && probe.check_file(worktree_root.join(".venv/Scripts/pytest.exe")) {
-        r".\.venv\Scripts\pytest.exe"
-    } else if cfg!(windows) && probe.check_file(worktree_root.join("venv/Scripts/pytest.exe")) {
-        r".\venv\Scripts\pytest.exe"
-    } else if probe.check_file(worktree_root.join(".venv/bin/pytest")) {
-        "./.venv/bin/pytest"
-    } else if probe.check_file(worktree_root.join("venv/bin/pytest")) {
-        "./venv/bin/pytest"
-    } else {
-        "pytest"
-    };
+    let (godot, _) = probe.projects(files, &[".gd", ".tscn"], &["project.godot"]);
+    for (dir, config) in godot {
+        add(
+            "typecheck",
+            &config,
+            Some(prefix_workdir(&dir, "godot --headless --quit")),
+            "validate Godot project scripts, class_name registry, and autoloads",
+        );
+    }
 
-    // 5. Affected tests (offline local runners only, deduplicated downstream)
-    for test_target in affected_tests {
-        let mut reason = "affected test referencing target or 1-hop callers".to_string();
-        let cmd = if test_target.contains("(inline unit tests)") {
-            let src_file = test_target
-                .split(" (inline unit tests)")
-                .next()
-                .unwrap_or(test_target);
-            if root_has_cargo {
-                Some("cargo test --lib".to_string())
-            } else if let Some((cdir, _)) =
-                probe.nearest_config(worktree_root, src_file, &["Cargo.toml"])
-            {
-                Some(prefix_workdir(&cdir, "cargo test --lib"))
+    let pytest = [
+        r".\.venv\Scripts\pytest.exe",
+        r".\venv\Scripts\pytest.exe",
+        "./.venv/bin/pytest",
+        "./venv/bin/pytest",
+    ]
+    .into_iter()
+    .find(|p| (cfg!(windows) || !p.ends_with(".exe")) && root.join(p).is_file())
+    .unwrap_or("pytest");
+    for test in affected_tests {
+        let mut reason = "affected test referencing target or 1-hop callers";
+        let stem = || Path::new(test).file_stem().and_then(|s| s.to_str());
+        let inline = test.strip_suffix(" (inline unit tests)");
+        let command = if inline.is_some() || test.ends_with(".rs") {
+            let dir = if root_cargo {
+                Some(String::new())
             } else {
-                reason = "not run: no Cargo.toml manifest found for affected inline unit tests"
-                    .to_string();
-                None
-            }
-        } else if test_target.ends_with(".rs") {
-            let stem = Path::new(test_target).file_stem().and_then(|s| s.to_str());
-            if let Some(stem) = stem {
-                let stem = shell_quote_simple(stem);
-                if root_has_cargo {
-                    Some(format!("cargo test --test {stem}"))
-                } else if let Some((cdir, _)) =
-                    probe.nearest_config(worktree_root, test_target, &["Cargo.toml"])
-                {
-                    Some(prefix_workdir(&cdir, &format!("cargo test --test {stem}")))
+                probe
+                    .nearest_config(inline.unwrap_or(test), &["Cargo.toml"])
+                    .map(|(dir, _)| dir)
+            };
+            if let Some(dir) = dir {
+                if inline.is_some() {
+                    Some(prefix_workdir(&dir, "cargo test --lib"))
                 } else {
-                    reason =
-                        "not run: no Cargo.toml manifest found for affected Rust test".to_string();
-                    None
+                    stem().map(|name| {
+                        prefix_workdir(
+                            &dir,
+                            &format!("cargo test --test {}", quote_shell_arg(name)),
+                        )
+                    })
                 }
             } else {
-                None
-            }
-        } else if has_any_ext(test_target, JS_TS_EXTENSIONS) {
-            let vitest_cfg = probe.nearest_config(worktree_root, test_target, VITEST_CONFIG_FILES);
-            let jest_cfg = probe.nearest_config(worktree_root, test_target, JEST_CONFIG_FILES);
-            let proj_dir = vitest_cfg
-                .or_else(|| jest_cfg.clone())
-                .or_else(|| {
-                    probe.nearest_config(
-                        worktree_root,
-                        test_target,
-                        &["package.json", "tsconfig.json"],
-                    )
-                })
-                .map(|(d, _)| d)
-                .unwrap_or_default();
-            let rel_test = strip_proj_prefix(test_target, &proj_dir);
-            let pkg = probe.package_json(worktree_root, &proj_dir);
-            let prefers_jest = jest_cfg.is_some()
-                || pkg.as_ref().is_some_and(|p| {
-                    pkg_mentions_tool(p, "jest") && !pkg_mentions_tool(p, "vitest")
-                });
-            if !prefers_jest
-                && let Some(vitest_bin) = probe.local_node_bin(worktree_root, &proj_dir, "vitest")
-            {
-                Some(prefix_workdir(
-                    &proj_dir,
-                    &format!("{vitest_bin} run {}", shell_quote_simple(&rel_test)),
-                ))
-            } else if let Some(jest_bin) = probe.local_node_bin(worktree_root, &proj_dir, "jest") {
-                Some(prefix_workdir(
-                    &proj_dir,
-                    &format!(
-                        "{jest_bin} --runTestsByPath {}",
-                        shell_quote_simple(&rel_test)
-                    ),
-                ))
-            } else if !has_any_ext(test_target, TS_EXTENSIONS)
-                && pkg
-                    .as_ref()
-                    .is_some_and(|p| pkg_mentions_tool(p, "node --test"))
-            {
-                Some(prefix_workdir(
-                    &proj_dir,
-                    &format!("node --test {}", shell_quote_simple(&rel_test)),
-                ))
-            } else {
-                reason = "not run: affected JS/TS test found, but local test runner (e.g. node_modules/.bin/vitest) is not installed".to_string();
-                None
-            }
-        } else if test_target.ends_with("_test.go") {
-            let dir = Path::new(test_target)
-                .parent()
-                .and_then(|p| p.to_str())
-                .unwrap_or("");
-            if dir.is_empty() || dir == "." {
-                Some("go test .".to_string())
-            } else {
-                Some(format!(
-                    "go test {}",
-                    shell_quote_simple(&format!("./{dir}"))
-                ))
-            }
-        } else if test_target.ends_with(".java") {
-            let stem = Path::new(test_target)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            if !stem.is_empty() && has_maven {
-                Some(format!(
-                    "{mvn_bin} -B -o test -Dtest={}",
-                    shell_quote_simple(stem)
-                ))
-            } else if !stem.is_empty() && has_gradle {
-                let pattern = shell_quote_simple(&format!("*{stem}"));
-                Some(format!(
-                    "{gradle_bin} --no-daemon --offline test --tests {pattern}"
-                ))
-            } else {
-                None
-            }
-        } else if test_target.ends_with(".py") {
-            Some(format!(
-                "{pytest_bin} -q {}",
-                shell_quote_simple(test_target)
-            ))
-        } else if test_target.ends_with(".gd") {
-            if let Some((gdir, _)) =
-                probe.nearest_config(worktree_root, test_target, &["project.godot"])
-            {
-                let base = if gdir.is_empty() {
-                    worktree_root.to_path_buf()
+                reason = if inline.is_some() {
+                    "not run: no Cargo.toml manifest found for affected inline unit tests"
                 } else {
-                    worktree_root.join(&gdir)
+                    "not run: no Cargo.toml manifest found for affected Rust test"
                 };
-                let rel_in_proj = if gdir.is_empty() {
-                    test_target.as_str()
-                } else {
-                    test_target
-                        .strip_prefix(&format!("{gdir}/"))
-                        .unwrap_or(test_target)
-                };
-                if probe.check_file(base.join("addons/gut/gut_cmdln.gd")) {
-                    let res_arg = shell_quote_simple(&format!("-gtest=res://{rel_in_proj}"));
-                    Some(prefix_workdir(
-                        &gdir,
-                        &format!(
-                            "godot --headless -s addons/gut/gut_cmdln.gd {res_arg} -gexit"
-                        ),
-                    ))
-                } else if probe.check_file(base.join("addons/gdUnit4/bin/GdUnitCmdTool.gd")) {
-                    let res_arg = shell_quote_simple(&format!("res://{rel_in_proj}"));
-                    Some(prefix_workdir(
-                        &gdir,
-                        &format!(
-                            "godot --headless -s addons/gdUnit4/bin/GdUnitCmdTool.gd -a {res_arg} --ignoreHeadlessMode"
-                        ),
-                    ))
-                } else {
-                    None
+                None
+            }
+        } else if is_ts_source_file(test) {
+            let cmd = probe.js_test(test);
+            if cmd.is_none() {
+                reason = "not run: affected JS/TS test found, but local test runner (e.g. node_modules/.bin/vitest) is not installed";
+            }
+            cmd
+        } else if test.ends_with("_test.go") {
+            let dir = test
+                .rsplit_once('/')
+                .map_or(".".to_owned(), |(dir, _)| format!("./{dir}"));
+            Some(format!("go test {}", quote_shell_arg(&dir)))
+        } else if test.ends_with(".java") {
+            match (java, stem()) {
+                (Some(JavaRunner::Maven(bin)), Some(name)) => {
+                    Some(format!("{bin} -B -o test -Dtest={}", quote_shell_arg(name)))
                 }
-            } else {
-                None
+                (Some(JavaRunner::Gradle { command, .. }), Some(name)) => {
+                    let pattern = quote_shell_arg(&format!("*{name}"));
+                    Some(format!(
+                        "{command} --no-daemon --offline test --tests {pattern}"
+                    ))
+                }
+                _ => None,
             }
-        } else if has_cmake
-            && (test_target.ends_with(".c")
-                || test_target.ends_with(".cc")
-                || test_target.ends_with(".cpp")
-                || test_target.ends_with(".cxx"))
+        } else if test.ends_with(".py") {
+            Some(format!("{pytest} -q {}", quote_shell_arg(test)))
+        } else if test.ends_with(".gd") {
+            probe.godot_test(test)
+        } else if has_any_ext(test, &[".c", ".cc", ".cpp", ".cxx"])
+            && probe.check_file(root.join("CMakeLists.txt"))
         {
-            Some("ctest --test-dir build --output-on-failure".to_string())
+            Some("ctest --test-dir build --output-on-failure".into())
         } else {
             None
         };
-        checks.push(SuggestedCheck {
-            kind: "test".to_string(),
-            target: test_target.clone(),
-            command: cmd,
-            reason,
-        });
+        add("test", test, command, reason);
     }
-
-    for cc in co_changes {
-        if is_schema_or_migration_path(&cc.co_file) {
-            checks.push(SuggestedCheck {
-                kind: "schema_sync".to_string(),
-                target: cc.co_file.clone(),
-                command: None,
-                reason: format!(
-                    "historical co-change with {} (support={}/{}, confidence={:.2})",
-                    cc.target_file, cc.support, cc.total_target_commits, cc.confidence
-                ),
-            });
-        }
+    for cc in co_changes
+        .iter()
+        .filter(|cc| is_schema_or_migration_path(&cc.co_file))
+    {
+        add(
+            "schema_sync",
+            &cc.co_file,
+            None,
+            &format!(
+                "historical co-change with {} (support={}/{}, confidence={:.2})",
+                cc.target_file, cc.support, cc.total_target_commits, cc.confidence
+            ),
+        );
     }
     checks
-}
-
-fn deduplicate_suggested_checks(checks: Vec<SuggestedCheck>) -> Vec<SuggestedCheck> {
-    #[derive(Hash, Eq, PartialEq)]
-    enum Group {
-        Command(String),
-        NoCommand(String, String),
-    }
-    let mut out: Vec<SuggestedCheck> = Vec::new();
-    let mut groups = HashMap::new();
-    let mut seen = HashSet::new();
-    for check in checks {
-        let key = match check.command.as_deref().map(str::trim) {
-            Some(cmd) if !cmd.is_empty() => Group::Command(cmd.to_owned()),
-            _ => Group::NoCommand(check.kind.clone(), check.reason.clone()),
-        };
-        let idx = *groups.entry(key).or_insert(out.len());
-        if !seen.insert((idx, check.target.clone())) {
-            continue;
-        }
-        if idx == out.len() {
-            out.push(check);
-        } else {
-            out[idx].target.push_str(", ");
-            out[idx].target.push_str(&check.target);
-        }
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_project::write_file;
     use tempfile::tempdir;
+
+    fn impact(
+        worktree_root: &Path,
+        snapshots: &[SemanticIndexSnapshot],
+        symbols: &[String],
+        paths: &[String],
+    ) -> ImpactResponse {
+        analyze_impact(ImpactInput {
+            worktree_root,
+            snapshots,
+            prev_exports: &[],
+            symbols,
+            paths,
+            line: None,
+            var: None,
+        })
+        .unwrap()
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1811,22 +1336,34 @@ mod tests {
     }
 
     #[test]
+    fn rust_test_discovery_ignores_example_attributes_in_strings_and_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lib.rs");
+        std::fs::write(
+            &file,
+            "// #[test]\nconst S: &str = r\"#[cfg(test)] mod example {}\";\n",
+        )
+        .unwrap();
+        assert!(!has_rust_inline_tests(&file));
+        std::fs::write(&file, "#[cfg(all(unix, test))]\nfn check() {}\n").unwrap();
+        assert!(has_rust_inline_tests(&file));
+    }
+
+    #[test]
     fn impact_edge_order_is_stable_across_repeated_analysis() {
         let dir = tempdir().unwrap();
         let edge = |from_file: String,
                     from_symbol: String,
                     line: usize,
                     to_file: String,
-                    to_symbol: String| SemanticEdge {
-            from_file,
-            from_symbol,
-            from_line: line,
-            to_file,
-            to_symbol,
-            to_line: 1,
-            kind: EdgeKind::Calls,
-            source: EdgeSource::SyntaxInferred,
-            detail: String::new(),
+                    to_symbol: String| {
+            SemanticEdge::new(
+                (from_file, from_symbol, line),
+                (to_file, to_symbol, 1),
+                EdgeKind::Calls,
+                EdgeSource::SyntaxInferred,
+                "",
+            )
         };
         let mut edges = Vec::new();
         for i in 0..8 {
@@ -1907,34 +1444,28 @@ mod tests {
             ]
             .into_iter()
             .enumerate()
-            .map(|(line, (from, to, kind))| SemanticEdge {
-                from_file: "src/impl.rs".into(),
-                from_symbol: from.into(),
-                from_line: line + 1,
-                to_file: "src/iface.rs".into(),
-                to_symbol: to.into(),
-                to_line: 1,
-                kind,
-                source: EdgeSource::SyntaxInferred,
-                detail: String::new(),
+            .map(|(line, (from, to, kind))| {
+                SemanticEdge::new(
+                    ("src/impl.rs", from, line + 1),
+                    ("src/iface.rs", to, 1),
+                    kind,
+                    EdgeSource::SyntaxInferred,
+                    "",
+                )
             })
             .collect(),
             exports: vec![],
         };
 
-        let response = analyze_impact(ImpactInput {
-            worktree_root: dir.path(),
-            snapshots: &[snap],
-            prev_exports: &[],
-            symbols: &[
+        let response = impact(
+            dir.path(),
+            &[snap],
+            &[
                 "crate::iface::Writer::write".into(),
                 "crate::iface::Runner::run".into(),
             ],
-            paths: &[],
-            line: None,
-            var: None,
-        })
-        .unwrap();
+            &[],
+        );
 
         let implementors: Vec<_> = response
             .dynamic_candidates
@@ -1953,17 +1484,13 @@ mod tests {
             lang: "rust".into(),
             config_hash: "cfg".into(),
             tree_stamp: "t".into(),
-            edges: vec![SemanticEdge {
-                from_file: "crate_b/src/caller.rs".into(),
-                from_symbol: "run_b".into(),
-                from_line: 10,
-                to_file: "crate_b/src/parser.rs".into(),
-                to_symbol: "parse".into(),
-                to_line: 1,
-                kind: EdgeKind::Calls,
-                source: EdgeSource::SyntaxInferred,
-                detail: String::new(),
-            }],
+            edges: vec![SemanticEdge::new(
+                ("crate_b/src/caller.rs", "run_b", 10),
+                ("crate_b/src/parser.rs", "parse", 1),
+                EdgeKind::Calls,
+                EdgeSource::SyntaxInferred,
+                "",
+            )],
             exports: vec![ExportedSymbolSig {
                 file: "crate_b/src/parser.rs".into(),
                 symbol: "parse".into(),
@@ -1976,16 +1503,12 @@ mod tests {
 
         // Query private/unreferenced `parse` strictly scoped to `crate_a/src/parser.rs`:
         // MUST return 0 callers from `crate_b`, never silently dropping `paths` scope!
-        let resp = analyze_impact(ImpactInput {
-            worktree_root: root,
-            snapshots: &[snap],
-            prev_exports: &[],
-            symbols: &["parse".into()],
-            paths: &["crate_a/src/parser.rs".into()],
-            line: None,
-            var: None,
-        })
-        .unwrap();
+        let resp = impact(
+            root,
+            &[snap],
+            &["parse".into()],
+            &["crate_a/src/parser.rs".into()],
+        );
         assert!(
             resp.exact_edges.is_empty() && resp.inferred_edges.is_empty(),
             "explicit paths scope leaked callers from crate_b: exact={:?} inferred={:?}",
@@ -2004,16 +1527,7 @@ mod tests {
             "export interface ApiDto { id: string; }\n",
         )
         .unwrap();
-        let dts_resp = analyze_impact(ImpactInput {
-            worktree_root: dts_dir.path(),
-            snapshots: &[],
-            prev_exports: &[],
-            symbols: &[],
-            paths: &["types/api.d.ts".into()],
-            line: None,
-            var: None,
-        })
-        .unwrap();
+        let dts_resp = impact(dts_dir.path(), &[], &[], &["types/api.d.ts".into()]);
         assert!(
             !dts_resp
                 .suggested_checks
@@ -2026,42 +1540,32 @@ mod tests {
 
         // 2. Configured single root project WITHOUT installed node_modules -> reports not run, no npx
         let uninst_dir = tempdir().unwrap();
-        fs::write(
+        write_file(
             uninst_dir.path().join("tsconfig.json"),
             r#"{"compilerOptions":{"strict":true}}"#,
-        )
-        .unwrap();
-        fs::write(
+        );
+        write_file(
             uninst_dir.path().join("eslint.config.mjs"),
             "export default [];\n",
-        )
-        .unwrap();
-        fs::write(
+        );
+        write_file(
             uninst_dir.path().join("package.json"),
             r#"{"devDependencies":{"vitest":"^1.0.0"}}"#,
-        )
-        .unwrap();
-        fs::create_dir_all(uninst_dir.path().join("src")).unwrap();
-        fs::write(
+        );
+        write_file(
             uninst_dir.path().join("src/math.ts"),
             "export const add = (a: number, b: number) => a + b;\n",
-        )
-        .unwrap();
-        fs::write(
+        );
+        write_file(
             uninst_dir.path().join("src/math.test.ts"),
             "import { add } from './math';\nadd(1, 2);\n",
-        )
-        .unwrap();
-        let uninst_resp = analyze_impact(ImpactInput {
-            worktree_root: uninst_dir.path(),
-            snapshots: &[],
-            prev_exports: &[],
-            symbols: &["add".into()],
-            paths: &["src/math.ts".into()],
-            line: None,
-            var: None,
-        })
-        .unwrap();
+        );
+        let uninst_resp = impact(
+            uninst_dir.path(),
+            &[],
+            &["add".into()],
+            &["src/math.ts".into()],
+        );
         for c in &uninst_resp.suggested_checks {
             assert!(
                 c.command.is_none(),
@@ -2081,16 +1585,12 @@ mod tests {
                 fs::set_permissions(bin_dir.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
-        let single_resp = analyze_impact(ImpactInput {
-            worktree_root: uninst_dir.path(),
-            snapshots: &[],
-            prev_exports: &[],
-            symbols: &["add".into()],
-            paths: &["src/math.ts".into()],
-            line: None,
-            var: None,
-        })
-        .unwrap();
+        let single_resp = impact(
+            uninst_dir.path(),
+            &[],
+            &["add".into()],
+            &["src/math.ts".into()],
+        );
         assert!(
             single_resp
                 .suggested_checks
@@ -2107,16 +1607,7 @@ mod tests {
             |c| c.command.as_deref() == Some("./node_modules/.bin/vitest run src/math.test.ts")
         ));
 
-        let cfg_resp = analyze_impact(ImpactInput {
-            worktree_root: uninst_dir.path(),
-            snapshots: &[],
-            prev_exports: &[],
-            symbols: &[],
-            paths: &["eslint.config.mjs".into()],
-            line: None,
-            var: None,
-        })
-        .unwrap();
+        let cfg_resp = impact(uninst_dir.path(), &[], &[], &["eslint.config.mjs".into()]);
         assert!(
             cfg_resp
                 .suggested_checks
@@ -2126,56 +1617,48 @@ mod tests {
 
         // 4. Subdirectory TS project + Rust root workspace with two inline unit test modules -> correct workdir & deduplicated `cargo test --lib`
         let sub_dir = tempdir().unwrap();
-        fs::write(
+        write_file(
             sub_dir.path().join("Cargo.toml"),
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-        fs::create_dir_all(sub_dir.path().join("src")).unwrap();
-        fs::write(sub_dir.path().join("src/a.rs"), "pub fn foo() -> i32 { 1 }\n#[cfg(test)] mod tests { use super::*; #[test] fn t1() { assert_eq!(foo(), 1); } }\n").unwrap();
-        fs::write(sub_dir.path().join("src/b.rs"), "pub fn bar() -> i32 { crate::a::foo() }\n#[cfg(test)] mod tests { use super::*; #[test] fn t2() { assert_eq!(bar(), 1); } }\n").unwrap();
-        fs::create_dir_all(sub_dir.path().join("apps/web/node_modules/.bin")).unwrap();
-        fs::write(sub_dir.path().join("apps/web/tsconfig.json"), "{}").unwrap();
-        fs::write(
+        );
+        write_file(
+            sub_dir.path().join("src/a.rs"),
+            "pub fn foo() -> i32 { 1 }\n#[cfg(test)] mod tests { use super::*; #[test] fn t1() { assert_eq!(foo(), 1); } }\n",
+        );
+        write_file(
+            sub_dir.path().join("src/b.rs"),
+            "pub fn bar() -> i32 { crate::a::foo() }\n#[cfg(test)] mod tests { use super::*; #[test] fn t2() { assert_eq!(bar(), 1); } }\n",
+        );
+        write_file(sub_dir.path().join("apps/web/tsconfig.json"), "{}");
+        write_file(
             sub_dir.path().join("apps/web/node_modules/.bin/tsc"),
             "#!/bin/sh\nexit 0\n",
-        )
-        .unwrap();
-        fs::create_dir_all(sub_dir.path().join("apps/web/src")).unwrap();
-        fs::write(
+        );
+        write_file(
             sub_dir.path().join("apps/web/src/dto.ts"),
             "export type Dto = { v: number };\n",
-        )
-        .unwrap();
+        );
 
         let sub_snap = SemanticIndexSnapshot {
             worktree_id: "wt-sub".into(),
             lang: "rust".into(),
             config_hash: "c".into(),
             tree_stamp: "t".into(),
-            edges: vec![SemanticEdge {
-                from_file: "src/b.rs".into(),
-                from_symbol: "bar".into(),
-                from_line: 1,
-                to_file: "src/a.rs".into(),
-                to_symbol: "foo".into(),
-                to_line: 1,
-                kind: EdgeKind::Calls,
-                source: EdgeSource::SyntaxInferred,
-                detail: String::new(),
-            }],
+            edges: vec![SemanticEdge::new(
+                ("src/b.rs", "bar", 1),
+                ("src/a.rs", "foo", 1),
+                EdgeKind::Calls,
+                EdgeSource::SyntaxInferred,
+                "",
+            )],
             exports: vec![],
         };
-        let sub_resp = analyze_impact(ImpactInput {
-            worktree_root: sub_dir.path(),
-            snapshots: &[sub_snap],
-            prev_exports: &[],
-            symbols: &["foo".into()],
-            paths: &["src/a.rs".into(), "apps/web/src/dto.ts".into()],
-            line: None,
-            var: None,
-        })
-        .unwrap();
+        let sub_resp = impact(
+            sub_dir.path(),
+            &[sub_snap],
+            &["foo".into()],
+            &["src/a.rs".into(), "apps/web/src/dto.ts".into()],
+        );
         assert!(sub_resp.suggested_checks.iter().any(|c| {
             c.target == "apps/web/tsconfig.json"
                 && c.command.as_deref() == Some("cd apps/web && ./node_modules/.bin/tsc --noEmit")
@@ -2236,20 +1719,16 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/bad.rs"), b"\xFF\xFE#[test]\nfn fake() {}\n").unwrap();
 
-        let resp = analyze_impact(ImpactInput {
-            worktree_root: root,
-            snapshots: &[],
-            prev_exports: &[],
-            symbols: &[],
-            paths: &[
+        let resp = impact(
+            root,
+            &[],
+            &[],
+            &[
                 "pkg/my svc/handler_test.go".into(),
                 "tests/test_worker.py".into(),
                 "src/bad.rs".into(),
             ],
-            line: None,
-            var: None,
-        })
-        .unwrap();
+        );
 
         assert!(
             !resp.affected_tests.iter().any(|t| t.contains("bad.rs")),

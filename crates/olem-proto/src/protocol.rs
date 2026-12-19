@@ -357,9 +357,26 @@ pub enum ExploreResultItem {
     },
 }
 
+impl ExploreResultItem {
+    pub fn query_index(&self) -> Option<usize> {
+        match self {
+            Self::Matches { query_index, .. }
+            | Self::Git { query_index, .. }
+            | Self::Error { query_index, .. } => Some(*query_index),
+            Self::Spilled { query_index, .. } => *query_index,
+            Self::Outlines { .. } | Self::Slices { .. } | Self::Spill(_) | Self::Note { .. } => {
+                None
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExploreResponse {
     pub results: Vec<ExploreResultItem>,
+    /// Explicit outline requests that could not be read, excluding redacted files.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unavailable_outlines: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -374,6 +391,36 @@ pub struct ExploreResponse {
     /// consumed by the daemon client before the response is exposed to MCP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_commit_token: Option<u64>,
+}
+
+impl ExploreResponse {
+    pub fn report_unavailable_outlines(&mut self, problems: &[String]) {
+        if problems.is_empty() {
+            return;
+        }
+        self.unavailable_outlines += problems.len();
+        let shown = problems.len().min(5);
+        let mut detail = problems[..shown].join(", ");
+        if shown < problems.len() {
+            detail.push_str(&format!(" (+{} more)", problems.len() - shown));
+        }
+        self.results.push(ExploreResultItem::Note {
+            text: format!(
+                "[outline: not found or unreadable inside the workspace: {detail} — locate files with {{\"kind\":\"files\",\"pattern\":\"<name>\"}}]"
+            ),
+        });
+    }
+
+    pub fn all_failed(&self) -> bool {
+        !self.results.is_empty()
+            && self.results.iter().all(|item| match item {
+                ExploreResultItem::Error { .. } => true,
+                ExploreResultItem::Slices { slices } => {
+                    !slices.is_empty() && slices.iter().all(|s| s.content.starts_with("[Error]"))
+                }
+                _ => false,
+            })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

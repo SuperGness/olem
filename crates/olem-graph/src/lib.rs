@@ -21,6 +21,13 @@ pub mod slice;
 pub mod trigram;
 pub mod warpgrep;
 
+#[cfg(test)]
+#[path = "../../test-support/git.rs"]
+mod test_git;
+#[cfg(test)]
+#[path = "../../test-support/project.rs"]
+mod test_project;
+
 pub use cochange::{
     COCHANGE_MAX_COMMITS, COCHANGE_MAX_FILES_PER_COMMIT, COCHANGE_MIN_CONFIDENCE,
     COCHANGE_MIN_SUPPORT, compute_cochanges,
